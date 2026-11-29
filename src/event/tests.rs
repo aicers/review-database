@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use jiff::Timestamp;
 use review_protocol::types::EndpointRole::{Destination, Source};
 use review_protocol::types::{
-    Detail, DetectionEvent, DetectionModel, LabelDbMatchDetail, PrimarySubject, RawEventKind,
+    ArpDhcpLease, ArpDhcpMismatchDetail, Detail, DetectionEvent, DetectionModel,
+    LabelDbMatchDetail, PrimarySubject, RawEventBody, RawEventKind, RogueDhcpServerDetail,
     SlotDeviation, Target, ThreatRole, UnusualDestinationPatternDetail, WindowOutlierDetail,
 };
 
@@ -11,9 +12,9 @@ use super::{
     DetectionEventStamp, Direction, EVENT_DELETION_BATCH_SIZE, EventDb, InvalidEvent,
     MAX_RAW_EVENT_KEYS, PutOutcome, RawEventKey, StoredDetectionEvent,
     fixture::{
-        FakeCountryLookup, SENSOR, at, conn_body, conn_event, dns_body, host, http_body, ip,
-        netflow5_body, netflow9_body, network_connect_body, raw_event_event, related, setup_store,
-        setup_store_with_lookup, stamp, subject_event, time,
+        FakeCountryLookup, SENSOR, arp_body, at, conn_body, conn_event, dns_body, host, http_body,
+        ip, netflow5_body, netflow9_body, network_connect_body, raw_event_event, related,
+        setup_store, setup_store_with_lookup, stamp, subject_event, time,
     },
 };
 use crate::{
@@ -75,6 +76,87 @@ fn put_round_trips_a_raw_event_record_and_its_stamp() {
     let (event_back, stamp_back) = record.clone().into_parts();
     assert_eq!(event_back, event);
     assert_eq!(stamp_back, stamp());
+}
+
+#[test]
+fn put_round_trips_arp_bodies_and_arp_dhcp_model_details() {
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let body = arp_body(ip("192.0.2.1"), ip("198.51.100.1"));
+    let RawEventBody::Arp(arp) = &body else {
+        unreachable!()
+    };
+    let mut mismatch = subject_event(host("192.0.2.1"), Vec::new());
+    mismatch.detection_model = DetectionModel::ArpDhcpMismatch;
+    mismatch.raw_event_kind = RawEventKind::Arp;
+    mismatch.detail = Detail::ArpDhcpMismatch(ArpDhcpMismatchDetail {
+        lease_conflict: true,
+        role_ip_conflict: false,
+        claimed_ip: arp.sender_ip,
+        claiming_mac: arp.sender_mac,
+        expected_macs: vec![arp.target_mac],
+        lease: Some(ArpDhcpLease {
+            yiaddr: arp.sender_ip,
+            chaddr: arp.target_mac.to_vec(),
+            xid: 7,
+            acked_at: -124,
+            lease_time: 600,
+            verified: true,
+        }),
+        eth_src_mac_differs: Some(true),
+        representative: arp.clone(),
+        representative_time: arp.start_time,
+        arp_count: 12,
+        reply_count: 10,
+        technique_id: "T1557.002".to_owned(),
+        truncated_related_ips: 2,
+        closed_early: false,
+    });
+    let mut rogue = subject_event(host("198.51.100.1"), Vec::new());
+    rogue.detection_model = DetectionModel::RogueDhcpServer;
+    rogue.raw_event_kind = RawEventKind::Dhcp;
+    rogue.detail = Detail::RogueDhcpServer(RogueDhcpServerDetail {
+        server_ip: ip("198.51.100.1"),
+        src_mac: Some(arp.target_mac),
+        server_id: ip("198.51.100.2"),
+        giaddr: ip("198.51.100.1"),
+        xid: 8,
+        relayed: true,
+        unknown_server_ip: false,
+        mac_mismatch: true,
+        server_id_mismatch: false,
+        judged_without_mac: false,
+        client_chaddrs: vec![arp.sender_mac.to_vec(), vec![255, 128, 0]],
+        truncated_client_chaddrs: 3,
+        response_count: 10,
+        technique_id: "T1557.003".to_owned(),
+        truncated_related_ips: 1,
+        closed_early: true,
+    });
+    let events = [raw_event_event(time(), SENSOR, body), mismatch, rogue];
+    for event in &events {
+        assert!(matches!(
+            db.put_unless_stored(event, &stamp()).unwrap(),
+            PutOutcome::Stored(_)
+        ));
+        assert_eq!(
+            db.put_unless_stored(event, &stamp()).unwrap(),
+            PutOutcome::AlreadyStored
+        );
+    }
+    let stored = records(&db);
+    assert_eq!(stored.len(), events.len());
+    for ((_, record), event) in stored.iter().zip(&events) {
+        assert_eq!(record.event(), event);
+        assert_eq!(record.stamp(), &stamp());
+    }
+    assert_eq!(
+        codes(&stored.first().unwrap().1),
+        [
+            (ip("192.0.2.1"), COUNTRY_CODE_UNRESOLVED),
+            (ip("198.51.100.1"), COUNTRY_CODE_UNRESOLVED),
+        ]
+    );
 }
 
 #[test]

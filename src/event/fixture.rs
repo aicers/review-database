@@ -498,9 +498,26 @@ pub(crate) fn header_bodies() -> Vec<RawEventBody> {
     ]
 }
 
+/// Returns an ARP body with every optional field present.
+pub(crate) fn arp_body(sender_ip: IpAddr, target_ip: IpAddr) -> RawEventBody {
+    RawEventBody::Arp(raw_event::Arp {
+        start_time: -123,
+        op: 2,
+        sender_mac: [0, 1, 2, 3, 4, 255],
+        sender_ip,
+        target_mac: [6, 7, 8, 9, 10, 254],
+        target_ip,
+        vlan: Some(42),
+        eth_src_mac: Some([12, 13, 14, 15, 16, 253]),
+        eth_dst_mac: Some([18, 19, 20, 21, 22, 252]),
+        gratuitous: true,
+    })
+}
+
 /// Returns the kind of a body.
 pub(crate) fn kind_of(body: &RawEventBody) -> RawEventKind {
     match body {
+        RawEventBody::Arp(_) => RawEventKind::Arp,
         RawEventBody::Conn(_) => RawEventKind::Conn,
         RawEventBody::Dns(_) => RawEventKind::Dns,
         RawEventBody::Http(_) => RawEventKind::Http,

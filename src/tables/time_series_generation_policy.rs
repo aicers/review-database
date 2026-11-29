@@ -2448,6 +2448,7 @@ mod test {
             );
         }
         for kind in [
+            RawEventKind::Arp,
             RawEventKind::ProcessCreate,
             RawEventKind::Netflow5,
             RawEventKind::Netflow9,

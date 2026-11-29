@@ -29,7 +29,7 @@ const DETECTION_MODELS: &str = "detection_models";
 const ENABLED: &str = "enabled";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 24] = [
+const ALL_MODELS: [DetectionModel; 26] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -54,6 +54,8 @@ const ALL_MODELS: [DetectionModel; 24] = [
     DetectionModel::EtSignature,
     DetectionModel::EtPolicySignature,
     DetectionModel::SigmaSignature,
+    DetectionModel::ArpDhcpMismatch,
+    DetectionModel::RogueDhcpServer,
 ];
 
 /// Every event category, in number order.
@@ -86,6 +88,56 @@ const DISABLED_BY_DEFAULT: &[OperatorValueSpec] = &[OperatorValueSpec {
     name: ENABLED,
     kind: OperatorValueKind::Bool { default: false },
 }];
+
+const ARP_DHCP_MISMATCH_VALUES: &[OperatorValueSpec] = &[
+    OperatorValueSpec {
+        name: ENABLED,
+        kind: OperatorValueKind::Bool { default: true },
+    },
+    OperatorValueSpec {
+        name: "learning_days",
+        kind: OperatorValueKind::Integer {
+            min: 1,
+            max: 90,
+            default: 14,
+        },
+    },
+    OperatorValueSpec {
+        name: "role_ips",
+        kind: OperatorValueKind::StringList { default: &[] },
+    },
+    OperatorValueSpec {
+        name: "proxy_arp_macs",
+        kind: OperatorValueKind::StringList { default: &[] },
+    },
+];
+
+const ROGUE_DHCP_SERVER_VALUES: &[OperatorValueSpec] = &[
+    OperatorValueSpec {
+        name: ENABLED,
+        kind: OperatorValueKind::Bool { default: true },
+    },
+    OperatorValueSpec {
+        name: "learning_days",
+        kind: OperatorValueKind::Integer {
+            min: 1,
+            max: 90,
+            default: 14,
+        },
+    },
+    OperatorValueSpec {
+        name: "allowed_servers",
+        kind: OperatorValueKind::StringList { default: &[] },
+    },
+    OperatorValueSpec {
+        name: "allowed_relayed_servers",
+        kind: OperatorValueKind::StringList { default: &[] },
+    },
+    OperatorValueSpec {
+        name: "allowed_servers_only",
+        kind: OperatorValueKind::Bool { default: false },
+    },
+];
 
 /// What the score of a signature model measures.
 const SIGNATURE_SCORE_MEANING: &str = "Severity of the matched rule";
@@ -486,8 +538,8 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
     use ThreatRole::{Actor, Target};
 
     use crate::types::EventCategoryV0_42::{
-        CommandAndControl, CredentialAccess, Discovery, Exfiltration, Impact, InitialAccess,
-        LateralMovement, Reconnaissance,
+        Collection, CommandAndControl, CredentialAccess, Discovery, Exfiltration, Impact,
+        InitialAccess, LateralMovement, Reconnaissance,
     };
 
     match model {
@@ -766,6 +818,38 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                 )
             }
         }
+        DetectionModel::ArpDhcpMismatch => {
+            const {
+                &DetectionModelProperties {
+                    operator_values: ARP_DHCP_MISMATCH_VALUES,
+                    ..semi_supervised(
+                        BaselineDeviation,
+                        &[CredentialAccess, Collection],
+                        &[RawEventKind::Arp],
+                        Host(PerEvent),
+                        "0.5 + 0.25 * min(1, n / 10) + 0.25 * min(1, d / 10 minutes), where n is the \
+                         group's reply_count (its conflicting ARPs that are replies or gratuitous) and d \
+                         is the group's window, from its first to its last event.",
+                    )
+                }
+            }
+        }
+        DetectionModel::RogueDhcpServer => {
+            const {
+                &DetectionModelProperties {
+                    operator_values: ROGUE_DHCP_SERVER_VALUES,
+                    ..semi_supervised(
+                        BaselineDeviation,
+                        &[CredentialAccess, Collection],
+                        &[RawEventKind::Dhcp],
+                        Host(Fixed(Actor)),
+                        "0.5 + 0.5 * min(1, c / 10), where c is the number of distinct client chaddrs \
+                         among the group's conflicting OFFER and ACK responses, including those the \
+                         detail truncates.",
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -797,6 +881,8 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::EtSignature => "et_signature",
         DetectionModel::EtPolicySignature => "et_policy_signature",
         DetectionModel::SigmaSignature => "sigma_signature",
+        DetectionModel::ArpDhcpMismatch => "arp_dhcp_mismatch",
+        DetectionModel::RogueDhcpServer => "rogue_dhcp_server",
     }
 }
 
@@ -1822,14 +1908,14 @@ mod tests {
 
     /// Returns the default of a Semi-supervised Engine model's `enabled`.
     fn default_enabled(model: DetectionModel) -> bool {
-        match properties(model).operator_values {
-            [
-                OperatorValueSpec {
-                    name: "enabled",
-                    kind: OperatorValueKind::Bool { default },
-                },
-            ] => *default,
-            other => panic!("{model:?} has operator values {other:?}"),
+        let spec = properties(model)
+            .operator_values
+            .iter()
+            .find(|s| s.name == "enabled")
+            .unwrap();
+        match spec.kind {
+            OperatorValueKind::Bool { default } => default,
+            other => panic!("{model:?} has enabled kind {other:?}"),
         }
     }
 
@@ -1843,11 +1929,11 @@ mod tests {
         semi_models()
             .filter(|m| !skip.contains(&section_name(*m)))
             .map(|m| {
-                format!(
-                    "[detection_models.{}]\nenabled = {}\n",
-                    section_name(m),
-                    default_enabled(m)
-                )
+                let mut section = format!("[detection_models.{}]\n", section_name(m));
+                for spec in properties(m).operator_values {
+                    writeln!(section, "{} = {}", spec.name, spec.kind.default_value()).unwrap();
+                }
+                section
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -2110,6 +2196,230 @@ mod tests {
     }
 
     #[test]
+    fn arp_dhcp_model_rows() {
+        let rows = [
+            (
+                24,
+                27,
+                DetectionModel::ArpDhcpMismatch,
+                "arp_dhcp_mismatch",
+                R::Arp,
+                PrimarySubjectKind::Host(RoleSource::PerEvent),
+                "0.5 + 0.25 * min(1, n / 10) + 0.25 * min(1, d / 10 minutes), where n is the \
+                         group's reply_count (its conflicting ARPs that are replies or gratuitous) and d \
+                         is the group's window, from its first to its last event.",
+                vec!["enabled", "learning_days", "role_ips", "proxy_arp_macs"],
+            ),
+            (
+                25,
+                28,
+                DetectionModel::RogueDhcpServer,
+                "rogue_dhcp_server",
+                R::Dhcp,
+                PrimarySubjectKind::Host(RoleSource::Fixed(ThreatRole::Actor)),
+                "0.5 + 0.5 * min(1, c / 10), where c is the number of distinct client chaddrs \
+                         among the group's conflicting OFFER and ACK responses, including those the \
+                         detail truncates.",
+                vec![
+                    "enabled",
+                    "learning_days",
+                    "allowed_servers",
+                    "allowed_relayed_servers",
+                    "allowed_servers_only",
+                ],
+            ),
+        ];
+        for (index, number, model, section, kind, subject, meaning, keys) in rows {
+            assert_eq!(ALL_MODELS.get(index), Some(&model));
+            assert_eq!(u32::from(model), number);
+            assert_eq!(section_name(model), section);
+            let values = keys
+                .into_iter()
+                .map(|name| OperatorValueSpec {
+                    name,
+                    kind: match name {
+                        "enabled" => OperatorValueKind::Bool { default: true },
+                        "learning_days" => OperatorValueKind::Integer {
+                            min: 1,
+                            max: 90,
+                            default: 14,
+                        },
+                        "allowed_servers_only" => OperatorValueKind::Bool { default: false },
+                        _ => OperatorValueKind::StringList { default: &[] },
+                    },
+                })
+                .collect::<Vec<_>>();
+            let p = properties(model);
+            assert_eq!(p.family, DetectionFamily::BaselineDeviation);
+            assert_eq!(p.categories, &[C::CredentialAccess, C::Collection]);
+            assert_eq!(p.learning_method, LearningMethod::SemiSupervised);
+            assert_eq!(p.raw_event_kinds, &[kind]);
+            assert_eq!(p.primary_subject, subject);
+            assert_eq!(p.score_meaning, meaning);
+            assert!(!p.requires_device_account_identification);
+            assert_eq!(p.operator_values, values);
+        }
+    }
+
+    #[test]
+    fn arp_dhcp_completion_preserves_values_and_inserts_defaults_in_order() {
+        let arp = "[detection_models.arp_dhcp_mismatch]\n\
+         enabled = true\n\
+         learning_days = 14\n\
+         role_ips = []\n\
+         proxy_arp_macs = []\n";
+        let rogue = "[detection_models.rogue_dhcp_server]\n\
+         enabled = true\n\
+         learning_days = 14\n\
+         allowed_servers = []\n\
+         allowed_relayed_servers = []\n\
+         allowed_servers_only = false\n";
+        let empty = semi("").unwrap();
+        assert!(empty.ends_with(&format!("{arp}\n{rogue}")));
+        for document in [arp, rogue] {
+            let output = semi(document).unwrap();
+            assert!(output.starts_with(document));
+            assert!(output.contains(arp));
+            assert!(output.contains(rogue));
+            assert_complete(&output);
+        }
+        for (document, expected) in [
+            (
+                "[detection_models.arp_dhcp_mismatch]\nrole_ips = ['anything', '']\n",
+                "[detection_models.arp_dhcp_mismatch]\n\
+                 role_ips = ['anything', '']\n\
+                 enabled = true\n\
+                 learning_days = 14\n\
+                 proxy_arp_macs = []\n",
+            ),
+            (
+                "[detection_models.rogue_dhcp_server]\n\
+                 allowed_servers_only = true\n\
+                 learning_days = 90\n\
+                 allowed_servers = ['not an IP']\n",
+                "[detection_models.rogue_dhcp_server]\n\
+                 allowed_servers_only = true\n\
+                 learning_days = 90\n\
+                 allowed_servers = ['not an IP']\n\
+                 enabled = true\n\
+                 allowed_relayed_servers = []\n",
+            ),
+        ] {
+            let output = semi(document).unwrap();
+            assert!(output.starts_with(expected), "{output}");
+            assert_complete(&output);
+        }
+        let custom = "[detection_models.arp_dhcp_mismatch]\n\
+         enabled = false\n\
+         learning_days = 1\n\
+         role_ips = ['?']\n\
+         proxy_arp_macs = ['invalid MAC']\n\
+         \n\
+         [detection_models.rogue_dhcp_server]\n\
+         enabled = false\n\
+         learning_days = 90\n\
+         allowed_servers = ['']\n\
+         allowed_relayed_servers = ['sensor|arbitrary']\n\
+         allowed_servers_only = true\n";
+        let output = semi(custom).unwrap();
+        assert!(output.starts_with(custom));
+        assert_complete(&output);
+    }
+
+    #[test]
+    fn arp_dhcp_operator_value_validation() {
+        use DetectionModelsSectionError as E;
+        for section in ["arp_dhcp_mismatch", "rogue_dhcp_server"] {
+            let check = |key: &str, value: &str| {
+                semi(&format!("[detection_models.{section}]\n{key} = {value}\n"))
+            };
+            for value in ["1", "90"] {
+                assert!(check("learning_days", value).is_ok());
+            }
+            for value in ["-1", "0", "91"] {
+                assert!(matches!(
+                    check("learning_days", value),
+                    Err(E::OutOfRange { .. })
+                ));
+            }
+            let list_keys: &[&str] = if section == "arp_dhcp_mismatch" {
+                &["role_ips", "proxy_arp_macs"]
+            } else {
+                &["allowed_servers", "allowed_relayed_servers"]
+            };
+            for key in list_keys {
+                for value in [
+                    "[]",
+                    "['']",
+                    "['not an IP', 'not a MAC', 'sensor|bad entry']",
+                ] {
+                    assert!(check(key, value).is_ok(), "{section}.{key} = {value}");
+                }
+                for value in ["'string'", "1", "{}", "[1]", "['ok', false]", "['ok', 1]"] {
+                    assert_eq!(
+                        check(key, value),
+                        Err(E::TypeMismatch {
+                            section: section.to_owned(),
+                            key: (*key).to_owned(),
+                            expected: OperatorValueType::StringList,
+                        })
+                    );
+                }
+            }
+            for (key, expected) in [
+                ("enabled", OperatorValueType::Bool),
+                ("learning_days", OperatorValueType::Integer),
+            ] {
+                for value in ["'14'", "14.0", "[]", "{}"] {
+                    assert_eq!(
+                        check(key, value),
+                        Err(E::TypeMismatch {
+                            section: section.to_owned(),
+                            key: key.to_owned(),
+                            expected,
+                        })
+                    );
+                }
+            }
+            assert!(check("enabled", "true").is_ok());
+            assert!(check("enabled", "false").is_ok());
+            assert!(matches!(check("enabled", "1"), Err(E::TypeMismatch { .. })));
+            assert!(matches!(
+                check("learning_days", "true"),
+                Err(E::TypeMismatch { .. })
+            ));
+            for key in ["unknown", "allow_list"] {
+                assert_eq!(
+                    check(key, "[]"),
+                    Err(E::UnknownKey {
+                        section: section.to_owned(),
+                        key: key.to_owned()
+                    })
+                );
+            }
+        }
+        for value in ["true", "false"] {
+            assert!(
+                semi(&format!(
+                    "[detection_models.rogue_dhcp_server]\nallowed_servers_only = {value}"
+                ))
+                .is_ok()
+            );
+        }
+        for value in ["1", "'false'", "[]", "{}", "1.0"] {
+            assert!(matches!(
+                semi(&format!(
+                    "[detection_models.rogue_dhcp_server]\nallowed_servers_only = {value}"
+                )),
+                Err(E::TypeMismatch {
+                    expected: OperatorValueType::Bool,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
     fn all_models_names_every_model_in_number_order() {
         for n in 0..=4096_u32 {
             if let Ok(model) = DetectionModel::try_from(n) {
@@ -2128,7 +2438,7 @@ mod tests {
         let output = semi("").unwrap();
         assert_eq!(output, all_sections());
         assert!(output.starts_with("[detection_models.watchlist_match]\nenabled = true\n\n"));
-        assert!(output.ends_with(
+        assert!(output.contains(
             "\n\n[detection_models.unusual_destination_pattern]\nenabled = true\n\n\
              [detection_models.et_signature]\nenabled = true\n\n\
              [detection_models.et_policy_signature]\nenabled = false\n\n\
@@ -2215,6 +2525,13 @@ key = 1
                 section_name(model)
             )
             .unwrap();
+            for spec in properties(model)
+                .operator_values
+                .iter()
+                .filter(|s| s.name != "enabled")
+            {
+                writeln!(document, "{} = {}", spec.name, spec.kind.default_value()).unwrap();
+            }
         }
         document.push_str("[tail]\nx = [1, 2,\n  3]\n# end");
         assert_eq!(semi(&document).unwrap(), document);
@@ -2299,8 +2616,20 @@ rdp_brute_force.enabled = false
             .filter(|m| *m != DetectionModel::PortScan)
             .fold(String::new(), |mut added, m| {
                 let name = section_name(m);
-                let enabled = default_enabled(m);
-                write!(added, ", {name} = {{ enabled = {enabled} }}").unwrap();
+                let values = properties(m)
+                    .operator_values
+                    .iter()
+                    .map(|s| {
+                        let value = if s.name == "enabled" {
+                            Value::from(default_enabled(m))
+                        } else {
+                            s.kind.default_value()
+                        };
+                        format!("{} = {value}", s.name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(added, ", {name} = {{ {values} }}").unwrap();
                 added
             });
         assert_eq!(
@@ -2313,11 +2642,11 @@ rdp_brute_force.enabled = false
 
         let output = semi("detection_models = {}").unwrap();
         assert!(output.starts_with("detection_models = { watchlist_match = { enabled = true }, "));
-        assert!(output.ends_with(
+        assert!(output.contains(
             ", unusual_destination_pattern = { enabled = true }, \
              et_signature = { enabled = true }, \
              et_policy_signature = { enabled = false }, \
-             sigma_signature = { enabled = true } }"
+             sigma_signature = { enabled = true },"
         ));
         assert_complete(&output);
     }
@@ -2892,8 +3221,8 @@ rdp_brute_force.enabled = false
 
     #[test]
     fn signature_rows() {
-        assert_eq!(ALL_MODELS.len(), 24);
-        assert_eq!(ALL_MODELS.last(), Some(&DetectionModel::SigmaSignature));
+        assert_eq!(ALL_MODELS.len(), 26);
+        assert_eq!(ALL_MODELS.get(23), Some(&DetectionModel::SigmaSignature));
         let rows: [SignatureRow; 3] = [
             (
                 21,
@@ -2963,7 +3292,7 @@ rdp_brute_force.enabled = false
                         [detection_models.et_signature]\nenabled = false\n";
         let output = semi(document).unwrap();
         assert!(output.starts_with(document));
-        assert!(output.ends_with("[detection_models.sigma_signature]\nenabled = true\n"));
+        assert!(output.contains("[detection_models.sigma_signature]\nenabled = true\n"));
         assert_complete(&output);
 
         // A section without `enabled` gets the default of its model.
@@ -3088,7 +3417,7 @@ rdp_brute_force.enabled = false
                 DetectionModel::WindowOutlier,
             ]
         );
-        assert_eq!(semi_models().count(), 21);
+        assert_eq!(semi_models().count(), 23);
     }
 
     #[test]
@@ -3098,7 +3427,7 @@ rdp_brute_force.enabled = false
             .lines()
             .filter(|line| line.starts_with('['))
             .collect();
-        assert_eq!(headers.len(), 21);
+        assert_eq!(headers.len(), 23);
         assert!(!output.contains("label_db_match"));
         assert!(!output.contains("far_outlier"));
         let output = semi("detection_models = {}").unwrap();

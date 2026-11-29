@@ -164,12 +164,13 @@ impl StoredDetectionEvent {
     }
 }
 
-/// Returns the `orig_addr` and `resp_addr` of a body that has both fields.
+/// Returns the source and destination addresses of a body with endpoints.
 ///
 /// The match has no wildcard, so a body added to review-protocol must be
 /// placed here.
 pub(super) fn body_endpoints(body: &RawEventBody) -> Option<(IpAddr, IpAddr)> {
     match body {
+        RawEventBody::Arp(b) => Some((b.sender_ip, b.target_ip)),
         RawEventBody::Conn(b) => Some((b.orig_addr, b.resp_addr)),
         RawEventBody::Dns(b) => Some((b.orig_addr, b.resp_addr)),
         RawEventBody::Http(b) => Some((b.orig_addr, b.resp_addr)),
@@ -441,4 +442,20 @@ pub(super) fn is_same_event(value: &[u8], event: &[u8], stamp: &DetectionEventSt
             && stored.stamp.engine_instance == stamp.engine_instance
             && stored.stamp.clustering_model_id == stamp.clustering_model_id
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::body_endpoints;
+    use crate::event::fixture::{arp_body, ip};
+
+    #[test]
+    fn arp_endpoints_are_sender_then_target() {
+        let sender = ip("192.0.2.1");
+        let target = ip("198.51.100.2");
+        assert_eq!(
+            body_endpoints(&arp_body(sender, target)),
+            Some((sender, target))
+        );
+    }
 }
