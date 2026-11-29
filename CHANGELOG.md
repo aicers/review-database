@@ -5,6 +5,12 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.77.0](https://github.com/aicers/review-database/compare/0.76.0...0.77.0) - 2026-11-29
+
+### Added
+
+- [**breaking**] add the ARP/DHCP mismatch and rogue DHCP server models and ARP triage attributes ([#1195](https://github.com/aicers/review-database/pull/1195))
+
 ## [0.76.0](https://github.com/aicers/review-database/compare/0.75.0...0.76.0) - 2026-11-28
 
 ### Other
