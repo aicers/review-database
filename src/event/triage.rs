@@ -9,14 +9,14 @@ use std::{
 
 use anyhow::Context;
 use attrievent::attribute::{
-    AuditdAttr, BootpAttr, ConnAttr, CreateRemoteThreadAttr, DceRpcAttr, DhcpAttr, DnsAttr,
-    DnsQueryAttr, DriverLoadAttr, FileCreateAttr, FileCreateStreamHashAttr, FileCreateTimeAttr,
-    FileDeleteAttr, FileDeleteDetectedAttr, FtpAttr, HttpAttr, IcmpAttr, ImageLoadAttr,
-    JournaldAttr, KerberosAttr, LdapAttr, MalformedDnsAttr, MqttAttr, Netflow5Attr, Netflow9Attr,
-    NetworkConnectAttr, NfsAttr, NtlmAttr, PipeEventAttr, ProcessAccessAttr, ProcessCreateAttr,
-    ProcessTamperAttr, ProcessTerminateAttr, RadiusAttr, RawAccessReadAttr, RawEventAttrKind,
-    RdpAttr, RegistryKeyRenameAttr, RegistryObjectAddDelAttr, RegistryValueSetAttr, SmbAttr,
-    SmtpAttr, SshAttr, TlsAttr, WindowsEventLogAttr,
+    ArpAttr, AuditdAttr, BootpAttr, ConnAttr, CreateRemoteThreadAttr, DceRpcAttr, DhcpAttr,
+    DnsAttr, DnsQueryAttr, DriverLoadAttr, FileCreateAttr, FileCreateStreamHashAttr,
+    FileCreateTimeAttr, FileDeleteAttr, FileDeleteDetectedAttr, FtpAttr, HttpAttr, IcmpAttr,
+    ImageLoadAttr, JournaldAttr, KerberosAttr, LdapAttr, MalformedDnsAttr, MqttAttr, Netflow5Attr,
+    Netflow9Attr, NetworkConnectAttr, NfsAttr, NtlmAttr, PipeEventAttr, ProcessAccessAttr,
+    ProcessCreateAttr, ProcessTamperAttr, ProcessTerminateAttr, RadiusAttr, RawAccessReadAttr,
+    RawEventAttrKind, RdpAttr, RegistryKeyRenameAttr, RegistryObjectAddDelAttr,
+    RegistryValueSetAttr, SmbAttr, SmtpAttr, SshAttr, TlsAttr, WindowsEventLogAttr,
 };
 use bincode::Options;
 use review_protocol::types::{
@@ -294,6 +294,23 @@ macro_rules! network_attr {
 #[allow(clippy::too_many_lines)]
 pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<AttrValue<'_>> {
     let value = match attr {
+        RawEventAttrKind::Arp(attr) => {
+            let RawEventBody::Arp(b) = body else {
+                return None;
+            };
+            match attr {
+                ArpAttr::StartTime => AttrValue::SInt(b.start_time),
+                ArpAttr::Op => AttrValue::UInt(b.op.into()),
+                ArpAttr::SenderMac => AttrValue::VecRaw(&b.sender_mac),
+                ArpAttr::SenderIp => AttrValue::Addr(b.sender_ip),
+                ArpAttr::TargetMac => AttrValue::VecRaw(&b.target_mac),
+                ArpAttr::TargetIp => AttrValue::Addr(b.target_ip),
+                ArpAttr::Vlan => AttrValue::UInt(b.vlan?.into()),
+                ArpAttr::EthSrcMac => AttrValue::VecRaw(b.eth_src_mac.as_ref()?),
+                ArpAttr::EthDstMac => AttrValue::VecRaw(b.eth_dst_mac.as_ref()?),
+                ArpAttr::Gratuitous => AttrValue::Bool(b.gratuitous),
+            }
+        }
         RawEventAttrKind::Conn(attr) => {
             let RawEventBody::Conn(b) = body else {
                 return None;
@@ -1339,8 +1356,8 @@ mod tests {
     use std::{borrow::Cow, fmt::Display, net::IpAddr};
 
     use attrievent::attribute::{
-        AuditdAttr, ConnAttr, CreateRemoteThreadAttr, DhcpAttr, DnsAttr, DriverLoadAttr, HttpAttr,
-        JournaldAttr, Netflow5Attr, Netflow9Attr, NetworkConnectAttr, ProcessAccessAttr,
+        ArpAttr, AuditdAttr, ConnAttr, CreateRemoteThreadAttr, DhcpAttr, DnsAttr, DriverLoadAttr,
+        HttpAttr, JournaldAttr, Netflow5Attr, Netflow9Attr, NetworkConnectAttr, ProcessAccessAttr,
         ProcessCreateAttr, RawAccessReadAttr, RawEventAttrKind, RegistryObjectAddDelAttr, TlsAttr,
         WindowsEventLogAttr,
     };
@@ -1361,8 +1378,8 @@ mod tests {
         event::{
             StoredDetectionEvent,
             fixture::{
-                SENSOR, auditd_body, bytes_field, conn_body, create_remote_thread_body, dns_body,
-                driver_load_body, endpoint_sensor, header_bodies, host, http_body, ip,
+                SENSOR, arp_body, auditd_body, bytes_field, conn_body, create_remote_thread_body,
+                dns_body, driver_load_body, endpoint_sensor, header_bodies, host, http_body, ip,
                 journald_body, kind_of, netflow5_body, netflow9_body, network_connect_body,
                 process_access_body, process_create_body, raw_access_read_body, raw_event_event,
                 registry_object_add_del_body, related, stored, subject_event, text_field, time,
@@ -1666,6 +1683,67 @@ mod tests {
     }
 
     #[test]
+    fn packet_attr_matches_arp_fields_and_skips_absent_optional_fields() {
+        let mut body = arp_body(ip("192.0.2.1"), ip("198.51.100.1"));
+        let comparisons = [
+            (ArpAttr::StartTime, ValueKind::Integer, serialize(&-123_i64)),
+            (ArpAttr::Op, ValueKind::UInteger, serialize(&2_u64)),
+            (
+                ArpAttr::SenderMac,
+                ValueKind::Vector,
+                vec![0, 1, 2, 3, 4, 255],
+            ),
+            (
+                ArpAttr::SenderIp,
+                ValueKind::IpAddr,
+                serialize(&ip("192.0.2.1")),
+            ),
+            (
+                ArpAttr::TargetMac,
+                ValueKind::Vector,
+                vec![6, 7, 8, 9, 10, 254],
+            ),
+            (
+                ArpAttr::TargetIp,
+                ValueKind::IpAddr,
+                serialize(&ip("198.51.100.1")),
+            ),
+            (ArpAttr::Vlan, ValueKind::UInteger, serialize(&42_u64)),
+            (
+                ArpAttr::EthSrcMac,
+                ValueKind::Vector,
+                vec![12, 13, 14, 15, 16, 253],
+            ),
+            (
+                ArpAttr::EthDstMac,
+                ValueKind::Vector,
+                vec![18, 19, 20, 21, 22, 252],
+            ),
+            (ArpAttr::Gratuitous, ValueKind::Bool, serialize(&true)),
+        ];
+        let attrs = comparisons
+            .into_iter()
+            .map(|(name, kind, value)| {
+                let cmp = if kind == ValueKind::Vector {
+                    AttrCmpKind::Contain
+                } else {
+                    AttrCmpKind::Equal
+                };
+                attr(RawEventKind::Arp, name, kind, cmp, value, Some(1.0))
+            })
+            .collect();
+        let policy = policy(1, attrs, Vec::new(), 0.0);
+        assert_score(score_of(&on(body.clone()), policy.clone()), 10.0);
+        let RawEventBody::Arp(arp) = &mut body else {
+            unreachable!()
+        };
+        arp.vlan = None;
+        arp.eth_src_mac = None;
+        arp.eth_dst_mac = None;
+        assert_score(score_of(&on(body), policy), 7.0);
+    }
+
+    #[test]
     fn packet_attr_matches_netflow_bodies() {
         let netflow5 = on(netflow5_body(ip("192.0.2.1"), ip("198.51.100.1")));
         let attrs = vec![
@@ -1931,6 +2009,7 @@ mod tests {
         }
 
         let (orig, resp) = (ip("192.0.2.1"), ip("198.51.100.1"));
+        check::<ArpAttr>(RawEventKind::Arp, &arp_body(orig, resp));
         check::<ConnAttr>(RawEventKind::Conn, &conn_body(orig, resp));
         check::<DnsAttr>(RawEventKind::Dns, &dns_body(orig, resp));
         check::<HttpAttr>(RawEventKind::Http, &http_body(orig, resp));
@@ -1940,6 +2019,65 @@ mod tests {
             RawEventKind::NetworkConnect,
             &network_connect_body(orig, resp),
         );
+    }
+
+    #[test]
+    fn arp_attributes_read_typed_body_fields() {
+        let body = arp_body(ip("192.0.2.1"), ip("198.51.100.1"));
+        check_values(
+            RawEventKind::Arp,
+            &body,
+            &[
+                (ArpAttr::StartTime, "-123"),
+                (ArpAttr::Op, "2"),
+                (ArpAttr::SenderMac, "[0, 1, 2, 3, 4, 255]"),
+                (ArpAttr::SenderIp, "192.0.2.1"),
+                (ArpAttr::TargetMac, "[6, 7, 8, 9, 10, 254]"),
+                (ArpAttr::TargetIp, "198.51.100.1"),
+                (ArpAttr::Vlan, "42"),
+                (ArpAttr::EthSrcMac, "[12, 13, 14, 15, 16, 253]"),
+                (ArpAttr::EthDstMac, "[18, 19, 20, 21, 22, 252]"),
+                (ArpAttr::Gratuitous, "true"),
+            ],
+        );
+        assert_eq!(ArpAttr::iter().count(), 10);
+        for attr in ArpAttr::iter() {
+            let parsed = raw_event_attribute(RawEventKind::Arp, &attr.to_string()).unwrap();
+            let value = attr_value(&body, parsed).unwrap();
+            let correct_type = match attr {
+                ArpAttr::StartTime => matches!(value, AttrValue::SInt(_)),
+                ArpAttr::Op | ArpAttr::Vlan => matches!(value, AttrValue::UInt(_)),
+                ArpAttr::SenderMac
+                | ArpAttr::TargetMac
+                | ArpAttr::EthSrcMac
+                | ArpAttr::EthDstMac => matches!(value, AttrValue::VecRaw(_)),
+                ArpAttr::SenderIp | ArpAttr::TargetIp => matches!(value, AttrValue::Addr(_)),
+                ArpAttr::Gratuitous => matches!(value, AttrValue::Bool(_)),
+            };
+            assert!(correct_type, "{attr}");
+        }
+        assert!(attr_value(&body, RawEventAttrKind::Conn(ConnAttr::SrcAddr)).is_none());
+        let RawEventBody::Arp(mut arp) = body else {
+            unreachable!()
+        };
+        arp.vlan = Some(0);
+        arp.gratuitous = false;
+        let body = RawEventBody::Arp(arp.clone());
+        assert!(matches!(
+            attr_value(&body, RawEventAttrKind::Arp(ArpAttr::Vlan)),
+            Some(AttrValue::UInt(0))
+        ));
+        assert!(matches!(
+            attr_value(&body, RawEventAttrKind::Arp(ArpAttr::Gratuitous)),
+            Some(AttrValue::Bool(false))
+        ));
+        arp.vlan = None;
+        arp.eth_src_mac = None;
+        arp.eth_dst_mac = None;
+        let body = RawEventBody::Arp(arp);
+        for attr in [ArpAttr::Vlan, ArpAttr::EthSrcMac, ArpAttr::EthDstMac] {
+            assert!(attr_value(&body, RawEventAttrKind::Arp(attr)).is_none());
+        }
     }
 
     #[test]
