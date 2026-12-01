@@ -27,7 +27,8 @@ impl ContentionError for anyhow::Error {
         {
             return error.is_contention();
         }
-        self.to_string().starts_with("Resource busy:")
+        self.chain()
+            .any(|cause| cause.to_string().starts_with("Resource busy:"))
     }
 }
 
@@ -177,6 +178,9 @@ mod contention_tests {
         assert!(contention_kind(&ErrorKind::TryAgain));
         assert!(!contention_kind(&ErrorKind::InvalidArgument));
         assert!(is_contention(&anyhow!("Resource busy: conflict")));
+        assert!(is_contention(
+            &anyhow!("Resource busy: conflict").context("committing")
+        ));
         assert!(!is_contention(&anyhow!("other failure")));
         let file = tempfile::NamedTempFile::new().unwrap();
         let Err(error) =
