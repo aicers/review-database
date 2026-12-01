@@ -895,18 +895,13 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// the write without committing.
     fn write<T>(&self, mut attempt: impl FnMut(&Txn<'_>) -> Result<T>) -> Result<T> {
         let db = self.indexed_map.db();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = db.transaction();
             let value = attempt(&txn)?;
-            match txn.commit() {
-                Ok(()) => return Ok(value),
-                Err(e) if e.as_ref().starts_with("Resource busy:") => {}
-                Err(e) => {
-                    return Err(e)
-                        .context("failed to commit time series generation policy changes");
-                }
-            }
-        }
+            txn.commit()
+                .context("failed to commit time series generation policy changes")?;
+            Ok(value)
+        })
     }
 }
 

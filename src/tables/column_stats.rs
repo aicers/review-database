@@ -126,12 +126,14 @@ impl<'d> Table<'d, ColumnStats> {
     }
 
     fn delete_keys_in_transaction(&self, keys: &[Vec<u8>]) -> Result<()> {
-        let txn = self.transaction();
-        for key in keys {
-            self.delete_with_transaction(key, &txn)?;
-        }
-        txn.commit()?;
-        Ok(())
+        crate::util::retry_on_contention(|| {
+            let txn = self.transaction();
+            for key in keys {
+                self.delete_with_transaction(key, &txn)?;
+            }
+            txn.commit()?;
+            Ok(())
+        })
     }
 
     /// Returns the column statistics for the given cluster and time.

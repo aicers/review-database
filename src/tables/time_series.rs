@@ -22,29 +22,32 @@ impl<'d> Table<'d, TimeSeries> {
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
+    #[allow(clippy::needless_pass_by_value)] // Preserve the public API while retries borrow the input.
     pub fn add_time_series(
         &self,
         model_id: u32,
         batch_ts: i64,
         series: Vec<(u32, Vec<Column>)>,
     ) -> Result<()> {
-        let txn = self.map.db.transaction();
-        for (cluster_id, columns) in series {
-            for column in columns {
-                for (value, count) in column.time_counts {
-                    let ts = TimeSeries {
-                        model_id,
-                        cluster_id,
-                        time: batch_ts,
-                        count_index: column.index,
-                        value,
-                        count,
-                    };
-                    self.put_with_transaction(&ts, &txn)?;
+        crate::util::retry_on_contention(|| {
+            let txn = self.map.db.transaction();
+            for (cluster_id, columns) in &series {
+                for column in columns {
+                    for &(value, count) in &column.time_counts {
+                        let ts = TimeSeries {
+                            model_id,
+                            cluster_id: *cluster_id,
+                            time: batch_ts,
+                            count_index: column.index,
+                            value,
+                            count,
+                        };
+                        self.put_with_transaction(&ts, &txn)?;
+                    }
                 }
             }
-        }
-        Ok(txn.commit()?)
+            Ok(txn.commit()?)
+        })
     }
 
     /// Returns the time range of time series for the given model.

@@ -1377,7 +1377,7 @@ mod tests {
         winner.commit().unwrap();
         let conflict = loser.commit().unwrap_err();
         assert!(
-            conflict.as_ref().starts_with("Resource busy:"),
+            crate::util::is_contention(&conflict),
             "expected a commit conflict, got {conflict}"
         );
 

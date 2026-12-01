@@ -487,6 +487,15 @@ pub enum AddressAllocationError {
     Database(#[from] anyhow::Error),
 }
 
+impl crate::util::ContentionError for AddressAllocationError {
+    fn is_contention(&self) -> bool {
+        match self {
+            Self::Database(error) => crate::util::is_contention(error),
+            _ => false,
+        }
+    }
+}
+
 impl From<InstanceAllocationError> for AddressAllocationError {
     fn from(error: InstanceAllocationError) -> Self {
         match error {
@@ -1447,7 +1456,7 @@ impl<'d> Table<'d, OperationAttempt> {
             }
             .into());
         }
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.transaction();
             if let Some(stored) = self.get_for_update(&attempt.idempotency_key, &txn)? {
                 // The key is taken, and nothing is written either way. An
@@ -1465,18 +1474,10 @@ impl<'d> Table<'d, OperationAttempt> {
                 .into());
             }
             self.write_with_transaction(None, attempt, &txn)?;
-            match txn.commit() {
-                Ok(()) => return Ok(as_stored(attempt.clone())),
-                Err(e) => {
-                    // The retry re-reads the key before anything else, so a
-                    // loser that conflicted on a create finds the winner's
-                    // row above rather than composing its write again.
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to store the operation attempt");
-                    }
-                }
-            }
-        }
+            txn.commit()
+                .context("failed to store the operation attempt")?;
+            Ok(as_stored(attempt.clone()))
+        })
     }
 
     /// Stores an attempt already held under its idempotency key, replacing it
@@ -1554,7 +1555,7 @@ impl<'d> Table<'d, OperationAttempt> {
         if attempt.idempotency_key.is_empty() {
             bail!("an operation attempt key must not be empty");
         }
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.transaction();
             // Read under the key's lock, so this is the same reading the
             // write below is composed against: an install the store holds no
@@ -1574,15 +1575,10 @@ impl<'d> Table<'d, OperationAttempt> {
                 );
             }
             self.upsert_with_transaction(attempt, &txn)?;
-            match txn.commit() {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to store the operation attempt");
-                    }
-                }
-            }
-        }
+            txn.commit()
+                .context("failed to store the operation attempt")?;
+            Ok(())
+        })
     }
 
     /// Takes an instance number for the attempt's `(host, target)` pair and
@@ -1792,125 +1788,123 @@ impl<'d> Table<'d, OperationAttempt> {
             .context("the port allocation column families are not registered")?;
         let core_components = Table::<CoreComponent>::open(self.map.db)
             .context("the core component column family is not registered")?;
-        loop {
-            let txn = self.transaction();
-            // The key check every pass begins with, and the first thing the
-            // transaction does. A row under this key is the operator action
-            // already recorded — by a drive that has just committed, or by one
-            // that finished long ago — so it is the answer, and selecting a
-            // number would make one action two instances. The read locks the
-            // key, so a drive committing it after this point cannot slip in
-            // between the check and the write: the commit below fails and the
-            // re-run reads the row.
-            //
-            // It precedes every check below because those decide what may
-            // take a *fresh* number, and a key that already names an attempt
-            // takes none: the row is returned whatever the payload presented
-            // alongside the key now says, which is what makes a re-drive
-            // idempotent rather than a second chance to fail validation.
-            if let Some(stored) = self.get_for_update(&attempt.idempotency_key, &txn)? {
-                return Ok(stored);
-            }
-            if attempt.action != Action::Install {
-                return Err(anyhow!(
+        crate::util::retry_on_contention(|| {
+            loop {
+                let txn = self.transaction();
+                // The key check every pass begins with, and the first thing the
+                // transaction does. A row under this key is the operator action
+                // already recorded — by a drive that has just committed, or by one
+                // that finished long ago — so it is the answer, and selecting a
+                // number would make one action two instances. The read locks the
+                // key, so a drive committing it after this point cannot slip in
+                // between the check and the write: the commit below fails and the
+                // re-run reads the row.
+                //
+                // It precedes every check below because those decide what may
+                // take a *fresh* number, and a key that already names an attempt
+                // takes none: the row is returned whatever the payload presented
+                // alongside the key now says, which is what makes a re-drive
+                // idempotent rather than a second chance to fail validation.
+                if let Some(stored) = self.get_for_update(&attempt.idempotency_key, &txn)? {
+                    return Ok(stored);
+                }
+                if attempt.action != Action::Install {
+                    return Err(anyhow!(
                     "an instance number is taken by the install that creates the instance, and operation attempt {} is a {:?}",
                     attempt.idempotency_key,
                     attempt.action
                 )
                 .into());
-            }
-            if attempt.target.is_empty() {
-                return Err(anyhow!(
-                    "operation attempt {} names no component to take an instance number for",
-                    attempt.idempotency_key
-                )
-                .into());
-            }
-            // A core component is host-fixed infrastructure with no instance
-            // dimension, so it takes no number. Refused from the package-id
-            // alone, before any registry read, because the first install of
-            // one meets a store with no row for it yet — which is exactly when
-            // a number would be handed out that nothing ever asked for.
-            if is_core_component(&attempt.target) {
-                return Err(anyhow!(
+                }
+                if attempt.target.is_empty() {
+                    return Err(anyhow!(
+                        "operation attempt {} names no component to take an instance number for",
+                        attempt.idempotency_key
+                    )
+                    .into());
+                }
+                // A core component is host-fixed infrastructure with no instance
+                // dimension, so it takes no number. Refused from the package-id
+                // alone, before any registry read, because the first install of
+                // one meets a store with no row for it yet — which is exactly when
+                // a number would be handed out that nothing ever asked for.
+                if is_core_component(&attempt.target) {
+                    return Err(anyhow!(
                     "component {} is a core component, and a core component has no instance dimension",
                     attempt.target
                 )
                 .into());
-            }
-            // What the attempt is has been judged; what it was submitted with
-            // is judged here, before the store is touched. The row carries
-            // the digest and template, but not the whole request, so this is
-            // the one place that can tie it to the addresses being taken.
-            check_request(attempt, request, bindings)?;
-            // A component the registry holds is host-fixed infrastructure and
-            // has no instance dimension, so there is no number to take for it
-            // and its second install is refused by that registry's own single
-            // row per pair rather than given one. Read inside the transaction,
-            // and read for update, so a registration committing while this one
-            // is open fails this commit instead of going unseen.
-            if core_components.is_registered(&attempt.target, &attempt.host, &txn)? {
-                return Err(anyhow!(
+                }
+                // What the attempt is has been judged; what it was submitted with
+                // is judged here, before the store is touched. The row carries
+                // the digest and template, but not the whole request, so this is
+                // the one place that can tie it to the addresses being taken.
+                check_request(attempt, request, bindings)?;
+                // A component the registry holds is host-fixed infrastructure and
+                // has no instance dimension, so there is no number to take for it
+                // and its second install is refused by that registry's own single
+                // row per pair rather than given one. Read inside the transaction,
+                // and read for update, so a registration committing while this one
+                // is open fails this commit instead of going unseen.
+                if core_components.is_registered(&attempt.target, &attempt.host, &txn)? {
+                    return Err(anyhow!(
                     "component {} is registered as a core component on host {}, and a core component has no instance dimension",
                     attempt.target,
                     attempt.host
                 )
                 .into());
-            }
-            let instance = allocations.allocate_with_transaction(
-                &attempt.host,
-                &attempt.target,
-                &attempt.idempotency_key,
-                &txn,
-            )?;
-            // The addresses follow the number their owner is keyed on, in the
-            // transaction that took it.
-            if !bindings.is_empty() {
-                ports.allocate_with_transaction(
+                }
+                let instance = allocations.allocate_with_transaction(
                     &attempt.host,
                     &attempt.target,
-                    instance,
                     &attempt.idempotency_key,
-                    bindings,
                     &txn,
                 )?;
-            }
-            let mut allocated = attempt.clone();
-            allocated.instance = Some(instance);
-            if let Err(error) = self.upsert_with_transaction(&allocated, &txn) {
-                // A number this pass has just read as free cannot carry a
-                // live attempt of its own: a live attempt holds the number it
-                // names, so the allocation above would have skipped it. The
-                // one way the single-flight guard refuses a *fresh* number is
-                // a pass that lost the race — a winner committed between this
-                // pass's locking read of the number and the guard's read of
-                // the triple — and this transaction is already doomed to fail
-                // its commit on the very key that winner took. So the number
-                // is looked at again with this transaction rolled back, and a
-                // pass that finds it held by someone else retries exactly as
-                // the commit conflict below would have. Reporting the refusal
-                // instead would answer a lost race with a state the caller
-                // never asked about, on a number it was never given.
-                drop(txn);
-                if allocations
-                    .get(&attempt.host, &attempt.target, instance)?
-                    .is_some_and(|row| row.idempotency_key != attempt.idempotency_key)
-                {
-                    continue;
+                // The addresses follow the number their owner is keyed on, in the
+                // transaction that took it.
+                if !bindings.is_empty() {
+                    ports.allocate_with_transaction(
+                        &attempt.host,
+                        &attempt.target,
+                        instance,
+                        &attempt.idempotency_key,
+                        bindings,
+                        &txn,
+                    )?;
                 }
-                return Err(error.into());
-            }
-            match txn.commit() {
-                Ok(()) => return Ok(as_stored(allocated)),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(anyhow::Error::new(e)
-                            .context("failed to store the operation attempt")
-                            .into());
+                let mut allocated = attempt.clone();
+                allocated.instance = Some(instance);
+                if let Err(error) = self.upsert_with_transaction(&allocated, &txn) {
+                    // A number this pass has just read as free cannot carry a
+                    // live attempt of its own: a live attempt holds the number it
+                    // names, so the allocation above would have skipped it. The
+                    // one way the single-flight guard refuses a *fresh* number is
+                    // a pass that lost the race — a winner committed between this
+                    // pass's locking read of the number and the guard's read of
+                    // the triple — and this transaction is already doomed to fail
+                    // its commit on the very key that winner took. So the number
+                    // is looked at again with this transaction rolled back, and a
+                    // pass that finds it held by someone else retries exactly as
+                    // the commit conflict below would have. Reporting the refusal
+                    // instead would answer a lost race with a state the caller
+                    // never asked about, on a number it was never given.
+                    drop(txn);
+                    if allocations
+                        .get(&attempt.host, &attempt.target, instance)?
+                        .is_some_and(|row| row.idempotency_key != attempt.idempotency_key)
+                    {
+                        continue;
                     }
+                    return Err(error.into());
                 }
+                txn.commit().map_err(|error| {
+                    AddressAllocationError::Database(
+                        anyhow::Error::new(error).context("failed to store the operation attempt"),
+                    )
+                })?;
+                return Ok(as_stored(allocated));
             }
-        }
+        })
     }
 
     /// Stores an attempt within `txn`, releasing what it gives back, exactly
@@ -2044,7 +2038,7 @@ impl<'d> Table<'d, OperationAttempt> {
     /// Returns an error if the latest-pointer column family is not
     /// registered, or if the database operation fails.
     pub fn delete(&self, idempotency_key: &str) -> Result<()> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.transaction();
             let key = idempotency_key.as_bytes();
             let Some(value) = txn
@@ -2082,15 +2076,10 @@ impl<'d> Table<'d, OperationAttempt> {
                 latest.delete_with_transaction(&pointer_key, &txn)?;
             }
             self.map.delete_with_transaction(key, &txn)?;
-            match txn.commit() {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to delete the operation attempt");
-                    }
-                }
-            }
-        }
+            txn.commit()
+                .context("failed to delete the operation attempt")?;
+            Ok(())
+        })
     }
 
     /// Finalizes every non-terminal attempt whose deadline had passed at
@@ -2124,7 +2113,7 @@ impl<'d> Table<'d, OperationAttempt> {
     /// `finalized_at` and the latest-pointer column family is not registered,
     /// or if the database operation fails.
     pub fn sweep_expired(&self, instant: Timestamp) -> Result<usize> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.transaction();
             let mut finalized = 0;
             for expired in self.expired_attempts(instant)? {
@@ -2156,15 +2145,10 @@ impl<'d> Table<'d, OperationAttempt> {
                 self.release_resources(&failed, &txn)?;
                 finalized += 1;
             }
-            match txn.commit() {
-                Ok(()) => return Ok(finalized),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to sweep the expired operation attempts");
-                    }
-                }
-            }
-        }
+            txn.commit()
+                .context("failed to sweep the expired operation attempts")?;
+            Ok(finalized)
+        })
     }
 
     /// Removes the terminal attempts that `bound` no longer keeps, and returns
@@ -2205,7 +2189,7 @@ impl<'d> Table<'d, OperationAttempt> {
     /// the system log collectors column family is not registered, or if the
     /// database operation fails.
     pub fn prune(&self, bound: RetentionBound, instant: Timestamp) -> Result<usize> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.transaction();
             let mut removed = 0;
             let mut removed_keys = HashSet::new();
@@ -2232,15 +2216,10 @@ impl<'d> Table<'d, OperationAttempt> {
             SystemLogCollectorTable::open(self.map.db)
                 .context("the system log collectors column family is not registered")?
                 .drop_install_keys(&txn, &removed_keys)?;
-            match txn.commit() {
-                Ok(()) => return Ok(removed),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to prune the operation attempts");
-                    }
-                }
-            }
-        }
+            txn.commit()
+                .context("failed to prune the operation attempts")?;
+            Ok(removed)
+        })
     }
 
     /// Returns the terminal attempts that neither keep-rule holds on to and

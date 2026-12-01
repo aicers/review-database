@@ -212,7 +212,7 @@ impl Store {
         completed: Option<&str>,
     ) -> Result<Option<RecompletedDocument>> {
         let key = read.unique_key_bytes();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.states.db().transaction();
             let Some(stored) = agents.get_for_update(&txn, &key)? else {
                 return Ok(None);
@@ -229,21 +229,15 @@ impl Store {
             };
             #[cfg(test)]
             self.run_recompletion_hook(&entry.instance)?;
-            match txn.commit() {
-                Ok(()) => return Ok(Some(entry)),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).with_context(|| {
-                            format!(
-                                "failed to store the completed engine document of agent {} on \
+            txn.commit().with_context(|| {
+                format!(
+                    "failed to store the completed engine document of agent {} on \
                                  node {}",
-                                entry.instance.agent_key, entry.instance.node_id
-                            )
-                        });
-                    }
-                }
-            }
-        }
+                    entry.instance.agent_key, entry.instance.node_id
+                )
+            })?;
+            Ok(Some(entry))
+        })
     }
 
     /// Completes the applied document of `stored`, an agent row read for

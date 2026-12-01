@@ -71,10 +71,7 @@ use crate::{
     SentaEndpointInstall, SentaEndpointKeysetDocument, SentaEndpointRecoveryKeyDocument, Store,
     Table,
     event::{EventWrite, UNEXPECTED_ALREADY_STORED},
-    tables::{
-        SentaEndpointTxn as Txn, is_senta_endpoint_conflict as is_conflict,
-        senta_endpoint_keys as keys,
-    },
+    tables::{SentaEndpointTxn as Txn, senta_endpoint_keys as keys},
 };
 
 /// The points of the transaction methods at which the tests' hook runs.
@@ -135,6 +132,15 @@ pub enum EndpointDetectionEventError {
     /// event could not be stored.
     #[error(transparent)]
     Database(#[from] anyhow::Error),
+}
+
+impl crate::util::ContentionError for EndpointDetectionEventError {
+    fn is_contention(&self) -> bool {
+        match self {
+            Self::Database(error) => crate::util::is_contention(error),
+            _ => false,
+        }
+    }
 }
 
 /// A hook the tests run at every [`HookPoint`] of the transaction methods,
@@ -986,7 +992,7 @@ impl Store {
         // Held until the write commits, so that the records commit in the
         // order of their arrival times.
         let mut last = events.lock_arrival();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = db.transaction();
             let Some(endpoint) =
                 endpoints.row_in_transaction(&txn, &keys::endpoint(endpoint_id))?
@@ -1022,19 +1028,14 @@ impl Store {
             #[cfg(test)]
             self.run_senta_endpoint_hook(HookPoint::BeforeCommit(METHOD))
                 .map_err(database_error)?;
-            match txn.commit() {
-                Ok(()) => {
-                    *last = Some(arrival);
-                    return Ok(PutOutcome::Stored(key));
-                }
-                Err(e) if is_conflict(&e) => {}
-                Err(e) => {
-                    return Err(EndpointDetectionEventError::Database(
-                        anyhow::Error::from(e).context(format!("failed to commit {METHOD:?}")),
-                    ));
-                }
-            }
-        }
+            txn.commit().map_err(|e| {
+                EndpointDetectionEventError::Database(
+                    anyhow::Error::from(e).context(format!("failed to commit {METHOD:?}")),
+                )
+            })?;
+            *last = Some(arrival);
+            Ok(PutOutcome::Stored(key))
+        })
     }
 
     /// Returns, within `txn`, the state of the data deletion job of
@@ -1078,21 +1079,18 @@ impl Store {
         mut attempt: impl FnMut(&Txn<'_>) -> Result<T, SentaEndpointError>,
     ) -> Result<T, SentaEndpointError> {
         let db = self.states.db();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = db.transaction();
             let value = attempt(&txn)?;
             #[cfg(test)]
             self.run_senta_endpoint_hook(HookPoint::BeforeCommit(method))?;
-            match txn.commit() {
-                Ok(()) => return Ok(value),
-                Err(e) if is_conflict(&e) => {}
-                Err(e) => {
-                    return Err(anyhow::Error::from(e)
-                        .context(format!("failed to commit {method:?}"))
-                        .into());
-                }
-            }
-        }
+            txn.commit().map_err(|e| {
+                SentaEndpointError::Database(
+                    anyhow::Error::from(e).context(format!("failed to commit {method:?}")),
+                )
+            })?;
+            Ok(value)
+        })
     }
 }
 

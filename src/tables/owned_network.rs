@@ -483,23 +483,16 @@ impl<'d> OwnedNetworkTable<'d> {
             updated_at: Timestamp::now(),
         };
         let value = super::serialize(&set).context("failed to serialize customer networks")?;
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
             let outcome = self.replace_in(&txn, customer_id, revision, &value)?;
             if let ReplaceOutcome::Stale { .. } = outcome {
                 return Ok(outcome);
             }
-            match txn.commit() {
-                Ok(()) => return Ok(outcome),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).with_context(|| {
-                            format!("failed to replace networks of customer {customer_id}")
-                        });
-                    }
-                }
-            }
-        }
+            txn.commit()
+                .with_context(|| format!("failed to replace networks of customer {customer_id}"))?;
+            Ok(outcome)
+        })
     }
 
     /// Reads the row of `customer_id` for update within `txn` and, unless its
@@ -538,7 +531,7 @@ impl<'d> OwnedNetworkTable<'d> {
     /// Returns an error if the database operation fails.
     pub fn remove(&self, customer_id: u32) -> Result<bool> {
         let key = customer_id.to_be_bytes();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
             let existed = txn
                 .get_for_update_cf(self.map.cf, key, EXCLUSIVE)
@@ -549,17 +542,10 @@ impl<'d> OwnedNetworkTable<'d> {
             }
             txn.delete_cf(self.map.cf, key)
                 .with_context(|| format!("failed to remove networks of customer {customer_id}"))?;
-            match txn.commit() {
-                Ok(()) => return Ok(true),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).with_context(|| {
-                            format!("failed to remove networks of customer {customer_id}")
-                        });
-                    }
-                }
-            }
-        }
+            txn.commit()
+                .with_context(|| format!("failed to remove networks of customer {customer_id}"))?;
+            Ok(true)
+        })
     }
 
     /// Returns an iterator over every row, in ascending customer ID order.
@@ -845,7 +831,7 @@ mod tests {
 
         table.replace(1, 2, Vec::new()).unwrap();
         let conflict = txn.commit().unwrap_err();
-        assert!(conflict.as_ref().starts_with("Resource busy:"));
+        assert!(crate::util::is_contention(&conflict));
         assert_eq!(table.get(1).unwrap().unwrap().revision, 2);
     }
 

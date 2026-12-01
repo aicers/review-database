@@ -350,10 +350,13 @@ impl From<rocksdb::Error> for SentaEndpointError {
     }
 }
 
-/// Returns whether `error`, from a commit, is a write conflict, after which
-/// the whole transaction runs again.
-pub(crate) fn is_conflict(error: &rocksdb::Error) -> bool {
-    error.kind() == rocksdb::ErrorKind::Busy
+impl crate::util::ContentionError for SentaEndpointError {
+    fn is_contention(&self) -> bool {
+        match self {
+            Self::Database(error) => crate::util::is_contention(error),
+            _ => false,
+        }
+    }
 }
 
 /// A record of one of the Clumit Endpoint tables.
@@ -1039,7 +1042,7 @@ impl<'d, R: Row> Table<'d, R> {
     /// Deletes every row whose key starts with `prefix`, and returns how many
     /// were deleted.
     fn delete_prefix(&self, prefix: &[u8]) -> Result<usize> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
             let mut opts = rocksdb::ReadOptions::default();
             opts.set_iterate_range(rocksdb::PrefixRange(prefix));
@@ -1054,14 +1057,10 @@ impl<'d, R: Row> Table<'d, R> {
                     .with_context(|| format!("failed to delete {}", R::NAME))?;
                 deleted += 1;
             }
-            match txn.commit() {
-                Ok(()) => return Ok(deleted),
-                Err(e) if is_conflict(&e) => {}
-                Err(e) => {
-                    return Err(e).with_context(|| format!("failed to delete {} rows", R::NAME));
-                }
-            }
-        }
+            txn.commit()
+                .with_context(|| format!("failed to delete {} rows", R::NAME))?;
+            Ok(deleted)
+        })
     }
 
     /// Reads the row under `key` for update, applies `change` to it and writes
@@ -1075,23 +1074,20 @@ impl<'d, R: Row> Table<'d, R> {
         absent: impl Fn() -> SentaEndpointError,
         mut change: impl FnMut(&mut R) -> Result<(), SentaEndpointError>,
     ) -> Result<R, SentaEndpointError> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
             let Some(mut row) = self.row_for_update(&txn, key)? else {
                 return Err(absent());
             };
             change(&mut row)?;
             self.write_row(&txn, &row)?;
-            match txn.commit() {
-                Ok(()) => return Ok(row),
-                Err(e) if is_conflict(&e) => {}
-                Err(e) => {
-                    return Err(anyhow::Error::from(e)
-                        .context(format!("failed to update {}", R::NAME))
-                        .into());
-                }
-            }
-        }
+            txn.commit().map_err(|e| {
+                SentaEndpointError::Database(
+                    anyhow::Error::from(e).context(format!("failed to update {}", R::NAME)),
+                )
+            })?;
+            Ok(row)
+        })
     }
 }
 
@@ -1161,7 +1157,7 @@ impl Table<'_, SentaEndpointInstall> {
         first_recovery_key_version: u64,
     ) -> Result<bool, SentaEndpointError> {
         let key = keys::install(install_id);
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
             if let Some(stored) = self.row_for_update(&txn, &key)? {
                 if stored.first_recovery_key == first_recovery_key
@@ -1183,18 +1179,13 @@ impl Table<'_, SentaEndpointInstall> {
                     current_recovery_key_version: first_recovery_key_version,
                 },
             )?;
-            match txn.commit() {
-                Ok(()) => return Ok(true),
-                Err(e) if is_conflict(&e) => {}
-                Err(e) => {
-                    return Err(anyhow::Error::from(e)
-                        .context(format!(
-                            "failed to register senta endpoint install {install_id:?}"
-                        ))
-                        .into());
-                }
-            }
-        }
+            txn.commit().map_err(|e| {
+                SentaEndpointError::Database(anyhow::Error::from(e).context(format!(
+                    "failed to register senta endpoint install {install_id:?}"
+                )))
+            })?;
+            Ok(true)
+        })
     }
 
     /// Deletes the row of `install_id`, if any.
@@ -1397,25 +1388,20 @@ impl Table<'_, SentaEndpointEnrollmentAttempt> {
             });
         }
         let key = attempt.key();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
             if self.exists_for_update(&txn, &key)? {
                 return Ok(false);
             }
             self.write_row(&txn, attempt)?;
-            match txn.commit() {
-                Ok(()) => return Ok(true),
-                Err(e) if is_conflict(&e) => {}
-                Err(e) => {
-                    return Err(anyhow::Error::from(e)
-                        .context(format!(
-                            "failed to insert senta endpoint enrollment attempt {}",
-                            attempt.attempt_id
-                        ))
-                        .into());
-                }
-            }
-        }
+            txn.commit().map_err(|e| {
+                SentaEndpointError::Database(anyhow::Error::from(e).context(format!(
+                    "failed to insert senta endpoint enrollment attempt {}",
+                    attempt.attempt_id
+                )))
+            })?;
+            Ok(true)
+        })
     }
 
     /// Sets the result of an existing attempt to pending or denied, and
