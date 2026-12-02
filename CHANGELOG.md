@@ -5,6 +5,16 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.78.0](https://github.com/aicers/review-database/compare/0.77.0...0.78.0) - 2026-12-02
+
+### Added
+
+- [**breaking**] read triage attributes of Sysmon 4/16/255, AMSI and ETW events ([#1205](https://github.com/aicers/review-database/pull/1205))
+
+### Other
+
+- update shared instruction blocks to 0.6.6 ([#1198](https://github.com/aicers/review-database/pull/1198))
+
 ## [0.77.0](https://github.com/aicers/review-database/compare/0.76.0...0.77.0) - 2026-11-29
 
 ### Added
