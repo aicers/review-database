@@ -337,6 +337,7 @@ fn header_bodies_have_no_endpoint_address() {
     let header_addrs = [HEADER_IPS[0], HEADER_IPS[1], HEADER_DEFAULT_ROUTE];
     for body in header_bodies() {
         let kind = kind_of(&body);
+        assert!(super::record::body_endpoints(&body).is_none(), "{kind:?}");
         let record = stored_with(
             raw_event_event(time(), &endpoint_sensor(), body),
             &[
@@ -369,8 +370,41 @@ fn header_bodies_have_no_endpoint_address() {
             "{kind:?}"
         );
         assert_eq!(pairs(&record), HashMap::new(), "{kind:?}");
+        let mut counts = HashMap::new();
+        record.count_ip_address(&mut counts, &empty()).unwrap();
+        assert!(counts.is_empty(), "{kind:?}");
+        record
+            .count_originator_ip_address(&mut counts, &empty())
+            .unwrap();
+        assert!(counts.is_empty(), "{kind:?}");
+        record
+            .count_responder_ip_address(&mut counts, &empty())
+            .unwrap();
+        assert!(counts.is_empty(), "{kind:?}");
         // The record is still selected when no address condition is set.
         assert!(selects(&record, &empty()), "{kind:?}");
+    }
+}
+
+#[test]
+fn header_bodies_are_stored_and_read_back_unchanged() {
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let events: Vec<_> = header_bodies()
+        .into_iter()
+        .map(|body| raw_event_event(time(), &endpoint_sensor(), body))
+        .collect();
+    let keys: Vec<_> = events
+        .iter()
+        .map(|event| db.put(event, &stamp()).unwrap())
+        .collect();
+    let read: HashMap<_, _> = db.iter_forward().map(Result::unwrap).collect();
+    assert_eq!(read.len(), events.len());
+    for (event, key) in events.iter().zip(keys) {
+        let record = read.get(&key).unwrap();
+        assert_eq!(record.event(), event, "{:?}", event.raw_event_kind);
+        assert_eq!(record.stamp(), &stamp());
+        assert_eq!(record.country_codes().count(), 0);
     }
 }
 

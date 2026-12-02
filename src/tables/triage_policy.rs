@@ -325,6 +325,11 @@ mod test {
             (RawEventKind::WindowsEventLog, 80),
             (RawEventKind::Journald, 81),
             (RawEventKind::Auditd, 82),
+            (RawEventKind::SysmonServiceStateChange, 34),
+            (RawEventKind::SysmonConfigChange, 46),
+            (RawEventKind::SysmonError, 285),
+            (RawEventKind::Amsi, 84),
+            (RawEventKind::Etw, 85),
         ] {
             let attr = PacketAttr {
                 raw_event_kind: kind,
