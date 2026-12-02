@@ -7,16 +7,16 @@ use std::{
     net::IpAddr,
 };
 
-use anyhow::Context;
 use attrievent::attribute::{
-    ArpAttr, AuditdAttr, BootpAttr, ConnAttr, CreateRemoteThreadAttr, DceRpcAttr, DhcpAttr,
-    DnsAttr, DnsQueryAttr, DriverLoadAttr, FileCreateAttr, FileCreateStreamHashAttr,
-    FileCreateTimeAttr, FileDeleteAttr, FileDeleteDetectedAttr, FtpAttr, HttpAttr, IcmpAttr,
-    ImageLoadAttr, JournaldAttr, KerberosAttr, LdapAttr, MalformedDnsAttr, MqttAttr, Netflow5Attr,
-    Netflow9Attr, NetworkConnectAttr, NfsAttr, NtlmAttr, PipeEventAttr, ProcessAccessAttr,
-    ProcessCreateAttr, ProcessTamperAttr, ProcessTerminateAttr, RadiusAttr, RawAccessReadAttr,
-    RawEventAttrKind, RdpAttr, RegistryKeyRenameAttr, RegistryObjectAddDelAttr,
-    RegistryValueSetAttr, SmbAttr, SmtpAttr, SshAttr, TlsAttr, WindowsEventLogAttr,
+    AmsiAttr, ArpAttr, AuditdAttr, BootpAttr, ConnAttr, CreateRemoteThreadAttr, DceRpcAttr,
+    DhcpAttr, DnsAttr, DnsQueryAttr, DriverLoadAttr, EtwAttr, FileCreateAttr,
+    FileCreateStreamHashAttr, FileCreateTimeAttr, FileDeleteAttr, FileDeleteDetectedAttr, FtpAttr,
+    HttpAttr, IcmpAttr, ImageLoadAttr, JournaldAttr, KerberosAttr, LdapAttr, MalformedDnsAttr,
+    MqttAttr, Netflow5Attr, Netflow9Attr, NetworkConnectAttr, NfsAttr, NtlmAttr, PipeEventAttr,
+    ProcessAccessAttr, ProcessCreateAttr, ProcessTamperAttr, ProcessTerminateAttr, RadiusAttr,
+    RawAccessReadAttr, RawEventAttrKind, RdpAttr, RegistryKeyRenameAttr, RegistryObjectAddDelAttr,
+    RegistryValueSetAttr, SmbAttr, SmtpAttr, SshAttr, SysmonConfigChangeAttr, SysmonErrorAttr,
+    SysmonServiceStateChangeAttr, TlsAttr, WindowsEventLogAttr,
 };
 use bincode::Options;
 use review_protocol::types::{
@@ -116,13 +116,8 @@ impl StoredDetectionEvent {
     }
 }
 
-/// Resolves an attribute across attrievent's independently pinned protocol version.
+/// Resolves the display name of an attribute for a raw event kind.
 fn raw_event_attribute(kind: RawEventKind, name: &str) -> anyhow::Result<RawEventAttrKind> {
-    // Both protocol releases use the explicit Giganto kind numbers. A checked
-    // conversion keeps this boundary independent of their Rust enum types.
-    let kind = u32::from(kind)
-        .try_into()
-        .with_context(|| format!("resolving attribute {name:?} of raw event kind {kind:?}"))?;
     RawEventAttrKind::from_kind_and_attr_name(&kind, name)
 }
 
@@ -194,7 +189,7 @@ fn widened<T: Copy + Into<u64>>(values: &[T]) -> Cow<'static, [u64]> {
 pub(super) enum ListElement<'a> {
     /// An element of `WindowsEventLog.event_data`.
     EventData(&'a EventData),
-    /// An element of `Journald.fields`, or a field of an [`AuditRecord`].
+    /// An element of `Journald.fields`, `Etw.properties`, or an [`AuditRecord`] field.
     LogField(&'a LogField),
     /// An element of `Auditd.records`.
     AuditRecord(&'a AuditRecord),
@@ -283,10 +278,10 @@ macro_rules! network_attr {
 /// Returns `None` when `attr` belongs to another kind than `body`, for
 /// the list attributes that read no value from an empty list, and for an
 /// optional scalar field that is `None`. A list field of an endpoint log
-/// body (`WindowsEventLog.event_data`, `Journald.fields`, `Auditd.records`)
-/// reads as one string per element, built by [`list_element_string`], and
-/// as an empty list when it is `None`. No attribute reads a body's host
-/// header.
+/// body (`WindowsEventLog.event_data`, `Journald.fields`, `Etw.properties`,
+/// `Auditd.records`) reads as one string per element, built by
+/// [`list_element_string`], and as an empty list when it is empty or `None`.
+/// No attribute reads a body's host header.
 ///
 /// Every kind and every attribute has its own arm, with no wildcard, so
 /// that an attribute added to attrievent fails to compile here until it is
@@ -1149,6 +1144,90 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 JournaldAttr::Fields => list_strings(b.fields.as_deref(), ListElement::LogField),
             }
         }
+        RawEventAttrKind::SysmonServiceStateChange(attr) => {
+            let RawEventBody::SysmonServiceStateChange(b) = body else {
+                return None;
+            };
+            match attr {
+                SysmonServiceStateChangeAttr::AgentName => AttrValue::String(&b.agent_name),
+                SysmonServiceStateChangeAttr::AgentId => AttrValue::String(&b.agent_id),
+                SysmonServiceStateChangeAttr::State => AttrValue::String(&b.state),
+                SysmonServiceStateChangeAttr::Version => AttrValue::String(&b.version),
+                SysmonServiceStateChangeAttr::SchemaVersion => AttrValue::String(&b.schema_version),
+            }
+        }
+        RawEventAttrKind::SysmonConfigChange(attr) => {
+            let RawEventBody::SysmonConfigChange(b) = body else {
+                return None;
+            };
+            match attr {
+                SysmonConfigChangeAttr::AgentName => AttrValue::String(&b.agent_name),
+                SysmonConfigChangeAttr::AgentId => AttrValue::String(&b.agent_id),
+                SysmonConfigChangeAttr::Configuration => AttrValue::String(&b.configuration),
+                SysmonConfigChangeAttr::ConfigurationFileHash => {
+                    AttrValue::String(&b.configuration_file_hash)
+                }
+            }
+        }
+        RawEventAttrKind::SysmonError(attr) => {
+            let RawEventBody::SysmonError(b) = body else {
+                return None;
+            };
+            match attr {
+                SysmonErrorAttr::AgentName => AttrValue::String(&b.agent_name),
+                SysmonErrorAttr::AgentId => AttrValue::String(&b.agent_id),
+                SysmonErrorAttr::Id => AttrValue::String(&b.id),
+                SysmonErrorAttr::Description => AttrValue::String(&b.description),
+            }
+        }
+        RawEventAttrKind::Amsi(attr) => {
+            let RawEventBody::Amsi(b) = body else {
+                return None;
+            };
+            match attr {
+                AmsiAttr::AppName => AttrValue::String(&b.app_name),
+                AmsiAttr::AppFamily => AttrValue::String(&b.app_family),
+                AmsiAttr::ContentName => AttrValue::String(b.content_name.as_deref()?),
+                AmsiAttr::Session => AttrValue::UInt(b.session?),
+                AmsiAttr::ProcessId => AttrValue::UInt(b.process_id?.into()),
+                AmsiAttr::ProcessStartTime => AttrValue::SInt(b.process_start_time?),
+                AmsiAttr::ProcessImage => AttrValue::String(b.process_image.as_deref()?),
+                AmsiAttr::UserSid => AttrValue::String(b.user_sid.as_deref()?),
+                AmsiAttr::ContentState => AttrValue::String(&b.content_state),
+                AmsiAttr::ContentText => AttrValue::String(b.content_text.as_deref()?),
+                AmsiAttr::ContentBytes => AttrValue::VecString(Cow::Owned(vec![
+                    data_encoding::HEXLOWER.encode(b.content_bytes.as_deref()?),
+                ])),
+                AmsiAttr::OriginalSize => AttrValue::UInt(b.original_size),
+                AmsiAttr::Truncated => AttrValue::Bool(b.truncated),
+                AmsiAttr::ContentSha256 => AttrValue::String(&b.content_sha256),
+                AmsiAttr::StoredSha256 => AttrValue::String(b.stored_sha256.as_deref()?),
+                AmsiAttr::SuppressedCount => AttrValue::UInt(b.suppressed_count?),
+                AmsiAttr::ProviderDropped => AttrValue::UInt(b.provider_dropped),
+            }
+        }
+        RawEventAttrKind::Etw(attr) => {
+            let RawEventBody::Etw(b) = body else {
+                return None;
+            };
+            match attr {
+                EtwAttr::Provider => AttrValue::String(&b.provider),
+                EtwAttr::ProviderGuid => {
+                    AttrValue::VecString(Cow::Owned(vec![b.provider_guid.to_string()]))
+                }
+                EtwAttr::EventId => AttrValue::UInt(b.event_id.into()),
+                EtwAttr::Version => AttrValue::UInt(b.version.into()),
+                EtwAttr::Level => AttrValue::UInt(b.level.into()),
+                EtwAttr::Opcode => AttrValue::UInt(b.opcode.into()),
+                EtwAttr::Task => AttrValue::UInt(b.task.into()),
+                EtwAttr::Keywords => AttrValue::UInt(b.keywords),
+                EtwAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+                EtwAttr::ThreadId => AttrValue::UInt(b.thread_id.into()),
+                EtwAttr::ProcessStartTime => AttrValue::SInt(b.process_start_time?),
+                EtwAttr::ProcessImage => AttrValue::String(b.process_image.as_deref()?),
+                EtwAttr::Properties => list_strings(Some(&b.properties), ListElement::LogField),
+            }
+        }
         RawEventAttrKind::Auditd(attr) => {
             let RawEventBody::Auditd(b) = body else {
                 return None;
@@ -1356,10 +1435,11 @@ mod tests {
     use std::{borrow::Cow, fmt::Display, net::IpAddr};
 
     use attrievent::attribute::{
-        ArpAttr, AuditdAttr, ConnAttr, CreateRemoteThreadAttr, DhcpAttr, DnsAttr, DriverLoadAttr,
-        HttpAttr, JournaldAttr, Netflow5Attr, Netflow9Attr, NetworkConnectAttr, ProcessAccessAttr,
-        ProcessCreateAttr, RawAccessReadAttr, RawEventAttrKind, RegistryObjectAddDelAttr, TlsAttr,
-        WindowsEventLogAttr,
+        AmsiAttr, ArpAttr, AuditdAttr, ConnAttr, CreateRemoteThreadAttr, DhcpAttr, DnsAttr,
+        DriverLoadAttr, EtwAttr, HttpAttr, JournaldAttr, Netflow5Attr, Netflow9Attr,
+        NetworkConnectAttr, ProcessAccessAttr, ProcessCreateAttr, RawAccessReadAttr,
+        RawEventAttrKind, RegistryObjectAddDelAttr, SysmonConfigChangeAttr, SysmonErrorAttr,
+        SysmonServiceStateChangeAttr, TlsAttr, WindowsEventLogAttr,
     };
     use bincode::Options;
     use review_protocol::types::{
@@ -1378,12 +1458,13 @@ mod tests {
         event::{
             StoredDetectionEvent,
             fixture::{
-                SENSOR, arp_body, auditd_body, bytes_field, conn_body, create_remote_thread_body,
-                dns_body, driver_load_body, endpoint_sensor, header_bodies, host, http_body, ip,
-                journald_body, kind_of, netflow5_body, netflow9_body, network_connect_body,
-                process_access_body, process_create_body, raw_access_read_body, raw_event_event,
-                registry_object_add_del_body, related, stored, subject_event, text_field, time,
-                windows_event_log_body,
+                SENSOR, amsi_body, arp_body, auditd_body, bytes_field, conn_body,
+                create_remote_thread_body, dns_body, driver_load_body, endpoint_sensor, etw_body,
+                header_bodies, host, http_body, ip, journald_body, kind_of, netflow5_body,
+                netflow9_body, network_connect_body, process_access_body, process_create_body,
+                raw_access_read_body, raw_event_event, registry_object_add_del_body, related,
+                stored, subject_event, sysmon_config_change_body, sysmon_error_body,
+                sysmon_service_state_change_body, text_field, time, windows_event_log_body,
             },
         },
     };
@@ -2514,10 +2595,291 @@ mod tests {
         );
     }
 
+    /// Checks display-name lookup, complete enum coverage, value and type.
+    fn check_typed_values<'a, A>(
+        kind: RawEventKind,
+        body: &'a RawEventBody,
+        expected: &[(A, AttrValue<'a>)],
+    ) where
+        A: IntoEnumIterator + Display + PartialEq,
+    {
+        assert_eq!(A::iter().count(), expected.len(), "{kind:?}");
+        for attribute in A::iter() {
+            let name = attribute.to_string();
+            let (_, want) = expected.iter().find(|(a, _)| *a == attribute).unwrap();
+            let parsed = raw_event_attribute(kind, &name).unwrap();
+            let value = attr_value(body, parsed).unwrap();
+            let equal = match (&value, want) {
+                (AttrValue::String(a), AttrValue::String(b)) => a == b,
+                (AttrValue::UInt(a), AttrValue::UInt(b)) => a == b,
+                (AttrValue::SInt(a), AttrValue::SInt(b)) => a == b,
+                (AttrValue::Bool(a), AttrValue::Bool(b)) => a == b,
+                (AttrValue::VecString(a), AttrValue::VecString(b)) => a == b,
+                _ => false,
+            };
+            assert!(equal, "{kind:?} {name}: {}", text(value));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sysmon_amsi_etw_attributes_read_their_fields_and_types() {
+        use AmsiAttr as A;
+        use AttrValue::{Bool, SInt, String as Str, UInt, VecString};
+        use EtwAttr as E;
+        use SysmonConfigChangeAttr as C;
+        use SysmonErrorAttr as Error;
+        use SysmonServiceStateChangeAttr as S;
+        check_typed_values(
+            RawEventKind::SysmonServiceStateChange,
+            &RawEventBody::SysmonServiceStateChange(sysmon_service_state_change_body()),
+            &[
+                (S::AgentName, Str("service-agent")),
+                (S::AgentId, Str("service-agent-id")),
+                (S::State, Str("Started")),
+                (S::Version, Str("15.15")),
+                (S::SchemaVersion, Str("4.90")),
+            ],
+        );
+        check_typed_values(
+            RawEventKind::SysmonConfigChange,
+            &RawEventBody::SysmonConfigChange(sysmon_config_change_body()),
+            &[
+                (C::AgentName, Str("config-agent")),
+                (C::AgentId, Str("config-agent-id")),
+                (C::Configuration, Str("C:\\sysmon.xml")),
+                (C::ConfigurationFileHash, Str("SHA256=abcdef")),
+            ],
+        );
+        check_typed_values(
+            RawEventKind::SysmonError,
+            &RawEventBody::SysmonError(sysmon_error_body()),
+            &[
+                (Error::AgentName, Str("error-agent")),
+                (Error::AgentId, Str("error-agent-id")),
+                (Error::Id, Str("255")),
+                (Error::Description, Str("error description\n\tdetail")),
+            ],
+        );
+        check_typed_values(
+            RawEventKind::Amsi,
+            &RawEventBody::Amsi(amsi_body()),
+            &[
+                (A::AppName, Str("PowerShell")),
+                (A::AppFamily, Str("script")),
+                (A::ContentName, Str("script.ps1")),
+                (A::Session, UInt(u64::MAX)),
+                (A::ProcessId, UInt(u64::from(u32::MAX))),
+                (A::ProcessStartTime, SInt(-123)),
+                (A::ProcessImage, Str("C:\\powershell.exe")),
+                (A::UserSid, Str("S-1-5-18")),
+                (A::ContentState, Str("captured")),
+                (A::ContentText, Str("Write-Host 'hello'\n\t")),
+                (
+                    A::ContentBytes,
+                    VecString(Cow::Owned(vec!["007fab".to_string()])),
+                ),
+                (A::OriginalSize, UInt(u64::MAX - 1)),
+                (A::Truncated, Bool(true)),
+                (A::ContentSha256, Str("content-hash")),
+                (A::StoredSha256, Str("stored-hash")),
+                (A::SuppressedCount, UInt(u64::MAX - 2)),
+                (A::ProviderDropped, UInt(u64::MAX - 3)),
+            ],
+        );
+        check_typed_values(
+            RawEventKind::Etw,
+            &RawEventBody::Etw(etw_body()),
+            &[
+                (E::Provider, Str("Microsoft-Windows-Synthetic")),
+                (
+                    E::ProviderGuid,
+                    VecString(Cow::Owned(vec![
+                        "11223344-5566-7788-99aa-bbccddeeff00".to_string(),
+                    ])),
+                ),
+                (E::EventId, UInt(u64::from(u16::MAX))),
+                (E::Version, UInt(u64::from(u8::MAX))),
+                (E::Level, UInt(4)),
+                (E::Opcode, UInt(2)),
+                (E::Task, UInt(1234)),
+                (E::Keywords, UInt(u64::MAX)),
+                (E::ProcessId, UInt(u64::from(u32::MAX))),
+                (E::ThreadId, UInt(u64::from(u32::MAX - 1))),
+                (E::ProcessStartTime, SInt(-456)),
+                (E::ProcessImage, Str("C:\\provider.exe")),
+                (
+                    E::Properties,
+                    VecString(Cow::Owned(vec![
+                        "Message=line 1\n\tline 2".to_string(),
+                        "Bytes=007fab".to_string(),
+                        "Empty=".to_string(),
+                        "EmptyBytes=".to_string(),
+                        "=unnamed".to_string(),
+                    ])),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn computed_strings_match_conditions_and_preserve_empty_values() {
+        let mut amsi = amsi_body();
+        for (bytes, expected) in [(vec![0x00, 0x7f, 0xab], "007fab"), (vec![], "")] {
+            amsi.content_bytes = Some(bytes);
+            let body = RawEventBody::Amsi(amsi.clone());
+            let value = attr_value(&body, RawEventAttrKind::Amsi(AmsiAttr::ContentBytes)).unwrap();
+            let AttrValue::VecString(values) = &value else {
+                panic!("hex string expected")
+            };
+            assert_eq!(values.as_ref(), &[expected]);
+            let condition = string_attr(
+                RawEventKind::Amsi,
+                AmsiAttr::ContentBytes,
+                AttrCmpKind::Contain,
+                expected,
+                1.0,
+            );
+            assert!(is_attr_matched(value, &condition));
+            assert_score(
+                score_of(
+                    &on_endpoint(body),
+                    policy(1, vec![condition], Vec::new(), 0.0),
+                ),
+                1.0,
+            );
+            let body = RawEventBody::Amsi(amsi.clone());
+            for cmp in [AttrCmpKind::Contain, AttrCmpKind::NotContain] {
+                let condition =
+                    string_attr(RawEventKind::Amsi, AmsiAttr::ContentBytes, cmp, "ff", 1.0);
+                assert_score(
+                    score_of(
+                        &on_endpoint(body.clone()),
+                        policy(1, vec![condition], Vec::new(), 0.0),
+                    ),
+                    if cmp == AttrCmpKind::NotContain {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                );
+            }
+        }
+        let body = RawEventBody::Etw(etw_body());
+        let condition = string_attr(
+            RawEventKind::Etw,
+            EtwAttr::ProviderGuid,
+            AttrCmpKind::Contain,
+            "11223344-5566-7788-99aa-bbccddeeff00",
+            1.0,
+        );
+        assert!(is_attr_matched(
+            attr_value(&body, RawEventAttrKind::Etw(EtwAttr::ProviderGuid)).unwrap(),
+            &condition
+        ));
+        let properties = string_attr(
+            RawEventKind::Etw,
+            EtwAttr::Properties,
+            AttrCmpKind::Contain,
+            "Bytes=007fab",
+            1.0,
+        );
+        assert_score(
+            score_of(
+                &on_endpoint(body),
+                policy(1, vec![condition, properties], Vec::new(), 0.0),
+            ),
+            2.0,
+        );
+        let mut etw = etw_body();
+        etw.properties.clear();
+        let body = RawEventBody::Etw(etw);
+        let value = attr_value(&body, RawEventAttrKind::Etw(EtwAttr::Properties)).unwrap();
+        assert!(matches!(value, AttrValue::VecString(values) if values.is_empty()));
+    }
+
+    #[test]
+    fn absent_amsi_etw_fields_read_nothing_and_match_no_condition() {
+        use AmsiAttr as A;
+        use EtwAttr as E;
+        let mut amsi = amsi_body();
+        amsi.content_name = None;
+        amsi.session = None;
+        amsi.process_id = None;
+        amsi.process_start_time = None;
+        amsi.process_image = None;
+        amsi.user_sid = None;
+        amsi.content_text = None;
+        amsi.content_bytes = None;
+        amsi.stored_sha256 = None;
+        amsi.suppressed_count = None;
+        let mut etw = etw_body();
+        etw.process_start_time = None;
+        etw.process_image = None;
+        let amsi_attrs = [
+            (A::ContentName.to_string(), ValueKind::String),
+            (A::Session.to_string(), ValueKind::UInteger),
+            (A::ProcessId.to_string(), ValueKind::UInteger),
+            (A::ProcessStartTime.to_string(), ValueKind::Integer),
+            (A::ProcessImage.to_string(), ValueKind::String),
+            (A::UserSid.to_string(), ValueKind::String),
+            (A::ContentText.to_string(), ValueKind::String),
+            (A::ContentBytes.to_string(), ValueKind::String),
+            (A::StoredSha256.to_string(), ValueKind::String),
+            (A::SuppressedCount.to_string(), ValueKind::UInteger),
+        ];
+        let etw_attrs = [
+            (E::ProcessStartTime.to_string(), ValueKind::Integer),
+            (E::ProcessImage.to_string(), ValueKind::String),
+        ];
+        for (body, attributes) in [
+            (RawEventBody::Amsi(amsi), amsi_attrs.as_slice()),
+            (RawEventBody::Etw(etw), etw_attrs.as_slice()),
+        ] {
+            let kind = kind_of(&body);
+            for (name, _) in attributes {
+                assert!(
+                    attr_value(&body, raw_event_attribute(kind, name).unwrap()).is_none(),
+                    "{kind:?} {name}"
+                );
+            }
+            let record = on_endpoint(body);
+            for (name, value_kind) in attributes {
+                let value = match value_kind {
+                    ValueKind::String => serialize(&""),
+                    ValueKind::Integer => serialize(&0_i64),
+                    ValueKind::UInteger => serialize(&0_u64),
+                    _ => unreachable!("only string and integer fields are optional here"),
+                };
+                let comparisons = if *value_kind == ValueKind::String {
+                    [AttrCmpKind::Contain, AttrCmpKind::NotContain]
+                } else {
+                    [AttrCmpKind::Equal, AttrCmpKind::NotEqual]
+                };
+                for cmp in comparisons {
+                    let condition = attr(kind, name, *value_kind, cmp, value.clone(), Some(1.0));
+                    assert_score(
+                        score_of(&record, policy(1, vec![condition], Vec::new(), 0.0)),
+                        0.0,
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn endpoint_attributes_read_nothing_from_a_body_of_another_kind() {
         fn check<A: IntoEnumIterator + Display>(kind: RawEventKind) {
-            for body in header_bodies() {
+            let mut bodies = header_bodies();
+            bodies.extend([
+                conn_body(ip("192.0.2.1"), ip("198.51.100.1")),
+                http_body(ip("192.0.2.1"), ip("198.51.100.1")),
+                dns_body(ip("192.0.2.1"), ip("198.51.100.1")),
+                arp_body(ip("192.0.2.1"), ip("198.51.100.1")),
+                netflow5_body(ip("192.0.2.1"), ip("198.51.100.1")),
+                netflow9_body(ip("192.0.2.1"), ip("198.51.100.1")),
+            ]);
+            for body in bodies {
                 if kind_of(&body) == kind {
                     continue;
                 }
@@ -2528,15 +2890,62 @@ mod tests {
                 }
             }
         }
-        check::<ProcessCreateAttr>(RawEventKind::ProcessCreate);
-        check::<DriverLoadAttr>(RawEventKind::DriverLoad);
-        check::<CreateRemoteThreadAttr>(RawEventKind::CreateRemoteThread);
-        check::<RawAccessReadAttr>(RawEventKind::RawAccessRead);
-        check::<ProcessAccessAttr>(RawEventKind::ProcessAccess);
-        check::<RegistryObjectAddDelAttr>(RawEventKind::RegistryObjectAddDel);
-        check::<WindowsEventLogAttr>(RawEventKind::WindowsEventLog);
-        check::<JournaldAttr>(RawEventKind::Journald);
-        check::<AuditdAttr>(RawEventKind::Auditd);
+        check::<attrievent::attribute::ConnAttr>(RawEventKind::Conn);
+        check::<attrievent::attribute::DnsAttr>(RawEventKind::Dns);
+        check::<attrievent::attribute::HttpAttr>(RawEventKind::Http);
+        check::<attrievent::attribute::RdpAttr>(RawEventKind::Rdp);
+        check::<attrievent::attribute::SmtpAttr>(RawEventKind::Smtp);
+        check::<attrievent::attribute::NtlmAttr>(RawEventKind::Ntlm);
+        check::<attrievent::attribute::KerberosAttr>(RawEventKind::Kerberos);
+        check::<attrievent::attribute::SshAttr>(RawEventKind::Ssh);
+        check::<attrievent::attribute::DceRpcAttr>(RawEventKind::DceRpc);
+        check::<attrievent::attribute::FtpAttr>(RawEventKind::Ftp);
+        check::<attrievent::attribute::MqttAttr>(RawEventKind::Mqtt);
+        check::<attrievent::attribute::LdapAttr>(RawEventKind::Ldap);
+        check::<attrievent::attribute::TlsAttr>(RawEventKind::Tls);
+        check::<attrievent::attribute::SmbAttr>(RawEventKind::Smb);
+        check::<attrievent::attribute::NfsAttr>(RawEventKind::Nfs);
+        check::<attrievent::attribute::BootpAttr>(RawEventKind::Bootp);
+        check::<attrievent::attribute::DhcpAttr>(RawEventKind::Dhcp);
+        check::<attrievent::attribute::RadiusAttr>(RawEventKind::Radius);
+        check::<attrievent::attribute::MalformedDnsAttr>(RawEventKind::MalformedDns);
+        check::<attrievent::attribute::IcmpAttr>(RawEventKind::Icmp);
+        check::<attrievent::attribute::ProcessCreateAttr>(RawEventKind::ProcessCreate);
+        check::<attrievent::attribute::FileCreateTimeAttr>(RawEventKind::FileCreateTime);
+        check::<attrievent::attribute::NetworkConnectAttr>(RawEventKind::NetworkConnect);
+        check::<attrievent::attribute::ProcessTerminateAttr>(RawEventKind::ProcessTerminate);
+        check::<attrievent::attribute::DriverLoadAttr>(RawEventKind::DriverLoad);
+        check::<attrievent::attribute::ImageLoadAttr>(RawEventKind::ImageLoad);
+        check::<attrievent::attribute::CreateRemoteThreadAttr>(RawEventKind::CreateRemoteThread);
+        check::<attrievent::attribute::RawAccessReadAttr>(RawEventKind::RawAccessRead);
+        check::<attrievent::attribute::ProcessAccessAttr>(RawEventKind::ProcessAccess);
+        check::<attrievent::attribute::FileCreateAttr>(RawEventKind::FileCreate);
+        check::<attrievent::attribute::RegistryObjectAddDelAttr>(
+            RawEventKind::RegistryObjectAddDel,
+        );
+        check::<attrievent::attribute::RegistryValueSetAttr>(RawEventKind::RegistryValueSet);
+        check::<attrievent::attribute::RegistryKeyRenameAttr>(RawEventKind::RegistryKeyRename);
+        check::<attrievent::attribute::FileCreateStreamHashAttr>(
+            RawEventKind::FileCreateStreamHash,
+        );
+        check::<attrievent::attribute::PipeEventAttr>(RawEventKind::PipeEvent);
+        check::<attrievent::attribute::DnsQueryAttr>(RawEventKind::DnsQuery);
+        check::<attrievent::attribute::FileDeleteAttr>(RawEventKind::FileDelete);
+        check::<attrievent::attribute::ProcessTamperAttr>(RawEventKind::ProcessTamper);
+        check::<attrievent::attribute::FileDeleteDetectedAttr>(RawEventKind::FileDeleteDetected);
+        check::<attrievent::attribute::SysmonServiceStateChangeAttr>(
+            RawEventKind::SysmonServiceStateChange,
+        );
+        check::<attrievent::attribute::SysmonConfigChangeAttr>(RawEventKind::SysmonConfigChange);
+        check::<attrievent::attribute::SysmonErrorAttr>(RawEventKind::SysmonError);
+        check::<attrievent::attribute::AmsiAttr>(RawEventKind::Amsi);
+        check::<attrievent::attribute::EtwAttr>(RawEventKind::Etw);
+        check::<attrievent::attribute::Netflow5Attr>(RawEventKind::Netflow5);
+        check::<attrievent::attribute::Netflow9Attr>(RawEventKind::Netflow9);
+        check::<attrievent::attribute::WindowsEventLogAttr>(RawEventKind::WindowsEventLog);
+        check::<attrievent::attribute::JournaldAttr>(RawEventKind::Journald);
+        check::<attrievent::attribute::AuditdAttr>(RawEventKind::Auditd);
+        check::<attrievent::attribute::ArpAttr>(RawEventKind::Arp);
     }
 
     #[test]

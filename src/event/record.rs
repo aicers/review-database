@@ -214,6 +214,11 @@ pub(super) fn body_endpoints(body: &RawEventBody) -> Option<(IpAddr, IpAddr)> {
         | RawEventBody::RegistryObjectAddDel(_)
         | RawEventBody::WindowsEventLog(_)
         | RawEventBody::Journald(_)
+        | RawEventBody::SysmonServiceStateChange(_)
+        | RawEventBody::SysmonConfigChange(_)
+        | RawEventBody::SysmonError(_)
+        | RawEventBody::Amsi(_)
+        | RawEventBody::Etw(_)
         | RawEventBody::Auditd(_) => None,
     }
 }
