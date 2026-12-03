@@ -159,8 +159,9 @@ pub use self::senta_endpoint::{
     SentaEndpointGigantoEntry, SentaEndpointGigantoEntryTable, SentaEndpointGigantoLastReceived,
     SentaEndpointGigantoLastReceivedKey, SentaEndpointGigantoLastReceivedTable,
     SentaEndpointGigantoLoss, SentaEndpointGigantoLossKey, SentaEndpointGigantoLossTable,
-    SentaEndpointGigantoNode, SentaEndpointStatusReport, SentaEndpointStatusReportTable,
-    SentaEndpointUnenrollRequest, SentaEndpointUnenrollRequestTable,
+    SentaEndpointGigantoNode, SentaEndpointIpHistory, SentaEndpointIpHistoryTable,
+    SentaEndpointStatusReport, SentaEndpointStatusReportTable, SentaEndpointUnenrollRequest,
+    SentaEndpointUnenrollRequestTable,
 };
 pub use self::system_log_collector::{
     SystemInstallRecord, SystemLogCollector, SystemLogCollectorRefusal, SystemLogCollectorTable,
@@ -369,6 +370,8 @@ pub(super) const SENTA_ACTIVE_LIST: &str = "senta active list";
 pub(super) const SENTA_DOCUMENT_RESULTS: &str = "senta document results";
 /// The `DuplicateKey` events of each endpoint.
 pub(super) const SENTA_ENDPOINT_EVENTS: &str = "senta endpoint events";
+/// The IP address periods observed for each customer and endpoint.
+pub(super) const SENTA_ENDPOINT_IP_HISTORY: &str = "senta endpoint ip history";
 /// The state of the endpoint entry of each Giganto node.
 pub(super) const SENTA_GIGANTO_ENTRIES: &str = "senta giganto entries";
 /// When each Giganto node last received data from each endpoint.
@@ -422,7 +425,7 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 120] = [
+pub(crate) const MAP_NAMES: [&str; 121] = [
     AGENTS,
     BATCH_INFO,
     CATEGORY,
@@ -466,6 +469,7 @@ pub(crate) const MAP_NAMES: [&str; 120] = [
     SENTA_ACTIVE_LIST,
     SENTA_DOCUMENT_RESULTS,
     SENTA_ENDPOINT_EVENTS,
+    SENTA_ENDPOINT_IP_HISTORY,
     SENTA_GIGANTO_ENTRIES,
     SENTA_GIGANTO_LAST_RECEIVED,
     SENTA_GIGANTO_LOSSES,
@@ -864,6 +868,11 @@ impl StateDb {
     pub(crate) fn senta_endpoint_status_reports(&self) -> SentaEndpointStatusReportTable<'_> {
         SentaEndpointStatusReportTable::open(self.db())
             .expect("StateDb::open creates the senta status reports family")
+    }
+
+    pub(crate) fn senta_endpoint_ip_history(&self) -> SentaEndpointIpHistoryTable<'_> {
+        SentaEndpointIpHistoryTable::open(self.db())
+            .expect("StateDb::open creates the senta endpoint ip history family")
     }
 
     pub(crate) fn senta_endpoint_events(&self) -> SentaEndpointEventTable<'_> {
