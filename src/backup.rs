@@ -648,11 +648,11 @@ mod tests {
         DEFAULT_STATES, DetectionEventStamp, ModelInstance, Store,
         migration::DATABASE_FORMAT_VERSION,
         tables::{
-            CONFIG_REVISIONS, ENGINE_EXCLUSION_COUNTS, MAP_NAMES, SENTA_ENDPOINTS,
-            SIGNATURE_PUSH_REVISION, SIGNATURE_RULE_OVERRIDES, SIGNATURE_RULE_SETS,
-            SIGNATURE_SOURCE_ARCHIVES, SIGNATURE_SOURCE_VERSIONS, SIGNATURE_SOURCES,
-            SIGNATURE_STATUS, SIGNATURE_TRUNCATION_DAILY, TIME_SERIES_GENERATION_POLICY,
-            open_rocksdb_backup_engine,
+            CONFIG_REVISIONS, ENGINE_EXCLUSION_COUNTS, MAP_NAMES, SENTA_ENDPOINT_IP_HISTORY,
+            SENTA_ENDPOINTS, SIGNATURE_PUSH_REVISION, SIGNATURE_RULE_OVERRIDES,
+            SIGNATURE_RULE_SETS, SIGNATURE_SOURCE_ARCHIVES, SIGNATURE_SOURCE_VERSIONS,
+            SIGNATURE_SOURCES, SIGNATURE_STATUS, SIGNATURE_TRUNCATION_DAILY,
+            TIME_SERIES_GENERATION_POLICY, open_rocksdb_backup_engine,
         },
     };
 
@@ -1354,6 +1354,7 @@ mod tests {
                                       \"senta endpoint customers\", \
                                       \"senta endpoint enrollment attempts\", \
                                       \"senta endpoint events\", \"senta endpoint installs\", \
+                                      \"senta endpoint ip history\", \
                                       \"senta endpoint keyset documents\", \
                                       \"senta endpoint recovery key documents\", \
                                       \"senta endpoints\", \"senta giganto entries\", \
@@ -1665,6 +1666,54 @@ mod tests {
         assert!(!families.iter().any(|name| name == RETIRED_POLICY_AREA));
     }
 
+    /// An existing 0.63 store without IP history opens with the new family
+    /// empty, preserving the other families and version marker.
+    #[test]
+    fn opening_an_existing_store_creates_empty_ip_history() {
+        let _permit = acquire_db_permit();
+        let data_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = open_current_store(data_dir.path(), backup_dir.path());
+        put_event(&store);
+        drop(store);
+        let version = std::fs::read(data_dir.path().join("VERSION")).unwrap();
+        {
+            let mut db = rocksdb::DB::open_cf(
+                &rocksdb::Options::default(),
+                data_dir.path().join(DEFAULT_STATES),
+                MAP_NAMES,
+            )
+            .unwrap();
+            db.drop_cf(SENTA_ENDPOINT_IP_HISTORY).unwrap();
+        }
+        let store = open_current_store(data_dir.path(), backup_dir.path());
+        assert_eq!(live_event_count(&store), 1);
+        assert_eq!(
+            store
+                .read()
+                .unwrap()
+                .senta_endpoint_ip_history_map()
+                .iter()
+                .count(),
+            0
+        );
+        assert_eq!(
+            std::fs::read(data_dir.path().join("VERSION")).unwrap(),
+            version
+        );
+        assert_eq!(DATABASE_FORMAT_VERSION, "0.63.0");
+        let families = rocksdb::DB::list_cf(
+            &rocksdb::Options::default(),
+            data_dir.path().join(DEFAULT_STATES),
+        )
+        .unwrap();
+        assert!(
+            families
+                .iter()
+                .any(|name| name == SENTA_ENDPOINT_IP_HISTORY)
+        );
+    }
+
     /// A store marked with the current format that still has
     /// [`RETIRED_POLICY_AREA`] is not in the current format, and fails to
     /// open; nothing migrates it.
@@ -1739,6 +1788,7 @@ mod tests {
             CONFIG_REVISIONS,
             ENGINE_EXCLUSION_COUNTS,
             SENTA_ENDPOINTS,
+            SENTA_ENDPOINT_IP_HISTORY,
             SIGNATURE_SOURCES,
             last,
         ] {
@@ -1783,12 +1833,12 @@ mod tests {
 
     /// A backup holding exactly the column families of the `0.72.0` release,
     /// the current ones without the signature and active query families, is
-    /// refused by id and as the latest, naming exactly those fifteen as
+    /// refused by id and as the latest, naming the missing families as
     /// missing, and nothing is restored.
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 120);
+        assert_eq!(MAP_NAMES.len(), 121);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -1800,13 +1850,14 @@ mod tests {
                 !SIGNATURE_FAMILIES.contains(name)
                     && !ACTIVE_QUERY_FAMILIES.contains(name)
                     && *name != "training filter reports"
+                    && *name != SENTA_ENDPOINT_IP_HISTORY
             })
             .collect();
         assert_eq!(families.len(), 105);
         let mut missing: Vec<&str> = SIGNATURE_FAMILIES
             .into_iter()
             .chain(ACTIVE_QUERY_FAMILIES)
-            .chain(["training filter reports"])
+            .chain(["training filter reports", SENTA_ENDPOINT_IP_HISTORY])
             .collect();
         missing.sort_unstable();
         let missing = missing
@@ -1852,12 +1903,12 @@ mod tests {
         );
     }
 
-    /// A 0.73.0 backup lacks the six active query families and training reports and is refused
+    /// A 0.73.0 backup lacks active query, training report and IP history families and is refused
     /// by id and as the latest, without restoring anything.
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 120);
+        assert_eq!(MAP_NAMES.len(), 121);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -1866,13 +1917,15 @@ mod tests {
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                !ACTIVE_QUERY_FAMILIES.contains(name) && *name != "training filter reports"
+                !ACTIVE_QUERY_FAMILIES.contains(name)
+                    && *name != "training filter reports"
+                    && *name != SENTA_ENDPOINT_IP_HISTORY
             })
             .collect();
         assert_eq!(families.len(), 113);
         let mut missing: Vec<&str> = ACTIVE_QUERY_FAMILIES
             .into_iter()
-            .chain(["training filter reports"])
+            .chain(["training filter reports", SENTA_ENDPOINT_IP_HISTORY])
             .collect();
         missing.sort_unstable();
         let missing = missing
@@ -1918,18 +1971,18 @@ mod tests {
         );
     }
 
-    /// A 0.74.0 backup lacks exactly the training filter report family and is refused
+    /// A 0.74.0 backup lacks the training filter report and IP history families and is refused
     /// by id and as the latest, without restoring anything.
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 120);
+        assert_eq!(MAP_NAMES.len(), 121);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
-            .filter(|name| *name != "training filter reports")
+            .filter(|name| *name != "training filter reports" && *name != SENTA_ENDPOINT_IP_HISTORY)
             .collect();
         assert_eq!(families.len(), 119);
-        let missing = "\"training filter reports\"";
+        let missing = "\"senta endpoint ip history\", \"training filter reports\"";
 
         let data_dir = tempfile::tempdir().unwrap();
         let backup_dir = tempfile::tempdir().unwrap();
@@ -2125,11 +2178,25 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         let backup_dir = tempfile::tempdir().unwrap();
         let store = open_current_store(data_dir.path(), backup_dir.path());
+        let ip = std::net::Ipv4Addr::LOCALHOST.into();
+        let endpoint_id = uuid::Uuid::from_bytes([42; 16]);
+        store
+            .read()
+            .unwrap()
+            .senta_endpoint_ip_history_map()
+            .record(1, endpoint_id, &[ip], 0)
+            .unwrap();
         put_event(&store);
         create(&store, true, 3).unwrap();
         put_event(&store);
         create(&store, true, 3).unwrap();
         put_event(&store);
+        store
+            .read()
+            .unwrap()
+            .senta_endpoint_ip_history_map()
+            .delete_customer(1)
+            .unwrap();
         let private_before = [1, 2].map(|id| dir_entries(&private_dir(backup_dir.path(), id)));
 
         store
@@ -2138,6 +2205,15 @@ mod tests {
             .restore_from_backup(1)
             .unwrap();
         assert_eq!(live_event_count(&store), 1);
+        assert_eq!(
+            store
+                .read()
+                .unwrap()
+                .senta_endpoint_ip_history_map()
+                .endpoints_by_ip(1, ip, 0)
+                .unwrap(),
+            [endpoint_id]
+        );
 
         store
             .write()
