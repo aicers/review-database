@@ -723,6 +723,17 @@ mod tests {
         "utf8",
     ];
 
+    /// The `http` columns after `state` in Giganto 0.39.0 (giganto-client
+    /// 0.33.0), which `http_url` v1 does not read.
+    const HTTP_REQUEST_HEADER_COLUMNS: [&str; 6] = [
+        "request_header_names",
+        "accept",
+        "connection",
+        "accept_encoding",
+        "accept_language",
+        "pragma",
+    ];
+
     fn table_value<'a>(table: &'a [FixedValue], key: &str) -> &'a DefinitionValue {
         let found: Vec<_> = table.iter().filter(|f| f.key == key).collect();
         assert_eq!(found.len(), 1, "{key} is not in the table exactly once");
@@ -1214,12 +1225,15 @@ mod tests {
         let mut keys_sorted = keys.clone();
         keys_sorted.sort_unstable();
         assert_eq!(keys_sorted, expected_keys);
-        assert_eq!(snapshot["giganto"], "0.38.0");
-        assert_eq!(snapshot["gigantoClient"], "0.31.0");
+        assert_eq!(snapshot["giganto"], "0.39.0");
+        assert_eq!(snapshot["gigantoClient"], "0.33.0");
         let kinds: BTreeMap<String, Vec<String>> =
             serde_json::from_value(snapshot["kinds"].clone()).unwrap();
         assert_eq!(kinds.keys().collect::<Vec<_>>(), ["http", "process_create"]);
-        assert_eq!(kinds["http"], HTTP_URL_COLUMNS);
+        assert_eq!(
+            kinds["http"],
+            [HTTP_URL_COLUMNS.as_slice(), &HTTP_REQUEST_HEADER_COLUMNS].concat()
+        );
 
         for t in clustering_model_types() {
             let Some(DefinitionValue::String(kind)) = t.fixed_value("raw_event_kind") else {
@@ -1228,7 +1242,18 @@ mod tests {
             let columns = kinds
                 .get(*kind)
                 .unwrap_or_else(|| panic!("the snapshot has no {kind}"));
-            assert_eq!(&column_names(t), columns, "{}", t.id);
+            // `http_url` v1 reads the columns before the request header
+            // columns Giganto 0.39.0 appends to `http`.
+            let trailing: &[&str] = if t.raw_event_kind == RawEventKind::Http {
+                &HTTP_REQUEST_HEADER_COLUMNS
+            } else {
+                &[]
+            };
+            let names = column_names(t);
+            assert_eq!(names.len() + trailing.len(), columns.len(), "{}", t.id);
+            let (read, rest) = columns.split_at(names.len());
+            assert_eq!(names, read, "{}", t.id);
+            assert_eq!(trailing, rest, "{}", t.id);
         }
     }
 
