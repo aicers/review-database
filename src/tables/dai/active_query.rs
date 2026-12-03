@@ -330,27 +330,15 @@ impl Dai<'_> {
         &self,
         mut attempt: impl FnMut(&Txn<'_>) -> Result<T>,
     ) -> Result<T> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let mut options = OptimisticTransactionOptions::default();
             options.set_snapshot(true);
             let txn = self.db.transaction_opt(&WriteOptions::default(), &options);
-            let value = match attempt(&txn) {
-                Ok(value) => value,
-                Err(error)
-                    if error
-                        .downcast_ref::<rocksdb::Error>()
-                        .is_some_and(active_query_conflict) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            match txn.commit() {
-                Ok(()) => return Ok(value),
-                Err(e) if active_query_conflict(&e) => {}
-                Err(e) => return Err(e).context("committing active query transaction"),
-            }
-        }
+            let value = attempt(&txn)?;
+            txn.commit()
+                .context("committing active query transaction")?;
+            Ok(value)
+        })
     }
 
     fn active_query_get<T: DeserializeOwned>(
@@ -845,13 +833,6 @@ impl Dai<'_> {
         }
         Ok(())
     }
-}
-
-fn active_query_conflict(error: &rocksdb::Error) -> bool {
-    matches!(
-        error.kind(),
-        rocksdb::ErrorKind::Busy | rocksdb::ErrorKind::TryAgain
-    )
 }
 
 fn check_revision(expected: u64, stored: u64) -> Result<()> {

@@ -180,7 +180,7 @@ impl<'d, R: Row> Rows<'d, R> {
     fn insert(&self, row: &R) -> Result<bool> {
         let key = row.key();
         let value = row.value()?;
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
             if txn
                 .get_for_update_cf(self.map.cf, &key, EXCLUSIVE)
@@ -191,14 +191,10 @@ impl<'d, R: Row> Rows<'d, R> {
             }
             txn.put_cf(self.map.cf, &key, &value)
                 .with_context(|| format!("failed to write {}", R::TABLE))?;
-            match txn.commit() {
-                Ok(()) => return Ok(true),
-                // A concurrent write of the key committed first; the next
-                // round finds it.
-                Err(e) if e.kind() == rocksdb::ErrorKind::Busy => {}
-                Err(e) => return Err(e).with_context(|| format!("failed to write {}", R::TABLE)),
-            }
-        }
+            txn.commit()
+                .with_context(|| format!("failed to write {}", R::TABLE))?;
+            Ok(true)
+        })
     }
 
     /// Deletes the row stored under `key`, if any.

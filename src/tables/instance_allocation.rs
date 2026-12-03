@@ -1117,7 +1117,7 @@ mod tests {
             .unwrap();
         let conflict = txn.commit().unwrap_err();
         assert!(
-            conflict.as_ref().starts_with("Resource busy:"),
+            crate::util::is_contention(&conflict),
             "expected a commit conflict, got {conflict}"
         );
         assert_eq!(held(&table), Vec::<u32>::new());
@@ -1252,7 +1252,7 @@ mod tests {
         winner.commit().unwrap();
         let conflict = loser.commit().unwrap_err();
         assert!(
-            conflict.as_ref().starts_with("Resource busy:"),
+            crate::util::is_contention(&conflict),
             "expected a commit conflict, got {conflict}"
         );
 
@@ -1297,7 +1297,7 @@ mod tests {
         winner.commit().unwrap();
         let conflict = loser.commit().unwrap_err();
         assert!(
-            conflict.as_ref().starts_with("Resource busy:"),
+            crate::util::is_contention(&conflict),
             "expected a commit conflict, got {conflict}"
         );
 
@@ -1721,7 +1721,7 @@ mod tests {
         attempts.upsert_with_transaction(&allocated, &txn).unwrap();
         let conflict = txn.commit().unwrap_err();
         assert!(
-            conflict.as_ref().starts_with("Resource busy:"),
+            crate::util::is_contention(&conflict),
             "expected a commit conflict, got {conflict}"
         );
         assert_eq!(table.allocated(HOST, "successor-core").unwrap(), Vec::new());

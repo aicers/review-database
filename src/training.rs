@@ -890,7 +890,7 @@ impl Store {
         let files = self.lock_model_files();
         let definitions = self.states.training_definitions();
         let runs = self.states.model_runs();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.model_transaction();
             let run = self.active_run_of_caller(&txn, run_id, caller)?;
             if model.name != run.model {
@@ -970,15 +970,16 @@ impl Store {
             )?;
             #[cfg(test)]
             self.run_model_files_hook(crate::model_lifecycle::ModelFilesPoint::BeforeCommit)?;
-            if txn.commit_or_retry()? {
+            txn.commit()?;
+            {
                 #[cfg(test)]
                 self.run_model_files_hook(crate::model_lifecycle::ModelFilesPoint::AfterCommit)?;
-                return Ok(CompletedRun {
+                Ok(CompletedRun {
                     model: self.finish_model_replace(&files, &pending),
                     recompleted,
-                });
+                })
             }
-        }
+        })
     }
 
     /// Completes again within `txn`, as [`Store::complete_run`] describes,
@@ -1173,17 +1174,14 @@ impl Store {
         mut attempt: impl FnMut(&Txn<'_>) -> Result<T>,
     ) -> Result<T> {
         let db = self.states.db();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = db.transaction();
             let value = attempt(&txn)?;
             #[cfg(test)]
             self.run_training_hook()?;
-            match txn.commit() {
-                Ok(()) => return Ok(value),
-                Err(e) if e.as_ref().starts_with("Resource busy:") => {}
-                Err(e) => return Err(e).context("failed to commit training changes"),
-            }
-        }
+            txn.commit().context("failed to commit training changes")?;
+            Ok(value)
+        })
     }
 
     /// Returns the definition `name`, read for update within `txn`, refusing

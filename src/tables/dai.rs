@@ -951,22 +951,14 @@ impl<'d> Dai<'d> {
     /// with its value, commits it, retrying from the start on a commit
     /// conflict. With `false`, or a refusal, nothing is committed.
     fn write_if<T>(&self, mut attempt: impl FnMut(&Txn<'_>) -> Result<(T, bool)>) -> Result<T> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();
             let (value, commit) = attempt(&txn)?;
-            if !commit {
-                return Ok(value);
+            if commit {
+                txn.commit().context("failed to commit DAI changes")?;
             }
-            match txn.commit() {
-                Ok(()) => return Ok(value),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        rocksdb::ErrorKind::Busy | rocksdb::ErrorKind::TryAgain
-                    ) => {}
-                Err(e) => return Err(e).context("failed to commit DAI changes"),
-            }
-        }
+            Ok(value)
+        })
     }
 
     /// Runs `read` in a transaction that is never committed.

@@ -694,7 +694,7 @@ mod tests {
             .unwrap();
         let error = txn.commit().unwrap_err();
         assert!(
-            error.as_ref().starts_with("Resource busy:"),
+            crate::util::is_contention(&error),
             "a retryable conflict, not {error}"
         );
         assert_eq!(table.load_model_by_name("gamma").unwrap(), completed);

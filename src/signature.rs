@@ -499,15 +499,6 @@ fn u64_of(bytes: &[u8]) -> Result<u64> {
     ))
 }
 
-/// Returns whether a commit failed because a concurrent write conflicted
-/// with it, so that the operation is to be run again.
-fn is_retryable(error: &rocksdb::Error) -> bool {
-    matches!(
-        error.kind(),
-        rocksdb::ErrorKind::Busy | rocksdb::ErrorKind::TryAgain
-    )
-}
-
 impl<'d> Families<'d> {
     fn open(db: &'d OptimisticTransactionDB) -> Self {
         let cf = |name| {
@@ -532,15 +523,12 @@ impl<'d> Families<'d> {
     /// while the commit conflicts with a concurrent write. An error `body`
     /// returns ends the operation with nothing written.
     fn run<T>(&self, what: &str, mut body: impl FnMut(&Txn<'d>) -> Result<T>) -> Result<T> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = Txn::begin(self.db);
             let value = body(&txn)?;
-            match txn.commit() {
-                Ok(()) => return Ok(value),
-                Err(e) if is_retryable(&e) => {}
-                Err(e) => return Err(e).with_context(|| format!("failed to {what}")),
-            }
-        }
+            txn.commit().with_context(|| format!("failed to {what}"))?;
+            Ok(value)
+        })
     }
 
     fn source_for_update(&self, txn: &Txn<'d>, source: SignatureSource) -> Result<SourceRow> {

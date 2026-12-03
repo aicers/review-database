@@ -1,7 +1,14 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use rocksdb::IteratorMode;
 
 use crate::EXCLUSIVE;
+
+#[cfg(test)]
+type InsertHook = Box<dyn FnOnce(&rocksdb::OptimisticTransactionDB, &rocksdb::ColumnFamily)>;
+#[cfg(test)]
+thread_local! {
+    static INSERT_HOOK: std::cell::RefCell<Option<InsertHook>> = const { std::cell::RefCell::new(None) };
+}
 
 #[derive(Clone)]
 pub struct Map<'a> {
@@ -20,9 +27,10 @@ impl<'a> Map<'a> {
     ///
     /// Returns an error if the key does not exist or the database operation fails.
     pub fn delete(&self, key: &[u8]) -> Result<(), anyhow::Error> {
-        self.db
-            .delete_cf(self.cf, key)
-            .map_err(|e| anyhow!("database error: {e}"))
+        self.db.delete_cf(self.cf, key).map_err(|e| {
+            let message = format!("database error: {e}");
+            anyhow::Error::new(e).context(message)
+        })
     }
 
     /// Deletes a key-value pair with the given key within a transaction.
@@ -35,8 +43,10 @@ impl<'a> Map<'a> {
         key: &[u8],
         txn: &rocksdb::Transaction<rocksdb::OptimisticTransactionDB>,
     ) -> Result<()> {
-        txn.delete_cf(self.cf, key)
-            .map_err(|e| anyhow!("database error: {e}"))
+        txn.delete_cf(self.cf, key).map_err(|e| {
+            let message = format!("database error: {e}");
+            anyhow::Error::new(e).context(message)
+        })
     }
 
     /// Gets a value corresponding to the given key.
@@ -45,9 +55,10 @@ impl<'a> Map<'a> {
     ///
     /// Returns an error if the key does not exist or the database operation fails.
     pub fn get(&self, key: &[u8]) -> Result<Option<impl AsRef<[u8]>>> {
-        self.db
-            .get_cf(self.cf, key)
-            .map_err(|e| anyhow!("database error: {e}"))
+        self.db.get_cf(self.cf, key).map_err(|e| {
+            let message = format!("database error: {e}");
+            anyhow::Error::new(e).context(message)
+        })
     }
 
     /// Puts a key-value pair, overwriting any existing value for the key.
@@ -56,9 +67,10 @@ impl<'a> Map<'a> {
     ///
     /// Returns an error if the database operation fails.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.db
-            .put_cf(self.cf, key, value)
-            .map_err(|e| anyhow!("database error: {e}"))
+        self.db.put_cf(self.cf, key, value).map_err(|e| {
+            let message = format!("database error: {e}");
+            anyhow::Error::new(e).context(message)
+        })
     }
 
     /// Puts a key-value pair within a transaction, overwriting any existing value for the key.
@@ -82,27 +94,18 @@ impl<'a> Map<'a> {
     ///
     /// Returns an error if the key already exists or the database operation fails.
     pub fn insert(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        let txn = self.db.transaction();
-        if txn
-            .get_for_update_cf(self.cf, key, EXCLUSIVE)
-            .context("database read error")?
-            .is_some()
-        {
-            bail!("key already exists");
-        }
-        txn.put_cf(self.cf, key, value)
-            .context("failed to write new entry")?;
-
-        match txn.commit() {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if e.as_ref().starts_with("Resource busy:") {
-                    Err(anyhow!("already exists"))
-                } else {
-                    Err(e).context("failed to insert entry")
+        crate::util::retry_on_contention(|| {
+            let txn = self.db.transaction();
+            self.insert_with_transaction(key, value, &txn)?;
+            #[cfg(test)]
+            INSERT_HOOK.with_borrow_mut(|hook| {
+                if let Some(hook) = hook.take() {
+                    hook(self.db, self.cf);
                 }
-            }
-        }
+            });
+            txn.commit().context("failed to insert entry")?;
+            Ok(())
+        })
     }
 
     /// Inserts a new key-value pair within a transaction.
@@ -133,7 +136,7 @@ impl<'a> Map<'a> {
     ///
     /// Returns an error if the database operation fails.
     pub fn replace_all(&self, new: &[(&[u8], &[u8])]) -> Result<()> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();
 
             for entry in self.db.iterator_cf(self.cf, IteratorMode::Start) {
@@ -147,17 +150,9 @@ impl<'a> Map<'a> {
                     .context("failed to write new entry")?;
             }
 
-            match txn.commit() {
-                Ok(()) => break,
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to replace entries");
-                    }
-                }
-            }
-        }
-
-        Ok(())
+            txn.commit().context("failed to replace entries")?;
+            Ok(())
+        })
     }
 
     /// Updates an old key-value pair to a new one.
@@ -167,7 +162,7 @@ impl<'a> Map<'a> {
     /// Returns an error if the old value does not match the value in the database, the old key does
     /// not exist, or the database operation fails.
     pub fn update(&self, old: (&[u8], &[u8]), new: (&[u8], &[u8])) -> Result<()> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();
             if let Some(old_value) = txn
                 .get_for_update_cf(self.cf, old.0, EXCLUSIVE)
@@ -194,16 +189,9 @@ impl<'a> Map<'a> {
             txn.put_cf(self.cf, new.0, new.1)
                 .context("failed to write new entry")?;
 
-            match txn.commit() {
-                Ok(()) => break,
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to update entry");
-                    }
-                }
-            }
-        }
-        Ok(())
+            txn.commit().context("failed to update entry")?;
+            Ok(())
+        })
     }
 
     /// Updates an old key-value pair to a new one within a transaction.
@@ -251,7 +239,7 @@ impl<'a> Map<'a> {
     /// Returns an error if any old value does not match, any key does not exist,
     /// or database operation fails.
     pub fn update_compare_multi(&self, updates: &[(&[u8], &[u8], &[u8])]) -> Result<()> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();
 
             for (key, old_val, new_val) in updates {
@@ -270,16 +258,9 @@ impl<'a> Map<'a> {
                     .context("failed to write new entry")?;
             }
 
-            match txn.commit() {
-                Ok(()) => break,
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to update entries");
-                    }
-                }
-            }
-        }
-        Ok(())
+            txn.commit().context("failed to update entries")?;
+            Ok(())
+        })
     }
 
     /// Inserts multiple key-value pairs atomically.
@@ -288,7 +269,7 @@ impl<'a> Map<'a> {
     ///
     /// Returns an error if any key already exists or database operation fails.
     pub fn insert_multi(&self, updates: &[(&[u8], &[u8])]) -> Result<()> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();
 
             for (key, val) in updates {
@@ -304,15 +285,39 @@ impl<'a> Map<'a> {
                     .context("failed to write new entry")?;
             }
 
-            match txn.commit() {
-                Ok(()) => break,
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to insert entries");
-                    }
-                }
-            }
-        }
+            txn.commit().context("failed to insert entries")?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rocksdb::OptimisticTransactionDB;
+
+    use super::{INSERT_HOOK, Map};
+
+    #[test]
+    fn insert_distinguishes_conflicts_from_duplicates() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        options.create_missing_column_families(true);
+        let db = OptimisticTransactionDB::open_cf(&options, dir.path(), ["test"])?;
+        let map = Map::open(&db, "test").expect("test column family exists");
+        INSERT_HOOK.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(|db, cf| {
+                db.put_cf(cf, b"key", b"other").unwrap();
+                db.delete_cf(cf, b"key").unwrap();
+            }));
+        });
+        map.insert(b"key", b"value")?;
+        assert_eq!(
+            map.get(b"key")?.map(|value| value.as_ref().to_vec()),
+            Some(b"value".to_vec())
+        );
+        let error = map.insert(b"key", b"second").unwrap_err();
+        assert_eq!(error.to_string(), "key already exists");
         Ok(())
     }
 }

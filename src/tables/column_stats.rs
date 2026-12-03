@@ -12,6 +12,13 @@ use crate::types::FromKeyValue;
 use crate::{ElementCount, Map, Statistics, Table, TopElementCountsByColumn};
 use crate::{Iterable, UniqueKey, tables::Value as ValueTrait};
 
+#[cfg(test)]
+type PurgeHook = Box<dyn FnOnce(&OptimisticTransactionDB, &rocksdb::ColumnFamily)>;
+#[cfg(test)]
+thread_local! {
+    static PURGE_HOOK: std::cell::RefCell<Option<PurgeHook>> = const { std::cell::RefCell::new(None) };
+}
+
 const DEFAULT_NUMBER_OF_COLUMN: u32 = 30;
 const DEFAULT_PORTION_OF_TOP_N: f64 = 1.0;
 
@@ -110,28 +117,41 @@ impl<'d> Table<'d, ColumnStats> {
             if decoded.batch_ts < cutoff_ts {
                 batch.push(key.into_vec());
                 if batch.len() >= BATCH_SIZE {
-                    self.delete_keys_in_transaction(&batch)?;
-                    total += batch.len();
+                    total += self.delete_keys_in_transaction(&batch)?;
                     batch.clear();
                 }
             }
         }
 
         if !batch.is_empty() {
-            self.delete_keys_in_transaction(&batch)?;
-            total += batch.len();
+            total += self.delete_keys_in_transaction(&batch)?;
         }
 
         Ok(total)
     }
 
-    fn delete_keys_in_transaction(&self, keys: &[Vec<u8>]) -> Result<()> {
-        let txn = self.transaction();
-        for key in keys {
-            self.delete_with_transaction(key, &txn)?;
-        }
-        txn.commit()?;
-        Ok(())
+    fn delete_keys_in_transaction(&self, keys: &[Vec<u8>]) -> Result<usize> {
+        crate::util::retry_on_contention(|| {
+            let txn = self.transaction();
+            let mut removed = 0;
+            for key in keys {
+                if txn
+                    .get_for_update_cf(self.map.cf, key, crate::EXCLUSIVE)?
+                    .is_some()
+                {
+                    self.delete_with_transaction(key, &txn)?;
+                    removed += 1;
+                }
+            }
+            #[cfg(test)]
+            PURGE_HOOK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook(self.map.db, self.map.cf);
+                }
+            });
+            txn.commit()?;
+            Ok(removed)
+        })
     }
 
     /// Returns the column statistics for the given cluster and time.
@@ -1896,6 +1916,38 @@ mod tests {
             .collect::<Result<Vec<_>>>()
             .unwrap();
         assert_eq!(remaining.len(), 1);
+    }
+
+    #[test]
+    fn purge_counts_only_rows_removed_after_conflict() {
+        let (_permit, store) = setup_store();
+        let table = store.column_stats_map();
+        let old_ts = crate::test::utc(2020, 1, 1, 0, 0, 0);
+        let stats = vec![(
+            1,
+            vec![structured::ColumnStatistics {
+                description: Description::default(),
+                n_largest_count: NLargestCount::default(),
+            }],
+        )];
+        table.insert_column_statistics(stats, 1, old_ts).unwrap();
+        let key = table
+            .map
+            .db
+            .iterator_cf(table.map.cf, rocksdb::IteratorMode::Start)
+            .map(|entry| entry.unwrap().0.into_vec())
+            .find(|key| !key.is_empty())
+            .unwrap();
+        PURGE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |db, cf| {
+                let winner = db.transaction();
+                winner.delete_cf(cf, &key).unwrap();
+                winner.commit().unwrap();
+            }));
+        });
+        let cutoff = crate::test::utc(2021, 1, 1, 0, 0, 0);
+        assert_eq!(table.remove_older_than(cutoff).unwrap(), 0);
+        assert_eq!(table.remove_older_than(cutoff).unwrap(), 0);
     }
 
     #[test]
