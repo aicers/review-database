@@ -1352,6 +1352,7 @@ mod test {
             .node_map()
             .put(&Node {
                 id: 0,
+                host_address: None,
                 name: name.to_string(),
                 name_draft: None,
                 profile: Some(NodeProfile {

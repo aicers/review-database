@@ -6,12 +6,12 @@
 //! [`Store`](crate::Store) write together, are in `trust`, with their own
 //! key encoding. The rest of this module is the observation tables.
 //!
-//! `REview` keeps what it observes of its endpoints in eight tables: the
+//! `REview` keeps what it observes of its endpoints in nine tables: the
 //! active list it applied, the state of each Giganto node's endpoint entry,
 //! unenroll requests, the last document result per endpoint and document,
-//! the last status report, `DuplicateKey` events, and the loss records and
-//! last-received times it fetches from Giganto nodes. Each table is one
-//! column family, and none of them is written together with another table.
+//! the last status report, IP address history, `DuplicateKey` events, and the
+//! loss records and last-received times it fetches from Giganto nodes. Each
+//! table is one column family, and none is written together with another.
 //!
 //! The tables interpret none of the text or bytes they store: an entry state,
 //! a document result or a status report is the text form `REview` writes, and
@@ -44,9 +44,10 @@
 //! - an IP network as its address, encoded as an IP address above, followed
 //!   by its prefix length as one byte.
 //!
-//! Every per-endpoint table starts its key with the endpoint id, whose
-//! encoding has a fixed length, so a read by endpoint id covers exactly the
-//! rows of that endpoint.
+//! Per-endpoint tables start their keys with the endpoint id, except IP
+//! history, which starts with customer id and IP to bound address lookups.
+//! The endpoint id encoding has a fixed length, so a prefix read covers
+//! exactly the rows of that endpoint.
 
 mod active_list;
 mod document_result;
@@ -54,6 +55,7 @@ mod event;
 mod giganto_entry;
 mod giganto_last_received;
 mod giganto_loss;
+mod ip_history;
 mod status_report;
 pub(super) mod trust;
 mod unenroll_request;
@@ -82,6 +84,7 @@ pub use self::giganto_last_received::{
 pub use self::giganto_loss::{
     SentaEndpointGigantoLoss, SentaEndpointGigantoLossKey, SentaEndpointGigantoLossTable,
 };
+pub use self::ip_history::{SentaEndpointIpHistory, SentaEndpointIpHistoryTable};
 pub use self::status_report::{SentaEndpointStatusReport, SentaEndpointStatusReportTable};
 pub use self::unenroll_request::{SentaEndpointUnenrollRequest, SentaEndpointUnenrollRequestTable};
 use crate::{EXCLUSIVE, Map};

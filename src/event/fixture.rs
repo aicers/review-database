@@ -481,6 +481,87 @@ pub(crate) fn auditd_body() -> raw_event::Auditd {
     }
 }
 
+pub(crate) fn sysmon_service_state_change_body() -> raw_event::SysmonServiceStateChange {
+    raw_event::SysmonServiceStateChange {
+        agent_name: "service-agent".to_string(),
+        agent_id: "service-agent-id".to_string(),
+        state: "Started".to_string(),
+        version: "15.15".to_string(),
+        schema_version: "4.90".to_string(),
+        endpoint: Some(header()),
+    }
+}
+
+pub(crate) fn sysmon_config_change_body() -> raw_event::SysmonConfigChange {
+    raw_event::SysmonConfigChange {
+        agent_name: "config-agent".to_string(),
+        agent_id: "config-agent-id".to_string(),
+        configuration: "C:\\sysmon.xml".to_string(),
+        configuration_file_hash: "SHA256=abcdef".to_string(),
+        endpoint: Some(header()),
+    }
+}
+
+pub(crate) fn sysmon_error_body() -> raw_event::SysmonError {
+    raw_event::SysmonError {
+        agent_name: "error-agent".to_string(),
+        agent_id: "error-agent-id".to_string(),
+        id: "255".to_string(),
+        description: "error description\n\tdetail".to_string(),
+        endpoint: Some(header()),
+    }
+}
+
+/// An AMSI body with every optional field set.
+pub(crate) fn amsi_body() -> raw_event::Amsi {
+    raw_event::Amsi {
+        app_name: "PowerShell".to_string(),
+        app_family: "script".to_string(),
+        content_name: Some("script.ps1".to_string()),
+        session: Some(u64::MAX),
+        process_id: Some(u32::MAX),
+        process_start_time: Some(-123),
+        process_image: Some("C:\\powershell.exe".to_string()),
+        user_sid: Some("S-1-5-18".to_string()),
+        content_state: "captured".to_string(),
+        content_text: Some("Write-Host 'hello'\n\t".to_string()),
+        content_bytes: Some(vec![0x00, 0x7f, 0xab]),
+        original_size: u64::MAX - 1,
+        truncated: true,
+        content_sha256: "content-hash".to_string(),
+        stored_sha256: Some("stored-hash".to_string()),
+        suppressed_count: Some(u64::MAX - 2),
+        provider_dropped: u64::MAX - 3,
+        endpoint: header(),
+    }
+}
+
+/// An ETW body with every optional field set.
+pub(crate) fn etw_body() -> raw_event::Etw {
+    raw_event::Etw {
+        provider: "Microsoft-Windows-Synthetic".to_string(),
+        provider_guid: Uuid::from_u128(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00),
+        event_id: u16::MAX,
+        version: u8::MAX,
+        level: 4,
+        opcode: 2,
+        task: 1234,
+        keywords: u64::MAX,
+        process_id: u32::MAX,
+        thread_id: u32::MAX - 1,
+        process_start_time: Some(-456),
+        process_image: Some("C:\\provider.exe".to_string()),
+        properties: vec![
+            text_field("Message", "line 1\n\tline 2"),
+            bytes_field("Bytes", &[0x00, 0x7f, 0xab]),
+            text_field("Empty", ""),
+            bytes_field("EmptyBytes", &[]),
+            text_field("", "unnamed"),
+        ],
+        endpoint: header(),
+    }
+}
+
 /// A body of each kind that carries a host header: a Sysmon body whose
 /// header is `Some`, and one of each kind added with the endpoint header.
 pub(crate) fn header_bodies() -> Vec<RawEventBody> {
@@ -494,6 +575,11 @@ pub(crate) fn header_bodies() -> Vec<RawEventBody> {
         RawEventBody::RegistryObjectAddDel(registry_object_add_del_body()),
         RawEventBody::WindowsEventLog(windows_event_log_body()),
         RawEventBody::Journald(journald_body()),
+        RawEventBody::SysmonServiceStateChange(sysmon_service_state_change_body()),
+        RawEventBody::SysmonConfigChange(sysmon_config_change_body()),
+        RawEventBody::SysmonError(sysmon_error_body()),
+        RawEventBody::Amsi(amsi_body()),
+        RawEventBody::Etw(etw_body()),
         RawEventBody::Auditd(auditd_body()),
     ]
 }
@@ -532,6 +618,11 @@ pub(crate) fn kind_of(body: &RawEventBody) -> RawEventKind {
         RawEventBody::RegistryObjectAddDel(_) => RawEventKind::RegistryObjectAddDel,
         RawEventBody::WindowsEventLog(_) => RawEventKind::WindowsEventLog,
         RawEventBody::Journald(_) => RawEventKind::Journald,
+        RawEventBody::SysmonServiceStateChange(_) => RawEventKind::SysmonServiceStateChange,
+        RawEventBody::SysmonConfigChange(_) => RawEventKind::SysmonConfigChange,
+        RawEventBody::SysmonError(_) => RawEventKind::SysmonError,
+        RawEventBody::Amsi(_) => RawEventKind::Amsi,
+        RawEventBody::Etw(_) => RawEventKind::Etw,
         RawEventBody::Auditd(_) => RawEventKind::Auditd,
         other => panic!("no fixture kind for {other:?}"),
     }

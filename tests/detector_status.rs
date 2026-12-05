@@ -28,6 +28,7 @@ fn engine_with_detector(store: &Store) -> ModelInstance {
     .unwrap();
     let mut node = Node {
         id: 0,
+        host_address: None,
         name: "node".to_string(),
         name_draft: None,
         profile: None,

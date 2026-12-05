@@ -109,11 +109,11 @@ pub use self::tables::{
     DaiTimeRange, DaiVerdict, DetectorSourceStatus, DetectorState, DetectorStatus,
     EngineDetectorRef, EngineDocumentError, EngineDocumentRefs, EngineDocumentWrite,
     EngineExclusionTotal, EngineInstanceState, ExternalService, ExternalServiceConfig,
-    ExternalServiceKind, ExternalServiceStatus, IndexedTable, InstallIntent, InstanceAllocation,
-    InstanceAllocationError, Iterable, LabelDb, LabelDbKind, LabelDbRule, LabelDbRuleKind,
-    Lifecycle, ListenerBinding, ListenerTransport, Model as ModelDigest, ModelIndicator,
-    ModelInstance, ModelMethod, ModelOwner, ModelRun, ModelUse, Network, NetworkListEntry,
-    NetworkListReplaceOutcome, NetworkListSet, NetworkListTable, NetworkUpdate,
+    ExternalServiceKind, ExternalServiceStatus, HostAddressConflict, IndexedTable, InstallIntent,
+    InstanceAllocation, InstanceAllocationError, Iterable, LabelDb, LabelDbKind, LabelDbRule,
+    LabelDbRuleKind, Lifecycle, ListenerBinding, ListenerTransport, Model as ModelDigest,
+    ModelIndicator, ModelInstance, ModelMethod, ModelOwner, ModelRun, ModelUse, Network,
+    NetworkListEntry, NetworkListReplaceOutcome, NetworkListSet, NetworkListTable, NetworkUpdate,
     NewTimeSeriesGenerationPolicy, NewTrainingDefinition, Node, NodeProfile, NodeTable, NodeUpdate,
     OperationAction, OperationAttempt, OperationCleanupState, OperationFailureKind,
     OperationOnFailure, OperationOutcome, OperationPhase, OperationRetentionBound,
@@ -132,11 +132,11 @@ pub use self::tables::{
     SentaEndpointGigantoEntryTable, SentaEndpointGigantoLastReceived,
     SentaEndpointGigantoLastReceivedKey, SentaEndpointGigantoLastReceivedTable,
     SentaEndpointGigantoLoss, SentaEndpointGigantoLossKey, SentaEndpointGigantoLossTable,
-    SentaEndpointGigantoNode, SentaEndpointInstall, SentaEndpointKeysetDocument,
-    SentaEndpointKeysetVersion, SentaEndpointRecoveryKeyDocument, SentaEndpointStatusReport,
-    SentaEndpointStatusReportTable, SentaEndpointUnenrollRequest,
-    SentaEndpointUnenrollRequestTable, SlotSize, SourceState, Structured,
-    StructuredClusteringAlgorithm, SystemInstallRecord, SystemLogCollector,
+    SentaEndpointGigantoNode, SentaEndpointInstall, SentaEndpointIpHistory,
+    SentaEndpointIpHistoryTable, SentaEndpointKeysetDocument, SentaEndpointKeysetVersion,
+    SentaEndpointRecoveryKeyDocument, SentaEndpointStatusReport, SentaEndpointStatusReportTable,
+    SentaEndpointUnenrollRequest, SentaEndpointUnenrollRequestTable, SlotSize, SourceState,
+    Structured, StructuredClusteringAlgorithm, SystemInstallRecord, SystemLogCollector,
     SystemLogCollectorRefusal, SystemLogCollectorTable, Table, Template, TimeSeries,
     TimeSeriesGenerationPolicy, TimeSeriesGenerationPolicyError, TimeSeriesGenerationPolicyUpdate,
     TimeSeriesRange, TopColumnsOfCluster, TopMultimaps, TorExitNode, TrafficFilter, TrainedWith,
@@ -817,6 +817,15 @@ impl Store {
     #[allow(clippy::missing_panics_doc)]
     pub fn senta_endpoint_status_report_map(&self) -> SentaEndpointStatusReportTable<'_> {
         self.states.senta_endpoint_status_reports()
+    }
+
+    /// Returns the IP address history of `senta` endpoints.
+    #[must_use]
+    // `StateDb::open` creates the column family the table opens, so the
+    // getter's `expect` cannot fire on an opened store.
+    #[allow(clippy::missing_panics_doc)]
+    pub fn senta_endpoint_ip_history_map(&self) -> SentaEndpointIpHistoryTable<'_> {
+        self.states.senta_endpoint_ip_history()
     }
 
     /// Returns the table of the `DuplicateKey` events of `senta` endpoints.

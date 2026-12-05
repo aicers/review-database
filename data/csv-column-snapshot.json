@@ -1,6 +1,6 @@
 {
-  "giganto": "0.38.0",
-  "gigantoClient": "0.31.0",
+  "giganto": "0.39.0",
+  "gigantoClient": "0.33.0",
   "kinds": {
     "http": [
       "time",
@@ -35,7 +35,13 @@
       "filenames",
       "mime_types",
       "body",
-      "state"
+      "state",
+      "request_header_names",
+      "accept",
+      "connection",
+      "accept_encoding",
+      "accept_language",
+      "pragma"
     ],
     "process_create": [
       "time",
