@@ -5,6 +5,12 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.80.0](https://github.com/aicers/review-database/compare/0.79.1...0.80.0) - 2026-12-05
+
+### Added
+
+- [**breaking**] store operator-set host-to-host addresses on nodes ([#1214](https://github.com/aicers/review-database/pull/1214))
+
 ## [0.79.1](https://github.com/aicers/review-database/compare/0.79.0...0.79.1) - 2026-12-03
 
 ### Fixed
