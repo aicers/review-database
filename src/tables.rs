@@ -124,9 +124,9 @@ pub use self::network_list::{
 };
 pub(crate) use self::node::Inner as InnerNode;
 pub use self::node::{
-    Config as AgentConfig, Config as ExternalServiceConfig, Node, Profile as NodeProfile,
-    Status as AgentStatus, Status as ExternalServiceStatus, Table as NodeTable,
-    Update as NodeUpdate, sensor_name,
+    Config as AgentConfig, Config as ExternalServiceConfig, HostAddressConflict, Node,
+    Profile as NodeProfile, Status as AgentStatus, Status as ExternalServiceStatus,
+    Table as NodeTable, Update as NodeUpdate, sensor_name,
 };
 pub use self::operation_attempt::{
     Action as OperationAction, AddressAllocationError, BuildSelector,

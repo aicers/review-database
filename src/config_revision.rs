@@ -523,6 +523,7 @@ mod tests {
     fn new_node(name: &str, customer_id: u32, agents: Vec<Agent>) -> Node {
         Node {
             id: 0,
+            host_address: None,
             name: name.to_string(),
             name_draft: None,
             profile: Some(profile(customer_id, name)),

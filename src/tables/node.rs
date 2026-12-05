@@ -4,6 +4,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     fmt::Display,
+    net::IpAddr,
 };
 
 use anyhow::{Context, Result, bail};
@@ -153,6 +154,16 @@ pub struct Node {
     pub agents: Vec<Agent>,
     pub external_services: Vec<ExternalService>,
     pub creation_time: Timestamp,
+    /// The operator-set host-to-host address, or automatic selection when absent.
+    pub host_address: Option<IpAddr>,
+}
+
+/// A host-address compare-and-swap conflict with the value currently stored.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("host address changed: current value is {current:?}")]
+pub struct HostAddressConflict {
+    /// The operator-set address found in the node record.
+    pub current: Option<IpAddr>,
 }
 
 #[derive(Debug)]
@@ -560,6 +571,7 @@ impl<'d> Table<'d> {
 
         let node = Node {
             id: inner.id,
+            host_address: inner.host_address,
             name: inner.name,
             name_draft: inner.name_draft,
             profile: inner.profile,
@@ -615,6 +627,7 @@ impl<'d> Table<'d> {
 
             // Create the inner node entry
             let inner = Inner {
+                host_address: entry.host_address,
                 id: entry.id,
                 name: entry.name.clone(),
                 name_draft: entry.name_draft.clone(),
@@ -683,6 +696,53 @@ impl<'d> Table<'d> {
                         return Err(e).context("failed to insert node and associated data");
                     }
                     // Transaction failed due to conflict, retry
+                }
+            }
+        }
+    }
+
+    /// Replaces the operator-set host-to-host address if it equals `old`.
+    ///
+    /// Changes only the address; `None` restores automatic selection. Callers
+    /// enforce which addresses are acceptable: they reject unspecified,
+    /// loopback, multicast and IPv4-mapped `IPv6` addresses, and nodes whose
+    /// address is fixed by the installer. This method does not validate them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HostAddressConflict`] inside the error when the stored
+    /// address differs from `old`, carrying the current value. Returns an
+    /// ordinary error if `id` does not exist or a database operation fails.
+    pub fn update_host_address(
+        &self,
+        id: u32,
+        old: Option<IpAddr>,
+        new: Option<IpAddr>,
+    ) -> Result<()> {
+        loop {
+            let txn = self.node.raw().db().transaction();
+            let mut inner = self
+                .node
+                .get_by_id_in_transaction(id, &txn)
+                .with_context(|| format!("reading node {id} for host address update"))?
+                .ok_or_else(|| anyhow::anyhow!("no node with id {id}"))?;
+            if inner.host_address != old {
+                return Err(HostAddressConflict {
+                    current: inner.host_address,
+                }
+                .into());
+            }
+            inner.host_address = new;
+            txn.put_cf(self.node.raw().cf(), inner.key(), super::serialize(&inner)?)
+                .with_context(|| format!("writing host address of node {id}"))?;
+            #[cfg(test)]
+            self.run_before_commit_hook()?;
+            match txn.commit() {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == rocksdb::ErrorKind::Busy => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("committing host address of node {id}"));
                 }
             }
         }
@@ -758,6 +818,7 @@ impl<'d> Table<'d> {
     /// transaction; either the entire update commits or no state change is observable.
     /// Returns the post-update `Node` constructed from the successfully-committed
     /// transaction attempt, with `creation_time` preserved from the existing record.
+    /// The operator-set `host_address` is neither compared nor changed.
     ///
     /// Removing an agent removes its engine records — an Unsupervised Engine
     /// instance's document references, detector statuses and stopped state —
@@ -1298,6 +1359,7 @@ impl<'d> Table<'d> {
                         .collect();
                     return Ok(Node {
                         id,
+                        host_address: existing_inner.host_address,
                         name: final_name,
                         name_draft: new.name_draft.clone(),
                         profile: new.profile.clone(),
@@ -1546,6 +1608,7 @@ impl Iterator for TableIter<'_> {
 
                 Ok(Node {
                     id: inner.id,
+                    host_address: inner.host_address,
                     name: inner.name,
                     name_draft: inner.name_draft,
                     profile: inner.profile,
@@ -1577,6 +1640,7 @@ pub(crate) struct Inner {
     pub creation_time: Timestamp,
     pub agents: Vec<String>,
     pub external_services: Vec<String>,
+    pub host_address: Option<IpAddr>,
 }
 
 impl FromKeyValue for Inner {
@@ -1829,6 +1893,7 @@ mod test {
         let creation_time = jiff::Timestamp::now();
         Node {
             id,
+            host_address: None,
             name: name.to_string(),
             name_draft: name_draft.map(ToString::to_string),
             profile,
@@ -1959,6 +2024,324 @@ mod test {
     const FIXTURE_AGENT_DRAFT: &str = "enabled = false";
     const FIXTURE_EXTERNAL_SERVICE_DRAFT: &str = "port = 8080";
 
+    fn host_address_node(name: &str) -> Node {
+        create_node(
+            0,
+            name,
+            Some("draft name"),
+            Some(Profile {
+                customer_id: 1,
+                description: "applied profile".to_string(),
+                hostname: format!("{name}.example.com"),
+            }),
+            Some(Profile {
+                customer_id: 1,
+                description: "draft profile".to_string(),
+                hostname: format!("draft.{name}.example.com"),
+            }),
+            create_agents(0, &[AgentKind::Sensor], &[None], &[None]),
+            create_external_services(0, &[ExternalServiceKind::DataStore], &[None]),
+        )
+    }
+
+    fn stored_node(table: &Table<'_>, id: u32) -> Node {
+        let (node, invalid_agents, invalid_services) = table.get_by_id(id).unwrap().unwrap();
+        assert_eq!(invalid_agents, Vec::<String>::new());
+        assert_eq!(invalid_services, Vec::<String>::new());
+        node
+    }
+
+    #[test]
+    fn host_address_round_trips() {
+        let (_permit, store) = setup_store();
+        let table = store.node_map();
+        let addresses = [
+            Some("192.0.2.1".parse().unwrap()),
+            Some("2001:db8::1".parse().unwrap()),
+            None,
+        ];
+        let mut expected = Vec::new();
+        for (i, address) in addresses.into_iter().enumerate() {
+            let mut node = host_address_node(&format!("host-{i}"));
+            node.host_address = address;
+            let id = table.put(&node).unwrap();
+            let stored = stored_node(&table, id);
+            assert_eq!(stored.host_address, address);
+            expected.push(stored);
+        }
+        let iterated = table
+            .iter(Direction::Forward, None)
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(iterated, expected);
+        let prefixed = table
+            .prefix_iter(Direction::Forward, None, b"host-")
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(prefixed, expected);
+    }
+
+    #[test]
+    fn host_address_compare_and_swap() {
+        let (_permit, store) = setup_store();
+        let table = store.node_map();
+        let id = table.put(&host_address_node("host")).unwrap();
+        let mut expected = stored_node(&table, id);
+        let v4 = Some("192.0.2.1".parse().unwrap());
+        let v6 = Some("2001:db8::1".parse().unwrap());
+
+        for (old, new) in [(None, v4), (v4, v6), (v6, v6), (v6, None), (None, None)] {
+            table.update_host_address(id, old, new).unwrap();
+            expected.host_address = new;
+            assert_eq!(stored_node(&table, id), expected);
+        }
+
+        // Both directions of stale optional values, and a different Some.
+        for (current, old) in [(None, v4), (v4, None), (v4, v6)] {
+            table
+                .update_host_address(id, expected.host_address, current)
+                .unwrap();
+            expected.host_address = current;
+            let error = table.update_host_address(id, old, v6).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<crate::HostAddressConflict>(),
+                Some(&HostAddressConflict { current })
+            );
+            assert_eq!(stored_node(&table, id), expected);
+        }
+        let error = table.update_host_address(u32::MAX, None, v4).unwrap_err();
+        assert!(error.downcast_ref::<HostAddressConflict>().is_none());
+        assert_eq!(stored_node(&table, id), expected);
+    }
+
+    #[test]
+    fn host_address_setter_leaves_validation_to_callers() {
+        let (_permit, store) = setup_store();
+        let table = store.node_map();
+        let id = table.put(&host_address_node("host")).unwrap();
+        let mut current = None;
+        for address in ["0.0.0.0", "127.0.0.1", "224.0.0.1", "::ffff:192.0.2.1"] {
+            let new = Some(address.parse().unwrap());
+            table.update_host_address(id, current, new).unwrap();
+            assert_eq!(stored_node(&table, id).host_address, new);
+            current = new;
+        }
+    }
+
+    #[test]
+    fn host_address_survives_node_edit_and_apply() {
+        let (_permit, store) = setup_store();
+        let mut table = store.node_map();
+        for with_documents in [false, true] {
+            let id = table
+                .put(&host_address_node(&format!("host-{with_documents}")))
+                .unwrap();
+            let address = Some("2001:db8::42".parse().unwrap());
+            let mut node = stored_node(&table, id);
+            // Update values can be derived from a stale node without the address.
+            table.update_host_address(id, None, address).unwrap();
+            for apply in [false, true] {
+                let old = node.clone().into();
+                if apply {
+                    node.name = node.name_draft.take().unwrap();
+                    node.profile = node.profile_draft.take();
+                } else {
+                    node.name_draft = Some(format!("edited-{with_documents}"));
+                    node.profile.as_mut().unwrap().description = "edited profile".to_string();
+                    node.profile_draft.as_mut().unwrap().description = "edited draft".to_string();
+                    node.agents.first_mut().unwrap().draft = Some(Config::default());
+                    node.external_services.first_mut().unwrap().draft = Some(Config::default());
+                }
+                // An arbitrary different value is also discarded by Node -> Update.
+                node.host_address = Some("192.0.2.99".parse().unwrap());
+                let new = node.clone().into();
+                let returned = if with_documents {
+                    table.update_with_engine_documents(id, &old, &new, &[])
+                } else {
+                    table.update(id, &old, &new)
+                }
+                .unwrap();
+                node.host_address = address;
+                assert_eq!(returned, node);
+                assert_eq!(stored_node(&table, id), node);
+            }
+        }
+    }
+
+    #[test]
+    fn host_address_survives_engine_document_write() {
+        let (_permit, store) = setup_store();
+        let mut table = store.node_map();
+        let mut node = host_address_node("engine-host");
+        node.agents = create_agents(0, &[AgentKind::Unsupervised], &[None], &[None]);
+        let id = table.put(&node).unwrap();
+        let mut node = stored_node(&table, id);
+        let address = Some("192.0.2.42".parse().unwrap());
+        table.update_host_address(id, None, address).unwrap();
+        let old = node.clone().into();
+        let agent = node.agents.first_mut().unwrap();
+        agent.draft = Some(Config::try_from("revision = 1".to_string()).unwrap());
+        let documents = [EngineDocumentWrite {
+            agent_key: agent.key.clone(),
+            applied: None,
+            pending: Some(crate::EngineDocumentRefs::default()),
+        }];
+        let returned = table
+            .update_with_engine_documents(id, &old, &node.clone().into(), &documents)
+            .unwrap();
+        node.host_address = address;
+        assert_eq!(returned, node);
+        assert_eq!(stored_node(&table, id), node);
+    }
+
+    #[test]
+    fn host_address_is_removed_with_node() {
+        let (_permit, store) = setup_store();
+        let table = store.node_map();
+        let mut node = host_address_node("host");
+        node.host_address = Some("192.0.2.42".parse().unwrap());
+        let id = table.put(&node).unwrap();
+        table.remove(id).unwrap();
+        assert!(table.get_by_id(id).unwrap().is_none());
+        assert!(table.iter(Direction::Forward, None).next().is_none());
+        assert!(
+            table
+                .update_host_address(id, node.host_address, None)
+                .unwrap_err()
+                .downcast_ref::<HostAddressConflict>()
+                .is_none()
+        );
+        for address in [None, Some("2001:db8::42".parse().unwrap())] {
+            node.host_address = address;
+            let new_id = table.put(&node).unwrap();
+            assert_eq!(stored_node(&table, new_id).host_address, address);
+            table.remove(new_id).unwrap();
+        }
+    }
+
+    #[test]
+    fn racing_host_address_setters_have_one_winner() {
+        use std::{cell::Cell, sync::Barrier, thread};
+
+        let (_permit, store) = setup_store();
+        let table = store.node_map();
+        for old in [None, Some("192.0.2.1".parse().unwrap())] {
+            let mut node = host_address_node(&format!("host-{old:?}"));
+            node.host_address = old;
+            let id = table.put(&node).unwrap();
+            let before = stored_node(&table, id);
+            let barrier = Barrier::new(2);
+            let addresses = [
+                Some("192.0.2.2".parse().unwrap()),
+                Some("2001:db8::2".parse().unwrap()),
+            ];
+            let results = thread::scope(|scope| {
+                let writers = addresses.map(|new| {
+                    let store = &store;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let fired = Cell::new(false);
+                        let mut table = store.node_map();
+                        table.set_before_commit_hook(Some(Box::new(|| {
+                            if !fired.replace(true) {
+                                barrier.wait();
+                            }
+                            Ok(())
+                        })));
+                        table.update_host_address(id, old, new)
+                    })
+                });
+                writers.map(|writer| writer.join().unwrap())
+            });
+            assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+            let winner = results.iter().position(Result::is_ok).unwrap();
+            let mut expected = before;
+            expected.host_address = addresses.get(winner).copied().unwrap();
+            assert_eq!(stored_node(&table, id), expected);
+            let error = results.into_iter().find_map(Result::err).unwrap();
+            assert_eq!(
+                error.downcast_ref::<HostAddressConflict>(),
+                Some(&HostAddressConflict {
+                    current: expected.host_address
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn racing_host_address_and_node_edits_keep_both_changes() {
+        use std::{cell::Cell, sync::mpsc, thread};
+
+        let (_permit, store) = setup_store();
+        for with_documents in [false, true] {
+            for pause_setter in [false, true] {
+                let mut table = store.node_map();
+                let id = table
+                    .put(&host_address_node(&format!(
+                        "host-{with_documents}-{pause_setter}"
+                    )))
+                    .unwrap();
+                let before = stored_node(&table, id);
+                let mut expected = before.clone();
+                expected.name.push_str("-renamed");
+                expected.profile = expected.profile_draft.take();
+                expected.agents.first_mut().unwrap().draft = Some(Config::default());
+                expected.external_services.first_mut().unwrap().draft = Some(Config::default());
+                let address = Some("192.0.2.42".parse().unwrap());
+                let old = before.into();
+                let new = expected.clone().into();
+                let write = |table: &mut Table<'_>, setter| {
+                    if setter {
+                        table.update_host_address(id, None, address).map(|()| None)
+                    } else if with_documents {
+                        table
+                            .update_with_engine_documents(id, &old, &new, &[])
+                            .map(Some)
+                    } else {
+                        table.update(id, &old, &new).map(Some)
+                    }
+                };
+                let (ready_tx, ready_rx) = mpsc::channel();
+                let (resume_tx, resume_rx) = mpsc::channel();
+                let (first, second) = thread::scope(|scope| {
+                    let store = &store;
+                    let write = &write;
+                    let paused = scope.spawn(move || {
+                        let fired = Cell::new(false);
+                        let mut table = store.node_map();
+                        table.set_before_commit_hook(Some(Box::new(|| {
+                            if !fired.replace(true) {
+                                ready_tx.send(())?;
+                                resume_rx.recv()?;
+                            }
+                            Ok(())
+                        })));
+                        write(&mut table, pause_setter)
+                    });
+                    ready_rx.recv().unwrap();
+                    let second = write(&mut table, !pause_setter);
+                    resume_tx.send(()).unwrap();
+                    (paused.join().unwrap(), second)
+                });
+                let first = first.unwrap();
+                let second = second.unwrap();
+                let returned = if pause_setter {
+                    assert!(first.is_none());
+                    second.unwrap()
+                } else {
+                    assert!(second.is_none());
+                    first.unwrap()
+                };
+                // A retried edit returns the address committed by the setter;
+                // an edit committed first returns the address it observed.
+                expected.host_address = if pause_setter { None } else { address };
+                assert_eq!(returned, expected);
+                expected.host_address = address;
+                assert_eq!(stored_node(&table, id), expected);
+            }
+        }
+    }
+
     /// Builds a deterministic public `Node` for the serde baseline test.
     fn deterministic_node() -> Node {
         let creation_time = "2000-02-29T12:34:56.123456789Z"
@@ -1966,6 +2349,7 @@ mod test {
             .expect("valid RFC3339 timestamp");
         Node {
             id: 42,
+            host_address: Some("192.0.2.42".parse().unwrap()),
             name: "fixture-node".to_string(),
             name_draft: Some("fixture-draft".to_string()),
             profile: Some(Profile {
@@ -2026,6 +2410,7 @@ mod test {
             .parse::<jiff::Timestamp>()
             .expect("valid RFC3339 timestamp");
         Inner {
+            host_address: Some("192.0.2.42".parse().unwrap()),
             id: 42,
             name: "fixture-node".to_string(),
             name_draft: Some("fixture-draft".to_string()),

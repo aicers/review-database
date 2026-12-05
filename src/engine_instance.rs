@@ -517,6 +517,7 @@ mod tests {
     ) -> Node {
         let mut node = Node {
             id: 0,
+            host_address: None,
             name: name.to_string(),
             name_draft: None,
             profile,
