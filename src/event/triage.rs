@@ -118,73 +118,7 @@ impl StoredDetectionEvent {
 
 /// Resolves the display name of an attribute for a raw event kind.
 fn raw_event_attribute(kind: RawEventKind, name: &str) -> anyhow::Result<RawEventAttrKind> {
-    // Parse the attribute enums directly: attrievent's resolver accepts its
-    // own review-protocol version's RawEventKind, which can lag the version
-    // used here. Matching every kind also keeps new kinds a compile error.
-    macro_rules! parse {
-        ($attr:ident, $variant:ident) => {
-            name.parse::<$attr>().map(RawEventAttrKind::$variant)
-        };
-    }
-    let parsed = match kind {
-        RawEventKind::Conn => parse!(ConnAttr, Conn),
-        RawEventKind::Dns => parse!(DnsAttr, Dns),
-        RawEventKind::Http => parse!(HttpAttr, Http),
-        RawEventKind::Rdp => parse!(RdpAttr, Rdp),
-        RawEventKind::Smtp => parse!(SmtpAttr, Smtp),
-        RawEventKind::Ntlm => parse!(NtlmAttr, Ntlm),
-        RawEventKind::Kerberos => parse!(KerberosAttr, Kerberos),
-        RawEventKind::Ssh => parse!(SshAttr, Ssh),
-        RawEventKind::DceRpc => parse!(DceRpcAttr, DceRpc),
-        RawEventKind::Ftp => parse!(FtpAttr, Ftp),
-        RawEventKind::Mqtt => parse!(MqttAttr, Mqtt),
-        RawEventKind::Ldap => parse!(LdapAttr, Ldap),
-        RawEventKind::Tls => parse!(TlsAttr, Tls),
-        RawEventKind::Smb => parse!(SmbAttr, Smb),
-        RawEventKind::Nfs => parse!(NfsAttr, Nfs),
-        RawEventKind::Bootp => parse!(BootpAttr, Bootp),
-        RawEventKind::Dhcp => parse!(DhcpAttr, Dhcp),
-        RawEventKind::Radius => parse!(RadiusAttr, Radius),
-        RawEventKind::MalformedDns => parse!(MalformedDnsAttr, MalformedDns),
-        RawEventKind::Icmp => parse!(IcmpAttr, Icmp),
-        RawEventKind::ProcessCreate => parse!(ProcessCreateAttr, ProcessCreate),
-        RawEventKind::FileCreateTime => parse!(FileCreateTimeAttr, FileCreateTime),
-        RawEventKind::NetworkConnect => parse!(NetworkConnectAttr, NetworkConnect),
-        RawEventKind::ProcessTerminate => parse!(ProcessTerminateAttr, ProcessTerminate),
-        RawEventKind::DriverLoad => parse!(DriverLoadAttr, DriverLoad),
-        RawEventKind::ImageLoad => parse!(ImageLoadAttr, ImageLoad),
-        RawEventKind::CreateRemoteThread => parse!(CreateRemoteThreadAttr, CreateRemoteThread),
-        RawEventKind::RawAccessRead => parse!(RawAccessReadAttr, RawAccessRead),
-        RawEventKind::ProcessAccess => parse!(ProcessAccessAttr, ProcessAccess),
-        RawEventKind::FileCreate => parse!(FileCreateAttr, FileCreate),
-        RawEventKind::RegistryObjectAddDel => {
-            parse!(RegistryObjectAddDelAttr, RegistryObjectAddDel)
-        }
-        RawEventKind::RegistryValueSet => parse!(RegistryValueSetAttr, RegistryValueSet),
-        RawEventKind::RegistryKeyRename => parse!(RegistryKeyRenameAttr, RegistryKeyRename),
-        RawEventKind::FileCreateStreamHash => {
-            parse!(FileCreateStreamHashAttr, FileCreateStreamHash)
-        }
-        RawEventKind::PipeEvent => parse!(PipeEventAttr, PipeEvent),
-        RawEventKind::DnsQuery => parse!(DnsQueryAttr, DnsQuery),
-        RawEventKind::FileDelete => parse!(FileDeleteAttr, FileDelete),
-        RawEventKind::ProcessTamper => parse!(ProcessTamperAttr, ProcessTamper),
-        RawEventKind::FileDeleteDetected => parse!(FileDeleteDetectedAttr, FileDeleteDetected),
-        RawEventKind::SysmonServiceStateChange => {
-            parse!(SysmonServiceStateChangeAttr, SysmonServiceStateChange)
-        }
-        RawEventKind::SysmonConfigChange => parse!(SysmonConfigChangeAttr, SysmonConfigChange),
-        RawEventKind::SysmonError => parse!(SysmonErrorAttr, SysmonError),
-        RawEventKind::Amsi => parse!(AmsiAttr, Amsi),
-        RawEventKind::Etw => parse!(EtwAttr, Etw),
-        RawEventKind::Netflow5 => parse!(Netflow5Attr, Netflow5),
-        RawEventKind::Netflow9 => parse!(Netflow9Attr, Netflow9),
-        RawEventKind::WindowsEventLog => parse!(WindowsEventLogAttr, WindowsEventLog),
-        RawEventKind::Journald => parse!(JournaldAttr, Journald),
-        RawEventKind::Auditd => parse!(AuditdAttr, Auditd),
-        RawEventKind::Arp => parse!(ArpAttr, Arp),
-    };
-    parsed.map_err(|error| anyhow::anyhow!("Unknown attribute name: {error}"))
+    RawEventAttrKind::from_kind_and_attr_name(&kind, name)
 }
 
 /// A value read from a raw event body, in the form its comparison takes.
