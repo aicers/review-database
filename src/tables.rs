@@ -1,4 +1,6 @@
 mod agent;
+#[cfg(test)]
+mod allocation_test;
 mod backup_config;
 mod batch_info;
 mod category;
@@ -13,6 +15,7 @@ mod dai;
 mod engine_instance;
 mod external_service;
 mod instance_allocation;
+mod key_segment;
 mod label_db;
 mod lifecycle;
 mod model;
