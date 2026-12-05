@@ -73,6 +73,7 @@ fn stored_key(outcome: PutOutcome) -> i128 {
 fn insert_node(store: &Store, name: &str, customer: Option<u32>) -> u32 {
     let node = Node {
         id: 0,
+        host_address: None,
         name: name.to_string(),
         name_draft: None,
         profile: customer.map(|customer_id| NodeProfile {
