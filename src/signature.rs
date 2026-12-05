@@ -28,10 +28,12 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, anyhow};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
-use review_protocol::types::{DetectionModel, SignatureSource, SignatureStatusReport};
+use review_protocol::types::{
+    DetectionModel, SignatureRuleSet, SignatureRules, SignatureSource, SignatureStatusReport,
+};
 use rocksdb::{
-    ColumnFamily, DBIteratorWithThreadMode, Direction, IteratorMode, OptimisticTransactionDB,
-    OptimisticTransactionOptions, ReadOptions, Transaction, WriteOptions,
+    ColumnFamily, DBAccess, DBIteratorWithThreadMode, Direction, IteratorMode,
+    OptimisticTransactionDB, OptimisticTransactionOptions, ReadOptions, Transaction, WriteOptions,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -305,6 +307,21 @@ pub struct SignatureRuleOverride {
     pub time: Timestamp,
 }
 
+/// A policy called with the current and proposed delivered signature snapshots,
+/// respectively. See [`Store::set_signature_snapshot_validator`].
+pub type SignatureSnapshotValidator =
+    dyn Fn(&SignatureRules, &SignatureRules) -> Result<()> + Send + Sync;
+
+/// The error returned inside a signature mutation's `anyhow::Error` when a
+/// configured [`SignatureSnapshotValidator`] rejects its proposal.
+#[derive(Debug, Error)]
+#[error("signature snapshot rejected: {reason:#}")]
+pub struct SignatureSnapshotRejection {
+    /// The explanation supplied by the validator, including its error chain.
+    #[source]
+    pub reason: anyhow::Error,
+}
+
 /// The last signature status report of an engine instance.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SignatureStatus {
@@ -397,6 +414,7 @@ struct OverrideRow {
 /// The column families of the signature records.
 struct Families<'d> {
     db: &'d OptimisticTransactionDB,
+    validator: Option<&'d SignatureSnapshotValidator>,
     sources: &'d ColumnFamily,
     versions: &'d ColumnFamily,
     archives: &'d ColumnFamily,
@@ -445,6 +463,16 @@ fn override_of(key: &[u8]) -> Result<(SignatureSource, String)> {
         .context("signature rule id is not UTF-8")?
         .to_owned();
     Ok((source_of(source)?, rule_id))
+}
+
+fn disabled_rules(
+    rows: DBIteratorWithThreadMode<'_, impl DBAccess>,
+) -> Result<Vec<(SignatureSource, String)>> {
+    rows.map(|entry| {
+        let (key, _) = entry.context("cannot read signature rule overrides")?;
+        override_of(&key)
+    })
+    .collect()
 }
 
 /// Returns the four bytes a date sorts by in a daily key: the year with its
@@ -509,13 +537,17 @@ fn is_retryable(error: &rocksdb::Error) -> bool {
 }
 
 impl<'d> Families<'d> {
-    fn open(db: &'d OptimisticTransactionDB) -> Self {
+    fn open(
+        db: &'d OptimisticTransactionDB,
+        validator: Option<&'d SignatureSnapshotValidator>,
+    ) -> Self {
         let cf = |name| {
             db.cf_handle(name)
                 .expect("StateDb::open creates every family of MAP_NAMES")
         };
         Self {
             db,
+            validator,
             sources: cf(tables::SIGNATURE_SOURCES),
             versions: cf(tables::SIGNATURE_SOURCE_VERSIONS),
             archives: cf(tables::SIGNATURE_SOURCE_ARCHIVES),
@@ -639,7 +671,9 @@ impl<'d> Families<'d> {
     }
 
     /// Raises the push revision by one within `txn`, returning the new
-    /// value.
+    /// value after validating the staged changes. Every revision-raising
+    /// mutation writes the same key, so a concurrent commit forces the
+    /// losing transaction to rerun its mutation and validation.
     fn raise_revision(&self, txn: &Txn<'d>) -> Result<u64> {
         let current = txn
             .get_for_update_cf(self.revision, PUSH_REVISION_KEY, EXCLUSIVE)
@@ -650,7 +684,69 @@ impl<'d> Families<'d> {
             .context("signature push revision overflows")?;
         txn.put_cf(self.revision, PUSH_REVISION_KEY, next.to_be_bytes())
             .context("cannot write signature push revision")?;
+        if let Some(validate) = self.validator {
+            let read = txn.snapshot_read();
+            // Direct DB reads use the same snapshot as the transaction and
+            // exclude its pending writes. Transaction reads overlay them.
+            let before = self.read_snapshot(
+                self.db,
+                &read,
+                self.db
+                    .iterator_cf_opt(self.sources, txn.snapshot_read(), IteratorMode::Start),
+                self.db
+                    .iterator_cf_opt(self.overrides, txn.snapshot_read(), IteratorMode::Start),
+                current,
+            )?;
+            let after = self.read_snapshot(
+                &txn.0,
+                &read,
+                txn.iterator_cf(self.sources, IteratorMode::Start),
+                txn.iterator_cf(self.overrides, IteratorMode::Start),
+                next,
+            )?;
+            validate(&before, &after).map_err(|reason| SignatureSnapshotRejection { reason })?;
+        }
         Ok(next)
+    }
+
+    fn read_snapshot<D: DBAccess>(
+        &self,
+        db: &D,
+        read: &ReadOptions,
+        sources: DBIteratorWithThreadMode<'_, D>,
+        overrides: DBIteratorWithThreadMode<'_, D>,
+        revision: u64,
+    ) -> Result<SignatureRules> {
+        let mut sets = Vec::new();
+        for entry in sources {
+            let (key, value) = entry.context("cannot read signature sources")?;
+            let row: SourceRow = deserialize(&value)?;
+            let Some(id) = row.applied.filter(|_| row.enabled) else {
+                continue;
+            };
+            let version = db
+                .get_cf_opt(self.versions, id.to_be_bytes(), read)
+                .with_context(|| format!("cannot read applied signature version {id}"))?
+                .with_context(|| format!("applied signature version {id} is missing"))?;
+            let version: SignatureVersion = deserialize(&version)?;
+            let rules = db
+                .get_cf_opt(self.rule_sets, id.to_be_bytes(), read)
+                .with_context(|| format!("cannot read signature rule set for version {id}"))?
+                .with_context(|| format!("signature rule set for version {id} is missing"))?;
+            sets.push(SignatureRuleSet {
+                source: source_of(&key)?,
+                source_version: version.source_version,
+                converter_version: version.converter_version.with_context(|| {
+                    format!("applied signature version {id} has no converter version")
+                })?,
+                rules,
+            });
+        }
+        Ok(SignatureRules {
+            revision,
+            sets,
+            disabled_rules: disabled_rules(overrides)?,
+        })
     }
 
     /// Allocates a version id within `txn`.
@@ -690,7 +786,33 @@ impl<'d> Families<'d> {
 
 impl Store {
     fn signature_families(&self) -> Families<'_> {
-        Families::open(self.states.db())
+        Families::open(
+            self.states.db(),
+            self.signature_snapshot_validator.as_deref(),
+        )
+    }
+
+    /// Sets the optional policy for mutations that advance the signature push revision.
+    ///
+    /// The validator receives two [`SignatureRules`] values from the same
+    /// transaction. The first describes the state at the start of the attempt.
+    /// The second includes all pending changes and the proposed revision. Each
+    /// contains the compiled rule sets of enabled sources with an applied version,
+    /// ordered by source key, and all disabled-rule overrides as source and rule
+    /// ID pairs, including overrides for disabled sources. The validator supplies
+    /// any frame encoding and budget policy. It can compare the two snapshots to
+    /// allow incremental reductions when the existing snapshot exceeds its budget.
+    ///
+    /// An error from the validator is returned as a [`SignatureSnapshotRejection`]
+    /// and discards the entire mutation, including the revision change. The
+    /// validator may run concurrently and run again after a transaction conflict,
+    /// so it should be side-effect-free. New stores start with no validator. Passing
+    /// `None` restores the default behavior, which has no snapshot validation.
+    pub fn set_signature_snapshot_validator(
+        &mut self,
+        validator: Option<Box<SignatureSnapshotValidator>>,
+    ) {
+        self.signature_snapshot_validator = validator;
     }
 
     /// Stores a received version of a signature source as `Converting`,
@@ -864,7 +986,8 @@ impl Store {
     ///
     /// Returns an error, and changes nothing, if the database operation
     /// fails, or with a [`SignatureError`] inside if the version does not
-    /// exist or is neither `Staged` nor `Kept`.
+    /// exist or is neither `Staged` nor `Kept`. If the validator rejects
+    /// the proposed snapshot, the error contains a [`SignatureSnapshotRejection`].
     pub fn apply_signature_version(&self, version_id: u64) -> Result<u64> {
         let f = self.signature_families();
         f.run("apply a signature version", |txn| {
@@ -909,7 +1032,8 @@ impl Store {
     ///
     /// Returns an error, and changes nothing, if the database operation
     /// fails, or with a [`SignatureError`] inside if the version does not
-    /// exist or is in another state.
+    /// exist or is in another state. If the validator rejects the proposed
+    /// snapshot, the error contains a [`SignatureSnapshotRejection`].
     pub fn complete_signature_reconversion(
         &self,
         version_id: u64,
@@ -956,7 +1080,8 @@ impl Store {
     ///
     /// Returns an error, and changes nothing, if the database operation
     /// fails, or with a [`SignatureError`] inside if the version does not
-    /// exist or is in another state.
+    /// exist or is in another state. If the validator rejects the proposed
+    /// snapshot, the error contains a [`SignatureSnapshotRejection`].
     pub fn fail_signature_reconversion(
         &self,
         version_id: u64,
@@ -996,7 +1121,8 @@ impl Store {
     /// # Errors
     ///
     /// Returns an error, and changes nothing, if the database operation
-    /// fails.
+    /// fails or the validator rejects the proposal, in which case the
+    /// error contains a [`SignatureSnapshotRejection`].
     pub fn set_signature_source_enabled(
         &self,
         source: SignatureSource,
@@ -1023,7 +1149,8 @@ impl Store {
     /// # Errors
     ///
     /// Returns an error, and changes nothing, if the database operation
-    /// fails.
+    /// fails or the validator rejects the proposal, in which case the
+    /// error contains a [`SignatureSnapshotRejection`].
     pub fn disable_signature_rule(
         &self,
         source: SignatureSource,
@@ -1059,7 +1186,8 @@ impl Store {
     /// # Errors
     ///
     /// Returns an error, and changes nothing, if the database operation
-    /// fails.
+    /// fails or the validator rejects the proposal, in which case the
+    /// error contains a [`SignatureSnapshotRejection`].
     pub fn enable_signature_rule(
         &self,
         source: SignatureSource,
@@ -1117,12 +1245,7 @@ impl Store {
     /// cannot be decoded.
     pub fn signature_disabled_rules(&self) -> Result<Vec<(SignatureSource, String)>> {
         let f = self.signature_families();
-        f.db.iterator_cf(f.overrides, IteratorMode::Start)
-            .map(|entry| {
-                let (key, _) = entry.context("cannot read signature rule overrides")?;
-                override_of(&key)
-            })
-            .collect()
+        disabled_rules(f.db.iterator_cf(f.overrides, IteratorMode::Start))
     }
 
     /// Returns the push revision of the signature rule sets; 0 before any
