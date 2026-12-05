@@ -317,7 +317,6 @@ pub type SignatureSnapshotValidator =
 #[derive(Debug, Error)]
 #[error("signature snapshot rejected: {reason:#}")]
 pub struct SignatureSnapshotRejection {
-    /// The explanation supplied by the validator, including its error chain.
     #[source]
     pub reason: anyhow::Error,
 }
@@ -670,10 +669,10 @@ impl<'d> Families<'d> {
         self.put_version(txn, &version)
     }
 
-    /// Raises the push revision by one within `txn`, returning the new
-    /// value after validating the staged changes. Every revision-raising
-    /// mutation writes the same key, so a concurrent commit forces the
-    /// losing transaction to rerun its mutation and validation.
+    /// Raises the push revision by one within `txn`, returning the new value.
+    ///
+    /// Every revision bump writes this key, so a concurrent commit conflicts
+    /// and the loser reruns the mutation and its validation.
     fn raise_revision(&self, txn: &Txn<'d>) -> Result<u64> {
         let current = txn
             .get_for_update_cf(self.revision, PUSH_REVISION_KEY, EXCLUSIVE)
@@ -792,22 +791,20 @@ impl Store {
         )
     }
 
-    /// Sets the optional policy for mutations that advance the signature push revision.
+    /// Sets the policy for mutations that advance the signature push revision.
     ///
-    /// The validator receives two [`SignatureRules`] values from the same
-    /// transaction. The first describes the state at the start of the attempt.
-    /// The second includes all pending changes and the proposed revision. Each
-    /// contains the compiled rule sets of enabled sources with an applied version,
-    /// ordered by source key, and all disabled-rule overrides as source and rule
-    /// ID pairs, including overrides for disabled sources. The validator supplies
-    /// any frame encoding and budget policy. It can compare the two snapshots to
-    /// allow incremental reductions when the existing snapshot exceeds its budget.
+    /// The policy sees the snapshot at the start of the attempt and the
+    /// snapshot of the pending changes, including the proposed revision.
+    /// Each lists compiled rule sets of enabled sources with an applied
+    /// version, in source-key order, and every disabled-rule override,
+    /// including overrides of disabled sources. The caller measures frames
+    /// and decides the budget, and may accept a change that only shrinks an
+    /// already oversized snapshot.
     ///
-    /// An error from the validator is returned as a [`SignatureSnapshotRejection`]
-    /// and discards the entire mutation, including the revision change. The
-    /// validator may run concurrently and run again after a transaction conflict,
-    /// so it should be side-effect-free. New stores start with no validator. Passing
-    /// `None` restores the default behavior, which has no snapshot validation.
+    /// A rejection comes back from the mutation as a
+    /// [`SignatureSnapshotRejection`] and discards that mutation. The policy
+    /// may run concurrently, and again after a commit conflict, so it must
+    /// be side-effect-free. `None` clears it.
     pub fn set_signature_snapshot_validator(
         &mut self,
         validator: Option<Box<SignatureSnapshotValidator>>,

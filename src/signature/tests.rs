@@ -331,8 +331,6 @@ fn validator_observes_each_delivered_signature_change() {
     }
 }
 
-// A small caller-defined budget in units of compiled bytes. Production callers
-// supply their own size measurement and determine whether a reduction suffices.
 fn rule_bytes(snapshot: &SignatureRules) -> usize {
     snapshot.sets.iter().map(|set| set.rules.len()).sum()
 }
@@ -372,7 +370,6 @@ fn snapshot_budget_accepts_boundary_and_rejects_apply_atomically() {
     );
     assert_eq!(snapshot(store), before);
 
-    // Removing the validator restores legacy behavior on the same store.
     t.store.set_signature_snapshot_validator(None);
     assert_eq!(t.store.apply_signature_version(excess).unwrap(), 5);
 }
