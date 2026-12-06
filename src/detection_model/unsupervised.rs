@@ -1800,7 +1800,117 @@ mod tests {
         assert_eq!(detector_models("detectors = 1"), Vec::<String>::new());
     }
 
-    const WINDOW_OUTLIER: &str = "[detectors.detection_models.window_outlier]\nenabled = true\n";
+    const WINDOW_OUTLIER: &str = "[detectors.detection_models.window_outlier]\nenabled = \
+                                 true\npcap_sessions = 100\n";
+
+    #[test]
+    fn window_outlier_fills_pcap_sessions_in_each_section_form() {
+        let head = format!("{}source_sensors = {{}}\n", detector(TLS));
+        for (section, completed) in [
+            (
+                "\n[detectors.detection_models.window_outlier]\nenabled = true\n",
+                format!("\n{WINDOW_OUTLIER}"),
+            ),
+            (
+                "detection_models.window_outlier.enabled = true\n",
+                "detection_models.window_outlier.enabled = true\n\
+                 detection_models.window_outlier.pcap_sessions = 100\n"
+                    .to_owned(),
+            ),
+            (
+                "detection_models = { window_outlier = { enabled = true } }\n",
+                "detection_models = { window_outlier = { enabled = true, pcap_sessions = \
+                 100 } }\n"
+                    .to_owned(),
+            ),
+        ] {
+            both(&format!("{head}{section}"), &format!("{head}{completed}"));
+        }
+        both(&head, &format!("{head}\n{WINDOW_OUTLIER}"));
+    }
+
+    #[test]
+    fn window_outlier_keeps_valid_pcap_sessions() {
+        for value in ["1", "1000", "250"] {
+            let document = format!(
+                "{}source_sensors = {{}}\n\n{}",
+                detector(TLS),
+                WINDOW_OUTLIER.replace("pcap_sessions = 100", &format!("pcap_sessions = {value}"))
+            );
+            both(&document, &document);
+        }
+    }
+
+    #[test]
+    fn window_outlier_refuses_pcap_sessions_outside_the_range_or_of_another_type() {
+        for value in ["0", "1001", "-1", "\"100\"", "100.0"] {
+            let document = format!(
+                "{}[detectors.detection_models.window_outlier]\n\
+                 enabled = true\npcap_sessions = {value}\n",
+                detector(TLS)
+            );
+            let error = if ["0", "1001", "-1"].contains(&value) {
+                DetectionModelsSectionError::OutOfRange {
+                    section: "window_outlier".to_owned(),
+                    key: "pcap_sessions".to_owned(),
+                    value: value.to_owned(),
+                    min: "1".to_owned(),
+                    max: "1000".to_owned(),
+                }
+            } else {
+                DetectionModelsSectionError::TypeMismatch {
+                    section: "window_outlier".to_owned(),
+                    key: "pcap_sessions".to_owned(),
+                    expected: OperatorValueType::Integer,
+                }
+            };
+            for mode in [CompletionMode::Apply, CompletionMode::Recomplete] {
+                let actual = run(&document, mode).unwrap_err();
+                assert_eq!(
+                    path(&actual),
+                    "detectors[0].detection_models.window_outlier.pcap_sessions"
+                );
+                assert_eq!(actual, at(0, error.clone(), Some(value)), "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn pcap_sessions_is_unknown_for_far_outlier() {
+        let document = format!(
+            "{}[detectors.detection_models.far_outlier]\n\
+             enabled = true\npcap_sessions = 100\n",
+            detector(WEB)
+        );
+        for mode in [CompletionMode::Apply, CompletionMode::Recomplete] {
+            assert_eq!(
+                run(&document, mode),
+                Err(at(
+                    0,
+                    DetectionModelsSectionError::UnknownKey {
+                        section: "far_outlier".to_owned(),
+                        key: "pcap_sessions".to_owned(),
+                    },
+                    None,
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn custom_time_series_detector_refuses_window_outlier() {
+        let document = format!("{}\n{WINDOW_OUTLIER}", detector(CUSTOM));
+        assert_eq!(
+            apply(&document),
+            Err(at(
+                0,
+                DetectionModelsSectionError::DisallowedModel {
+                    section: "window_outlier".to_owned(),
+                },
+                None,
+            ))
+        );
+    }
 
     /// Returns a detector of `model` with `sources`, given as TOML.
     fn sourced(model: &str, sources: &str) -> String {
@@ -1970,8 +2080,10 @@ mod tests {
         both(
             &document,
             &format!(
-                "{}detection_models.window_outlier.enabled = false\nsource_sensors = {{ \"43\" = \
-                 [\"s3\"] }}\n\n[detectors.extra]\nx = 1\n",
+                "{}detection_models.window_outlier.enabled = false\n\
+                 source_sensors = {{ \"43\" = [\"s3\"] }}\n\
+                 detection_models.window_outlier.pcap_sessions = 100\n\n\
+                 [detectors.extra]\nx = 1\n",
                 sourced(TLS, r#"["43"]"#)
             ),
         );

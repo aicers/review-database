@@ -2103,7 +2103,8 @@ mod tests {
     /// An Unsupervised Engine model of the `server_daily_tls` time-series
     /// type.
     const TLS_MODEL: &str = "tls";
-    const WINDOW_OUTLIER: &str = "[detectors.detection_models.window_outlier]\nenabled = true\n";
+    const WINDOW_OUTLIER: &str = "[detectors.detection_models.window_outlier]\nenabled = \
+                                 true\npcap_sessions = 100\n";
 
     /// Inserts a custom time series generation policy `name` of
     /// [`CUSTOMER`], reading `sensors`, and returns its id.
