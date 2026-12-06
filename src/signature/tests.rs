@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use jiff::civil::date;
 use review_protocol::types::{LoadedSignatureSet, RawEventKind, TruncatedCount};
@@ -229,6 +231,278 @@ fn assert_consistent(store: &Store, source: SignatureSource) {
             }
         }
     }
+}
+
+#[test]
+fn validator_observes_each_delivered_signature_change() {
+    let mut t = setup_store();
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&attempts);
+    t.store
+        .set_signature_snapshot_validator(Some(Box::new(move |before, after| {
+            captured
+                .lock()
+                .unwrap()
+                .push((before.clone(), after.clone()));
+            Ok(())
+        })));
+    let store = &t.store;
+    let first = stage(store, ET, "first", 1);
+    assert_eq!(
+        store.set_signature_source_enabled(ET, true).unwrap(),
+        Some(1)
+    );
+    assert_eq!(store.apply_signature_version(first).unwrap(), 2);
+    let second = apply_new(store, ET, "second", 2);
+    assert_eq!(store.apply_signature_version(first).unwrap(), 4);
+    assert_eq!(
+        store
+            .disable_signature_rule(SIGMA, HOG, "operator", at(110))
+            .unwrap(),
+        Some(5)
+    );
+    assert_eq!(
+        store
+            .disable_signature_rule(SIGMA, HOG, "other", at(111))
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.enable_signature_rule(SIGMA, HOG).unwrap(), Some(6));
+
+    let success = SignatureReconversionSuccess {
+        converter_version: "conv-2",
+        rule_set: b"recompiled",
+        summary: "reconverted",
+        previous_rule_count: Some(1),
+        rule_count: 2,
+        time: at(112),
+    };
+    assert_eq!(
+        store
+            .complete_signature_reconversion(first, &success)
+            .unwrap(),
+        Some(7)
+    );
+    assert_eq!(
+        store
+            .complete_signature_reconversion(second, &success)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .fail_signature_reconversion(first, "conv-3", "failed", at(113))
+            .unwrap(),
+        Some(8)
+    );
+
+    let compiled = |source_version: &str, converter_version: &str, rules| SignatureRuleSet {
+        source: ET,
+        source_version: source_version.to_owned(),
+        converter_version: converter_version.to_owned(),
+        rules,
+    };
+    let first = compiled("first", "conv-1", rules_of(first));
+    let second = compiled("second", "conv-1", rules_of(second));
+    let recompiled = compiled("first", "conv-2", success.rule_set.to_vec());
+    let expected = [
+        (0, vec![], vec![]),
+        (1, vec![], vec![]),
+        (2, vec![first.clone()], vec![]),
+        (3, vec![second], vec![]),
+        (4, vec![first.clone()], vec![]),
+        (5, vec![first.clone()], vec![(SIGMA, HOG.to_owned())]),
+        (6, vec![first], vec![]),
+        (7, vec![recompiled], vec![]),
+        (8, vec![], vec![]),
+    ]
+    .map(|(revision, sets, disabled_rules)| SignatureRules {
+        revision,
+        sets,
+        disabled_rules,
+    });
+    let attempts = attempts.lock().unwrap();
+    assert_eq!(attempts.len(), expected.len() - 1);
+    for ((before, after), pair) in attempts.iter().zip(expected.windows(2)) {
+        let [previous, proposed] = pair else {
+            unreachable!()
+        };
+        assert_eq!((before, after), (previous, proposed));
+    }
+}
+
+fn rule_bytes(snapshot: &SignatureRules) -> usize {
+    snapshot.sets.iter().map(|set| set.rules.len()).sum()
+}
+
+fn check_budget(proposed: usize, budget: usize) -> Result<()> {
+    anyhow::ensure!(
+        proposed <= budget,
+        "snapshot uses {proposed} bytes, budget is {budget}"
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_budget_accepts_boundary_and_rejects_apply_atomically() {
+    let mut t = setup_store();
+    let boundary = rules_of(1).len();
+    t.store
+        .set_signature_snapshot_validator(Some(Box::new(move |_, after| {
+            check_budget(rule_bytes(after), boundary)
+        })));
+    let store = &t.store;
+    store.set_signature_source_enabled(ET, true).unwrap();
+    store.set_signature_source_enabled(SIGMA, true).unwrap();
+    apply_new(store, ET, "at-boundary", 1);
+    store
+        .disable_signature_rule(ET, HOG, "operator", at(110))
+        .unwrap();
+    let excess = stage(store, SIGMA, "over-boundary", 1);
+    let before = snapshot(store);
+    let rejected = store.apply_signature_version(excess).unwrap_err();
+    let rejection = rejected
+        .downcast_ref::<SignatureSnapshotRejection>()
+        .unwrap();
+    assert_eq!(
+        rejection.reason.to_string(),
+        format!("snapshot uses {} bytes, budget is {boundary}", boundary * 2)
+    );
+    assert_eq!(snapshot(store), before);
+
+    t.store.set_signature_snapshot_validator(None);
+    assert_eq!(t.store.apply_signature_version(excess).unwrap(), 5);
+}
+
+#[test]
+fn rejection_discards_rollback_overrides_and_reconversion() {
+    let mut t = setup_store();
+    let kept = apply_new(&t.store, ET, "kept", 1);
+    let applied = apply_new(&t.store, ET, "applied", 2);
+    t.store.set_signature_source_enabled(ET, true).unwrap();
+    t.store
+        .disable_signature_rule(ET, HOG, "operator", at(110))
+        .unwrap();
+    t.store
+        .set_signature_snapshot_validator(Some(Box::new(|_, _| {
+            Err(anyhow!("rejected by caller"))
+        })));
+    let store = &t.store;
+    let before = snapshot(store);
+    let assert_rejected = |result: Result<Option<u64>>| {
+        assert!(result.unwrap_err().is::<SignatureSnapshotRejection>());
+        assert_eq!(snapshot(store), before);
+    };
+    assert_rejected(store.apply_signature_version(kept).map(Some));
+    assert_rejected(store.disable_signature_rule(ET, OTHER_HOG, "operator", at(111)));
+    assert_rejected(store.enable_signature_rule(ET, HOG));
+    assert_rejected(store.set_signature_source_enabled(ET, false));
+    assert_rejected(store.fail_signature_reconversion(applied, "conv-2", "failed", at(112)));
+    assert_rejected(store.complete_signature_reconversion(
+        applied,
+        &SignatureReconversionSuccess {
+            converter_version: "conv-2",
+            rule_set: b"recompiled",
+            summary: "reconverted",
+            previous_rule_count: Some(1),
+            rule_count: 2,
+            time: at(113),
+        },
+    ));
+}
+
+#[test]
+fn validator_can_accept_multiple_reductions_from_an_oversized_snapshot() {
+    let mut t = setup_store();
+    for source in ALL_SOURCES {
+        apply_new(&t.store, source, "applied", 1);
+        t.store.set_signature_source_enabled(source, true).unwrap();
+    }
+    let budget = rules_of(1).len();
+    t.store
+        .set_signature_snapshot_validator(Some(Box::new(move |before, after| {
+            let proposed = rule_bytes(after);
+            if proposed < rule_bytes(before) {
+                return Ok(());
+            }
+            check_budget(proposed, budget)
+        })));
+    let store = &t.store;
+    assert_eq!(
+        store.set_signature_source_enabled(ET, false).unwrap(),
+        Some(7)
+    );
+    assert_eq!(
+        store.set_signature_source_enabled(SIGMA, false).unwrap(),
+        Some(8)
+    );
+    let rejected = store.set_signature_source_enabled(ET, true).unwrap_err();
+    assert!(rejected.is::<SignatureSnapshotRejection>());
+    assert_eq!(store.signature_push_revision().unwrap(), 8);
+    assert!(!store.signature_source(ET).unwrap().enabled);
+}
+
+#[test]
+fn concurrent_snapshot_proposals_are_revalidated_after_a_conflict() {
+    let mut t = setup_store();
+    t.store.set_signature_source_enabled(ET, true).unwrap();
+    t.store.set_signature_source_enabled(SIGMA, true).unwrap();
+    let first = stage(&t.store, ET, "first", 1);
+    let second = stage(&t.store, SIGMA, "second", 1);
+
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&attempts);
+    let both_validating = Condvar::new();
+    t.store
+        .set_signature_snapshot_validator(Some(Box::new(move |before, after| {
+            let mut attempts = captured.lock().unwrap();
+            attempts.push((
+                before.revision,
+                before.sets.len(),
+                after.revision,
+                after.sets.len(),
+            ));
+            if before.revision == 2 {
+                // Force both proposals to see revision 2 before either can commit.
+                both_validating.notify_all();
+                let (attempts, _) = both_validating
+                    .wait_timeout_while(attempts, Duration::from_secs(10), |attempts| {
+                        attempts.len() < 2
+                    })
+                    .unwrap();
+                assert!(
+                    attempts.len() >= 2,
+                    "both initial proposals must reach validation"
+                );
+            }
+            check_budget(rule_bytes(after), rules_of(1).len())
+        })));
+    let store = &t.store;
+    let results = std::thread::scope(|scope| {
+        let a = scope.spawn(|| store.apply_signature_version(first));
+        let b = scope.spawn(|| store.apply_signature_version(second));
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    let mut committed = 0;
+    for (id, result) in [first, second].into_iter().zip(results) {
+        match result {
+            Ok(revision) => {
+                committed += 1;
+                assert_eq!(revision, 3);
+                assert_eq!(state_of(store, id), Some(SignatureVersionState::Applied));
+            }
+            Err(error) => {
+                assert!(error.is::<SignatureSnapshotRejection>(), "{error:#}");
+                assert_eq!(state_of(store, id), Some(SignatureVersionState::Staged));
+            }
+        }
+    }
+    assert_eq!(committed, 1);
+    assert_eq!(store.signature_push_revision().unwrap(), 3);
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        [(2, 0, 3, 1), (2, 0, 3, 1), (3, 1, 4, 2)]
+    );
 }
 
 #[test]

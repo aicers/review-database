@@ -78,8 +78,8 @@ pub use self::senta_endpoint::EndpointDetectionEventError;
 pub use self::signature::{
     NewSignatureVersion, SignatureError, SignatureOrderKey, SignatureOrigin, SignatureReconversion,
     SignatureReconversionOutcome, SignatureReconversionSuccess, SignatureRuleOverride,
-    SignatureSourceState, SignatureStatus, SignatureTruncationDaily, SignatureVersion,
-    SignatureVersionState,
+    SignatureSnapshotRejection, SignatureSnapshotValidator, SignatureSourceState, SignatureStatus,
+    SignatureTruncationDaily, SignatureVersion, SignatureVersionState,
 };
 use self::tables::StateDb;
 pub use self::tables::{
@@ -170,6 +170,7 @@ pub struct Store {
     pretrained: PathBuf,
     classifier_fm: classifier_fs::ClassifierFileManager,
     country_lookup: Option<geo::SharedCountryLookup>,
+    signature_snapshot_validator: Option<Box<SignatureSnapshotValidator>>,
     /// The model-files lock. Every operation that reads a model record and
     /// then writes or removes its classifier files, or reads a classifier
     /// file for a record, holds it throughout; see `model_lifecycle`.
@@ -229,6 +230,7 @@ impl Store {
             pretrained,
             classifier_fm,
             country_lookup,
+            signature_snapshot_validator: None,
             model_files: Mutex::new(()),
             #[cfg(test)]
             model_files_hook: Mutex::new(None),
