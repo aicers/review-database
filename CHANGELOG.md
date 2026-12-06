@@ -5,6 +5,18 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.80.1](https://github.com/aicers/review-database/compare/0.80.0...0.80.1) - 2026-12-06
+
+### Added
+
+- add the WindowOutlier pcap_sessions operator value ([#1220](https://github.com/aicers/review-database/pull/1220))
+- *(signature)* validate proposed snapshots before commit ([#1217](https://github.com/aicers/review-database/pull/1217))
+
+### Other
+
+- unify transactional contention detection and retries ([#1200](https://github.com/aicers/review-database/pull/1200))
+- *(tables)* share allocation key codec and move allocator tests into sibling modules ([#1204](https://github.com/aicers/review-database/pull/1204))
+
 ## [0.80.0](https://github.com/aicers/review-database/compare/0.79.1...0.80.0) - 2026-12-05
 
 ### Added
