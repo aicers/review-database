@@ -171,7 +171,6 @@ pub(crate) fn dns_body(orig: IpAddr, resp: IpAddr) -> RawEventBody {
         orig_l2_bytes: 80,
         resp_l2_bytes: 120,
         query: "example.com".to_string(),
-        answer: vec!["192.0.2.80".to_string()],
         trans_id: 1,
         rtt: 1,
         qclass: 1,
@@ -181,7 +180,27 @@ pub(crate) fn dns_body(orig: IpAddr, resp: IpAddr) -> RawEventBody {
         tc_flag: false,
         rd_flag: true,
         ra_flag: true,
-        ttl: vec![60, 120],
+        ad_flag: false,
+        cd_flag: false,
+        answers: vec![
+            raw_event::DnsResourceRecord {
+                name: "example.com".to_string(),
+                rtype: 1,
+                class: 1,
+                ttl: 60,
+                data: raw_event::DnsRecordData::Address(ip("192.0.2.80")),
+            },
+            raw_event::DnsResourceRecord {
+                name: "example.com".to_string(),
+                rtype: 5,
+                class: 1,
+                ttl: 120,
+                data: raw_event::DnsRecordData::Name("alias.example.com".to_string()),
+            },
+        ],
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
     })
 }
 

@@ -323,7 +323,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
             };
             network_attr!(attr, DnsAttr, b, {
                 DnsAttr::Query => AttrValue::String(&b.query),
-                DnsAttr::Answer => AttrValue::VecString(Cow::Borrowed(&b.answer)),
+                DnsAttr::Answer => AttrValue::VecString(Cow::Owned(b.answer_texts())),
                 DnsAttr::TransId => AttrValue::UInt(b.trans_id.into()),
                 DnsAttr::Rtt => AttrValue::SInt(b.rtt),
                 DnsAttr::QClass => AttrValue::UInt(b.qclass.into()),
@@ -334,7 +334,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 DnsAttr::RD => AttrValue::Bool(b.rd_flag),
                 DnsAttr::RA => AttrValue::Bool(b.ra_flag),
                 DnsAttr::Ttl => AttrValue::VecSInt(Cow::Owned(
-                    b.ttl.iter().map(|&ttl| i64::from(ttl)).collect(),
+                    b.answer_ttls().into_iter().map(i64::from).collect(),
                 )),
             })
         }
@@ -1761,6 +1761,137 @@ mod tests {
             score_of(&dns, policy(1, vec![ttl, rd], Vec::new(), 0.0)),
             2.0,
         );
+    }
+
+    #[test]
+    fn dns_attributes_and_policies_read_only_the_answer_section() {
+        let body = dns_with_response_sections();
+        let RawEventBody::Dns(dns) = &body else {
+            unreachable!()
+        };
+        let Some(AttrValue::VecString(Cow::Owned(answers))) =
+            attr_value(&body, RawEventAttrKind::Dns(DnsAttr::Answer))
+        else {
+            panic!("DNS answers are owned strings");
+        };
+        assert_eq!(answers, dns.answer_texts());
+        assert_eq!(
+            answers,
+            ["alias.example.com", "10 mail.example.com", "192.0.2.80"]
+        );
+        let Some(AttrValue::VecSInt(ttls)) = attr_value(&body, RawEventAttrKind::Dns(DnsAttr::Ttl))
+        else {
+            panic!("DNS TTLs are signed integers");
+        };
+        assert_eq!(
+            ttls.as_ref(),
+            dns.answer_ttls()
+                .into_iter()
+                .map(i64::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(ttls.as_ref(), [120, i64::from(u32::MAX), 60]);
+
+        let record = on(body);
+        for (answer, expected_score) in [
+            ("alias.example.com", 1.0),
+            ("10 mail.example.com", 1.0),
+            ("192.0.2.80", 1.0),
+            ("ns.example.com", 0.0),
+            ("192.0.2.53", 0.0),
+        ] {
+            let comparison = attr(
+                RawEventKind::Dns,
+                DnsAttr::Answer,
+                ValueKind::String,
+                AttrCmpKind::Contain,
+                serialize(&answer),
+                Some(1.0),
+            );
+            assert_score(
+                score_of(&record, policy(1, vec![comparison], Vec::new(), 0.0)),
+                expected_score,
+            );
+        }
+        for (ttl, expected_score) in [
+            (120_i64, 1.0),
+            (i64::from(u32::MAX), 1.0),
+            (60, 1.0),
+            (600, 0.0),
+            (900, 0.0),
+        ] {
+            let comparison = attr(
+                RawEventKind::Dns,
+                DnsAttr::Ttl,
+                ValueKind::Integer,
+                AttrCmpKind::Equal,
+                serialize(&ttl),
+                Some(1.0),
+            );
+            assert_score(
+                score_of(&record, policy(1, vec![comparison], Vec::new(), 0.0)),
+                expected_score,
+            );
+        }
+    }
+
+    #[test]
+    fn dns_attributes_are_empty_without_answers() {
+        let mut body = dns_with_response_sections();
+        let RawEventBody::Dns(dns) = &mut body else {
+            unreachable!()
+        };
+        dns.answers.clear();
+        assert_eq!(dns.authorities.len(), 1);
+        assert_eq!(dns.additionals.len(), 1);
+        assert!(matches!(
+            attr_value(&body, RawEventAttrKind::Dns(DnsAttr::Answer)),
+            Some(AttrValue::VecString(values)) if values.is_empty()
+        ));
+        assert!(matches!(
+            attr_value(&body, RawEventAttrKind::Dns(DnsAttr::Ttl)),
+            Some(AttrValue::VecSInt(values)) if values.is_empty()
+        ));
+    }
+
+    fn dns_with_response_sections() -> RawEventBody {
+        let RawEventBody::Dns(mut dns) = dns_body(ip("192.0.2.1"), ip("198.51.100.1")) else {
+            unreachable!()
+        };
+        let record = |rtype, ttl, data| raw_event::DnsResourceRecord {
+            name: "example.com".to_string(),
+            rtype,
+            class: 1,
+            ttl,
+            data,
+        };
+        dns.answers = vec![
+            record(
+                5,
+                120,
+                raw_event::DnsRecordData::Name("alias.example.com".to_string()),
+            ),
+            record(
+                15,
+                u32::MAX,
+                raw_event::DnsRecordData::Mx {
+                    preference: 10,
+                    exchange: "mail.example.com".to_string(),
+                },
+            ),
+            record(1, 60, raw_event::DnsRecordData::Address(ip("192.0.2.80"))),
+        ];
+        dns.authorities = vec![record(
+            2,
+            600,
+            raw_event::DnsRecordData::Name("ns.example.com".to_string()),
+        )];
+        dns.additionals = vec![record(
+            1,
+            900,
+            raw_event::DnsRecordData::Address(ip("192.0.2.53")),
+        )];
+        RawEventBody::Dns(dns)
     }
 
     #[test]
