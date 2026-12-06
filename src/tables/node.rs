@@ -603,7 +603,7 @@ impl<'d> Table<'d> {
     pub fn put(&self, entry: &Node) -> Result<u32> {
         // Use optimistic transactions to atomically check hostname uniqueness and perform all writes
         // This ensures no race condition can occur between the check and insert
-        'outer: loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.node.raw().db().transaction();
 
             // Check hostname uniqueness within the transaction
@@ -648,11 +648,6 @@ impl<'d> Table<'d> {
             let node_id = match self.node.raw().insert_fresh_with_transaction(inner, &txn) {
                 Ok(id) => id,
                 Err(e) => {
-                    if e.to_string().contains("Resource busy")
-                        || e.to_string().contains("already exists")
-                    {
-                        continue 'outer;
-                    }
                     return Err(e);
                 }
             };
@@ -663,42 +658,22 @@ impl<'d> Table<'d> {
             for agent in &entry.agents {
                 let mut agent = agent.clone();
                 agent.node_id = node_id;
-                if let Err(e) = self.agent.put_in_transaction(&txn, &agent, customer) {
-                    if is_write_conflict(&e) {
-                        continue 'outer;
-                    }
-                    return Err(e);
-                }
+                self.agent.put_in_transaction(&txn, &agent, customer)?;
             }
 
             // Insert external services within the same transaction
             for external_service in &entry.external_services {
                 let mut external_service = external_service.clone();
                 external_service.node_id = node_id;
-                if let Err(e) = self
-                    .external_service
-                    .put_with_transaction(&external_service, &txn)
-                {
-                    if e.to_string().contains("Resource busy")
-                        || e.to_string().contains("already exists")
-                    {
-                        continue 'outer;
-                    }
-                    return Err(e);
-                }
+                self.external_service
+                    .put_with_transaction(&external_service, &txn)?;
             }
 
             // Commit the entire transaction atomically
-            match txn.commit() {
-                Ok(()) => return Ok(node_id),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to insert node and associated data");
-                    }
-                    // Transaction failed due to conflict, retry
-                }
-            }
-        }
+            txn.commit()
+                .context("failed to insert node and associated data")?;
+            Ok(node_id)
+        })
     }
 
     /// Replaces the operator-set host-to-host address if it equals `old`.
@@ -719,7 +694,7 @@ impl<'d> Table<'d> {
         old: Option<IpAddr>,
         new: Option<IpAddr>,
     ) -> Result<()> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.node.raw().db().transaction();
             let mut inner = self
                 .node
@@ -737,15 +712,10 @@ impl<'d> Table<'d> {
                 .with_context(|| format!("writing host address of node {id}"))?;
             #[cfg(test)]
             self.run_before_commit_hook()?;
-            match txn.commit() {
-                Ok(()) => return Ok(()),
-                Err(error) if error.kind() == rocksdb::ErrorKind::Busy => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("committing host address of node {id}"));
-                }
-            }
-        }
+            txn.commit()
+                .with_context(|| format!("committing host address of node {id}"))?;
+            Ok(())
+        })
     }
 
     /// Removes a node with given `id`, with its agents, its external
@@ -766,7 +736,7 @@ impl<'d> Table<'d> {
     /// Returns an error if no node has the `id` or the database operation
     /// fails.
     pub fn remove(&self, id: u32) -> Result<(Vec<u8>, Vec<String>, Vec<String>)> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.node.raw().db().transaction();
             let inner: Inner = self
                 .node
@@ -788,16 +758,9 @@ impl<'d> Table<'d> {
             let key = self.node.raw().deactivate_with_transaction(id, &txn)?;
             #[cfg(test)]
             self.run_before_commit_hook()?;
-            match txn.commit() {
-                Ok(()) => return Ok((key, Vec::new(), Vec::new())),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to remove node");
-                    }
-                    // Transaction failed due to conflict, retry
-                }
-            }
-        }
+            txn.commit().context("failed to remove node")?;
+            Ok((key, Vec::new(), Vec::new()))
+        })
     }
 
     #[must_use]
@@ -1145,7 +1108,7 @@ impl<'d> Table<'d> {
                 .collect(),
         };
 
-        'outer: loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.node.raw().db().transaction();
 
             // Check hostname uniqueness within the transaction
@@ -1180,15 +1143,8 @@ impl<'d> Table<'d> {
 
             self.check_engine_documents_in_transaction(&txn, id, old, new, documents)?;
 
-            if let Err(e) = self
-                .node
-                .update_with_transaction(id, &old_inner, &new_inner, &txn)
-            {
-                if e.to_string().contains("Resource busy") {
-                    continue 'outer;
-                }
-                return Err(e);
-            }
+            self.node
+                .update_with_transaction(id, &old_inner, &new_inner, &txn)?;
 
             // Process Agent diffs within the same transaction
             let mut old_agents: HashMap<_, _> = old.agents.iter().map(|a| (&a.key, a)).collect();
@@ -1197,12 +1153,7 @@ impl<'d> Table<'d> {
             for to_remove in old_agents.keys().filter(|k| !new_agents.contains_key(*k)) {
                 let mut key = id.to_be_bytes().to_vec();
                 key.extend(to_remove.as_bytes());
-                if let Err(e) = self.agent.delete_with_transaction(&key, &txn) {
-                    if e.to_string().contains("Resource busy") {
-                        continue 'outer;
-                    }
-                    return Err(e);
-                }
+                self.agent.delete_with_transaction(&key, &txn)?;
                 self.remove_agent_records(&txn, id, to_remove)?;
             }
             old_agents.retain(|&k, _| new_agents.contains_key(k));
@@ -1223,9 +1174,6 @@ impl<'d> Table<'d> {
                         stored_agents.insert(written.row.key.clone(), written.row);
                     }
                     Err(e) => {
-                        if is_write_conflict(&e) {
-                            continue 'outer;
-                        }
                         return Err(e);
                     }
                 }
@@ -1259,9 +1207,6 @@ impl<'d> Table<'d> {
                         stored_agents.insert(written.row.key.clone(), written.row);
                     }
                     Err(e) => {
-                        if is_write_conflict(&e) {
-                            continue 'outer;
-                        }
                         return Err(e);
                     }
                 }
@@ -1279,12 +1224,7 @@ impl<'d> Table<'d> {
             {
                 let mut key = id.to_be_bytes().to_vec();
                 key.extend(to_remove.as_bytes());
-                if let Err(e) = self.external_service.delete_with_transaction(&key, &txn) {
-                    if e.to_string().contains("Resource busy") {
-                        continue 'outer;
-                    }
-                    return Err(e);
-                }
+                self.external_service.delete_with_transaction(&key, &txn)?;
             }
             old_external_services.retain(|&k, _| new_external_services.contains_key(k));
 
@@ -1294,12 +1234,8 @@ impl<'d> Table<'d> {
             {
                 let mut to_insert: ExternalService = (*to_insert).clone();
                 to_insert.node_id = id;
-                if let Err(e) = self.external_service.put_with_transaction(&to_insert, &txn) {
-                    if e.to_string().contains("Resource busy") {
-                        continue 'outer;
-                    }
-                    return Err(e);
-                }
+                self.external_service
+                    .put_with_transaction(&to_insert, &txn)?;
             }
             new_external_services.retain(|&k, _| old_external_services.contains_key(k));
 
@@ -1316,15 +1252,8 @@ impl<'d> Table<'d> {
                 old_es.node_id = id;
                 let mut new_es = (*new_es).clone();
                 new_es.node_id = id;
-                if let Err(e) = self
-                    .external_service
-                    .update_with_transaction(&old_es, &new_es, &txn)
-                {
-                    if e.to_string().contains("Resource busy") {
-                        continue 'outer;
-                    }
-                    return Err(e);
-                }
+                self.external_service
+                    .update_with_transaction(&old_es, &new_es, &txn)?;
             }
 
             self.write_engine_documents(&txn, id, new, documents)?;
@@ -1333,50 +1262,43 @@ impl<'d> Table<'d> {
             self.run_before_commit_hook()?;
 
             // Commit all writes atomically
-            match txn.commit() {
-                Ok(()) => {
-                    // Build the post-update Node from this committed attempt's snapshot.
-                    let final_name = new
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| existing_inner.name.clone());
-                    // Looked up without removal: the node lists its agent
-                    // keys as given, duplicates included, and a fresh read
-                    // returns the stored row once per listed key.
-                    let final_agents: Vec<Agent> = new
-                        .agents
-                        .iter()
-                        .filter_map(|a| stored_agents.get(&a.key).cloned())
-                        .collect();
-                    let final_external_services: Vec<ExternalService> = new
-                        .external_services
-                        .iter()
-                        .map(|a| {
-                            let mut a = a.clone();
-                            a.node_id = id;
-                            a
-                        })
-                        .collect();
-                    return Ok(Node {
-                        id,
-                        host_address: existing_inner.host_address,
-                        name: final_name,
-                        name_draft: new.name_draft.clone(),
-                        profile: new.profile.clone(),
-                        profile_draft: new.profile_draft.clone(),
-                        agents: final_agents,
-                        external_services: final_external_services,
-                        creation_time: existing_inner.creation_time,
-                    });
-                }
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to update node");
-                    }
-                    // Transaction failed due to conflict, retry
-                }
+            txn.commit().context("failed to update node")?;
+            {
+                // Build the post-update Node from this committed attempt's snapshot.
+                let final_name = new
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| existing_inner.name.clone());
+                // Looked up without removal: the node lists its agent
+                // keys as given, duplicates included, and a fresh read
+                // returns the stored row once per listed key.
+                let final_agents: Vec<Agent> = new
+                    .agents
+                    .iter()
+                    .filter_map(|a| stored_agents.get(&a.key).cloned())
+                    .collect();
+                let final_external_services: Vec<ExternalService> = new
+                    .external_services
+                    .iter()
+                    .map(|a| {
+                        let mut a = a.clone();
+                        a.node_id = id;
+                        a
+                    })
+                    .collect();
+                Ok(Node {
+                    id,
+                    host_address: existing_inner.host_address,
+                    name: final_name,
+                    name_draft: new.name_draft.clone(),
+                    profile: new.profile.clone(),
+                    profile_draft: new.profile_draft.clone(),
+                    agents: final_agents,
+                    external_services: final_external_services,
+                    creation_time: existing_inner.creation_time,
+                })
             }
-        }
+        })
     }
 
     /// Updates the status of an agent specified by `agent_key`, which belongs to the node whose
@@ -1421,20 +1343,6 @@ impl<'d> Table<'d> {
         updated_agent.status = new_status;
         self.agent.update(agent, &updated_agent)
     }
-}
-
-/// Returns whether `error`, from an agent write staged in a transaction, is a
-/// database write conflict, after which the whole transaction runs again.
-///
-/// The kind of the database error in the chain decides it, never the text of
-/// the error: a refusal such as a completion failure names the agent key,
-/// whose text can be anything, and has to be returned rather than retried.
-fn is_write_conflict(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<rocksdb::Error>()
-            .is_some_and(|e| e.kind() == rocksdb::ErrorKind::Busy)
-    })
 }
 
 /// Refuses, for [`Table::update`], a change of the `config`, `draft` or

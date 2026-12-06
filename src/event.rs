@@ -423,25 +423,17 @@ impl<'a> EventDb<'a> {
         // Held until the write commits, so that the records commit in the
         // order of their arrival times.
         let mut last = self.lock_arrival();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.inner.transaction();
             let (key, arrival) = match self.write_event(&txn, event, stamp, &mut last, false)? {
                 EventWrite::Written { key, arrival } => (key, arrival),
                 EventWrite::Unwritten(PutOutcome::Rejected(reason)) => bail!(reason),
                 EventWrite::Unwritten(_) => bail!(UNEXPECTED_ALREADY_STORED),
             };
-            match txn.commit() {
-                Ok(()) => {
-                    *last = Some(arrival);
-                    return Ok(key);
-                }
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to store event");
-                    }
-                }
-            }
-        }
+            txn.commit().context("failed to store event")?;
+            *last = Some(arrival);
+            Ok(key)
+        })
     }
 
     /// Stores a detection event and its stamp unless the same event is
@@ -472,24 +464,16 @@ impl<'a> EventDb<'a> {
         // Held until the write commits, so that the records commit in the
         // order of their arrival times.
         let mut last = self.lock_arrival();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.inner.transaction();
             let (key, arrival) = match self.write_event(&txn, event, stamp, &mut last, true)? {
                 EventWrite::Written { key, arrival } => (key, arrival),
                 EventWrite::Unwritten(outcome) => return Ok(outcome),
             };
-            match txn.commit() {
-                Ok(()) => {
-                    *last = Some(arrival);
-                    return Ok(PutOutcome::Stored(key));
-                }
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to store event");
-                    }
-                }
-            }
-        }
+            txn.commit().context("failed to store event")?;
+            *last = Some(arrival);
+            Ok(PutOutcome::Stored(key))
+        })
     }
 
     /// Writes, within `txn`, the record of `event` and `stamp`, and returns

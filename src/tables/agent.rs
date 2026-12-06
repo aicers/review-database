@@ -562,18 +562,12 @@ impl<'d> Table<'d, Agent> {
         failure: &'static str,
         mut write: impl FnMut(&rocksdb::Transaction<OptimisticTransactionDB>) -> Result<()>,
     ) -> Result<()> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
             write(&txn)?;
-            match txn.commit() {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context(failure);
-                    }
-                }
-            }
-        }
+            txn.commit().context(failure)?;
+            Ok(())
+        })
     }
 }
 

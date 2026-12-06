@@ -153,7 +153,7 @@ pub use self::senta_endpoint::trust::{
     SentaEndpointRecoveryKeyDocument,
 };
 pub(crate) use self::senta_endpoint::trust::{
-    Txn as SentaEndpointTxn, is_conflict as is_senta_endpoint_conflict, keys as senta_endpoint_keys,
+    Txn as SentaEndpointTxn, keys as senta_endpoint_keys,
 };
 pub use self::senta_endpoint::{
     SentaEndpointActiveList, SentaEndpointActiveListEntry, SentaEndpointActiveListTable,

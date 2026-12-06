@@ -7,8 +7,6 @@ use uuid::Uuid;
 
 use crate::{EXCLUSIVE, Map, Table, UniqueKey, tables::Value as ValueTrait, types::FromKeyValue};
 
-const RESOURCE_BUSY_PREFIX: &str = "Resource busy:";
-
 /// The stored value of a customer deletion job: its service results, its
 /// periodic time series IDs, its abandoned hosts and its endpoint IDs.
 pub(crate) type StoredCustomerDataDeletionJob = (
@@ -341,7 +339,7 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
         result.validate()?;
         let key = customer_id.to_be_bytes();
 
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
             let Some(value) = txn
                 .get_for_update_cf(self.map.cf, key, EXCLUSIVE)
@@ -367,14 +365,10 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
             ))?;
             txn.put_cf(self.map.cf, key, value)
                 .context("failed to write customer deletion job")?;
-            match txn.commit() {
-                Ok(()) => return Ok(()),
-                Err(error) if error.as_ref().starts_with(RESOURCE_BUSY_PREFIX) => {}
-                Err(error) => {
-                    return Err(error).context("failed to add customer deletion service result");
-                }
-            }
-        }
+            txn.commit()
+                .context("failed to add customer deletion service result")?;
+            Ok(())
+        })
     }
 
     /// Updates a service result in an existing customer deletion job.
@@ -393,7 +387,7 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
         result.validate()?;
         let key = customer_id.to_be_bytes();
 
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
             let Some(value) = txn
                 .get_for_update_cf(self.map.cf, key, EXCLUSIVE)
@@ -422,14 +416,10 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
             ))?;
             txn.put_cf(self.map.cf, key, value)
                 .context("failed to write customer deletion job")?;
-            match txn.commit() {
-                Ok(()) => return Ok(()),
-                Err(error) if error.as_ref().starts_with(RESOURCE_BUSY_PREFIX) => {}
-                Err(error) => {
-                    return Err(error).context("failed to update customer deletion service result");
-                }
-            }
-        }
+            txn.commit()
+                .context("failed to update customer deletion service result")?;
+            Ok(())
+        })
     }
 }
 

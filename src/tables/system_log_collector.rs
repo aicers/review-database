@@ -433,24 +433,18 @@ impl<'d> SystemLogCollectorTable<'d> {
         host: &str,
         mut change: impl FnMut(Option<SystemLogCollector>) -> Result<Option<SystemLogCollector>>,
     ) -> Result<Option<SystemLogCollector>> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
             let row = self.get_for_update(&txn, host)?;
             let Some(row) = change(row)? else {
                 return Ok(None);
             };
             self.put(&txn, &row)?;
-            match txn.commit() {
-                Ok(()) => return Ok(Some(row)),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).with_context(|| {
-                            format!("failed to write system log collector of host {host:?}")
-                        });
-                    }
-                }
-            }
-        }
+            txn.commit().with_context(|| {
+                format!("failed to write system log collector of host {host:?}")
+            })?;
+            Ok(Some(row))
+        })
     }
 
     /// Reads the row of `host` within `txn`, locking its key.

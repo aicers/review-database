@@ -116,10 +116,9 @@ impl ModelFilesGuard<'_> {
 pub(crate) struct ModelTransaction<'a>(Txn<'a>);
 
 impl ModelTransaction<'_> {
-    /// Commits the transaction, returning `Ok(false)` if it conflicted with a
-    /// concurrent write and has to be retried.
-    pub(crate) fn commit_or_retry(self) -> Result<bool> {
-        commit_or_retry(self.0)
+    /// Commits the transaction.
+    pub(crate) fn commit(self) -> Result<()> {
+        self.0.commit().context("failed to commit model changes")
     }
 }
 
@@ -234,7 +233,7 @@ impl Store {
         trained: TrainedWith,
     ) -> Result<ReplacedModel> {
         let files = self.lock_model_files();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.model_transaction();
             let pending = self.replace_model_with_transaction(
                 &files,
@@ -247,12 +246,13 @@ impl Store {
             )?;
             #[cfg(test)]
             self.run_model_files_hook(ModelFilesPoint::BeforeCommit)?;
-            if txn.commit_or_retry()? {
+            txn.commit()?;
+            {
                 #[cfg(test)]
                 self.run_model_files_hook(ModelFilesPoint::AfterCommit)?;
-                return Ok(self.finish_model_replace(&files, &pending));
+                Ok(self.finish_model_replace(&files, &pending))
             }
-        }
+        })
     }
 
     /// Inserts or replaces a model, as [`Store::replace_model`] describes,
@@ -439,9 +439,9 @@ impl Store {
     // after a commit conflict reads it again, so the body works on references.
     #[allow(clippy::needless_pass_by_value)]
     pub fn update_model(&self, model: crate::model::Model) -> Result<i32> {
-        let files = self.lock_model_files();
+        let _files = self.lock_model_files();
         let models = self.model_map();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.model_transaction();
             let Some(record) = models.load_model_by_name_in_transaction(&model.name, &txn)? else {
                 bail!("model {:?} not found", model.name);
@@ -489,14 +489,14 @@ impl Store {
             models.update_model_with_transaction(&record, &updated, &txn)?;
             #[cfg(test)]
             self.run_model_files_hook(ModelFilesPoint::BeforeCommit)?;
-            if txn.commit_or_retry()? {
+            txn.commit()?;
+            {
                 #[cfg(test)]
                 self.run_model_files_hook(ModelFilesPoint::AfterCommit)?;
                 self.remove_unreferenced_classifier(record.id, record.classifier_generation);
-                drop(files);
-                return Ok(i32::try_from(record.id)?);
+                Ok(i32::try_from(record.id)?)
             }
-        }
+        })
     }
 
     /// Deletes the model with the given name, with everything stored for it,
@@ -526,10 +526,10 @@ impl Store {
     /// directory is logged, not returned: the commit has already taken
     /// effect.
     pub fn delete_model(&self, name: &str) -> Result<()> {
-        let files = self.lock_model_files();
+        let _files = self.lock_model_files();
         let models = self.model_map();
         let db = self.states.db();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.model_transaction();
             let Some(record) = models.load_model_by_name_in_transaction(name, &txn)? else {
                 return Err(crate::TrainingError::ModelNotFound {
@@ -543,16 +543,16 @@ impl Store {
             self.remove_training_records(&txn, name, None)?;
             #[cfg(test)]
             self.run_model_files_hook(ModelFilesPoint::BeforeCommit)?;
-            if txn.commit_or_retry()? {
+            txn.commit()?;
+            {
                 #[cfg(test)]
                 self.run_model_files_hook(ModelFilesPoint::AfterCommit)?;
                 if let Err(e) = self.classifier_fm.delete_model_dir(record.id) {
                     warn!("model {name:?} is deleted, but its classifier files remain: {e}");
                 }
-                drop(files);
-                return Ok(());
+                Ok(())
             }
-        }
+        })
     }
 
     /// Removes every Unsupervised Engine model and training definition of a
@@ -681,40 +681,43 @@ impl Store {
         files.check(self)?;
         let models = self.model_map();
         let db = self.states.db();
-        loop {
-            let txn = self.model_transaction();
-            let Some(record) = models.load_model_by_name_in_transaction(name, &txn)? else {
-                return Ok(None);
-            };
-            if record.customer_id != customer_id {
-                return Ok(None);
-            }
-            let checked = self.check_model_unreferenced(&txn, &record)?;
-            #[cfg(test)]
-            self.run_model_files_hook(ModelFilesPoint::Checked)?;
-            models.remove_model_with_transaction(record.id, &txn)?;
-            let deleted = delete_model_rows(db, &txn, record.id)?;
-            if !deleted
-                .iter()
-                .map(AsRef::as_ref)
-                .eq(checked.iter().map(String::as_bytes))
-            {
-                // An indicator the model gained after the check may already
-                // be named; check it on the retry.
-                continue;
-            }
-            let had_definition = self.remove_training_records(&txn, name, Some(customer_id))?;
-            #[cfg(test)]
-            self.run_model_files_hook(ModelFilesPoint::BeforeCommit)?;
-            if txn.commit_or_retry()? {
-                #[cfg(test)]
-                self.run_model_files_hook(ModelFilesPoint::AfterCommit)?;
-                if let Err(e) = self.classifier_fm.delete_model_dir(record.id) {
-                    warn!("model {name:?} is deleted, but its classifier files remain: {e}");
+        crate::util::retry_on_contention(|| {
+            loop {
+                let txn = self.model_transaction();
+                let Some(record) = models.load_model_by_name_in_transaction(name, &txn)? else {
+                    return Ok(None);
+                };
+                if record.customer_id != customer_id {
+                    return Ok(None);
                 }
-                return Ok(Some(had_definition));
+                let checked = self.check_model_unreferenced(&txn, &record)?;
+                #[cfg(test)]
+                self.run_model_files_hook(ModelFilesPoint::Checked)?;
+                models.remove_model_with_transaction(record.id, &txn)?;
+                let deleted = delete_model_rows(db, &txn, record.id)?;
+                if !deleted
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .eq(checked.iter().map(String::as_bytes))
+                {
+                    // An indicator the model gained after the check may already
+                    // be named; check it on the retry.
+                    continue;
+                }
+                let had_definition = self.remove_training_records(&txn, name, Some(customer_id))?;
+                #[cfg(test)]
+                self.run_model_files_hook(ModelFilesPoint::BeforeCommit)?;
+                txn.commit()?;
+                {
+                    #[cfg(test)]
+                    self.run_model_files_hook(ModelFilesPoint::AfterCommit)?;
+                    if let Err(e) = self.classifier_fm.delete_model_dir(record.id) {
+                        warn!("model {name:?} is deleted, but its classifier files remain: {e}");
+                    }
+                    return Ok(Some(had_definition));
+                }
             }
-        }
+        })
     }
 
     /// Applies an analysis round's cluster updates to the model with the
@@ -733,10 +736,10 @@ impl Store {
     /// maximum number of event ids is negative, if accumulating a cluster's
     /// size overflows `i64`, or if a database operation fails.
     pub fn update_clusters(&self, model_id: u32, updates: &[UpdateClusterRequest]) -> Result<bool> {
-        let files = self.lock_model_files();
+        let _files = self.lock_model_files();
         let models = self.model_map();
         let clusters = self.cluster_map();
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.states.db().transaction();
             let Some(record) = models.get_by_id_in_transaction(model_id, &txn)? else {
                 bail!("model {model_id} not found");
@@ -756,11 +759,9 @@ impl Store {
                 ..record.clone()
             };
             models.update_model_with_transaction(&record, &applied, &txn)?;
-            if commit_or_retry(txn)? {
-                drop(files);
-                return Ok(true);
-            }
-        }
+            txn.commit().context("failed to commit model changes")?;
+            Ok(true)
+        })
     }
 
     /// Returns the model with the given name, with its current classifier
@@ -849,16 +850,6 @@ fn next_generation(record: &tables::Model) -> Result<u64> {
         .classifier_generation
         .checked_add(1)
         .ok_or_else(|| anyhow!("model {:?} has no classifier generation left", record.name))
-}
-
-/// Commits `txn`, returning `Ok(false)` if it conflicted with a concurrent
-/// write and has to be retried.
-fn commit_or_retry(txn: Txn<'_>) -> Result<bool> {
-    match txn.commit() {
-        Ok(()) => Ok(true),
-        Err(e) if e.as_ref().starts_with("Resource busy:") => Ok(false),
-        Err(e) => Err(e).context("failed to commit model changes"),
-    }
 }
 
 pub(crate) fn column_family<'d>(

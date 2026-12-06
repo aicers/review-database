@@ -482,7 +482,7 @@ impl<'d> ConfigRevisions<'d> {
     /// row a concurrent call removed first is then either gone, and skipped,
     /// or its removal conflicts with this transaction, which is retried.
     pub(crate) fn remove_customer_history(&self, customer_id: u32) -> Result<usize> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();
             let mut removed = 0;
             let iter = txn.iterator_cf(self.history.cf, rocksdb::IteratorMode::Start);
@@ -505,15 +505,10 @@ impl<'d> ConfigRevisions<'d> {
                     .context("cannot remove config revision history")?;
                 removed += 1;
             }
-            match txn.commit() {
-                Ok(()) => return Ok(removed),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to remove config revision history");
-                    }
-                }
-            }
-        }
+            txn.commit()
+                .context("failed to remove config revision history")?;
+            Ok(removed)
+        })
     }
 
     /// Returns the revision state stored under `key`, read for update within

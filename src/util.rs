@@ -2,6 +2,52 @@
 
 use std::net::IpAddr;
 
+pub(crate) trait ContentionError {
+    fn is_contention(&self) -> bool;
+}
+
+impl ContentionError for rocksdb::Error {
+    fn is_contention(&self) -> bool {
+        contention_kind(&self.kind())
+    }
+}
+
+fn contention_kind(kind: &rocksdb::ErrorKind) -> bool {
+    matches!(
+        kind,
+        rocksdb::ErrorKind::Busy | rocksdb::ErrorKind::TryAgain
+    )
+}
+
+impl ContentionError for anyhow::Error {
+    fn is_contention(&self) -> bool {
+        if let Some(error) = self
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<rocksdb::Error>())
+        {
+            return error.is_contention();
+        }
+        self.chain()
+            .any(|cause| cause.to_string().starts_with("Resource busy:"))
+    }
+}
+
+pub(crate) fn is_contention<E: ContentionError>(error: &E) -> bool {
+    error.is_contention()
+}
+
+/// Repeats the entire operation after a transient transaction conflict.
+pub(crate) fn retry_on_contention<T, E: ContentionError>(
+    mut operation: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    loop {
+        match operation() {
+            Err(error) if is_contention(&error) => {}
+            result => return result,
+        }
+    }
+}
+
 /// Country code used when a lookup was attempted but found no valid country.
 ///
 /// This follows CLDR's "Unknown or Invalid Territory" code.
@@ -112,5 +158,74 @@ mod tests {
     fn stored_country_code_matches_is_case_sensitive() {
         assert!(stored_country_code_matches(*b"US", *b"US"));
         assert!(!stored_country_code_matches(*b"US", *b"us"));
+    }
+}
+
+#[cfg(test)]
+mod contention_tests {
+    use anyhow::anyhow;
+    use rocksdb::{ErrorKind, OptimisticTransactionDB};
+
+    use super::{contention_kind, is_contention, retry_on_contention};
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("wrapped database error")]
+    struct WrappedError(#[source] rocksdb::Error);
+
+    #[test]
+    fn classifies_kinds_and_anyhow_fallback() {
+        assert!(contention_kind(&ErrorKind::Busy));
+        assert!(contention_kind(&ErrorKind::TryAgain));
+        assert!(!contention_kind(&ErrorKind::InvalidArgument));
+        assert!(is_contention(&anyhow!("Resource busy: conflict")));
+        assert!(is_contention(
+            &anyhow!("Resource busy: conflict").context("committing")
+        ));
+        assert!(!is_contention(&anyhow!("other failure")));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let Err(error) =
+            OptimisticTransactionDB::<rocksdb::SingleThreaded>::open_default(file.path())
+        else {
+            panic!("a file cannot be opened as a database directory");
+        };
+        assert!(!is_contention(&error));
+        assert!(!is_contention(&anyhow::Error::new(error)));
+    }
+
+    #[test]
+    fn retries_a_real_commit_conflict_and_returns_other_errors() -> anyhow::Result<()> {
+        fn failing_commit() -> anyhow::Result<()> {
+            Err(anyhow!("unrelated commit failure"))
+        }
+        let dir = tempfile::tempdir()?;
+        let db: OptimisticTransactionDB = OptimisticTransactionDB::open_default(dir.path())?;
+        let mut attempts = 0;
+        let value = retry_on_contention(|| {
+            attempts += 1;
+            let txn = db.transaction();
+            txn.get_for_update(b"key", true)?;
+            txn.put(b"key", b"ours")?;
+            if attempts == 1 {
+                db.put(b"key", b"other")?;
+            }
+            if let Err(error) = txn.commit() {
+                assert!(is_contention(&error));
+                let wrapped = anyhow::Error::new(WrappedError(error));
+                assert!(is_contention(&wrapped));
+                return Err(wrapped.context("committing"));
+            }
+            Ok::<_, anyhow::Error>(42)
+        })?;
+        assert_eq!((attempts, value), (2, 42));
+        let mut attempts = 0;
+        let error = retry_on_contention(|| -> anyhow::Result<()> {
+            attempts += 1;
+            failing_commit()?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(error.to_string(), "unrelated commit failure");
+        Ok(())
     }
 }

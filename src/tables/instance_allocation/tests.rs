@@ -468,7 +468,7 @@ fn an_attempt_committed_after_the_key_read_is_not_overwritten() {
         .unwrap();
     let conflict = txn.commit().unwrap_err();
     assert!(
-        conflict.as_ref().starts_with("Resource busy:"),
+        crate::util::is_contention(&conflict),
         "expected a commit conflict, got {conflict}"
     );
     assert_eq!(held(&table), Vec::<u32>::new());
@@ -603,7 +603,7 @@ fn a_race_between_two_drives_of_one_attempt_leaves_one_number() {
     winner.commit().unwrap();
     let conflict = loser.commit().unwrap_err();
     assert!(
-        conflict.as_ref().starts_with("Resource busy:"),
+        crate::util::is_contention(&conflict),
         "expected a commit conflict, got {conflict}"
     );
 
@@ -648,7 +648,7 @@ fn concurrent_allocations_cannot_double_commit() {
     winner.commit().unwrap();
     let conflict = loser.commit().unwrap_err();
     assert!(
-        conflict.as_ref().starts_with("Resource busy:"),
+        crate::util::is_contention(&conflict),
         "expected a commit conflict, got {conflict}"
     );
 
@@ -1072,7 +1072,7 @@ fn a_registration_committed_after_the_registry_read_fails_the_allocation() {
     attempts.upsert_with_transaction(&allocated, &txn).unwrap();
     let conflict = txn.commit().unwrap_err();
     assert!(
-        conflict.as_ref().starts_with("Resource busy:"),
+        crate::util::is_contention(&conflict),
         "expected a commit conflict, got {conflict}"
     );
     assert_eq!(table.allocated(HOST, "successor-core").unwrap(), Vec::new());

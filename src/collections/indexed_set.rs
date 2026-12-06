@@ -43,13 +43,12 @@ impl<'a> IndexedSet<'a> {
     ///
     /// Returns an error if the index is invalid or any database operation fails.
     pub fn deactivate(&self, id: u32) -> Result<Vec<u8>> {
-        let mut key;
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();
             let mut index = self
                 .index_in_transaction(&txn)
                 .context("cannot read index")?;
-            key = index.deactivate(id).context("cannot deactivate key")?;
+            let key = index.deactivate(id).context("cannot deactivate key")?;
             txn.put_cf(
                 self.cf,
                 self.key,
@@ -58,16 +57,9 @@ impl<'a> IndexedSet<'a> {
                     .context("failed to serialize index")?,
             )
             .context("failed to update database index")?;
-            match txn.commit() {
-                Ok(()) => break,
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to remove entry");
-                    }
-                }
-            }
-        }
-        Ok(key)
+            txn.commit().context("failed to remove entry")?;
+            Ok(key)
+        })
     }
 
     /// Makes deactivated indices available.
@@ -76,7 +68,7 @@ impl<'a> IndexedSet<'a> {
     ///
     /// Returns an error if the index is invalid or any database operation fails.
     pub fn clear_inactive(&self) -> Result<()> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();
             let mut index = self
                 .index_in_transaction(&txn)
@@ -90,16 +82,9 @@ impl<'a> IndexedSet<'a> {
                     .context("failed to serialize index")?,
             )
             .context("failed to update database index")?;
-            match txn.commit() {
-                Ok(()) => break,
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to remove entry");
-                    }
-                }
-            }
-        }
-        Ok(())
+            txn.commit().context("failed to remove entry")?;
+            Ok(())
+        })
     }
 
     /// Inserts an entry.
@@ -108,11 +93,10 @@ impl<'a> IndexedSet<'a> {
     ///
     /// Returns an error if the index is invalid or any database operation fails.
     pub fn insert<T: AsRef<[u8]>>(&self, entry: T) -> Result<u32> {
-        let mut i;
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();
             let mut index = self.index_in_transaction(&txn)?;
-            i = index.insert(entry.as_ref()).context("cannot insert key")?;
+            let i = index.insert(entry.as_ref()).context("cannot insert key")?;
             txn.put_cf(
                 self.cf,
                 self.key,
@@ -121,16 +105,9 @@ impl<'a> IndexedSet<'a> {
                     .context("failed to serialize index")?,
             )
             .context("failed to update database index")?;
-            match txn.commit() {
-                Ok(()) => break,
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to store new entry");
-                    }
-                }
-            }
-        }
-        Ok(i)
+            txn.commit().context("failed to store new entry")?;
+            Ok(i)
+        })
     }
 
     /// Removes an entry for the given ID, returning the removed entry.
@@ -139,11 +116,10 @@ impl<'a> IndexedSet<'a> {
     ///
     /// Returns an error if the index is invalid or any database operation fails.
     pub fn remove(&self, id: u32) -> Result<Vec<u8>> {
-        let mut key;
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();
             let mut index = self.index_in_transaction(&txn)?;
-            key = index.remove(id).context("cannot remove key")?;
+            let key = index.remove(id).context("cannot remove key")?;
             txn.put_cf(
                 self.cf,
                 self.key,
@@ -152,16 +128,9 @@ impl<'a> IndexedSet<'a> {
                     .context("failed to serialize index")?,
             )
             .context("failed to update database index")?;
-            match txn.commit() {
-                Ok(()) => break,
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to remove entry");
-                    }
-                }
-            }
-        }
-        Ok(key)
+            txn.commit().context("failed to remove entry")?;
+            Ok(key)
+        })
     }
 
     /// Updates an old entry to a new one for the given ID.
@@ -173,7 +142,7 @@ impl<'a> IndexedSet<'a> {
     ///
     /// Returns an error if the index is invalid or any database operation fails.
     pub fn update(&self, id: u32, old: &[u8], new: &[u8]) -> Result<bool> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();
             let mut index = self.index_in_transaction(&txn)?;
             if let Some(v) = index.get(id).context("invalid ID")? {
@@ -194,16 +163,9 @@ impl<'a> IndexedSet<'a> {
                     .context("failed to serialize index")?,
             )
             .context("failed to update database index")?;
-            match txn.commit() {
-                Ok(()) => break,
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to update entry");
-                    }
-                }
-            }
-        }
-        Ok(true)
+            txn.commit().context("failed to update entry")?;
+            Ok(true)
+        })
     }
 
     fn index_in_transaction(

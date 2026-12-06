@@ -508,7 +508,7 @@ fn concurrent_allocations_for_one_address_cannot_double_commit() {
     winner.commit().unwrap();
     let conflict = loser.commit().unwrap_err();
     assert!(
-        conflict.as_ref().starts_with("Resource busy:"),
+        crate::util::is_contention(&conflict),
         "expected a commit conflict, got {conflict}"
     );
 

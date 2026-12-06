@@ -256,18 +256,12 @@ pub trait Indexed {
     ///
     /// Returns an error if the database operation fails.
     fn deactivate(&self, id: u32) -> Result<Vec<u8>> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db().transaction();
             let key = self.deactivate_with_transaction(id, &txn)?;
-            match txn.commit() {
-                Ok(()) => return Ok(key),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to remove entry");
-                    }
-                }
-            }
-        }
+            txn.commit().context("failed to remove entry")?;
+            Ok(key)
+        })
     }
 
     /// Deactivates a key-value pair with the given ID within a transaction.
@@ -307,7 +301,7 @@ pub trait Indexed {
     /// Returns an error if the database operation fails.
     #[allow(unused)] // TODO: Make sure this functions is called when appropriate
     fn clear_inactive(&self) -> Result<()> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db().transaction();
             let mut index = self
                 .index_in_transaction(&txn)
@@ -321,16 +315,9 @@ pub trait Indexed {
                     .context("failed to serialize index")?,
             )
             .context("failed to update database index")?;
-            match txn.commit() {
-                Ok(()) => break,
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to remove entry");
-                    }
-                }
-            }
-        }
-        Ok(())
+            txn.commit().context("failed to remove entry")?;
+            Ok(())
+        })
     }
 
     /// Gets an entry corresponding to the given index.
@@ -382,11 +369,10 @@ pub trait Indexed {
         if entry.key().is_empty() {
             bail!("key shouldn't be empty");
         }
-        let mut i;
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db().transaction();
             let mut index = self.index_in_transaction(&txn)?;
-            i = index.insert(&entry.key()).context("cannot insert key")?;
+            let i = index.insert(&entry.key()).context("cannot insert key")?;
             entry.set_index(i);
             if txn
                 .get_for_update_cf(self.cf(), entry.indexed_key(), super::EXCLUSIVE)
@@ -405,16 +391,9 @@ pub trait Indexed {
             .context("failed to update database index")?;
             txn.put_cf(self.cf(), entry.indexed_key(), entry.value())
                 .context("failed to write new entry")?;
-            match txn.commit() {
-                Ok(()) => break,
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to store new entry");
-                    }
-                }
-            }
-        }
-        Ok(i)
+            txn.commit().context("failed to store new entry")?;
+            Ok(i)
+        })
     }
 
     /// Inserts a new key-value pair within a transaction.
@@ -492,13 +471,12 @@ pub trait Indexed {
     ///
     /// Returns an error if the database operation fails.
     fn remove<T: Indexable>(&self, id: u32) -> Result<Vec<u8>> {
-        let mut key;
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db().transaction();
             let mut index = self
                 .index_in_transaction(&txn)
                 .context("cannot read index")?;
-            key = index.remove(id).context("cannot remove key")?;
+            let key = index.remove(id).context("cannot remove key")?;
             if key.is_empty() {
                 bail!("corrupt index");
             }
@@ -513,16 +491,9 @@ pub trait Indexed {
             .context("failed to update database index")?;
             txn.delete_cf(self.cf(), indexed_key)
                 .context("failed to remove entry")?;
-            match txn.commit() {
-                Ok(()) => break,
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to remove entry");
-                    }
-                }
-            }
-        }
-        Ok(key)
+            txn.commit().context("failed to remove entry")?;
+            Ok(key)
+        })
     }
 
     /// Removes a key-value pair with the given ID within a transaction.
@@ -568,7 +539,7 @@ pub trait Indexed {
         V: IndexedMapUpdate,
         V::Entry: Indexable + From<O::Entry>,
     {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db().transaction();
             let mut index = self
                 .index_in_transaction(&txn)
@@ -634,16 +605,9 @@ pub trait Indexed {
                     .context("failed to serialize index")?,
             )
             .context("failed to update database index")?;
-            match txn.commit() {
-                Ok(()) => break,
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to update entry");
-                    }
-                }
-            }
-        }
-        Ok(())
+            txn.commit().context("failed to update entry")?;
+            Ok(())
+        })
     }
 
     /// Updates an old key-value pair to a new one within a transaction.

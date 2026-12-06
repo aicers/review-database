@@ -402,7 +402,7 @@ impl Dai<'_> {
     /// and only a failure every row read still supports is returned. A
     /// refusal is always decided before anything is written.
     fn write_operation<T>(&self, mut attempt: impl FnMut(&Txn<'_>) -> Result<T>) -> Result<T> {
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();
             let result = attempt(&txn);
             if let Err(error) = &result
@@ -416,18 +416,12 @@ impl Dai<'_> {
             }
             #[cfg(test)]
             run_before_operation_commit_hook(self.db);
-            match txn.commit() {
-                Ok(()) => return result,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        rocksdb::ErrorKind::Busy | rocksdb::ErrorKind::TryAgain
-                    ) => {}
-                Err(e) => {
-                    return result.and(Err(e).context("failed to commit DAI changes"));
-                }
+            match txn.commit().context("failed to commit DAI changes") {
+                Ok(()) => result,
+                Err(error) if crate::util::is_contention(&error) => Err(error),
+                Err(error) => result.and(Err(error)),
             }
-        }
+        })
     }
 
     /// Imports `rows` for the customer, each at the time `clock` gives in its

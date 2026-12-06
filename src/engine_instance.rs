@@ -255,7 +255,7 @@ impl Store {
         let agents = self.states.agents();
         let counts = self.states.engine_exclusion_counts();
         let key = tables::engine_instance_key(instance.node_id, &instance.agent_key);
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = db.transaction();
             if agent_for_update(&txn, agents.raw().cf, &key)?
                 .is_none_or(|agent| agent.kind != AgentKind::SemiSupervised)
@@ -267,15 +267,10 @@ impl Store {
                 .into());
             }
             counts.put(&txn, &key, report)?;
-            match txn.commit() {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to write engine exclusion counts");
-                    }
-                }
-            }
-        }
+            txn.commit()
+                .context("failed to write engine exclusion counts")?;
+            Ok(())
+        })
     }
 
     /// Returns the last exclusion report a Semi-supervised Engine instance
@@ -388,7 +383,7 @@ impl Store {
         let agents = self.states.agents();
         let engine_instances = self.states.engine_instances();
         let key = tables::engine_instance_key(instance.node_id, &instance.agent_key);
-        loop {
+        crate::util::retry_on_contention(|| {
             let txn = db.transaction();
             if !is_unsupervised_agent(&txn, agents.raw().cf, &key)? {
                 return Err(EngineDocumentError::NotUnsupervisedAgent {
@@ -402,15 +397,9 @@ impl Store {
                 .unwrap_or_default();
             change(&txn, &mut row)?;
             engine_instances.put(&txn, &key, &row)?;
-            match txn.commit() {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    if !e.as_ref().starts_with("Resource busy:") {
-                        return Err(e).context("failed to write engine instance");
-                    }
-                }
-            }
-        }
+            txn.commit().context("failed to write engine instance")?;
+            Ok(())
+        })
     }
 }
 
