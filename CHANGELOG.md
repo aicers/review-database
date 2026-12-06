@@ -5,6 +5,12 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.81.0](https://github.com/aicers/review-database/compare/0.80.1...0.81.0) - 2026-12-06
+
+### Added
+
+- [**breaking**] resolve DAI sites from sensors and read devices by id ([#1222](https://github.com/aicers/review-database/pull/1222))
+
 ## [0.80.1](https://github.com/aicers/review-database/compare/0.80.0...0.80.1) - 2026-12-06
 
 ### Added
