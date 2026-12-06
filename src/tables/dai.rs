@@ -151,12 +151,12 @@ pub use self::active_query::{
 pub use self::apply::{DAI_APPLY_DEFAULT_MAX_COUNT, DaiPendingHead};
 pub(crate) use self::cursor::{is_marked_restored, mark_restored};
 pub use self::device_read::{
-    DAI_SEARCH_MAX_MATCHES, DaiActivity, DaiAliasReason, DaiBindingSpan, DaiChangeKind,
-    DaiChangeOp, DaiChangeSource, DaiCurrentIp, DaiDeviceAlias, DaiDeviceBinding, DaiDeviceChange,
-    DaiDeviceDetail, DaiDeviceFilter, DaiDeviceIdentifier, DaiDeviceListRow, DaiDeviceName,
-    DaiFieldChange, DaiIpDeviceFilter, DaiIpDeviceRow, DaiNameSource, DaiOrigin, DaiPage,
-    DaiPageDirection, DaiPageRequest, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult,
-    DaiSearchTarget, DaiService, DaiSoftware, DaiTimeRange,
+    DAI_DEVICES_BY_ID_MAX_IDS, DAI_SEARCH_MAX_MATCHES, DaiActivity, DaiAliasReason, DaiBindingSpan,
+    DaiChangeKind, DaiChangeOp, DaiChangeSource, DaiCurrentIp, DaiDeviceAlias, DaiDeviceBinding,
+    DaiDeviceChange, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceIdentifier, DaiDeviceListRow,
+    DaiDeviceName, DaiDevicesByIdError, DaiFieldChange, DaiIpDeviceFilter, DaiIpDeviceRow,
+    DaiNameSource, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiSearchMatch,
+    DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware, DaiTimeRange,
 };
 pub use self::hash::{DaiNetworks, dai_network_digest};
 pub use self::observation::{DaiBatchError, DaiStoreOutcome};

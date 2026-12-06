@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 use super::{
     Dai, DaiActiveAnswer, Snapshot,
-    device::{BindingRow, address_key, decode_evidence_key, evidence_key_prefix},
+    device::{
+        BindingRow, DeviceRow, address_key, decode_evidence_key, device_key, evidence_key_prefix,
+    },
     kind_from_number,
     view::{
         CustomerView, DaiComparedValue, EVIDENCE_KINDS, Gap, SensorCollection, in_effect_at,
@@ -39,9 +41,11 @@ pub enum DaiResolveWhen {
 /// One item of a resolve call.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiResolveItem {
-    /// The site token; `None` stands for the customer's one site in use,
-    /// which only a customer that is not multi-site has.
+    /// The site token; mutually exclusive with a non-empty sensor list.
+    /// With neither, uses the customer's one site in use.
     pub site: Option<String>,
+    /// The sensors whose site history chooses the site; empty for none.
+    pub sensors: Vec<String>,
     /// The IP address.
     pub ip: IpAddr,
     /// The time or window.
@@ -63,13 +67,19 @@ pub enum DaiResolveError {
 /// Why one resolve item has no answer.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum DaiResolveItemError {
+    /// The item supplies both a site token and sensors.
+    #[error("the item supplies both a site token and sensors")]
+    SiteAndSensors,
+    /// The sensors name more than one site over the item's time or window.
+    #[error("the sensors name more than one site")]
+    SiteAmbiguous,
     /// The site token is not one of the customer's sites.
     #[error("no site has token {site:?}")]
     UnknownSite { site: String },
-    /// The item has no site token and the customer is multi-site.
+    /// The item has neither a site token nor sensors and the customer is multi-site.
     #[error("the customer is multi-site, so the item needs a site token")]
     SiteRequired,
-    /// The item has no site token and the customer has no site at all.
+    /// No site can be chosen, including a sensor without history or a default site.
     #[error("the customer has no site")]
     NoSite,
     /// The window's `from` is after its `to`.
@@ -170,6 +180,11 @@ pub struct DaiResolveAnswer {
     pub subject: String,
     /// The site the item was resolved at.
     pub site: String,
+    /// The site's display name for a multi-site customer at a non-default
+    /// site; `None` if that site is no longer stored.
+    pub site_name: Option<String>,
+    /// The representative name when `subject` names a device, if it has one.
+    pub device_name: Option<String>,
     /// The current devices the evidence gives, in id order.
     pub devices: Vec<Uuid>,
     /// The distinct sources of the bindings and fixed IP that decided it,
@@ -205,7 +220,10 @@ impl Dai<'_> {
             return Err(DaiResolveError::TooManyItems { count: items.len() }.into());
         }
         let snapshot = self.db.snapshot();
-        let view = self.customer_view(&snapshot, customer)?;
+        let mut view = self.customer_view(&snapshot, customer)?;
+        for sensor in items.iter().flat_map(|item| &item.sensors) {
+            self.include_sensor_history(&snapshot, &mut view, sensor)?;
+        }
         let collections = self.collections(&snapshot, &view)?;
         let gaps = self
             .customer_gaps(&snapshot, &view)?
@@ -236,7 +254,11 @@ impl Dai<'_> {
         item: &DaiResolveItem,
     ) -> Result<Result<DaiResolveAnswer, DaiResolveItemError>> {
         let view = &context.view;
-        let (from, to) = match item.when {
+        let when = match item.when {
+            DaiResolveWhen::Window { from, to } if from == to => DaiResolveWhen::At(from),
+            when => when,
+        };
+        let (from, to) = match when {
             DaiResolveWhen::At(time) => (time, time),
             DaiResolveWhen::Window { from, to } => {
                 if from > to {
@@ -245,12 +267,31 @@ impl Dai<'_> {
                 (from, to)
             }
         };
+        if item.site.is_some() && !item.sensors.is_empty() {
+            return Ok(Err(DaiResolveItemError::SiteAndSensors));
+        }
         let site = match &item.site {
             Some(site) => {
                 if !view.has_site(site) {
                     return Ok(Err(DaiResolveItemError::UnknownSite { site: site.clone() }));
                 }
                 site.clone()
+            }
+            None if !item.sensors.is_empty() => {
+                let mut candidates = BTreeSet::new();
+                for sensor in &item.sensors {
+                    let Some(sites) = view.sites_during(sensor, from, to) else {
+                        return Ok(Err(DaiResolveItemError::NoSite));
+                    };
+                    candidates.extend(sites);
+                }
+                if candidates.len() > 1 {
+                    return Ok(Err(DaiResolveItemError::SiteAmbiguous));
+                }
+                let Some(site) = candidates.first() else {
+                    return Ok(Err(DaiResolveItemError::NoSite));
+                };
+                (*site).to_string()
             }
             None if view.multi_site => return Ok(Err(DaiResolveItemError::SiteRequired)),
             None => match &view.single_site {
@@ -265,12 +306,12 @@ impl Dai<'_> {
         let bindings: Vec<(i64, BindingRow)> = self
             .address_bindings(snapshot, customer, &site, item.ip)?
             .into_iter()
-            .filter(|(start, row)| match item.when {
+            .filter(|(start, row)| match when {
                 DaiResolveWhen::At(time) => in_effect_at(*start, row, time),
                 DaiResolveWhen::Window { from, to } => *start <= to && row.effective_end() > from,
             })
             .collect();
-        let deciding: Vec<(i64, BindingRow)> = match item.when {
+        let deciding: Vec<(i64, BindingRow)> = match when {
             // Bindings of one address do not overlap; of two that do, the
             // later start is the one in effect.
             DaiResolveWhen::At(_) => bindings.into_iter().last().into_iter().collect(),
@@ -304,6 +345,29 @@ impl Dai<'_> {
             1 => DaiSubjectKind::Device,
             _ => DaiSubjectKind::Ambiguous,
         };
+        let device_name = if kind == DaiSubjectKind::Device {
+            if let Some(device) = devices.first() {
+                Self::value_in::<DeviceRow>(
+                    snapshot,
+                    &self.devices,
+                    &device_key(customer, *device),
+                )?
+                .and_then(|row| row.representative_name().map(str::to_string))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let site_name = view
+            .sites
+            .iter()
+            .find(|stored| {
+                view.multi_site
+                    && view.default_site.as_deref() != Some(site.as_str())
+                    && stored.token == site
+            })
+            .map(|stored| stored.name.clone());
         let subject = match (kind, devices.first()) {
             (DaiSubjectKind::Device, Some(device)) => format!("dev:{device}"),
             _ => ip_subject(view, &site, item.ip),
@@ -317,7 +381,7 @@ impl Dai<'_> {
         let explanation = if context.with_explanation {
             // A time lists the evidence up to it, a window the evidence in
             // it.
-            let since = match item.when {
+            let since = match when {
                 DaiResolveWhen::At(_) => i64::MIN,
                 DaiResolveWhen::Window { from, .. } => from,
             };
@@ -344,6 +408,8 @@ impl Dai<'_> {
             kind,
             subject,
             site,
+            site_name,
+            device_name,
             devices: devices.into_iter().collect(),
             evidence_sources: sources,
             explanation,
