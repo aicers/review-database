@@ -1366,6 +1366,7 @@ fn active_answers_leave_devices_names_and_resolution_unchanged() {
         [DaiImportOutcome::Created { .. }]
     ));
     let items = ["10.0.0.1", "10.0.0.2"].map(|address| DaiResolveItem {
+        sensors: Vec::new(),
         site: Some(f.site.clone()),
         ip: ip(address),
         when: DaiResolveWhen::At(NOW),

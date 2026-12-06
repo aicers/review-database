@@ -84,7 +84,7 @@
 //! # Reads
 //!
 //! [`Store::dai_resolve`], [`Store::dai_devices`],
-//! [`Store::dai_ip_only_devices`], [`Store::dai_device`],
+//! [`Store::dai_devices_by_id`], [`Store::dai_ip_only_devices`], [`Store::dai_device`],
 //! [`Store::dai_search`] and [`Store::dai_collection_status`] read one
 //! customer's devices, bindings and collection state, each from one database
 //! snapshot taken as it starts, and write nothing. A device id given to one,
@@ -880,15 +880,27 @@ impl Store {
     /// with an explanation if `with_explanation`.
     ///
     /// The whole call reads one database snapshot. Each item gets its own
-    /// answer, or its own [`DaiResolveItemError`]: `UnknownSite` for a site
-    /// token that is not one of the customer's sites, `SiteRequired` for an
-    /// item without one when the customer is multi-site (its sensors fall in
-    /// two or more sites under the current site table, a sensor in no site
-    /// counting as in the default site), `NoSite` for an item without one
-    /// when the customer has no site at all, and `InvertedWindow` for a
-    /// window whose `from` is after its `to`. An item without a site token
-    /// of a customer that is not multi-site is resolved at its one site in
-    /// use: the site holding its sensors, or the default site if none does.
+    /// answer or [`DaiResolveItemError`]. A site token and non-empty sensor
+    /// list together give `SiteAndSensors`; an unknown token gives `UnknownSite`.
+    /// With sensors and no token, the site is chosen from their site histories:
+    /// at a time, each sensor's site at that time; over `[from, to]`, its site
+    /// at `from` and every assignment effective in `(from, to]`. No site at
+    /// the start gives `NoSite`; two or more candidate sites give `SiteAmbiguous`.
+    /// A sensor without history uses the default site, including an unknown name.
+    /// A window with equal endpoints is treated as that time; `from > to`
+    /// gives `InvertedWindow`.
+    ///
+    /// With no sensors, the token chooses the site if supplied. Otherwise a
+    /// multi-site customer gets `SiteRequired` (its sensors fall in two or more
+    /// sites under the current site table, an unassigned sensor counting in
+    /// the default site). A single-site customer uses its one site in use:
+    /// the site holding its sensors, or the default site if none does.
+    /// With no site at all it gets `NoSite`.
+    ///
+    /// The answer includes the resolved site's display name only for a
+    /// multi-site customer at a stored non-default site, and the representative
+    /// device name whenever its subject is `dev:`, including an evidence gap.
+    /// Both names come from the same snapshot as the subject.
     ///
     /// A binding is in effect over `[start, effective end)`, its effective
     /// end the earlier of its stored end, when that is not estimated, and
@@ -973,8 +985,9 @@ impl Store {
     /// `filter`, ordered by device id, with the number of matching devices,
     /// as one database snapshot holds them at `now`.
     ///
-    /// Each row carries the device's current IPs, the bindings in effect at
-    /// `now`; a device with none carries its binding with the latest start
+    /// Each row lists every old id aliased to the device, ordered by alias
+    /// time and then id. It carries the device's current IPs, the bindings
+    /// in effect at `now`; a device with none carries its binding with the latest start
     /// instead, and one with no binding neither. The site and network
     /// filters match a device one of whose current IPs (or, with none, whose
     /// latest binding) is at a listed site and in the network. The seen
@@ -995,6 +1008,27 @@ impl Store {
         now: i64,
     ) -> Result<DaiPage<DaiDeviceListRow>> {
         self.dai().device_list(customer_id, filter, page, now)
+    }
+
+    /// Returns each asked id paired with its device list row at `now`, or
+    /// `None` when it names no device of the customer, from one snapshot.
+    ///
+    /// The result preserves input order and duplicates. Old ids follow their
+    /// aliases to current devices. Rows have the same fields as [`Self::dai_devices`],
+    /// including every old id leading to the current device in `alias_ids`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaiDevicesByIdError::TooManyIds`](crate::DaiDevicesByIdError::TooManyIds)
+    /// inside the error when more than [`DAI_DEVICES_BY_ID_MAX_IDS`](crate::DAI_DEVICES_BY_ID_MAX_IDS)
+    /// ids are supplied, or an error if a database operation fails.
+    pub fn dai_devices_by_id(
+        &self,
+        customer_id: u32,
+        ids: &[Uuid],
+        now: i64,
+    ) -> Result<Vec<(Uuid, Option<DaiDeviceListRow>)>> {
+        self.dai().devices_by_id(customer_id, ids, now)
     }
 
     /// Returns the page `page` selects of the customer's IP device rows that

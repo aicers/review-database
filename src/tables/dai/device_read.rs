@@ -1,11 +1,15 @@
 //! The device reads of device identification: the device list, the IP
 //! device rows, the device detail and search.
 
-use std::{collections::BTreeSet, net::IpAddr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+};
 
 use anyhow::{Context, Result};
 use ipnet::IpNet;
 use review_protocol::types::{DaiObservationKind, DaiSide, DaiSoftwareSource};
+use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
@@ -33,6 +37,18 @@ const IP_DEVICE_DAYS: i64 = 30 * DAY;
 const SERVICE_NOT_SEEN_AFTER: i64 = 30 * DAY;
 /// The most matches one search returns.
 pub const DAI_SEARCH_MAX_MATCHES: usize = 100;
+
+/// The most ids one [`Store::dai_devices_by_id`](crate::Store::dai_devices_by_id) call takes.
+pub const DAI_DEVICES_BY_ID_MAX_IDS: usize = 1_000;
+
+/// A refusal of a whole by-id device read, returned inside `anyhow::Error`
+/// so callers can use `downcast_ref`.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum DaiDevicesByIdError {
+    /// The call has more than [`DAI_DEVICES_BY_ID_MAX_IDS`] ids.
+    #[error("a by-id device read takes at most {DAI_DEVICES_BY_ID_MAX_IDS} ids, not {count}")]
+    TooManyIds { count: usize },
+}
 
 /// Whether a device is seen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -305,6 +321,8 @@ pub struct DaiBindingSpan {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiDeviceListRow {
     pub device: Uuid,
+    /// Every old id leading to this device, ordered by alias time, then id.
+    pub alias_ids: Vec<Uuid>,
     pub verdict: DaiVerdict,
     pub activity: DaiActivity,
     pub representative_name: Option<String>,
@@ -629,6 +647,7 @@ impl Dai<'_> {
             direction: request.direction,
             limit: request.limit,
         };
+        let aliases = self.alias_ids_in(&snapshot, customer)?;
         let sites = filter.sites.as_deref();
         let network = filter.network.as_ref();
         let mut rows = Vec::new();
@@ -654,33 +673,9 @@ impl Dai<'_> {
                     continue;
                 }
             }
-            let bindings = self.device_bindings_in(&snapshot, customer, device)?;
-            let current_ips: Vec<DaiCurrentIp> = bindings
-                .iter()
-                .filter(|(_, _, start, row)| in_effect_at(*start, row, now))
-                .map(|(site, ip, start, _)| DaiCurrentIp {
-                    site: site.clone(),
-                    ip: *ip,
-                    start: *start,
-                })
-                .collect();
-            let latest_binding = if current_ips.is_empty() {
-                bindings
-                    .iter()
-                    .max_by(|a, b| (a.2, &a.0, a.1).cmp(&(b.2, &b.0, b.1)))
-                    .map(|(site, ip, start, row)| {
-                        let (end, end_estimated) = reported_end(row, now);
-                        DaiBindingSpan {
-                            site: site.clone(),
-                            ip: *ip,
-                            start: *start,
-                            end,
-                            end_estimated,
-                        }
-                    })
-            } else {
-                None
-            };
+            let listed = self.device_list_row(&snapshot, customer, device, &row, &aliases, now)?;
+            let current_ips = &listed.current_ips;
+            let latest_binding = &listed.latest_binding;
             if sites.is_some() || network.is_some() {
                 let matched = if current_ips.is_empty() {
                     latest_binding
@@ -695,21 +690,113 @@ impl Dai<'_> {
                     continue;
                 }
             }
-            rows.push((
-                device,
-                DaiDeviceListRow {
-                    device,
-                    verdict,
-                    activity,
-                    representative_name: row.representative_name().map(str::to_string),
-                    first_seen: row.first_seen,
-                    last_seen: row.last_seen,
-                    current_ips,
-                    latest_binding,
-                },
-            ));
+            rows.push((device, listed));
         }
         Ok(page(rows, &request))
+    }
+
+    /// Returns all alias ids grouped by their current device, ordered by
+    /// alias time and then id. Merges already re-point aliases to survivors.
+    fn alias_ids_in(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+    ) -> Result<BTreeMap<Uuid, Vec<Uuid>>> {
+        let mut grouped: BTreeMap<Uuid, Vec<(i64, Uuid)>> = BTreeMap::new();
+        for (key, value) in Self::scan(&self.aliases, snapshot, &customer_key(customer))? {
+            let alias: AliasRow = super::super::deserialize(&value)?;
+            let (_, old) = decode_device_key(&key)?;
+            grouped
+                .entry(alias.current)
+                .or_default()
+                .push((alias.time, old));
+        }
+        Ok(grouped
+            .into_iter()
+            .map(|(current, mut aliases)| {
+                aliases.sort_unstable();
+                (current, aliases.into_iter().map(|(_, id)| id).collect())
+            })
+            .collect())
+    }
+
+    /// Builds one list row from the same snapshot as its device and aliases.
+    fn device_list_row(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        device: Uuid,
+        row: &DeviceRow,
+        aliases: &BTreeMap<Uuid, Vec<Uuid>>,
+        now: i64,
+    ) -> Result<DaiDeviceListRow> {
+        let bindings = self.device_bindings_in(snapshot, customer, device)?;
+        let current_ips: Vec<DaiCurrentIp> = bindings
+            .iter()
+            .filter(|(_, _, start, row)| in_effect_at(*start, row, now))
+            .map(|(site, ip, start, _)| DaiCurrentIp {
+                site: site.clone(),
+                ip: *ip,
+                start: *start,
+            })
+            .collect();
+        let latest_binding = if current_ips.is_empty() {
+            bindings
+                .iter()
+                .max_by(|a, b| (a.2, &a.0, a.1).cmp(&(b.2, &b.0, b.1)))
+                .map(|(site, ip, start, row)| {
+                    let (end, end_estimated) = reported_end(row, now);
+                    DaiBindingSpan {
+                        site: site.clone(),
+                        ip: *ip,
+                        start: *start,
+                        end,
+                        end_estimated,
+                    }
+                })
+        } else {
+            None
+        };
+        Ok(DaiDeviceListRow {
+            device,
+            alias_ids: aliases.get(&device).cloned().unwrap_or_default(),
+            verdict: row.verdict.into(),
+            activity: row.activity.into(),
+            representative_name: row.representative_name().map(str::to_string),
+            first_seen: row.first_seen,
+            last_seen: row.last_seen,
+            current_ips,
+            latest_binding,
+        })
+    }
+
+    /// Returns a list row for each asked id, following aliases, from one snapshot.
+    pub(crate) fn devices_by_id(
+        &self,
+        customer: u32,
+        ids: &[Uuid],
+        now: i64,
+    ) -> Result<Vec<(Uuid, Option<DaiDeviceListRow>)>> {
+        if ids.len() > DAI_DEVICES_BY_ID_MAX_IDS {
+            return Err(DaiDevicesByIdError::TooManyIds { count: ids.len() }.into());
+        }
+        let snapshot = self.db.snapshot();
+        let aliases = self.alias_ids_in(&snapshot, customer)?;
+        ids.iter()
+            .map(|&requested| {
+                let Some(current) = self.current_device_in(&snapshot, customer, requested)? else {
+                    return Ok((requested, None));
+                };
+                let row = Self::value_in::<DeviceRow>(
+                    &snapshot,
+                    &self.devices,
+                    &device_key(customer, current),
+                )?
+                .map(|row| self.device_list_row(&snapshot, customer, current, &row, &aliases, now))
+                .transpose()?;
+                Ok((requested, row))
+            })
+            .collect()
     }
 
     /// Returns the customer's IP device rows that match `filter`, at `now`,

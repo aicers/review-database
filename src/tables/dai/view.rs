@@ -145,6 +145,20 @@ impl CustomerView {
             .or(self.default_site.as_deref())
     }
 
+    /// Returns the sites of `sensor` over the closed window `[from, to]`,
+    /// or `None` if it has no site at `from`. Equal endpoints name one time.
+    pub(super) fn sites_during(&self, sensor: &str, from: i64, to: i64) -> Option<BTreeSet<&str>> {
+        let mut sites = BTreeSet::from([self.site_at(sensor, from)?]);
+        if let Some(rows) = self.histories.get(sensor) {
+            sites.extend(
+                rows.iter()
+                    .filter(|(effective, _)| *effective > from && *effective <= to)
+                    .map(|(_, site)| site.as_str()),
+            );
+        }
+        Some(sites)
+    }
+
     /// Returns whether `sensor` was in `site` at some time of `[from, to)`.
     pub(super) fn in_site_during(&self, sensor: &str, site: &str, from: i64, to: i64) -> bool {
         if from >= to {
@@ -337,14 +351,10 @@ impl Dai<'_> {
             .map_or_else(Vec::new, |set| set.internal_groups());
         let mut histories = BTreeMap::new();
         for sensor in &sensors {
-            let mut rows = Vec::new();
-            for (key, value) in Self::scan(&self.sensor_sites, snapshot, &sensor_key(sensor))? {
-                let (_, effective, row) = decode_sensor_site(&key, &value)?;
-                if row.customer_id == customer {
-                    rows.push((effective, row.site));
-                }
-            }
-            histories.insert(sensor.clone(), rows);
+            histories.insert(
+                sensor.clone(),
+                self.sensor_history_in(snapshot, customer, sensor)?,
+            );
         }
         Ok(CustomerView {
             customer,
@@ -357,6 +367,38 @@ impl Dai<'_> {
             internal,
             histories,
         })
+    }
+
+    /// Loads a named sensor's history even when it is no longer among the
+    /// customer's current sensors, without adding it to evidence-gap comparisons.
+    pub(super) fn include_sensor_history(
+        &self,
+        snapshot: &Snapshot<'_>,
+        view: &mut CustomerView,
+        sensor: &str,
+    ) -> Result<()> {
+        if !view.histories.contains_key(sensor) {
+            let rows = self.sensor_history_in(snapshot, view.customer, sensor)?;
+            view.histories.insert(sensor.to_string(), rows);
+        }
+        Ok(())
+    }
+
+    /// Returns the history rows naming `customer` for `sensor`, in time order.
+    fn sensor_history_in(
+        &self,
+        snapshot: &Snapshot<'_, impl rocksdb::DBAccess>,
+        customer: u32,
+        sensor: &str,
+    ) -> Result<Vec<(i64, String)>> {
+        let mut rows = Vec::new();
+        for (key, value) in Self::scan(&self.sensor_sites, snapshot, &sensor_key(sensor))? {
+            let (_, effective, row) = decode_sensor_site(&key, &value)?;
+            if row.customer_id == customer {
+                rows.push((effective, row.site));
+            }
+        }
+        Ok(rows)
     }
 
     /// Returns the collection state of each of the customer's sensors as

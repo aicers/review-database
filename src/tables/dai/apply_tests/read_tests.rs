@@ -29,6 +29,7 @@ const C: &str = "piglet.c.example";
 
 fn at(site: Option<&str>, addr: &str, time: i64) -> DaiResolveItem {
     DaiResolveItem {
+        sensors: Vec::new(),
         site: site.map(ToString::to_string),
         ip: ip(addr),
         when: DaiResolveWhen::At(time),
@@ -37,6 +38,7 @@ fn at(site: Option<&str>, addr: &str, time: i64) -> DaiResolveItem {
 
 fn window(site: Option<&str>, addr: &str, from: i64, to: i64) -> DaiResolveItem {
     DaiResolveItem {
+        sensors: Vec::new(),
         site: site.map(ToString::to_string),
         ip: ip(addr),
         when: DaiResolveWhen::Window { from, to },
@@ -1962,4 +1964,477 @@ fn the_collection_status_reports_sites_sensors_gaps_and_counters() {
         status.candidate_ranges,
         f.store.dai_range_candidates(CUSTOMER, NOW).unwrap().len()
     );
+}
+
+// ---- Sensor-selected sites and display names ----
+
+fn with_sensors(mut item: DaiResolveItem, sensors: &[&str]) -> DaiResolveItem {
+    item.sensors = sensors.iter().map(|sensor| (*sensor).to_string()).collect();
+    item
+}
+
+#[test]
+fn sensor_sites_choose_from_history_over_a_closed_window() {
+    let f = setup();
+    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+    let east = f
+        .dai()
+        .create_site(CUSTOMER, "east", &[A.to_string(), B.to_string()], &m(-10))
+        .unwrap();
+    f.applied(A, &long_ack(m(0), "10.0.0.1", 1));
+    // Retain earlier evidence in the explanation of a zero-length window.
+    f.applied(A, &long_ack(m(1), "10.0.0.1", 1));
+    let item = |when| {
+        with_sensors(
+            DaiResolveItem {
+                site: None,
+                sensors: Vec::new(),
+                ip: ip("10.0.0.1"),
+                when,
+            },
+            &[A, B],
+        )
+    };
+    let before = answer(&f, item(DaiResolveWhen::At(m(2))));
+    assert_eq!(before.site, east);
+    assert_eq!(before.devices, [f.owner(1)]);
+    // Moving B later must not change the site's choice for earlier records.
+    f.dai()
+        .update_site(CUSTOMER, &east, "east", &[A.to_string()], &m(4))
+        .unwrap();
+    assert_eq!(
+        answer(&f, item(DaiResolveWhen::At(m(2)))),
+        DaiResolveAnswer {
+            site_name: Some("east".to_string()),
+            ..before
+        }
+    );
+    assert_eq!(
+        answer(
+            &f,
+            item(DaiResolveWhen::Window {
+                from: m(2),
+                to: m(2)
+            })
+        ),
+        answer(&f, item(DaiResolveWhen::At(m(2))))
+    );
+    assert_eq!(
+        answer(&f, with_sensors(at(None, "10.0.0.1", m(6)), &[B])).site,
+        default
+    );
+    let errors = f
+        .store
+        .dai_resolve(
+            CUSTOMER,
+            &[
+                item(DaiResolveWhen::At(m(6))),
+                with_sensors(window(None, "10.0.0.1", m(2), m(5)), &[B]),
+                with_sensors(window(None, "10.0.0.1", m(2), m(6)), &[B]),
+                with_sensors(at(Some(&east), "10.0.0.1", m(2)), &[A]),
+                with_sensors(window(None, "10.0.0.1", m(6), m(2)), &[A]),
+            ],
+            false,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(
+        errors,
+        vec![
+            Err(DaiResolveItemError::SiteAmbiguous),
+            Err(DaiResolveItemError::SiteAmbiguous),
+            Err(DaiResolveItemError::SiteAmbiguous),
+            Err(DaiResolveItemError::SiteAndSensors),
+            Err(DaiResolveItemError::InvertedWindow {
+                from: m(6),
+                to: m(2)
+            }),
+        ]
+    );
+    // A transition at the start belongs only to the new site; after the end is excluded.
+    assert_eq!(
+        answer(&f, with_sensors(window(None, "10.0.0.1", m(5), m(6)), &[B])).site,
+        default
+    );
+    assert_eq!(
+        answer(
+            &f,
+            with_sensors(window(None, "10.0.0.1", m(2), m(5) - 1), &[B])
+        )
+        .site,
+        east
+    );
+}
+
+#[test]
+fn sensors_without_history_use_the_default_or_fail_without_one() {
+    let f = setup();
+    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+    for sensor in [A, "unknown.example"] {
+        let found = answer(&f, with_sensors(at(None, "10.0.0.1", m(2)), &[sensor]));
+        assert_eq!(found.site, default);
+        assert_eq!(found.site_name, None);
+        assert_eq!(found.device_name, None);
+    }
+    for when in [
+        DaiResolveWhen::At(m(2)),
+        DaiResolveWhen::Window {
+            from: m(2),
+            to: m(3),
+        },
+    ] {
+        let item = with_sensors(
+            DaiResolveItem {
+                site: None,
+                sensors: Vec::new(),
+                ip: ip("10.0.0.1"),
+                when,
+            },
+            &[D],
+        );
+        assert_eq!(
+            f.store.dai_resolve(OTHER, &[item], false, NOW).unwrap(),
+            [Err(DaiResolveItemError::NoSite)]
+        );
+    }
+}
+
+#[test]
+fn a_sensor_chosen_site_compares_all_its_sensors() {
+    let f = setup();
+    f.dai()
+        .create_site(CUSTOMER, "east", &[A.to_string(), B.to_string()], &m(-10))
+        .unwrap();
+    collecting(&f, A, m(10));
+    collecting(&f, B, m(2));
+    let found = answer(&f, with_sensors(at(None, "10.0.0.1", m(5)), &[A]));
+    assert_eq!(found.kind, DaiSubjectKind::EvidenceGap);
+    assert_eq!(found.device_name, None);
+    assert!(
+        found
+            .explanation
+            .unwrap()
+            .gap_causes
+            .iter()
+            .any(|cause| matches!(cause,
+        DaiGapCause::AfterComparedTime { sensor, time, .. } if sensor == B && *time == m(2)))
+    );
+}
+
+#[test]
+fn resolve_names_follow_the_subject_and_current_site_configuration() {
+    let f = setup();
+    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+    let east = f
+        .dai()
+        .create_site(
+            CUSTOMER,
+            "east",
+            &[A.to_string(), B.to_string(), SHARED.to_string()],
+            &m(-10),
+        )
+        .unwrap();
+    // A non-default site used alone is still a single-site customer.
+    assert_eq!(
+        answer(&f, at(Some(&east), "10.0.0.1", m(2))).site_name,
+        None
+    );
+    f.dai()
+        .update_site(CUSTOMER, &east, "East office", &[A.to_string()], &m(-5))
+        .unwrap();
+    f.applied(A, &long_ack(m(0), "10.0.0.1", 1));
+    f.applied(
+        A,
+        &Lease {
+            hostname: Some("workstation"),
+            ..long_ack(m(0), "10.0.0.2", 2)
+        },
+    );
+    for (addr, name) in [("10.0.0.1", None), ("10.0.0.2", Some("workstation"))] {
+        let item = with_sensors(at(None, addr, m(2)), &[A]);
+        let found = answer(&f, item.clone());
+        assert_eq!(found.kind, DaiSubjectKind::Device);
+        assert_eq!(found.site_name.as_deref(), Some("East office"));
+        assert_eq!(found.device_name.as_deref(), name);
+        collecting(&f, A, m(1));
+        let gap = answer(&f, item.clone());
+        assert_eq!(gap.kind, DaiSubjectKind::EvidenceGap);
+        assert!(gap.subject.starts_with("dev:"));
+        assert_eq!(gap.device_name.as_deref(), name);
+        assert_eq!(gap.site_name.as_deref(), Some("East office"));
+        collecting(&f, A, NOW);
+    }
+    assert_eq!(
+        answer(&f, at(Some(&default), "10.0.0.3", m(2))).site_name,
+        None
+    );
+    let unbound = answer(&f, at(Some(&east), "10.0.0.3", m(2)));
+    assert_eq!(unbound.kind, DaiSubjectKind::Ip);
+    assert_eq!(unbound.device_name, None);
+    // Two named devices in one window must not choose either name.
+    f.applied(
+        A,
+        &Lease {
+            hostname: Some("replacement"),
+            ..long_ack(m(3), "10.0.0.2", 3)
+        },
+    );
+    let ambiguous = answer(&f, window(Some(&east), "10.0.0.2", m(1), m(4)));
+    assert_eq!(ambiguous.kind, DaiSubjectKind::Ambiguous);
+    assert_eq!(ambiguous.device_name, None);
+    collecting(&f, A, m(1));
+    let gap = answer(&f, at(Some(&east), "10.0.0.3", m(2)));
+    assert_eq!(gap.kind, DaiSubjectKind::EvidenceGap);
+    assert!(gap.subject.starts_with("ip:"));
+    assert_eq!(gap.device_name, None);
+    // History can still name a site whose current table row has disappeared.
+    f.db()
+        .delete_cf(
+            f.db().cf_handle(super::super::super::DAI_SITES).unwrap(),
+            site_key(CUSTOMER, &east),
+        )
+        .unwrap();
+    let missing = answer(&f, with_sensors(at(None, "10.0.0.2", m(2)), &[A]));
+    assert_eq!(missing.site, east);
+    assert_eq!(missing.site_name, None);
+    assert_eq!(missing.device_name.as_deref(), Some("workstation"));
+}
+
+// ---- By-id list rows and aliases ----
+
+#[test]
+fn device_rows_by_id_preserve_requests_and_follow_aliases() {
+    let f = setup();
+    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &long_ack(m(0), "10.0.0.1", 1));
+    f.applied(A, &Lease::ack(m(0), "10.0.0.2", 2));
+    let one = f.owner(1);
+    let two = f.owner(2);
+    let old = import(&f, CUSTOMER, import_row("old", &[], &[]));
+    f.store.merge_dai_devices(CUSTOMER, one, &[old]).unwrap();
+    let foreign = import(&f, OTHER, import_row("foreign", &[], &[]));
+    let unknown = Uuid::nil();
+    let ids = [two, old, unknown, one, old, foreign];
+    let rows = f.store.dai_devices_by_id(CUSTOMER, &ids, NOW).unwrap();
+    assert_eq!(rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids);
+    let listed = f
+        .store
+        .dai_devices(
+            CUSTOMER,
+            &DaiDeviceFilter::default(),
+            &forward(None, 10),
+            NOW,
+        )
+        .unwrap();
+    for (asked, found) in &rows {
+        let expected = if *asked == old { one } else { *asked };
+        assert_eq!(
+            found.as_ref(),
+            listed.rows.iter().find(|row| row.device == expected)
+        );
+    }
+    let current = rows[3].1.as_ref().unwrap();
+    assert_eq!(current.alias_ids, [old]);
+    assert_eq!(current.current_ips[0].site, default);
+    let ended = rows[0].1.as_ref().unwrap();
+    assert_none(&ended.current_ips);
+    assert!(ended.latest_binding.is_some());
+    assert_none(&ended.alias_ids);
+    assert_none(&f.store.dai_devices_by_id(CUSTOMER, &[], NOW).unwrap());
+}
+
+#[test]
+fn device_rows_by_id_enforce_a_typed_limit() {
+    use crate::{DAI_DEVICES_BY_ID_MAX_IDS, DaiDevicesByIdError};
+
+    let f = setup();
+    let device = import(&f, CUSTOMER, import_row("device", &[], &[]));
+    let most = vec![device; DAI_DEVICES_BY_ID_MAX_IDS];
+    let rows = f.store.dai_devices_by_id(CUSTOMER, &most, NOW).unwrap();
+    assert_eq!(rows.len(), DAI_DEVICES_BY_ID_MAX_IDS);
+    assert!(
+        rows.iter()
+            .all(|(id, row)| *id == device && row.as_ref().is_some_and(|row| row.device == device))
+    );
+    let error = f
+        .store
+        .dai_devices_by_id(CUSTOMER, &vec![device; DAI_DEVICES_BY_ID_MAX_IDS + 1], NOW)
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<DaiDevicesByIdError>(),
+        Some(&DaiDevicesByIdError::TooManyIds { count: 1_001 })
+    );
+}
+
+#[test]
+fn list_alias_ids_include_chained_merges_and_imported_aliases_in_order() {
+    let f = setup();
+    for (n, address) in [(1, "10.0.0.1"), (2, "10.0.0.2"), (3, "10.0.0.3")] {
+        f.applied(A, &long_ack(m(0), address, n));
+    }
+    let (first, second, survivor) = (f.owner(1), f.owner(2), f.owner(3));
+    f.store
+        .merge_dai_devices(CUSTOMER, second, &[first])
+        .unwrap();
+    f.store
+        .merge_dai_devices(CUSTOMER, survivor, &[second])
+        .unwrap();
+    let imported = [Uuid::from_u128(1), Uuid::from_u128(2)];
+    // An import writer does not exist yet; both rows share a time to check the id tie-break.
+    for old in imported {
+        f.put(
+            super::super::super::DAI_DEVICE_ALIASES,
+            &alias_key(CUSTOMER, old),
+            &AliasRow {
+                current: survivor,
+                time: m(-1),
+                reason: AliasReason::Imported,
+            },
+        );
+    }
+    let detail = f.store.dai_device(CUSTOMER, first, NOW).unwrap().unwrap();
+    let expected: Vec<Uuid> = detail.aliases.iter().map(|alias| alias.device).collect();
+    assert_eq!(expected.len(), 4);
+    assert_eq!(&expected[..2], &imported);
+    assert!(expected.contains(&first) && expected.contains(&second));
+    let rows = f
+        .store
+        .dai_devices_by_id(CUSTOMER, &[first, second, survivor, imported[0]], NOW)
+        .unwrap();
+    for (_, row) in rows {
+        let row = row.unwrap();
+        assert_eq!(row.device, survivor);
+        assert_eq!(row.alias_ids, expected);
+    }
+    let listed = f
+        .store
+        .dai_devices(
+            CUSTOMER,
+            &DaiDeviceFilter::default(),
+            &forward(None, 10),
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(listed.rows.len(), 1);
+    assert_eq!(listed.rows[0].alias_ids, expected);
+}
+
+#[test]
+fn named_sensor_history_is_read_without_a_current_sensor_assignment() {
+    let f = setup();
+    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+    let east = f
+        .dai()
+        .create_site(CUSTOMER, "east", &[A.to_string()], &m(-10))
+        .unwrap();
+    let former = "former.example";
+    for (time, customer_id, site) in [
+        (m(0), CUSTOMER, east.clone()),
+        (m(1), OTHER, "other000".to_string()),
+    ] {
+        f.put(
+            super::super::super::DAI_SENSOR_SITES,
+            &sensor_site_key(former, time),
+            &SensorSite { customer_id, site },
+        );
+    }
+    let item = with_sensors(window(None, "10.0.0.1", m(0), m(2)), &[former]);
+    assert_eq!(answer(&f, item).site, east);
+    // Before any history, the fallback is still the customer's default site.
+    assert_eq!(
+        answer(&f, with_sensors(at(None, "10.0.0.1", m(-1)), &[former])).site,
+        default
+    );
+}
+
+#[test]
+fn a_later_sensor_assignment_cannot_fill_a_missing_site_at_the_window_start() {
+    let f = setup();
+    f.put(
+        super::super::super::DAI_SENSOR_SITES,
+        &sensor_site_key(D, m(2)),
+        &SensorSite {
+            customer_id: OTHER,
+            site: "pastsite".to_string(),
+        },
+    );
+    let items = [
+        with_sensors(at(None, "10.0.0.1", m(1)), &[D]),
+        with_sensors(window(None, "10.0.0.1", m(1), m(3)), &[D]),
+        with_sensors(at(None, "10.0.0.1", m(2)), &[D, "unknown.example"]),
+        with_sensors(at(None, "10.0.0.1", m(2)), &["unknown.example", D]),
+        with_sensors(at(None, "10.0.0.1", m(2)), &[D]),
+    ];
+    let answers = f.store.dai_resolve(OTHER, &items, false, NOW).unwrap();
+    for answer in answers.iter().take(4) {
+        assert_eq!(*answer, Err(DaiResolveItemError::NoSite));
+    }
+    let assigned = answers.last().unwrap().as_ref().unwrap();
+    assert_eq!(assigned.site, "pastsite");
+    assert_eq!(assigned.site_name, None);
+}
+
+#[test]
+fn zero_length_windows_match_times_at_binding_and_site_transitions() {
+    let f = setup();
+    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &long_ack(m(0), "10.0.0.1", 1));
+    f.applied(A, &long_ack(m(2), "10.0.0.1", 2));
+    let east = f
+        .dai()
+        .create_site(CUSTOMER, "east", &[A.to_string()], &m(4))
+        .unwrap();
+    for time in [m(0), m(2), m(5)] {
+        for site in [Some(default.as_str()), None] {
+            let mut item = at(site, "10.0.0.1", time);
+            if site.is_none() {
+                item.sensors.push(A.to_string());
+            }
+            let timed = answer(&f, item.clone());
+            let windowed = answer(
+                &f,
+                DaiResolveItem {
+                    when: DaiResolveWhen::Window {
+                        from: time,
+                        to: time,
+                    },
+                    ..item
+                },
+            );
+            assert_eq!(windowed, timed);
+            if time == m(2) {
+                assert_eq!(timed.devices, [f.owner(2)]);
+                assert_eq!(timed.kind, DaiSubjectKind::Device);
+            }
+            if site.is_none() && time == m(5) {
+                assert_eq!(timed.site, east);
+            } else {
+                assert_eq!(timed.site, default);
+            }
+        }
+    }
+}
+
+#[test]
+fn device_rows_by_id_do_not_follow_another_customers_alias() {
+    let f = setup();
+    let current = import(&f, OTHER, import_row("foreign", &[], &[]));
+    let old = Uuid::from_u128(7);
+    f.put(
+        super::super::super::DAI_DEVICE_ALIASES,
+        &alias_key(OTHER, old),
+        &AliasRow {
+            current,
+            time: m(0),
+            reason: AliasReason::Imported,
+        },
+    );
+    assert_eq!(
+        f.store
+            .dai_devices_by_id(CUSTOMER, &[old, current], NOW)
+            .unwrap(),
+        [(old, None), (current, None)]
+    );
+    let rows = f.store.dai_devices_by_id(OTHER, &[old], NOW).unwrap();
+    assert_eq!(rows.first().unwrap().1.as_ref().unwrap().device, current);
 }
