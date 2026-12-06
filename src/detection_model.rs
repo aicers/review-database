@@ -463,6 +463,24 @@ const LABEL_DB_MATCH_VALUES: &[OperatorValueSpec] = &[
     },
 ];
 
+/// The operator values of `WindowOutlier`. `pcap_sessions` caps the sessions
+/// requested as PCAP per detection event. Its default is a starting value
+/// until a measurement settles it.
+const WINDOW_OUTLIER_VALUES: &[OperatorValueSpec] = &[
+    OperatorValueSpec {
+        name: ENABLED,
+        kind: OperatorValueKind::Bool { default: true },
+    },
+    OperatorValueSpec {
+        name: "pcap_sessions",
+        kind: OperatorValueKind::Integer {
+            min: 1,
+            max: 1000,
+            default: 100,
+        },
+    },
+];
+
 /// The raw event kinds of `LabelDbMatch`, from the clustering model type and
 /// time-series type catalogs.
 static LABEL_DB_MATCH_KINDS: LazyLock<Vec<RawEventKind>> =
@@ -515,7 +533,7 @@ static WINDOW_OUTLIER: LazyLock<DetectionModelProperties> =
         score_meaning: "Euclidean distance from the window, after the type's input transform, \
                         to the nearest cluster centroid",
         requires_device_account_identification: false,
-        operator_values: ENABLED_ONLY,
+        operator_values: WINDOW_OUTLIER_VALUES,
     });
 
 /// Returns the static properties of a detection model.
@@ -3184,7 +3202,20 @@ rdp_brute_force.enabled = false
             score_meaning: "Euclidean distance from the window, after the type's input \
                             transform, to the nearest cluster centroid",
             requires_device_account_identification: false,
-            operator_values: ENABLED_TRUE,
+            operator_values: &[
+                OperatorValueSpec {
+                    name: "enabled",
+                    kind: OperatorValueKind::Bool { default: true },
+                },
+                OperatorValueSpec {
+                    name: "pcap_sessions",
+                    kind: OperatorValueKind::Integer {
+                        min: 1,
+                        max: 1000,
+                        default: 100,
+                    },
+                },
+            ],
         };
         assert_eq!(properties(DetectionModel::WindowOutlier), &expected);
     }
