@@ -12,6 +12,7 @@ mod detection_model;
 mod engine_instance;
 pub mod event;
 mod geo;
+mod indicator_list;
 mod migration;
 mod model;
 mod model_guard;
@@ -68,6 +69,11 @@ pub use self::detection_model::{
 pub use self::event::{
     ArrivalKey, ArrivalKeyLengthError, ArrivalPage, DetectionEventStamp, EventDb,
     MAX_RAW_EVENT_KEYS, PutOutcome, RawEventKey, StoredDetectionEvent,
+};
+pub use self::indicator_list::{
+    IndicatorList, IndicatorListEditor, IndicatorListError, IndicatorListState,
+    IndicatorListVersion, IndicatorOrigin, IndicatorParseResult, IndicatorVersionState,
+    NewIndicatorList, NewIndicatorListVersion,
 };
 pub use self::migration::{migrate_data_dir, write_version_markers};
 pub use self::model::{DetectionModelState, Digest, Model, TrainingRead, TrainingReadDay};

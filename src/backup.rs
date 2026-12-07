@@ -648,7 +648,9 @@ mod tests {
         DEFAULT_STATES, DetectionEventStamp, ModelInstance, Store,
         migration::DATABASE_FORMAT_VERSION,
         tables::{
-            CONFIG_REVISIONS, ENGINE_EXCLUSION_COUNTS, MAP_NAMES, SENTA_ENDPOINT_IP_HISTORY,
+            CONFIG_REVISIONS, ENGINE_EXCLUSION_COUNTS, INDICATOR_LIST_ARCHIVES,
+            INDICATOR_LIST_DEFINITIONS, INDICATOR_LIST_SETS, INDICATOR_LIST_VERSIONS,
+            INDICATOR_LISTS, INDICATOR_PUSH_REVISION, MAP_NAMES, SENTA_ENDPOINT_IP_HISTORY,
             SENTA_ENDPOINTS, SIGNATURE_PUSH_REVISION, SIGNATURE_RULE_OVERRIDES,
             SIGNATURE_RULE_SETS, SIGNATURE_SOURCE_ARCHIVES, SIGNATURE_SOURCE_VERSIONS,
             SIGNATURE_SOURCES, SIGNATURE_STATUS, SIGNATURE_TRUNCATION_DAILY,
@@ -1358,7 +1360,11 @@ mod tests {
                                       \"dai site policy guard\", \"dai sites\", \
                                       \"dai slot sends\", \"dai software strings\", \
                                       \"detection event arrival\", \"engine exclusion counts\", \
-                                      \"format 0.63\", \"senta active list\", \
+                                      \"format 0.63\", \"indicator list archives\", \
+                                      \"indicator list definitions\", \
+                                      \"indicator list sets\", \"indicator list versions\", \
+                                      \"indicator lists\", \"indicator push revision\", \
+                                      \"senta active list\", \
                                       \"senta document results\", \
                                       \"senta endpoint address roots\", \
                                       \"senta endpoint commands\", \
@@ -1390,6 +1396,17 @@ mod tests {
         SIGNATURE_PUSH_REVISION,
         SIGNATURE_STATUS,
         SIGNATURE_TRUNCATION_DAILY,
+    ];
+
+    /// The six indicator list families, which every backup of the `0.81.0`
+    /// release and earlier lacks.
+    const INDICATOR_FAMILIES: [&str; 6] = [
+        INDICATOR_LISTS,
+        INDICATOR_LIST_DEFINITIONS,
+        INDICATOR_LIST_VERSIONS,
+        INDICATOR_LIST_ARCHIVES,
+        INDICATOR_LIST_SETS,
+        INDICATOR_PUSH_REVISION,
     ];
 
     /// The six active query families absent from the 0.73.0 release.
@@ -1790,8 +1807,8 @@ mod tests {
     /// A backup that lacks any one family of the current format is refused,
     /// naming that family, and nothing is restored. Among the families tried
     /// are ones that were once accepted as missing: the configuration
-    /// revisions, the engine exclusion counts and the `senta` endpoints, and
-    /// one of the signature rule source families.
+    /// revisions, the engine exclusion counts and the `senta` endpoints, one
+    /// of the signature rule source families and each indicator list family.
     #[test]
     fn online_restore_refuses_a_backup_lacking_a_family() {
         let _permit = acquire_db_permit();
@@ -1802,6 +1819,12 @@ mod tests {
             SENTA_ENDPOINTS,
             SENTA_ENDPOINT_IP_HISTORY,
             SIGNATURE_SOURCES,
+            INDICATOR_LISTS,
+            INDICATOR_LIST_DEFINITIONS,
+            INDICATOR_LIST_VERSIONS,
+            INDICATOR_LIST_ARCHIVES,
+            INDICATOR_LIST_SETS,
+            INDICATOR_PUSH_REVISION,
             last,
         ] {
             let data_dir = tempfile::tempdir().unwrap();
@@ -1850,7 +1873,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 121);
+        assert_eq!(MAP_NAMES.len(), 127);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -1861,6 +1884,7 @@ mod tests {
             .filter(|name| {
                 !SIGNATURE_FAMILIES.contains(name)
                     && !ACTIVE_QUERY_FAMILIES.contains(name)
+                    && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
                     && *name != SENTA_ENDPOINT_IP_HISTORY
             })
@@ -1869,6 +1893,7 @@ mod tests {
         let mut missing: Vec<&str> = SIGNATURE_FAMILIES
             .into_iter()
             .chain(ACTIVE_QUERY_FAMILIES)
+            .chain(INDICATOR_FAMILIES)
             .chain(["training filter reports", SENTA_ENDPOINT_IP_HISTORY])
             .collect();
         missing.sort_unstable();
@@ -1920,7 +1945,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 121);
+        assert_eq!(MAP_NAMES.len(), 127);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -1930,6 +1955,7 @@ mod tests {
             .into_iter()
             .filter(|name| {
                 !ACTIVE_QUERY_FAMILIES.contains(name)
+                    && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
                     && *name != SENTA_ENDPOINT_IP_HISTORY
             })
@@ -1937,6 +1963,7 @@ mod tests {
         assert_eq!(families.len(), 113);
         let mut missing: Vec<&str> = ACTIVE_QUERY_FAMILIES
             .into_iter()
+            .chain(INDICATOR_FAMILIES)
             .chain(["training filter reports", SENTA_ENDPOINT_IP_HISTORY])
             .collect();
         missing.sort_unstable();
@@ -1988,13 +2015,72 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 121);
+        assert_eq!(MAP_NAMES.len(), 127);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
-            .filter(|name| *name != "training filter reports" && *name != SENTA_ENDPOINT_IP_HISTORY)
+            .filter(|name| {
+                !INDICATOR_FAMILIES.contains(name)
+                    && *name != "training filter reports"
+                    && *name != SENTA_ENDPOINT_IP_HISTORY
+            })
             .collect();
         assert_eq!(families.len(), 119);
-        let missing = "\"senta endpoint ip history\", \"training filter reports\"";
+        let missing = "\"indicator list archives\", \"indicator list definitions\", \
+                       \"indicator list sets\", \"indicator list versions\", \
+                       \"indicator lists\", \"indicator push revision\", \
+                       \"senta endpoint ip history\", \"training filter reports\"";
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = open_current_store(data_dir.path(), backup_dir.path());
+        put_event(&store);
+        create(&store, true, 3).unwrap();
+        put_event(&store);
+        add_backup_with_families(backup_dir.path(), &families);
+        let before = RestoreState::read(&store, data_dir.path(), backup_dir.path());
+        assert_eq!(before.backup_ids, [1, 2]);
+        let private_before = dir_entries(&private_dir(backup_dir.path(), 2));
+
+        let expected = format!(
+            "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
+             families [], missing column families [{missing}]; nothing was restored"
+        );
+        let err = store
+            .write()
+            .expect("test holds no other locks")
+            .restore_from_backup(2)
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        assert_eq!(live_event_count(&store), 2);
+        assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
+        let err = store
+            .write()
+            .expect("test holds no other locks")
+            .restore_from_latest_backup()
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        assert_eq!(live_event_count(&store), 3);
+        assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
+        assert_eq!(
+            dir_entries(&private_dir(backup_dir.path(), 2)),
+            private_before
+        );
+    }
+
+    /// A 0.81.0 backup lacks the six indicator list families and is refused by id
+    /// and as the latest, without restoring anything.
+    #[test]
+    fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
+        let _permit = acquire_db_permit();
+        assert_eq!(MAP_NAMES.len(), 127);
+        let families: Vec<&str> = MAP_NAMES
+            .into_iter()
+            .filter(|name| !INDICATOR_FAMILIES.contains(name))
+            .collect();
+        assert_eq!(families.len(), 121);
+        let missing = "\"indicator list archives\", \"indicator list definitions\", \
+                       \"indicator list sets\", \"indicator list versions\", \
+                       \"indicator lists\", \"indicator push revision\"";
 
         let data_dir = tempfile::tempdir().unwrap();
         let backup_dir = tempfile::tempdir().unwrap();

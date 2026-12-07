@@ -29,7 +29,8 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, anyhow};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use review_protocol::types::{
-    DetectionModel, SignatureRuleSet, SignatureRules, SignatureSource, SignatureStatusReport,
+    DetectionModel, IndicatorKind, SignatureRuleSet, SignatureRules, SignatureSource,
+    SignatureStatusReport, TruncationKey,
 };
 use rocksdb::{
     ColumnFamily, DBAccess, DBIteratorWithThreadMode, Direction, IteratorMode,
@@ -67,10 +68,10 @@ const RECONVERTIBLE: &[SignatureVersionState] = &[
 /// snapshot makes a refusal reflect the state at the transaction's start,
 /// and the commit, which checks every key read or written against the
 /// same snapshot, fails when anything read has changed since.
-struct Txn<'d>(Transaction<'d, OptimisticTransactionDB>);
+pub(crate) struct Txn<'d>(Transaction<'d, OptimisticTransactionDB>);
 
 impl<'d> Txn<'d> {
-    fn begin(db: &'d OptimisticTransactionDB) -> Self {
+    pub(crate) fn begin(db: &'d OptimisticTransactionDB) -> Self {
         let mut options = OptimisticTransactionOptions::new();
         options.set_snapshot(true);
         Self(db.transaction_opt(&WriteOptions::default(), &options))
@@ -82,13 +83,13 @@ impl<'d> Txn<'d> {
     /// take it at its start; the handle `snapshot()` returns only wraps it,
     /// and the read options keep the snapshot itself, so dropping the
     /// handle here leaves them valid for as long as the transaction lives.
-    fn snapshot_read(&self) -> ReadOptions {
+    pub(crate) fn snapshot_read(&self) -> ReadOptions {
         let mut read = ReadOptions::default();
         read.set_snapshot(&self.0.snapshot());
         read
     }
 
-    fn get_for_update_cf(
+    pub(crate) fn get_for_update_cf(
         &self,
         cf: &ColumnFamily,
         key: impl AsRef<[u8]>,
@@ -98,7 +99,7 @@ impl<'d> Txn<'d> {
             .get_for_update_cf_opt(cf, key, exclusive, &self.snapshot_read())
     }
 
-    fn iterator_cf(
+    pub(crate) fn iterator_cf(
         &self,
         cf: &ColumnFamily,
         mode: IteratorMode,
@@ -106,7 +107,7 @@ impl<'d> Txn<'d> {
         self.0.iterator_cf_opt(cf, self.snapshot_read(), mode)
     }
 
-    fn put_cf(
+    pub(crate) fn put_cf(
         &self,
         cf: &ColumnFamily,
         key: impl AsRef<[u8]>,
@@ -115,11 +116,15 @@ impl<'d> Txn<'d> {
         self.0.put_cf(cf, key, value)
     }
 
-    fn delete_cf(&self, cf: &ColumnFamily, key: impl AsRef<[u8]>) -> Result<(), rocksdb::Error> {
+    pub(crate) fn delete_cf(
+        &self,
+        cf: &ColumnFamily,
+        key: impl AsRef<[u8]>,
+    ) -> Result<(), rocksdb::Error> {
         self.0.delete_cf(cf, key)
     }
 
-    fn commit(self) -> Result<(), rocksdb::Error> {
+    pub(crate) fn commit(self) -> Result<(), rocksdb::Error> {
         self.0.commit()
     }
 }
@@ -330,15 +335,15 @@ pub struct SignatureStatus {
     pub received_at: Timestamp,
 }
 
-/// The number of detection events of one model and rule the engines cut on
-/// one UTC date, summed over every report received.
+/// The number of detection events of one model and one rule or indicator
+/// the engines cut on one UTC date, summed over every report received.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignatureTruncationDaily {
     /// The UTC date of the windows the counts are of.
     pub date: Date,
     pub detection_model: DetectionModel,
-    pub source: SignatureSource,
-    pub rule_id: String,
+    /// The rule or normalized indicator whose detection events were cut.
+    pub key: TruncationKey,
     /// The sum of the counts, saturating at `u64::MAX`.
     pub count: u64,
 }
@@ -425,12 +430,12 @@ struct Families<'d> {
     meta: &'d ColumnFamily,
 }
 
-fn serialize<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+pub(crate) fn serialize<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     use bincode::Options;
     Ok(bincode::DefaultOptions::new().serialize(value)?)
 }
 
-fn deserialize<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T> {
+pub(crate) fn deserialize<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T> {
     use bincode::Options;
     Ok(bincode::DefaultOptions::new().deserialize(bytes)?)
 }
@@ -486,19 +491,97 @@ fn date_key(date: Date) -> [u8; 4] {
     ]
 }
 
-fn daily_key(date: Date, model: DetectionModel, source: SignatureSource, rule_id: &str) -> Vec<u8> {
-    let mut key = date_key(date).to_vec();
-    key.extend(u32::from(model).to_be_bytes());
-    key.extend(source_key(source));
-    key.extend(rule_id.as_bytes());
-    key
+/// The tag that starts the rule part of a daily key.
+const DAILY_RULE_TAG: u8 = 0;
+/// The tag that starts the indicator part of a daily key.
+const DAILY_INDICATOR_TAG: u8 = 1;
+
+/// Returns the tag that stands for an indicator kind in a daily key.
+///
+/// The tags are this crate's, not serde's declaration order, so that a
+/// later reordering of [`IndicatorKind`] cannot change a stored key.
+fn indicator_kind_tag(kind: IndicatorKind) -> u8 {
+    match kind {
+        IndicatorKind::IpNetwork => 0,
+        IndicatorKind::Domain => 1,
+        IndicatorKind::Url => 2,
+        IndicatorKind::Ja3 => 3,
+        IndicatorKind::UserAgent => 4,
+    }
+}
+
+fn indicator_kind_of(tag: u8) -> Result<IndicatorKind> {
+    Ok(match tag {
+        0 => IndicatorKind::IpNetwork,
+        1 => IndicatorKind::Domain,
+        2 => IndicatorKind::Url,
+        3 => IndicatorKind::Ja3,
+        4 => IndicatorKind::UserAgent,
+        _ => return Err(anyhow!("unknown indicator kind tag {tag}")),
+    })
+}
+
+/// Appends `text` to `key` behind its length as a big-endian `u32`, so that
+/// what follows it can never be read as part of it.
+pub(crate) fn push_length_prefixed(key: &mut Vec<u8>, text: &str) -> Result<()> {
+    let len = u32::try_from(text.len()).context("key component is longer than u32::MAX")?;
+    key.extend(len.to_be_bytes());
+    key.extend(text.as_bytes());
+    Ok(())
+}
+
+/// Splits a component [`push_length_prefixed`] wrote off the front of
+/// `bytes`, returning it and the rest.
+pub(crate) fn split_length_prefixed(bytes: &[u8]) -> Result<(&str, &[u8])> {
+    let (len, rest) = bytes
+        .split_at_checked(4)
+        .context("length-prefixed key component is too short")?;
+    let len = usize::try_from(u32::from_be_bytes(len.try_into()?))?;
+    let (text, rest) = rest
+        .split_at_checked(len)
+        .context("length-prefixed key component is truncated")?;
+    Ok((
+        std::str::from_utf8(text).context("key component is not UTF-8")?,
+        rest,
+    ))
+}
+
+/// Returns the daily key of the UTC date, the model and the truncation key.
+///
+/// After the date and the model comes a tag telling a rule from an
+/// indicator. A rule continues with its source and ends with its rule id;
+/// an indicator continues with its length-prefixed list id and its kind's
+/// tag, and ends with its normalized value. No two different keys share
+/// their bytes, and the bytes of one are never a prefix of another's
+/// before its last component.
+fn daily_key(date: Date, model: DetectionModel, key: &TruncationKey) -> Result<Vec<u8>> {
+    let mut bytes = date_key(date).to_vec();
+    bytes.extend(u32::from(model).to_be_bytes());
+    match key {
+        TruncationKey::Rule { source, rule_id } => {
+            bytes.push(DAILY_RULE_TAG);
+            bytes.extend(source_key(*source));
+            bytes.extend(rule_id.as_bytes());
+        }
+        TruncationKey::Indicator {
+            list_id,
+            indicator_kind,
+            indicator,
+        } => {
+            bytes.push(DAILY_INDICATOR_TAG);
+            push_length_prefixed(&mut bytes, list_id)?;
+            bytes.push(indicator_kind_tag(*indicator_kind));
+            bytes.extend(indicator.as_bytes());
+        }
+    }
+    Ok(bytes)
 }
 
 fn daily_of(key: &[u8], value: &[u8]) -> Result<SignatureTruncationDaily> {
     let malformed = || anyhow!("malformed signature truncation daily key");
     let (date, rest) = key.split_at_checked(4).ok_or_else(malformed)?;
     let (model, rest) = rest.split_at_checked(4).ok_or_else(malformed)?;
-    let (source, rule_id) = rest.split_at_checked(4).ok_or_else(malformed)?;
+    let (&tag, rest) = rest.split_first().ok_or_else(malformed)?;
     let &[y0, y1, month, day] = date else {
         return Err(malformed());
     };
@@ -507,18 +590,38 @@ fn daily_of(key: &[u8], value: &[u8]) -> Result<SignatureTruncationDaily> {
     let model = u32::from_be_bytes(model.try_into()?);
     let detection_model =
         DetectionModel::try_from(model).map_err(|_| anyhow!("unknown detection model {model}"))?;
+    let key = match tag {
+        DAILY_RULE_TAG => {
+            let (source, rule_id) = rest.split_at_checked(4).ok_or_else(malformed)?;
+            TruncationKey::Rule {
+                source: source_of(source)?,
+                rule_id: std::str::from_utf8(rule_id)
+                    .context("signature rule id is not UTF-8")?
+                    .to_owned(),
+            }
+        }
+        DAILY_INDICATOR_TAG => {
+            let (list_id, rest) = split_length_prefixed(rest)?;
+            let (&kind, indicator) = rest.split_first().ok_or_else(malformed)?;
+            TruncationKey::Indicator {
+                list_id: list_id.to_owned(),
+                indicator_kind: indicator_kind_of(kind)?,
+                indicator: std::str::from_utf8(indicator)
+                    .context("indicator is not UTF-8")?
+                    .to_owned(),
+            }
+        }
+        _ => return Err(anyhow!("unknown signature truncation daily key tag {tag}")),
+    };
     Ok(SignatureTruncationDaily {
         date,
         detection_model,
-        source: source_of(source)?,
-        rule_id: std::str::from_utf8(rule_id)
-            .context("signature rule id is not UTF-8")?
-            .to_owned(),
+        key,
         count: u64_of(value)?,
     })
 }
 
-fn u64_of(bytes: &[u8]) -> Result<u64> {
+pub(crate) fn u64_of(bytes: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(
         bytes
             .try_into()
@@ -1337,8 +1440,14 @@ impl Store {
     /// Stores the signature status report a Semi-supervised Engine instance
     /// sent and when it was received, replacing the one stored before, and
     /// adds each of its `truncated` counts to the daily sum of the UTC date
-    /// of its window's start, its model, source and rule id, saturating at
-    /// `u64::MAX`.
+    /// of its window's start, its model and its [`TruncationKey`],
+    /// saturating at `u64::MAX`.
+    ///
+    /// The report is stored whole, its loaded rule sets and indicator lists
+    /// with their load errors included. Counts of one key from different
+    /// engine instances and originator addresses add into one sum; a rule
+    /// and an indicator, or two indicators of one list that differ only in
+    /// kind, never share one.
     ///
     /// The write is one transaction that reads the instance's agent row for
     /// update, so a write racing the agent's removal conflicts with it.
@@ -1362,12 +1471,7 @@ impl Store {
                 .to_zoned_datetime(TimeZone::UTC)
                 .date();
             let sum = sums
-                .entry(daily_key(
-                    date,
-                    entry.detection_model,
-                    entry.source,
-                    &entry.rule_id,
-                ))
+                .entry(daily_key(date, entry.detection_model, &entry.key)?)
                 .or_default();
             *sum = sum.saturating_add(entry.count);
         }
@@ -1450,8 +1554,10 @@ impl Store {
             .collect()
     }
 
-    /// Returns the daily sums of the truncated signature detection counts
-    /// of the UTC date `date`, ordered by model, source, then rule id.
+    /// Returns the daily sums of the truncated detection counts of the UTC
+    /// date `date`, ordered by model, then by stored key: rules before
+    /// indicators, rules by source, then rule id, and indicators by list
+    /// id length, list id, kind, then normalized value.
     ///
     /// # Errors
     ///
