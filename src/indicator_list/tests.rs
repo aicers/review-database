@@ -231,7 +231,7 @@ fn assert_consistent(store: &Store, list_id: &str) {
 
     let list = list_of(store, list_id);
     let versions = store.indicator_list_versions(list_id).unwrap();
-    let mut expected: BTreeSet<u64> = list.role_versions().into_iter().collect();
+    let mut expected: BTreeSet<u64> = list.fields.role_versions().into_iter().collect();
     expected.extend(list.parsing_versions());
     expected.extend(list.failed_version());
     assert_eq!(
@@ -239,8 +239,8 @@ fn assert_consistent(store: &Store, list_id: &str) {
         expected
     );
     let mut definitions: BTreeSet<u64> = [
-        Some(list.current_definition_revision),
-        list.approved_definition_revision,
+        Some(list.fields.current_definition_revision),
+        list.fields.approved_definition_revision,
     ]
     .into_iter()
     .flatten()
@@ -250,13 +250,13 @@ fn assert_consistent(store: &Store, list_id: &str) {
         definitions.insert(version.definition_revision);
         let archive = store.indicator_list_archive(version.id).unwrap();
         let bundle = store.indicator_list_bundle(version.id).unwrap();
-        let expected_state =
-            list.role_state(version.id)
-                .unwrap_or(if list.failed_version() == Some(version.id) {
-                    Failed
-                } else {
-                    Parsing
-                });
+        let expected_state = list.fields.role_state(version.id).unwrap_or(
+            if list.failed_version() == Some(version.id) {
+                Failed
+            } else {
+                Parsing
+            },
+        );
         assert_eq!(version.state, expected_state, "{version:?}");
         match version.state {
             Parsing => {
@@ -287,7 +287,7 @@ fn assert_consistent(store: &Store, list_id: &str) {
         let (_, value) = entry.unwrap();
         let version: IndicatorListVersion = deserialize(&value).unwrap();
         let owner = list_of(store, &version.list_id);
-        let kept = owner.role_versions().contains(&version.id)
+        let kept = owner.fields.role_versions().contains(&version.id)
             || owner.parsing_versions().contains(&version.id)
             || owner.failed_version() == Some(version.id);
         assert!(kept, "dangling {version:?}");
@@ -324,11 +324,11 @@ fn a_new_list_has_its_first_definition_and_no_versions() {
         .unwrap();
     let list = list_of(store, "feed");
     assert_eq!(list.id(), "feed");
-    assert_eq!(list.model, AGENTIC);
-    assert_eq!(list.current_definition_revision, 1);
-    assert_eq!(list.approved_definition_revision, None);
-    assert!(list.prefilled);
-    assert_eq!(list.state, IndicatorListState::Off);
+    assert_eq!(list.fields.model, AGENTIC);
+    assert_eq!(list.fields.current_definition_revision, 1);
+    assert_eq!(list.fields.approved_definition_revision, None);
+    assert!(list.fields.prefilled);
+    assert_eq!(list.fields.state, IndicatorListState::Off);
     assert_eq!(list.parsing_versions(), [0_u64; 0]);
     assert_eq!(list.failed_version(), None);
     assert_eq!(
@@ -419,18 +419,18 @@ fn records_and_bytes_round_trip_through_reopening() {
     let store = t.store();
     assert_eq!(store.indicator_lists().unwrap(), lists);
     let list = list_of(store, "feed");
-    assert_eq!(list.name, "Feed");
-    assert!((list.score - 0.75).abs() < f32::EPSILON);
-    assert_eq!(list.current_definition_revision, d2);
-    assert_eq!(list.approved_definition_revision, Some(1));
-    assert!(!list.prefilled);
-    assert_eq!(list.state, IndicatorListState::PendingApproval);
-    assert!(list.auto_apply_paused);
-    assert_eq!(list.applied_version, Some(applied));
-    assert_eq!(list.previous_version, Some(previous));
-    assert_eq!(list.pending_version, Some(pending));
-    assert_eq!(list.rejected_version, Some(rejected));
-    assert_eq!(list.first_rejection_at, Some(at(1_000)));
+    assert_eq!(list.fields.name, "Feed");
+    assert!((list.fields.score - 0.75).abs() < f32::EPSILON);
+    assert_eq!(list.fields.current_definition_revision, d2);
+    assert_eq!(list.fields.approved_definition_revision, Some(1));
+    assert!(!list.fields.prefilled);
+    assert_eq!(list.fields.state, IndicatorListState::PendingApproval);
+    assert!(list.fields.auto_apply_paused);
+    assert_eq!(list.fields.applied_version, Some(applied));
+    assert_eq!(list.fields.previous_version, Some(previous));
+    assert_eq!(list.fields.pending_version, Some(pending));
+    assert_eq!(list.fields.rejected_version, Some(rejected));
+    assert_eq!(list.fields.first_rejection_at, Some(at(1_000)));
     assert_eq!(list.parsing_versions(), [parsing]);
     assert_eq!(list.failed_version(), Some(failed));
     assert_eq!(store.indicator_list_versions("feed").unwrap(), versions);
@@ -508,8 +508,8 @@ fn a_pending_definition_keeps_the_applied_one_through_replacement_and_rollback()
     });
     assert_eq!(d2, 2);
     let list = list_of(store, "feed");
-    assert_eq!(list.current_definition_revision, 2);
-    assert_eq!(list.approved_definition_revision, Some(1));
+    assert_eq!(list.fields.current_definition_revision, 2);
+    assert_eq!(list.fields.approved_definition_revision, Some(1));
     assert_eq!(revisions_of(store, "feed"), [1, 2]);
 
     // The same bytes parsed under D2 are another version, found apart.
@@ -544,7 +544,7 @@ fn a_pending_definition_keeps_the_applied_one_through_replacement_and_rollback()
 
     // A later pending version replaces it, deleting it and its bytes.
     let v3 = pend(store, "feed", 3, d2);
-    assert_eq!(list_of(store, "feed").pending_version, Some(v3));
+    assert_eq!(list_of(store, "feed").fields.pending_version, Some(v3));
     assert_eq!(store.indicator_list_version(v2).unwrap(), None);
     assert_eq!(store.indicator_list_archive(v2).unwrap(), None);
     assert_eq!(store.indicator_list_bundle(v2).unwrap(), None);
@@ -566,9 +566,9 @@ fn a_pending_definition_keeps_the_applied_one_through_replacement_and_rollback()
     });
     apply(store, "feed", v3);
     let list = list_of(store, "feed");
-    assert_eq!(list.applied_version, Some(v3));
-    assert_eq!(list.previous_version, Some(v1));
-    assert_eq!(list.pending_version, None);
+    assert_eq!(list.fields.applied_version, Some(v3));
+    assert_eq!(list.fields.previous_version, Some(v1));
+    assert_eq!(list.fields.pending_version, None);
     assert_eq!(revisions_of(store, "feed"), [1, 2]);
     assert_eq!(
         store
@@ -594,8 +594,8 @@ fn a_pending_definition_keeps_the_applied_one_through_replacement_and_rollback()
         .1;
     assert_eq!(revision, Some(before + 1));
     let list = list_of(store, "feed");
-    assert_eq!(list.applied_version, Some(v1));
-    assert_eq!(list.previous_version, Some(v3));
+    assert_eq!(list.fields.applied_version, Some(v1));
+    assert_eq!(list.fields.previous_version, Some(v3));
     assert_eq!(state_of(store, v1), Some(IndicatorVersionState::Applied));
     assert_eq!(state_of(store, v3), Some(IndicatorVersionState::Previous));
     assert_eq!(revisions_of(store, "feed"), [1, 2]);
@@ -633,7 +633,7 @@ fn a_version_may_take_several_roles() {
         Ok(())
     });
     let list = list_of(store, "feed");
-    assert_eq!(list.pending_version, Some(v));
+    assert_eq!(list.fields.pending_version, Some(v));
     assert_eq!(state_of(store, v), Some(IndicatorVersionState::Applied));
     assert_eq!(
         store
@@ -673,7 +673,7 @@ fn a_version_may_take_several_roles() {
         Ok(())
     });
     let list = list_of(store, "feed");
-    assert_eq!(list.first_rejection_at, None);
+    assert_eq!(list.fields.first_rejection_at, None);
     assert_eq!(state_of(store, v), None);
     assert_eq!(store.indicator_list_archive(v).unwrap(), None);
     assert_eq!(store.indicator_list_bundle(v).unwrap(), None);
@@ -701,8 +701,8 @@ fn a_rejection_replaces_the_rejected_version() {
     let second = pend(store, "feed", 2, 1);
     reject(second, 20);
     let list = list_of(store, "feed");
-    assert_eq!(list.rejected_version, Some(second));
-    assert_eq!(list.first_rejection_at, Some(at(10)));
+    assert_eq!(list.fields.rejected_version, Some(second));
+    assert_eq!(list.fields.first_rejection_at, Some(at(10)));
     assert_eq!(state_of(store, first), None);
     assert_eq!(store.indicator_list_archive(first).unwrap(), None);
     assert_eq!(
@@ -818,6 +818,77 @@ fn cleanup_leaves_an_in_flight_parse_and_the_latest_failure() {
     assert_eq!(store.indicator_list_version(unwanted).unwrap(), None);
     assert_eq!(store.indicator_list_archive(unwanted).unwrap(), None);
     assert_eq!(store.indicator_list_bundle(unwanted).unwrap(), None);
+    assert_consistent(store, "feed");
+}
+
+#[test]
+fn replacing_the_fields_keeps_the_store_bookkeeping() {
+    let t = setup_store();
+    let store = t.store();
+    store
+        .insert_indicator_list(&new_list("feed", LINE_DEFINITION))
+        .unwrap();
+    store
+        .insert_indicator_list(&NewIndicatorList {
+            name: "Other",
+            ..new_list("other", CSV_DEFINITION)
+        })
+        .unwrap();
+    let failed = receive(store, "feed", 1, 1);
+    edit(store, "feed", |e| e.fail_parse(failed, "not a list"));
+
+    // A snapshot read before the parse began knows nothing of it.
+    let stale = list_of(store, "feed");
+    let parsing = receive(store, "feed", 2, 1);
+    edit(store, "feed", |e| {
+        *e.list_mut() = stale.fields.clone();
+        Ok(())
+    });
+    let list = list_of(store, "feed");
+    assert_eq!(list.parsing_versions(), [parsing]);
+    assert_eq!(list.failed_version(), Some(failed));
+    assert_eq!(
+        state_of(store, parsing),
+        Some(IndicatorVersionState::Parsing)
+    );
+    assert_eq!(
+        store.indicator_list_archive(parsing).unwrap(),
+        Some(original_of(2))
+    );
+    assert_consistent(store, "feed");
+
+    // The fields of another list change this list only, under its own id.
+    let other = list_of(store, "other");
+    edit(store, "feed", |e| {
+        *e.list_mut() = other.fields.clone();
+        Ok(())
+    });
+    let list = list_of(store, "feed");
+    assert_eq!(list.id(), "feed");
+    assert_eq!(list.fields.name, "Other");
+    assert_eq!(list.parsing_versions(), [parsing]);
+    assert_eq!(list.failed_version(), Some(failed));
+    assert_eq!(list_of(store, "other"), other);
+    assert_eq!(
+        store
+            .indicator_list_definition("feed", 1)
+            .unwrap()
+            .as_deref(),
+        Some(LINE_DEFINITION)
+    );
+    assert_consistent(store, "feed");
+    assert_consistent(store, "other");
+
+    // The parse can still be completed.
+    edit(store, "feed", |e| {
+        complete(e, parsing)?;
+        e.list_mut().applied_version = Some(parsing);
+        Ok(())
+    });
+    assert_eq!(
+        state_of(store, parsing),
+        Some(IndicatorVersionState::Applied)
+    );
     assert_consistent(store, "feed");
 }
 
@@ -1224,7 +1295,7 @@ fn concurrent_changes_keep_lists_and_the_revision_consistent() {
     assert_eq!(parsing, shared.into_iter().collect::<Vec<_>>());
     for i in 0..THREADS {
         let list_id = format!("list-{i}");
-        assert!(list_of(store, &list_id).applied_version.is_some());
+        assert!(list_of(store, &list_id).fields.applied_version.is_some());
         assert_consistent(store, &list_id);
     }
     assert_consistent(store, "shared");

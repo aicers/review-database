@@ -98,12 +98,43 @@ pub enum IndicatorVersionState {
 
 /// The record of an indicator list.
 ///
-/// The fields an operation may change are public; the list id, the
-/// versions still being parsed and the most recent failed version are kept
-/// by the store and read through methods.
+/// The fields a change may set are in [`IndicatorList::fields`]; the list
+/// id, the versions still being parsed and the most recent failed version
+/// are kept by the store and read through methods, so no change can replace
+/// them.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct IndicatorList {
     id: String,
+    pub fields: IndicatorListFields,
+    parsing_versions: Vec<u64>,
+    failed_version: Option<u64>,
+}
+
+impl IndicatorList {
+    /// Returns the list's id.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the list's versions still being parsed, in the order they
+    /// were stored.
+    #[must_use]
+    pub fn parsing_versions(&self) -> &[u64] {
+        &self.parsing_versions
+    }
+
+    /// Returns the list's most recent failed version.
+    #[must_use]
+    pub fn failed_version(&self) -> Option<u64> {
+        self.failed_version
+    }
+}
+
+/// The fields of an indicator list a change may set, through
+/// [`IndicatorListEditor::list_mut`].
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct IndicatorListFields {
     pub name: String,
     /// The model that uses the list: [`DetectionModel::ThreatFeedMatch`] or
     /// [`DetectionModel::AgenticAttackIndicator`].
@@ -132,30 +163,9 @@ pub struct IndicatorList {
     /// streak.
     #[serde(with = "crate::timestamp::ts_nanoseconds_saturating_option")]
     pub first_rejection_at: Option<Timestamp>,
-    parsing_versions: Vec<u64>,
-    failed_version: Option<u64>,
 }
 
-impl IndicatorList {
-    /// Returns the list's id.
-    #[must_use]
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// Returns the list's versions still being parsed, in the order they
-    /// were stored.
-    #[must_use]
-    pub fn parsing_versions(&self) -> &[u64] {
-        &self.parsing_versions
-    }
-
-    /// Returns the list's most recent failed version.
-    #[must_use]
-    pub fn failed_version(&self) -> Option<u64> {
-        self.failed_version
-    }
-
+impl IndicatorListFields {
     /// Returns each version in one of the four roles, once, in the order
     /// applied, pending, previous and rejected.
     fn role_versions(&self) -> Vec<u64> {
@@ -513,7 +523,7 @@ fn find_retained(
     definition_revision: u64,
     mut read: impl FnMut(u64) -> Result<Option<IndicatorListVersion>>,
 ) -> Result<Option<IndicatorListVersion>> {
-    for id in list.role_versions() {
+    for id in list.fields.role_versions() {
         let Some(version) = read(id)? else {
             continue;
         };
@@ -547,11 +557,16 @@ impl IndicatorListEditor<'_, '_> {
 
     /// Returns the list's changeable fields.
     ///
+    /// Only these can be changed this way: the list id and the versions
+    /// still being parsed or failed last stay the store's to keep, so even
+    /// replacing the fields with those of an earlier read or of another
+    /// list leaves them intact.
+    ///
     /// When the change ends, each of the four role fields must name a
     /// version of this list that is neither `Parsing` nor `Failed`, and each
     /// definition revision field a definition of this list.
-    pub fn list_mut(&mut self) -> &mut IndicatorList {
-        &mut self.row.list
+    pub fn list_mut(&mut self) -> &mut IndicatorListFields {
+        &mut self.row.list.fields
     }
 
     /// Raises the push revision by one when the change is committed.
@@ -596,7 +611,7 @@ impl IndicatorListEditor<'_, '_> {
             )
             .context("cannot write indicator list definition")?;
         self.row.last_definition_revision = revision;
-        self.row.list.current_definition_revision = revision;
+        self.row.list.fields.current_definition_revision = revision;
         Ok(revision)
     }
 
@@ -805,12 +820,16 @@ impl IndicatorListEditor<'_, '_> {
         let f = self.f;
         let txn = self.txn;
         let list = &self.row.list;
-        if !INDICATOR_MODELS.contains(&list.model) {
-            return Err(IndicatorListError::NotAnIndicatorModel { model: list.model }.into());
+        let fields = &list.fields;
+        if !INDICATOR_MODELS.contains(&fields.model) {
+            return Err(IndicatorListError::NotAnIndicatorModel {
+                model: fields.model,
+            }
+            .into());
         }
         for revision in [
-            Some(list.current_definition_revision),
-            list.approved_definition_revision,
+            Some(fields.current_definition_revision),
+            fields.approved_definition_revision,
         ]
         .into_iter()
         .flatten()
@@ -825,13 +844,13 @@ impl IndicatorListEditor<'_, '_> {
         }
 
         let mut kept_definitions: BTreeSet<u64> = [
-            Some(list.current_definition_revision),
-            list.approved_definition_revision,
+            Some(fields.current_definition_revision),
+            fields.approved_definition_revision,
         ]
         .into_iter()
         .flatten()
         .collect();
-        let roles = list.role_versions();
+        let roles = fields.role_versions();
         for &id in &roles {
             let mut version = self.version_in(
                 id,
@@ -843,7 +862,7 @@ impl IndicatorListEditor<'_, '_> {
                 ],
             )?;
             kept_definitions.insert(version.definition_revision);
-            let state = list
+            let state = fields
                 .role_state(id)
                 .expect("a version of `role_versions` has a role");
             if version.state != state {
@@ -916,19 +935,21 @@ impl Store {
             let row = ListRow {
                 list: IndicatorList {
                     id: new.id.to_owned(),
-                    name: new.name.to_owned(),
-                    model: new.model,
-                    score: new.score,
-                    current_definition_revision: 1,
-                    approved_definition_revision: new.definition_approved.then_some(1),
-                    prefilled: new.prefilled,
-                    state: new.state,
-                    auto_apply_paused: new.auto_apply_paused,
-                    applied_version: None,
-                    previous_version: None,
-                    pending_version: None,
-                    rejected_version: None,
-                    first_rejection_at: None,
+                    fields: IndicatorListFields {
+                        name: new.name.to_owned(),
+                        model: new.model,
+                        score: new.score,
+                        current_definition_revision: 1,
+                        approved_definition_revision: new.definition_approved.then_some(1),
+                        prefilled: new.prefilled,
+                        state: new.state,
+                        auto_apply_paused: new.auto_apply_paused,
+                        applied_version: None,
+                        previous_version: None,
+                        pending_version: None,
+                        rejected_version: None,
+                        first_rejection_at: None,
+                    },
                     parsing_versions: Vec::new(),
                     failed_version: None,
                 },
