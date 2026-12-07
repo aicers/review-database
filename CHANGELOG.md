@@ -5,6 +5,12 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.83.0](https://github.com/aicers/review-database/compare/0.82.0...0.83.0) - 2026-12-07
+
+### Added
+
+- [**breaking**] add indicator list storage and threat feed and agentic attack models ([#1226](https://github.com/aicers/review-database/pull/1226))
+
 ## [0.82.0](https://github.com/aicers/review-database/compare/0.81.0...0.82.0) - 2026-12-07
 
 ### Added
