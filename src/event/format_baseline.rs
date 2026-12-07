@@ -25,10 +25,12 @@
 //!
 //! review-protocol 0.35.0 appended six fields to `raw_event::Http`, so the
 //! `body_http` fixture holds an `Http` body in a layout this crate no longer
-//! reads. No reader of it was added: the format is deployed by a fresh
-//! install, so no stored event has that layout. The tests check that the
-//! fixture's record is the only one that cannot be read, and compare every
-//! other one as before.
+//! reads. review-protocol 0.44.0 changed the `raw_event::Dns` layout to
+//! structured resource records, so `body_dns` also holds an unreadable
+//! layout. No reader of either was added: the format is deployed by a fresh
+//! install, so no stored event has those layouts. The tests check that these
+//! two fixtures' records are the only ones that cannot be read, and compare
+//! every other one as before.
 
 use std::path::{Path, PathBuf};
 
@@ -54,6 +56,10 @@ const FORMAT_MARKER: &str = "0.63.0";
 /// The fixture whose `Http` body has the review-protocol 0.34.0 layout,
 /// which is no longer read.
 const OLD_HTTP_LAYOUT: &str = "body_http";
+
+/// The fixture whose `Dns` body predates review-protocol 0.44.0's structured
+/// resource records, which is no longer read.
+const OLD_DNS_LAYOUT: &str = "body_dns";
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
@@ -149,11 +155,11 @@ fn stored_baseline_events() -> Vec<(&'static str, DetectionEvent)> {
 }
 
 /// Returns the stored baseline events this crate still reads: every one but
-/// [`OLD_HTTP_LAYOUT`].
+/// [`OLD_HTTP_LAYOUT`] and [`OLD_DNS_LAYOUT`].
 fn readable_stored_baseline_events() -> Vec<DetectionEvent> {
     stored_baseline_events()
         .into_iter()
-        .filter(|(name, _)| *name != OLD_HTTP_LAYOUT)
+        .filter(|(name, _)| ![OLD_HTTP_LAYOUT, OLD_DNS_LAYOUT].contains(name))
         .map(|(_, event)| event)
         .collect()
 }
@@ -188,8 +194,12 @@ fn encode_event_matches_pre_endpoint_bytes() {
     for (name, event) in baseline_events() {
         let expected = std::fs::read(dir.join(format!("{name}.bin")))
             .unwrap_or_else(|e| panic!("reading fixture {name}: {e}"));
-        if name == OLD_HTTP_LAYOUT {
+        if [OLD_HTTP_LAYOUT, OLD_DNS_LAYOUT].contains(&name) {
             assert_ne!(record::encode_event(&event).unwrap(), expected);
+            assert!(
+                bincode::deserialize::<DetectionEvent>(&expected).is_err(),
+                "old layout of {name} must not decode"
+            );
             continue;
         }
         assert_eq!(
@@ -283,7 +293,7 @@ fn pre_endpoint_data_directory_reads_unchanged() {
             (event, stamp(), codes)
         })
         .collect();
-    assert_eq!(read_all(&events), (expected, 1));
+    assert_eq!(read_all(&events), (expected, 2));
 
     let arrival: Vec<DetectionEvent> = events
         .read_by_arrival(
