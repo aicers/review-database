@@ -6,7 +6,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use jiff::civil::date;
-use review_protocol::types::{LoadedSignatureSet, RawEventKind, TruncatedCount};
+use review_protocol::types::{
+    IndicatorKind, LoadedIndicatorList, LoadedSignatureSet, RawEventKind, TruncatedCount,
+};
 
 use super::*;
 use crate::{
@@ -24,7 +26,8 @@ thread_local! {
 const ET: SignatureSource = SignatureSource::EtOpen;
 const SIGMA: SignatureSource = SignatureSource::SigmaHq;
 const EMERGING: SignatureSource = SignatureSource::SigmaHqEmerging;
-const ALL_SOURCES: [SignatureSource; 3] = [ET, SIGMA, EMERGING];
+const AGENTIC: SignatureSource = SignatureSource::AgenticAttackDetections;
+const ALL_SOURCES: [SignatureSource; 4] = [ET, SIGMA, EMERGING, AGENTIC];
 
 const HOG: &str = "hog";
 const OTHER_HOG: &str = "hog-2";
@@ -428,17 +431,19 @@ fn validator_can_accept_multiple_reductions_from_an_oversized_snapshot() {
             check_budget(proposed, budget)
         })));
     let store = &t.store;
+    // Each source raised the revision twice: once applying, once enabling.
+    let raised = u64::try_from(ALL_SOURCES.len() * 2).unwrap();
     assert_eq!(
         store.set_signature_source_enabled(ET, false).unwrap(),
-        Some(7)
+        Some(raised + 1)
     );
     assert_eq!(
         store.set_signature_source_enabled(SIGMA, false).unwrap(),
-        Some(8)
+        Some(raised + 2)
     );
     let rejected = store.set_signature_source_enabled(ET, true).unwrap_err();
     assert!(rejected.is::<SignatureSnapshotRejection>());
-    assert_eq!(store.signature_push_revision().unwrap(), 8);
+    assert_eq!(store.signature_push_revision().unwrap(), raised + 2);
     assert!(!store.signature_source(ET).unwrap().enabled);
 }
 
@@ -1755,10 +1760,26 @@ fn truncated(
     window_start: Timestamp,
     count: u64,
 ) -> TruncatedCount {
+    truncated_key(
+        model,
+        TruncationKey::Rule {
+            source,
+            rule_id: rule_id.to_owned(),
+        },
+        window_start,
+        count,
+    )
+}
+
+fn truncated_key(
+    model: DetectionModel,
+    key: TruncationKey,
+    window_start: Timestamp,
+    count: u64,
+) -> TruncatedCount {
     TruncatedCount {
         detection_model: model,
-        source,
-        rule_id: rule_id.to_owned(),
+        key,
         orig_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         window_start: i64::try_from(window_start.as_nanosecond()).unwrap(),
         count,
@@ -1779,6 +1800,7 @@ fn report(truncated: Vec<TruncatedCount>) -> SignatureStatusReport {
         truncated_overflow: 3,
         os_gated_skipped: vec![(RawEventKind::Http, 2)],
         home_net_fallback: true,
+        indicator_lists: Vec::new(),
     }
 }
 
@@ -1938,8 +1960,10 @@ fn daily(
     SignatureTruncationDaily {
         date: day,
         detection_model: model,
-        source,
-        rule_id: rule_id.to_owned(),
+        key: TruncationKey::Rule {
+            source,
+            rule_id: rule_id.to_owned(),
+        },
         count,
     }
 }
@@ -2144,4 +2168,409 @@ fn customer_data_deletion_leaves_the_signature_records() {
         .unwrap();
 
     assert_eq!(snapshot(store), before);
+}
+
+/// Returns the state of every source but `source`, with its versions and
+/// their bytes.
+fn other_sources(
+    store: &Store,
+    source: SignatureSource,
+) -> Vec<(SignatureSourceState, Vec<SignatureVersion>)> {
+    ALL_SOURCES
+        .into_iter()
+        .filter(|s| *s != source)
+        .map(|s| {
+            (
+                store.signature_source(s).unwrap(),
+                store.signature_versions_of_source(s).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_agentic_attack_source_has_the_whole_lifecycle_on_its_own() {
+    let t = setup_store();
+    let store = &t.store;
+    // The other sources have versions and overrides of their own.
+    let et = apply_new(store, ET, "same", 1);
+    stage(store, SIGMA, "same", 1);
+    store.set_signature_source_enabled(ET, true).unwrap();
+    store
+        .disable_signature_rule(ET, "shared-id", "alice", at(1))
+        .unwrap();
+    let others = other_sources(store, AGENTIC);
+
+    // It starts disabled with no versions.
+    assert_eq!(
+        store.signature_source(AGENTIC).unwrap(),
+        SignatureSourceState {
+            source: AGENTIC,
+            enabled: false,
+            applied: None,
+            kept: Vec::new(),
+            staged: None,
+            last_reconversion: None,
+        }
+    );
+
+    // The same content as another source's applied version is not present
+    // in this one.
+    let a = apply_new(store, AGENTIC, "same", 1);
+    assert_ne!(a, et);
+    assert_eq!(
+        store.signature_archive(a).unwrap(),
+        Some(archive_of("same"))
+    );
+    assert_eq!(store.signature_rule_set(a).unwrap(), Some(rules_of(a)));
+    let b = apply_new(store, AGENTIC, "b", 2);
+    let c = stage(store, AGENTIC, "c", 3);
+    let failed = ingest(store, AGENTIC, "d", key(2026, 3, 4, None)).unwrap();
+    store
+        .fail_signature_conversion(failed, "cannot convert")
+        .unwrap();
+    let state = store.signature_source(AGENTIC).unwrap();
+    assert_eq!(state.applied, Some(b));
+    assert_eq!(state.kept, [a]);
+    assert_eq!(state.staged, Some(c));
+    assert!(!state.enabled);
+    assert_eq!(
+        refusal(&ingest(store, AGENTIC, "b", key(2026, 3, 5, None)).unwrap_err()),
+        &SignatureError::AlreadyPresent { version_id: b }
+    );
+
+    // Rollback, reconversion, enabling and overrides.
+    store.apply_signature_version(a).unwrap();
+    assert_eq!(store.signature_source(AGENTIC).unwrap().kept, [b]);
+    store
+        .complete_signature_reconversion(
+            a,
+            &SignatureReconversionSuccess {
+                converter_version: "conv-2",
+                rule_set: b"reconverted",
+                summary: "again",
+                previous_rule_count: Some(1),
+                rule_count: 1,
+                time: at(5),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.signature_rule_set(a).unwrap().as_deref(),
+        Some(&b"reconverted"[..])
+    );
+    assert!(
+        store
+            .set_signature_source_enabled(AGENTIC, true)
+            .unwrap()
+            .is_some()
+    );
+    store
+        .disable_signature_rule(AGENTIC, "shared-id", "bob", at(6))
+        .unwrap();
+    assert_eq!(
+        store.signature_disabled_rules().unwrap(),
+        [
+            (ET, "shared-id".to_owned()),
+            (AGENTIC, "shared-id".to_owned())
+        ]
+    );
+    store.enable_signature_rule(AGENTIC, "shared-id").unwrap();
+    assert_eq!(
+        store.signature_disabled_rules().unwrap(),
+        [(ET, "shared-id".to_owned())]
+    );
+    store.discard_signature_version(c).unwrap();
+    assert_consistent(store, AGENTIC);
+
+    // Nothing of the other sources changed.
+    assert_eq!(other_sources(store, AGENTIC), others);
+}
+
+fn indicator_key(list_id: &str, kind: IndicatorKind, indicator: &str) -> TruncationKey {
+    TruncationKey::Indicator {
+        list_id: list_id.to_owned(),
+        indicator_kind: kind,
+        indicator: indicator.to_owned(),
+    }
+}
+
+fn rule_key(source: SignatureSource, rule_id: &str) -> TruncationKey {
+    TruncationKey::Rule {
+        source,
+        rule_id: rule_id.to_owned(),
+    }
+}
+
+#[test]
+fn a_mixed_rule_and_indicator_report_is_stored_whole() {
+    let t = setup_store();
+    let store = &t.store;
+    let node = insert_node(store, "node");
+    let hog = instance(node.id, HOG);
+    let window = crate::test::utc_nano(2026, 3, 14, 1, 0, 0, 0);
+    let mut mixed = report(vec![
+        truncated(
+            DetectionModel::AgenticAttackSignature,
+            AGENTIC,
+            "r1",
+            window,
+            1,
+        ),
+        truncated_key(
+            DetectionModel::ThreatFeedMatch,
+            indicator_key("feed", IndicatorKind::Domain, "evil.example"),
+            window,
+            2,
+        ),
+    ]);
+    mixed.truncated_overflow = 12_345;
+    mixed.loaded.push(LoadedSignatureSet {
+        source: AGENTIC,
+        source_version: String::new(),
+        converter_version: String::new(),
+        rules: 0,
+        failed_compile: 0,
+        load_error: Some("cannot read bundle".to_owned()),
+    });
+    mixed.indicator_lists = vec![
+        LoadedIndicatorList {
+            list_id: "feed".to_owned(),
+            version_id: 7,
+            indicators: 1_000,
+            load_error: None,
+        },
+        LoadedIndicatorList {
+            list_id: "agentic".to_owned(),
+            version_id: 9,
+            indicators: 0,
+            load_error: Some("bundle is corrupt".to_owned()),
+        },
+    ];
+    store
+        .set_signature_status_report(&hog, &mixed, at(1))
+        .unwrap();
+    assert_eq!(
+        store.signature_status(&hog).unwrap(),
+        Some(SignatureStatus {
+            report: mixed,
+            received_at: at(1),
+        })
+    );
+}
+
+#[test]
+fn indicator_counts_add_into_daily_sums_apart_from_rules() {
+    let t = setup_store();
+    let store = &t.store;
+    let node = insert_node(store, "node");
+    let hog = instance(node.id, HOG);
+    let other = instance(node.id, OTHER_HOG);
+    let feed = DetectionModel::ThreatFeedMatch;
+    let agentic = DetectionModel::AgenticAttackIndicator;
+    let day = crate::test::utc_nano(2026, 3, 14, 0, 0, 0, 0);
+    let late = crate::test::utc_nano(2026, 3, 14, 23, 59, 59, 999_999_999);
+    let next = crate::test::utc_nano(2026, 3, 15, 0, 0, 0, 0);
+    let domain = indicator_key("list", IndicatorKind::Domain, "evil.example");
+    let agent = indicator_key("list", IndicatorKind::UserAgent, "evil.example");
+
+    let mut first = report(vec![
+        truncated_key(feed, domain.clone(), day, 1),
+        truncated_key(feed, agent.clone(), day, 10),
+        truncated_key(feed, domain.clone(), late, 2),
+        truncated_key(feed, domain.clone(), next, 4),
+        truncated_key(agentic, domain.clone(), day, 100),
+        truncated_key(
+            feed,
+            indicator_key("list-2", IndicatorKind::Domain, "evil.example"),
+            day,
+            1_000,
+        ),
+        truncated(DetectionModel::EtSignature, ET, "evil.example", day, 7),
+    ]);
+    // Another originator address of the same key adds into the same sum.
+    let mut elsewhere = truncated_key(feed, domain.clone(), day, 20);
+    elsewhere.orig_addr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+    first.truncated.push(elsewhere);
+    store
+        .set_signature_status_report(&hog, &first, at(1))
+        .unwrap();
+    store
+        .set_signature_status_report(
+            &other,
+            &report(vec![
+                truncated_key(feed, domain.clone(), day, u64::MAX - 10),
+                truncated_key(feed, agent.clone(), day, 5),
+            ]),
+            at(2),
+        )
+        .unwrap();
+
+    let sum = |model, key: &TruncationKey, count| SignatureTruncationDaily {
+        date: date(2026, 3, 14),
+        detection_model: model,
+        key: key.clone(),
+        count,
+    };
+    let sums = store.signature_truncation_daily(date(2026, 3, 14)).unwrap();
+    assert_eq!(
+        sums,
+        [
+            daily(
+                date(2026, 3, 14),
+                DetectionModel::EtSignature,
+                ET,
+                "evil.example",
+                7
+            ),
+            sum(feed, &domain, u64::MAX),
+            sum(feed, &agent, 15),
+            sum(
+                feed,
+                &indicator_key("list-2", IndicatorKind::Domain, "evil.example"),
+                1_000
+            ),
+            sum(agentic, &domain, 100),
+        ]
+    );
+    assert_eq!(
+        store.signature_truncation_daily(date(2026, 3, 15)).unwrap(),
+        [SignatureTruncationDaily {
+            date: date(2026, 3, 15),
+            detection_model: feed,
+            key: domain.clone(),
+            count: 4,
+        }]
+    );
+
+    // Pruning removes rule and indicator sums alike, and only before the
+    // date.
+    assert_eq!(
+        store
+            .prune_signature_truncation_daily(date(2026, 3, 15))
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        store.signature_truncation_daily(date(2026, 3, 14)).unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        store
+            .signature_truncation_daily(date(2026, 3, 15))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn daily_keys_never_collide_or_share_a_list_prefix() {
+    use IndicatorKind::{Domain, IpNetwork, Ja3, Url, UserAgent};
+
+    let day = date(2026, 3, 14);
+    let model = DetectionModel::ThreatFeedMatch;
+    let keys = [
+        indicator_key("a", Domain, "bc"),
+        indicator_key("ab", Domain, "c"),
+        indicator_key("ab", Domain, ""),
+        indicator_key("a", Domain, "b"),
+        indicator_key("", Domain, "ab"),
+        indicator_key("ab", UserAgent, "c"),
+        indicator_key("a", IpNetwork, "10.0.0.0/8"),
+        indicator_key("a", Url, "10.0.0.0/8"),
+        indicator_key("a", Ja3, "10.0.0.0/8"),
+        indicator_key("a", UserAgent, "10.0.0.0/8"),
+        indicator_key("a", Domain, "10.0.0.0/8"),
+        // A list id whose bytes look like a kind tag and a value.
+        indicator_key("a\u{1}x", Domain, "y"),
+        indicator_key("a", Domain, "\u{1}x\u{0}\u{0}\u{0}\u{1}y"),
+        rule_key(ET, "a"),
+        rule_key(ET, ""),
+        rule_key(SIGMA, "a"),
+        rule_key(AGENTIC, "\u{0}\u{0}\u{0}\u{1}a\u{1}bc"),
+    ];
+    let encoded: Vec<Vec<u8>> = keys
+        .iter()
+        .map(|k| daily_key(day, model, k).unwrap())
+        .collect();
+    let distinct: BTreeSet<&Vec<u8>> = encoded.iter().collect();
+    assert_eq!(distinct.len(), keys.len());
+    for (key, bytes) in keys.iter().zip(&encoded) {
+        let decoded = daily_of(bytes, &1_u64.to_be_bytes()).unwrap();
+        assert_eq!(&decoded.key, key);
+        assert_eq!(decoded.date, day);
+        assert_eq!(decoded.detection_model, model);
+    }
+
+    // The bytes before an indicator's value identify its list and kind:
+    // they are never a prefix of another list's or kind's key.
+    for a in &keys {
+        let TruncationKey::Indicator {
+            list_id,
+            indicator_kind,
+            ..
+        } = a
+        else {
+            continue;
+        };
+        let mut head = date_key(day).to_vec();
+        head.extend(u32::from(model).to_be_bytes());
+        head.push(DAILY_INDICATOR_TAG);
+        push_length_prefixed(&mut head, list_id).unwrap();
+        let list_head = head.clone();
+        head.push(indicator_kind_tag(*indicator_kind));
+        for (j, b) in keys.iter().enumerate() {
+            let same_list =
+                matches!(b, TruncationKey::Indicator { list_id: l, .. } if l == list_id);
+            assert_eq!(encoded[j].starts_with(&list_head), same_list, "{a:?} {b:?}");
+            let same_kind = matches!(
+                b,
+                TruncationKey::Indicator { list_id: l, indicator_kind: k, .. }
+                    if l == list_id && k == indicator_kind
+            );
+            assert_eq!(encoded[j].starts_with(&head), same_kind, "{a:?} {b:?}");
+        }
+    }
+
+    // Each kind has its own tag.
+    let tags: BTreeSet<u8> = [IpNetwork, Domain, Url, Ja3, UserAgent]
+        .into_iter()
+        .map(indicator_kind_tag)
+        .collect();
+    assert_eq!(tags.len(), 5);
+}
+
+#[test]
+fn indicator_sums_of_the_same_text_stay_apart_across_reports() {
+    let t = setup_store();
+    let store = &t.store;
+    let node = insert_node(store, "node");
+    let hog = instance(node.id, HOG);
+    let window = crate::test::utc_nano(2026, 3, 14, 12, 0, 0, 0);
+    let model = DetectionModel::ThreatFeedMatch;
+    // "a" + "bc" and "ab" + "c" must not meet, nor "evil.example" as a
+    // domain and as a user agent of one list.
+    let keys = [
+        indicator_key("a", IndicatorKind::Domain, "bc"),
+        indicator_key("ab", IndicatorKind::Domain, "c"),
+        indicator_key("a", IndicatorKind::Domain, "evil.example"),
+        indicator_key("a", IndicatorKind::UserAgent, "evil.example"),
+    ];
+    for round in 0..2 {
+        let counts = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| truncated_key(model, k.clone(), window, 1 << i))
+            .collect();
+        store
+            .set_signature_status_report(&hog, &report(counts), at(round))
+            .unwrap();
+    }
+    let sums = store.signature_truncation_daily(date(2026, 3, 14)).unwrap();
+    assert_eq!(sums.len(), keys.len());
+    for (i, key) in keys.iter().enumerate() {
+        let sum = sums.iter().find(|s| &s.key == key).unwrap();
+        assert_eq!(sum.count, 2 << i, "{key:?}");
+    }
 }

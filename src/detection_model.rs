@@ -29,7 +29,7 @@ const DETECTION_MODELS: &str = "detection_models";
 const ENABLED: &str = "enabled";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 26] = [
+const ALL_MODELS: [DetectionModel; 29] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -54,6 +54,9 @@ const ALL_MODELS: [DetectionModel; 26] = [
     DetectionModel::EtSignature,
     DetectionModel::EtPolicySignature,
     DetectionModel::SigmaSignature,
+    DetectionModel::ThreatFeedMatch,
+    DetectionModel::AgenticAttackSignature,
+    DetectionModel::AgenticAttackIndicator,
     DetectionModel::ArpDhcpMismatch,
     DetectionModel::RogueDhcpServer,
 ];
@@ -142,13 +145,37 @@ const ROGUE_DHCP_SERVER_VALUES: &[OperatorValueSpec] = &[
 /// What the score of a signature model measures.
 const SIGNATURE_SCORE_MEANING: &str = "Severity of the matched rule";
 
-/// The raw event kinds an ET signature model can report.
+/// The raw event kinds an ET or agentic attack signature model can report.
 const ET_SIGNATURE_KINDS: &[RawEventKind] = &[
     RawEventKind::Http,
     RawEventKind::Dns,
     RawEventKind::Tls,
     RawEventKind::Ssh,
     RawEventKind::Conn,
+];
+
+/// The 19 network raw event kinds an indicator model can report; `Arp` is not
+/// among them.
+const INDICATOR_KINDS: &[RawEventKind] = &[
+    RawEventKind::Bootp,
+    RawEventKind::Conn,
+    RawEventKind::DceRpc,
+    RawEventKind::Dns,
+    RawEventKind::Dhcp,
+    RawEventKind::Kerberos,
+    RawEventKind::Http,
+    RawEventKind::Ftp,
+    RawEventKind::Nfs,
+    RawEventKind::MalformedDns,
+    RawEventKind::Mqtt,
+    RawEventKind::Ldap,
+    RawEventKind::Smb,
+    RawEventKind::Radius,
+    RawEventKind::Rdp,
+    RawEventKind::Ntlm,
+    RawEventKind::Tls,
+    RawEventKind::Ssh,
+    RawEventKind::Smtp,
 ];
 
 /// The detection technique a model belongs to.
@@ -795,7 +822,9 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
         DetectionModel::LabelDbMatch => &LABEL_DB_MATCH,
         DetectionModel::FarOutlier => &FAR_OUTLIER,
         DetectionModel::WindowOutlier => &WINDOW_OUTLIER,
-        DetectionModel::EtSignature => {
+        // Agentic attack signatures share the ET row: every category, the
+        // same five kinds and the rule's severity as score.
+        DetectionModel::EtSignature | DetectionModel::AgenticAttackSignature => {
             const {
                 &semi_supervised(
                     KnownThreat,
@@ -833,6 +862,28 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                     ],
                     RawEvent,
                     SIGNATURE_SCORE_MEANING,
+                )
+            }
+        }
+        DetectionModel::ThreatFeedMatch => {
+            const {
+                &semi_supervised(
+                    KnownThreat,
+                    &[CommandAndControl, InitialAccess],
+                    INDICATOR_KINDS,
+                    RawEvent,
+                    "Severity assigned to the matched list",
+                )
+            }
+        }
+        DetectionModel::AgenticAttackIndicator => {
+            const {
+                &semi_supervised(
+                    KnownThreat,
+                    &[CommandAndControl, InitialAccess],
+                    INDICATOR_KINDS,
+                    RawEvent,
+                    "Confidence of the matched indicator",
                 )
             }
         }
@@ -899,6 +950,9 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::EtSignature => "et_signature",
         DetectionModel::EtPolicySignature => "et_policy_signature",
         DetectionModel::SigmaSignature => "sigma_signature",
+        DetectionModel::ThreatFeedMatch => "threat_feed_match",
+        DetectionModel::AgenticAttackSignature => "agentic_attack_signature",
+        DetectionModel::AgenticAttackIndicator => "agentic_attack_indicator",
         DetectionModel::ArpDhcpMismatch => "arp_dhcp_mismatch",
         DetectionModel::RogueDhcpServer => "rogue_dhcp_server",
     }
@@ -2217,7 +2271,7 @@ mod tests {
     fn arp_dhcp_model_rows() {
         let rows = [
             (
-                24,
+                27,
                 27,
                 DetectionModel::ArpDhcpMismatch,
                 "arp_dhcp_mismatch",
@@ -2229,7 +2283,7 @@ mod tests {
                 vec!["enabled", "learning_days", "role_ips", "proxy_arp_macs"],
             ),
             (
-                25,
+                28,
                 28,
                 DetectionModel::RogueDhcpServer,
                 "rogue_dhcp_server",
@@ -3252,9 +3306,8 @@ rdp_brute_force.enabled = false
 
     #[test]
     fn signature_rows() {
-        assert_eq!(ALL_MODELS.len(), 26);
         assert_eq!(ALL_MODELS.get(23), Some(&DetectionModel::SigmaSignature));
-        let rows: [SignatureRow; 3] = [
+        let rows: [SignatureRow; 4] = [
             (
                 21,
                 DetectionModel::EtSignature,
@@ -3279,6 +3332,14 @@ rdp_brute_force.enabled = false
                 &[R::Http, R::Dns, R::Tls, R::Conn],
                 true,
             ),
+            (
+                25,
+                DetectionModel::AgenticAttackSignature,
+                "agentic_attack_signature",
+                DetectionFamily::KnownThreat,
+                &[R::Http, R::Dns, R::Tls, R::Ssh, R::Conn],
+                true,
+            ),
         ];
         for (index, model, section, family, kinds, enabled) in rows {
             assert_eq!(u32::from(model), u32::try_from(index).unwrap());
@@ -3295,6 +3356,145 @@ rdp_brute_force.enabled = false
                 operator_values: if enabled { ENABLED_TRUE } else { ENABLED_FALSE },
             };
             assert_eq!(properties(model), &expected, "{model:?}");
+        }
+    }
+
+    /// The nineteen network kinds the indicator models report, `Arp` not
+    /// among them.
+    const NETWORK_KINDS: [R; 19] = [
+        R::Bootp,
+        R::Conn,
+        R::DceRpc,
+        R::Dns,
+        R::Dhcp,
+        R::Kerberos,
+        R::Http,
+        R::Ftp,
+        R::Nfs,
+        R::MalformedDns,
+        R::Mqtt,
+        R::Ldap,
+        R::Smb,
+        R::Radius,
+        R::Rdp,
+        R::Ntlm,
+        R::Tls,
+        R::Ssh,
+        R::Smtp,
+    ];
+
+    #[test]
+    fn threat_feed_and_agentic_attack_rows() {
+        let indicator_categories: &[EventCategory] = &[C::CommandAndControl, C::InitialAccess];
+        let rows: [Row; 3] = [
+            (
+                DetectionModel::ThreatFeedMatch,
+                "threat_feed_match",
+                DetectionFamily::KnownThreat,
+                indicator_categories,
+                &NETWORK_KINDS,
+                PrimarySubjectKind::RawEvent,
+                "Severity assigned to the matched list",
+            ),
+            (
+                DetectionModel::AgenticAttackSignature,
+                "agentic_attack_signature",
+                DetectionFamily::KnownThreat,
+                FOURTEEN,
+                &[R::Http, R::Dns, R::Tls, R::Ssh, R::Conn],
+                PrimarySubjectKind::RawEvent,
+                "Severity of the matched rule",
+            ),
+            (
+                DetectionModel::AgenticAttackIndicator,
+                "agentic_attack_indicator",
+                DetectionFamily::KnownThreat,
+                indicator_categories,
+                &NETWORK_KINDS,
+                PrimarySubjectKind::RawEvent,
+                "Confidence of the matched indicator",
+            ),
+        ];
+        for (offset, (model, section, family, categories, kinds, subject, meaning)) in
+            rows.into_iter().enumerate()
+        {
+            let index = 24 + offset;
+            assert_eq!(u32::from(model), u32::try_from(index).unwrap());
+            assert_eq!(ALL_MODELS.get(index), Some(&model));
+            assert_eq!(section_name(model), section);
+            let expected = DetectionModelProperties {
+                family,
+                categories,
+                learning_method: LearningMethod::SemiSupervised,
+                raw_event_kinds: kinds,
+                primary_subject: subject,
+                score_meaning: meaning,
+                requires_device_account_identification: false,
+                operator_values: ENABLED_TRUE,
+            };
+            assert_eq!(properties(model), &expected, "{model:?}");
+        }
+        let kinds: std::collections::BTreeSet<u32> =
+            NETWORK_KINDS.iter().map(|k| u32::from(*k)).collect();
+        assert_eq!(kinds.len(), 19);
+        assert!(!NETWORK_KINDS.contains(&R::Arp));
+    }
+
+    #[test]
+    fn threat_feed_and_agentic_attack_sections_keep_given_values() {
+        let sections = [
+            "threat_feed_match",
+            "agentic_attack_signature",
+            "agentic_attack_indicator",
+        ];
+        let output = semi("").unwrap();
+        assert!(output.contains(
+            "[detection_models.sigma_signature]\nenabled = true\n\n\
+             [detection_models.threat_feed_match]\nenabled = true\n\n\
+             [detection_models.agentic_attack_signature]\nenabled = true\n\n\
+             [detection_models.agentic_attack_indicator]\nenabled = true\n\n\
+             [detection_models.arp_dhcp_mismatch]\n"
+        ));
+        assert_complete(&output);
+
+        // An explicit `false` is kept by both completion modes, and the other
+        // sections are added with their defaults.
+        for section in sections {
+            let document = format!("[detection_models.{section}]\nenabled = false\n");
+            let output = semi(&document).unwrap();
+            assert!(output.starts_with(&document), "{output}");
+            for other in sections.iter().filter(|s| **s != section) {
+                assert!(
+                    output.contains(&format!("[detection_models.{other}]\nenabled = true\n")),
+                    "{output}"
+                );
+            }
+            assert_complete(&output);
+
+            // A section without `enabled` gets the default, true.
+            let output = semi(&format!("[detection_models.{section}]\n")).unwrap();
+            assert!(output.starts_with(&format!("[detection_models.{section}]\nenabled = true\n")));
+        }
+
+        // All three turned off at once stay off.
+        let document = sections
+            .iter()
+            .map(|s| format!("[detection_models.{s}]\nenabled = false\n"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let output = semi(&document).unwrap();
+        assert!(output.starts_with(&document));
+        let parsed: toml::Table = toml::from_str(&output).unwrap();
+        for section in sections {
+            assert_eq!(
+                parsed
+                    .get("detection_models")
+                    .and_then(|t| t.get(section))
+                    .and_then(|t| t.get("enabled"))
+                    .and_then(toml::Value::as_bool),
+                Some(false),
+                "{section}"
+            );
         }
     }
 
@@ -3448,7 +3648,7 @@ rdp_brute_force.enabled = false
                 DetectionModel::WindowOutlier,
             ]
         );
-        assert_eq!(semi_models().count(), 23);
+        assert_eq!(semi_models().count(), 26);
     }
 
     #[test]
@@ -3458,7 +3658,7 @@ rdp_brute_force.enabled = false
             .lines()
             .filter(|line| line.starts_with('['))
             .collect();
-        assert_eq!(headers.len(), 23);
+        assert_eq!(headers.len(), 26);
         assert!(!output.contains("label_db_match"));
         assert!(!output.contains("far_outlier"));
         let output = semi("detection_models = {}").unwrap();

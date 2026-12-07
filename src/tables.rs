@@ -417,6 +417,21 @@ pub(crate) const SIGNATURE_PUSH_REVISION: &str = "signature push revision";
 pub(crate) const SIGNATURE_STATUS: &str = "signature status";
 /// The daily sums of the truncated signature detection counts.
 pub(crate) const SIGNATURE_TRUNCATION_DAILY: &str = "signature truncation daily";
+/// The record of each indicator list, by list id; see
+/// `crate::indicator_list`.
+pub(crate) const INDICATOR_LISTS: &str = "indicator lists";
+/// The parsing definitions of each indicator list, by list id and
+/// definition revision.
+pub(crate) const INDICATOR_LIST_DEFINITIONS: &str = "indicator list definitions";
+/// The record of each indicator list version, by version id.
+pub(crate) const INDICATOR_LIST_VERSIONS: &str = "indicator list versions";
+/// The original bytes of each indicator list version, by version id.
+pub(crate) const INDICATOR_LIST_ARCHIVES: &str = "indicator list archives";
+/// The serialized indicator bundle of each indicator list version, by
+/// version id.
+pub(crate) const INDICATOR_LIST_SETS: &str = "indicator list sets";
+/// The revision of the indicator lists pushed to engines.
+pub(crate) const INDICATOR_PUSH_REVISION: &str = "indicator push revision";
 pub(super) const STATUSES: &str = "statuses";
 pub(super) const TEMPLATES: &str = "templates";
 pub(super) const LABEL_DB: &str = "label database";
@@ -429,7 +444,7 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 121] = [
+pub(crate) const MAP_NAMES: [&str; 127] = [
     AGENTS,
     BATCH_INFO,
     CATEGORY,
@@ -551,6 +566,12 @@ pub(crate) const MAP_NAMES: [&str; 121] = [
     DAI_ACTIVE_QUERY_IPS,
     DAI_ACTIVE_ANSWERS,
     DAI_ACTIVE_QUERY_DAILY,
+    INDICATOR_LISTS,
+    INDICATOR_LIST_DEFINITIONS,
+    INDICATOR_LIST_VERSIONS,
+    INDICATOR_LIST_ARCHIVES,
+    INDICATOR_LIST_SETS,
+    INDICATOR_PUSH_REVISION,
 ];
 
 // Keys for the meta map.
@@ -568,6 +589,10 @@ pub(crate) const LAST_DETECTION_EVENT_ARRIVAL: &[u8] = b"last detection event ar
 /// absent before the first version. Ids are never reused, so the counter is
 /// kept apart from the versions it numbers.
 pub(crate) const SIGNATURE_VERSION_ID_COUNTER: &[u8] = b"signature version id counter";
+/// The last allocated indicator list version id, as a big-endian `u64`;
+/// absent before the first version. Ids are never reused, so the counter is
+/// kept apart from the versions it numbers.
+pub(crate) const INDICATOR_VERSION_ID_COUNTER: &[u8] = b"indicator list version id counter";
 
 /// The directories of the states databases a [`StateDb`] in this process has
 /// open.
