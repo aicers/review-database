@@ -5,6 +5,16 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.81.1](https://github.com/aicers/review-database/compare/0.81.0...0.81.1) - 2026-12-08
+
+### Fixed
+
+- set measured clustering values for the time-series types ([#1230](https://github.com/aicers/review-database/pull/1230))
+
+### Other
+
+- name the measured clustering values of the time-series types ([#1232](https://github.com/aicers/review-database/pull/1232))
+
 ## [0.81.0](https://github.com/aicers/review-database/compare/0.80.1...0.81.0) - 2026-12-06
 
 ### Added
