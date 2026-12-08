@@ -19,6 +19,44 @@ use crate::{
     TypeOperatorValue, WindowSize,
 };
 
+// The clustering values of the trained types are first values measured on 14
+// days of one site's replayed traffic (7 days of training, 7 of detection).
+
+/// The input transform of every trained type. A type gets `log1p` only where
+/// the p99/p50 ratio of its daily per-IP totals exceeds 100, which no type
+/// reached.
+const TRANSFORM: &str = "none";
+
+/// `min_cluster_size` of every trained type.
+const MIN_CLUSTER_SIZE: i64 = 3;
+
+// `eps` of each trained type: the first value at which at least 90% of the
+// training windows fall in a cluster, rounded up to three significant
+// figures.
+
+/// `eps` of `host_daily_activity_source`.
+const HOST_DAILY_ACTIVITY_SOURCE_EPS: f64 = 232.0;
+/// `eps` of `host_daily_activity_destination`.
+const HOST_DAILY_ACTIVITY_DESTINATION_EPS: f64 = 317.0;
+/// `eps` of `host_daily_sent_bytes`.
+const HOST_DAILY_SENT_BYTES_EPS: f64 = 43_000.0;
+/// `eps` of `server_daily_response_bytes`.
+const SERVER_DAILY_RESPONSE_BYTES_EPS: f64 = 13_000.0;
+/// `eps` of `host_daily_dns`.
+const HOST_DAILY_DNS_EPS: f64 = 128.0;
+/// `eps` of `server_daily_rdp`.
+const SERVER_DAILY_RDP_EPS: f64 = 30.1;
+/// `eps` of `server_daily_http`.
+const SERVER_DAILY_HTTP_EPS: f64 = 313.0;
+/// `eps` of `host_daily_tls`: 3.01 rather than 3.00, because an exact
+/// distance of 3 occurs and the engine counts only distances strictly below
+/// `eps`.
+const HOST_DAILY_TLS_EPS: f64 = 3.01;
+/// `eps` of `server_daily_tls`, on which `WindowOutlier` runs: the first
+/// value that also leaves no outlier window on any detection day (51.06),
+/// rounded up.
+const SERVER_DAILY_TLS_EPS: f64 = 52.0;
+
 /// A time-series type: a fixed recipe for generating time series from one
 /// raw event kind and training a timeseries model on them.
 ///
@@ -168,13 +206,13 @@ const IP_DAILY: TimeSeriesType = TimeSeriesType {
 
 /// Returns the fixed values of a type the Unsupervised Engine trains on: the
 /// raw event kind `raw_event_kind`, the endpoint `group_by`, the threat role
-/// `threat_role` and the input transform `transform`, as a definition writes
-/// them, with the values every such type shares.
+/// `threat_role` and the DBSCAN radius `eps`, as a definition writes them,
+/// with the values every such type shares.
 const fn trained_fixed(
     raw_event_kind: &'static str,
     group_by: &'static str,
     threat_role: &'static str,
-    transform: &'static str,
+    eps: f64,
 ) -> [FixedValue; 11] {
     [
         FixedValue {
@@ -199,15 +237,15 @@ const fn trained_fixed(
         },
         FixedValue {
             key: "eps",
-            value: DefinitionValue::Float(2.0),
+            value: DefinitionValue::Float(eps),
         },
         FixedValue {
             key: "min_cluster_size",
-            value: DefinitionValue::Integer(3),
+            value: DefinitionValue::Integer(MIN_CLUSTER_SIZE),
         },
         FixedValue {
             key: "transform",
-            value: DefinitionValue::String(transform),
+            value: DefinitionValue::String(TRANSFORM),
         },
         FixedValue {
             key: "algorithm",
@@ -281,7 +319,7 @@ const HOST_DAILY_ACTIVITY_SOURCE: TimeSeriesType = TimeSeriesType {
     group_by: EndpointRole::Source,
     counterpart_scope: CounterpartScope::Any,
     threat_role: ThreatRole::Actor,
-    fixed: &trained_fixed("conn", "source", "actor", "none"),
+    fixed: &trained_fixed("conn", "source", "actor", HOST_DAILY_ACTIVITY_SOURCE_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
     description_en: "Host daily activity (source). Counts the Conn events of each source IP, \
         per 5-minute slot of a day.",
@@ -298,7 +336,12 @@ const HOST_DAILY_ACTIVITY_DESTINATION: TimeSeriesType = TimeSeriesType {
     group_by: EndpointRole::Destination,
     counterpart_scope: CounterpartScope::Any,
     threat_role: ThreatRole::Target,
-    fixed: &trained_fixed("conn", "destination", "target", "none"),
+    fixed: &trained_fixed(
+        "conn",
+        "destination",
+        "target",
+        HOST_DAILY_ACTIVITY_DESTINATION_EPS,
+    ),
     operator_values: TRAINED_OPERATOR_VALUES,
     description_en: "Host daily activity (destination). Counts the Conn events of each \
         destination IP, per 5-minute slot of a day.",
@@ -315,7 +358,7 @@ const HOST_DAILY_SENT_BYTES: TimeSeriesType = TimeSeriesType {
     group_by: EndpointRole::Source,
     counterpart_scope: CounterpartScope::Any,
     threat_role: ThreatRole::Actor,
-    fixed: &trained_fixed("conn", "source", "actor", "log1p"),
+    fixed: &trained_fixed("conn", "source", "actor", HOST_DAILY_SENT_BYTES_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
     description_en: "Host daily bytes sent. Sums the bytes each source IP sent in its Conn \
         events, per 5-minute slot of a day.",
@@ -334,7 +377,12 @@ const SERVER_DAILY_RESPONSE_BYTES: TimeSeriesType = TimeSeriesType {
     // The server sending the bytes is the actor, though the series is
     // grouped by the destination.
     threat_role: ThreatRole::Actor,
-    fixed: &trained_fixed("conn", "destination", "actor", "log1p"),
+    fixed: &trained_fixed(
+        "conn",
+        "destination",
+        "actor",
+        SERVER_DAILY_RESPONSE_BYTES_EPS,
+    ),
     operator_values: TRAINED_OPERATOR_VALUES,
     description_en: "Server daily response bytes. Sums the bytes each destination IP sent \
         back in its Conn events, per 5-minute slot of a day.",
@@ -351,7 +399,7 @@ const HOST_DAILY_DNS: TimeSeriesType = TimeSeriesType {
     group_by: EndpointRole::Source,
     counterpart_scope: CounterpartScope::Any,
     threat_role: ThreatRole::Actor,
-    fixed: &trained_fixed("dns", "source", "actor", "none"),
+    fixed: &trained_fixed("dns", "source", "actor", HOST_DAILY_DNS_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
     description_en: "Host daily DNS. Counts the DNS events of each source IP, per 5-minute \
         slot of a day.",
@@ -367,7 +415,7 @@ const SERVER_DAILY_RDP: TimeSeriesType = TimeSeriesType {
     group_by: EndpointRole::Destination,
     counterpart_scope: CounterpartScope::Any,
     threat_role: ThreatRole::Target,
-    fixed: &trained_fixed("rdp", "destination", "target", "none"),
+    fixed: &trained_fixed("rdp", "destination", "target", SERVER_DAILY_RDP_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
     description_en: "Server daily RDP. Counts the RDP events of each destination IP, per \
         5-minute slot of a day.",
@@ -397,7 +445,7 @@ const SERVER_DAILY_HTTP: TimeSeriesType = TimeSeriesType {
     group_by: EndpointRole::Destination,
     counterpart_scope: CounterpartScope::Any,
     threat_role: ThreatRole::Target,
-    fixed: &trained_fixed("http", "destination", "target", "none"),
+    fixed: &trained_fixed("http", "destination", "target", SERVER_DAILY_HTTP_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
     description_en: "Server daily HTTP. Counts the HTTP events of each destination IP, per \
         5-minute slot of a day.",
@@ -413,7 +461,7 @@ const HOST_DAILY_TLS: TimeSeriesType = TimeSeriesType {
     group_by: EndpointRole::Source,
     counterpart_scope: CounterpartScope::Any,
     threat_role: ThreatRole::Actor,
-    fixed: &trained_fixed("tls", "source", "actor", "none"),
+    fixed: &trained_fixed("tls", "source", "actor", HOST_DAILY_TLS_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
     description_en: "Host daily TLS. Counts the TLS events of each source IP, per 5-minute \
         slot of a day.",
@@ -429,7 +477,7 @@ const SERVER_DAILY_TLS: TimeSeriesType = TimeSeriesType {
     group_by: EndpointRole::Destination,
     counterpart_scope: CounterpartScope::Any,
     threat_role: ThreatRole::Target,
-    fixed: &trained_fixed("tls", "destination", "target", "none"),
+    fixed: &trained_fixed("tls", "destination", "target", SERVER_DAILY_TLS_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
     detection_models: &[DetectionModel::WindowOutlier],
     description_en: "Server daily TLS. Counts the TLS events of each destination IP, per \
@@ -528,7 +576,7 @@ mod tests {
                 Source,
                 Any,
                 Actor,
-                Some("log1p"),
+                Some("none"),
                 &[],
             ),
             (
@@ -538,7 +586,7 @@ mod tests {
                 Destination,
                 Any,
                 Actor,
-                Some("log1p"),
+                Some("none"),
                 &[],
             ),
             (
@@ -727,10 +775,17 @@ mod tests {
                 continue;
             }
             trained += 1;
-            let transform = if matches!(t.measure, Measure::Sum(_)) {
-                "log1p"
-            } else {
-                "none"
+            let eps = match t.id {
+                "host_daily_activity_source" => 232.0,
+                "host_daily_activity_destination" => 317.0,
+                "host_daily_sent_bytes" => 43_000.0,
+                "server_daily_response_bytes" => 13_000.0,
+                "host_daily_dns" => 128.0,
+                "server_daily_rdp" => 30.1,
+                "server_daily_http" => 313.0,
+                "host_daily_tls" => 3.01,
+                "server_daily_tls" => 52.0,
+                id => panic!("unexpected trained type {id}"),
             };
             let group_by = match t.group_by {
                 EndpointRole::Source => "source",
@@ -750,9 +805,9 @@ mod tests {
                     ("group_by", DefinitionValue::String(group_by)),
                     ("threat_role", DefinitionValue::String(threat_role)),
                     ("slot_size", DefinitionValue::Integer(300)),
-                    ("eps", DefinitionValue::Float(2.0)),
+                    ("eps", DefinitionValue::Float(eps)),
                     ("min_cluster_size", DefinitionValue::Integer(3)),
-                    ("transform", DefinitionValue::String(transform)),
+                    ("transform", DefinitionValue::String("none")),
                     ("algorithm", DefinitionValue::String("dbscan")),
                     ("precision", DefinitionValue::Integer(2)),
                     ("numbers_of_top_n", DefinitionValue::IntegerList(&[])),
