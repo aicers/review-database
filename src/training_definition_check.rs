@@ -2808,7 +2808,11 @@ mod tests {
         assert_eq!(check(&tls()), Ok(series_v1("server_daily_tls")));
         // An integer for the fixed float passes.
         assert_eq!(
-            check(&with(tls(), "eps", v("2"))),
+            check(&with(tls(), "eps", v("52"))),
+            Ok(series_v1("server_daily_tls"))
+        );
+        assert_eq!(
+            check(&with(tls(), "eps", v("52.0"))),
             Ok(series_v1("server_daily_tls"))
         );
 
@@ -2831,6 +2835,7 @@ mod tests {
         );
         for (key, value) in [
             ("eps", "3.0"),
+            ("eps", "2.0"),
             ("group_by", r#""source""#),
             ("threat_role", r#""actor""#),
             ("slot_size", "600"),
