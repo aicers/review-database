@@ -30,6 +30,8 @@ use crate::{Map, Table, UniqueKey, tables::Value as ValueTrait, types::FromKeyVa
 pub enum ExternalServiceKind {
     DataStore = 1,
     TiContainer = 2,
+    Siro = 3,
+    Flared = 4,
 }
 
 impl ExternalServiceKind {
@@ -46,6 +48,11 @@ impl ExternalServiceKind {
     /// no entry for it: it is a threat-intelligence container that no package
     /// deploys, so the answer is the absence of one rather than a guess.
     ///
+    /// [`Siro`](Self::Siro) and [`Flared`](Self::Flared) are `siro` and
+    /// `flared`, which RFC 0041 fixes; they are recorded here ahead of the
+    /// registry, which does not list them yet, and the registry entries that
+    /// follow must use these same literals.
+    ///
     /// The match is exhaustive with no wildcard arm on purpose: a variant
     /// added later fails to compile until someone decides what deploys it.
     #[must_use]
@@ -53,6 +60,8 @@ impl ExternalServiceKind {
         match self {
             Self::DataStore => Some("giganto"),
             Self::TiContainer => None,
+            Self::Siro => Some("siro"),
+            Self::Flared => Some("flared"),
         }
     }
 }
@@ -101,17 +110,36 @@ pub struct ExternalService {
     /// written when the row is created for an allocated instance, and an edit
     /// to `draft` never changes it.
     pub instance: Option<u32>,
+    /// The digest of the managed config the host last applied and recorded,
+    /// as the host reports it, or `None` when nothing was applied or the host
+    /// reported none — after an install that ended held, for example.
+    ///
+    /// Like the install-state fields beside it, this is observed state: the
+    /// host reports it and this crate stores what the caller writes, without
+    /// computing, validating or comparing it against `draft`. An edit to
+    /// `draft` never changes it.
+    pub applied_config_digest: Option<String>,
+    /// The listen port of the last managed-config apply that passed the
+    /// host's health check, as the host reports it, or `None` when the host
+    /// reported none.
+    ///
+    /// Observed state on the same terms as `applied_config_digest`: the host
+    /// reports it, this crate stores what the caller writes without checking
+    /// it against `draft` or any range, and an edit to `draft` never changes
+    /// it.
+    pub applied_listen_port: Option<u16>,
 }
 
 impl ExternalService {
     /// Creates a newly registered external service, with no build installed yet.
     ///
-    /// `installed_version`, `installed_commit`, `lifecycle` and `bound_addrs`
-    /// describe what a host reports, and registration precedes any report, so
-    /// they start empty and [`Lifecycle::NotInstalled`] respectively. Install
-    /// state is written afterwards by assigning to the fields of a record read
-    /// back from the database, and `instance` on the same terms: it starts
-    /// `None` and is set by whoever creates the row for an allocated instance.
+    /// `installed_version`, `installed_commit`, `lifecycle`, `bound_addrs`,
+    /// `applied_config_digest` and `applied_listen_port` describe what a host
+    /// reports, and registration precedes any report, so `lifecycle` starts
+    /// [`Lifecycle::NotInstalled`] and the others empty. Install state is
+    /// written afterwards by assigning to the fields of a record read back
+    /// from the database, and `instance` on the same terms: it starts `None`
+    /// and is set by whoever creates the row for an allocated instance.
     ///
     /// # Errors
     ///
@@ -135,6 +163,8 @@ impl ExternalService {
             lifecycle: Lifecycle::NotInstalled,
             bound_addrs: Vec::new(),
             instance: None,
+            applied_config_digest: None,
+            applied_listen_port: None,
         })
     }
 }
@@ -165,6 +195,8 @@ impl FromKeyValue for ExternalService {
             lifecycle: Lifecycle::from_stored_index(value.lifecycle),
             bound_addrs: value.bound_addrs,
             instance: value.instance,
+            applied_config_digest: value.applied_config_digest,
+            applied_listen_port: value.applied_listen_port,
         })
     }
 }
@@ -192,6 +224,8 @@ impl ValueTrait for ExternalService {
             lifecycle: self.lifecycle.to_stored_index(),
             bound_addrs: self.bound_addrs.clone(),
             instance: self.instance,
+            applied_config_digest: self.applied_config_digest.clone(),
+            applied_listen_port: self.applied_listen_port,
         };
         super::serialize(&value).expect("serializable")
     }
@@ -203,6 +237,8 @@ impl ValueTrait for ExternalService {
 /// a derived enum field fails the whole row when it meets a variant index this
 /// build does not know, whereas a `u8` reads back and resolves to
 /// [`Lifecycle::Unknown`]. The bytes are the same either way.
+///
+/// A new field is appended, never inserted.
 #[derive(Serialize, Deserialize)]
 struct Value {
     kind: ExternalServiceKind,
@@ -213,6 +249,8 @@ struct Value {
     lifecycle: u8,
     bound_addrs: Vec<(String, String)>,
     instance: Option<u32>,
+    applied_config_digest: Option<String>,
+    applied_listen_port: Option<u16>,
 }
 
 /// Functions for the external services table.
@@ -320,12 +358,158 @@ mod test {
     fn external_service_kind_package_id() {
         assert_eq!(ExternalServiceKind::DataStore.package_id(), Some("giganto"));
         assert_eq!(ExternalServiceKind::TiContainer.package_id(), None);
+        assert_eq!(ExternalServiceKind::Siro.package_id(), Some("siro"));
+        assert_eq!(ExternalServiceKind::Flared.package_id(), Some("flared"));
 
         // A variant added later must fail this match too, so the assertions
         // above cannot fall behind the enum once its arm is written.
         match ExternalServiceKind::DataStore {
-            ExternalServiceKind::DataStore | ExternalServiceKind::TiContainer => {}
+            ExternalServiceKind::DataStore
+            | ExternalServiceKind::TiContainer
+            | ExternalServiceKind::Siro
+            | ExternalServiceKind::Flared => {}
         }
+    }
+
+    /// The discriminants and spellings are a contract with every caller that
+    /// stores or parses a kind, so each one is pinned, the existing ones
+    /// included.
+    #[test]
+    fn external_service_kind_discriminants_and_spellings() {
+        use num_traits::{FromPrimitive, ToPrimitive};
+
+        let expected = [
+            (ExternalServiceKind::DataStore, 1_u32, "data_store"),
+            (ExternalServiceKind::TiContainer, 2, "ti_container"),
+            (ExternalServiceKind::Siro, 3, "siro"),
+            (ExternalServiceKind::Flared, 4, "flared"),
+        ];
+        for (kind, number, spelling) in expected {
+            assert_eq!(kind as u32, number);
+            assert_eq!(kind.to_u32(), Some(number));
+            assert_eq!(ExternalServiceKind::from_u32(number), Some(kind));
+            assert_eq!(spelling.parse::<ExternalServiceKind>().unwrap(), kind);
+        }
+        assert_eq!(ExternalServiceKind::from_u32(0), None);
+        assert_eq!(ExternalServiceKind::from_u32(5), None);
+        assert!("siro_flared".parse::<ExternalServiceKind>().is_err());
+    }
+
+    #[test]
+    fn new_kinds_insert_and_read_back() {
+        let (_permit, store) = setup_store();
+        let table = store.external_service_map();
+
+        for (key, kind) in [
+            ("001.siro", ExternalServiceKind::Siro),
+            ("001.flared", ExternalServiceKind::Flared),
+        ] {
+            let external_service = create_external_service(1, key, kind, Some(VALID_TOML));
+            table.insert(&external_service).unwrap();
+            let stored = table.get(1, key).unwrap().unwrap();
+            assert_eq!(stored, external_service);
+            assert_eq!(stored.kind, kind);
+        }
+    }
+
+    #[test]
+    fn new_external_service_has_no_applied_config() {
+        let external_service =
+            create_external_service(1, "001.siro", ExternalServiceKind::Siro, Some(VALID_TOML));
+        assert_eq!(external_service.applied_config_digest, None);
+        assert_eq!(external_service.applied_listen_port, None);
+    }
+
+    /// The applied config is stored verbatim, `None` and the port bounds
+    /// included, and nothing about it is derived from or checked against
+    /// `draft`.
+    #[test]
+    fn applied_config_round_trips() {
+        let (_permit, store) = setup_store();
+        let table = store.external_service_map();
+
+        let mut previous: Option<ExternalService> = None;
+        for (digest, port) in [
+            (Some("sha256:0123abcd"), Some(u16::MAX)),
+            (Some(""), Some(0)),
+            (Some("not a digest"), Some(1)),
+            (None, Some(8443)),
+            (Some("sha256:ffff"), None),
+            (None, None),
+        ] {
+            let mut external_service = create_external_service(
+                1,
+                "001.flared",
+                ExternalServiceKind::Flared,
+                Some(VALID_TOML),
+            );
+            external_service.applied_config_digest = digest.map(str::to_string);
+            external_service.applied_listen_port = port;
+
+            let restored = ExternalService::from_key_value(
+                &external_service.unique_key(),
+                &external_service.value(),
+            )
+            .unwrap();
+            assert_eq!(restored, external_service);
+
+            match &previous {
+                None => table.insert(&external_service).unwrap(),
+                Some(previous) => table.update(previous, &external_service).unwrap(),
+            }
+            let stored = table.get(1, "001.flared").unwrap().unwrap();
+            assert_eq!(stored, external_service);
+            assert_eq!(stored.applied_config_digest.as_deref(), digest);
+            assert_eq!(stored.applied_listen_port, port);
+            previous = Some(stored);
+        }
+    }
+
+    /// The host reporting no digest over one it reported before clears it.
+    #[test]
+    fn none_over_a_stored_applied_config_digest_reads_back_none() {
+        let (_permit, store) = setup_store();
+        let table = store.external_service_map();
+
+        let mut applied =
+            create_external_service(1, "001.siro", ExternalServiceKind::Siro, Some(VALID_TOML));
+        applied.applied_config_digest = Some("sha256:0123abcd".to_string());
+        applied.applied_listen_port = Some(9000);
+        table.insert(&applied).unwrap();
+
+        let mut held = table.get(1, "001.siro").unwrap().unwrap();
+        held.applied_config_digest = None;
+        table.update(&applied, &held).unwrap();
+        let stored = table.get(1, "001.siro").unwrap().unwrap();
+        assert_eq!(stored.applied_config_digest, None);
+        assert_eq!(stored.applied_listen_port, Some(9000));
+    }
+
+    /// A draft edit carries the applied config the host reported forward
+    /// untouched.
+    #[test]
+    fn a_draft_edit_leaves_the_applied_config() {
+        let (_permit, store) = setup_store();
+        let table = store.external_service_map();
+
+        let mut external_service =
+            create_external_service(1, "001.siro", ExternalServiceKind::Siro, Some(VALID_TOML));
+        external_service.applied_config_digest = Some("sha256:0123abcd".to_string());
+        external_service.applied_listen_port = Some(u16::MAX);
+        table.insert(&external_service).unwrap();
+
+        let stored = table.get(1, "001.siro").unwrap().unwrap();
+        let mut edited = stored.clone();
+        edited.draft = Some(r#"edited = "true""#.to_string().try_into().unwrap());
+        table.update(&stored, &edited).unwrap();
+
+        let stored = table.get(1, "001.siro").unwrap().unwrap();
+        assert_eq!(stored.draft, edited.draft);
+        assert_eq!(
+            stored.applied_config_digest.as_deref(),
+            Some("sha256:0123abcd")
+        );
+        assert_eq!(stored.applied_listen_port, Some(u16::MAX));
     }
 
     #[test]
@@ -599,6 +783,8 @@ mod test {
             lifecycle: 9,
             bound_addrs: vec![("addr".to_string(), "127.0.0.1:1111".to_string())],
             instance: Some(2),
+            applied_config_digest: Some("sha256:abc".to_string()),
+            applied_listen_port: Some(8443),
         };
         let serialized = super::super::serialize(&forged).unwrap();
 
@@ -624,6 +810,11 @@ mod test {
             vec![("addr".to_string(), "127.0.0.1:1111".to_string())]
         );
         assert_eq!(external_service.instance, Some(2));
+        assert_eq!(
+            external_service.applied_config_digest.as_deref(),
+            Some("sha256:abc")
+        );
+        assert_eq!(external_service.applied_listen_port, Some(8443));
     }
 
     /// Storing the variant index in a `u8` is a representation choice, not a
@@ -640,6 +831,8 @@ mod test {
             lifecycle: Lifecycle,
             bound_addrs: Vec<(String, String)>,
             instance: Option<u32>,
+            applied_config_digest: Option<String>,
+            applied_listen_port: Option<u16>,
         }
 
         for lifecycle in [
@@ -660,6 +853,8 @@ mod test {
                 lifecycle: lifecycle.to_stored_index(),
                 bound_addrs: vec![("addr".to_string(), "127.0.0.1:1111".to_string())],
                 instance: Some(3),
+                applied_config_digest: None,
+                applied_listen_port: Some(1),
             };
             let with_enum = ValueWithEnum {
                 kind: raw.kind,
@@ -670,6 +865,8 @@ mod test {
                 lifecycle,
                 bound_addrs: raw.bound_addrs.clone(),
                 instance: raw.instance,
+                applied_config_digest: raw.applied_config_digest.clone(),
+                applied_listen_port: raw.applied_listen_port,
             };
             assert_eq!(
                 super::super::serialize(&raw).unwrap(),

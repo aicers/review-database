@@ -180,6 +180,12 @@ pub enum Action {
     /// A pending host onboarding: no package, and the host has not checked in
     /// yet.
     Onboard = 4,
+    /// An apply of a managed config to an installed module instance, without
+    /// a package.
+    ///
+    /// Its row names the host, target and instance as an update's does, and
+    /// its package fields may be empty, as an onboarding's are.
+    ApplyConfig = 5,
 }
 
 /// How far `REview` has driven an attempt.
@@ -255,6 +261,36 @@ pub enum FailureKind {
     NoConfirmation = 9,
     /// Anything else.
     Other = 10,
+    /// The host refused the apply because another process already listens on
+    /// the configured listen port. Change the port and submit the operation
+    /// again.
+    PortInUse = 11,
+    /// The host refused the apply because a service account the package needs
+    /// exists with other attributes. Fix the account on the host and submit
+    /// the operation again.
+    ServiceAccountConflict = 12,
+    /// The host refused the apply because the namespace data root has an
+    /// unexpected owner or mode. Fix the directory on the host and submit the
+    /// operation again.
+    NamespaceRootUnexpected = 13,
+    /// `REview` restarted before it ever sent the operation and no longer
+    /// holds the secret files the operation carried, so it never reached the
+    /// host. Submit the operation again with new secrets.
+    ManagedSecretsLost = 14,
+}
+
+/// One secret file an operation's sends carry, recorded by name and byte size
+/// alone.
+///
+/// The content is never stored: `REview` keeps it in memory, and this record
+/// is what lets it tell after a restart which operations carried secrets it no
+/// longer holds. This crate stores both fields verbatim without validation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ManagedSecretRecord {
+    /// The secret file's name, as the caller gave it.
+    pub name: String,
+    /// The secret file's size in bytes, as the caller gave it.
+    pub size: u32,
 }
 
 /// The terminating retry budget of an apply.
@@ -640,8 +676,8 @@ pub(crate) fn is_uuid_v4(key: &str) -> bool {
     bytes.get(14) == Some(&b'4') && matches!(bytes.get(19), Some(b'8' | b'9' | b'a' | b'b'))
 }
 
-/// A package operation `REview` is executing on a host, or a pending host
-/// onboarding.
+/// A package operation `REview` is executing on a host, a managed-config apply
+/// to an installed instance, or a pending host onboarding.
 ///
 /// # Not `apply_attempts`
 ///
@@ -660,14 +696,20 @@ pub(crate) fn is_uuid_v4(key: &str) -> bool {
 /// # Absent values
 ///
 /// Every package-scoped field — `target`, `package_digest`,
-/// `resolved_version`, `resolved_commit` — is a plain `String` that is empty
-/// exactly when `action` is [`Action::Onboard`], so a reader never has to
-/// guess which absent encoding a given field uses. `backup_id` and
+/// `resolved_version`, `resolved_commit` — is a plain `String`, so a reader
+/// never has to guess which absent encoding a given field uses. All four are
+/// empty for [`Action::Onboard`]. An [`Action::ApplyConfig`] names its
+/// `target` but carries no package, so its `package_digest`,
+/// `resolved_version` and `resolved_commit` may be empty. `backup_id` and
 /// `pre_update_version` are core-update-scoped rather than package-scoped, and
 /// use `Option` as each other does. `config_template` is absent for an install
 /// submitted without a template and for every other action.
 /// `privilege_profile` is absent for an install or update that carries no
-/// profile and for every other action. `install_intent`,
+/// profile and for every other action. `managed_secrets` is empty and
+/// `managed_config_digest` absent for an operation whose sends carry none,
+/// which every [`Action::Remove`] and [`Action::Onboard`] is. `apply_result`
+/// is absent for every action other than [`Action::ApplyConfig`], and for one
+/// `REview` has not answered yet. `install_intent`,
 /// `failure_kind` and `finalized_at` are neither: each is absent for a state
 /// the row is genuinely in — an operation that dedupes on something other
 /// than a request digest, an attempt that did not fail, and an attempt that
@@ -786,11 +828,14 @@ pub struct OperationAttempt {
     /// This crate stores it verbatim without validation. It is persisted
     /// because a re-sent install is rebuilt from this row.
     pub config_template: Option<String>,
-    /// The digest of the package being applied. Empty for [`Action::Onboard`].
+    /// The digest of the package being applied. Empty for [`Action::Onboard`],
+    /// and may be empty for [`Action::ApplyConfig`].
     pub package_digest: String,
-    /// The version the selector resolved to. Empty for [`Action::Onboard`].
+    /// The version the selector resolved to. Empty for [`Action::Onboard`],
+    /// and may be empty for [`Action::ApplyConfig`].
     pub resolved_version: String,
-    /// The commit the selector resolved to. Empty for [`Action::Onboard`].
+    /// The commit the selector resolved to. Empty for [`Action::Onboard`],
+    /// and may be empty for [`Action::ApplyConfig`].
     ///
     /// Recorded alongside `resolved_version`, never version alone: the same
     /// version may carry different commits.
@@ -860,6 +905,26 @@ pub struct OperationAttempt {
     /// as an update attempt. `None` on the wire means keeping the profile last
     /// applied.
     pub privilege_profile: Option<String>,
+    /// The secret files the operation's sends carry, by name and byte size,
+    /// in request order, or empty when they carry none.
+    ///
+    /// The content is never stored here. Stored verbatim without validation;
+    /// [`Table::upsert`] refuses a non-empty list under [`Action::Remove`]
+    /// and [`Action::Onboard`].
+    pub managed_secrets: Vec<ManagedSecretRecord>,
+    /// The digest of the managed-config text the operation's sends carry, as
+    /// the caller computed it, or `None` when they carry no text.
+    ///
+    /// Stored verbatim without validation; [`Table::upsert`] refuses it under
+    /// [`Action::Remove`] and [`Action::Onboard`].
+    pub managed_config_digest: Option<String>,
+    /// For an [`Action::ApplyConfig`] attempt, the result `REview` answered
+    /// for it, in `REview`'s spelling, so a repeated request can be answered
+    /// the same; `None` until `REview` sets it.
+    ///
+    /// Stored verbatim without validation; [`Table::upsert`] refuses it under
+    /// any other action.
+    pub apply_result: Option<String>,
 }
 
 impl OperationAttempt {
@@ -914,6 +979,9 @@ impl OperationAttempt {
             failure_kind: self.failure_kind,
             config_template: self.config_template.as_deref().map(Cow::Borrowed),
             privilege_profile: self.privilege_profile.as_deref().map(Cow::Borrowed),
+            managed_secrets: Cow::Borrowed(&self.managed_secrets),
+            managed_config_digest: self.managed_config_digest.as_deref().map(Cow::Borrowed),
+            apply_result: self.apply_result.as_deref().map(Cow::Borrowed),
         };
         super::serialize(&value).expect("serializable")
     }
@@ -949,6 +1017,9 @@ impl FromKeyValue for OperationAttempt {
             backup_id: value.backup_id,
             pre_update_version: value.pre_update_version.map(Cow::into_owned),
             privilege_profile: value.privilege_profile.map(Cow::into_owned),
+            managed_secrets: value.managed_secrets.into_owned(),
+            managed_config_digest: value.managed_config_digest.map(Cow::into_owned),
+            apply_result: value.apply_result.map(Cow::into_owned),
         })
     }
 }
@@ -992,11 +1063,16 @@ struct Value<'a> {
     failure_kind: Option<FailureKind>,
     config_template: Option<Cow<'a, str>>,
     privilege_profile: Option<Cow<'a, str>>,
+    managed_secrets: Cow<'a, [ManagedSecretRecord]>,
+    managed_config_digest: Option<Cow<'a, str>>,
+    apply_result: Option<Cow<'a, str>>,
 }
 
 /// Refuses a row carrying what its sends carry under an action that sends none
-/// of it: a configuration template is an install's alone, and a privilege
-/// profile an install's or an update's.
+/// of it: a configuration template is an install's alone, a privilege profile
+/// an install's or an update's, managed secrets and a managed-config digest
+/// anything's but a removal's or an onboarding's, and an apply result an
+/// apply-config's alone.
 fn check_send_fields(attempt: &OperationAttempt) -> Result<()> {
     if attempt.config_template.is_some() && attempt.action != Action::Install {
         bail!(
@@ -1009,6 +1085,25 @@ fn check_send_fields(attempt: &OperationAttempt) -> Result<()> {
     {
         bail!(
             "operation attempt {} carries a privilege profile under an action other than install or update",
+            attempt.idempotency_key
+        );
+    }
+    let sends_nothing = matches!(attempt.action, Action::Remove | Action::Onboard);
+    if sends_nothing && !attempt.managed_secrets.is_empty() {
+        bail!(
+            "operation attempt {} carries managed secrets under a remove or onboard action",
+            attempt.idempotency_key
+        );
+    }
+    if sends_nothing && attempt.managed_config_digest.is_some() {
+        bail!(
+            "operation attempt {} carries a managed-config digest under a remove or onboard action",
+            attempt.idempotency_key
+        );
+    }
+    if attempt.apply_result.is_some() && attempt.action != Action::ApplyConfig {
+        bail!(
+            "operation attempt {} carries an apply result under an action other than apply-config",
             attempt.idempotency_key
         );
     }
@@ -1520,6 +1615,9 @@ impl<'d> Table<'d, OperationAttempt> {
     /// by an attempt that is not an install, if a `config_template` is carried
     /// by an attempt that is not an install, if a `privilege_profile` is
     /// carried by an attempt that is neither an install nor an update, if
+    /// `managed_secrets` is non-empty or `managed_config_digest` is set for a
+    /// removal or an onboarding, if an `apply_result` is carried by an attempt
+    /// that is not an apply-config, if
     /// the attempt carries an `install_intent` and no row is held under its
     /// key, which is [`Table::create_or_resolve`]'s decision to make, if
     /// the attempt is non-terminal and a different
@@ -1604,13 +1702,13 @@ impl<'d> Table<'d, OperationAttempt> {
     /// attempt takes no number, so none of them can refuse it: the row is
     /// returned whatever the payload presented alongside the key now says.
     ///
-    /// Only an [`Action::Install`] naming a component. An update and a
-    /// removal concern an instance that already has its number, and taking a
-    /// second one for either would hand out a number nothing releases; an
-    /// [`Action::Onboard`] carries no package at all, and its empty `target`
-    /// would key a row on an unnamed component. All three are refused here
-    /// rather than left to a caller to avoid, and so is an install whose
-    /// `target` is empty.
+    /// Only an [`Action::Install`] naming a component. An update, a removal
+    /// and an [`Action::ApplyConfig`] concern an instance that already has its
+    /// number, and taking a second one for any of them would hand out a number
+    /// nothing releases; an [`Action::Onboard`] carries no package at all, and
+    /// its empty `target` would key a row on an unnamed component. All four
+    /// are refused here rather than left to a caller to avoid, and so is an
+    /// install whose `target` is empty.
     ///
     /// And only an attempt presented with the request it records. `request`
     /// is the install request the attempt was submitted with, and its host,

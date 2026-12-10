@@ -77,6 +77,9 @@ fn install(idempotency_key: &str, instance: Option<u32>) -> OperationAttempt {
         backup_id: None,
         pre_update_version: None,
         privilege_profile: None,
+        managed_secrets: Vec::new(),
+        managed_config_digest: None,
+        apply_result: None,
         install_intent: Some(intent_digest()),
         config_template: None,
         finalized_at: None,
@@ -1086,10 +1089,10 @@ fn a_registration_committed_after_the_registry_read_fails_the_allocation() {
     assert!(attempts.get(&key("attempt-1")).unwrap().is_none());
 }
 
-/// Only the install that creates an instance takes a number. An update
-/// and a removal concern an instance that has one already, an onboarding
-/// names no component at all, and neither the allocation nor the attempt
-/// is written for any of them.
+/// Only the install that creates an instance takes a number. An update, a
+/// removal and an apply-config concern an instance that has one already,
+/// an onboarding names no component at all, and neither the allocation nor
+/// the attempt is written for any of them.
 #[test]
 fn only_an_install_naming_a_component_takes_a_number() {
     let test_db = TestDb::new();
@@ -1100,6 +1103,7 @@ fn only_an_install_naming_a_component_takes_a_number() {
         ("attempt-update", OperationAction::Update),
         ("attempt-remove", OperationAction::Remove),
         ("attempt-onboard", OperationAction::Onboard),
+        ("attempt-apply-config", OperationAction::ApplyConfig),
     ] {
         let mut attempt = install(name, None);
         attempt.action = action;

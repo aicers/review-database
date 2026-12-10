@@ -16,11 +16,12 @@ const GOLDEN_DIGEST: &str = "f1fe59cef4eeb87894277683a26db53d8aabec6be67533df78c
 const GOLDEN_RUN_AS_ROOT_DIGEST: &str =
     "ebccc4febcb188dd3dde6af87d29536a0f04ba978d3375d1beeaaa7e8a8c467b";
 
-const ACTIONS: [Action; 4] = [
+const ACTIONS: [Action; 5] = [
     Action::Install,
     Action::Update,
     Action::Remove,
     Action::Onboard,
+    Action::ApplyConfig,
 ];
 const PHASES: [Phase; 4] = [
     Phase::Pending,
@@ -38,7 +39,7 @@ const OUTCOMES: [Outcome; 4] = [
     Outcome::RolledBack,
     Outcome::Cancelled,
 ];
-const FAILURE_KINDS: [FailureKind; 10] = [
+const FAILURE_KINDS: [FailureKind; 14] = [
     FailureKind::HostDiskSpace,
     FailureKind::HostAgentUnsupported,
     FailureKind::HostNotPrepared,
@@ -49,6 +50,10 @@ const FAILURE_KINDS: [FailureKind; 10] = [
     FailureKind::BuildNotServable,
     FailureKind::NoConfirmation,
     FailureKind::Other,
+    FailureKind::PortInUse,
+    FailureKind::ServiceAccountConflict,
+    FailureKind::NamespaceRootUnexpected,
+    FailureKind::ManagedSecretsLost,
 ];
 
 type TestDb = TestDatabase<OperationAttempt>;
@@ -113,6 +118,9 @@ fn module_attempt(idempotency_key: &str) -> OperationAttempt {
         backup_id: None,
         pre_update_version: None,
         privilege_profile: None,
+        managed_secrets: Vec::new(),
+        managed_config_digest: None,
+        apply_result: None,
     }
 }
 
@@ -144,6 +152,9 @@ fn core_attempt(idempotency_key: &str) -> OperationAttempt {
         backup_id: None,
         pre_update_version: None,
         privilege_profile: None,
+        managed_secrets: Vec::new(),
+        managed_config_digest: None,
+        apply_result: None,
     }
 }
 
@@ -176,6 +187,9 @@ fn onboard_attempt(idempotency_key: &str) -> OperationAttempt {
         backup_id: None,
         pre_update_version: None,
         privilege_profile: None,
+        managed_secrets: Vec::new(),
+        managed_config_digest: None,
+        apply_result: None,
     }
 }
 
@@ -2409,12 +2423,12 @@ fn the_dedupe_guarantee_ends_where_retention_does() {
 }
 
 /// The stored byte of every failure kind is its variant index, 0 through
-/// 9 in declaration order, and *not* its `#[repr(u8)]` discriminant.
+/// 13 in declaration order, and *not* its `#[repr(u8)]` discriminant.
 /// review-web mirrors this enum one for one, so the bytes are a contract
 /// beyond this crate.
 #[test]
 fn failure_kind_stored_bytes_are_pinned() {
-    let expected: [(FailureKind, &[u8]); 10] = [
+    let expected: [(FailureKind, &[u8]); 14] = [
         (FailureKind::HostDiskSpace, &[0]),
         (FailureKind::HostAgentUnsupported, &[1]),
         (FailureKind::HostNotPrepared, &[2]),
@@ -2425,9 +2439,61 @@ fn failure_kind_stored_bytes_are_pinned() {
         (FailureKind::BuildNotServable, &[7]),
         (FailureKind::NoConfirmation, &[8]),
         (FailureKind::Other, &[9]),
+        (FailureKind::PortInUse, &[10]),
+        (FailureKind::ServiceAccountConflict, &[11]),
+        (FailureKind::NamespaceRootUnexpected, &[12]),
+        (FailureKind::ManagedSecretsLost, &[13]),
     ];
     for (kind, bytes) in expected {
         assert_eq!(crate::tables::serialize(&kind).unwrap(), bytes);
+    }
+    let discriminants = FAILURE_KINDS.map(|kind| kind as u8);
+    assert_eq!(
+        discriminants,
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    );
+}
+
+/// The stored byte of every action is its variant index, so an action is
+/// only ever appended: [`Action::ApplyConfig`] follows [`Action::Onboard`]
+/// and every existing action keeps its byte.
+#[test]
+fn action_stored_bytes_are_pinned() {
+    let expected: [(Action, &[u8], u8); 5] = [
+        (Action::Install, &[0], 1),
+        (Action::Update, &[1], 2),
+        (Action::Remove, &[2], 3),
+        (Action::Onboard, &[3], 4),
+        (Action::ApplyConfig, &[4], 5),
+    ];
+    for (action, bytes, discriminant) in expected {
+        assert_eq!(crate::tables::serialize(&action).unwrap(), bytes);
+        assert_eq!(action as u8, discriminant);
+    }
+}
+
+/// Every failure kind, old and new, finalizes an attempt that round-trips
+/// through the table, latest pointer included.
+#[test]
+fn every_failure_kind_finalizes_an_attempt_through_the_table() {
+    let test_db = TestDb::new();
+    let table = test_db.table();
+    for (instance, kind) in (1..).zip(FAILURE_KINDS) {
+        let key = format!("op-kind-{instance}");
+        let live = live_attempt(&key, HOST, TARGET, Some(instance));
+        table.upsert(&live).unwrap();
+
+        let mut failed = live;
+        failed.phase = Phase::Completed;
+        failed.outcome = Some(Outcome::Failed);
+        failed.failure_kind = Some(kind);
+        failed.finalized_at = Some(timestamp(1_700_000_900));
+        table.upsert(&failed).unwrap();
+        assert_eq!(table.get(&key).unwrap(), Some(failed.clone()));
+        assert_eq!(
+            table.latest_attempt(HOST, TARGET, Some(instance)).unwrap(),
+            Some(failed)
+        );
     }
 }
 
@@ -2832,6 +2898,19 @@ fn pinned_v0_62_layout_matches_the_live_value() {
     attempt.privilege_profile = Some("replay".to_string());
     attempt.config_template = Some("baseline".to_string());
     attempt.failure_kind = Some(FailureKind::TrustAnchorRefused);
+    attempt.managed_secrets = vec![
+        ManagedSecretRecord {
+            name: "tunnel.json".to_string(),
+            size: 312,
+        },
+        ManagedSecretRecord {
+            name: "cert.pem".to_string(),
+            size: u32::MAX,
+        },
+    ];
+    attempt.managed_config_digest = Some("sha256:0123abcd".to_string());
+    // An install answers no apply result.
+    assert_eq!(attempt.apply_result, None);
     assert_eq!(
         attempt.record_value(),
         include_bytes!("../../../tests/fixtures/operation_attempt_v0_62_literal.bin")
@@ -2968,4 +3047,217 @@ fn an_allocated_attempt_is_returned_as_stored() {
         table.allocate_instance(&attempt, &request).unwrap(),
         allocated
     );
+}
+
+/// An apply-config attempt: a host, target and instance like an update, no
+/// package, and the managed config it sends.
+fn apply_config_attempt(idempotency_key: &str) -> OperationAttempt {
+    let mut attempt = live_attempt(idempotency_key, HOST, "siro", Some(1));
+    attempt.action = Action::ApplyConfig;
+    attempt.package_digest = String::new();
+    attempt.resolved_version = String::new();
+    attempt.resolved_commit = String::new();
+    attempt.managed_secrets = vec![
+        ManagedSecretRecord {
+            name: "siro.key".to_string(),
+            size: 1_675,
+        },
+        ManagedSecretRecord {
+            name: "siro.crt".to_string(),
+            size: 0,
+        },
+    ];
+    attempt.managed_config_digest = Some("sha256:5150".to_string());
+    attempt
+}
+
+#[test]
+fn an_apply_config_attempt_takes_part_in_the_indexes_and_the_pointer() {
+    let test_db = TestDb::new();
+    let table = test_db.table();
+
+    let live = apply_config_attempt("op-apply");
+    table.upsert(&live).unwrap();
+    assert_eq!(table.get("op-apply").unwrap(), Some(live.clone()));
+    assert_eq!(round_trip(&live), live);
+    assert_eq!(
+        table.live_attempt(HOST, "siro", Some(1)).unwrap(),
+        Some(live.clone())
+    );
+    assert_eq!(
+        table.expired_attempts(live.expires_at).unwrap(),
+        vec![live.clone()]
+    );
+    assert_eq!(table.pointed_at_key(HOST, "siro", Some(1)).unwrap(), None);
+
+    // A second live attempt on its triple is refused, as for any action.
+    let mut second = module_attempt("op-second");
+    second.target = "siro".to_string();
+    assert!(table.upsert(&second).is_err());
+
+    let mut finalized = live;
+    finalized.phase = Phase::Completed;
+    finalized.outcome = Some(Outcome::Succeeded);
+    finalized.finalized_at = Some(timestamp(1_700_000_900));
+    finalized.apply_result = Some("APPLIED".to_string());
+    table.upsert(&finalized).unwrap();
+    assert_eq!(table.get("op-apply").unwrap(), Some(finalized.clone()));
+    assert_eq!(table.live_attempt(HOST, "siro", Some(1)).unwrap(), None);
+    assert_eq!(
+        table.pointed_at_key(HOST, "siro", Some(1)).unwrap(),
+        Some("op-apply".to_string())
+    );
+    assert_eq!(
+        table.latest_attempt(HOST, "siro", Some(1)).unwrap(),
+        Some(finalized)
+    );
+}
+
+#[test]
+fn an_apply_config_attempt_refuses_what_only_installs_and_updates_send() {
+    let test_db = TestDb::new();
+    let table = test_db.table();
+    let attempt = apply_config_attempt("op-apply");
+    table.upsert(&attempt).unwrap();
+    let before = snapshot(&test_db, "op-apply");
+
+    let mut with_intent = attempt.clone();
+    with_intent.install_intent = Some(golden_intent().digest().unwrap());
+    let mut with_template = attempt.clone();
+    with_template.config_template = Some("baseline".to_string());
+    let mut with_profile = attempt;
+    with_profile.privilege_profile = Some("root".to_string());
+    for refused in [with_intent, with_template, with_profile] {
+        assert!(table.upsert(&refused).is_err(), "{refused:?}");
+        assert_eq!(snapshot(&test_db, "op-apply"), before);
+    }
+}
+
+#[test]
+fn an_apply_result_is_carried_only_by_an_apply_config() {
+    let test_db = TestDb::new();
+    let table = test_db.table();
+
+    for apply_result in ["APPLIED", "UNCHANGED", ""] {
+        let mut terminal = apply_config_attempt("op-apply");
+        terminal.phase = Phase::Completed;
+        terminal.outcome = Some(Outcome::Succeeded);
+        terminal.finalized_at = Some(timestamp(1_700_000_900));
+        terminal.apply_result = Some(apply_result.to_string());
+        table.upsert(&terminal).unwrap();
+        assert_eq!(table.get("op-apply").unwrap(), Some(terminal.clone()));
+        assert_eq!(round_trip(&terminal), terminal);
+        table.delete("op-apply").unwrap();
+    }
+
+    for action in [Action::Update, Action::Remove, Action::Onboard] {
+        let mut attempt = module_attempt("op-result");
+        attempt.action = action;
+        table.upsert(&attempt).unwrap();
+        let before = snapshot(&test_db, "op-result");
+        attempt.apply_result = Some("APPLIED".to_string());
+        let error = table.upsert(&attempt).unwrap_err().to_string();
+        assert!(error.contains("op-result"), "{error}");
+        assert!(error.contains("apply result"), "{error}");
+        assert_eq!(snapshot(&test_db, "op-result"), before);
+        table.delete("op-result").unwrap();
+    }
+
+    let mut install = install_attempt(REQUEST_KEY, HOST, TARGET, Some(7));
+    install.apply_result = Some("APPLIED".to_string());
+    let before = snapshot(&test_db, REQUEST_KEY);
+    let error = table.create_or_resolve(&install).unwrap_err().to_string();
+    assert!(error.contains("apply result"), "{error}");
+    assert_eq!(snapshot(&test_db, REQUEST_KEY), before);
+    assert_eq!(before.0, None);
+}
+
+#[test]
+fn managed_secrets_and_config_digests_round_trip_for_installs_and_updates() {
+    let test_db = TestDb::new();
+    let table = test_db.table();
+    let secrets = vec![
+        ManagedSecretRecord {
+            name: "b.key".to_string(),
+            size: 42,
+        },
+        ManagedSecretRecord {
+            name: String::new(),
+            size: 0,
+        },
+        ManagedSecretRecord {
+            name: "a.key".to_string(),
+            size: u32::MAX,
+        },
+    ];
+    for (managed_secrets, managed_config_digest) in [
+        (secrets.clone(), Some("sha256:abcd".to_string())),
+        (secrets, None),
+        (Vec::new(), Some("not a digest".to_string())),
+        (Vec::new(), None),
+    ] {
+        let mut install = install_attempt(REQUEST_KEY, HOST, TARGET, Some(7));
+        install.managed_secrets.clone_from(&managed_secrets);
+        install
+            .managed_config_digest
+            .clone_from(&managed_config_digest);
+        table.create_or_resolve(&install).unwrap();
+        table.upsert(&install).unwrap();
+        // Request order is kept, not sorted.
+        assert_eq!(table.get(REQUEST_KEY).unwrap(), Some(install));
+        table.delete(REQUEST_KEY).unwrap();
+
+        let mut update = module_attempt("op-update");
+        update.managed_secrets = managed_secrets;
+        update.managed_config_digest = managed_config_digest;
+        table.upsert(&update).unwrap();
+        assert_eq!(table.get("op-update").unwrap(), Some(update));
+        table.delete("op-update").unwrap();
+    }
+}
+
+#[test]
+fn managed_secrets_and_config_digests_are_refused_for_removals_and_onboardings() {
+    let test_db = TestDb::new();
+    let table = test_db.table();
+    for action in [Action::Remove, Action::Onboard] {
+        let mut attempt = module_attempt("op-secrets");
+        attempt.action = action;
+        table.upsert(&attempt).unwrap();
+        let before = snapshot(&test_db, "op-secrets");
+
+        let mut with_secrets = attempt.clone();
+        with_secrets.managed_secrets = vec![ManagedSecretRecord {
+            name: "a.key".to_string(),
+            size: 1,
+        }];
+        let error = table.upsert(&with_secrets).unwrap_err().to_string();
+        assert!(error.contains("op-secrets"), "{error}");
+        assert!(error.contains("managed secrets"), "{error}");
+        assert_eq!(snapshot(&test_db, "op-secrets"), before);
+
+        let mut with_digest = attempt;
+        with_digest.managed_config_digest = Some("sha256:abcd".to_string());
+        let error = table.upsert(&with_digest).unwrap_err().to_string();
+        assert!(error.contains("op-secrets"), "{error}");
+        assert!(error.contains("managed-config digest"), "{error}");
+        assert_eq!(snapshot(&test_db, "op-secrets"), before);
+        table.delete("op-secrets").unwrap();
+    }
+}
+
+#[test]
+fn an_install_carrying_no_managed_config_round_trips_empty() {
+    let test_db = TestDb::new();
+    let table = test_db.table();
+    let install = install_attempt(REQUEST_KEY, HOST, TARGET, Some(7));
+    assert_eq!(install.managed_secrets, Vec::new());
+    assert_eq!(install.managed_config_digest, None);
+    assert_eq!(install.apply_result, None);
+    table.create_or_resolve(&install).unwrap();
+    let stored = table.get(REQUEST_KEY).unwrap().unwrap();
+    assert_eq!(stored, install);
+    assert_eq!(stored.managed_secrets, Vec::new());
+    assert_eq!(stored.managed_config_digest, None);
+    assert_eq!(stored.apply_result, None);
 }

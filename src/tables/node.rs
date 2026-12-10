@@ -1860,6 +1860,8 @@ mod test {
                 lifecycle: Lifecycle::NotInstalled,
                 bound_addrs: Vec::new(),
                 instance: None,
+                applied_config_digest: None,
+                applied_listen_port: None,
             })
             .collect()
     }
@@ -1923,6 +1925,12 @@ mod test {
                         ti_container_graphql_addr: SocketAddr::new(ip, ti_container_port),
                     };
                     Some(toml::to_string(&config).unwrap().try_into().unwrap())
+                }
+                ExternalServiceKind::Siro => {
+                    Some("listen_port = 9000".to_string().try_into().unwrap())
+                }
+                ExternalServiceKind::Flared => {
+                    Some("listen_port = 9001".to_string().try_into().unwrap())
                 }
             })
             .collect()
@@ -3168,6 +3176,67 @@ mod test {
         assert_eq!(invalid_external_services, Vec::<String>::new());
 
         assert_eq!(updated.external_services, update.external_services);
+    }
+
+    /// A node `update` that changes only one external service's `draft`
+    /// leaves the applied config the host reported on that row as stored.
+    #[test]
+    fn update_external_service_draft_keeps_applied_config() {
+        let (_permit, store) = setup_store();
+
+        let external_service_kinds = vec![ExternalServiceKind::Siro, ExternalServiceKind::Flared];
+        let external_service_drafts = create_external_service_configs(&external_service_kinds);
+        let mut external_services =
+            create_external_services(0, &external_service_kinds, &external_service_drafts);
+        for (external_service, port) in external_services.iter_mut().zip([9000, u16::MAX]) {
+            external_service.applied_config_digest = Some(format!("sha256:{port}"));
+            external_service.applied_listen_port = Some(port);
+        }
+
+        let mut node = create_node(
+            0,
+            "test",
+            None,
+            Some(Profile::default()),
+            None,
+            Vec::new(),
+            external_services,
+        );
+
+        let mut node_table = store.node_map();
+        let id = node_table.put(&node).unwrap();
+        node.id = id;
+        let (stored, _, _) = node_table.get_by_id(id).unwrap().unwrap();
+        assert_eq!(stored.external_services.len(), 2);
+        for external_service in &stored.external_services {
+            assert!(external_service.applied_config_digest.is_some());
+            assert!(external_service.applied_listen_port.is_some());
+        }
+
+        let old: Update = stored.clone().into();
+        let mut edited = stored.clone();
+        edited
+            .external_services
+            .first_mut()
+            .expect("two external services")
+            .draft = Some(r#"edited = "true""#.to_string().try_into().unwrap());
+        let new: Update = edited.clone().into();
+        node_table.update(id, &old, &new).unwrap();
+
+        let (updated, _, _) = node_table.get_by_id(id).unwrap().unwrap();
+        assert_eq!(updated.external_services, edited.external_services);
+        for (updated, stored) in updated
+            .external_services
+            .iter()
+            .zip(&stored.external_services)
+        {
+            assert_eq!(updated.applied_config_digest, stored.applied_config_digest);
+            assert_eq!(updated.applied_listen_port, stored.applied_listen_port);
+        }
+        let first = updated.external_services.first().unwrap();
+        assert_eq!(first.applied_config_digest.as_deref(), Some("sha256:9000"));
+        assert_eq!(first.applied_listen_port, Some(9000));
+        assert_ne!(first.draft, stored.external_services.first().unwrap().draft);
     }
 
     /// The install state written on an agent and on an external service must
