@@ -8,6 +8,7 @@ use std::sync::{Arc, Barrier, RwLock};
 use jiff::civil::date;
 use review_protocol::types::{
     IndicatorKind, LoadedIndicatorList, SignatureStatusReport, TruncatedCount, TruncationKey,
+    TruncationOrigin,
 };
 
 use super::*;
@@ -1343,7 +1344,7 @@ fn indicator_report() -> SignatureStatusReport {
                 indicator_kind: IndicatorKind::Domain,
                 indicator: "evil.example".to_owned(),
             },
-            orig_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            origin: TruncationOrigin::Addr(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
             window_start: i64::try_from(
                 crate::test::utc_nano(2026, 3, 14, 0, 0, 0, 0).as_nanosecond(),
             )

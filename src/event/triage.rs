@@ -289,6 +289,7 @@ macro_rules! network_attr {
 #[allow(clippy::too_many_lines)]
 pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<AttrValue<'_>> {
     let value = match attr {
+        RawEventAttrKind::HostState(attr) => match attr {},
         RawEventAttrKind::Arp(attr) => {
             let RawEventBody::Arp(b) = body else {
                 return None;
@@ -2999,6 +3000,14 @@ mod tests {
     }
 
     #[test]
+    fn host_state_has_no_attributes() {
+        assert!(raw_event_attribute(RawEventKind::WindowsEventLog, "Event ID").is_ok());
+        for name in ["Event ID", ""] {
+            assert!(raw_event_attribute(RawEventKind::HostState, name).is_err());
+        }
+    }
+
+    #[test]
     fn endpoint_attributes_read_nothing_from_a_body_of_another_kind() {
         fn check<A: IntoEnumIterator + Display>(kind: RawEventKind) {
             let mut bodies = header_bodies();
@@ -3071,6 +3080,7 @@ mod tests {
         check::<attrievent::attribute::SysmonErrorAttr>(RawEventKind::SysmonError);
         check::<attrievent::attribute::AmsiAttr>(RawEventKind::Amsi);
         check::<attrievent::attribute::EtwAttr>(RawEventKind::Etw);
+        check::<attrievent::attribute::HostStateAttr>(RawEventKind::HostState);
         check::<attrievent::attribute::Netflow5Attr>(RawEventKind::Netflow5);
         check::<attrievent::attribute::Netflow9Attr>(RawEventKind::Netflow9);
         check::<attrievent::attribute::WindowsEventLogAttr>(RawEventKind::WindowsEventLog);

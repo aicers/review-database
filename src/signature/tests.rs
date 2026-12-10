@@ -8,6 +8,7 @@ use std::time::Duration;
 use jiff::civil::date;
 use review_protocol::types::{
     IndicatorKind, LoadedIndicatorList, LoadedSignatureSet, RawEventKind, TruncatedCount,
+    TruncationOrigin,
 };
 
 use super::*;
@@ -1780,7 +1781,7 @@ fn truncated_key(
     TruncatedCount {
         detection_model: model,
         key,
-        orig_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        origin: TruncationOrigin::Addr(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
         window_start: i64::try_from(window_start.as_nanosecond()).unwrap(),
         count,
     }
@@ -1808,6 +1809,57 @@ fn status_rows(store: &Store) -> usize {
     let db = store.states.db();
     let cf = db.cf_handle(tables::SIGNATURE_STATUS).unwrap();
     db.iterator_cf(cf, IteratorMode::Start).count()
+}
+
+#[test]
+fn status_report_preserves_every_truncation_origin_and_sums_them_daily() {
+    let t = setup_store();
+    let store = &t.store;
+    let node = insert_node(store, "node");
+    let hog = instance(node.id, HOG);
+    let window = crate::test::utc_nano(2026, 3, 14, 0, 0, 0, 0);
+    let origins = [
+        TruncationOrigin::Addr(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+        TruncationOrigin::Endpoint(uuid::Uuid::from_u128(7)),
+        TruncationOrigin::Sensor("sensor".to_owned()),
+    ];
+    let counts = origins
+        .into_iter()
+        .enumerate()
+        .map(|(i, origin)| TruncatedCount {
+            origin,
+            ..truncated(
+                DetectionModel::SigmaSignature,
+                SIGMA,
+                "rule",
+                window,
+                u64::try_from(i + 1).unwrap(),
+            )
+        })
+        .collect();
+    let report = report(counts);
+    for received_at in [at(10), at(20)] {
+        store
+            .set_signature_status_report(&hog, &report, received_at)
+            .unwrap();
+        assert_eq!(
+            store.signature_status(&hog).unwrap(),
+            Some(SignatureStatus {
+                report: report.clone(),
+                received_at,
+            })
+        );
+    }
+    assert_eq!(
+        store.signature_truncation_daily(date(2026, 3, 14)).unwrap(),
+        [daily(
+            date(2026, 3, 14),
+            DetectionModel::SigmaSignature,
+            SIGMA,
+            "rule",
+            12
+        )]
+    );
 }
 
 #[test]
@@ -2388,9 +2440,9 @@ fn indicator_counts_add_into_daily_sums_apart_from_rules() {
         ),
         truncated(DetectionModel::EtSignature, ET, "evil.example", day, 7),
     ]);
-    // Another originator address of the same key adds into the same sum.
+    // Another origin of the same key adds into the same sum.
     let mut elsewhere = truncated_key(feed, domain.clone(), day, 20);
-    elsewhere.orig_addr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+    elsewhere.origin = TruncationOrigin::Addr(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
     first.truncated.push(elsewhere);
     store
         .set_signature_status_report(&hog, &first, at(1))

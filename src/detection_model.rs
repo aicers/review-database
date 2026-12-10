@@ -29,7 +29,7 @@ const DETECTION_MODELS: &str = "detection_models";
 const ENABLED: &str = "enabled";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 29] = [
+const ALL_MODELS: [DetectionModel; 35] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -59,6 +59,12 @@ const ALL_MODELS: [DetectionModel; 29] = [
     DetectionModel::AgenticAttackIndicator,
     DetectionModel::ArpDhcpMismatch,
     DetectionModel::RogueDhcpServer,
+    DetectionModel::HostLogonBruteForce,
+    DetectionModel::PasswordSpray,
+    DetectionModel::DefenderAlert,
+    DetectionModel::Kerberoasting,
+    DetectionModel::HostStateChange,
+    DetectionModel::EndpointTelemetryGap,
 ];
 
 /// Every event category, in number order.
@@ -578,13 +584,13 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
         BaselineDeviation, BehaviorThreshold, KnownThreat, PolicyViolation, PretrainedClassifier,
         Randomness,
     };
-    use PrimarySubjectKind::{Host, RawEvent, Sensor};
+    use PrimarySubjectKind::{Endpoint, Host, RawEvent, Sensor};
     use RoleSource::{Fixed, PerEvent};
     use ThreatRole::{Actor, Target};
 
     use crate::types::EventCategoryV0_42::{
-        Collection, CommandAndControl, CredentialAccess, Discovery, Exfiltration, Impact,
-        InitialAccess, LateralMovement, Reconnaissance,
+        Collection, CommandAndControl, CredentialAccess, DefenseEvasion, Discovery, Execution,
+        Exfiltration, Impact, InitialAccess, LateralMovement, Persistence, Reconnaissance,
     };
 
     match model {
@@ -859,6 +865,32 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                         RawEventKind::Dns,
                         RawEventKind::Tls,
                         RawEventKind::Conn,
+                        RawEventKind::ProcessCreate,
+                        RawEventKind::FileCreateTime,
+                        RawEventKind::NetworkConnect,
+                        RawEventKind::SysmonServiceStateChange,
+                        RawEventKind::ProcessTerminate,
+                        RawEventKind::DriverLoad,
+                        RawEventKind::ImageLoad,
+                        RawEventKind::CreateRemoteThread,
+                        RawEventKind::RawAccessRead,
+                        RawEventKind::ProcessAccess,
+                        RawEventKind::FileCreate,
+                        RawEventKind::RegistryObjectAddDel,
+                        RawEventKind::RegistryValueSet,
+                        RawEventKind::RegistryKeyRename,
+                        RawEventKind::FileCreateStreamHash,
+                        RawEventKind::SysmonConfigChange,
+                        RawEventKind::PipeEvent,
+                        RawEventKind::DnsQuery,
+                        RawEventKind::FileDelete,
+                        RawEventKind::ProcessTamper,
+                        RawEventKind::FileDeleteDetected,
+                        RawEventKind::SysmonError,
+                        RawEventKind::WindowsEventLog,
+                        RawEventKind::Journald,
+                        RawEventKind::Auditd,
+                        RawEventKind::Amsi,
                     ],
                     RawEvent,
                     SIGNATURE_SCORE_MEANING,
@@ -919,6 +951,77 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                 }
             }
         }
+        DetectionModel::HostLogonBruteForce => {
+            const {
+                &semi_supervised(
+                    BehaviorThreshold,
+                    &[CredentialAccess],
+                    &[RawEventKind::WindowsEventLog, RawEventKind::Journald],
+                    Endpoint(Fixed(Target)),
+                    "0.3, 0.5 or 0.7 as the failed logons to one endpoint from one remote address for one \
+                     account reach the threshold, 1.5 times it, or twice it; 0.9 when a logon succeeded \
+                     after the failures.",
+                )
+            }
+        }
+        DetectionModel::PasswordSpray => {
+            const {
+                &semi_supervised(
+                    BehaviorThreshold,
+                    &[CredentialAccess],
+                    &[RawEventKind::WindowsEventLog, RawEventKind::Journald],
+                    Host(Fixed(Actor)),
+                    "0.3, 0.5 or 0.7 as the distinct accounts one remote address failed to log on to \
+                     across the customer's endpoints reach the threshold, 1.5 times it, or twice it; 0.9 \
+                     when a logon succeeded after the spray.",
+                )
+            }
+        }
+        DetectionModel::DefenderAlert => {
+            const {
+                &semi_supervised(
+                    KnownThreat,
+                    &[Execution],
+                    &[RawEventKind::WindowsEventLog],
+                    RawEvent,
+                    "Severity Microsoft Defender assigned to the threat.",
+                )
+            }
+        }
+        DetectionModel::Kerberoasting => {
+            const {
+                &semi_supervised(
+                    BehaviorThreshold,
+                    &[CredentialAccess],
+                    &[RawEventKind::WindowsEventLog],
+                    Host(Fixed(Actor)),
+                    "0.3, 0.5 or 0.7 as the distinct services one account requested RC4-encrypted service \
+                     tickets for from one client address reach the threshold, 1.5 times it, or twice it.",
+                )
+            }
+        }
+        DetectionModel::HostStateChange => {
+            const {
+                &semi_supervised(
+                    BaselineDeviation,
+                    &[Persistence, CommandAndControl, DefenseEvasion],
+                    &[RawEventKind::HostState],
+                    Endpoint(Fixed(Target)),
+                    "Fixed per host state table and kind of change.",
+                )
+            }
+        }
+        DetectionModel::EndpointTelemetryGap => {
+            const {
+                &semi_supervised(
+                    BaselineDeviation,
+                    &[DefenseEvasion],
+                    &[RawEventKind::Conn],
+                    Endpoint(Fixed(Target)),
+                    "Fixed.",
+                )
+            }
+        }
     }
 }
 
@@ -955,6 +1058,12 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::AgenticAttackIndicator => "agentic_attack_indicator",
         DetectionModel::ArpDhcpMismatch => "arp_dhcp_mismatch",
         DetectionModel::RogueDhcpServer => "rogue_dhcp_server",
+        DetectionModel::HostLogonBruteForce => "host_logon_brute_force",
+        DetectionModel::PasswordSpray => "password_spray",
+        DetectionModel::DefenderAlert => "defender_alert",
+        DetectionModel::Kerberoasting => "kerberoasting",
+        DetectionModel::HostStateChange => "host_state_change",
+        DetectionModel::EndpointTelemetryGap => "endpoint_telemetry_gap",
     }
 }
 
@@ -2028,19 +2137,25 @@ mod tests {
         &'static str,
     );
 
-    /// The endpoint subject kind exists for models to come; no model has it
-    /// yet.
     #[test]
-    fn no_model_is_about_an_endpoint() {
-        for model in ALL_MODELS {
-            assert!(
-                !matches!(
-                    properties(model).primary_subject,
+    fn endpoint_subject_models() {
+        let models: Vec<_> = ALL_MODELS
+            .into_iter()
+            .filter(|model| {
+                matches!(
+                    properties(*model).primary_subject,
                     PrimarySubjectKind::Endpoint(_)
-                ),
-                "{model:?}"
-            );
-        }
+                )
+            })
+            .collect();
+        assert_eq!(
+            models,
+            [
+                DetectionModel::HostLogonBruteForce,
+                DetectionModel::HostStateChange,
+                DetectionModel::EndpointTelemetryGap
+            ]
+        );
     }
 
     #[test]
@@ -2347,7 +2462,9 @@ mod tests {
          allowed_relayed_servers = []\n\
          allowed_servers_only = false\n";
         let empty = semi("").unwrap();
-        assert!(empty.ends_with(&format!("{arp}\n{rogue}")));
+        assert!(empty.contains(&format!(
+            "{arp}\n{rogue}\n[detection_models.host_logon_brute_force]\n"
+        )));
         for document in [arp, rogue] {
             let output = semi(document).unwrap();
             assert!(output.starts_with(document));
@@ -3305,6 +3422,107 @@ rdp_brute_force.enabled = false
     );
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn host_model_rows_and_completion() {
+        let rows: [Row; 6] = [
+            (
+                DetectionModel::HostLogonBruteForce,
+                "host_logon_brute_force",
+                DetectionFamily::BehaviorThreshold,
+                &[C::CredentialAccess],
+                &[R::WindowsEventLog, R::Journald],
+                PrimarySubjectKind::Endpoint(RoleSource::Fixed(ThreatRole::Target)),
+                "0.3, 0.5 or 0.7 as the failed logons to one endpoint from one remote address for one \
+                 account reach the threshold, 1.5 times it, or twice it; 0.9 when a logon succeeded \
+                 after the failures.",
+            ),
+            (
+                DetectionModel::PasswordSpray,
+                "password_spray",
+                DetectionFamily::BehaviorThreshold,
+                &[C::CredentialAccess],
+                &[R::WindowsEventLog, R::Journald],
+                PrimarySubjectKind::Host(RoleSource::Fixed(ThreatRole::Actor)),
+                "0.3, 0.5 or 0.7 as the distinct accounts one remote address failed to log on to \
+                 across the customer's endpoints reach the threshold, 1.5 times it, or twice it; 0.9 \
+                 when a logon succeeded after the spray.",
+            ),
+            (
+                DetectionModel::DefenderAlert,
+                "defender_alert",
+                DetectionFamily::KnownThreat,
+                &[C::Execution],
+                &[R::WindowsEventLog],
+                PrimarySubjectKind::RawEvent,
+                "Severity Microsoft Defender assigned to the threat.",
+            ),
+            (
+                DetectionModel::Kerberoasting,
+                "kerberoasting",
+                DetectionFamily::BehaviorThreshold,
+                &[C::CredentialAccess],
+                &[R::WindowsEventLog],
+                PrimarySubjectKind::Host(RoleSource::Fixed(ThreatRole::Actor)),
+                "0.3, 0.5 or 0.7 as the distinct services one account requested RC4-encrypted service \
+                 tickets for from one client address reach the threshold, 1.5 times it, or twice it.",
+            ),
+            (
+                DetectionModel::HostStateChange,
+                "host_state_change",
+                DetectionFamily::BaselineDeviation,
+                &[C::Persistence, C::CommandAndControl, C::DefenseEvasion],
+                &[R::HostState],
+                PrimarySubjectKind::Endpoint(RoleSource::Fixed(ThreatRole::Target)),
+                "Fixed per host state table and kind of change.",
+            ),
+            (
+                DetectionModel::EndpointTelemetryGap,
+                "endpoint_telemetry_gap",
+                DetectionFamily::BaselineDeviation,
+                &[C::DefenseEvasion],
+                &[R::Conn],
+                PrimarySubjectKind::Endpoint(RoleSource::Fixed(ThreatRole::Target)),
+                "Fixed.",
+            ),
+        ];
+        let empty = Document::parse(semi("").unwrap()).unwrap();
+        for (model, section, family, categories, kinds, subject, score) in rows {
+            assert_eq!(section_name(model), section);
+            assert_eq!(
+                properties(model),
+                &DetectionModelProperties {
+                    family,
+                    categories,
+                    learning_method: LearningMethod::SemiSupervised,
+                    raw_event_kinds: kinds,
+                    primary_subject: subject,
+                    score_meaning: score,
+                    requires_device_account_identification: false,
+                    operator_values: ENABLED_TRUE,
+                }
+            );
+            assert_eq!(
+                empty["detection_models"][section]["enabled"].as_bool(),
+                Some(true)
+            );
+            let disabled = format!("[detection_models.{section}]\nenabled = false\n");
+            let completed = Document::parse(semi(&disabled).unwrap()).unwrap();
+            assert_eq!(
+                completed["detection_models"][section]["enabled"].as_bool(),
+                Some(false)
+            );
+            let unknown = format!("[detection_models.{section}]\nthreshold = 1\n");
+            assert_eq!(
+                semi(&unknown),
+                Err(DetectionModelsSectionError::UnknownKey {
+                    section: section.to_owned(),
+                    key: "threshold".to_owned(),
+                })
+            );
+        }
+    }
+
+    #[test]
     fn signature_rows() {
         assert_eq!(ALL_MODELS.get(23), Some(&DetectionModel::SigmaSignature));
         let rows: [SignatureRow; 4] = [
@@ -3329,7 +3547,38 @@ rdp_brute_force.enabled = false
                 DetectionModel::SigmaSignature,
                 "sigma_signature",
                 DetectionFamily::KnownThreat,
-                &[R::Http, R::Dns, R::Tls, R::Conn],
+                &[
+                    R::Http,
+                    R::Dns,
+                    R::Tls,
+                    R::Conn,
+                    R::ProcessCreate,
+                    R::FileCreateTime,
+                    R::NetworkConnect,
+                    R::SysmonServiceStateChange,
+                    R::ProcessTerminate,
+                    R::DriverLoad,
+                    R::ImageLoad,
+                    R::CreateRemoteThread,
+                    R::RawAccessRead,
+                    R::ProcessAccess,
+                    R::FileCreate,
+                    R::RegistryObjectAddDel,
+                    R::RegistryValueSet,
+                    R::RegistryKeyRename,
+                    R::FileCreateStreamHash,
+                    R::SysmonConfigChange,
+                    R::PipeEvent,
+                    R::DnsQuery,
+                    R::FileDelete,
+                    R::ProcessTamper,
+                    R::FileDeleteDetected,
+                    R::SysmonError,
+                    R::WindowsEventLog,
+                    R::Journald,
+                    R::Auditd,
+                    R::Amsi,
+                ],
                 true,
             ),
             (
@@ -3648,7 +3897,7 @@ rdp_brute_force.enabled = false
                 DetectionModel::WindowOutlier,
             ]
         );
-        assert_eq!(semi_models().count(), 26);
+        assert_eq!(semi_models().count(), 32);
     }
 
     #[test]
@@ -3658,7 +3907,7 @@ rdp_brute_force.enabled = false
             .lines()
             .filter(|line| line.starts_with('['))
             .collect();
-        assert_eq!(headers.len(), 26);
+        assert_eq!(headers.len(), 32);
         assert!(!output.contains("label_db_match"));
         assert!(!output.contains("far_outlier"));
         let output = semi("detection_models = {}").unwrap();
