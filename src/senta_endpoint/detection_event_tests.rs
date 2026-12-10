@@ -19,8 +19,8 @@ use crate::{
     event::{
         EventFilter,
         fixture::{
-            ENDPOINT_ID, FakeCountryLookup, endpoint_event, endpoint_sensor, ip, setup_store,
-            setup_store_with_lookup, stamp,
+            ENDPOINT_ID, FakeCountryLookup, endpoint_event, endpoint_sensor, host, ip, setup_store,
+            setup_store_with_lookup, stamp, subject_event,
         },
     },
     tables::{DETECTION_EVENT_ARRIVAL, LAST_DETECTION_EVENT_ARRIVAL, META},
@@ -32,6 +32,9 @@ const A: &str = "10.0.0.1";
 const B: &str = "10.0.0.2";
 /// A read size and scan cap no test reaches.
 const NO_CAP: usize = 1_000;
+
+/// Both kinds of event about an endpoint.
+const EVENTS: [fn(&str) -> DetectionEvent; 2] = [event, host_event];
 
 /// The two stores of an endpoint detection event.
 #[derive(Clone, Copy, Debug)]
@@ -181,6 +184,13 @@ fn event(addr: &str) -> DetectionEvent {
     endpoint_event(&[addr], None, Vec::new())
 }
 
+/// A host subject event whose evidence came from [`ENDPOINT_ID`].
+fn host_event(addr: &str) -> DetectionEvent {
+    let mut event = subject_event(host(addr), Vec::new());
+    event.sensor = Some(endpoint_sensor());
+    event
+}
+
 /// A store with a node of [`CUSTOMER`] and the endpoint of [`CUSTOMER`],
 /// with the node's ID.
 struct Fixture {
@@ -280,89 +290,95 @@ fn hook_once(store: &Store, action: impl Fn(&Store) + Send + Sync + 'static) -> 
 
 #[test]
 fn refusals_write_nothing() {
-    for way in WAYS {
-        let f = setup();
-        let store = &*f.store;
-        let other_node = insert_node(store, "other-node", Some(OTHER_CUSTOMER));
-        let bare_node = insert_node(store, "bare-node", None);
-        // A record stored before, so that the last arrival time is set.
-        let before = store.events().put(&event(B), &stamp_of(f.node)).unwrap();
-        let last = last_arrival(store);
-        assert!(last.is_some());
-        let unchanged = |store: &Store| assert_unchanged(store, &[before], last.as_deref());
+    for event in EVENTS {
+        for way in WAYS {
+            let f = setup();
+            let store = &*f.store;
+            let other_node = insert_node(store, "other-node", Some(OTHER_CUSTOMER));
+            let bare_node = insert_node(store, "bare-node", None);
+            // A record stored before, so that the last arrival time is set.
+            let before = store.events().put(&event(B), &stamp_of(f.node)).unwrap();
+            let last = last_arrival(store);
+            assert!(last.is_some());
+            let unchanged = |store: &Store| assert_unchanged(store, &[before], last.as_deref());
 
-        let unknown = Uuid::from_u128(99);
-        match put(store, way, &event(A), &stamp_of(f.node), unknown) {
-            Err(EndpointDetectionEventError::UnknownEndpoint { endpoint_id }) => {
-                assert_eq!(endpoint_id, unknown);
-            }
-            other => panic!("{way:?}: expected an unknown endpoint, got {other:?}"),
-        }
-        unchanged(store);
-
-        for (node, engine) in [
-            (other_node, Some(OTHER_CUSTOMER)),
-            (bare_node, None),
-            (u32::MAX, None),
-        ] {
-            match put(store, way, &event(A), &stamp_of(node), ENDPOINT_ID) {
-                Err(EndpointDetectionEventError::EndpointOfAnotherCustomer {
-                    endpoint_id,
-                    endpoint_customer,
-                    engine_customer,
-                }) => {
-                    assert_eq!(endpoint_id, ENDPOINT_ID);
-                    assert_eq!(endpoint_customer, CUSTOMER);
-                    assert_eq!(engine_customer, engine, "{way:?}, node {node}");
+            let unknown = Uuid::from_u128(99);
+            match put(store, way, &event(A), &stamp_of(f.node), unknown) {
+                Err(EndpointDetectionEventError::UnknownEndpoint { endpoint_id }) => {
+                    assert_eq!(endpoint_id, unknown);
                 }
-                other => panic!("{way:?}: expected another customer, got {other:?}"),
+                other => panic!("{way:?}: expected an unknown endpoint, got {other:?}"),
             }
             unchanged(store);
+
+            for (node, engine) in [
+                (other_node, Some(OTHER_CUSTOMER)),
+                (bare_node, None),
+                (u32::MAX, None),
+            ] {
+                match put(store, way, &event(A), &stamp_of(node), ENDPOINT_ID) {
+                    Err(EndpointDetectionEventError::EndpointOfAnotherCustomer {
+                        endpoint_id,
+                        endpoint_customer,
+                        engine_customer,
+                    }) => {
+                        assert_eq!(endpoint_id, ENDPOINT_ID);
+                        assert_eq!(endpoint_customer, CUSTOMER);
+                        assert_eq!(engine_customer, engine, "{way:?}, node {node}");
+                    }
+                    other => panic!("{way:?}: expected another customer, got {other:?}"),
+                }
+                unchanged(store);
+            }
         }
     }
 }
 
 #[test]
 fn a_customer_with_a_deletion_job_is_refused() {
-    for way in WAYS {
-        for status in [
-            CustomerDataDeletionStatus::InProgress,
-            CustomerDataDeletionStatus::Succeeded,
-        ] {
-            let f = setup();
-            let store = &*f.store;
-            let before = store.events().put(&event(B), &stamp_of(f.node)).unwrap();
-            let last = last_arrival(store);
-            let job = create_job(store, CUSTOMER, status);
-            assert_eq!(
-                job.is_unfinished(),
-                status == CustomerDataDeletionStatus::InProgress
-            );
-            match put(store, way, &event(A), &stamp_of(f.node), ENDPOINT_ID) {
-                Err(EndpointDetectionEventError::EndpointCustomerDeleted {
-                    endpoint_id,
-                    customer_id,
-                }) => {
-                    assert_eq!(endpoint_id, ENDPOINT_ID);
-                    assert_eq!(customer_id, CUSTOMER);
+    for event in EVENTS {
+        for way in WAYS {
+            for status in [
+                CustomerDataDeletionStatus::InProgress,
+                CustomerDataDeletionStatus::Succeeded,
+            ] {
+                let f = setup();
+                let store = &*f.store;
+                let before = store.events().put(&event(B), &stamp_of(f.node)).unwrap();
+                let last = last_arrival(store);
+                let job = create_job(store, CUSTOMER, status);
+                assert_eq!(
+                    job.is_unfinished(),
+                    status == CustomerDataDeletionStatus::InProgress
+                );
+                match put(store, way, &event(A), &stamp_of(f.node), ENDPOINT_ID) {
+                    Err(EndpointDetectionEventError::EndpointCustomerDeleted {
+                        endpoint_id,
+                        customer_id,
+                    }) => {
+                        assert_eq!(endpoint_id, ENDPOINT_ID);
+                        assert_eq!(customer_id, CUSTOMER);
+                    }
+                    other => panic!("{way:?}, {status:?}: expected a deletion, got {other:?}"),
                 }
-                other => panic!("{way:?}, {status:?}: expected a deletion, got {other:?}"),
+                assert_unchanged(store, &[before], last.as_deref());
             }
-            assert_unchanged(store, &[before], last.as_deref());
         }
     }
 }
 
 #[test]
 fn a_refusal_on_an_empty_database_writes_no_last_arrival_time() {
-    for way in WAYS {
-        let (_permit, store) = setup_store();
-        let node = insert_node(&store, "node", Some(CUSTOMER));
-        assert!(matches!(
-            put(&store, way, &event(A), &stamp_of(node), ENDPOINT_ID),
-            Err(EndpointDetectionEventError::UnknownEndpoint { .. })
-        ));
-        assert_unchanged(&store, &[], None);
+    for event in EVENTS {
+        for way in WAYS {
+            let (_permit, store) = setup_store();
+            let node = insert_node(&store, "node", Some(CUSTOMER));
+            assert!(matches!(
+                put(&store, way, &event(A), &stamp_of(node), ENDPOINT_ID),
+                Err(EndpointDetectionEventError::UnknownEndpoint { .. })
+            ));
+            assert_unchanged(&store, &[], None);
+        }
     }
 }
 
@@ -382,57 +398,84 @@ fn a_suspended_endpoint_is_accepted() {
 /// `put_unless_stored` write for the same event.
 #[test]
 fn stores_what_put_stores() {
-    let lookup = FakeCountryLookup {
-        codes: HashMap::from([(ip(A), *b"KR")]),
-    };
-    let (_permit, store) = setup_store_with_lookup(lookup);
-    let node = insert_node(&store, "node", Some(CUSTOMER));
-    insert_endpoint(&store, CUSTOMER, "active");
-    let event = event(A);
-    let stamp = stamp_of(node);
-    let sensors = [endpoint_sensor()];
+    for event in EVENTS {
+        let lookup = FakeCountryLookup {
+            codes: HashMap::from([(ip(A), *b"KR")]),
+        };
+        let (_permit, store) = setup_store_with_lookup(lookup);
+        let node = insert_node(&store, "node", Some(CUSTOMER));
+        insert_endpoint(&store, CUSTOMER, "active");
+        let event = event(A);
+        let stamp = stamp_of(node);
+        let sensors = [endpoint_sensor()];
 
-    let mut written = Vec::new();
-    for way in WAYS {
-        let key = stored_key(put(&store, way, &event, &stamp, ENDPOINT_ID).unwrap());
+        let mut written = Vec::new();
+        for way in WAYS {
+            let key = stored_key(put(&store, way, &event, &stamp, ENDPOINT_ID).unwrap());
+            written.push((key, raw_record(&store, key)));
+            assert_eq!(record_keys(&store), [key]);
+            assert_eq!(index_keys(&store), [key]);
+            let db = store.states.db();
+            let (arrival_key, _) = db
+                .iterator_cf(
+                    db.cf_handle(DETECTION_EVENT_ARRIVAL).unwrap(),
+                    rocksdb::IteratorMode::Start,
+                )
+                .next()
+                .unwrap()
+                .unwrap();
+            let arrival = crate::ArrivalKey::try_from(&*arrival_key)
+                .unwrap()
+                .arrival();
+            assert_eq!(last_arrival(&store).unwrap(), arrival.to_be_bytes());
+            store.events().remove_by_sensors(&sensors).unwrap();
+        }
+        let key = store.events().put(&event, &stamp).unwrap();
         written.push((key, raw_record(&store, key)));
         store.events().remove_by_sensors(&sensors).unwrap();
-    }
-    let key = store.events().put(&event, &stamp).unwrap();
-    written.push((key, raw_record(&store, key)));
-    store.events().remove_by_sensors(&sensors).unwrap();
-    let key = stored_key(store.events().put_unless_stored(&event, &stamp).unwrap());
-    written.push((key, raw_record(&store, key)));
+        let key = stored_key(store.events().put_unless_stored(&event, &stamp).unwrap());
+        written.push((key, raw_record(&store, key)));
 
-    assert!(written.windows(2).all(|pair| pair[0] == pair[1]));
-    let (key, _) = &written[0];
-    let record = store.events().iter_forward().next().unwrap().unwrap();
-    assert_eq!(record.0, *key);
-    assert_eq!(record.1.event(), &event);
-    assert_eq!(record.1.stamp(), &stamp);
-    assert_eq!(
-        record.1.country_codes().collect::<Vec<_>>(),
-        [(ip(A), *b"KR")]
-    );
+        assert!(written.windows(2).all(|pair| pair[0] == pair[1]));
+        let (key, _) = &written[0];
+        let record = store.events().iter_forward().next().unwrap().unwrap();
+        assert_eq!(record.0, *key);
+        assert_eq!(record.1.event(), &event);
+        assert_eq!(record.1.stamp(), &stamp);
+        assert_eq!(
+            record.1.country_codes().collect::<Vec<_>>(),
+            [(ip(A), *b"KR")]
+        );
+    }
 }
 
 #[test]
 fn the_unless_stored_store_stores_an_event_once() {
-    let f = setup();
-    let store = &*f.store;
-    let key = stored_key(
-        store
-            .put_endpoint_detection_event_unless_stored(&event(A), &stamp_of(f.node), ENDPOINT_ID)
-            .unwrap(),
-    );
-    let last = last_arrival(store);
-    assert_eq!(
-        store
-            .put_endpoint_detection_event_unless_stored(&event(A), &stamp_of(f.node), ENDPOINT_ID)
-            .unwrap(),
-        PutOutcome::AlreadyStored
-    );
-    assert_unchanged(store, &[key], last.as_deref());
+    for event in EVENTS {
+        let f = setup();
+        let store = &*f.store;
+        let key = stored_key(
+            store
+                .put_endpoint_detection_event_unless_stored(
+                    &event(A),
+                    &stamp_of(f.node),
+                    ENDPOINT_ID,
+                )
+                .unwrap(),
+        );
+        let last = last_arrival(store);
+        assert_eq!(
+            store
+                .put_endpoint_detection_event_unless_stored(
+                    &event(A),
+                    &stamp_of(f.node),
+                    ENDPOINT_ID
+                )
+                .unwrap(),
+            PutOutcome::AlreadyStored
+        );
+        assert_unchanged(store, &[key], last.as_deref());
+    }
 }
 
 #[test]
@@ -488,21 +531,25 @@ fn stored_events_are_read_in_arrival_order() {
 /// store retry and be refused.
 #[test]
 fn a_deletion_job_created_before_the_commit_refuses_the_store() {
-    for way in WAYS {
-        let f = setup();
-        let store = &*f.store;
-        let commits = hook_once(store, |store| {
-            create_job(store, CUSTOMER, CustomerDataDeletionStatus::InProgress);
-        });
-        match put(store, way, &event(A), &stamp_of(f.node), ENDPOINT_ID) {
-            Err(EndpointDetectionEventError::EndpointCustomerDeleted { customer_id, .. }) => {
-                assert_eq!(customer_id, CUSTOMER);
+    for event in EVENTS {
+        for way in WAYS {
+            let f = setup();
+            let store = &*f.store;
+            let commits = hook_once(store, |store| {
+                create_job(store, CUSTOMER, CustomerDataDeletionStatus::InProgress);
+            });
+            match put(store, way, &event(A), &stamp_of(f.node), ENDPOINT_ID) {
+                Err(EndpointDetectionEventError::EndpointCustomerDeleted {
+                    customer_id, ..
+                }) => {
+                    assert_eq!(customer_id, CUSTOMER);
+                }
+                other => panic!("{way:?}: expected a deletion, got {other:?}"),
             }
-            other => panic!("{way:?}: expected a deletion, got {other:?}"),
+            assert_eq!(commits.load(Ordering::SeqCst), 1);
+            assert_unchanged(store, &[], None);
+            store.set_senta_endpoint_hook(None);
         }
-        assert_eq!(commits.load(Ordering::SeqCst), 1);
-        assert_unchanged(store, &[], None);
-        store.set_senta_endpoint_hook(None);
     }
 }
 
@@ -510,26 +557,28 @@ fn a_deletion_job_created_before_the_commit_refuses_the_store() {
 /// deletion's removal of the job's endpoints.
 #[test]
 fn an_event_stored_before_the_deletion_job_is_removed_by_the_deletion() {
-    for way in WAYS {
-        let f = setup();
-        let store = &*f.store;
-        insert_customer(store, CUSTOMER);
-        let commits = hook_once(store, |_| {});
-        stored_key(put(store, way, &event(A), &stamp_of(f.node), ENDPOINT_ID).unwrap());
-        assert_eq!(commits.load(Ordering::SeqCst), 1);
-        let job = create_job(store, CUSTOMER, CustomerDataDeletionStatus::InProgress);
-        assert_eq!(job.endpoint_ids, [ENDPOINT_ID]);
+    for event in EVENTS {
+        for way in WAYS {
+            let f = setup();
+            let store = &*f.store;
+            insert_customer(store, CUSTOMER);
+            let commits = hook_once(store, |_| {});
+            stored_key(put(store, way, &event(A), &stamp_of(f.node), ENDPOINT_ID).unwrap());
+            assert_eq!(commits.load(Ordering::SeqCst), 1);
+            let job = create_job(store, CUSTOMER, CustomerDataDeletionStatus::InProgress);
+            assert_eq!(job.endpoint_ids, [ENDPOINT_ID]);
 
-        let sensors: Vec<String> = job.endpoint_ids.iter().map(Uuid::to_string).collect();
-        store.events().remove_by_sensors(&sensors).unwrap();
-        assert_eq!(record_keys(store), [] as [i128; 0]);
-        assert_eq!(index_keys(store), [] as [i128; 0]);
-        assert!(matches!(
-            put(store, way, &event(B), &stamp_of(f.node), ENDPOINT_ID),
-            Err(EndpointDetectionEventError::EndpointCustomerDeleted { .. })
-        ));
-        assert_eq!(record_keys(store), [] as [i128; 0]);
-        store.set_senta_endpoint_hook(None);
+            let sensors: Vec<String> = job.endpoint_ids.iter().map(Uuid::to_string).collect();
+            store.events().remove_by_sensors(&sensors).unwrap();
+            assert_eq!(record_keys(store), [] as [i128; 0]);
+            assert_eq!(index_keys(store), [] as [i128; 0]);
+            assert!(matches!(
+                put(store, way, &event(B), &stamp_of(f.node), ENDPOINT_ID),
+                Err(EndpointDetectionEventError::EndpointCustomerDeleted { .. })
+            ));
+            assert_eq!(record_keys(store), [] as [i128; 0]);
+            store.set_senta_endpoint_hook(None);
+        }
     }
 }
 

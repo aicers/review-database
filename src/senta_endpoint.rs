@@ -3,6 +3,10 @@
 //! endpoint, which check the endpoint, the engine's customer and the
 //! customer's data deletion job in the same transaction.
 //!
+//! An event about an endpoint is either an `Endpoint` subject event or a
+//! `Host` subject event whose `sensor` is a registered endpoint id. In both
+//! cases, `endpoint_id` is the endpoint whose id is the event's `sensor`.
+//!
 //! # Transactions
 //!
 //! Every method here is one optimistic transaction, restarted from the
@@ -867,8 +871,10 @@ impl Store {
     /// Stores a detection event about an endpoint, as [`EventDb::put`] stores
     /// it, and returns the record's key.
     ///
-    /// `endpoint_id` is the endpoint the event is about, whose `Display` form
-    /// is the event's `sensor`. The event is stored only if the endpoint has
+    /// An event about an endpoint is either an `Endpoint` subject event or a
+    /// `Host` subject event whose `sensor` is a registered endpoint id. In both
+    /// cases, `endpoint_id` is the endpoint whose id, in `Display` form, is the
+    /// event's `sensor`. The event is stored only if the endpoint has
     /// a row, whatever its standing; its customer is the current customer of
     /// the engine's node, which is the customer of the applied profile of
     /// node `stamp.engine_instance.node_id`; and that customer has no data
@@ -931,6 +937,11 @@ impl Store {
 
     /// Stores a detection event about an endpoint unless the same event is
     /// already stored, as [`EventDb::put_unless_stored`] stores it.
+    ///
+    /// An event about an endpoint is either an `Endpoint` subject event or a
+    /// `Host` subject event whose `sensor` is a registered endpoint id. In both
+    /// cases, `endpoint_id` is the endpoint whose id, in `Display` form, is the
+    /// event's `sensor`.
     ///
     /// The event is stored, or refused, as
     /// [`Store::put_endpoint_detection_event`] tells, in one optimistic

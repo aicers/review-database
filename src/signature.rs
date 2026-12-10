@@ -1445,7 +1445,7 @@ impl Store {
     ///
     /// The report is stored whole, its loaded rule sets and indicator lists
     /// with their load errors included. Counts of one key from different
-    /// engine instances and originator addresses add into one sum; a rule
+    /// engine instances and origins add into one sum; a rule
     /// and an indicator, or two indicators of one list that differ only in
     /// kind, never share one.
     ///
