@@ -5,6 +5,12 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.85.1](https://github.com/aicers/review-database/compare/0.85.0...0.85.1) - 2026-12-11
+
+### Fixed
+
+- record Giganto 0.40.1 in the CSV column snapshot ([#1248](https://github.com/aicers/review-database/pull/1248))
+
 ## [0.85.0](https://github.com/aicers/review-database/compare/0.84.0...0.85.0) - 2026-12-10
 
 ### Added
