@@ -1,6 +1,6 @@
 {
-  "giganto": "0.39.0",
-  "gigantoClient": "0.33.0",
+  "giganto": "0.40.1",
+  "gigantoClient": "0.37.0",
   "kinds": {
     "http": [
       "time",
