@@ -723,8 +723,8 @@ mod tests {
         "utf8",
     ];
 
-    /// The `http` columns after `state` in Giganto 0.39.0 (giganto-client
-    /// 0.33.0), which `http_url` v1 does not read.
+    /// The `http` columns after `state` in Giganto 0.40.1 (giganto-client
+    /// 0.37.0), which `http_url` v1 does not read.
     const HTTP_REQUEST_HEADER_COLUMNS: [&str; 6] = [
         "request_header_names",
         "accept",
@@ -1225,8 +1225,8 @@ mod tests {
         let mut keys_sorted = keys.clone();
         keys_sorted.sort_unstable();
         assert_eq!(keys_sorted, expected_keys);
-        assert_eq!(snapshot["giganto"], "0.39.0");
-        assert_eq!(snapshot["gigantoClient"], "0.33.0");
+        assert_eq!(snapshot["giganto"], "0.40.1");
+        assert_eq!(snapshot["gigantoClient"], "0.37.0");
         let kinds: BTreeMap<String, Vec<String>> =
             serde_json::from_value(snapshot["kinds"].clone()).unwrap();
         assert_eq!(kinds.keys().collect::<Vec<_>>(), ["http", "process_create"]);
@@ -1243,7 +1243,7 @@ mod tests {
                 .get(*kind)
                 .unwrap_or_else(|| panic!("the snapshot has no {kind}"));
             // `http_url` v1 reads the columns before the request header
-            // columns Giganto 0.39.0 appends to `http`.
+            // columns Giganto appends to `http` since 0.39.0.
             let trailing: &[&str] = if t.raw_event_kind == RawEventKind::Http {
                 &HTTP_REQUEST_HEADER_COLUMNS
             } else {
