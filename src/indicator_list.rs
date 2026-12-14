@@ -35,7 +35,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
 use jiff::Timestamp;
-use review_protocol::types::DetectionModel;
+use review_protocol::types::{DetectionModel, SignatureSource};
 use rocksdb::{ColumnFamily, Direction, IteratorMode, OptimisticTransactionDB};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -308,6 +308,18 @@ pub enum IndicatorListError {
     /// The received address carries credentials.
     #[error("the received address of an indicator list version carries credentials")]
     CredentialsInAddress,
+}
+
+/// The result of a change made by
+/// [`Store::set_signature_source_enabled_with_indicator_list`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignatureSourceListChange<T> {
+    /// What the change's editor closure returned.
+    pub value: T,
+    /// The new signature push revision.
+    pub signature_push_revision: u64,
+    /// The new indicator push revision.
+    pub indicator_push_revision: u64,
 }
 
 /// The stored row of a list.
@@ -1011,6 +1023,82 @@ impl Store {
             let revision = editor.finish()?;
             Ok((value, revision))
         })
+    }
+
+    /// Turns a signature source on or off and changes an indicator list
+    /// coupled to it, raising both the signature and the indicator push
+    /// revisions, all in one transaction.
+    ///
+    /// The source's flag alone decides whether anything changes: if it
+    /// already is `enabled`, `edit` is not run, nothing changes, no
+    /// revision is raised, and `None` is returned. Otherwise the flag is
+    /// set, the signature push revision is raised, which runs the
+    /// configured [`SignatureSnapshotValidator`], `edit` changes the list
+    /// as it would through [`Store::update_indicator_list`], and the
+    /// indicator push revision is raised exactly once, whether or not
+    /// `edit` asked for it. The source's versions are left as they are.
+    ///
+    /// Returns what `edit` returned with both new push revisions. `edit`
+    /// runs again when the commit conflicts with a concurrent change, so
+    /// it must have no side effects beyond the editor.
+    ///
+    /// [`SignatureSnapshotValidator`]: crate::SignatureSnapshotValidator
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and changes neither the flag, the list nor either
+    /// revision, if `edit` returns one, the database operation fails, a
+    /// revision would overflow, or the validator rejects the proposal, in
+    /// which case the error contains a
+    /// [`SignatureSnapshotRejection`](crate::SignatureSnapshotRejection).
+    /// Returns an [`IndicatorListError`] inside the error, and changes
+    /// nothing, for every refusal [`Store::update_indicator_list`] makes,
+    /// including when no list has the id.
+    pub fn set_signature_source_enabled_with_indicator_list<T>(
+        &self,
+        source: SignatureSource,
+        enabled: bool,
+        list_id: &str,
+        mut edit: impl FnMut(&mut IndicatorListEditor<'_, '_>) -> Result<T>,
+    ) -> Result<Option<SignatureSourceListChange<T>>> {
+        let f = self.indicator_families();
+        f.run(
+            "change a signature source's enabled flag and its indicator list",
+            |txn| {
+                if !self.set_signature_source_enabled_in(txn, source, enabled)? {
+                    return Ok(None);
+                }
+                #[cfg(test)]
+                tests::fail_at(tests::CoupledStep::Flag)?;
+                let signature_push_revision = self.raise_signature_push_revision_in(txn)?;
+                #[cfg(test)]
+                tests::fail_at(tests::CoupledStep::SignatureRevision)?;
+                let row = f.list_for_update(txn, list_id)?.ok_or_else(|| {
+                    IndicatorListError::UnknownList {
+                        list_id: list_id.to_owned(),
+                    }
+                })?;
+                let mut editor = IndicatorListEditor {
+                    f: &f,
+                    txn,
+                    row,
+                    raise: false,
+                };
+                let value = edit(&mut editor)?;
+                // Raised here rather than by `finish`, so it rises exactly
+                // once whether or not `edit` asked for it.
+                editor.raise = false;
+                editor.finish()?;
+                let indicator_push_revision = f.raise_revision(txn)?;
+                #[cfg(test)]
+                tests::fail_at(tests::CoupledStep::IndicatorRevision)?;
+                Ok(Some(SignatureSourceListChange {
+                    value,
+                    signature_push_revision,
+                    indicator_push_revision,
+                }))
+            },
+        )
     }
 
     /// Removes an indicator list with every version, original, bundle and
