@@ -5,6 +5,12 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.85.2](https://github.com/aicers/review-database/compare/0.85.1...0.85.2) - 2026-12-14
+
+### Added
+
+- set a signature source's flag and its indicator list in one transaction ([#1252](https://github.com/aicers/review-database/pull/1252))
+
 ## [0.85.1](https://github.com/aicers/review-database/compare/0.85.0...0.85.1) - 2026-12-11
 
 ### Fixed
