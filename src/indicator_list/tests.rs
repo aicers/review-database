@@ -17,6 +17,34 @@ use crate::{
     test::{DbGuard, acquire_db_permit},
 };
 
+thread_local! {
+    /// The step of [`Store::set_signature_source_enabled_with_indicator_list`]
+    /// after which it fails on this thread, if any.
+    static FAIL_AFTER: std::cell::Cell<Option<CoupledStep>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A step of [`Store::set_signature_source_enabled_with_indicator_list`]
+/// after which a test can make it fail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CoupledStep {
+    /// The source's flag is written.
+    Flag,
+    /// The signature push revision is raised.
+    SignatureRevision,
+    /// The list is written and the indicator push revision raised: the
+    /// last step before the commit.
+    IndicatorRevision,
+}
+
+/// Fails if this thread's test asked to fail after `step`.
+pub(super) fn fail_at(step: CoupledStep) -> Result<()> {
+    if FAIL_AFTER.get() == Some(step) {
+        anyhow::bail!("injected failure after {step:?}");
+    }
+    Ok(())
+}
+
 const FEED: DetectionModel = DetectionModel::ThreatFeedMatch;
 const AGENTIC: DetectionModel = DetectionModel::AgenticAttackIndicator;
 
@@ -1495,4 +1523,370 @@ fn a_backup_restores_the_indicator_records_and_shared_status() {
     let store = backup_store(db_dir.path(), backup_dir.path());
     assert_eq!(readable(&store.read().unwrap(), &hog), expected);
     assert_consistent(&store.read().unwrap(), "feed");
+}
+
+const AGENTIC_SOURCE: SignatureSource = SignatureSource::AgenticAttackDetections;
+
+/// The rows of the indicator families and of the signature source and push
+/// revision families, by family name.
+fn coupled_snapshot(store: &Store) -> Snapshot {
+    let mut rows = snapshot(store);
+    let db = store.states.db();
+    for name in [tables::SIGNATURE_SOURCES, tables::SIGNATURE_PUSH_REVISION] {
+        let cf = db.cf_handle(name).unwrap();
+        let family = db
+            .iterator_cf(cf, IteratorMode::Start)
+            .map(|entry| {
+                let (k, v) = entry.unwrap();
+                (k.to_vec(), v.to_vec())
+            })
+            .collect();
+        rows.insert(name, family);
+    }
+    rows
+}
+
+/// Stores an `Off` list of the agentic model with an applied version.
+fn insert_agentic_list(store: &Store) -> u64 {
+    store
+        .insert_indicator_list(&NewIndicatorList {
+            model: AGENTIC,
+            state: IndicatorListState::Off,
+            prefilled: true,
+            ..new_list("agentic", LINE_DEFINITION)
+        })
+        .unwrap();
+    let applied = pend(store, "agentic", 1, 1);
+    apply(store, "agentic", applied);
+    applied
+}
+
+/// Writes `value` as the push revision of the family `name`.
+fn put_revision(store: &Store, name: &str, value: u64) {
+    let db = store.states.db();
+    db.put_cf(
+        db.cf_handle(name).unwrap(),
+        b"revision",
+        value.to_be_bytes(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_coupled_change_sets_the_flag_the_list_and_both_revisions() {
+    let mut t = setup_store();
+    let proposals = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&proposals);
+    t.store
+        .as_mut()
+        .unwrap()
+        .set_signature_snapshot_validator(Some(Box::new(move |_, after| {
+            captured.lock().unwrap().push(after.revision);
+            Ok(())
+        })));
+    let store = t.store();
+    let applied = insert_agentic_list(store);
+    let indicator_revision = store.indicator_push_revision().unwrap();
+    let signature_revision = store.signature_push_revision().unwrap();
+
+    // The editor does not ask for a raise; the indicator revision rises
+    // once all the same.
+    let change = store
+        .set_signature_source_enabled_with_indicator_list(AGENTIC_SOURCE, true, "agentic", |e| {
+            e.list_mut().state = IndicatorListState::On;
+            Ok(e.list().fields.applied_version)
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        change,
+        SignatureSourceListChange {
+            value: Some(applied),
+            signature_push_revision: signature_revision + 1,
+            indicator_push_revision: indicator_revision + 1,
+        }
+    );
+    assert!(store.signature_source(AGENTIC_SOURCE).unwrap().enabled);
+    assert_eq!(
+        list_of(store, "agentic").fields.state,
+        IndicatorListState::On
+    );
+    assert_eq!(
+        store.signature_push_revision().unwrap(),
+        signature_revision + 1
+    );
+    assert_eq!(
+        store.indicator_push_revision().unwrap(),
+        indicator_revision + 1
+    );
+    assert_eq!(*proposals.lock().unwrap(), vec![signature_revision + 1]);
+
+    // The editor asks for a raise; the indicator revision still rises once.
+    let change = store
+        .set_signature_source_enabled_with_indicator_list(AGENTIC_SOURCE, false, "agentic", |e| {
+            e.list_mut().state = IndicatorListState::Off;
+            e.raise_push_revision();
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        change,
+        SignatureSourceListChange {
+            value: (),
+            signature_push_revision: signature_revision + 2,
+            indicator_push_revision: indicator_revision + 2,
+        }
+    );
+    assert!(!store.signature_source(AGENTIC_SOURCE).unwrap().enabled);
+    assert_eq!(
+        list_of(store, "agentic").fields.state,
+        IndicatorListState::Off
+    );
+    assert_eq!(
+        store.indicator_push_revision().unwrap(),
+        indicator_revision + 2
+    );
+    assert_eq!(
+        *proposals.lock().unwrap(),
+        vec![signature_revision + 1, signature_revision + 2]
+    );
+    assert_eq!(
+        state_of(store, applied),
+        Some(IndicatorVersionState::Applied)
+    );
+    assert_consistent(store, "agentic");
+}
+
+#[test]
+fn a_coupled_change_to_the_flag_already_held_changes_nothing() {
+    let t = setup_store();
+    let store = t.store();
+    insert_agentic_list(store);
+    let mut runs = 0;
+
+    for enabled in [false, true] {
+        if enabled {
+            store
+                .set_signature_source_enabled_with_indicator_list(
+                    AGENTIC_SOURCE,
+                    true,
+                    "agentic",
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+        }
+        let before = coupled_snapshot(store);
+        // The flag alone decides: the closure would change the list, and
+        // an unknown list would be refused, yet neither happens.
+        for list_id in ["agentic", "missing"] {
+            let change = store
+                .set_signature_source_enabled_with_indicator_list(
+                    AGENTIC_SOURCE,
+                    enabled,
+                    list_id,
+                    |e| {
+                        runs += 1;
+                        e.list_mut().state = IndicatorListState::PendingApproval;
+                        e.raise_push_revision();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(change, None, "{enabled} {list_id}");
+            assert_eq!(coupled_snapshot(store), before, "{enabled} {list_id}");
+        }
+    }
+    assert_eq!(runs, 0);
+}
+
+// Each failure is checked against one shared starting state, which reads
+// best as one sequence.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn a_failure_at_any_coupled_step_changes_nothing() {
+    let mut t = setup_store();
+    let reject = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rejecting = Arc::clone(&reject);
+    t.store
+        .as_mut()
+        .unwrap()
+        .set_signature_snapshot_validator(Some(Box::new(move |_, _| {
+            if rejecting.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("over budget");
+            }
+            Ok(())
+        })));
+    let store = t.store();
+    insert_agentic_list(store);
+    // Another source's change gives each family a row to compare.
+    store
+        .set_signature_source_enabled(SignatureSource::EtOpen, true)
+        .unwrap();
+    let before = coupled_snapshot(store);
+    let source = store.signature_source(AGENTIC_SOURCE).unwrap();
+    let list = list_of(store, "agentic");
+    let signature_revision = store.signature_push_revision().unwrap();
+    let indicator_revision = store.indicator_push_revision().unwrap();
+    let assert_unchanged = |error: &anyhow::Error, what: &str| {
+        assert_eq!(coupled_snapshot(store), before, "{what}: {error:#}");
+        assert_eq!(store.signature_source(AGENTIC_SOURCE).unwrap(), source);
+        assert_eq!(list_of(store, "agentic"), list);
+        assert_eq!(store.signature_push_revision().unwrap(), signature_revision);
+        assert_eq!(store.indicator_push_revision().unwrap(), indicator_revision);
+    };
+    let turn_on = |list_id: &str, unknown_role: bool| {
+        store.set_signature_source_enabled_with_indicator_list(AGENTIC_SOURCE, true, list_id, |e| {
+            e.list_mut().state = IndicatorListState::On;
+            if unknown_role {
+                e.list_mut().applied_version = Some(999);
+            }
+            Ok(())
+        })
+    };
+
+    // A failure injected after each step, the last one standing in for a
+    // failed commit.
+    for step in [
+        CoupledStep::Flag,
+        CoupledStep::SignatureRevision,
+        CoupledStep::IndicatorRevision,
+    ] {
+        FAIL_AFTER.set(Some(step));
+        let error = turn_on("agentic", false).unwrap_err();
+        FAIL_AFTER.set(None);
+        assert!(error.to_string().contains("injected"), "{error:#}");
+        assert_unchanged(&error, &format!("{step:?}"));
+    }
+
+    // The validator rejects the signature revision.
+    reject.store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = turn_on("agentic", false).unwrap_err();
+    reject.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        error
+            .downcast_ref::<crate::SignatureSnapshotRejection>()
+            .is_some(),
+        "{error:#}"
+    );
+    assert_unchanged(&error, "validator");
+
+    // The list is unknown.
+    let error = turn_on("missing", false).unwrap_err();
+    assert_eq!(
+        refusal(&error),
+        &IndicatorListError::UnknownList {
+            list_id: "missing".to_owned()
+        }
+    );
+    assert_unchanged(&error, "unknown list");
+
+    // The closure fails.
+    let error = store
+        .set_signature_source_enabled_with_indicator_list(AGENTIC_SOURCE, true, "agentic", |e| {
+            e.list_mut().state = IndicatorListState::On;
+            anyhow::bail!("the caller refuses")
+        })
+        .map(|_: Option<SignatureSourceListChange<()>>| ())
+        .unwrap_err();
+    assert_unchanged(&error, "closure");
+
+    // The changed list is refused when it is written.
+    let error = turn_on("agentic", true).unwrap_err();
+    assert_eq!(
+        refusal(&error),
+        &IndicatorListError::UnknownVersion { version_id: 999 }
+    );
+    assert_unchanged(&error, "list refusal");
+
+    // Either revision would overflow.
+    for name in [
+        tables::SIGNATURE_PUSH_REVISION,
+        tables::INDICATOR_PUSH_REVISION,
+    ] {
+        put_revision(store, name, u64::MAX);
+        let overflowing = coupled_snapshot(store);
+        let error = turn_on("agentic", false).unwrap_err();
+        assert!(error.to_string().contains("overflows"), "{error:#}");
+        assert_eq!(coupled_snapshot(store), overflowing, "{name}");
+        let revision = if name == tables::SIGNATURE_PUSH_REVISION {
+            signature_revision
+        } else {
+            indicator_revision
+        };
+        put_revision(store, name, revision);
+    }
+    assert_eq!(coupled_snapshot(store), before);
+
+    // The source's row cannot be read.
+    let db = store.states.db();
+    let sources = db.cf_handle(tables::SIGNATURE_SOURCES).unwrap();
+    let corrupt_key = u32::from(AGENTIC_SOURCE).to_be_bytes();
+    db.put_cf(sources, corrupt_key, b"\xff\xff\xff").unwrap();
+    let corrupted = coupled_snapshot(store);
+    let error = turn_on("agentic", false).unwrap_err();
+    assert_eq!(coupled_snapshot(store), corrupted, "{error:#}");
+    db.delete_cf(sources, corrupt_key).unwrap();
+    assert_eq!(coupled_snapshot(store), before);
+
+    // With nothing failing the same change goes through.
+    turn_on("agentic", false).unwrap().unwrap();
+    assert!(store.signature_source(AGENTIC_SOURCE).unwrap().enabled);
+    assert_eq!(
+        list_of(store, "agentic").fields.state,
+        IndicatorListState::On
+    );
+}
+
+#[test]
+fn a_conflicting_commit_reruns_the_coupled_change() {
+    let t = setup_store();
+    let store = t.store();
+    insert_agentic_list(store);
+    let indicator_revision = store.indicator_push_revision().unwrap();
+    let signature_revision = store.signature_push_revision().unwrap();
+    let mut runs = 0;
+
+    let change = store
+        .set_signature_source_enabled_with_indicator_list(AGENTIC_SOURCE, true, "agentic", |e| {
+            runs += 1;
+            if runs == 1 {
+                // A concurrent change commits after this attempt read the
+                // list, so its commit conflicts and it runs again.
+                store
+                    .update_indicator_list("agentic", |e| {
+                        "renamed".clone_into(&mut e.list_mut().name);
+                        e.raise_push_revision();
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            e.list_mut().state = IndicatorListState::On;
+            Ok(e.list().fields.name.clone())
+        })
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(runs, 2);
+    assert_eq!(
+        change,
+        SignatureSourceListChange {
+            value: "renamed".to_owned(),
+            signature_push_revision: signature_revision + 1,
+            indicator_push_revision: indicator_revision + 2,
+        }
+    );
+    let list = list_of(store, "agentic");
+    assert_eq!(list.fields.state, IndicatorListState::On);
+    assert_eq!(list.fields.name, "renamed");
+    assert!(store.signature_source(AGENTIC_SOURCE).unwrap().enabled);
+    assert_eq!(
+        store.signature_push_revision().unwrap(),
+        signature_revision + 1
+    );
+    assert_eq!(
+        store.indicator_push_revision().unwrap(),
+        indicator_revision + 2
+    );
 }

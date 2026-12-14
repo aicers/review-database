@@ -683,6 +683,18 @@ impl<'d> Families<'d> {
             .context("cannot write signature source")
     }
 
+    /// Sets the enabled flag of `source` within `txn`, returning whether it
+    /// changed.
+    fn set_enabled(&self, txn: &Txn<'d>, source: SignatureSource, enabled: bool) -> Result<bool> {
+        let mut row = self.source_for_update(txn, source)?;
+        if row.enabled == enabled {
+            return Ok(false);
+        }
+        row.enabled = enabled;
+        self.put_source(txn, source, &row)?;
+        Ok(true)
+    }
+
     fn version_for_update(&self, txn: &Txn<'d>, id: u64) -> Result<Option<SignatureVersion>> {
         txn.get_for_update_cf(self.versions, id.to_be_bytes(), EXCLUSIVE)
             .context("cannot read signature version")?
@@ -1218,14 +1230,28 @@ impl Store {
     ) -> Result<Option<u64>> {
         let f = self.signature_families();
         f.run("set a signature source's enabled flag", |txn| {
-            let mut row = f.source_for_update(txn, source)?;
-            if row.enabled == enabled {
+            if !f.set_enabled(txn, source, enabled)? {
                 return Ok(None);
             }
-            row.enabled = enabled;
-            f.put_source(txn, source, &row)?;
             f.raise_revision(txn).map(Some)
         })
+    }
+
+    /// Sets a signature source's enabled flag within `txn`, returning
+    /// whether it changed. The push revision is left to the caller.
+    pub(crate) fn set_signature_source_enabled_in(
+        &self,
+        txn: &Txn<'_>,
+        source: SignatureSource,
+        enabled: bool,
+    ) -> Result<bool> {
+        self.signature_families().set_enabled(txn, source, enabled)
+    }
+
+    /// Raises the signature push revision by one within `txn`, running the
+    /// snapshot validator, and returns the new value.
+    pub(crate) fn raise_signature_push_revision_in(&self, txn: &Txn<'_>) -> Result<u64> {
+        self.signature_families().raise_revision(txn)
     }
 
     /// Turns a signature rule off, recording `account` and `time`.

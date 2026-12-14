@@ -73,7 +73,7 @@ pub use self::event::{
 pub use self::indicator_list::{
     IndicatorList, IndicatorListEditor, IndicatorListError, IndicatorListFields,
     IndicatorListState, IndicatorListVersion, IndicatorOrigin, IndicatorParseResult,
-    IndicatorVersionState, NewIndicatorList, NewIndicatorListVersion,
+    IndicatorVersionState, NewIndicatorList, NewIndicatorListVersion, SignatureSourceListChange,
 };
 pub use self::migration::{migrate_data_dir, write_version_markers};
 pub use self::model::{DetectionModelState, Digest, Model, TrainingRead, TrainingReadDay};
