@@ -1854,29 +1854,104 @@ mod tests {
         }
     }
 
+    /// Returns the name of every column of the `[csv]` `csv` whose
+    /// `transform` breaks the contract: a value other than `"log1p"`, a
+    /// column that is not `int64` or `float64`, or any transform in a `[csv]`
+    /// with `mixed_distance`.
+    fn column_transform_faults(csv: &[FixedValue]) -> Vec<&'static str> {
+        let mixed_distance = csv.iter().any(|f| f.key == "mixed_distance");
+        let DefinitionValue::TableList(format) = table_value(csv, "format") else {
+            panic!("format is not a list of tables");
+        };
+        format
+            .iter()
+            .filter(|c| {
+                c.iter().find(|f| f.key == "transform").is_some_and(|t| {
+                    t.value != DefinitionValue::String("log1p")
+                        || !["int64", "float64"].contains(&string(c, "data_type"))
+                        || mixed_distance
+                })
+            })
+            .map(|c| string(c, "name"))
+            .collect()
+    }
+
     #[test]
     fn column_transforms_are_numeric_and_absent_with_mixed_distance() {
+        // Valid columns and one of every kind of fault, so the check over
+        // the catalog below is shown not to be vacuous.
+        const MIXED_DISTANCE: FixedValue = FixedValue {
+            key: "mixed_distance",
+            value: DefinitionValue::Table(&[FixedValue {
+                key: "prefix_distance_cap",
+                value: DefinitionValue::Integer(8),
+            }]),
+        };
+        const FORMAT: &[&[FixedValue]] = &[
+            &column("host", "utf8", 1.0),
+            &log1p_column("request_len", "int64", 1.0),
+            &log1p_column("ratio", "float64", 1.0),
+            &log1p_column("uri", "utf8", 1.0),
+            &[
+                FixedValue {
+                    key: "name",
+                    value: DefinitionValue::String("duration"),
+                },
+                FixedValue {
+                    key: "data_type",
+                    value: DefinitionValue::String("int64"),
+                },
+                FixedValue {
+                    key: "transform",
+                    value: DefinitionValue::String("log"),
+                },
+            ],
+        ];
+        const PREFIX: &[FixedValue] = &[FixedValue {
+            key: "format",
+            value: DefinitionValue::TableList(FORMAT),
+        }];
+        const JOINT: &[FixedValue] = &[
+            FixedValue {
+                key: "format",
+                value: DefinitionValue::TableList(FORMAT),
+            },
+            MIXED_DISTANCE,
+        ];
         for t in clustering_model_types() {
-            let mixed_distance = csv(t).iter().any(|f| f.key == "mixed_distance");
-            for c in format(t) {
-                let Some(transform) = c.iter().find(|f| f.key == "transform") else {
-                    continue;
-                };
-                let name = string(c, "name");
-                assert_eq!(
-                    transform.value,
-                    DefinitionValue::String("log1p"),
-                    "{}: {name}",
-                    t.id
-                );
-                assert!(
-                    ["int64", "float64"].contains(&string(c, "data_type")),
-                    "{}: {name}",
-                    t.id
-                );
-                assert!(!mixed_distance, "{}: {name}", t.id);
-            }
+            assert!(column_transform_faults(csv(t)).is_empty(), "{}", t.id);
         }
+
+        assert_eq!(column_transform_faults(PREFIX), ["uri", "duration"]);
+        assert_eq!(
+            column_transform_faults(JOINT),
+            ["request_len", "ratio", "uri", "duration"]
+        );
+    }
+
+    #[test]
+    fn raw_event_builders_lay_out_the_values_as_http_url() {
+        // Called at run time: in a `const` item they would run only in the
+        // compiler.
+        let prefix = prefix_csv(HTTP_URL_FORMAT, &[14, 15]);
+        assert_eq!(prefix.as_slice(), HTTP_URL_CSV);
+
+        let joint = joint_csv(HTTP_URL_FORMAT, &[14, 15]);
+        let (mixed_distance, rest) = joint.split_last().expect("joint_csv returns seven parts");
+        assert_eq!(rest, HTTP_URL_CSV);
+        assert_eq!(
+            *mixed_distance,
+            FixedValue {
+                key: "mixed_distance",
+                value: DefinitionValue::Table(&[FixedValue {
+                    key: "prefix_distance_cap",
+                    value: DefinitionValue::Integer(8),
+                }]),
+            }
+        );
+
+        let fixed = raw_event_fixed("http", HTTP_URL_CSV, &[30; 33], RAW_EVENT_PREFIX_EPS);
+        assert_eq!(fixed.as_slice(), HTTP_URL_FIXED);
     }
 
     #[test]

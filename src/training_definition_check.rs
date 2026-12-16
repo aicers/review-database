@@ -3356,6 +3356,12 @@ mod tests {
             );
             assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom), "{cap}");
         }
+        // A missing `algorithm` or `eps` is refused by the required-key
+        // check, which runs first; the joint-distance check leaves it alone.
+        let table = without(joint(custom(ModelMethod::Multidimension)), "eps");
+        assert_eq!(check_custom_mixed_distance(&table), Ok(()));
+        let table = without(table, "algorithm");
+        assert_eq!(check_custom_mixed_distance(&table), Ok(()));
 
         // Without `mixed_distance`, `algorithm` and `eps` are the caller's.
         let table = with(custom(ModelMethod::Multidimension), "eps", v("3.0"));
