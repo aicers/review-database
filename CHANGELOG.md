@@ -5,6 +5,13 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.88.1](https://github.com/aicers/review-database/compare/0.88.0...0.88.1) - 2026-12-16
+
+### Added
+
+- add the conn_shape and http_request clustering model types ([#1266](https://github.com/aicers/review-database/pull/1266))
+- add the dns_query clustering model type ([#1264](https://github.com/aicers/review-database/pull/1264))
+
 ## [0.88.0](https://github.com/aicers/review-database/compare/0.87.0...0.88.0) - 2026-12-16
 
 ### Added
