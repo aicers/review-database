@@ -400,7 +400,8 @@ pub fn custom_defaults(method: ModelMethod) -> &'static [FixedValue] {
 
 /// Returns the `[csv]` default of a custom `multidimension` definition of
 /// the raw event kind `raw_event_kind`, a snake-case name such as `http`:
-/// the `[csv]` fixed value of the kind's catalog type, every part included.
+/// the `[csv]` fixed value of the first `multidimension` catalog type of the
+/// kind, every part included.
 /// Returns `None` if no `multidimension` catalog type reads the kind.
 #[must_use]
 pub fn custom_csv_default(raw_event_kind: &str) -> Option<&'static [FixedValue]> {
