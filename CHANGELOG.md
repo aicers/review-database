@@ -5,6 +5,12 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.87.0](https://github.com/aicers/review-database/compare/0.86.0...0.87.0) - 2026-12-16
+
+### Added
+
+- [**breaking**] add the raw-event clustering models and v2 prefix clustering model types ([#1260](https://github.com/aicers/review-database/pull/1260))
+
 ## [0.86.0](https://github.com/aicers/review-database/compare/0.85.2...0.86.0) - 2026-12-16
 
 ### Added
