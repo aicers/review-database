@@ -72,8 +72,8 @@ use crate::{
     SentaEndpointAddressRoot, SentaEndpointCommand, SentaEndpointCommandState,
     SentaEndpointCurrentDocument, SentaEndpointCustomer, SentaEndpointDeletionState,
     SentaEndpointEnrollmentAttempt, SentaEndpointEnrollmentResult, SentaEndpointError,
-    SentaEndpointInstall, SentaEndpointKeysetDocument, SentaEndpointRecoveryKeyDocument, Store,
-    Table,
+    SentaEndpointInstall, SentaEndpointKeysetDocument, SentaEndpointRecoveryKeyDocument,
+    SentaEndpointShellCloseStatement, SentaEndpointShellCloseStatementOutcome, Store, Table,
     event::{EventWrite, UNEXPECTED_ALREADY_STORED},
     tables::{SentaEndpointTxn as Txn, senta_endpoint_keys as keys},
 };
@@ -96,6 +96,7 @@ pub(crate) enum Method {
     ReceiveKeysetDocument,
     WriteCurrentDocument,
     InsertCommand,
+    InsertShellCloseStatement,
     RotateRecoveryKey,
     ApproveEnrollment,
     ReapproveEnrollment,
@@ -430,6 +431,73 @@ impl Store {
             }
             commands.write_row(txn, command)?;
             Ok(())
+        })
+    }
+
+    /// Returns the insert-once shell close statement table.
+    ///
+    /// Writes use [`Self::insert_senta_endpoint_shell_close_statement`], which
+    /// returns a result only after its transaction commits.
+    #[must_use]
+    pub fn senta_endpoint_shell_close_statement_map(
+        &self,
+    ) -> Table<'_, SentaEndpointShellCloseStatement> {
+        self.states.senta_endpoint_table()
+    }
+
+    /// Inserts a shell close statement once, preserving the first row unchanged.
+    ///
+    /// Copies `expires_at` from the command row, ignoring the supplied value.
+    /// Returns `Inserted` or `Already` with the stored row only after the
+    /// transaction commits. The WAL is synced before an inserted result so the
+    /// caller can acknowledge durable storage. Concurrent inserts of one key
+    /// yield exactly one `Inserted`; the others return `Already`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, writing nothing, if the customer has a deletion job
+    /// (unfinished or done), the endpoint or command is absent, the endpoint
+    /// belongs to another customer, the command belongs to another endpoint,
+    /// or reading, decoding or committing fails. Refusals also apply to duplicates.
+    pub fn insert_senta_endpoint_shell_close_statement(
+        &self,
+        row: &SentaEndpointShellCloseStatement,
+    ) -> Result<SentaEndpointShellCloseStatementOutcome, SentaEndpointError> {
+        let statements = self.senta_endpoint_shell_close_statement_map();
+        let endpoints = self.senta_endpoint_map();
+        let commands = self.senta_endpoint_command_map();
+        self.write_senta_endpoint(Method::InsertShellCloseStatement, |txn| {
+            let customer_id = row.customer_id;
+            let endpoint_id = row.endpoint_id;
+            let command_id = row.command_id;
+            self.check_deletion_job(txn, customer_id)?;
+            let endpoint = endpoints
+                .row_for_update(txn, &keys::endpoint(endpoint_id))?
+                .ok_or(SentaEndpointError::EndpointNotFound { endpoint_id })?;
+            if endpoint.customer_id != customer_id {
+                return Err(SentaEndpointError::EndpointOfAnotherCustomer {
+                    endpoint_id,
+                    customer_id,
+                });
+            }
+            let command = commands
+                .row_for_update(txn, &keys::command(command_id))?
+                .ok_or(SentaEndpointError::CommandNotFound { command_id })?;
+            if command.endpoint_id != endpoint_id {
+                return Err(SentaEndpointError::CommandOfAnotherEndpoint {
+                    command_id,
+                    endpoint_id,
+                });
+            }
+            let key =
+                crate::tables::shell_close_statement_key(customer_id, endpoint_id, command_id);
+            if let Some(stored) = statements.row_for_update(txn, &key)? {
+                return Ok(SentaEndpointShellCloseStatementOutcome::Already(stored));
+            }
+            let mut stored = row.clone();
+            stored.expires_at = command.expires_at;
+            statements.write_row(txn, &stored)?;
+            Ok(SentaEndpointShellCloseStatementOutcome::Inserted(stored))
         })
     }
 
@@ -1091,7 +1159,13 @@ impl Store {
     ) -> Result<T, SentaEndpointError> {
         let db = self.states.db();
         crate::util::retry_on_contention(|| {
-            let txn = db.transaction();
+            let mut write_options = rocksdb::WriteOptions::default();
+            // A shell acknowledgement must survive a crash or power loss.
+            write_options.set_sync(method == Method::InsertShellCloseStatement);
+            let txn = db.transaction_opt(
+                &write_options,
+                &rocksdb::OptimisticTransactionOptions::default(),
+            );
             let value = attempt(&txn)?;
             #[cfg(test)]
             self.run_senta_endpoint_hook(HookPoint::BeforeCommit(method))?;
@@ -1160,6 +1234,7 @@ mod detection_event_tests;
 
 #[cfg(test)]
 mod tests {
+    mod shell_close_statement;
     use std::{
         net::{IpAddr, Ipv4Addr},
         sync::{

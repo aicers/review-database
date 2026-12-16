@@ -651,10 +651,10 @@ mod tests {
             CONFIG_REVISIONS, ENGINE_EXCLUSION_COUNTS, INDICATOR_LIST_ARCHIVES,
             INDICATOR_LIST_DEFINITIONS, INDICATOR_LIST_SETS, INDICATOR_LIST_VERSIONS,
             INDICATOR_LISTS, INDICATOR_PUSH_REVISION, MAP_NAMES, SENTA_ENDPOINT_IP_HISTORY,
-            SENTA_ENDPOINTS, SIGNATURE_PUSH_REVISION, SIGNATURE_RULE_OVERRIDES,
-            SIGNATURE_RULE_SETS, SIGNATURE_SOURCE_ARCHIVES, SIGNATURE_SOURCE_VERSIONS,
-            SIGNATURE_SOURCES, SIGNATURE_STATUS, SIGNATURE_TRUNCATION_DAILY,
-            TIME_SERIES_GENERATION_POLICY, open_rocksdb_backup_engine,
+            SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS, SENTA_ENDPOINTS, SIGNATURE_PUSH_REVISION,
+            SIGNATURE_RULE_OVERRIDES, SIGNATURE_RULE_SETS, SIGNATURE_SOURCE_ARCHIVES,
+            SIGNATURE_SOURCE_VERSIONS, SIGNATURE_SOURCES, SIGNATURE_STATUS,
+            SIGNATURE_TRUNCATION_DAILY, TIME_SERIES_GENERATION_POLICY, open_rocksdb_backup_engine,
         },
     };
 
@@ -1375,6 +1375,7 @@ mod tests {
                                       \"senta endpoint ip history\", \
                                       \"senta endpoint keyset documents\", \
                                       \"senta endpoint recovery key documents\", \
+                                      \"senta endpoint shell close statements\", \
                                       \"senta endpoints\", \"senta giganto entries\", \
                                       \"senta giganto last received\", \"senta giganto losses\", \
                                       \"senta status reports\", \"senta unenroll requests\", \
@@ -1695,10 +1696,10 @@ mod tests {
         assert!(!families.iter().any(|name| name == RETIRED_POLICY_AREA));
     }
 
-    /// An existing 0.63 store without IP history opens with the new family
+    /// An existing 0.63 store without recent endpoint families opens with them
     /// empty, preserving the other families and version marker.
     #[test]
-    fn opening_an_existing_store_creates_empty_ip_history() {
+    fn opening_an_existing_store_creates_empty_endpoint_families() {
         let _permit = acquire_db_permit();
         let data_dir = tempfile::tempdir().unwrap();
         let backup_dir = tempfile::tempdir().unwrap();
@@ -1714,6 +1715,7 @@ mod tests {
             )
             .unwrap();
             db.drop_cf(SENTA_ENDPOINT_IP_HISTORY).unwrap();
+            db.drop_cf(SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS).unwrap();
         }
         let store = open_current_store(data_dir.path(), backup_dir.path());
         assert_eq!(live_event_count(&store), 1);
@@ -1725,6 +1727,15 @@ mod tests {
                 .iter()
                 .count(),
             0
+        );
+        assert_eq!(
+            store
+                .read()
+                .unwrap()
+                .senta_endpoint_shell_close_statement_map()
+                .rows_where(|_| true)
+                .unwrap(),
+            Vec::<crate::SentaEndpointShellCloseStatement>::new()
         );
         assert_eq!(
             std::fs::read(data_dir.path().join("VERSION")).unwrap(),
@@ -1740,6 +1751,11 @@ mod tests {
             families
                 .iter()
                 .any(|name| name == SENTA_ENDPOINT_IP_HISTORY)
+        );
+        assert!(
+            families
+                .iter()
+                .any(|name| name == SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS)
         );
     }
 
@@ -1818,6 +1834,7 @@ mod tests {
             ENGINE_EXCLUSION_COUNTS,
             SENTA_ENDPOINTS,
             SENTA_ENDPOINT_IP_HISTORY,
+            SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS,
             SIGNATURE_SOURCES,
             INDICATOR_LISTS,
             INDICATOR_LIST_DEFINITIONS,
@@ -1873,7 +1890,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 127);
+        assert_eq!(MAP_NAMES.len(), 128);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -1887,6 +1904,7 @@ mod tests {
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
                     && *name != SENTA_ENDPOINT_IP_HISTORY
+                    && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
             .collect();
         assert_eq!(families.len(), 105);
@@ -1894,7 +1912,11 @@ mod tests {
             .into_iter()
             .chain(ACTIVE_QUERY_FAMILIES)
             .chain(INDICATOR_FAMILIES)
-            .chain(["training filter reports", SENTA_ENDPOINT_IP_HISTORY])
+            .chain([
+                "training filter reports",
+                SENTA_ENDPOINT_IP_HISTORY,
+                SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS,
+            ])
             .collect();
         missing.sort_unstable();
         let missing = missing
@@ -1945,7 +1967,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 127);
+        assert_eq!(MAP_NAMES.len(), 128);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -1958,13 +1980,18 @@ mod tests {
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
                     && *name != SENTA_ENDPOINT_IP_HISTORY
+                    && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
             .collect();
         assert_eq!(families.len(), 113);
         let mut missing: Vec<&str> = ACTIVE_QUERY_FAMILIES
             .into_iter()
             .chain(INDICATOR_FAMILIES)
-            .chain(["training filter reports", SENTA_ENDPOINT_IP_HISTORY])
+            .chain([
+                "training filter reports",
+                SENTA_ENDPOINT_IP_HISTORY,
+                SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS,
+            ])
             .collect();
         missing.sort_unstable();
         let missing = missing
@@ -2015,20 +2042,22 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 127);
+        assert_eq!(MAP_NAMES.len(), 128);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
                 !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
                     && *name != SENTA_ENDPOINT_IP_HISTORY
+                    && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
             .collect();
         assert_eq!(families.len(), 119);
         let missing = "\"indicator list archives\", \"indicator list definitions\", \
                        \"indicator list sets\", \"indicator list versions\", \
                        \"indicator lists\", \"indicator push revision\", \
-                       \"senta endpoint ip history\", \"training filter reports\"";
+                       \"senta endpoint ip history\", \"senta endpoint shell close statements\", \
+                       \"training filter reports\"";
 
         let data_dir = tempfile::tempdir().unwrap();
         let backup_dir = tempfile::tempdir().unwrap();
@@ -2072,15 +2101,18 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 127);
+        assert_eq!(MAP_NAMES.len(), 128);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
-            .filter(|name| !INDICATOR_FAMILIES.contains(name))
+            .filter(|name| {
+                !INDICATOR_FAMILIES.contains(name) && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
+            })
             .collect();
         assert_eq!(families.len(), 121);
         let missing = "\"indicator list archives\", \"indicator list definitions\", \
                        \"indicator list sets\", \"indicator list versions\", \
-                       \"indicator lists\", \"indicator push revision\"";
+                       \"indicator lists\", \"indicator push revision\", \
+                       \"senta endpoint shell close statements\"";
 
         let data_dir = tempfile::tempdir().unwrap();
         let backup_dir = tempfile::tempdir().unwrap();

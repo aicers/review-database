@@ -146,6 +146,7 @@ pub use self::port_allocation::{
 };
 pub use self::previous_training::PreviousTrainingResults;
 pub use self::retention_config::{RetentionConfig, RetentionConfigUpdate};
+pub(crate) use self::senta_endpoint::shell_close_statement::key as shell_close_statement_key;
 pub use self::senta_endpoint::trust::{
     SentaEndpoint, SentaEndpointAddressRoot, SentaEndpointCommand, SentaEndpointCommandState,
     SentaEndpointCurrentDocument, SentaEndpointCustomer, SentaEndpointDeletionState,
@@ -164,6 +165,7 @@ pub use self::senta_endpoint::{
     SentaEndpointGigantoLastReceivedKey, SentaEndpointGigantoLastReceivedTable,
     SentaEndpointGigantoLoss, SentaEndpointGigantoLossKey, SentaEndpointGigantoLossTable,
     SentaEndpointGigantoNode, SentaEndpointIpHistory, SentaEndpointIpHistoryTable,
+    SentaEndpointShellCloseStatement, SentaEndpointShellCloseStatementOutcome,
     SentaEndpointStatusReport, SentaEndpointStatusReportTable, SentaEndpointUnenrollRequest,
     SentaEndpointUnenrollRequestTable,
 };
@@ -390,6 +392,8 @@ pub(super) const SENTA_UNENROLL_REQUESTS: &str = "senta unenroll requests";
 // Endpoint (`senta`) agents, one column family each; see
 // `senta_endpoint::trust`.
 pub(super) const SENTA_ENDPOINT_ADDRESS_ROOTS: &str = "senta endpoint address roots";
+pub(super) const SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS: &str =
+    "senta endpoint shell close statements";
 pub(super) const SENTA_ENDPOINT_COMMANDS: &str = "senta endpoint commands";
 pub(super) const SENTA_ENDPOINT_CURRENT_DOCUMENTS: &str = "senta endpoint current documents";
 pub(super) const SENTA_ENDPOINT_CUSTOMERS: &str = "senta endpoint customers";
@@ -444,7 +448,7 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 127] = [
+pub(crate) const MAP_NAMES: [&str; 128] = [
     AGENTS,
     BATCH_INFO,
     CATEGORY,
@@ -507,6 +511,7 @@ pub(crate) const MAP_NAMES: [&str; 127] = [
     TRUSTED_DNS_SERVERS,
     SENTA_ENDPOINT_ADDRESS_ROOTS,
     SENTA_ENDPOINT_COMMANDS,
+    SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS,
     SENTA_ENDPOINT_CURRENT_DOCUMENTS,
     SENTA_ENDPOINT_CUSTOMERS,
     SENTA_ENDPOINT_ENROLLMENT_ATTEMPTS,
