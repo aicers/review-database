@@ -5,6 +5,12 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.88.0](https://github.com/aicers/review-database/compare/0.87.0...0.88.0) - 2026-12-16
+
+### Added
+
+- [**breaking**] add the tls_sni, http_user_agent and http_url_profile clustering model types ([#1262](https://github.com/aicers/review-database/pull/1262))
+
 ## [0.87.0](https://github.com/aicers/review-database/compare/0.86.0...0.87.0) - 2026-12-16
 
 ### Added
