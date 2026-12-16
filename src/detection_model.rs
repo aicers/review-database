@@ -29,7 +29,7 @@ const DETECTION_MODELS: &str = "detection_models";
 const ENABLED: &str = "enabled";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 35] = [
+const ALL_MODELS: [DetectionModel; 39] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -65,6 +65,10 @@ const ALL_MODELS: [DetectionModel; 35] = [
     DetectionModel::Kerberoasting,
     DetectionModel::HostStateChange,
     DetectionModel::EndpointTelemetryGap,
+    DetectionModel::RepeatedOutlier,
+    DetectionModel::SourceConcentratedOutlier,
+    DetectionModel::ClusterNovelty,
+    DetectionModel::ClusterInflowSurge,
 ];
 
 /// Every event category, in number order.
@@ -230,6 +234,14 @@ pub enum PrimarySubjectKind {
     /// An endpoint, a host running Clumit Endpoint, with the source of its
     /// threat role.
     Endpoint(RoleSource),
+    /// The subject named by the source column of the clustering model type
+    /// the model ran on, with the source of its threat role: a `Host` when
+    /// the source is an IP, an `Endpoint` when it is an endpoint.
+    ///
+    /// It exists for models that report a host on network types and an
+    /// endpoint on host-record types, which `Host` or `Endpoint` alone cannot
+    /// express.
+    Source(RoleSource),
 }
 
 /// The type of an operator value or of a cell of a table-list entry, without
@@ -550,8 +562,10 @@ static FAR_OUTLIER: LazyLock<DetectionModelProperties> =
         learning_method: LearningMethod::Unsupervised,
         raw_event_kinds: FAR_OUTLIER_KINDS.as_slice(),
         primary_subject: PrimarySubjectKind::RawEvent,
-        score_meaning: "Token distance from the nearest known cluster prefix (1 \u{2212} \
-                        matched share).",
+        score_meaning: "Prefix approach: token distance of the outlier pattern to the nearest \
+                        cluster (1 \u{2212} matched share, 0\u{2013}1); centroid and \
+                        joint-distance approaches: distance to the nearest cluster divided by \
+                        the type's eps (0 or more).",
         requires_device_account_identification: false,
         operator_values: ENABLED_ONLY,
     });
@@ -567,6 +581,78 @@ static WINDOW_OUTLIER: LazyLock<DetectionModelProperties> =
                         to the nearest cluster centroid",
         requires_device_account_identification: false,
         operator_values: WINDOW_OUTLIER_VALUES,
+    });
+
+/// The raw event kinds of `RepeatedOutlier`, from the clustering model type
+/// and time-series type catalogs.
+static REPEATED_OUTLIER_KINDS: LazyLock<Vec<RawEventKind>> =
+    LazyLock::new(|| raw_event_kinds_of(DetectionModel::RepeatedOutlier));
+
+/// The raw event kinds of `SourceConcentratedOutlier`, from the clustering
+/// model type and time-series type catalogs.
+static SOURCE_CONCENTRATED_OUTLIER_KINDS: LazyLock<Vec<RawEventKind>> =
+    LazyLock::new(|| raw_event_kinds_of(DetectionModel::SourceConcentratedOutlier));
+
+/// The raw event kinds of `ClusterNovelty`, from the clustering model type
+/// and time-series type catalogs.
+static CLUSTER_NOVELTY_KINDS: LazyLock<Vec<RawEventKind>> =
+    LazyLock::new(|| raw_event_kinds_of(DetectionModel::ClusterNovelty));
+
+/// The raw event kinds of `ClusterInflowSurge`, from the clustering model
+/// type and time-series type catalogs.
+static CLUSTER_INFLOW_SURGE_KINDS: LazyLock<Vec<RawEventKind>> =
+    LazyLock::new(|| raw_event_kinds_of(DetectionModel::ClusterInflowSurge));
+
+static REPEATED_OUTLIER: LazyLock<DetectionModelProperties> =
+    LazyLock::new(|| DetectionModelProperties {
+        family: DetectionFamily::ClusteringAnomaly,
+        categories: &[],
+        learning_method: LearningMethod::Unsupervised,
+        raw_event_kinds: REPEATED_OUTLIER_KINDS.as_slice(),
+        primary_subject: PrimarySubjectKind::RawEvent,
+        score_meaning: "Number of analysis rounds the token pattern has appeared in as an \
+                        outlier.",
+        requires_device_account_identification: false,
+        operator_values: ENABLED_ONLY,
+    });
+
+static SOURCE_CONCENTRATED_OUTLIER: LazyLock<DetectionModelProperties> =
+    LazyLock::new(|| DetectionModelProperties {
+        family: DetectionFamily::ClusteringAnomaly,
+        categories: &[],
+        learning_method: LearningMethod::Unsupervised,
+        raw_event_kinds: SOURCE_CONCENTRATED_OUTLIER_KINDS.as_slice(),
+        primary_subject: PrimarySubjectKind::Source(RoleSource::Fixed(ThreatRole::Actor)),
+        score_meaning: "\u{2212}log10 of the binomial tail probability of this many outliers \
+                        from the source at the round's outlier rate.",
+        requires_device_account_identification: false,
+        operator_values: ENABLED_ONLY,
+    });
+
+static CLUSTER_NOVELTY: LazyLock<DetectionModelProperties> =
+    LazyLock::new(|| DetectionModelProperties {
+        family: DetectionFamily::ClusteringAnomaly,
+        categories: &[],
+        learning_method: LearningMethod::Unsupervised,
+        raw_event_kinds: CLUSTER_NOVELTY_KINDS.as_slice(),
+        primary_subject: PrimarySubjectKind::Cluster,
+        score_meaning: "exp(\u{2212}age/\u{3c4}) of a cluster created after training, \
+                        \u{3c4} = 7 days.",
+        requires_device_account_identification: false,
+        operator_values: ENABLED_ONLY,
+    });
+
+static CLUSTER_INFLOW_SURGE: LazyLock<DetectionModelProperties> =
+    LazyLock::new(|| DetectionModelProperties {
+        family: DetectionFamily::ClusteringAnomaly,
+        categories: &[],
+        learning_method: LearningMethod::Unsupervised,
+        raw_event_kinds: CLUSTER_INFLOW_SURGE_KINDS.as_slice(),
+        primary_subject: PrimarySubjectKind::Cluster,
+        score_meaning: "\u{2212}log10 of the negative binomial tail probability of this inflow \
+                        under the forgetting Gamma\u{2013}Poisson rate.",
+        requires_device_account_identification: false,
+        operator_values: ENABLED_ONLY,
     });
 
 /// Returns the static properties of a detection model.
@@ -828,6 +914,10 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
         DetectionModel::LabelDbMatch => &LABEL_DB_MATCH,
         DetectionModel::FarOutlier => &FAR_OUTLIER,
         DetectionModel::WindowOutlier => &WINDOW_OUTLIER,
+        DetectionModel::RepeatedOutlier => &REPEATED_OUTLIER,
+        DetectionModel::SourceConcentratedOutlier => &SOURCE_CONCENTRATED_OUTLIER,
+        DetectionModel::ClusterNovelty => &CLUSTER_NOVELTY,
+        DetectionModel::ClusterInflowSurge => &CLUSTER_INFLOW_SURGE,
         // Agentic attack signatures share the ET row: every category, the
         // same five kinds and the rule's severity as score.
         DetectionModel::EtSignature | DetectionModel::AgenticAttackSignature => {
@@ -1064,6 +1154,10 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::Kerberoasting => "kerberoasting",
         DetectionModel::HostStateChange => "host_state_change",
         DetectionModel::EndpointTelemetryGap => "endpoint_telemetry_gap",
+        DetectionModel::RepeatedOutlier => "repeated_outlier",
+        DetectionModel::SourceConcentratedOutlier => "source_concentrated_outlier",
+        DetectionModel::ClusterNovelty => "cluster_novelty",
+        DetectionModel::ClusterInflowSurge => "cluster_inflow_surge",
     }
 }
 
@@ -3349,12 +3443,78 @@ rdp_brute_force.enabled = false
             learning_method: LearningMethod::Unsupervised,
             raw_event_kinds: &[R::Http, R::ProcessCreate],
             primary_subject: PrimarySubjectKind::RawEvent,
-            score_meaning: "Token distance from the nearest known cluster prefix \
-                            (1 \u{2212} matched share).",
+            score_meaning: "Prefix approach: token distance of the outlier pattern to the \
+                            nearest cluster (1 \u{2212} matched share, 0\u{2013}1); centroid \
+                            and joint-distance approaches: distance to the nearest cluster \
+                            divided by the type's eps (0 or more).",
             requires_device_account_identification: false,
             operator_values: ENABLED_TRUE,
         };
         assert_eq!(properties(DetectionModel::FarOutlier), &expected);
+    }
+
+    #[test]
+    fn raw_event_clustering_model_rows() {
+        let rows = [
+            (
+                DetectionModel::RepeatedOutlier,
+                "repeated_outlier",
+                PrimarySubjectKind::RawEvent,
+                "Number of analysis rounds the token pattern has appeared in as an outlier.",
+            ),
+            (
+                DetectionModel::SourceConcentratedOutlier,
+                "source_concentrated_outlier",
+                PrimarySubjectKind::Source(RoleSource::Fixed(ThreatRole::Actor)),
+                "\u{2212}log10 of the binomial tail probability of this many outliers from the \
+                 source at the round's outlier rate.",
+            ),
+            (
+                DetectionModel::ClusterNovelty,
+                "cluster_novelty",
+                PrimarySubjectKind::Cluster,
+                "exp(\u{2212}age/\u{3c4}) of a cluster created after training, \u{3c4} = 7 days.",
+            ),
+            (
+                DetectionModel::ClusterInflowSurge,
+                "cluster_inflow_surge",
+                PrimarySubjectKind::Cluster,
+                "\u{2212}log10 of the negative binomial tail probability of this inflow under \
+                 the forgetting Gamma\u{2013}Poisson rate.",
+            ),
+        ];
+        assert_eq!(
+            ALL_MODELS.get(35..),
+            Some(&rows.map(|(model, ..)| model)[..])
+        );
+        for (model, section, primary_subject, score_meaning) in rows {
+            assert_eq!(section_name(model), section, "{model:?}");
+            let expected = DetectionModelProperties {
+                family: DetectionFamily::ClusteringAnomaly,
+                categories: &[],
+                learning_method: LearningMethod::Unsupervised,
+                raw_event_kinds: &[R::Http, R::ProcessCreate],
+                primary_subject,
+                score_meaning,
+                requires_device_account_identification: false,
+                operator_values: ENABLED_TRUE,
+            };
+            assert_eq!(properties(model), &expected, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn source_subject_models() {
+        let models: Vec<_> = ALL_MODELS
+            .into_iter()
+            .filter(|model| {
+                matches!(
+                    properties(*model).primary_subject,
+                    PrimarySubjectKind::Source(_)
+                )
+            })
+            .collect();
+        assert_eq!(models, [DetectionModel::SourceConcentratedOutlier]);
     }
 
     #[test]
@@ -3862,7 +4022,14 @@ rdp_brute_force.enabled = false
 
     #[test]
     fn unsupervised_raw_event_kinds_come_from_the_catalog() {
-        for model in [DetectionModel::LabelDbMatch, DetectionModel::FarOutlier] {
+        for model in [
+            DetectionModel::LabelDbMatch,
+            DetectionModel::FarOutlier,
+            DetectionModel::RepeatedOutlier,
+            DetectionModel::SourceConcentratedOutlier,
+            DetectionModel::ClusterNovelty,
+            DetectionModel::ClusterInflowSurge,
+        ] {
             let mut from_catalog = Vec::new();
             for t in crate::clustering_model_types() {
                 if t.detection_models.contains(&model) && !from_catalog.contains(&t.raw_event_kind)
@@ -3873,10 +4040,10 @@ rdp_brute_force.enabled = false
             assert_eq!(properties(model).raw_event_kinds, from_catalog, "{model:?}");
             assert_eq!(
                 properties(model).raw_event_kinds,
-                if model == DetectionModel::FarOutlier {
-                    &[R::Http, R::ProcessCreate][..]
-                } else {
+                if model == DetectionModel::LabelDbMatch {
                     &[R::Http][..]
+                } else {
+                    &[R::Http, R::ProcessCreate][..]
                 },
                 "{model:?}"
             );
@@ -3895,6 +4062,10 @@ rdp_brute_force.enabled = false
                 DetectionModel::LabelDbMatch,
                 DetectionModel::FarOutlier,
                 DetectionModel::WindowOutlier,
+                DetectionModel::RepeatedOutlier,
+                DetectionModel::SourceConcentratedOutlier,
+                DetectionModel::ClusterNovelty,
+                DetectionModel::ClusterInflowSurge,
             ]
         );
         assert_eq!(semi_models().count(), 32);
@@ -3916,7 +4087,7 @@ rdp_brute_force.enabled = false
 
     #[test]
     fn semi_supervised_document_with_an_unsupervised_section_is_rejected() {
-        for section in ["label_db_match", "far_outlier"] {
+        for section in ["label_db_match", "far_outlier", "cluster_novelty"] {
             for document in [
                 format!("[detection_models.{section}]\nenabled = true\n"),
                 format!("[detection_models]\n{section} = {{}}\n"),

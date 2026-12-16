@@ -4422,7 +4422,13 @@ mod tests {
     /// `http_url` type.
     const WEB_SECTIONS: &str = "\n[detectors.detection_models.label_db_match]\nenabled = \
                                 true\nevent_range = 100\nmin_events_ratio = 10\ncolumns = \
-                                []\n\n[detectors.detection_models.far_outlier]\nenabled = true\n";
+                                []\n\n[detectors.detection_models.far_outlier]\nenabled = \
+                                true\n\n[detectors.detection_models.repeated_outlier]\nenabled \
+                                = true\n\n[detectors.detection_models.\
+                                source_concentrated_outlier]\nenabled = true\n\n\
+                                [detectors.detection_models.cluster_novelty]\nenabled = \
+                                true\n\n[detectors.detection_models.cluster_inflow_surge]\n\
+                                enabled = true\n";
 
     /// A document with one detector running `model`.
     fn detector_doc(model: &str) -> String {

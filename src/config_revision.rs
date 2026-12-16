@@ -423,6 +423,14 @@ mod tests {
     /// A custom Unsupervised Engine model.
     const CUSTOM_MODEL: &str = "custom";
     const FAR_OUTLIER: &str = "[detectors.detection_models.far_outlier]\nenabled = true\n";
+    /// The sections of the raw-event clustering models completion adds after
+    /// `far_outlier` for a model of the `http_url` type.
+    const RAW_EVENT_SECTIONS: &str = "\n[detectors.detection_models.repeated_outlier]\nenabled = \
+                                      true\n\n[detectors.detection_models.\
+                                      source_concentrated_outlier]\nenabled = true\n\n\
+                                      [detectors.detection_models.cluster_novelty]\nenabled = \
+                                      true\n\n[detectors.detection_models.cluster_inflow_surge]\n\
+                                      enabled = true\n";
 
     fn http_url() -> ClusteringModelTypeRef {
         ClusteringModelTypeRef::Catalog {
@@ -477,7 +485,7 @@ mod tests {
     fn complete_web(model: &str) -> String {
         format!(
             "{}\n[detectors.detection_models.label_db_match]\nenabled = true\nevent_range = \
-             100\nmin_events_ratio = 10\ncolumns = []\n\n{FAR_OUTLIER}",
+             100\nmin_events_ratio = 10\ncolumns = []\n\n{FAR_OUTLIER}{RAW_EVENT_SECTIONS}",
             detector(model)
         )
     }

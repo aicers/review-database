@@ -426,14 +426,21 @@ const HTTP_URL_OPERATOR_VALUES: &[TypeOperatorValue] = &[
 
 const HTTP_URL: ClusteringModelType = ClusteringModelType {
     id: "http_url",
-    version: 1,
+    version: 2,
     order: 0,
     raw_event_kind: RawEventKind::Http,
     method: ModelMethod::Multidimension,
     approach: ClusteringApproach::Prefix,
     fixed: HTTP_URL_FIXED,
     operator_values: HTTP_URL_OPERATOR_VALUES,
-    detection_models: &[DetectionModel::LabelDbMatch, DetectionModel::FarOutlier],
+    detection_models: &[
+        DetectionModel::LabelDbMatch,
+        DetectionModel::FarOutlier,
+        DetectionModel::RepeatedOutlier,
+        DetectionModel::SourceConcentratedOutlier,
+        DetectionModel::ClusterNovelty,
+        DetectionModel::ClusterInflowSurge,
+    ],
     ip_columns: &["orig_addr", "resp_addr"],
     source_column: SourceColumn::Ip("orig_addr"),
     description_en: "Groups HTTP requests by the shape of their host and URI: requests whose \
@@ -635,14 +642,20 @@ const PROCESS_COMMAND_LINE_OPERATOR_VALUES: &[TypeOperatorValue] = &[
 
 const PROCESS_COMMAND_LINE_WINDOWS: ClusteringModelType = ClusteringModelType {
     id: "process_command_line_windows",
-    version: 1,
+    version: 2,
     order: 6,
     raw_event_kind: RawEventKind::ProcessCreate,
     method: ModelMethod::Multidimension,
     approach: ClusteringApproach::Prefix,
     fixed: &process_command_line_fixed("windows"),
     operator_values: PROCESS_COMMAND_LINE_OPERATOR_VALUES,
-    detection_models: &[DetectionModel::FarOutlier],
+    detection_models: &[
+        DetectionModel::FarOutlier,
+        DetectionModel::RepeatedOutlier,
+        DetectionModel::SourceConcentratedOutlier,
+        DetectionModel::ClusterNovelty,
+        DetectionModel::ClusterInflowSurge,
+    ],
     ip_columns: &["ips", "default_route_ip"],
     source_column: SourceColumn::Endpoint("endpoint_id"),
     description_en: PROCESS_COMMAND_LINE_DESCRIPTION_EN,
@@ -651,14 +664,20 @@ const PROCESS_COMMAND_LINE_WINDOWS: ClusteringModelType = ClusteringModelType {
 
 const PROCESS_COMMAND_LINE_LINUX: ClusteringModelType = ClusteringModelType {
     id: "process_command_line_linux",
-    version: 1,
+    version: 2,
     order: 7,
     raw_event_kind: RawEventKind::ProcessCreate,
     method: ModelMethod::Multidimension,
     approach: ClusteringApproach::Prefix,
     fixed: &process_command_line_fixed("linux"),
     operator_values: PROCESS_COMMAND_LINE_OPERATOR_VALUES,
-    detection_models: &[DetectionModel::FarOutlier],
+    detection_models: &[
+        DetectionModel::FarOutlier,
+        DetectionModel::RepeatedOutlier,
+        DetectionModel::SourceConcentratedOutlier,
+        DetectionModel::ClusterNovelty,
+        DetectionModel::ClusterInflowSurge,
+    ],
     ip_columns: &["ips", "default_route_ip"],
     source_column: SourceColumn::Endpoint("endpoint_id"),
     description_en: PROCESS_COMMAND_LINE_DESCRIPTION_EN,
@@ -724,7 +743,7 @@ mod tests {
     ];
 
     /// The `http` columns after `state` in Giganto 0.40.1 (giganto-client
-    /// 0.37.0), which `http_url` v1 does not read.
+    /// 0.37.0), which `http_url` v2 does not read.
     const HTTP_REQUEST_HEADER_COLUMNS: [&str; 6] = [
         "request_header_names",
         "accept",
@@ -784,21 +803,29 @@ mod tests {
     }
 
     #[test]
-    fn catalog_holds_three_v1_recipes() {
+    fn catalog_holds_three_v2_recipes() {
         let types = clustering_model_types();
         assert_eq!(types.len(), 3);
         let t = &types[0];
         assert_eq!(t.id, "http_url");
-        assert_eq!(t.version, 1);
+        assert_eq!(t.version, 2);
         assert_eq!(t.order, 0);
         assert_eq!(t.raw_event_kind, RawEventKind::Http);
         assert_eq!(t.method, ModelMethod::Multidimension);
         assert_eq!(t.approach, ClusteringApproach::Prefix);
         assert_eq!(
             t.detection_models,
-            [DetectionModel::LabelDbMatch, DetectionModel::FarOutlier]
+            [
+                DetectionModel::LabelDbMatch,
+                DetectionModel::FarOutlier,
+                DetectionModel::RepeatedOutlier,
+                DetectionModel::SourceConcentratedOutlier,
+                DetectionModel::ClusterNovelty,
+                DetectionModel::ClusterInflowSurge,
+            ]
         );
         assert_eq!(t.ip_columns, ["orig_addr", "resp_addr"]);
+        assert_eq!(t.source_column, SourceColumn::Ip("orig_addr"));
         assert!(t.description_en.contains("host+uri"));
         assert!(
             t.description_ko
@@ -998,11 +1025,20 @@ mod tests {
             ("process_command_line_linux", "linux", 7),
         ] {
             let t = clustering_model_type(id).unwrap();
-            assert_eq!((t.version, t.order), (1, order));
+            assert_eq!((t.version, t.order), (2, order));
             assert_eq!(t.raw_event_kind, RawEventKind::ProcessCreate);
             assert_eq!(t.method, ModelMethod::Multidimension);
             assert_eq!(t.approach, ClusteringApproach::Prefix);
-            assert_eq!(t.detection_models, [DetectionModel::FarOutlier]);
+            assert_eq!(
+                t.detection_models,
+                [
+                    DetectionModel::FarOutlier,
+                    DetectionModel::RepeatedOutlier,
+                    DetectionModel::SourceConcentratedOutlier,
+                    DetectionModel::ClusterNovelty,
+                    DetectionModel::ClusterInflowSurge,
+                ]
+            );
             assert_eq!(t.ip_columns, ["ips", "default_route_ip"]);
             assert_eq!(t.source_column, SourceColumn::Endpoint("endpoint_id"));
             assert_eq!(
@@ -1242,7 +1278,7 @@ mod tests {
             let columns = kinds
                 .get(*kind)
                 .unwrap_or_else(|| panic!("the snapshot has no {kind}"));
-            // `http_url` v1 reads the columns before the request header
+            // `http_url` v2 reads the columns before the request header
             // columns Giganto appends to `http` since 0.39.0.
             let trailing: &[&str] = if t.raw_event_kind == RawEventKind::Http {
                 &HTTP_REQUEST_HEADER_COLUMNS
@@ -1396,6 +1432,18 @@ mod tests {
             raw_event_kinds_of(DetectionModel::FarOutlier),
             [RawEventKind::Http, RawEventKind::ProcessCreate]
         );
+        for model in [
+            DetectionModel::RepeatedOutlier,
+            DetectionModel::SourceConcentratedOutlier,
+            DetectionModel::ClusterNovelty,
+            DetectionModel::ClusterInflowSurge,
+        ] {
+            assert_eq!(
+                raw_event_kinds_of(model),
+                [RawEventKind::Http, RawEventKind::ProcessCreate],
+                "{model:?}"
+            );
+        }
         assert_eq!(raw_event_kinds_of(DetectionModel::PortScan), []);
     }
 }
