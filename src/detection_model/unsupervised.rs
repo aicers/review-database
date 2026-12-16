@@ -1050,6 +1050,9 @@ mod tests {
     /// A model of `host_daily_rdp`, a time-series type that allows no
     /// detection model.
     const RDP: &str = "rdp";
+    /// A model of the `process_command_line_windows` type at its current
+    /// version.
+    const PROCESS: &str = "process";
 
     fn types(name: &str) -> Option<ClusteringModelTypeRef> {
         let catalog = |id: &str, version| ClusteringModelTypeRef::Catalog {
@@ -1057,13 +1060,14 @@ mod tests {
             version,
         };
         match name {
-            WEB => Some(catalog("http_url", 1)),
-            OLD_WEB => Some(catalog("http_url", 0)),
+            WEB => Some(catalog("http_url", 2)),
+            OLD_WEB => Some(catalog("http_url", 1)),
             CUSTOM => Some(ClusteringModelTypeRef::Custom),
             RETIRED => Some(catalog("no_such_type", 1)),
             TLS => Some(catalog("server_daily_tls", 1)),
             OLD_TLS => Some(catalog("server_daily_tls", 0)),
             RDP => Some(catalog("host_daily_rdp", 1)),
+            PROCESS => Some(catalog("process_command_line_windows", 2)),
             _ => None,
         }
     }
@@ -1131,10 +1135,27 @@ mod tests {
     const LABEL_DB_MATCH: &str = "[detectors.detection_models.label_db_match]\nenabled = \
                                   true\nevent_range = 100\nmin_events_ratio = 10\ncolumns = []\n";
     const FAR_OUTLIER: &str = "[detectors.detection_models.far_outlier]\nenabled = true\n";
+    const REPEATED_OUTLIER: &str =
+        "[detectors.detection_models.repeated_outlier]\nenabled = true\n";
+    const SOURCE_CONCENTRATED_OUTLIER: &str =
+        "[detectors.detection_models.source_concentrated_outlier]\nenabled = true\n";
+    const CLUSTER_NOVELTY: &str = "[detectors.detection_models.cluster_novelty]\nenabled = true\n";
+    const CLUSTER_INFLOW_SURGE: &str =
+        "[detectors.detection_models.cluster_inflow_surge]\nenabled = true\n";
 
     /// Returns the sections completion adds to an `http_url` detector.
     fn sections() -> String {
-        format!("\n{LABEL_DB_MATCH}\n{FAR_OUTLIER}")
+        format!("\n{LABEL_DB_MATCH}\n{FAR_OUTLIER}{}", raw_event_sections())
+    }
+
+    /// Returns the sections of the raw-event clustering models, which every
+    /// prefix catalog type allows after the models it allowed at version 1,
+    /// as completion appends them.
+    fn raw_event_sections() -> String {
+        format!(
+            "\n{REPEATED_OUTLIER}\n{SOURCE_CONCENTRATED_OUTLIER}\n{CLUSTER_NOVELTY}\n\
+             {CLUSTER_INFLOW_SURGE}"
+        )
     }
 
     /// The rejection of the detector at `index`.
@@ -1178,6 +1199,21 @@ mod tests {
     }
 
     #[test]
+    fn empty_detection_models_get_the_allowed_sections_in_model_order() {
+        for (model, allowed) in [
+            (WEB, sections()),
+            (PROCESS, format!("\n{FAR_OUTLIER}{}", raw_event_sections())),
+        ] {
+            let document = detector(model);
+            both(&document, &format!("{document}{allowed}"));
+            both(
+                &format!("{document}[detectors.detection_models]\n"),
+                &format!("{document}[detectors.detection_models]\n{allowed}"),
+            );
+        }
+    }
+
+    #[test]
     fn missing_values_and_cells_are_filled_and_present_values_kept() {
         let document = format!(
             "{}[detectors.detection_models.label_db_match]\nenabled = false\nevent_range = 5\n\
@@ -1189,8 +1225,9 @@ mod tests {
             "{}[detectors.detection_models.label_db_match]\nenabled = false\nevent_range = 5\n\
              columns = [{{ column_ids = [1], db = \"a\", min_score = 0.7 }}, {{ column_ids = \
              [2], db = \"b\", min_score = 0.5 }}]\nmin_events_ratio = 10\n\n\
-             [detectors.detection_models.far_outlier]\nenabled = false\n",
-            detector(WEB)
+             [detectors.detection_models.far_outlier]\nenabled = false\n{}",
+            detector(WEB),
+            raw_event_sections()
         );
         both(&document, &expected);
 
@@ -1204,8 +1241,9 @@ mod tests {
             "{}[[detectors.detection_models.label_db_match.columns]]\ncolumn_ids = [1]\ndb = \
              \"a\"\nmin_score = 0.7\n\n[detectors.detection_models.far_outlier]\nenabled = \
              true\n\n[detectors.detection_models.label_db_match]\nenabled = true\nevent_range = \
-             100\nmin_events_ratio = 10\n",
-            detector(WEB)
+             100\nmin_events_ratio = 10\n{}",
+            detector(WEB),
+            raw_event_sections()
         );
         both(&document, &expected);
     }
@@ -1222,7 +1260,11 @@ mod tests {
              detection_models.label_db_match.enabled = true\n\
              detection_models.label_db_match.event_range = 100\n\
              detection_models.label_db_match.min_events_ratio = 10\n\
-             detection_models.label_db_match.columns = []\n[detectors.labeldb]\nx = 1\n",
+             detection_models.label_db_match.columns = []\n\
+             detection_models.repeated_outlier.enabled = true\n\
+             detection_models.source_concentrated_outlier.enabled = true\n\
+             detection_models.cluster_novelty.enabled = true\n\
+             detection_models.cluster_inflow_surge.enabled = true\n[detectors.labeldb]\nx = 1\n",
             detector(WEB)
         );
         both(&document, &expected);
@@ -1234,8 +1276,10 @@ mod tests {
         );
         let expected = format!(
             "{}detection_models = {{ far_outlier = {{ enabled = true }}, label_db_match = {{ \
-             enabled = true, event_range = 100, min_events_ratio = 10, columns = [] }} }} # \
-             kept\n",
+             enabled = true, event_range = 100, min_events_ratio = 10, columns = [] }}, \
+             repeated_outlier = {{ enabled = true }}, source_concentrated_outlier = {{ enabled \
+             = true }}, cluster_novelty = {{ enabled = true }}, cluster_inflow_surge = {{ \
+             enabled = true }} }} # kept\n",
             detector(WEB)
         );
         both(&document, &expected);
@@ -1245,7 +1289,10 @@ mod tests {
             "{}[detectors.detection_models]\nfar_outlier = {{ enabled = false }}\n",
             detector(WEB)
         );
-        both(&document, &format!("{document}\n{LABEL_DB_MATCH}"));
+        both(
+            &document,
+            &format!("{document}\n{LABEL_DB_MATCH}{}", raw_event_sections()),
+        );
     }
 
     #[test]
@@ -1274,7 +1321,14 @@ mod tests {
         use DetectionModelsSectionError::{DisallowedModel, ModelOfAnotherEngine, UnknownModel};
 
         for model in [CUSTOM, "missing", RETIRED] {
-            for section in ["far_outlier", "label_db_match"] {
+            for section in [
+                "far_outlier",
+                "label_db_match",
+                "repeated_outlier",
+                "source_concentrated_outlier",
+                "cluster_novelty",
+                "cluster_inflow_surge",
+            ] {
                 let document = format!(
                     "{}[detectors.detection_models.{section}]\nenabled = true\n",
                     detector(model)
@@ -1358,8 +1412,9 @@ mod tests {
         assert_eq!(
             recomplete(&document),
             Ok(format!(
-                "{}[detectors.detection_models.far_outlier]\nenabled = false\n\n{LABEL_DB_MATCH}",
-                detector(WEB)
+                "{}[detectors.detection_models.far_outlier]\nenabled = false\n\n{LABEL_DB_MATCH}{}",
+                detector(WEB),
+                raw_event_sections()
             ))
         );
         let document = format!(
@@ -1372,7 +1427,9 @@ mod tests {
             Ok(format!(
                 "{}detection_models = {{ far_outlier = {{ enabled = false }}, label_db_match = \
                  {{ columns = [{{ column_ids = [1], db = \"a\", min_score = 0.7 }}], enabled = \
-                 true, event_range = 100, min_events_ratio = 10 }} }}\n",
+                 true, event_range = 100, min_events_ratio = 10 }}, repeated_outlier = {{ enabled \
+                 = true }}, source_concentrated_outlier = {{ enabled = true }}, cluster_novelty = \
+                 {{ enabled = true }}, cluster_inflow_surge = {{ enabled = true }} }}\n",
                 detector(WEB)
             ))
         );
@@ -1772,7 +1829,11 @@ mod tests {
                         rules = []\r\n\r\n[detectors.detection_models.label_db_match]\r\n\
                         enabled = true\r\nevent_range = 100\r\nmin_events_ratio = 10\r\ncolumns \
                         = []\r\n\r\n[detectors.detection_models.far_outlier]\r\nenabled = \
-                        true\r\n[other]\r\nkey = \"\"\"\r\nmulti\r\n\"\"\"";
+                        true\r\n\r\n[detectors.detection_models.repeated_outlier]\r\nenabled = \
+                        true\r\n\r\n[detectors.detection_models.source_concentrated_outlier]\r\n\
+                        enabled = true\r\n\r\n[detectors.detection_models.cluster_novelty]\r\n\
+                        enabled = true\r\n\r\n[detectors.detection_models.cluster_inflow_surge]\
+                        \r\nenabled = true\r\n[other]\r\nkey = \"\"\"\r\nmulti\r\n\"\"\"";
         assert_eq!(recomplete(document).as_deref(), Ok(expected));
 
         // No trailing line ending.
@@ -1945,25 +2006,30 @@ mod tests {
 
     #[test]
     fn time_series_detector_refuses_or_removes_other_models() {
-        let document = format!("{}\n{FAR_OUTLIER}", sourced(TLS, r#"["43"]"#));
-        assert_eq!(
-            apply(&document),
-            Err(at(
-                0,
-                DetectionModelsSectionError::DisallowedModel {
-                    section: "far_outlier".to_owned()
-                },
-                None
-            ))
-        );
-        assert_eq!(
-            recomplete(&document).as_deref(),
-            Ok(format!(
-                "{}source_sensors = {{ \"43\" = [\"s3\"] }}\n\n{WINDOW_OUTLIER}",
-                sourced(TLS, r#"["43"]"#)
-            )
-            .as_str())
-        );
+        for (section, body) in [
+            ("far_outlier", FAR_OUTLIER),
+            ("repeated_outlier", REPEATED_OUTLIER),
+        ] {
+            let document = format!("{}\n{body}", sourced(TLS, r#"["43"]"#));
+            assert_eq!(
+                apply(&document),
+                Err(at(
+                    0,
+                    DetectionModelsSectionError::DisallowedModel {
+                        section: section.to_owned()
+                    },
+                    None
+                ))
+            );
+            assert_eq!(
+                recomplete(&document).as_deref(),
+                Ok(format!(
+                    "{}source_sensors = {{ \"43\" = [\"s3\"] }}\n\n{WINDOW_OUTLIER}",
+                    sourced(TLS, r#"["43"]"#)
+                )
+                .as_str())
+            );
+        }
     }
 
     #[test]
