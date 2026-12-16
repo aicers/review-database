@@ -1055,6 +1055,8 @@ mod tests {
     const PROCESS: &str = "process";
     /// A model of the `tls_sni` type at its current version.
     const TLS_SNI: &str = "tls-sni";
+    /// A model of the `dns_query` type at its current version.
+    const DNS_QUERY: &str = "dns-query";
     /// A model of the `http_user_agent` type at its current version.
     const USER_AGENT: &str = "user-agent";
     /// A model of the `http_url_profile` type at its current version.
@@ -1075,6 +1077,7 @@ mod tests {
             RDP => Some(catalog("host_daily_rdp", 1)),
             PROCESS => Some(catalog("process_command_line_windows", 2)),
             TLS_SNI => Some(catalog("tls_sni", 1)),
+            DNS_QUERY => Some(catalog("dns_query", 1)),
             USER_AGENT => Some(catalog("http_user_agent", 1)),
             URL_PROFILE => Some(catalog("http_url_profile", 1)),
             _ => None,
@@ -1220,6 +1223,10 @@ mod tests {
             (WEB, sections()),
             (PROCESS, format!("\n{FAR_OUTLIER}{}", raw_event_sections())),
             (TLS_SNI, format!("\n{FAR_OUTLIER}{}", raw_event_sections())),
+            (
+                DNS_QUERY,
+                format!("\n{FAR_OUTLIER}{}", raw_event_sections()),
+            ),
             (
                 USER_AGENT,
                 format!("\n{FAR_OUTLIER}{}", raw_event_sections()),
