@@ -2100,7 +2100,13 @@ mod tests {
             tls_sni.fixed_value(CSV).copied()
         );
         assert_eq!(custom_csv_default("tls").map(<[FixedValue]>::len), Some(6));
-        for kind in ["log", "conn", "dns", "", "HTTP"] {
+        let dns_query = clustering_model_type("dns_query").unwrap();
+        assert_eq!(
+            custom_csv_default("dns").map(DefinitionValue::Table),
+            dns_query.fixed_value(CSV).copied()
+        );
+        assert_eq!(custom_csv_default("dns").map(<[FixedValue]>::len), Some(6));
+        for kind in ["log", "conn", "", "HTTP"] {
             assert_eq!(custom_csv_default(kind), None, "{kind}");
         }
     }
@@ -2325,8 +2331,8 @@ mod tests {
             r(InvalidDocument, "type", "1")
         );
         assert_eq!(
-            refused(&with(http_url(), "type", v(r#""dns_query""#))),
-            r(UnknownModelType, "type", "dns_query")
+            refused(&with(http_url(), "type", v(r#""no_such_type""#))),
+            r(UnknownModelType, "type", "no_such_type")
         );
         assert_eq!(
             refused(&with(custom(ModelMethod::Prefix), "type", v(r#""Custom""#))),
@@ -2954,7 +2960,7 @@ mod tests {
     #[test]
     fn custom_raw_event_kind_and_batch_size() {
         let multidimension = custom(ModelMethod::Multidimension);
-        for kind in ["log", "dns", "conn", "HTTP", ""] {
+        for kind in ["log", "conn", "HTTP", ""] {
             assert_eq!(
                 refused(&with(
                     multidimension.clone(),
@@ -3177,7 +3183,12 @@ mod tests {
         }
     }
 
-    const RAW_EVENT_TYPES: [&str; 3] = ["tls_sni", "http_user_agent", "http_url_profile"];
+    const RAW_EVENT_TYPES: [&str; 4] = [
+        "tls_sni",
+        "dns_query",
+        "http_user_agent",
+        "http_url_profile",
+    ];
 
     #[test]
     fn raw_event_type_definitions_pass_at_version_1_only() {
@@ -3197,6 +3208,8 @@ mod tests {
     }
 
     #[test]
+    // Keep the fixed-value refusals of the raw-event types together.
+    #[allow(clippy::too_many_lines)]
     fn raw_event_type_fixed_values() {
         // A different joint distance or eps of `http_url_profile`.
         for (cap, text) in [
@@ -3239,7 +3252,12 @@ mod tests {
         );
 
         // A type that does not fix `mixed_distance` does not take one.
-        for table in [http_url(), catalog("tls_sni"), catalog("http_user_agent")] {
+        for table in [
+            http_url(),
+            catalog("tls_sni"),
+            catalog("dns_query"),
+            catalog("http_user_agent"),
+        ] {
             let mut table = table;
             csv_mut(&mut table).insert(
                 "mixed_distance".to_string(),
@@ -3259,6 +3277,7 @@ mod tests {
         let definitions = [
             http_url(),
             catalog("tls_sni"),
+            catalog("dns_query"),
             catalog("http_user_agent"),
             host_definition("windows", false),
             host_definition("linux", false),
@@ -3287,6 +3306,24 @@ mod tests {
         let mut table = catalog("http_url_profile");
         let column = format_mut(&mut table)[15].as_table_mut().unwrap();
         column.insert("weight".to_string(), v("2147483647"));
+        let text = value_text(&format_mut(&mut table)[15]);
+        assert_eq!(refused(&table), r(FieldFixed, "csv.format[15]", &text));
+
+        // `dns_query` groups by `query` alone, which is its only weighted
+        // column.
+        let mut table = catalog("dns_query");
+        csv_mut(&mut table).insert("prefix_columns".to_string(), v("[14]"));
+        assert_eq!(refused(&table), r(FieldFixed, "csv.prefix_columns", "[14]"));
+        let mut table = catalog("dns_query");
+        let column = format_mut(&mut table)[13].as_table_mut().unwrap();
+        assert_eq!(column.get("name").and_then(Value::as_str), Some("query"));
+        column.insert("weight".to_string(), v("0.0"));
+        let text = value_text(&format_mut(&mut table)[13]);
+        assert_eq!(refused(&table), r(FieldFixed, "csv.format[13]", &text));
+        let mut table = catalog("dns_query");
+        let column = format_mut(&mut table)[15].as_table_mut().unwrap();
+        assert_eq!(column.get("name").and_then(Value::as_str), Some("rtt"));
+        column.insert("data_type".to_string(), v(r#""utf8""#));
         let text = value_text(&format_mut(&mut table)[15]);
         assert_eq!(refused(&table), r(FieldFixed, "csv.format[15]", &text));
     }
@@ -3341,6 +3378,19 @@ mod tests {
             CSV.to_string(),
             Value::Table(toml_table(custom_csv_default("tls").unwrap())),
         );
+        assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom));
+        // A custom Dns definition, with the `[csv]` default of its kind and
+        // a `numbers_of_top_n` for each of its 29 columns.
+        let mut table = with(
+            custom(ModelMethod::Multidimension),
+            "raw_event_kind",
+            v(r#""dns""#),
+        );
+        table.insert(
+            CSV.to_string(),
+            Value::Table(toml_table(custom_csv_default("dns").unwrap())),
+        );
+        let table = with(table, "numbers_of_top_n", v(&format!("{:?}", [30; 29])));
         assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom));
 
         // An integer `eps` is read as a float; (0, 1] includes 1.
@@ -3573,8 +3623,8 @@ mod tests {
             r(BoundViolated, "batch_size", "5000001")
         );
         assert_eq!(
-            refused(&with(bad.clone(), "raw_event_kind", v(r#""dns""#))),
-            r(EventKindNotAllowed, "raw_event_kind", "dns")
+            refused(&with(bad.clone(), "raw_event_kind", v(r#""log""#))),
+            r(EventKindNotAllowed, "raw_event_kind", "log")
         );
         assert_eq!(
             refused(&with(bad.clone(), "type_version", v("1"))),

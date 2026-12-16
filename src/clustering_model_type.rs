@@ -229,6 +229,7 @@ pub(crate) fn raw_event_kinds_of(model: DetectionModel) -> Vec<RawEventKind> {
 const CATALOG: &[ClusteringModelType] = &[
     HTTP_URL,
     TLS_SNI,
+    DNS_QUERY,
     HTTP_USER_AGENT,
     PROCESS_COMMAND_LINE_WINDOWS,
     PROCESS_COMMAND_LINE_LINUX,
@@ -942,6 +943,63 @@ const TLS_SNI: ClusteringModelType = ClusteringModelType {
         한다.",
 };
 
+const DNS_QUERY_FORMAT: &[&[FixedValue]] = &[
+    &column("time", "utf8", 0.0),
+    &column("source", "utf8", 0.0),
+    &column("orig_addr", "utf8", 0.0),
+    &column("orig_port", "enum", 0.0),
+    &column("resp_addr", "utf8", 0.0),
+    &column("resp_port", "enum", 0.0),
+    &column("proto", "enum", 0.0),
+    &column("start_time", "utf8", 0.0),
+    &column("duration", "int64", 0.0),
+    &column("orig_pkts", "int64", 0.0),
+    &column("resp_pkts", "int64", 0.0),
+    &column("orig_l2_bytes", "int64", 0.0),
+    &column("resp_l2_bytes", "int64", 0.0),
+    &column("query", "utf8", RAW_EVENT_FEATURE_WEIGHT),
+    &column("trans_id", "utf8", 0.0),
+    &column("rtt", "int64", 0.0),
+    &column("qclass", "utf8", 0.0),
+    &column("qtype", "utf8", 0.0),
+    &column("rcode", "utf8", 0.0),
+    &column("aa_flag", "utf8", 0.0),
+    &column("tc_flag", "utf8", 0.0),
+    &column("rd_flag", "utf8", 0.0),
+    &column("ra_flag", "utf8", 0.0),
+    &column("ad_flag", "utf8", 0.0),
+    &column("cd_flag", "utf8", 0.0),
+    &column("answers", "utf8", 0.0),
+    &column("authorities", "utf8", 0.0),
+    &column("additionals", "utf8", 0.0),
+    &column("edns", "utf8", 0.0),
+];
+
+const DNS_QUERY_CSV: &[FixedValue] = &prefix_csv(DNS_QUERY_FORMAT, &[13]);
+
+const DNS_QUERY: ClusteringModelType = ClusteringModelType {
+    id: "dns_query",
+    version: 1,
+    order: 4,
+    raw_event_kind: RawEventKind::Dns,
+    method: ModelMethod::Multidimension,
+    approach: ClusteringApproach::Prefix,
+    fixed: &raw_event_fixed("dns", DNS_QUERY_CSV, &[30; 29], RAW_EVENT_PREFIX_EPS),
+    operator_values: HTTP_URL_OPERATOR_VALUES,
+    detection_models: RAW_EVENT_PREFIX_MODELS,
+    ip_columns: &["orig_addr", "resp_addr"],
+    source_column: SourceColumn::Ip("orig_addr"),
+    description_en: "Groups DNS sessions by the shape of the queried name: sessions whose query \
+        tokens share the same leading tokens form one cluster. It looks only at the prefix of \
+        query; the answers, the other response sections, the flags, the response code and every \
+        other column are not compared. The client and server IP addresses are kept but are not \
+        features. It needs a training window of at least 7 days.",
+    description_ko: "DNS 세션의 질의 이름 모양을 토큰 앞부분으로 묶는다. query 토큰의 앞부분이 \
+        같은 세션이 한 클러스터가 된다. query의 앞부분만 보며, 응답과 다른 응답 구역, 플래그, 응답 \
+        코드, 다른 컬럼은 비교하지 않는다. 클라이언트와 서버 IP 주소는 남기지만 특징으로 쓰지 \
+        않는다. 학습 기간은 7일 이상이어야 한다.",
+};
+
 const HTTP_USER_AGENT_FORMAT: &[&[FixedValue]] = &[
     &column("time", "utf8", 0.0),
     &column("source", "utf8", 0.0),
@@ -1142,6 +1200,39 @@ mod tests {
         "pragma",
     ];
 
+    /// The `dns` columns in Giganto 0.40.1 (giganto-client 0.37.0).
+    const DNS_COLUMNS: [&str; 29] = [
+        "time",
+        "source",
+        "orig_addr",
+        "orig_port",
+        "resp_addr",
+        "resp_port",
+        "proto",
+        "start_time",
+        "duration",
+        "orig_pkts",
+        "resp_pkts",
+        "orig_l2_bytes",
+        "resp_l2_bytes",
+        "query",
+        "trans_id",
+        "rtt",
+        "qclass",
+        "qtype",
+        "rcode",
+        "aa_flag",
+        "tc_flag",
+        "rd_flag",
+        "ra_flag",
+        "ad_flag",
+        "cd_flag",
+        "answers",
+        "authorities",
+        "additionals",
+        "edns",
+    ];
+
     /// The `tls` columns in Giganto 0.40.1 (giganto-client 0.37.0).
     const TLS_COLUMNS: [&str; 34] = [
         "time",
@@ -1230,13 +1321,14 @@ mod tests {
     }
 
     #[test]
-    fn catalog_holds_six_recipes_in_order() {
+    fn catalog_holds_seven_recipes_in_order() {
         let types = clustering_model_types();
         assert_eq!(
             types.iter().map(|t| (t.id, t.order)).collect::<Vec<_>>(),
             [
                 ("http_url", 0),
                 ("tls_sni", 1),
+                ("dns_query", 4),
                 ("http_user_agent", 5),
                 ("process_command_line_windows", 6),
                 ("process_command_line_linux", 7),
@@ -1611,7 +1703,7 @@ mod tests {
     }
 
     #[test]
-    // Keep the complete contract of the three types together.
+    // Keep the complete contract of the four types together.
     #[allow(clippy::too_many_lines)]
     fn raw_event_types_match_the_contract() {
         // The id, the kind and its name, the order, the approach, the
@@ -1639,7 +1731,7 @@ mod tests {
             DetectionModel::SourceConcentratedOutlier,
             DetectionModel::ClusterInflowSurge,
         ];
-        let types: [Row; 3] = [
+        let types: [Row; 4] = [
             (
                 "tls_sni",
                 RawEventKind::Tls,
@@ -1647,6 +1739,16 @@ mod tests {
                 1,
                 ClusteringApproach::Prefix,
                 &["server_name"],
+                &[13],
+                &prefix_models,
+            ),
+            (
+                "dns_query",
+                RawEventKind::Dns,
+                "dns",
+                4,
+                ClusteringApproach::Prefix,
+                &["query"],
                 &[13],
                 &prefix_models,
             ),
@@ -1778,7 +1880,7 @@ mod tests {
                     _ => match name {
                         "orig_port" | "resp_port" | "proto" => "enum",
                         "duration" | "orig_pkts" | "resp_pkts" | "orig_l2_bytes"
-                        | "resp_l2_bytes" => "int64",
+                        | "resp_l2_bytes" | "rtt" => "int64",
                         _ => "utf8",
                     },
                 };
@@ -1800,6 +1902,7 @@ mod tests {
                 .collect();
             let expected_prefix: &[&str] = match id {
                 "tls_sni" => &["server_name"],
+                "dns_query" => &["query"],
                 "http_user_agent" => &["user_agent"],
                 _ => &["host", "uri"],
             };
@@ -1825,6 +1928,26 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn dns_query_descriptions_are_the_contract() {
+        let t = clustering_model_type("dns_query").unwrap();
+        assert_eq!(
+            t.description_en,
+            "Groups DNS sessions by the shape of the queried name: sessions whose query tokens \
+             share the same leading tokens form one cluster. It looks only at the prefix of \
+             query; the answers, the other response sections, the flags, the response code and \
+             every other column are not compared. The client and server IP addresses are kept but \
+             are not features. It needs a training window of at least 7 days."
+        );
+        assert_eq!(
+            t.description_ko,
+            "DNS 세션의 질의 이름 모양을 토큰 앞부분으로 묶는다. query 토큰의 앞부분이 같은 \
+             세션이 한 클러스터가 된다. query의 앞부분만 보며, 응답과 다른 응답 구역, 플래그, \
+             응답 코드, 다른 컬럼은 비교하지 않는다. 클라이언트와 서버 IP 주소는 남기지만 \
+             특징으로 쓰지 않는다. 학습 기간은 7일 이상이어야 한다."
+        );
     }
 
     #[test]
@@ -2078,8 +2201,9 @@ mod tests {
             serde_json::from_value(snapshot["kinds"].clone()).unwrap();
         assert_eq!(
             kinds.keys().collect::<Vec<_>>(),
-            ["http", "process_create", "tls"]
+            ["dns", "http", "process_create", "tls"]
         );
+        assert_eq!(kinds["dns"], DNS_COLUMNS);
         assert_eq!(
             kinds["http"],
             [HTTP_URL_COLUMNS.as_slice(), &HTTP_REQUEST_HEADER_COLUMNS].concat()
@@ -2167,6 +2291,7 @@ mod tests {
             let fields = match t.raw_event_kind {
                 RawEventKind::Http => serde_field_names::<raw_event::Http>(),
                 RawEventKind::Tls => serde_field_names::<raw_event::Tls>(),
+                RawEventKind::Dns => serde_field_names::<raw_event::Dns>(),
                 other => panic!("{}: no body struct for {other:?}", t.id),
             };
             let names = column_names(t);
@@ -2180,6 +2305,9 @@ mod tests {
             assert_eq!(body.len(), read, "{}", t.id);
             assert_eq!(Some(body), fields.get(..read), "{}", t.id);
         }
+        let fields = serde_field_names::<raw_event::Dns>();
+        assert_eq!(fields.len(), 27);
+        assert_eq!(Some(fields), DNS_COLUMNS.get(2..));
         let fields = serde_field_names::<raw_event::Tls>();
         assert_eq!(fields.len(), 32);
         assert_eq!(Some(fields), TLS_COLUMNS.get(2..));
@@ -2256,6 +2384,7 @@ mod tests {
             [
                 RawEventKind::Http,
                 RawEventKind::Tls,
+                RawEventKind::Dns,
                 RawEventKind::ProcessCreate
             ]
         );
@@ -2270,6 +2399,7 @@ mod tests {
                 [
                     RawEventKind::Http,
                     RawEventKind::Tls,
+                    RawEventKind::Dns,
                     RawEventKind::ProcessCreate
                 ],
                 "{model:?}"
