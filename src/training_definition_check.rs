@@ -2106,7 +2106,13 @@ mod tests {
             dns_query.fixed_value(CSV).copied()
         );
         assert_eq!(custom_csv_default("dns").map(<[FixedValue]>::len), Some(6));
-        for kind in ["log", "conn", "", "HTTP"] {
+        let conn_shape = clustering_model_type("conn_shape").unwrap();
+        assert_eq!(
+            custom_csv_default("conn").map(DefinitionValue::Table),
+            conn_shape.fixed_value(CSV).copied()
+        );
+        assert_eq!(custom_csv_default("conn").map(<[FixedValue]>::len), Some(5));
+        for kind in ["log", "", "HTTP"] {
             assert_eq!(custom_csv_default(kind), None, "{kind}");
         }
     }
@@ -2960,7 +2966,7 @@ mod tests {
     #[test]
     fn custom_raw_event_kind_and_batch_size() {
         let multidimension = custom(ModelMethod::Multidimension);
-        for kind in ["log", "conn", "HTTP", ""] {
+        for kind in ["log", "HTTP", ""] {
             assert_eq!(
                 refused(&with(
                     multidimension.clone(),
@@ -3183,8 +3189,10 @@ mod tests {
         }
     }
 
-    const RAW_EVENT_TYPES: [&str; 4] = [
+    const RAW_EVENT_TYPES: [&str; 6] = [
         "tls_sni",
+        "conn_shape",
+        "http_request",
         "dns_query",
         "http_user_agent",
         "http_url_profile",
@@ -3211,6 +3219,14 @@ mod tests {
     // Keep the fixed-value refusals of the raw-event types together.
     #[allow(clippy::too_many_lines)]
     fn raw_event_type_fixed_values() {
+        /// A change to one column of a centroid type.
+        enum Change {
+            DropTransform,
+            AddTransform,
+            DataTypeInt64,
+            WeightZero,
+        }
+
         // A different joint distance or eps of `http_url_profile`.
         for (cap, text) in [
             ("{ prefix_distance_cap = 9 }", "{ prefix_distance_cap = 9 }"),
@@ -3255,6 +3271,8 @@ mod tests {
         for table in [
             http_url(),
             catalog("tls_sni"),
+            catalog("conn_shape"),
+            catalog("http_request"),
             catalog("dns_query"),
             catalog("http_user_agent"),
         ] {
@@ -3326,6 +3344,73 @@ mod tests {
         column.insert("data_type".to_string(), v(r#""utf8""#));
         let text = value_text(&format_mut(&mut table)[15]);
         assert_eq!(refused(&table), r(FieldFixed, "csv.format[15]", &text));
+
+        // The centroid types fix their `eps`, their column transforms, data
+        // types and weights, and take no `prefix_columns`.
+        for id in ["conn_shape", "http_request"] {
+            for eps in ["5.0", "0.4", "2"] {
+                assert_eq!(
+                    refused(&with(catalog(id), "eps", v(eps))),
+                    r(FieldFixed, "eps", eps),
+                    "{id}"
+                );
+            }
+            assert_eq!(
+                check(&with(catalog(id), "eps", v("1"))),
+                Ok(catalog_v1(id)),
+                "{id}"
+            );
+            let mut table = catalog(id);
+            csv_mut(&mut table).insert("prefix_columns".to_string(), v("[13]"));
+            assert_eq!(
+                refused(&table),
+                r(FieldFixed, "csv.prefix_columns", "[13]"),
+                "{id}"
+            );
+        }
+        // A dropped or an added `transform`, a changed data type and a
+        // changed weight, each at the column named.
+        for (id, i, name, change) in [
+            ("conn_shape", 9, "duration", Change::DropTransform),
+            ("http_request", 19, "request_len", Change::DropTransform),
+            ("conn_shape", 15, "orig_l2_bytes", Change::AddTransform),
+            ("http_request", 14, "host", Change::AddTransform),
+            ("http_request", 21, "status_code", Change::DataTypeInt64),
+            ("conn_shape", 5, "resp_port", Change::WeightZero),
+        ] {
+            let mut table = catalog(id);
+            let column = format_mut(&mut table)[i].as_table_mut().unwrap();
+            assert_eq!(
+                column.get("name").and_then(Value::as_str),
+                Some(name),
+                "{id}"
+            );
+            match change {
+                Change::DropTransform => {
+                    assert!(column.remove("transform").is_some(), "{id} {name}");
+                }
+                Change::AddTransform => {
+                    assert!(
+                        column
+                            .insert("transform".to_string(), v(r#""log1p""#))
+                            .is_none(),
+                        "{id} {name}"
+                    );
+                }
+                Change::DataTypeInt64 => {
+                    column.insert("data_type".to_string(), v(r#""int64""#));
+                }
+                Change::WeightZero => {
+                    column.insert("weight".to_string(), v("0.0"));
+                }
+            }
+            let text = value_text(&format_mut(&mut table)[i]);
+            assert_eq!(
+                refused(&table),
+                r(FieldFixed, &format!("csv.format[{i}]"), &text),
+                "{id} {name}"
+            );
+        }
     }
 
     /// A custom `multidimension` definition of the raw event kind `kind`
@@ -3391,6 +3476,20 @@ mod tests {
             Value::Table(toml_table(custom_csv_default("dns").unwrap())),
         );
         let table = with(table, "numbers_of_top_n", v(&format!("{:?}", [30; 29])));
+        assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom));
+        // A custom Conn definition, with the `[csv]` default of its kind,
+        // whose columns carry `transform`, and a `numbers_of_top_n` for each
+        // of its 17 columns.
+        let mut table = with(
+            custom(ModelMethod::Multidimension),
+            "raw_event_kind",
+            v(r#""conn""#),
+        );
+        table.insert(
+            CSV.to_string(),
+            Value::Table(toml_table(custom_csv_default("conn").unwrap())),
+        );
+        let table = with(table, "numbers_of_top_n", v(&format!("{:?}", [30; 17])));
         assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom));
 
         // An integer `eps` is read as a float; (0, 1] includes 1.

@@ -1055,6 +1055,10 @@ mod tests {
     const PROCESS: &str = "process";
     /// A model of the `tls_sni` type at its current version.
     const TLS_SNI: &str = "tls-sni";
+    /// A model of the `conn_shape` type at its current version.
+    const CONN_SHAPE: &str = "conn-shape";
+    /// A model of the `http_request` type at its current version.
+    const HTTP_REQUEST: &str = "http-request";
     /// A model of the `dns_query` type at its current version.
     const DNS_QUERY: &str = "dns-query";
     /// A model of the `http_user_agent` type at its current version.
@@ -1077,6 +1081,8 @@ mod tests {
             RDP => Some(catalog("host_daily_rdp", 1)),
             PROCESS => Some(catalog("process_command_line_windows", 2)),
             TLS_SNI => Some(catalog("tls_sni", 1)),
+            CONN_SHAPE => Some(catalog("conn_shape", 1)),
+            HTTP_REQUEST => Some(catalog("http_request", 1)),
             DNS_QUERY => Some(catalog("dns_query", 1)),
             USER_AGENT => Some(catalog("http_user_agent", 1)),
             URL_PROFILE => Some(catalog("http_url_profile", 1)),
@@ -1177,6 +1183,15 @@ mod tests {
         format!("\n{FAR_OUTLIER}\n{SOURCE_CONCENTRATED_OUTLIER}\n{CLUSTER_INFLOW_SURGE}")
     }
 
+    /// Returns the sections completion adds to a `conn_shape` or
+    /// `http_request` detector, which allows no model that needs a token
+    /// pattern.
+    fn centroid_sections() -> String {
+        format!(
+            "\n{FAR_OUTLIER}\n{SOURCE_CONCENTRATED_OUTLIER}\n{CLUSTER_NOVELTY}\n{CLUSTER_INFLOW_SURGE}"
+        )
+    }
+
     /// The rejection of the detector at `index`.
     fn at(
         index: usize,
@@ -1223,6 +1238,8 @@ mod tests {
             (WEB, sections()),
             (PROCESS, format!("\n{FAR_OUTLIER}{}", raw_event_sections())),
             (TLS_SNI, format!("\n{FAR_OUTLIER}{}", raw_event_sections())),
+            (CONN_SHAPE, centroid_sections()),
+            (HTTP_REQUEST, centroid_sections()),
             (
                 DNS_QUERY,
                 format!("\n{FAR_OUTLIER}{}", raw_event_sections()),
@@ -2075,6 +2092,50 @@ mod tests {
             )
             .as_str())
         );
+    }
+
+    #[test]
+    fn centroid_detector_refuses_or_removes_repeated_outlier() {
+        for model in [CONN_SHAPE, HTTP_REQUEST] {
+            let document = format!("{}{REPEATED_OUTLIER}", detector(model));
+            let error = apply(&document).unwrap_err();
+            assert_eq!(
+                error,
+                at(
+                    0,
+                    DetectionModelsSectionError::DisallowedModel {
+                        section: "repeated_outlier".to_owned()
+                    },
+                    None
+                ),
+                "{model}"
+            );
+            assert_eq!(
+                path(&error),
+                "detectors[0].detection_models.repeated_outlier",
+                "{model}"
+            );
+            assert_eq!(
+                recomplete(&document).as_deref(),
+                Ok(format!("{}{}", detector(model), centroid_sections()).as_str()),
+                "{model}"
+            );
+            // Among allowed sections that are kept.
+            let document = format!(
+                "{}{FAR_OUTLIER}{REPEATED_OUTLIER}{CLUSTER_NOVELTY}{CLUSTER_INFLOW_SURGE}",
+                detector(model)
+            );
+            assert!(apply(&document).is_err(), "{model}");
+            assert_eq!(
+                recomplete(&document).as_deref(),
+                Ok(format!(
+                    "{}{FAR_OUTLIER}{CLUSTER_NOVELTY}{CLUSTER_INFLOW_SURGE}\n{SOURCE_CONCENTRATED_OUTLIER}",
+                    detector(model)
+                )
+                .as_str()),
+                "{model}"
+            );
+        }
     }
 
     #[test]

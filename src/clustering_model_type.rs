@@ -229,6 +229,8 @@ pub(crate) fn raw_event_kinds_of(model: DetectionModel) -> Vec<RawEventKind> {
 const CATALOG: &[ClusteringModelType] = &[
     HTTP_URL,
     TLS_SNI,
+    CONN_SHAPE,
+    HTTP_REQUEST,
     DNS_QUERY,
     HTTP_USER_AGENT,
     PROCESS_COMMAND_LINE_WINDOWS,
@@ -259,8 +261,6 @@ const fn column(name: &'static str, data_type: &'static str, weight: f64) -> [Fi
 
 /// Returns a `[csv]` `format` entry whose value the engine reads as
 /// `ln(1 + x)`.
-// Used by the centroid types of a later change; only tests call it until then.
-#[cfg_attr(not(test), allow(dead_code))]
 const fn log1p_column(name: &'static str, data_type: &'static str, weight: f64) -> [FixedValue; 4] {
     let [name, data_type, weight] = column(name, data_type, weight);
     [
@@ -724,6 +724,10 @@ const RAW_EVENT_MAX_DATA_LEN: i64 = 30;
 const RAW_EVENT_LONG_PATTERN_LEN: i64 = 16000;
 /// The `eps` of the raw-event prefix types.
 const RAW_EVENT_PREFIX_EPS: f64 = 5.0;
+/// The `eps` of the raw-event centroid types. It and
+/// `RAW_EVENT_FEATURE_WEIGHT` are the starting points of the RFC; the
+/// weights of the `enum` columns are not measured.
+const RAW_EVENT_CENTROID_EPS: f64 = 1.0;
 /// The `eps` of the raw-event joint-distance types, within (0, 1].
 const RAW_EVENT_JOINT_EPS: f64 = 0.4;
 /// The `prefix_distance_cap` of the raw-event joint-distance types.
@@ -776,6 +780,20 @@ const fn prefix_csv(
             value: DefinitionValue::IntegerList(&[0]),
         },
     ]
+}
+
+/// Returns the `[csv]` of a raw-event centroid type reading `format`: the
+/// `[csv]` of a prefix type without `prefix_columns`.
+const fn centroid_csv(format: &'static [&'static [FixedValue]]) -> [FixedValue; 5] {
+    let [
+        reader,
+        format,
+        _prefix_columns,
+        slot_sizes,
+        time_column,
+        count_columns,
+    ] = prefix_csv(format, &[]);
+    [reader, format, slot_sizes, time_column, count_columns]
 }
 
 /// Returns the `[csv]` of a raw-event joint-distance type: the `[csv]` of a
@@ -879,6 +897,15 @@ const RAW_EVENT_JOINT_MODELS: &[DetectionModel] = &[
     DetectionModel::ClusterInflowSurge,
 ];
 
+/// The detection models of a raw-event centroid type: those of a prefix
+/// type without `RepeatedOutlier`, which needs a token pattern.
+const RAW_EVENT_CENTROID_MODELS: &[DetectionModel] = &[
+    DetectionModel::FarOutlier,
+    DetectionModel::SourceConcentratedOutlier,
+    DetectionModel::ClusterNovelty,
+    DetectionModel::ClusterInflowSurge,
+];
+
 const TLS_SNI_FORMAT: &[&[FixedValue]] = &[
     &column("time", "utf8", 0.0),
     &column("source", "utf8", 0.0),
@@ -939,6 +966,120 @@ const TLS_SNI: ClusteringModelType = ClusteringModelType {
     description_ko: "TLS 세션의 SNI 서버 이름 모양을 토큰 앞부분으로 묶는다. server_name 토큰의 \
         앞부분이 같은 세션이 한 클러스터가 된다. server_name의 앞부분만 보며, 인증서와 JA3 지문, \
         암호 스위트, 다른 컬럼은 비교하지 않는다. SNI가 없는 세션은 한 클러스터가 된다. \
+        클라이언트와 서버 IP 주소는 남기지만 특징으로 쓰지 않는다. 학습 기간은 7일 이상이어야 \
+        한다.",
+};
+
+const CONN_SHAPE_FORMAT: &[&[FixedValue]] = &[
+    &column("time", "utf8", 0.0),
+    &column("source", "utf8", 0.0),
+    &column("orig_addr", "utf8", 0.0),
+    &column("orig_port", "enum", 0.0),
+    &column("resp_addr", "utf8", 0.0),
+    &column("resp_port", "enum", RAW_EVENT_FEATURE_WEIGHT),
+    &column("proto", "enum", RAW_EVENT_FEATURE_WEIGHT),
+    &column("conn_state", "enum", RAW_EVENT_FEATURE_WEIGHT),
+    &column("start_time", "utf8", 0.0),
+    &log1p_column("duration", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &column("service", "enum", RAW_EVENT_FEATURE_WEIGHT),
+    &log1p_column("orig_bytes", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &log1p_column("resp_bytes", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &log1p_column("orig_pkts", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &log1p_column("resp_pkts", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &column("orig_l2_bytes", "int64", 0.0),
+    &column("resp_l2_bytes", "int64", 0.0),
+];
+
+const CONN_SHAPE_CSV: &[FixedValue] = &centroid_csv(CONN_SHAPE_FORMAT);
+
+const CONN_SHAPE: ClusteringModelType = ClusteringModelType {
+    id: "conn_shape",
+    version: 1,
+    order: 2,
+    raw_event_kind: RawEventKind::Conn,
+    method: ModelMethod::Multidimension,
+    approach: ClusteringApproach::Centroid,
+    fixed: &raw_event_fixed("conn", CONN_SHAPE_CSV, &[30; 17], RAW_EVENT_CENTROID_EPS),
+    operator_values: HTTP_URL_OPERATOR_VALUES,
+    detection_models: RAW_EVENT_CENTROID_MODELS,
+    ip_columns: &["orig_addr", "resp_addr"],
+    source_column: SourceColumn::Ip("orig_addr"),
+    description_en: "Groups Conn sessions around centroids of their protocol, connection state, \
+        service, responder port and size: duration, bytes and packets in each direction. The \
+        numeric features are compared on a log scale. The IP addresses, the originator port, the \
+        time and the layer-2 byte counts are not compared. The originator and responder IP \
+        addresses are kept but are not features. It needs a training window of at least 7 days.",
+    description_ko: "Conn 세션을 프로토콜, 연결 상태, 서비스, 응답 포트와 세션 크기(지속 시간, \
+        방향별 바이트와 패킷 수)의 중심점으로 묶는다. 수치 특징은 로그 척도로 비교한다. IP 주소, \
+        출발 포트, 시각, L2 바이트 수는 비교하지 않는다. 출발지와 응답지 IP 주소는 남기지만 \
+        특징으로 쓰지 않는다. 학습 기간은 7일 이상이어야 한다.",
+};
+
+const HTTP_REQUEST_FORMAT: &[&[FixedValue]] = &[
+    &column("time", "utf8", 0.0),
+    &column("source", "utf8", 0.0),
+    &column("orig_addr", "utf8", 0.0),
+    &column("orig_port", "enum", 0.0),
+    &column("resp_addr", "utf8", 0.0),
+    &column("resp_port", "enum", 0.0),
+    &column("proto", "enum", 0.0),
+    &column("start_time", "utf8", 0.0),
+    &log1p_column("duration", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &log1p_column("orig_pkts", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &log1p_column("resp_pkts", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &log1p_column("orig_l2_bytes", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &log1p_column("resp_l2_bytes", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &column("method", "enum", RAW_EVENT_FEATURE_WEIGHT),
+    &column("host", "utf8", 0.0),
+    &column("uri", "utf8", 0.0),
+    &column("referer", "utf8", 0.0),
+    &column("version", "utf8", 0.0),
+    &column("user_agent", "utf8", 0.0),
+    &log1p_column("request_len", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &log1p_column("response_len", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &column("status_code", "enum", RAW_EVENT_FEATURE_WEIGHT),
+    &column("status_msg", "utf8", 0.0),
+    &column("username", "utf8", 0.0),
+    &column("password", "utf8", 0.0),
+    &column("cookie", "utf8", 0.0),
+    &column("content_encoding", "utf8", 0.0),
+    &column("content_type", "enum", RAW_EVENT_FEATURE_WEIGHT),
+    &column("cache_control", "utf8", 0.0),
+    &column("filenames", "utf8", 0.0),
+    &column("mime_types", "utf8", 0.0),
+    &column("body", "utf8", 0.0),
+    &column("state", "utf8", 0.0),
+    &column("request_header_names", "utf8", 0.0),
+    &column("accept", "utf8", 0.0),
+    &column("connection", "utf8", 0.0),
+    &column("accept_encoding", "utf8", 0.0),
+    &column("accept_language", "utf8", 0.0),
+    &column("pragma", "utf8", 0.0),
+];
+
+const HTTP_REQUEST_CSV: &[FixedValue] = &centroid_csv(HTTP_REQUEST_FORMAT);
+
+const HTTP_REQUEST: ClusteringModelType = ClusteringModelType {
+    id: "http_request",
+    version: 1,
+    order: 3,
+    raw_event_kind: RawEventKind::Http,
+    method: ModelMethod::Multidimension,
+    approach: ClusteringApproach::Centroid,
+    fixed: &raw_event_fixed("http", HTTP_REQUEST_CSV, &[30; 39], RAW_EVENT_CENTROID_EPS),
+    operator_values: HTTP_URL_OPERATOR_VALUES,
+    detection_models: RAW_EVENT_CENTROID_MODELS,
+    ip_columns: &["orig_addr", "resp_addr"],
+    source_column: SourceColumn::Ip("orig_addr"),
+    description_en: "Groups HTTP requests around centroids of their method, status code, content \
+        type and size: request and response lengths, duration, and packets and layer-2 bytes in \
+        each direction. The numeric features are compared on a log scale. The host, the URI, the \
+        user agent, the other strings, the IP addresses, the ports, the protocol and the time are \
+        not compared. The client and server IP addresses are kept but are not features. It needs \
+        a training window of at least 7 days.",
+    description_ko: "HTTP 요청을 메서드, 상태 코드, 콘텐츠 유형과 크기(요청·응답 길이, 지속 시간, \
+        방향별 패킷 수와 L2 바이트 수)의 중심점으로 묶는다. 수치 특징은 로그 척도로 비교한다. \
+        host, URI, user agent, 다른 문자열, IP 주소, 포트, 프로토콜, 시각은 비교하지 않는다. \
         클라이언트와 서버 IP 주소는 남기지만 특징으로 쓰지 않는다. 학습 기간은 7일 이상이어야 \
         한다.",
 };
@@ -1233,6 +1374,27 @@ mod tests {
         "edns",
     ];
 
+    /// The `conn` columns in Giganto 0.40.1 (giganto-client 0.37.0).
+    const CONN_COLUMNS: [&str; 17] = [
+        "time",
+        "source",
+        "orig_addr",
+        "orig_port",
+        "resp_addr",
+        "resp_port",
+        "proto",
+        "conn_state",
+        "start_time",
+        "duration",
+        "service",
+        "orig_bytes",
+        "resp_bytes",
+        "orig_pkts",
+        "resp_pkts",
+        "orig_l2_bytes",
+        "resp_l2_bytes",
+    ];
+
     /// The `tls` columns in Giganto 0.40.1 (giganto-client 0.37.0).
     const TLS_COLUMNS: [&str; 34] = [
         "time",
@@ -1321,13 +1483,15 @@ mod tests {
     }
 
     #[test]
-    fn catalog_holds_seven_recipes_in_order() {
+    fn catalog_holds_nine_recipes_in_order() {
         let types = clustering_model_types();
         assert_eq!(
             types.iter().map(|t| (t.id, t.order)).collect::<Vec<_>>(),
             [
                 ("http_url", 0),
                 ("tls_sni", 1),
+                ("conn_shape", 2),
+                ("http_request", 3),
                 ("dns_query", 4),
                 ("http_user_agent", 5),
                 ("process_command_line_windows", 6),
@@ -1703,7 +1867,7 @@ mod tests {
     }
 
     #[test]
-    // Keep the complete contract of the four types together.
+    // Keep the complete contract of the six types together.
     #[allow(clippy::too_many_lines)]
     fn raw_event_types_match_the_contract() {
         // The id, the kind and its name, the order, the approach, the
@@ -1731,7 +1895,29 @@ mod tests {
             DetectionModel::SourceConcentratedOutlier,
             DetectionModel::ClusterInflowSurge,
         ];
-        let types: [Row; 4] = [
+        let centroid_models = [
+            DetectionModel::FarOutlier,
+            DetectionModel::SourceConcentratedOutlier,
+            DetectionModel::ClusterNovelty,
+            DetectionModel::ClusterInflowSurge,
+        ];
+        let conn_shape_log1p = [
+            "duration",
+            "orig_bytes",
+            "resp_bytes",
+            "orig_pkts",
+            "resp_pkts",
+        ];
+        let http_request_log1p = [
+            "duration",
+            "orig_pkts",
+            "resp_pkts",
+            "orig_l2_bytes",
+            "resp_l2_bytes",
+            "request_len",
+            "response_len",
+        ];
+        let types: [Row; 6] = [
             (
                 "tls_sni",
                 RawEventKind::Tls,
@@ -1741,6 +1927,47 @@ mod tests {
                 &["server_name"],
                 &[13],
                 &prefix_models,
+            ),
+            (
+                "conn_shape",
+                RawEventKind::Conn,
+                "conn",
+                2,
+                ClusteringApproach::Centroid,
+                &[
+                    "resp_port",
+                    "proto",
+                    "conn_state",
+                    "duration",
+                    "service",
+                    "orig_bytes",
+                    "resp_bytes",
+                    "orig_pkts",
+                    "resp_pkts",
+                ],
+                &[],
+                &centroid_models,
+            ),
+            (
+                "http_request",
+                RawEventKind::Http,
+                "http",
+                3,
+                ClusteringApproach::Centroid,
+                &[
+                    "duration",
+                    "orig_pkts",
+                    "resp_pkts",
+                    "orig_l2_bytes",
+                    "resp_l2_bytes",
+                    "method",
+                    "request_len",
+                    "response_len",
+                    "status_code",
+                    "content_type",
+                ],
+                &[],
+                &centroid_models,
             ),
             (
                 "dns_query",
@@ -1776,6 +2003,12 @@ mod tests {
         for (id, kind, kind_name, order, approach, weighted, prefix_columns, models) in types {
             let t = clustering_model_type(id).unwrap();
             let joint = approach == ClusteringApproach::Joint;
+            let centroid = approach == ClusteringApproach::Centroid;
+            let log1p: &[&str] = match id {
+                "conn_shape" => &conn_shape_log1p,
+                "http_request" => &http_request_log1p,
+                _ => &[],
+            };
             assert_eq!((t.version, t.order), (1, order), "{id}");
             assert_eq!(t.raw_event_kind, kind, "{id}");
             assert_eq!(t.method, ModelMethod::Multidimension, "{id}");
@@ -1818,7 +2051,11 @@ mod tests {
             assert_eq!(string(t.fixed, "algorithm"), "dbscan", "{id}");
             assert_eq!(
                 t.fixed_value("eps"),
-                Some(&DefinitionValue::Float(if joint { 0.4 } else { 5.0 })),
+                Some(&DefinitionValue::Float(match approach {
+                    ClusteringApproach::Prefix => 5.0,
+                    ClusteringApproach::Centroid => 1.0,
+                    ClusteringApproach::Joint => 0.4,
+                })),
                 "{id}"
             );
 
@@ -1831,6 +2068,9 @@ mod tests {
                 "time_column",
                 "count_columns",
             ];
+            if centroid {
+                parts.retain(|p| *p != "prefix_columns");
+            }
             if joint {
                 parts.push("mixed_distance");
             }
@@ -1840,7 +2080,9 @@ mod tests {
                 table_value(HTTP_URL_CSV, "reader"),
                 "{id}"
             );
-            assert_eq!(integer_list(csv, "prefix_columns"), prefix_columns, "{id}");
+            if !centroid {
+                assert_eq!(integer_list(csv, "prefix_columns"), prefix_columns, "{id}");
+            }
             assert_eq!(integer_list(csv, "slot_sizes"), [60], "{id}");
             assert_eq!(
                 table_value(csv, "time_column"),
@@ -1870,19 +2112,32 @@ mod tests {
             );
             for (i, c) in format(t).iter().enumerate() {
                 let name = string(c, "name");
+                let mut keys = vec!["name", "data_type", "weight"];
+                if log1p.contains(&name) {
+                    keys.push("transform");
+                    assert_eq!(string(c, "transform"), "log1p", "{id} {name}");
+                }
                 assert_eq!(
                     c.iter().map(|f| f.key).collect::<Vec<_>>(),
-                    ["name", "data_type", "weight"],
+                    keys,
                     "{id} {name}"
                 );
-                let data_type = match kind {
-                    RawEventKind::Http => HTTP_URL_DATA_TYPES.get(i).copied().unwrap_or("utf8"),
-                    _ => match name {
-                        "orig_port" | "resp_port" | "proto" => "enum",
-                        "duration" | "orig_pkts" | "resp_pkts" | "orig_l2_bytes"
-                        | "resp_l2_bytes" | "rtt" => "int64",
-                        _ => "utf8",
-                    },
+                let data_type = match (kind, name) {
+                    (RawEventKind::Http, "status_code" | "content_type")
+                        if id == "http_request" =>
+                    {
+                        "enum"
+                    }
+                    (RawEventKind::Http, _) => {
+                        HTTP_URL_DATA_TYPES.get(i).copied().unwrap_or("utf8")
+                    }
+                    (_, "orig_port" | "resp_port" | "proto" | "conn_state" | "service") => "enum",
+                    (
+                        _,
+                        "duration" | "orig_bytes" | "resp_bytes" | "orig_pkts" | "resp_pkts"
+                        | "orig_l2_bytes" | "resp_l2_bytes" | "rtt",
+                    ) => "int64",
+                    _ => "utf8",
                 };
                 assert_eq!(string(c, "data_type"), data_type, "{id} {name}");
                 let weight = if weighted.contains(&name) {
@@ -1904,6 +2159,7 @@ mod tests {
                 "tls_sni" => &["server_name"],
                 "dns_query" => &["query"],
                 "http_user_agent" => &["user_agent"],
+                "conn_shape" | "http_request" => &[],
                 _ => &["host", "uri"],
             };
             assert_eq!(prefix_names, expected_prefix, "{id}");
@@ -1916,6 +2172,16 @@ mod tests {
             }
             assert!(t.description_en.contains("not compared"), "{id}");
             assert!(t.description_ko.contains("비교하지 않는다"), "{id}");
+            assert_eq!(
+                t.description_en.contains("compared on a log scale"),
+                centroid,
+                "{id}"
+            );
+            assert_eq!(
+                t.description_ko.contains("로그 척도로 비교한다"),
+                centroid,
+                "{id}"
+            );
             assert_eq!(
                 t.description_en.contains("without SNI"),
                 id == "tls_sni",
@@ -1951,6 +2217,60 @@ mod tests {
     }
 
     #[test]
+    fn centroid_descriptions_are_the_contract() {
+        let t = clustering_model_type("conn_shape").unwrap();
+        assert_eq!(
+            t.description_en,
+            "Groups Conn sessions around centroids of their protocol, connection state, service, \
+             responder port and size: duration, bytes and packets in each direction. The numeric \
+             features are compared on a log scale. The IP addresses, the originator port, the \
+             time and the layer-2 byte counts are not compared. The originator and responder IP \
+             addresses are kept but are not features. It needs a training window of at least 7 \
+             days."
+        );
+        assert_eq!(
+            t.description_ko,
+            "Conn 세션을 프로토콜, 연결 상태, 서비스, 응답 포트와 세션 크기(지속 시간, 방향별 \
+             바이트와 패킷 수)의 중심점으로 묶는다. 수치 특징은 로그 척도로 비교한다. IP 주소, \
+             출발 포트, 시각, L2 바이트 수는 비교하지 않는다. 출발지와 응답지 IP 주소는 남기지만 \
+             특징으로 쓰지 않는다. 학습 기간은 7일 이상이어야 한다."
+        );
+        let t = clustering_model_type("http_request").unwrap();
+        assert_eq!(
+            t.description_en,
+            "Groups HTTP requests around centroids of their method, status code, content type and \
+             size: request and response lengths, duration, and packets and layer-2 bytes in each \
+             direction. The numeric features are compared on a log scale. The host, the URI, the \
+             user agent, the other strings, the IP addresses, the ports, the protocol and the time \
+             are not compared. The client and server IP addresses are kept but are not features. \
+             It needs a training window of at least 7 days."
+        );
+        assert_eq!(
+            t.description_ko,
+            "HTTP 요청을 메서드, 상태 코드, 콘텐츠 유형과 크기(요청·응답 길이, 지속 시간, 방향별 \
+             패킷 수와 L2 바이트 수)의 중심점으로 묶는다. 수치 특징은 로그 척도로 비교한다. \
+             host, URI, user agent, 다른 문자열, IP 주소, 포트, 프로토콜, 시각은 비교하지 \
+             않는다. 클라이언트와 서버 IP 주소는 남기지만 특징으로 쓰지 않는다. 학습 기간은 7일 \
+             이상이어야 한다."
+        );
+    }
+
+    #[test]
+    fn each_approach_agrees_with_its_csv() {
+        for t in clustering_model_types() {
+            let csv = csv(t);
+            let prefix_columns = csv.iter().any(|f| f.key == "prefix_columns");
+            let mixed_distance = csv.iter().any(|f| f.key == "mixed_distance");
+            let expected = match t.approach {
+                ClusteringApproach::Prefix => (true, false),
+                ClusteringApproach::Joint => (true, true),
+                ClusteringApproach::Centroid => (false, false),
+            };
+            assert_eq!((prefix_columns, mixed_distance), expected, "{}", t.id);
+        }
+    }
+
+    #[test]
     fn only_http_url_profile_takes_the_joint_approach() {
         for t in clustering_model_types() {
             assert_eq!(
@@ -1978,22 +2298,34 @@ mod tests {
     }
 
     /// Returns the name of every column of the `[csv]` `csv` whose
-    /// `transform` breaks the contract: a value other than `"log1p"`, a
-    /// column that is not `int64` or `float64`, or any transform in a `[csv]`
-    /// with `mixed_distance`.
+    /// `transform` or weight breaks the contract: a transform with a value
+    /// other than `"log1p"`, on a column that is not `int64` or `float64`,
+    /// on a column whose weight is not 1, or in a `[csv]` with
+    /// `mixed_distance`; or an `enum` column whose weight is neither 0 nor 1.
     fn column_transform_faults(csv: &[FixedValue]) -> Vec<&'static str> {
         let mixed_distance = csv.iter().any(|f| f.key == "mixed_distance");
         let DefinitionValue::TableList(format) = table_value(csv, "format") else {
             panic!("format is not a list of tables");
         };
+        let weight = |c: &[FixedValue]| match c.iter().find(|f| f.key == "weight") {
+            Some(FixedValue {
+                value: DefinitionValue::Float(w),
+                ..
+            }) => Some(w.to_bits()),
+            _ => None,
+        };
         format
             .iter()
             .filter(|c| {
-                c.iter().find(|f| f.key == "transform").is_some_and(|t| {
+                let transform_fault = c.iter().find(|f| f.key == "transform").is_some_and(|t| {
                     t.value != DefinitionValue::String("log1p")
                         || !["int64", "float64"].contains(&string(c, "data_type"))
+                        || weight(c) != Some(1.0_f64.to_bits())
                         || mixed_distance
-                })
+                });
+                let enum_fault = string(c, "data_type") == "enum"
+                    && ![Some(0.0_f64.to_bits()), Some(1.0_f64.to_bits())].contains(&weight(c));
+                transform_fault || enum_fault
             })
             .map(|c| string(c, "name"))
             .collect()
@@ -2015,6 +2347,9 @@ mod tests {
             &log1p_column("request_len", "int64", 1.0),
             &log1p_column("ratio", "float64", 1.0),
             &log1p_column("uri", "utf8", 1.0),
+            &log1p_column("response_len", "int64", 0.0),
+            &column("method", "enum", 1.0),
+            &column("status_code", "enum", 2.0),
             &[
                 FixedValue {
                     key: "name",
@@ -2023,6 +2358,10 @@ mod tests {
                 FixedValue {
                     key: "data_type",
                     value: DefinitionValue::String("int64"),
+                },
+                FixedValue {
+                    key: "weight",
+                    value: DefinitionValue::Float(1.0),
                 },
                 FixedValue {
                     key: "transform",
@@ -2044,11 +2383,28 @@ mod tests {
         for t in clustering_model_types() {
             assert!(column_transform_faults(csv(t)).is_empty(), "{}", t.id);
         }
+        assert!(
+            clustering_model_types()
+                .iter()
+                .flat_map(|t| format(t).iter())
+                .any(|c| c.iter().any(|f| f.key == "transform")),
+            "no catalog column has a transform"
+        );
 
-        assert_eq!(column_transform_faults(PREFIX), ["uri", "duration"]);
+        assert_eq!(
+            column_transform_faults(PREFIX),
+            ["uri", "response_len", "status_code", "duration"]
+        );
         assert_eq!(
             column_transform_faults(JOINT),
-            ["request_len", "ratio", "uri", "duration"]
+            [
+                "request_len",
+                "ratio",
+                "uri",
+                "response_len",
+                "status_code",
+                "duration"
+            ]
         );
     }
 
@@ -2072,6 +2428,14 @@ mod tests {
                 }]),
             }
         );
+
+        let centroid = centroid_csv(HTTP_URL_FORMAT);
+        let without_prefix_columns: Vec<_> = HTTP_URL_CSV
+            .iter()
+            .filter(|f| f.key != "prefix_columns")
+            .copied()
+            .collect();
+        assert_eq!(centroid.as_slice(), without_prefix_columns);
 
         let fixed = raw_event_fixed("http", HTTP_URL_CSV, &[30; 33], RAW_EVENT_PREFIX_EPS);
         assert_eq!(fixed.as_slice(), HTTP_URL_FIXED);
@@ -2155,7 +2519,11 @@ mod tests {
     fn ip_columns_have_weight_zero_and_are_not_prefix_columns() {
         for t in clustering_model_types() {
             let format = format(t);
-            let prefix_columns = integer_list(csv(t), "prefix_columns");
+            let prefix_columns = if csv(t).iter().any(|f| f.key == "prefix_columns") {
+                integer_list(csv(t), "prefix_columns")
+            } else {
+                &[]
+            };
             let source = match t.source_column {
                 SourceColumn::Ip(name) | SourceColumn::Endpoint(name) => name,
             };
@@ -2201,8 +2569,9 @@ mod tests {
             serde_json::from_value(snapshot["kinds"].clone()).unwrap();
         assert_eq!(
             kinds.keys().collect::<Vec<_>>(),
-            ["dns", "http", "process_create", "tls"]
+            ["conn", "dns", "http", "process_create", "tls"]
         );
+        assert_eq!(kinds["conn"], CONN_COLUMNS);
         assert_eq!(kinds["dns"], DNS_COLUMNS);
         assert_eq!(
             kinds["http"],
@@ -2289,6 +2658,7 @@ mod tests {
                 continue;
             }
             let fields = match t.raw_event_kind {
+                RawEventKind::Conn => serde_field_names::<raw_event::Conn>(),
                 RawEventKind::Http => serde_field_names::<raw_event::Http>(),
                 RawEventKind::Tls => serde_field_names::<raw_event::Tls>(),
                 RawEventKind::Dns => serde_field_names::<raw_event::Dns>(),
@@ -2305,6 +2675,9 @@ mod tests {
             assert_eq!(body.len(), read, "{}", t.id);
             assert_eq!(Some(body), fields.get(..read), "{}", t.id);
         }
+        let fields = serde_field_names::<raw_event::Conn>();
+        assert_eq!(fields.len(), 15);
+        assert_eq!(Some(fields), CONN_COLUMNS.get(2..));
         let fields = serde_field_names::<raw_event::Dns>();
         assert_eq!(fields.len(), 27);
         assert_eq!(Some(fields), DNS_COLUMNS.get(2..));
@@ -2380,7 +2753,7 @@ mod tests {
             [RawEventKind::Http]
         );
         assert_eq!(
-            raw_event_kinds_of(DetectionModel::FarOutlier),
+            raw_event_kinds_of(DetectionModel::RepeatedOutlier),
             [
                 RawEventKind::Http,
                 RawEventKind::Tls,
@@ -2389,7 +2762,7 @@ mod tests {
             ]
         );
         for model in [
-            DetectionModel::RepeatedOutlier,
+            DetectionModel::FarOutlier,
             DetectionModel::SourceConcentratedOutlier,
             DetectionModel::ClusterNovelty,
             DetectionModel::ClusterInflowSurge,
@@ -2399,6 +2772,7 @@ mod tests {
                 [
                     RawEventKind::Http,
                     RawEventKind::Tls,
+                    RawEventKind::Conn,
                     RawEventKind::Dns,
                     RawEventKind::ProcessCreate
                 ],
