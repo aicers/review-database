@@ -2,6 +2,25 @@
   "giganto": "0.40.1",
   "gigantoClient": "0.37.0",
   "kinds": {
+    "conn": [
+      "time",
+      "source",
+      "orig_addr",
+      "orig_port",
+      "resp_addr",
+      "resp_port",
+      "proto",
+      "conn_state",
+      "start_time",
+      "duration",
+      "service",
+      "orig_bytes",
+      "resp_bytes",
+      "orig_pkts",
+      "resp_pkts",
+      "orig_l2_bytes",
+      "resp_l2_bytes"
+    ],
     "dns": [
       "time",
       "source",

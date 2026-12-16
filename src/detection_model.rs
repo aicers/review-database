@@ -3441,7 +3441,7 @@ rdp_brute_force.enabled = false
             family: DetectionFamily::ClusteringAnomaly,
             categories: &[],
             learning_method: LearningMethod::Unsupervised,
-            raw_event_kinds: &[R::Http, R::Tls, R::Dns, R::ProcessCreate],
+            raw_event_kinds: &[R::Http, R::Tls, R::Conn, R::Dns, R::ProcessCreate],
             primary_subject: PrimarySubjectKind::RawEvent,
             score_meaning: "Prefix approach: token distance of the outlier pattern to the \
                             nearest cluster (1 \u{2212} matched share, 0\u{2013}1); centroid \
@@ -3489,11 +3489,18 @@ rdp_brute_force.enabled = false
         );
         for (model, section, primary_subject, score_meaning) in rows {
             assert_eq!(section_name(model), section, "{model:?}");
+            // `RepeatedOutlier` needs a token pattern, which the centroid
+            // types of Conn do not have.
+            let raw_event_kinds: &[R] = if model == DetectionModel::RepeatedOutlier {
+                &[R::Http, R::Tls, R::Dns, R::ProcessCreate]
+            } else {
+                &[R::Http, R::Tls, R::Conn, R::Dns, R::ProcessCreate]
+            };
             let expected = DetectionModelProperties {
                 family: DetectionFamily::ClusteringAnomaly,
                 categories: &[],
                 learning_method: LearningMethod::Unsupervised,
-                raw_event_kinds: &[R::Http, R::Tls, R::Dns, R::ProcessCreate],
+                raw_event_kinds,
                 primary_subject,
                 score_meaning,
                 requires_device_account_identification: false,
@@ -4040,10 +4047,12 @@ rdp_brute_force.enabled = false
             assert_eq!(properties(model).raw_event_kinds, from_catalog, "{model:?}");
             assert_eq!(
                 properties(model).raw_event_kinds,
-                if model == DetectionModel::LabelDbMatch {
-                    &[R::Http][..]
-                } else {
-                    &[R::Http, R::Tls, R::Dns, R::ProcessCreate][..]
+                match model {
+                    DetectionModel::LabelDbMatch => &[R::Http][..],
+                    DetectionModel::RepeatedOutlier => {
+                        &[R::Http, R::Tls, R::Dns, R::ProcessCreate][..]
+                    }
+                    _ => &[R::Http, R::Tls, R::Conn, R::Dns, R::ProcessCreate][..],
                 },
                 "{model:?}"
             );
