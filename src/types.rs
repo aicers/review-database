@@ -62,6 +62,7 @@ mod private {
     impl Sealed for tables::SentaEndpointInstall {}
     impl Sealed for tables::SentaEndpointKeysetDocument {}
     impl Sealed for tables::SentaEndpointRecoveryKeyDocument {}
+    impl Sealed for tables::SentaEndpointShellCloseStatement {}
     impl Sealed for tables::ExternalService {}
     impl Sealed for types::Status {}
     impl Sealed for tables::Template {}

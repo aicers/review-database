@@ -333,6 +333,9 @@ pub enum SentaEndpointError {
     /// The command has no row.
     #[error("no senta endpoint command {command_id}")]
     CommandNotFound { command_id: Uuid },
+    /// The command belongs to another endpoint.
+    #[error("senta endpoint command {command_id} does not belong to endpoint {endpoint_id}")]
+    CommandOfAnotherEndpoint { command_id: Uuid, endpoint_id: Uuid },
     /// The command already has a row.
     #[error("senta endpoint command {command_id} already exists")]
     CommandExists { command_id: Uuid },
@@ -956,7 +959,7 @@ impl<'d, R: Row> Table<'d, R> {
     }
 
     /// Returns the row stored under `key`.
-    fn row(&self, key: &[u8]) -> Result<Option<R>> {
+    pub(super) fn row(&self, key: &[u8]) -> Result<Option<R>> {
         self.map
             .db
             .get_cf(self.map.cf, key)
@@ -966,7 +969,7 @@ impl<'d, R: Row> Table<'d, R> {
     }
 
     /// Returns every row whose key starts with `prefix`, in key order.
-    fn rows_with_prefix(&self, prefix: &[u8]) -> Result<Vec<R>> {
+    pub(super) fn rows_with_prefix(&self, prefix: &[u8]) -> Result<Vec<R>> {
         let mut opts = rocksdb::ReadOptions::default();
         opts.set_iterate_range(rocksdb::PrefixRange(prefix));
         self.map

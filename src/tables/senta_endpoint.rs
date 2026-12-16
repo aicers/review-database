@@ -4,7 +4,9 @@
 //! documents, the enrolled endpoints, their enrollment attempts and their
 //! commands, which the deletion-guarded transaction methods of
 //! [`Store`](crate::Store) write together, are in `trust`, with their own
-//! key encoding. The rest of this module is the observation tables.
+//! key encoding. Shell close statements are in `shell_close_statement`,
+//! inserted once by a deletion-guarded Store transaction that commits durably
+//! before returning its result. The rest of this module is the observation tables.
 //!
 //! `REview` keeps what it observes of its endpoints in nine tables: the
 //! active list it applied, the state of each Giganto node's endpoint entry,
@@ -45,7 +47,8 @@
 //!   by its prefix length as one byte.
 //!
 //! Per-endpoint tables start their keys with the endpoint id, except IP
-//! history, which starts with customer id and IP to bound address lookups.
+//! history, which starts with customer id and IP to bound address lookups,
+//! and shell close statements, which start with customer id and endpoint id.
 //! The endpoint id encoding has a fixed length, so a prefix read covers
 //! exactly the rows of that endpoint.
 
@@ -56,6 +59,7 @@ mod giganto_entry;
 mod giganto_last_received;
 mod giganto_loss;
 mod ip_history;
+pub(super) mod shell_close_statement;
 mod status_report;
 pub(super) mod trust;
 mod unenroll_request;
@@ -85,6 +89,9 @@ pub use self::giganto_loss::{
     SentaEndpointGigantoLoss, SentaEndpointGigantoLossKey, SentaEndpointGigantoLossTable,
 };
 pub use self::ip_history::{SentaEndpointIpHistory, SentaEndpointIpHistoryTable};
+pub use self::shell_close_statement::{
+    SentaEndpointShellCloseStatement, SentaEndpointShellCloseStatementOutcome,
+};
 pub use self::status_report::{SentaEndpointStatusReport, SentaEndpointStatusReportTable};
 pub use self::unenroll_request::{SentaEndpointUnenrollRequest, SentaEndpointUnenrollRequestTable};
 use crate::{EXCLUSIVE, Map};
