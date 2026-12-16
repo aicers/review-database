@@ -1053,6 +1053,12 @@ mod tests {
     /// A model of the `process_command_line_windows` type at its current
     /// version.
     const PROCESS: &str = "process";
+    /// A model of the `tls_sni` type at its current version.
+    const TLS_SNI: &str = "tls-sni";
+    /// A model of the `http_user_agent` type at its current version.
+    const USER_AGENT: &str = "user-agent";
+    /// A model of the `http_url_profile` type at its current version.
+    const URL_PROFILE: &str = "url-profile";
 
     fn types(name: &str) -> Option<ClusteringModelTypeRef> {
         let catalog = |id: &str, version| ClusteringModelTypeRef::Catalog {
@@ -1068,6 +1074,9 @@ mod tests {
             OLD_TLS => Some(catalog("server_daily_tls", 0)),
             RDP => Some(catalog("host_daily_rdp", 1)),
             PROCESS => Some(catalog("process_command_line_windows", 2)),
+            TLS_SNI => Some(catalog("tls_sni", 1)),
+            USER_AGENT => Some(catalog("http_user_agent", 1)),
+            URL_PROFILE => Some(catalog("http_url_profile", 1)),
             _ => None,
         }
     }
@@ -1158,6 +1167,13 @@ mod tests {
         )
     }
 
+    /// Returns the sections completion adds to a `http_url_profile`
+    /// detector, which allows no model that follows a token pattern across
+    /// rounds.
+    fn joint_sections() -> String {
+        format!("\n{FAR_OUTLIER}\n{SOURCE_CONCENTRATED_OUTLIER}\n{CLUSTER_INFLOW_SURGE}")
+    }
+
     /// The rejection of the detector at `index`.
     fn at(
         index: usize,
@@ -1203,6 +1219,12 @@ mod tests {
         for (model, allowed) in [
             (WEB, sections()),
             (PROCESS, format!("\n{FAR_OUTLIER}{}", raw_event_sections())),
+            (TLS_SNI, format!("\n{FAR_OUTLIER}{}", raw_event_sections())),
+            (
+                USER_AGENT,
+                format!("\n{FAR_OUTLIER}{}", raw_event_sections()),
+            ),
+            (URL_PROFILE, joint_sections()),
         ] {
             let document = detector(model);
             both(&document, &format!("{document}{allowed}"));
@@ -2001,6 +2023,50 @@ mod tests {
                 "{}source_sensors = {{ \"43\" = [\"s3\"] }}\n",
                 sourced(RDP, r#"["43"]"#)
             ),
+        );
+    }
+
+    #[test]
+    fn joint_detector_refuses_or_removes_the_pattern_models() {
+        for (section, body) in [
+            ("cluster_novelty", CLUSTER_NOVELTY),
+            ("repeated_outlier", REPEATED_OUTLIER),
+        ] {
+            let document = format!("{}{body}", detector(URL_PROFILE));
+            let error = apply(&document).unwrap_err();
+            assert_eq!(
+                error,
+                at(
+                    0,
+                    DetectionModelsSectionError::DisallowedModel {
+                        section: section.to_owned()
+                    },
+                    None
+                )
+            );
+            assert_eq!(
+                path(&error),
+                format!("detectors[0].detection_models.{section}")
+            );
+            assert_eq!(
+                recomplete(&document).as_deref(),
+                Ok(format!("{}{}", detector(URL_PROFILE), joint_sections()).as_str()),
+                "{section}"
+            );
+        }
+        // Both, among allowed sections that are kept.
+        let document = format!(
+            "{}{FAR_OUTLIER}{REPEATED_OUTLIER}{CLUSTER_NOVELTY}{CLUSTER_INFLOW_SURGE}",
+            detector(URL_PROFILE)
+        );
+        assert!(apply(&document).is_err());
+        assert_eq!(
+            recomplete(&document).as_deref(),
+            Ok(format!(
+                "{}{FAR_OUTLIER}{CLUSTER_INFLOW_SURGE}\n{SOURCE_CONCENTRATED_OUTLIER}",
+                detector(URL_PROFILE)
+            )
+            .as_str())
         );
     }
 
