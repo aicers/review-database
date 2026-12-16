@@ -271,6 +271,65 @@ fn an_insert_racing_a_deletion_job_is_refused_or_precedes_the_job() {
 }
 
 #[test]
+fn a_duplicate_racing_a_deletion_job_is_refused_without_changing_the_statement() {
+    let (_permit, _db, _backup, store) = setup_store();
+    prepare(&store);
+    store
+        .insert_senta_endpoint_shell_close_statement(&statement())
+        .unwrap();
+    let first = stored(&store);
+    hook_once(
+        &store,
+        HookPoint::BeforeCommit(Method::InsertShellCloseStatement),
+        |store| {
+            store
+                .create_customer_data_deletion_job(&job(
+                    CUSTOMER,
+                    CustomerDataDeletionStatus::InProgress,
+                ))
+                .unwrap();
+        },
+    );
+    assert!(matches!(
+        store.insert_senta_endpoint_shell_close_statement(&statement()),
+        Err(SentaEndpointError::CustomerDeletion { .. })
+    ));
+    assert_eq!(stored(&store), first);
+}
+
+#[test]
+fn removing_a_parent_before_commit_refuses_the_insert() {
+    for remove_endpoint in [false, true] {
+        let (_permit, _db, _backup, store) = setup_store();
+        prepare(&store);
+        hook_once(
+            &store,
+            HookPoint::BeforeCommit(Method::InsertShellCloseStatement),
+            move |store| {
+                if remove_endpoint {
+                    store
+                        .senta_endpoint_map()
+                        .delete(statement().endpoint_id)
+                        .unwrap();
+                } else {
+                    store
+                        .senta_endpoint_command_map()
+                        .delete(statement().command_id)
+                        .unwrap();
+                }
+            },
+        );
+        let result = store.insert_senta_endpoint_shell_close_statement(&statement());
+        assert!(matches!(
+            (remove_endpoint, result),
+            (true, Err(SentaEndpointError::EndpointNotFound { .. }))
+                | (false, Err(SentaEndpointError::CommandNotFound { .. }))
+        ));
+        assert_eq!(stored(&store), None);
+    }
+}
+
+#[test]
 fn errors_before_commit_and_decoding_errors_write_nothing() {
     let (_permit, _db, _backup, store) = setup_store();
     prepare(&store);
