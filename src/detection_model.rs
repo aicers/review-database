@@ -3441,7 +3441,7 @@ rdp_brute_force.enabled = false
             family: DetectionFamily::ClusteringAnomaly,
             categories: &[],
             learning_method: LearningMethod::Unsupervised,
-            raw_event_kinds: &[R::Http, R::ProcessCreate],
+            raw_event_kinds: &[R::Http, R::Tls, R::ProcessCreate],
             primary_subject: PrimarySubjectKind::RawEvent,
             score_meaning: "Prefix approach: token distance of the outlier pattern to the \
                             nearest cluster (1 \u{2212} matched share, 0\u{2013}1); centroid \
@@ -3493,7 +3493,7 @@ rdp_brute_force.enabled = false
                 family: DetectionFamily::ClusteringAnomaly,
                 categories: &[],
                 learning_method: LearningMethod::Unsupervised,
-                raw_event_kinds: &[R::Http, R::ProcessCreate],
+                raw_event_kinds: &[R::Http, R::Tls, R::ProcessCreate],
                 primary_subject,
                 score_meaning,
                 requires_device_account_identification: false,
@@ -4043,7 +4043,7 @@ rdp_brute_force.enabled = false
                 if model == DetectionModel::LabelDbMatch {
                     &[R::Http][..]
                 } else {
-                    &[R::Http, R::ProcessCreate][..]
+                    &[R::Http, R::Tls, R::ProcessCreate][..]
                 },
                 "{model:?}"
             );

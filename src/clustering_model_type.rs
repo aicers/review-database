@@ -22,6 +22,9 @@ pub enum ClusteringApproach {
     Prefix,
     /// Groups raw events around centroids of their feature vectors.
     Centroid,
+    /// Groups raw events in one DBSCAN pass on a joint distance of the
+    /// tokens of their prefix columns and their numeric columns.
+    Joint,
 }
 
 /// The type of a value in a training definition.
@@ -225,8 +228,11 @@ pub(crate) fn raw_event_kinds_of(model: DetectionModel) -> Vec<RawEventKind> {
 
 const CATALOG: &[ClusteringModelType] = &[
     HTTP_URL,
+    TLS_SNI,
+    HTTP_USER_AGENT,
     PROCESS_COMMAND_LINE_WINDOWS,
     PROCESS_COMMAND_LINE_LINUX,
+    HTTP_URL_PROFILE,
 ];
 
 /// The shortest training window of a type.
@@ -246,6 +252,23 @@ const fn column(name: &'static str, data_type: &'static str, weight: f64) -> [Fi
         FixedValue {
             key: "weight",
             value: DefinitionValue::Float(weight),
+        },
+    ]
+}
+
+/// Returns a `[csv]` `format` entry whose value the engine reads as
+/// `ln(1 + x)`.
+// Used by the centroid types of a later change; only tests call it until then.
+#[cfg_attr(not(test), allow(dead_code))]
+const fn log1p_column(name: &'static str, data_type: &'static str, weight: f64) -> [FixedValue; 4] {
+    let [name, data_type, weight] = column(name, data_type, weight);
+    [
+        name,
+        data_type,
+        weight,
+        FixedValue {
+            key: "transform",
+            value: DefinitionValue::String("log1p"),
         },
     ]
 }
@@ -687,6 +710,372 @@ const PROCESS_COMMAND_LINE_LINUX: ClusteringModelType = ClusteringModelType {
 const PROCESS_COMMAND_LINE_DESCRIPTION_EN: &str = "Groups Sysmon process-creation CommandLine shapes by token prefix, using only the first 256 bytes. Executable paths, parents, users and hashes are not compared as separate features. Variable names near the beginning fragment clusters. Endpoint ids and IPs are retained without being features. Only extended-collection input is supported. It needs a training window of at least 7 days.";
 const PROCESS_COMMAND_LINE_DESCRIPTION_KO: &str = "Sysmon 프로세스 생성 CommandLine 모양을 토큰 앞부분으로 묶으며 처음 256바이트만 사용한다. 실행 파일 경로, 부모 프로세스, 사용자, 해시는 별도 특징으로 비교하지 않는다. 앞부분에 변수 이름이 있으면 클러스터가 나뉜다. 엔드포인트 식별자와 IP는 남기지만 특징으로 쓰지 않는다. 확장 수집 입력만 지원하며 학습 기간은 7일 이상이어야 한다.";
 
+// The starting points of the types added with the raw-event detection
+// models, shared by those types. Measurement may change them later.
+
+/// The `precision` of the raw-event clustering types.
+const RAW_EVENT_PRECISION: i64 = 2;
+/// The `min_token_length` of the raw-event clustering types.
+const RAW_EVENT_MIN_TOKEN_LENGTH: i64 = 2;
+/// The `max_data_len` of the raw-event clustering types.
+const RAW_EVENT_MAX_DATA_LEN: i64 = 30;
+/// The `long_pattern_len` of the raw-event clustering types.
+const RAW_EVENT_LONG_PATTERN_LEN: i64 = 16000;
+/// The `eps` of the raw-event prefix types.
+const RAW_EVENT_PREFIX_EPS: f64 = 5.0;
+/// The `eps` of the raw-event joint-distance types, within (0, 1].
+const RAW_EVENT_JOINT_EPS: f64 = 0.4;
+/// The `prefix_distance_cap` of the raw-event joint-distance types.
+const RAW_EVENT_PREFIX_DISTANCE_CAP: i64 = 8;
+/// The weight of a feature column of the raw-event clustering types; every
+/// other column weighs 0.
+const RAW_EVENT_FEATURE_WEIGHT: f64 = 1.0;
+
+/// The `[csv]` reader of the raw-event clustering types.
+const RAW_EVENT_READER: FixedValue = FixedValue {
+    key: "reader",
+    value: DefinitionValue::Table(&[
+        FixedValue {
+            key: "delimiter",
+            value: DefinitionValue::Integer(9),
+        },
+        FixedValue {
+            key: "quote",
+            value: DefinitionValue::Integer(0),
+        },
+    ]),
+};
+
+/// Returns the `[csv]` of a raw-event prefix type reading `format` and
+/// grouping by `prefix_columns`.
+const fn prefix_csv(
+    format: &'static [&'static [FixedValue]],
+    prefix_columns: &'static [i64],
+) -> [FixedValue; 6] {
+    [
+        RAW_EVENT_READER,
+        FixedValue {
+            key: "format",
+            value: DefinitionValue::TableList(format),
+        },
+        FixedValue {
+            key: "prefix_columns",
+            value: DefinitionValue::IntegerList(prefix_columns),
+        },
+        FixedValue {
+            key: "slot_sizes",
+            value: DefinitionValue::IntegerList(&[60]),
+        },
+        FixedValue {
+            key: "time_column",
+            value: DefinitionValue::Integer(0),
+        },
+        FixedValue {
+            key: "count_columns",
+            value: DefinitionValue::IntegerList(&[0]),
+        },
+    ]
+}
+
+/// Returns the `[csv]` of a raw-event joint-distance type: the `[csv]` of a
+/// prefix type followed by `mixed_distance`.
+const fn joint_csv(
+    format: &'static [&'static [FixedValue]],
+    prefix_columns: &'static [i64],
+) -> [FixedValue; 7] {
+    let [
+        reader,
+        format,
+        prefix_columns,
+        slot_sizes,
+        time_column,
+        count_columns,
+    ] = prefix_csv(format, prefix_columns);
+    [
+        reader,
+        format,
+        prefix_columns,
+        slot_sizes,
+        time_column,
+        count_columns,
+        FixedValue {
+            key: "mixed_distance",
+            value: DefinitionValue::Table(&[FixedValue {
+                key: "prefix_distance_cap",
+                value: DefinitionValue::Integer(RAW_EVENT_PREFIX_DISTANCE_CAP),
+            }]),
+        },
+    ]
+}
+
+/// Returns the fixed values of a raw-event clustering type of the raw event
+/// kind `kind`, reading `csv` with `numbers_of_top_n` and clustering with
+/// `eps`.
+const fn raw_event_fixed(
+    kind: &'static str,
+    csv: &'static [FixedValue],
+    numbers_of_top_n: &'static [i64],
+    eps: f64,
+) -> [FixedValue; 10] {
+    [
+        FixedValue {
+            key: "raw_event_kind",
+            value: DefinitionValue::String(kind),
+        },
+        FixedValue {
+            key: "method",
+            value: DefinitionValue::String("multidimension"),
+        },
+        FixedValue {
+            key: "csv",
+            value: DefinitionValue::Table(csv),
+        },
+        FixedValue {
+            key: "numbers_of_top_n",
+            value: DefinitionValue::IntegerList(numbers_of_top_n),
+        },
+        FixedValue {
+            key: "precision",
+            value: DefinitionValue::Integer(RAW_EVENT_PRECISION),
+        },
+        FixedValue {
+            key: "min_token_length",
+            value: DefinitionValue::Integer(RAW_EVENT_MIN_TOKEN_LENGTH),
+        },
+        FixedValue {
+            key: "max_data_len",
+            value: DefinitionValue::Integer(RAW_EVENT_MAX_DATA_LEN),
+        },
+        FixedValue {
+            key: "long_pattern_len",
+            value: DefinitionValue::Integer(RAW_EVENT_LONG_PATTERN_LEN),
+        },
+        FixedValue {
+            key: "algorithm",
+            value: DefinitionValue::String("dbscan"),
+        },
+        FixedValue {
+            key: "eps",
+            value: DefinitionValue::Float(eps),
+        },
+    ]
+}
+
+/// The detection models of a raw-event prefix type.
+const RAW_EVENT_PREFIX_MODELS: &[DetectionModel] = &[
+    DetectionModel::FarOutlier,
+    DetectionModel::RepeatedOutlier,
+    DetectionModel::SourceConcentratedOutlier,
+    DetectionModel::ClusterNovelty,
+    DetectionModel::ClusterInflowSurge,
+];
+
+/// The detection models of a raw-event joint-distance type: those of a
+/// prefix type without the ones that follow a token pattern across rounds.
+const RAW_EVENT_JOINT_MODELS: &[DetectionModel] = &[
+    DetectionModel::FarOutlier,
+    DetectionModel::SourceConcentratedOutlier,
+    DetectionModel::ClusterInflowSurge,
+];
+
+const TLS_SNI_FORMAT: &[&[FixedValue]] = &[
+    &column("time", "utf8", 0.0),
+    &column("source", "utf8", 0.0),
+    &column("orig_addr", "utf8", 0.0),
+    &column("orig_port", "enum", 0.0),
+    &column("resp_addr", "utf8", 0.0),
+    &column("resp_port", "enum", 0.0),
+    &column("proto", "enum", 0.0),
+    &column("start_time", "utf8", 0.0),
+    &column("duration", "int64", 0.0),
+    &column("orig_pkts", "int64", 0.0),
+    &column("resp_pkts", "int64", 0.0),
+    &column("orig_l2_bytes", "int64", 0.0),
+    &column("resp_l2_bytes", "int64", 0.0),
+    &column("server_name", "utf8", RAW_EVENT_FEATURE_WEIGHT),
+    &column("alpn_protocol", "utf8", 0.0),
+    &column("ja3", "utf8", 0.0),
+    &column("version", "utf8", 0.0),
+    &column("client_cipher_suites", "utf8", 0.0),
+    &column("client_extensions", "utf8", 0.0),
+    &column("cipher", "utf8", 0.0),
+    &column("extensions", "utf8", 0.0),
+    &column("ja3s", "utf8", 0.0),
+    &column("serial", "utf8", 0.0),
+    &column("subject_country", "utf8", 0.0),
+    &column("subject_org_name", "utf8", 0.0),
+    &column("subject_common_name", "utf8", 0.0),
+    &column("validity_not_before", "utf8", 0.0),
+    &column("validity_not_after", "utf8", 0.0),
+    &column("subject_alt_name", "utf8", 0.0),
+    &column("issuer_country", "utf8", 0.0),
+    &column("issuer_org_name", "utf8", 0.0),
+    &column("issuer_org_unit_name", "utf8", 0.0),
+    &column("issuer_common_name", "utf8", 0.0),
+    &column("last_alert", "utf8", 0.0),
+];
+
+const TLS_SNI_CSV: &[FixedValue] = &prefix_csv(TLS_SNI_FORMAT, &[13]);
+
+const TLS_SNI: ClusteringModelType = ClusteringModelType {
+    id: "tls_sni",
+    version: 1,
+    order: 1,
+    raw_event_kind: RawEventKind::Tls,
+    method: ModelMethod::Multidimension,
+    approach: ClusteringApproach::Prefix,
+    fixed: &raw_event_fixed("tls", TLS_SNI_CSV, &[30; 34], RAW_EVENT_PREFIX_EPS),
+    operator_values: HTTP_URL_OPERATOR_VALUES,
+    detection_models: RAW_EVENT_PREFIX_MODELS,
+    ip_columns: &["orig_addr", "resp_addr"],
+    source_column: SourceColumn::Ip("orig_addr"),
+    description_en: "Groups TLS sessions by the shape of their SNI server name: sessions whose \
+        server_name tokens share the same leading tokens form one cluster. It looks only at the \
+        prefix of server_name; the certificate, the JA3 fingerprints, the cipher suites and \
+        every other column are not compared. Sessions without SNI form one cluster. The client \
+        and server IP addresses are kept but are not features. It needs a training window of at \
+        least 7 days.",
+    description_ko: "TLS 세션의 SNI 서버 이름 모양을 토큰 앞부분으로 묶는다. server_name 토큰의 \
+        앞부분이 같은 세션이 한 클러스터가 된다. server_name의 앞부분만 보며, 인증서와 JA3 지문, \
+        암호 스위트, 다른 컬럼은 비교하지 않는다. SNI가 없는 세션은 한 클러스터가 된다. \
+        클라이언트와 서버 IP 주소는 남기지만 특징으로 쓰지 않는다. 학습 기간은 7일 이상이어야 \
+        한다.",
+};
+
+const HTTP_USER_AGENT_FORMAT: &[&[FixedValue]] = &[
+    &column("time", "utf8", 0.0),
+    &column("source", "utf8", 0.0),
+    &column("orig_addr", "utf8", 0.0),
+    &column("orig_port", "enum", 0.0),
+    &column("resp_addr", "utf8", 0.0),
+    &column("resp_port", "enum", 0.0),
+    &column("proto", "enum", 0.0),
+    &column("start_time", "utf8", 0.0),
+    &column("duration", "int64", 0.0),
+    &column("orig_pkts", "int64", 0.0),
+    &column("resp_pkts", "int64", 0.0),
+    &column("orig_l2_bytes", "int64", 0.0),
+    &column("resp_l2_bytes", "int64", 0.0),
+    &column("method", "enum", 0.0),
+    &column("host", "utf8", 0.0),
+    &column("uri", "utf8", 0.0),
+    &column("referer", "utf8", 0.0),
+    &column("version", "utf8", 0.0),
+    &column("user_agent", "utf8", RAW_EVENT_FEATURE_WEIGHT),
+    &column("request_len", "int64", 0.0),
+    &column("response_len", "int64", 0.0),
+    &column("status_code", "int64", 0.0),
+    &column("status_msg", "utf8", 0.0),
+    &column("username", "utf8", 0.0),
+    &column("password", "utf8", 0.0),
+    &column("cookie", "utf8", 0.0),
+    &column("content_encoding", "utf8", 0.0),
+    &column("content_type", "utf8", 0.0),
+    &column("cache_control", "utf8", 0.0),
+    &column("filenames", "utf8", 0.0),
+    &column("mime_types", "utf8", 0.0),
+    &column("body", "utf8", 0.0),
+    &column("state", "utf8", 0.0),
+    &column("request_header_names", "utf8", 0.0),
+    &column("accept", "utf8", 0.0),
+    &column("connection", "utf8", 0.0),
+    &column("accept_encoding", "utf8", 0.0),
+    &column("accept_language", "utf8", 0.0),
+    &column("pragma", "utf8", 0.0),
+];
+
+const HTTP_USER_AGENT_CSV: &[FixedValue] = &prefix_csv(HTTP_USER_AGENT_FORMAT, &[18]);
+
+const HTTP_USER_AGENT: ClusteringModelType = ClusteringModelType {
+    id: "http_user_agent",
+    version: 1,
+    order: 5,
+    raw_event_kind: RawEventKind::Http,
+    method: ModelMethod::Multidimension,
+    approach: ClusteringApproach::Prefix,
+    fixed: &raw_event_fixed("http", HTTP_USER_AGENT_CSV, &[30; 39], RAW_EVENT_PREFIX_EPS),
+    operator_values: HTTP_URL_OPERATOR_VALUES,
+    detection_models: RAW_EVENT_PREFIX_MODELS,
+    ip_columns: &["orig_addr", "resp_addr"],
+    source_column: SourceColumn::Ip("orig_addr"),
+    description_en: "Groups HTTP requests by the shape of their User-Agent: requests whose \
+        user_agent tokens share the same leading tokens form one cluster. It looks only at the \
+        prefix of user_agent; the host, the URI, the other headers, the request body and the \
+        response are not compared. The client and server IP addresses are kept but are not \
+        features. It needs a training window of at least 7 days.",
+    description_ko: "HTTP 요청의 User-Agent 모양을 토큰 앞부분으로 묶는다. user_agent 토큰의 \
+        앞부분이 같은 요청이 한 클러스터가 된다. user_agent의 앞부분만 보며, host와 URI, 다른 \
+        헤더, 요청 본문, 응답은 비교하지 않는다. 클라이언트와 서버 IP 주소는 남기지만 특징으로 \
+        쓰지 않는다. 학습 기간은 7일 이상이어야 한다.",
+};
+
+const HTTP_URL_PROFILE_FORMAT: &[&[FixedValue]] = &[
+    &column("time", "utf8", 0.0),
+    &column("source", "utf8", 0.0),
+    &column("orig_addr", "utf8", 0.0),
+    &column("orig_port", "enum", 0.0),
+    &column("resp_addr", "utf8", 0.0),
+    &column("resp_port", "enum", 0.0),
+    &column("proto", "enum", 0.0),
+    &column("start_time", "utf8", 0.0),
+    &column("duration", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &column("orig_pkts", "int64", 0.0),
+    &column("resp_pkts", "int64", 0.0),
+    &column("orig_l2_bytes", "int64", 0.0),
+    &column("resp_l2_bytes", "int64", 0.0),
+    &column("method", "enum", 0.0),
+    &column("host", "utf8", RAW_EVENT_FEATURE_WEIGHT),
+    &column("uri", "utf8", RAW_EVENT_FEATURE_WEIGHT),
+    &column("referer", "utf8", 0.0),
+    &column("version", "utf8", 0.0),
+    &column("user_agent", "utf8", 0.0),
+    &column("request_len", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &column("response_len", "int64", RAW_EVENT_FEATURE_WEIGHT),
+    &column("status_code", "int64", 0.0),
+    &column("status_msg", "utf8", 0.0),
+    &column("username", "utf8", 0.0),
+    &column("password", "utf8", 0.0),
+    &column("cookie", "utf8", 0.0),
+    &column("content_encoding", "utf8", 0.0),
+    &column("content_type", "utf8", 0.0),
+    &column("cache_control", "utf8", 0.0),
+    &column("filenames", "utf8", 0.0),
+    &column("mime_types", "utf8", 0.0),
+    &column("body", "utf8", 0.0),
+    &column("state", "utf8", 0.0),
+    &column("request_header_names", "utf8", 0.0),
+    &column("accept", "utf8", 0.0),
+    &column("connection", "utf8", 0.0),
+    &column("accept_encoding", "utf8", 0.0),
+    &column("accept_language", "utf8", 0.0),
+    &column("pragma", "utf8", 0.0),
+];
+
+const HTTP_URL_PROFILE_CSV: &[FixedValue] = &joint_csv(HTTP_URL_PROFILE_FORMAT, &[14, 15]);
+
+const HTTP_URL_PROFILE: ClusteringModelType = ClusteringModelType {
+    id: "http_url_profile",
+    version: 1,
+    order: 8,
+    raw_event_kind: RawEventKind::Http,
+    method: ModelMethod::Multidimension,
+    approach: ClusteringApproach::Joint,
+    fixed: &raw_event_fixed("http", HTTP_URL_PROFILE_CSV, &[30; 39], RAW_EVENT_JOINT_EPS),
+    operator_values: HTTP_URL_OPERATOR_VALUES,
+    detection_models: RAW_EVENT_JOINT_MODELS,
+    ip_columns: &["orig_addr", "resp_addr"],
+    source_column: SourceColumn::Ip("orig_addr"),
+    description_en: "Groups HTTP requests by a joint distance of their host+uri tokens and their \
+        request length, response length and duration: requests close in both the host+uri \
+        prefix and those numbers form one cluster. Every other column, the headers, the request \
+        body and the response content are not compared. The client and server IP addresses are \
+        kept but are not features. It needs a training window of at least 7 days.",
+    description_ko: "HTTP 요청을 host+uri 토큰과 요청 길이, 응답 길이, 지속 시간을 함께 본 \
+        거리로 묶는다. host+uri 앞부분과 그 수치가 모두 가까운 요청이 한 클러스터가 된다. 다른 \
+        컬럼과 헤더, 요청 본문, 응답 내용은 비교하지 않는다. 클라이언트와 서버 IP 주소는 \
+        남기지만 특징으로 쓰지 않는다. 학습 기간은 7일 이상이어야 한다.",
+};
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, HashSet};
@@ -753,6 +1142,44 @@ mod tests {
         "pragma",
     ];
 
+    /// The `tls` columns in Giganto 0.40.1 (giganto-client 0.37.0).
+    const TLS_COLUMNS: [&str; 34] = [
+        "time",
+        "source",
+        "orig_addr",
+        "orig_port",
+        "resp_addr",
+        "resp_port",
+        "proto",
+        "start_time",
+        "duration",
+        "orig_pkts",
+        "resp_pkts",
+        "orig_l2_bytes",
+        "resp_l2_bytes",
+        "server_name",
+        "alpn_protocol",
+        "ja3",
+        "version",
+        "client_cipher_suites",
+        "client_extensions",
+        "cipher",
+        "extensions",
+        "ja3s",
+        "serial",
+        "subject_country",
+        "subject_org_name",
+        "subject_common_name",
+        "validity_not_before",
+        "validity_not_after",
+        "subject_alt_name",
+        "issuer_country",
+        "issuer_org_name",
+        "issuer_org_unit_name",
+        "issuer_common_name",
+        "last_alert",
+    ];
+
     fn table_value<'a>(table: &'a [FixedValue], key: &str) -> &'a DefinitionValue {
         let found: Vec<_> = table.iter().filter(|f| f.key == key).collect();
         assert_eq!(found.len(), 1, "{key} is not in the table exactly once");
@@ -803,9 +1230,19 @@ mod tests {
     }
 
     #[test]
-    fn catalog_holds_three_v2_recipes() {
+    fn catalog_holds_six_recipes_in_order() {
         let types = clustering_model_types();
-        assert_eq!(types.len(), 3);
+        assert_eq!(
+            types.iter().map(|t| (t.id, t.order)).collect::<Vec<_>>(),
+            [
+                ("http_url", 0),
+                ("tls_sni", 1),
+                ("http_user_agent", 5),
+                ("process_command_line_windows", 6),
+                ("process_command_line_linux", 7),
+                ("http_url_profile", 8),
+            ]
+        );
         let t = &types[0];
         assert_eq!(t.id, "http_url");
         assert_eq!(t.version, 2);
@@ -1174,6 +1611,380 @@ mod tests {
     }
 
     #[test]
+    // Keep the complete contract of the three types together.
+    #[allow(clippy::too_many_lines)]
+    fn raw_event_types_match_the_contract() {
+        // The id, the kind and its name, the order, the approach, the
+        // weighted columns, the prefix columns and the detection models.
+        type Row<'a> = (
+            &'a str,
+            RawEventKind,
+            &'a str,
+            u32,
+            ClusteringApproach,
+            &'a [&'a str],
+            &'a [i64],
+            &'a [DetectionModel],
+        );
+        let snapshot = snapshot();
+        let prefix_models = [
+            DetectionModel::FarOutlier,
+            DetectionModel::RepeatedOutlier,
+            DetectionModel::SourceConcentratedOutlier,
+            DetectionModel::ClusterNovelty,
+            DetectionModel::ClusterInflowSurge,
+        ];
+        let joint_models = [
+            DetectionModel::FarOutlier,
+            DetectionModel::SourceConcentratedOutlier,
+            DetectionModel::ClusterInflowSurge,
+        ];
+        let types: [Row; 3] = [
+            (
+                "tls_sni",
+                RawEventKind::Tls,
+                "tls",
+                1,
+                ClusteringApproach::Prefix,
+                &["server_name"],
+                &[13],
+                &prefix_models,
+            ),
+            (
+                "http_user_agent",
+                RawEventKind::Http,
+                "http",
+                5,
+                ClusteringApproach::Prefix,
+                &["user_agent"],
+                &[18],
+                &prefix_models,
+            ),
+            (
+                "http_url_profile",
+                RawEventKind::Http,
+                "http",
+                8,
+                ClusteringApproach::Joint,
+                &["duration", "host", "uri", "request_len", "response_len"],
+                &[14, 15],
+                &joint_models,
+            ),
+        ];
+        for (id, kind, kind_name, order, approach, weighted, prefix_columns, models) in types {
+            let t = clustering_model_type(id).unwrap();
+            let joint = approach == ClusteringApproach::Joint;
+            assert_eq!((t.version, t.order), (1, order), "{id}");
+            assert_eq!(t.raw_event_kind, kind, "{id}");
+            assert_eq!(t.method, ModelMethod::Multidimension, "{id}");
+            assert_eq!(t.approach, approach, "{id}");
+            assert_eq!(t.detection_models, models, "{id}");
+            assert_eq!(t.ip_columns, ["orig_addr", "resp_addr"], "{id}");
+            assert_eq!(t.source_column, SourceColumn::Ip("orig_addr"), "{id}");
+            assert_eq!(t.operator_values, HTTP_URL_OPERATOR_VALUES, "{id}");
+
+            assert_eq!(
+                t.fixed.iter().map(|f| f.key).collect::<Vec<_>>(),
+                [
+                    "raw_event_kind",
+                    "method",
+                    "csv",
+                    "numbers_of_top_n",
+                    "precision",
+                    "min_token_length",
+                    "max_data_len",
+                    "long_pattern_len",
+                    "algorithm",
+                    "eps",
+                ],
+                "{id}"
+            );
+            assert_eq!(string(t.fixed, "raw_event_kind"), kind_name, "{id}");
+            assert_eq!(string(t.fixed, "method"), "multidimension", "{id}");
+            for (key, value) in [
+                ("precision", 2),
+                ("min_token_length", 2),
+                ("max_data_len", 30),
+                ("long_pattern_len", 16000),
+            ] {
+                assert_eq!(
+                    t.fixed_value(key),
+                    Some(&DefinitionValue::Integer(value)),
+                    "{id} {key}"
+                );
+            }
+            assert_eq!(string(t.fixed, "algorithm"), "dbscan", "{id}");
+            assert_eq!(
+                t.fixed_value("eps"),
+                Some(&DefinitionValue::Float(if joint { 0.4 } else { 5.0 })),
+                "{id}"
+            );
+
+            let csv = csv(t);
+            let mut parts = vec![
+                "reader",
+                "format",
+                "prefix_columns",
+                "slot_sizes",
+                "time_column",
+                "count_columns",
+            ];
+            if joint {
+                parts.push("mixed_distance");
+            }
+            assert_eq!(csv.iter().map(|f| f.key).collect::<Vec<_>>(), parts, "{id}");
+            assert_eq!(
+                table_value(csv, "reader"),
+                table_value(HTTP_URL_CSV, "reader"),
+                "{id}"
+            );
+            assert_eq!(integer_list(csv, "prefix_columns"), prefix_columns, "{id}");
+            assert_eq!(integer_list(csv, "slot_sizes"), [60], "{id}");
+            assert_eq!(
+                table_value(csv, "time_column"),
+                &DefinitionValue::Integer(0),
+                "{id}"
+            );
+            assert_eq!(integer_list(csv, "count_columns"), [0], "{id}");
+            if joint {
+                assert_eq!(
+                    table_value(csv, "mixed_distance"),
+                    &DefinitionValue::Table(&[FixedValue {
+                        key: "prefix_distance_cap",
+                        value: DefinitionValue::Integer(8),
+                    }]),
+                    "{id}"
+                );
+            }
+
+            let columns: Vec<String> =
+                serde_json::from_value(snapshot["kinds"][kind_name].clone()).unwrap();
+            let names = column_names(t);
+            assert_eq!(names, columns, "{id}");
+            assert_eq!(
+                integer_list(t.fixed, "numbers_of_top_n"),
+                vec![30; names.len()].as_slice(),
+                "{id}"
+            );
+            for (i, c) in format(t).iter().enumerate() {
+                let name = string(c, "name");
+                assert_eq!(
+                    c.iter().map(|f| f.key).collect::<Vec<_>>(),
+                    ["name", "data_type", "weight"],
+                    "{id} {name}"
+                );
+                let data_type = match kind {
+                    RawEventKind::Http => HTTP_URL_DATA_TYPES.get(i).copied().unwrap_or("utf8"),
+                    _ => match name {
+                        "orig_port" | "resp_port" | "proto" => "enum",
+                        "duration" | "orig_pkts" | "resp_pkts" | "orig_l2_bytes"
+                        | "resp_l2_bytes" => "int64",
+                        _ => "utf8",
+                    },
+                };
+                assert_eq!(string(c, "data_type"), data_type, "{id} {name}");
+                let weight = if weighted.contains(&name) {
+                    1.0_f64
+                } else {
+                    0.0
+                };
+                assert_eq!(
+                    float(c, "weight").to_bits(),
+                    weight.to_bits(),
+                    "{id} {name}"
+                );
+            }
+            let prefix_names: Vec<_> = prefix_columns
+                .iter()
+                .map(|i| names[usize::try_from(*i).unwrap()])
+                .collect();
+            let expected_prefix: &[&str] = match id {
+                "tls_sni" => &["server_name"],
+                "http_user_agent" => &["user_agent"],
+                _ => &["host", "uri"],
+            };
+            assert_eq!(prefix_names, expected_prefix, "{id}");
+
+            for phrase in ["7 days", "IP addresses are kept but are not features"] {
+                assert!(t.description_en.contains(phrase), "{id}: {phrase}");
+            }
+            for phrase in ["7일", "IP 주소는 남기지만 특징으로 쓰지 않는다"] {
+                assert!(t.description_ko.contains(phrase), "{id}: {phrase}");
+            }
+            assert!(t.description_en.contains("not compared"), "{id}");
+            assert!(t.description_ko.contains("비교하지 않는다"), "{id}");
+            assert_eq!(
+                t.description_en.contains("without SNI"),
+                id == "tls_sni",
+                "{id}"
+            );
+            assert_eq!(
+                t.description_ko
+                    .contains("SNI가 없는 세션은 한 클러스터가 된다"),
+                id == "tls_sni",
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_http_url_profile_takes_the_joint_approach() {
+        for t in clustering_model_types() {
+            assert_eq!(
+                t.approach == ClusteringApproach::Joint,
+                t.id == "http_url_profile",
+                "{}",
+                t.id
+            );
+            let mixed_distance = csv(t).iter().any(|f| f.key == "mixed_distance");
+            assert_eq!(
+                mixed_distance,
+                t.approach == ClusteringApproach::Joint,
+                "{}",
+                t.id
+            );
+            if mixed_distance {
+                for model in [
+                    DetectionModel::ClusterNovelty,
+                    DetectionModel::RepeatedOutlier,
+                ] {
+                    assert!(!t.detection_models.contains(&model), "{}: {model:?}", t.id);
+                }
+            }
+        }
+    }
+
+    /// Returns the name of every column of the `[csv]` `csv` whose
+    /// `transform` breaks the contract: a value other than `"log1p"`, a
+    /// column that is not `int64` or `float64`, or any transform in a `[csv]`
+    /// with `mixed_distance`.
+    fn column_transform_faults(csv: &[FixedValue]) -> Vec<&'static str> {
+        let mixed_distance = csv.iter().any(|f| f.key == "mixed_distance");
+        let DefinitionValue::TableList(format) = table_value(csv, "format") else {
+            panic!("format is not a list of tables");
+        };
+        format
+            .iter()
+            .filter(|c| {
+                c.iter().find(|f| f.key == "transform").is_some_and(|t| {
+                    t.value != DefinitionValue::String("log1p")
+                        || !["int64", "float64"].contains(&string(c, "data_type"))
+                        || mixed_distance
+                })
+            })
+            .map(|c| string(c, "name"))
+            .collect()
+    }
+
+    #[test]
+    fn column_transforms_are_numeric_and_absent_with_mixed_distance() {
+        // Valid columns and one of every kind of fault, so the check over
+        // the catalog below is shown not to be vacuous.
+        const MIXED_DISTANCE: FixedValue = FixedValue {
+            key: "mixed_distance",
+            value: DefinitionValue::Table(&[FixedValue {
+                key: "prefix_distance_cap",
+                value: DefinitionValue::Integer(8),
+            }]),
+        };
+        const FORMAT: &[&[FixedValue]] = &[
+            &column("host", "utf8", 1.0),
+            &log1p_column("request_len", "int64", 1.0),
+            &log1p_column("ratio", "float64", 1.0),
+            &log1p_column("uri", "utf8", 1.0),
+            &[
+                FixedValue {
+                    key: "name",
+                    value: DefinitionValue::String("duration"),
+                },
+                FixedValue {
+                    key: "data_type",
+                    value: DefinitionValue::String("int64"),
+                },
+                FixedValue {
+                    key: "transform",
+                    value: DefinitionValue::String("log"),
+                },
+            ],
+        ];
+        const PREFIX: &[FixedValue] = &[FixedValue {
+            key: "format",
+            value: DefinitionValue::TableList(FORMAT),
+        }];
+        const JOINT: &[FixedValue] = &[
+            FixedValue {
+                key: "format",
+                value: DefinitionValue::TableList(FORMAT),
+            },
+            MIXED_DISTANCE,
+        ];
+        for t in clustering_model_types() {
+            assert!(column_transform_faults(csv(t)).is_empty(), "{}", t.id);
+        }
+
+        assert_eq!(column_transform_faults(PREFIX), ["uri", "duration"]);
+        assert_eq!(
+            column_transform_faults(JOINT),
+            ["request_len", "ratio", "uri", "duration"]
+        );
+    }
+
+    #[test]
+    fn raw_event_builders_lay_out_the_values_as_http_url() {
+        // Called at run time: in a `const` item they would run only in the
+        // compiler.
+        let prefix = prefix_csv(HTTP_URL_FORMAT, &[14, 15]);
+        assert_eq!(prefix.as_slice(), HTTP_URL_CSV);
+
+        let joint = joint_csv(HTTP_URL_FORMAT, &[14, 15]);
+        let (mixed_distance, rest) = joint.split_last().expect("joint_csv returns seven parts");
+        assert_eq!(rest, HTTP_URL_CSV);
+        assert_eq!(
+            *mixed_distance,
+            FixedValue {
+                key: "mixed_distance",
+                value: DefinitionValue::Table(&[FixedValue {
+                    key: "prefix_distance_cap",
+                    value: DefinitionValue::Integer(8),
+                }]),
+            }
+        );
+
+        let fixed = raw_event_fixed("http", HTTP_URL_CSV, &[30; 33], RAW_EVENT_PREFIX_EPS);
+        assert_eq!(fixed.as_slice(), HTTP_URL_FIXED);
+    }
+
+    #[test]
+    fn log1p_column_builds_a_four_key_column() {
+        let c = log1p_column("request_len", "int64", 1.0);
+        assert_eq!(
+            c,
+            [
+                FixedValue {
+                    key: "name",
+                    value: DefinitionValue::String("request_len"),
+                },
+                FixedValue {
+                    key: "data_type",
+                    value: DefinitionValue::String("int64"),
+                },
+                FixedValue {
+                    key: "weight",
+                    value: DefinitionValue::Float(1.0),
+                },
+                FixedValue {
+                    key: "transform",
+                    value: DefinitionValue::String("log1p"),
+                },
+            ]
+        );
+        assert_eq!(
+            c.get(..3),
+            Some(column("request_len", "int64", 1.0).as_slice())
+        );
+    }
+
+    #[test]
     fn lookup_hits_and_misses() {
         assert_eq!(
             clustering_model_type("http_url"),
@@ -1265,11 +2076,15 @@ mod tests {
         assert_eq!(snapshot["gigantoClient"], "0.37.0");
         let kinds: BTreeMap<String, Vec<String>> =
             serde_json::from_value(snapshot["kinds"].clone()).unwrap();
-        assert_eq!(kinds.keys().collect::<Vec<_>>(), ["http", "process_create"]);
+        assert_eq!(
+            kinds.keys().collect::<Vec<_>>(),
+            ["http", "process_create", "tls"]
+        );
         assert_eq!(
             kinds["http"],
             [HTTP_URL_COLUMNS.as_slice(), &HTTP_REQUEST_HEADER_COLUMNS].concat()
         );
+        assert_eq!(kinds["tls"], TLS_COLUMNS);
 
         for t in clustering_model_types() {
             let Some(DefinitionValue::String(kind)) = t.fixed_value("raw_event_kind") else {
@@ -1279,8 +2094,9 @@ mod tests {
                 .get(*kind)
                 .unwrap_or_else(|| panic!("the snapshot has no {kind}"));
             // `http_url` v2 reads the columns before the request header
-            // columns Giganto appends to `http` since 0.39.0.
-            let trailing: &[&str] = if t.raw_event_kind == RawEventKind::Http {
+            // columns Giganto appends to `http` since 0.39.0; every other
+            // type reads all the columns of its kind.
+            let trailing: &[&str] = if t.id == "http_url" {
                 &HTTP_REQUEST_HEADER_COLUMNS
             } else {
                 &[]
@@ -1350,6 +2166,7 @@ mod tests {
             }
             let fields = match t.raw_event_kind {
                 RawEventKind::Http => serde_field_names::<raw_event::Http>(),
+                RawEventKind::Tls => serde_field_names::<raw_event::Tls>(),
                 other => panic!("{}: no body struct for {other:?}", t.id),
             };
             let names = column_names(t);
@@ -1357,9 +2174,15 @@ mod tests {
             let body = names
                 .get(2..)
                 .expect("the format starts with time and source");
-            assert_eq!(body.len(), 31, "{}", t.id);
-            assert_eq!(Some(body), fields.get(..31), "{}", t.id);
+            // `http_url` v2 reads the `Http` fields before the request
+            // header fields; every other type reads all of them.
+            let read = if t.id == "http_url" { 31 } else { fields.len() };
+            assert_eq!(body.len(), read, "{}", t.id);
+            assert_eq!(Some(body), fields.get(..read), "{}", t.id);
         }
+        let fields = serde_field_names::<raw_event::Tls>();
+        assert_eq!(fields.len(), 32);
+        assert_eq!(Some(fields), TLS_COLUMNS.get(2..));
         let fields = serde_field_names::<raw_event::Http>();
         assert_eq!(fields.len(), 37);
         assert_eq!(fields.get(30), Some(&"state"));
@@ -1430,7 +2253,11 @@ mod tests {
         );
         assert_eq!(
             raw_event_kinds_of(DetectionModel::FarOutlier),
-            [RawEventKind::Http, RawEventKind::ProcessCreate]
+            [
+                RawEventKind::Http,
+                RawEventKind::Tls,
+                RawEventKind::ProcessCreate
+            ]
         );
         for model in [
             DetectionModel::RepeatedOutlier,
@@ -1440,7 +2267,11 @@ mod tests {
         ] {
             assert_eq!(
                 raw_event_kinds_of(model),
-                [RawEventKind::Http, RawEventKind::ProcessCreate],
+                [
+                    RawEventKind::Http,
+                    RawEventKind::Tls,
+                    RawEventKind::ProcessCreate
+                ],
                 "{model:?}"
             );
         }

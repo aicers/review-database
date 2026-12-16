@@ -36,6 +36,25 @@ const MAX_CUSTOM_BATCH_SIZE: i64 = 5_000_000;
 /// The table of a definition's `[csv]` parts.
 const CSV: &str = "csv";
 
+/// The `[csv]` part of a joint distance of prefix-column tokens and numeric
+/// columns.
+const MIXED_DISTANCE: &str = "mixed_distance";
+
+/// The only key of `[csv] mixed_distance`.
+const PREFIX_DISTANCE_CAP: &str = "prefix_distance_cap";
+
+/// The key of a `[csv]` column naming the transform of its value.
+const COLUMN_TRANSFORM: &str = "transform";
+
+/// The only column transform.
+const LOG1P: &str = "log1p";
+
+/// The column data types a column transform applies to.
+const NUMERIC_DATA_TYPES: [&str; 2] = ["int64", "float64"];
+
+/// The only algorithm of a definition with `[csv] mixed_distance`.
+const JOINT_ALGORITHM: &str = "dbscan";
+
 /// The `sources` key, whose empty list is refused as an invalid document.
 const SOURCES: &str = "sources";
 
@@ -69,8 +88,9 @@ pub struct DefinitionKey {
     pub key: &'static str,
     /// Whether the key is required, may be absent or is rejected.
     pub status: DefinitionKeyStatus,
-    /// One English line: what an absent key means, or how the engine fills
-    /// a value shorter than it needs, where either applies.
+    /// One English line: what an absent key means, how the engine fills a
+    /// value shorter than it needs, or what a value may hold, where any of
+    /// them applies.
     pub note: Option<&'static str>,
 }
 
@@ -184,7 +204,14 @@ const MULTIDIMENSION_KEYS: &[DefinitionKey] = &[
     rejected("max_token_length"),
     required("csv"),
     required("csv.reader"),
-    required("csv.format"),
+    row(
+        "csv.format",
+        DefinitionKeyStatus::Required,
+        Some(
+            "A column may hold transform = \"log1p\", on an int64 or float64 column only, and \
+             not in a definition with csv.mixed_distance.",
+        ),
+    ),
     absent_means("csv.time_column", "Absent means none."),
     absent_means("csv.count_columns", "Absent means none."),
     absent_means(
@@ -195,6 +222,10 @@ const MULTIDIMENSION_KEYS: &[DefinitionKey] = &[
         "csv.slot_sizes",
         "When absent or shorter than the DateTime columns, each remaining DateTime column \
          uses 3600 seconds.",
+    ),
+    absent_means(
+        "csv.mixed_distance",
+        "Absent means no joint distance, and the approach follows from prefix_columns.",
     ),
     rejected("slot_size"),
     rejected("group_by"),
@@ -369,7 +400,8 @@ pub fn custom_defaults(method: ModelMethod) -> &'static [FixedValue] {
 
 /// Returns the `[csv]` default of a custom `multidimension` definition of
 /// the raw event kind `raw_event_kind`, a snake-case name such as `http`:
-/// the `[csv]` fixed value of the kind's catalog type, every part included.
+/// the `[csv]` fixed value of the first `multidimension` catalog type of the
+/// kind, every part included.
 /// Returns `None` if no `multidimension` catalog type reads the kind.
 #[must_use]
 pub fn custom_csv_default(raw_event_kind: &str) -> Option<&'static [FixedValue]> {
@@ -404,8 +436,10 @@ fn multidimension_type_of(raw_event_kind: &str) -> Option<&'static ClusteringMod
 /// `sources`, `[data_store]` and `suspicious_tokens`, which must name things
 /// of the customer; `window_start` before `window_end` in a custom
 /// definition; the window's upper bound, the data store's retention; a
-/// `prefix` definition's log kind name; and every bound on a custom
-/// definition other than the largest `batch_size`.
+/// `prefix` definition's log kind name; which columns a joint distance can
+/// use; and every bound on a custom definition other than the largest
+/// `batch_size`, the column `transform`, `[csv] mixed_distance` and the
+/// `algorithm` and `eps` of a definition with `[csv] mixed_distance`.
 ///
 /// # Errors
 ///
@@ -438,9 +472,20 @@ fn multidimension_type_of(raw_event_kind: &str) -> Option<&'static ClusteringMod
 ///    method does not take is `EventKindNotAllowed`, a `timeseries`
 ///    definition taking only the snake-case name of a network kind, such as
 ///    `conn` or `dce_rpc`; a `batch_size` above 5,000,000 is
-///    `BoundViolated`. The time-series keys of a custom `timeseries`
-///    definition are not checked further: matching them against the source
-///    policies is the caller's.
+///    `BoundViolated`. Then, for `multidimension` only, each `csv.format`
+///    column that is a table holding `transform`, in index order, with the
+///    key `csv.format[i]`: a `transform` that is not a string is
+///    `InvalidDocument`, a string other than `"log1p"` `BoundViolated`, and
+///    one on a column whose `data_type` is not `int64` or `float64`, or in a
+///    definition with `[csv] mixed_distance`, `FieldNotAllowed`. Then
+///    `[csv] mixed_distance`, with the key `csv.mixed_distance`: anything
+///    but a table whose only key is an integer `prefix_distance_cap` is
+///    `InvalidDocument`, and a `prefix_distance_cap` below 1
+///    `BoundViolated`. With `mixed_distance` present, an `algorithm` other
+///    than `"dbscan"`, then an `eps` outside (0, 1], is `BoundViolated`.
+///    The time-series keys of a custom `timeseries` definition are not
+///    checked further: matching them against the source policies is the
+///    caller's.
 ///
 /// A value of the wrong TOML type is `InvalidDocument` within the rule that
 /// reads it.
@@ -1277,7 +1322,160 @@ fn check_custom(document: &Table, method: ModelMethod) -> Result<(), TrainingDef
             format!("batch_size is larger than {MAX_CUSTOM_BATCH_SIZE}"),
         ));
     }
+
+    if method == ModelMethod::Multidimension {
+        check_custom_column_transforms(document)?;
+        check_custom_mixed_distance(document)?;
+    }
     Ok(())
+}
+
+/// Returns the `[csv]` part `part` of `document`, if `[csv]` is a table
+/// holding it.
+fn csv_part<'a>(document: &'a Table, part: &str) -> Option<&'a Value> {
+    document
+        .get(CSV)
+        .and_then(Value::as_table)
+        .and_then(|csv| csv.get(part))
+}
+
+/// Checks the `transform` of every `csv.format` column of a custom
+/// `multidimension` definition that is a table holding one, in index order.
+fn check_custom_column_transforms(document: &Table) -> Result<(), TrainingDefinitionRefusal> {
+    use TrainingDefinitionRefusalCode::{BoundViolated, FieldNotAllowed, InvalidDocument};
+
+    let Some(Value::Array(format)) = csv_part(document, "format") else {
+        return Ok(());
+    };
+    let joint = csv_part(document, MIXED_DISTANCE).is_some();
+    for (i, column) in format.iter().enumerate() {
+        let Some(transform) = column.as_table().and_then(|c| c.get(COLUMN_TRANSFORM)) else {
+            continue;
+        };
+        let key = format!("{CSV}.format[{i}]");
+        let Value::String(name) = transform else {
+            return Err(refusal(
+                InvalidDocument,
+                key.as_str(),
+                value_text(transform),
+                format!("the transform of {key} is not a string"),
+            ));
+        };
+        if name != LOG1P {
+            return Err(refusal(
+                BoundViolated,
+                key.as_str(),
+                name.as_str(),
+                format!("the transform of {key} must be \"{LOG1P}\""),
+            ));
+        }
+        let numeric = column
+            .get("data_type")
+            .and_then(Value::as_str)
+            .is_some_and(|data_type| NUMERIC_DATA_TYPES.contains(&data_type));
+        if !numeric {
+            return Err(refusal(
+                FieldNotAllowed,
+                key.as_str(),
+                name.as_str(),
+                format!("{key} takes a transform only with an int64 or float64 data_type"),
+            ));
+        }
+        if joint {
+            return Err(refusal(
+                FieldNotAllowed,
+                key.as_str(),
+                name.as_str(),
+                format!("{key} takes no transform in a definition with {CSV}.{MIXED_DISTANCE}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks `[csv] mixed_distance` of a custom `multidimension` definition,
+/// and, where it is present, the `algorithm` and `eps` it requires.
+fn check_custom_mixed_distance(document: &Table) -> Result<(), TrainingDefinitionRefusal> {
+    use TrainingDefinitionRefusalCode::{BoundViolated, InvalidDocument};
+
+    const ALGORITHM: &str = "algorithm";
+    const EPS: &str = "eps";
+
+    let Some(mixed_distance) = csv_part(document, MIXED_DISTANCE) else {
+        return Ok(());
+    };
+    let key = format!("{CSV}.{MIXED_DISTANCE}");
+    let cap = match mixed_distance {
+        Value::Table(table) if table.len() == 1 => {
+            table.get(PREFIX_DISTANCE_CAP).and_then(Value::as_integer)
+        }
+        _ => None,
+    };
+    let Some(cap) = cap else {
+        return Err(refusal(
+            InvalidDocument,
+            key.as_str(),
+            value_text(mixed_distance),
+            format!("{key} is not a table whose only key is an integer {PREFIX_DISTANCE_CAP}"),
+        ));
+    };
+    if cap < 1 {
+        return Err(refusal(
+            BoundViolated,
+            key.as_str(),
+            value_text(mixed_distance),
+            format!("{PREFIX_DISTANCE_CAP} of {key} must be at least 1"),
+        ));
+    }
+
+    match document.get(ALGORITHM) {
+        Some(Value::String(algorithm)) if algorithm != JOINT_ALGORITHM => {
+            return Err(refusal(
+                BoundViolated,
+                ALGORITHM,
+                algorithm.as_str(),
+                format!("a definition with {key} takes only the algorithm \"{JOINT_ALGORITHM}\""),
+            ));
+        }
+        Some(Value::String(_)) | None => {}
+        Some(other) => {
+            return Err(refusal(
+                InvalidDocument,
+                ALGORITHM,
+                value_text(other),
+                "algorithm is not a string",
+            ));
+        }
+    }
+
+    let Some(eps) = document.get(EPS) else {
+        return Ok(());
+    };
+    let within = match eps {
+        // An integer within (0, 1] is 1, so it needs no conversion to a
+        // float.
+        Value::Integer(eps) => *eps == 1,
+        // `nan` and the infinities are outside (0, 1].
+        Value::Float(eps) => *eps > 0.0 && *eps <= 1.0,
+        other => {
+            return Err(refusal(
+                InvalidDocument,
+                EPS,
+                value_text(other),
+                "eps is neither an integer nor a float",
+            ));
+        }
+    };
+    if within {
+        Ok(())
+    } else {
+        Err(refusal(
+            BoundViolated,
+            EPS,
+            value_text(eps),
+            format!("eps of a definition with {key} must be within (0, 1]"),
+        ))
+    }
 }
 
 /// Checks that a custom definition of `method` holds every key the method
@@ -1688,6 +1886,7 @@ mod tests {
             ("csv.count_columns", AbsentMeans),
             ("csv.prefix_columns", AbsentMeans),
             ("csv.slot_sizes", AbsentMeans),
+            ("csv.mixed_distance", AbsentMeans),
         ]);
         multidimension.extend(series_keys);
         assert_eq!(rows(ModelMethod::Multidimension), multidimension);
@@ -1768,6 +1967,26 @@ mod tests {
             note(ModelMethod::Multidimension, "csv.prefix_columns")
                 .unwrap()
                 .contains("centroid")
+        );
+        assert_eq!(
+            note(ModelMethod::Multidimension, "csv.mixed_distance"),
+            Some("Absent means no joint distance, and the approach follows from prefix_columns.")
+        );
+        // The column `transform` is documented on the `csv.format` row; the
+        // top-level `transform` stays the time-series key.
+        assert_eq!(
+            note(ModelMethod::Multidimension, "csv.format"),
+            Some(
+                "A column may hold transform = \"log1p\", on an int64 or float64 column only, \
+                 and not in a definition with csv.mixed_distance."
+            )
+        );
+        assert_eq!(
+            definition_keys(ModelMethod::Multidimension)
+                .iter()
+                .find(|k| k.key == "transform")
+                .map(|k| (k.status, k.note)),
+            Some((Rejected, None))
         );
         assert_eq!(
             note(ModelMethod::Timeseries, "numbers_of_top_n"),
@@ -1875,6 +2094,12 @@ mod tests {
         let http = custom_csv_default("http").unwrap();
         assert_eq!(http.len(), 6);
         assert!(http.iter().any(|f| f.key == "slot_sizes"));
+        let tls_sni = clustering_model_type("tls_sni").unwrap();
+        assert_eq!(
+            custom_csv_default("tls").map(DefinitionValue::Table),
+            tls_sni.fixed_value(CSV).copied()
+        );
+        assert_eq!(custom_csv_default("tls").map(<[FixedValue]>::len), Some(6));
         for kind in ["log", "conn", "dns", "", "HTTP"] {
             assert_eq!(custom_csv_default(kind), None, "{kind}");
         }
@@ -2928,6 +3153,447 @@ mod tests {
         assert_eq!(
             refused(&with(tls(), "raw_event_kind", v(r#""timeseries""#))),
             r(EventKindNotAllowed, "raw_event_kind", "timeseries")
+        );
+    }
+
+    /// A complete definition of the clustering model type `id`, at its
+    /// current version, of a kind that is not a host kind.
+    fn catalog(id: &str) -> Table {
+        let t = clustering_model_type(id).unwrap();
+        let mut table = operator_values();
+        table.insert("type".to_string(), Value::String(id.to_string()));
+        table.insert(
+            "type_version".to_string(),
+            Value::Integer(i64::from(t.version)),
+        );
+        table.extend(toml_table(t.fixed));
+        table
+    }
+
+    fn catalog_v1(id: &str) -> ClusteringModelTypeRef {
+        ClusteringModelTypeRef::Catalog {
+            id: id.to_string(),
+            version: 1,
+        }
+    }
+
+    const RAW_EVENT_TYPES: [&str; 3] = ["tls_sni", "http_user_agent", "http_url_profile"];
+
+    #[test]
+    fn raw_event_type_definitions_pass_at_version_1_only() {
+        for id in RAW_EVENT_TYPES {
+            assert_eq!(check(&catalog(id)), Ok(catalog_v1(id)), "{id}");
+            assert_eq!(
+                check(&without(catalog(id), "suspicious_tokens")),
+                Ok(catalog_v1(id)),
+                "{id}"
+            );
+            assert_eq!(
+                refused(&with(catalog(id), "type_version", v("2"))),
+                r(ModelTypeVersionMismatch, "type_version", "2"),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_event_type_fixed_values() {
+        // A different joint distance or eps of `http_url_profile`.
+        for (cap, text) in [
+            ("{ prefix_distance_cap = 9 }", "{ prefix_distance_cap = 9 }"),
+            ("{ prefix_distance_cap = 8, x = 1 }", ""),
+            ("{}", ""),
+        ] {
+            let mut table = catalog("http_url_profile");
+            csv_mut(&mut table).insert("mixed_distance".to_string(), v(cap));
+            let text = if text.is_empty() {
+                value_text(&v(cap))
+            } else {
+                text.to_string()
+            };
+            assert_eq!(
+                refused(&table),
+                r(FieldFixed, "csv.mixed_distance", &text),
+                "{cap}"
+            );
+        }
+        let mut table = catalog("http_url_profile");
+        csv_mut(&mut table).remove("mixed_distance");
+        assert_eq!(
+            refused(&table),
+            r(FieldNotAllowed, "csv.mixed_distance", "")
+        );
+        for eps in ["0.5", "5.0", "1"] {
+            assert_eq!(
+                refused(&with(catalog("http_url_profile"), "eps", v(eps))),
+                r(FieldFixed, "eps", eps)
+            );
+        }
+        assert_eq!(
+            refused(&with(catalog("tls_sni"), "eps", v("0.4"))),
+            r(FieldFixed, "eps", "0.4")
+        );
+        assert_eq!(
+            check(&with(catalog("tls_sni"), "eps", v("5"))),
+            Ok(catalog_v1("tls_sni"))
+        );
+
+        // A type that does not fix `mixed_distance` does not take one.
+        for table in [http_url(), catalog("tls_sni"), catalog("http_user_agent")] {
+            let mut table = table;
+            csv_mut(&mut table).insert(
+                "mixed_distance".to_string(),
+                v("{ prefix_distance_cap = 8 }"),
+            );
+            assert_eq!(
+                refused(&table),
+                r(
+                    FieldFixed,
+                    "csv.mixed_distance",
+                    "{ prefix_distance_cap = 8 }"
+                )
+            );
+        }
+
+        // No catalog column takes an added `transform`, whatever its type.
+        let definitions = [
+            http_url(),
+            catalog("tls_sni"),
+            catalog("http_user_agent"),
+            host_definition("windows", false),
+            host_definition("linux", false),
+            catalog("http_url_profile"),
+        ];
+        for mut table in definitions {
+            let id = table["type"].as_str().unwrap().to_string();
+            let format = format_mut(&mut table);
+            let i = format
+                .iter()
+                .position(|c| c.get("data_type").and_then(Value::as_str) == Some("int64"))
+                .unwrap();
+            format[i]
+                .as_table_mut()
+                .unwrap()
+                .insert("transform".to_string(), v(r#""log1p""#));
+            let text = value_text(&format[i]);
+            assert_eq!(
+                refused(&table),
+                r(FieldFixed, &format!("csv.format[{i}]"), &text),
+                "{id}"
+            );
+        }
+
+        // The weights of the new Http types are not those of `http_url`.
+        let mut table = catalog("http_url_profile");
+        let column = format_mut(&mut table)[15].as_table_mut().unwrap();
+        column.insert("weight".to_string(), v("2147483647"));
+        let text = value_text(&format_mut(&mut table)[15]);
+        assert_eq!(refused(&table), r(FieldFixed, "csv.format[15]", &text));
+    }
+
+    /// A custom `multidimension` definition of the raw event kind `kind`
+    /// reading the columns `format`.
+    fn custom_columns(kind: &str, format: &str) -> Table {
+        let mut table = with(
+            custom(ModelMethod::Multidimension),
+            "raw_event_kind",
+            Value::String(kind.to_string()),
+        );
+        csv_mut(&mut table).insert("format".to_string(), v(format));
+        table
+    }
+
+    /// Returns `table` with a valid joint distance: `mixed_distance` and an
+    /// `eps` within (0, 1].
+    fn joint(mut table: Table) -> Table {
+        csv_mut(&mut table).insert(
+            "mixed_distance".to_string(),
+            v("{ prefix_distance_cap = 8 }"),
+        );
+        with(table, "eps", v("0.4"))
+    }
+
+    const INT64_LOG1P: &str = r#"[{ name = "a", data_type = "utf8" }, { name = "b", data_type = "int64", transform = "log1p" }]"#;
+
+    #[test]
+    fn custom_column_transform_and_joint_distance_pass() {
+        for kind in ["http", "tls"] {
+            let table = custom_columns(kind, INT64_LOG1P);
+            assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom), "{kind}");
+            let table = custom_columns(
+                kind,
+                r#"[{ name = "b", data_type = "float64", transform = "log1p" }]"#,
+            );
+            assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom), "{kind}");
+            let table = joint(custom_columns(
+                kind,
+                r#"[{ name = "a", data_type = "utf8" }, { name = "b", data_type = "int64" }]"#,
+            ));
+            assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom), "{kind}");
+        }
+        // A custom Tls definition, with the `[csv]` default of its kind.
+        let mut table = with(
+            custom(ModelMethod::Multidimension),
+            "raw_event_kind",
+            v(r#""tls""#),
+        );
+        table.insert(
+            CSV.to_string(),
+            Value::Table(toml_table(custom_csv_default("tls").unwrap())),
+        );
+        assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom));
+
+        // An integer `eps` is read as a float; (0, 1] includes 1.
+        for eps in ["1", "1.0", "0.0001"] {
+            let table = with(joint(custom(ModelMethod::Multidimension)), "eps", v(eps));
+            assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom), "{eps}");
+        }
+        for cap in ["1", "9223372036854775807"] {
+            let mut table = joint(custom(ModelMethod::Multidimension));
+            csv_mut(&mut table).insert(
+                "mixed_distance".to_string(),
+                v(&format!("{{ prefix_distance_cap = {cap} }}")),
+            );
+            assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom), "{cap}");
+        }
+        // A missing `algorithm` or `eps` is refused by the required-key
+        // check, which runs first; the joint-distance check leaves it alone.
+        let table = without(joint(custom(ModelMethod::Multidimension)), "eps");
+        assert_eq!(check_custom_mixed_distance(&table), Ok(()));
+        let table = without(table, "algorithm");
+        assert_eq!(check_custom_mixed_distance(&table), Ok(()));
+
+        // Without `mixed_distance`, `algorithm` and `eps` are the caller's.
+        let table = with(custom(ModelMethod::Multidimension), "eps", v("3.0"));
+        let table = with(table, "algorithm", v(r#""optics""#));
+        assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom));
+        let table = with(custom(ModelMethod::Multidimension), "eps", v(r#""wide""#));
+        assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom));
+
+        // A `format` that is not a list, and an element that is not a table,
+        // are not examined.
+        for format in [
+            r#""anything""#,
+            r"{ transform = 1 }",
+            r#"[1, "transform", [{ transform = 1 }]]"#,
+        ] {
+            let table = joint(custom_columns("http", format));
+            assert_eq!(
+                check(&table),
+                Ok(ClusteringModelTypeRef::Custom),
+                "{format}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_column_transform_refusals() {
+        let column = |fields: &str| {
+            custom_columns(
+                "http",
+                &format!(r#"[{{ name = "a" }}, {{ name = "b"{fields} }}]"#),
+            )
+        };
+        for (fields, expected) in [
+            (
+                r#", data_type = "int64", transform = 1"#,
+                r(InvalidDocument, "csv.format[1]", "1"),
+            ),
+            (
+                r#", data_type = "int64", transform = ["log1p"]"#,
+                r(InvalidDocument, "csv.format[1]", r#"["log1p"]"#),
+            ),
+            (
+                r#", data_type = "int64", transform = "log""#,
+                r(BoundViolated, "csv.format[1]", "log"),
+            ),
+            (
+                r#", data_type = "int64", transform = "LOG1P""#,
+                r(BoundViolated, "csv.format[1]", "LOG1P"),
+            ),
+            (
+                r#", data_type = "int64", transform = "none""#,
+                r(BoundViolated, "csv.format[1]", "none"),
+            ),
+            // The value is checked before the data type.
+            (
+                r#", data_type = "utf8", transform = "x""#,
+                r(BoundViolated, "csv.format[1]", "x"),
+            ),
+            (
+                r#", data_type = "utf8", transform = "log1p""#,
+                r(FieldNotAllowed, "csv.format[1]", "log1p"),
+            ),
+            (
+                r#", data_type = "enum", transform = "log1p""#,
+                r(FieldNotAllowed, "csv.format[1]", "log1p"),
+            ),
+            (
+                r#", data_type = "Int64", transform = "log1p""#,
+                r(FieldNotAllowed, "csv.format[1]", "log1p"),
+            ),
+            (
+                r#", transform = "log1p""#,
+                r(FieldNotAllowed, "csv.format[1]", "log1p"),
+            ),
+            (
+                r#", data_type = 64, transform = "log1p""#,
+                r(FieldNotAllowed, "csv.format[1]", "log1p"),
+            ),
+        ] {
+            assert_eq!(refused(&column(fields)), expected, "{fields}");
+        }
+
+        // Any column transform in a definition with `mixed_distance`,
+        // whatever its value.
+        for mixed_distance in ["{ prefix_distance_cap = 8 }", "1", "{}"] {
+            let mut table = custom_columns("http", INT64_LOG1P);
+            csv_mut(&mut table).insert("mixed_distance".to_string(), v(mixed_distance));
+            assert_eq!(
+                refused(&table),
+                r(FieldNotAllowed, "csv.format[1]", "log1p"),
+                "{mixed_distance}"
+            );
+        }
+        let table = joint(custom_columns(
+            "tls",
+            r#"[{ name = "b", data_type = "float64", transform = "log1p" }]"#,
+        ));
+        assert_eq!(
+            refused(&table),
+            r(FieldNotAllowed, "csv.format[0]", "log1p")
+        );
+
+        // Columns are taken in index order, each through every column rule
+        // before the next column.
+        let table = custom_columns(
+            "http",
+            r#"[{ name = "a", data_type = "utf8", transform = "log1p" }, { name = "b", transform = 1 }]"#,
+        );
+        assert_eq!(
+            refused(&table),
+            r(FieldNotAllowed, "csv.format[0]", "log1p")
+        );
+        let table = custom_columns(
+            "http",
+            r#"[{ name = "a", data_type = "int64", transform = "log1p" }, { name = "b", transform = 1 }]"#,
+        );
+        assert_eq!(refused(&table), r(InvalidDocument, "csv.format[1]", "1"));
+    }
+
+    #[test]
+    fn custom_joint_distance_refusals() {
+        for (mixed_distance, code) in [
+            ("8", InvalidDocument),
+            (r#""cap""#, InvalidDocument),
+            ("[8]", InvalidDocument),
+            ("{}", InvalidDocument),
+            ("{ cap = 8 }", InvalidDocument),
+            ("{ prefix_distance_cap = 8, x = 1 }", InvalidDocument),
+            ("{ prefix_distance_cap = 8.0 }", InvalidDocument),
+            (r#"{ prefix_distance_cap = "8" }"#, InvalidDocument),
+            ("{ prefix_distance_cap = 0 }", BoundViolated),
+            ("{ prefix_distance_cap = -1 }", BoundViolated),
+        ] {
+            let mut table = joint(custom(ModelMethod::Multidimension));
+            csv_mut(&mut table).insert("mixed_distance".to_string(), v(mixed_distance));
+            let text = value_text(&v(mixed_distance));
+            assert_eq!(
+                refused(&table),
+                r(code, "csv.mixed_distance", &text),
+                "{mixed_distance}"
+            );
+        }
+
+        for (algorithm, expected) in [
+            (r#""optics""#, r(BoundViolated, "algorithm", "optics")),
+            (r#""DBSCAN""#, r(BoundViolated, "algorithm", "DBSCAN")),
+            ("1", r(InvalidDocument, "algorithm", "1")),
+        ] {
+            let table = with(
+                joint(custom(ModelMethod::Multidimension)),
+                "algorithm",
+                v(algorithm),
+            );
+            assert_eq!(refused(&table), expected, "{algorithm}");
+        }
+
+        for eps in [
+            "0", "0.0", "-0.0", "-0.1", "1.0001", "2", "5.0", "-1", "nan", "inf", "-inf",
+        ] {
+            let table = with(joint(custom(ModelMethod::Multidimension)), "eps", v(eps));
+            let text = value_text(&v(eps));
+            assert_eq!(refused(&table), r(BoundViolated, "eps", &text), "{eps}");
+        }
+        for eps in [r#""0.4""#, "[0.4]", "true"] {
+            let table = with(joint(custom(ModelMethod::Multidimension)), "eps", v(eps));
+            let text = value_text(&v(eps));
+            assert_eq!(refused(&table), r(InvalidDocument, "eps", &text), "{eps}");
+        }
+
+        // `mixed_distance` before `algorithm`, `algorithm` before `eps`.
+        let mut table = with(
+            joint(custom(ModelMethod::Multidimension)),
+            "algorithm",
+            v(r#""optics""#),
+        );
+        let table_with_eps = with(table.clone(), "eps", v("3.0"));
+        assert_eq!(
+            refused(&table_with_eps),
+            r(BoundViolated, "algorithm", "optics")
+        );
+        csv_mut(&mut table).insert(
+            "mixed_distance".to_string(),
+            v("{ prefix_distance_cap = 0 }"),
+        );
+        assert_eq!(
+            refused(&table),
+            r(
+                BoundViolated,
+                "csv.mixed_distance",
+                "{ prefix_distance_cap = 0 }"
+            )
+        );
+        // The column transforms before `mixed_distance`.
+        let mut table = custom_columns("http", r#"[{ name = "a", transform = "x" }]"#);
+        csv_mut(&mut table).insert("mixed_distance".to_string(), v("8"));
+        assert_eq!(refused(&table), r(BoundViolated, "csv.format[0]", "x"));
+    }
+
+    #[test]
+    fn custom_csv_checks_follow_every_existing_refusal() {
+        let mut bad = joint(custom_columns(
+            "http",
+            r#"[{ name = "a", data_type = "utf8", transform = 1 }]"#,
+        ));
+        csv_mut(&mut bad).insert("mixed_distance".to_string(), v("0"));
+        let bad = with(bad, "eps", v("9"));
+        assert_eq!(
+            refused(&with(bad.clone(), "batch_size", v("5000001"))),
+            r(BoundViolated, "batch_size", "5000001")
+        );
+        assert_eq!(
+            refused(&with(bad.clone(), "raw_event_kind", v(r#""dns""#))),
+            r(EventKindNotAllowed, "raw_event_kind", "dns")
+        );
+        assert_eq!(
+            refused(&with(bad.clone(), "type_version", v("1"))),
+            r(FieldNotAllowed, "type_version", "1")
+        );
+        assert_eq!(
+            refused(&without(bad.clone(), "precision")),
+            r(FieldNotAllowed, "precision", "")
+        );
+        assert_eq!(
+            refused(&with(bad, "transform", v(r#""log1p""#))),
+            r(FieldNotAllowed, "transform", "log1p")
+        );
+        // A `[csv]` part outside the key table is still unknown.
+        let mut table = custom(ModelMethod::Multidimension);
+        csv_mut(&mut table).insert("mixed_distances".to_string(), v("{}"));
+        assert_eq!(
+            refused(&table),
+            r(UnknownField, "csv.mixed_distances", "{}")
         );
     }
 }
