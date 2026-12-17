@@ -11,8 +11,11 @@
 //! engines cut.
 //!
 //! The archive, the rule set and the summary are opaque here: they are
-//! stored and returned unchanged. Source versions, order keys, digests and
-//! every time are the caller's; no operation reads the clock.
+//! stored and returned unchanged. Sigma conversions may also carry an opaque
+//! endpoint target result, deleted with their rule sets. The endpoint view
+//! reads applied Sigma results, revisions and overrides from one snapshot.
+//! Source versions, order keys, digests and every time are the caller's; no
+//! operation reads the clock.
 //!
 //! Every operation on a version or a source runs in one transaction that
 //! reads the source's row for update and, when it changes anything, writes
@@ -129,6 +132,62 @@ impl<'d> Txn<'d> {
     }
 }
 
+/// The endpoint rules and dropped rules produced by a converter, opaque to storage.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EndpointTargetResult {
+    pub rules: Vec<EndpointRule>,
+    pub dropped: Vec<DroppedEndpointRule>,
+    pub summary: String,
+}
+
+/// A serialized endpoint rule and its converter metadata.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EndpointRule {
+    pub rule_id: String,
+    pub kind: String,
+    pub senta_kind: u16,
+    pub title: String,
+    pub severity: String,
+    pub rule: Vec<u8>,
+}
+
+/// A rule the endpoint converter dropped, with its verbatim reason.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DroppedEndpointRule {
+    pub rule_id: String,
+    pub kind: String,
+    pub reason: String,
+    pub title: String,
+    pub severity: Option<String>,
+}
+
+/// The applied endpoint conversion of one enabled Sigma source.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EndpointViewSource {
+    pub source: SignatureSource,
+    pub version_id: u64,
+    pub source_version: String,
+    pub converter_version: String,
+    pub applied_at: Timestamp,
+    pub endpoint_target: Option<EndpointTargetResult>,
+}
+
+/// A consistent snapshot of the inputs to customer endpoint packs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EndpointView {
+    pub signature_push_revision: u64,
+    pub endpoint_target_revision: u64,
+    pub disabled_rules: Vec<(SignatureSource, String)>,
+    pub sources: Vec<EndpointViewSource>,
+}
+
+fn is_sigma(source: SignatureSource) -> bool {
+    matches!(
+        source,
+        SignatureSource::SigmaHq | SignatureSource::SigmaHqEmerging
+    )
+}
+
 /// Where a signature rule source's version sorts among the versions of its
 /// source: a UTC date and, for sources that number their releases, a
 /// number.
@@ -216,6 +275,8 @@ pub struct SignatureVersion {
     pub failure_reason: Option<String>,
     /// The converter's result summary, opaque to this crate.
     pub summary: Option<String>,
+    /// The caller time of the latest apply, or none before the first apply.
+    pub applied_at: Option<Timestamp>,
 }
 
 /// A version of a signature source to store with
@@ -273,6 +334,8 @@ pub struct SignatureReconversionSuccess<'a> {
     pub converter_version: &'a str,
     /// The new serialized rule set.
     pub rule_set: &'a [u8],
+    /// The endpoint conversion result; none removes any previous result.
+    pub endpoint_target: Option<&'a EndpointTargetResult>,
     /// The converter's new result summary.
     pub summary: &'a str,
     /// The number of rules the previous rule set accepted; `None` when it
@@ -354,6 +417,12 @@ pub struct SignatureTruncationDaily {
 /// caller can `downcast_ref` it.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum SignatureError {
+    /// An endpoint result was supplied for a non-Sigma source.
+    #[error("endpoint target results require a Sigma source")]
+    InvalidEndpointSource,
+    /// Endpoint rule keys are repeated or out of order.
+    #[error("endpoint rules must be strictly ascending by rule id and senta kind")]
+    InvalidEndpointOrder,
     /// The content digest is that of the source's applied or staged
     /// version.
     #[error("the content is already present as signature version {version_id}")]
@@ -423,6 +492,8 @@ struct Families<'d> {
     versions: &'d ColumnFamily,
     archives: &'d ColumnFamily,
     rule_sets: &'d ColumnFamily,
+    endpoint_results: &'d ColumnFamily,
+    endpoint_revision: &'d ColumnFamily,
     overrides: &'d ColumnFamily,
     revision: &'d ColumnFamily,
     status: &'d ColumnFamily,
@@ -645,6 +716,8 @@ impl<'d> Families<'d> {
             versions: cf(tables::SIGNATURE_SOURCE_VERSIONS),
             archives: cf(tables::SIGNATURE_SOURCE_ARCHIVES),
             rule_sets: cf(tables::SIGNATURE_RULE_SETS),
+            endpoint_results: cf(tables::SIGNATURE_ENDPOINT_RESULTS),
+            endpoint_revision: cf(tables::ENDPOINT_TARGET_REVISION),
             overrides: cf(tables::SIGNATURE_RULE_OVERRIDES),
             revision: cf(tables::SIGNATURE_PUSH_REVISION),
             status: cf(tables::SIGNATURE_STATUS),
@@ -690,6 +763,9 @@ impl<'d> Families<'d> {
         if row.enabled == enabled {
             return Ok(false);
         }
+        if is_sigma(source) && row.applied.is_some() {
+            self.raise_endpoint_revision(txn)?;
+        }
         row.enabled = enabled;
         self.put_source(txn, source, &row)?;
         Ok(true)
@@ -733,11 +809,56 @@ impl<'d> Families<'d> {
             .context("cannot write signature rule set")
     }
 
-    /// Deletes the archive and the rule set of version `id`.
+    fn put_endpoint_result(
+        &self,
+        txn: &Txn<'d>,
+        version: &SignatureVersion,
+        result: Option<&EndpointTargetResult>,
+    ) -> Result<()> {
+        if let Some(result) = result {
+            if !is_sigma(version.source) {
+                return Err(SignatureError::InvalidEndpointSource.into());
+            }
+            if !result.rules.is_sorted_by(|a, b| {
+                (a.rule_id.as_bytes(), a.senta_kind) < (b.rule_id.as_bytes(), b.senta_kind)
+            }) {
+                return Err(SignatureError::InvalidEndpointOrder.into());
+            }
+            txn.put_cf(
+                self.endpoint_results,
+                version.id.to_be_bytes(),
+                serialize(result)?,
+            )
+            .context("cannot write endpoint target result")
+        } else {
+            txn.delete_cf(self.endpoint_results, version.id.to_be_bytes())
+                .context("cannot delete endpoint target result")
+        }
+    }
+
+    fn raise_endpoint_revision(&self, txn: &Txn<'d>) -> Result<()> {
+        let current = txn
+            .get_for_update_cf(self.endpoint_revision, PUSH_REVISION_KEY, EXCLUSIVE)
+            .context("cannot read endpoint target revision")?
+            .map_or(Ok(0), |bytes| u64_of(&bytes))?;
+        let next = current
+            .checked_add(1)
+            .context("endpoint target revision overflows")?;
+        txn.put_cf(
+            self.endpoint_revision,
+            PUSH_REVISION_KEY,
+            next.to_be_bytes(),
+        )
+        .context("cannot write endpoint target revision")
+    }
+
+    /// Deletes the archive, rule set and endpoint result of version `id`.
     fn delete_bytes(&self, txn: &Txn<'d>, id: u64) -> Result<()> {
         let key = id.to_be_bytes();
         txn.delete_cf(self.archives, key)
             .context("cannot delete signature archive")?;
+        txn.delete_cf(self.endpoint_results, key)
+            .context("cannot delete endpoint target result")?;
         txn.delete_cf(self.rule_sets, key)
             .context("cannot delete signature rule set")
     }
@@ -980,6 +1101,7 @@ impl Store {
                 state: SignatureVersionState::Converting,
                 failure_reason: None,
                 summary: None,
+                applied_at: None,
             };
             f.put_version(txn, &version)?;
             txn.put_cf(f.archives, id.to_be_bytes(), new.archive)
@@ -990,25 +1112,28 @@ impl Store {
 
     /// Records the successful conversion of a `Converting` version: it
     /// becomes `Staged` with the converter version, rule set and summary,
-    /// and the source's previously staged version, if any, becomes
-    /// `Discarded`.
+    /// and optional endpoint target result. The source's previously staged
+    /// version, if any, becomes `Discarded`.
     ///
     /// # Errors
     ///
     /// Returns an error, and changes nothing, if the database operation
     /// fails, or with a [`SignatureError`] inside if the version does not
-    /// exist or is not `Converting`.
+    /// exist or is not `Converting`, the endpoint result is for a non-Sigma
+    /// source, or its rule keys are not strictly ascending.
     pub fn complete_signature_conversion(
         &self,
         version_id: u64,
         converter_version: &str,
         rule_set: &[u8],
         summary: &str,
+        endpoint_target: Option<&EndpointTargetResult>,
     ) -> Result<()> {
         let f = self.signature_families();
         f.run("record a signature conversion", |txn| {
             let mut version =
                 f.version_in(txn, version_id, &[SignatureVersionState::Converting])?;
+            f.put_endpoint_result(txn, &version, endpoint_target)?;
             let mut row = f.source_for_update(txn, version.source)?;
             if let Some(previous) = row.staged.take()
                 && previous != version_id
@@ -1079,8 +1204,10 @@ impl Store {
     /// The version becomes `Applied` and leaves the staged slot or the kept
     /// list. The previously applied version, if any, becomes `Kept` at the
     /// front of the kept list, and a version the list's limit of two cuts
-    /// off is deleted with its archive and rule set. Applying a `Kept`
-    /// version is a rollback; no order key is compared.
+    /// off is deleted with its archive, rule set and endpoint result.
+    /// Applying a `Kept` version is a rollback; no order key is compared.
+    /// The caller's `applied_at` replaces the version's latest apply time.
+    /// Applying an enabled Sigma source also raises the endpoint target revision.
     ///
     /// # Errors
     ///
@@ -1088,7 +1215,7 @@ impl Store {
     /// fails, or with a [`SignatureError`] inside if the version does not
     /// exist or is neither `Staged` nor `Kept`. If the validator rejects
     /// the proposed snapshot, the error contains a [`SignatureSnapshotRejection`].
-    pub fn apply_signature_version(&self, version_id: u64) -> Result<u64> {
+    pub fn apply_signature_version(&self, version_id: u64, applied_at: Timestamp) -> Result<u64> {
         let f = self.signature_families();
         f.run("apply a signature version", |txn| {
             let mut version = f.version_in(
@@ -1114,6 +1241,10 @@ impl Store {
                 f.delete_version(txn, cut)?;
             }
             version.state = SignatureVersionState::Applied;
+            version.applied_at = Some(applied_at);
+            if is_sigma(source) && row.enabled {
+                f.raise_endpoint_revision(txn)?;
+            }
             f.put_version(txn, &version)?;
             f.put_source(txn, source, &row)?;
             f.raise_revision(txn)
@@ -1122,18 +1253,21 @@ impl Store {
 
     /// Records the successful reconversion of an `Applied`, `Kept` or
     /// `Staged` version: its converter version, rule set and summary are
-    /// replaced, its state is kept, and the reconversion is recorded on its
-    /// source.
+    /// replaced, including the optional endpoint target result. Its state is
+    /// kept, and the reconversion is recorded on its source.
     ///
     /// Returns the new push revision if the version is the applied one,
-    /// which raises it, and `None` otherwise.
+    /// which raises it, and `None` otherwise. An applied, enabled Sigma
+    /// source also raises the endpoint target revision.
     ///
     /// # Errors
     ///
     /// Returns an error, and changes nothing, if the database operation
     /// fails, or with a [`SignatureError`] inside if the version does not
-    /// exist or is in another state. If the validator rejects the proposed
-    /// snapshot, the error contains a [`SignatureSnapshotRejection`].
+    /// exist or is in another state, the endpoint result is for a non-Sigma
+    /// source, or its rule keys are not strictly ascending. If the validator
+    /// rejects the proposed snapshot, the error contains a
+    /// [`SignatureSnapshotRejection`].
     pub fn complete_signature_reconversion(
         &self,
         version_id: u64,
@@ -1142,6 +1276,7 @@ impl Store {
         let f = self.signature_families();
         f.run("record a signature reconversion", |txn| {
             let mut version = f.version_in(txn, version_id, RECONVERTIBLE)?;
+            f.put_endpoint_result(txn, &version, success.endpoint_target)?;
             let mut row = f.source_for_update(txn, version.source)?;
             let previous_converter_version = version
                 .converter_version
@@ -1161,6 +1296,9 @@ impl Store {
             f.put_rule_set(txn, version_id, success.rule_set)?;
             f.put_source(txn, version.source, &row)?;
             if version.state == SignatureVersionState::Applied {
+                if is_sigma(version.source) && row.enabled {
+                    f.raise_endpoint_revision(txn)?;
+                }
                 f.raise_revision(txn).map(Some)
             } else {
                 Ok(None)
@@ -1174,7 +1312,8 @@ impl Store {
     /// converter version and `reason`. Versions are left as they are.
     ///
     /// Returns the new push revision if the source was enabled, which
-    /// raises it, and `None` otherwise.
+    /// raises it, and `None` otherwise. Disabling a Sigma source with an
+    /// applied version also raises the endpoint target revision.
     ///
     /// # Errors
     ///
@@ -1205,6 +1344,9 @@ impl Store {
             });
             f.put_source(txn, version.source, &row)?;
             if was_enabled {
+                if is_sigma(version.source) && row.applied.is_some() {
+                    f.raise_endpoint_revision(txn)?;
+                }
                 f.raise_revision(txn).map(Some)
             } else {
                 Ok(None)
@@ -1217,6 +1359,8 @@ impl Store {
     ///
     /// Returns the new push revision if the flag changed, which raises it,
     /// and `None` if it already had the value.
+    /// Changing a Sigma source with an applied version also raises the
+    /// endpoint target revision.
     ///
     /// # Errors
     ///
@@ -1374,6 +1518,89 @@ impl Store {
         f.db.get_cf(f.revision, PUSH_REVISION_KEY)
             .context("cannot read signature push revision")?
             .map_or(Ok(0), |value| u64_of(&value))
+    }
+
+    /// Returns a version's endpoint target result, or none if it has none.
+    ///
+    /// # Errors
+    /// Returns an error if reading or decoding the result fails.
+    pub fn signature_endpoint_target_result(
+        &self,
+        version_id: u64,
+    ) -> Result<Option<EndpointTargetResult>> {
+        let f = self.signature_families();
+        f.get_bytes(f.endpoint_results, version_id, "endpoint target result")?
+            .map(|bytes| deserialize(&bytes))
+            .transpose()
+    }
+
+    /// Returns the endpoint target revision, initially zero.
+    ///
+    /// # Errors
+    /// Returns an error if reading or decoding the revision fails.
+    pub fn endpoint_target_revision(&self) -> Result<u64> {
+        let f = self.signature_families();
+        f.db.get_cf(f.endpoint_revision, PUSH_REVISION_KEY)
+            .context("cannot read endpoint target revision")?
+            .map_or(Ok(0), |bytes| u64_of(&bytes))
+    }
+
+    /// Returns all endpoint pack inputs from one database snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if reading or decoding an input fails.
+    pub fn endpoint_view(&self) -> Result<EndpointView> {
+        let f = self.signature_families();
+        let snapshot = f.db.snapshot();
+        let revision = |cf| -> Result<u64> {
+            snapshot
+                .get_cf(cf, PUSH_REVISION_KEY)
+                .context("cannot read endpoint view revision")?
+                .map_or(Ok(0), |bytes| u64_of(&bytes))
+        };
+        let mut view = EndpointView {
+            signature_push_revision: revision(f.revision)?,
+            endpoint_target_revision: revision(f.endpoint_revision)?,
+            disabled_rules: disabled_rules(snapshot.iterator_cf(f.overrides, IteratorMode::Start))?,
+            sources: Vec::new(),
+        };
+        #[cfg(test)]
+        tests::AFTER_SOURCE_READ.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
+        for entry in snapshot.iterator_cf(f.sources, IteratorMode::Start) {
+            let (key, value) = entry.context("cannot read endpoint view sources")?;
+            let source = source_of(&key)?;
+            let row: SourceRow = deserialize(&value)?;
+            let Some(id) = row.applied.filter(|_| row.enabled && is_sigma(source)) else {
+                continue;
+            };
+            let bytes = snapshot
+                .get_cf(f.versions, id.to_be_bytes())
+                .with_context(|| format!("cannot read endpoint view version {id}"))?
+                .with_context(|| format!("endpoint view version {id} is missing"))?;
+            let version: SignatureVersion = deserialize(&bytes)?;
+            let endpoint_target = snapshot
+                .get_cf(f.endpoint_results, id.to_be_bytes())
+                .with_context(|| format!("cannot read endpoint result {id}"))?
+                .map(|bytes| deserialize(&bytes))
+                .transpose()?;
+            view.sources.push(EndpointViewSource {
+                source,
+                version_id: id,
+                source_version: version.source_version,
+                converter_version: version
+                    .converter_version
+                    .context("applied version has no converter version")?,
+                applied_at: version
+                    .applied_at
+                    .context("applied version has no apply time")?,
+                endpoint_target,
+            });
+        }
+        Ok(view)
     }
 
     /// Returns the state of a signature source; a source with no record is

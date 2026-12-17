@@ -1359,7 +1359,8 @@ mod tests {
                                       \"dai sensor state\", \"dai services\", \
                                       \"dai site policy guard\", \"dai sites\", \
                                       \"dai slot sends\", \"dai software strings\", \
-                                      \"detection event arrival\", \"engine exclusion counts\", \
+                                      \"detection event arrival\", \
+                                      \"endpoint pack bytes\", \"endpoint pack guard\", \"endpoint pack markers\", \"endpoint packs\", \"endpoint target revision\", \"engine exclusion counts\", \
                                       \"format 0.63\", \"indicator list archives\", \
                                       \"indicator list definitions\", \
                                       \"indicator list sets\", \"indicator list versions\", \
@@ -1379,12 +1380,30 @@ mod tests {
                                       \"senta endpoints\", \"senta giganto entries\", \
                                       \"senta giganto last received\", \"senta giganto losses\", \
                                       \"senta status reports\", \"senta unenroll requests\", \
+                                      \"signature endpoint results\", \
                                       \"signature push revision\", \
                                       \"signature rule overrides\", \"signature rule sets\", \
                                       \"signature source archives\", \
                                       \"signature source versions\", \"signature sources\", \
                                       \"signature status\", \"signature truncation daily\", \
                                       \"time series generation policy\", \"training filter reports\"";
+
+    fn with_endpoint_families(missing: &str) -> String {
+        let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
+        names.extend(ENDPOINT_PACK_FAMILIES.map(|name| format!("\"{name}\"")));
+        names.sort_unstable();
+        names.join(", ")
+    }
+
+    /// The endpoint pack and conversion families absent from older releases.
+    const ENDPOINT_PACK_FAMILIES: [&str; 6] = [
+        "endpoint pack bytes",
+        "endpoint pack guard",
+        "endpoint pack markers",
+        "endpoint packs",
+        "endpoint target revision",
+        "signature endpoint results",
+    ];
 
     /// The column families the signature rule source storage added, which
     /// every backup of the `0.72.0` release lacks.
@@ -1890,7 +1909,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 128);
+        assert_eq!(MAP_NAMES.len(), 134);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -1899,7 +1918,8 @@ mod tests {
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                !SIGNATURE_FAMILIES.contains(name)
+                !ENDPOINT_PACK_FAMILIES.contains(name)
+                    && !SIGNATURE_FAMILIES.contains(name)
                     && !ACTIVE_QUERY_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
@@ -1912,6 +1932,7 @@ mod tests {
             .into_iter()
             .chain(ACTIVE_QUERY_FAMILIES)
             .chain(INDICATOR_FAMILIES)
+            .chain(ENDPOINT_PACK_FAMILIES)
             .chain([
                 "training filter reports",
                 SENTA_ENDPOINT_IP_HISTORY,
@@ -1967,7 +1988,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 128);
+        assert_eq!(MAP_NAMES.len(), 134);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -1976,7 +1997,8 @@ mod tests {
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                !ACTIVE_QUERY_FAMILIES.contains(name)
+                !ENDPOINT_PACK_FAMILIES.contains(name)
+                    && !ACTIVE_QUERY_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
                     && *name != SENTA_ENDPOINT_IP_HISTORY
@@ -1987,6 +2009,7 @@ mod tests {
         let mut missing: Vec<&str> = ACTIVE_QUERY_FAMILIES
             .into_iter()
             .chain(INDICATOR_FAMILIES)
+            .chain(ENDPOINT_PACK_FAMILIES)
             .chain([
                 "training filter reports",
                 SENTA_ENDPOINT_IP_HISTORY,
@@ -2042,11 +2065,12 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 128);
+        assert_eq!(MAP_NAMES.len(), 134);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                !INDICATOR_FAMILIES.contains(name)
+                !ENDPOINT_PACK_FAMILIES.contains(name)
+                    && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
                     && *name != SENTA_ENDPOINT_IP_HISTORY
                     && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
@@ -2058,6 +2082,7 @@ mod tests {
                        \"indicator lists\", \"indicator push revision\", \
                        \"senta endpoint ip history\", \"senta endpoint shell close statements\", \
                        \"training filter reports\"";
+        let missing = with_endpoint_families(missing);
 
         let data_dir = tempfile::tempdir().unwrap();
         let backup_dir = tempfile::tempdir().unwrap();
@@ -2101,11 +2126,13 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 128);
+        assert_eq!(MAP_NAMES.len(), 134);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                !INDICATOR_FAMILIES.contains(name) && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
+                !ENDPOINT_PACK_FAMILIES.contains(name)
+                    && !INDICATOR_FAMILIES.contains(name)
+                    && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
             .collect();
         assert_eq!(families.len(), 121);
@@ -2113,6 +2140,7 @@ mod tests {
                        \"indicator list sets\", \"indicator list versions\", \
                        \"indicator lists\", \"indicator push revision\", \
                        \"senta endpoint shell close statements\"";
+        let missing = with_endpoint_families(missing);
 
         let data_dir = tempfile::tempdir().unwrap();
         let backup_dir = tempfile::tempdir().unwrap();
@@ -2366,6 +2394,25 @@ mod tests {
     #[test]
     fn restore_of_the_latest_refuses_without_falling_back() {
         latest_refuses_without_falling_back(|store| restore(store, None));
+    }
+
+    #[test]
+    fn online_restore_refuses_a_backup_without_endpoint_pack_storage() {
+        let _permit = acquire_db_permit();
+        let data_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = open_current_store(data_dir.path(), backup_dir.path());
+        let families: Vec<_> = MAP_NAMES
+            .into_iter()
+            .filter(|name| !ENDPOINT_PACK_FAMILIES.contains(name))
+            .collect();
+        add_backup_with_families(backup_dir.path(), &families);
+        let before = RestoreState::read(&store, data_dir.path(), backup_dir.path());
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        for family in ENDPOINT_PACK_FAMILIES {
+            assert!(error.to_string().contains(family), "{error}");
+        }
+        assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
     }
 
     #[test]

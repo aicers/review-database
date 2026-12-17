@@ -9,6 +9,7 @@ mod column_statistics;
 mod config_revision;
 mod dai;
 mod detection_model;
+mod endpoint_pack;
 mod engine_instance;
 pub mod event;
 mod geo;
@@ -66,6 +67,9 @@ pub use self::detection_model::{
     OperatorValueSpec, OperatorValueType, PrimarySubjectKind, RoleSource, complete_engine_document,
     properties,
 };
+pub use self::endpoint_pack::{
+    EndpointPackError, EndpointPackMarker, EndpointPackMetadata, EndpointPackSource,
+};
 pub use self::event::{
     ArrivalKey, ArrivalKeyLengthError, ArrivalPage, DetectionEventStamp, EventDb,
     MAX_RAW_EVENT_KEYS, PutOutcome, RawEventKey, StoredDetectionEvent,
@@ -82,6 +86,7 @@ pub use self::model_lifecycle::RemovedUnsupervisedRecords;
 pub use self::scores::Scores;
 pub use self::senta_endpoint::EndpointDetectionEventError;
 pub use self::signature::{
+    DroppedEndpointRule, EndpointRule, EndpointTargetResult, EndpointView, EndpointViewSource,
     NewSignatureVersion, SignatureError, SignatureOrderKey, SignatureOrigin, SignatureReconversion,
     SignatureReconversionOutcome, SignatureReconversionSuccess, SignatureRuleOverride,
     SignatureSnapshotRejection, SignatureSnapshotValidator, SignatureSourceState, SignatureStatus,
