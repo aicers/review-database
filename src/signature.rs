@@ -1204,10 +1204,10 @@ impl Store {
     /// The version becomes `Applied` and leaves the staged slot or the kept
     /// list. The previously applied version, if any, becomes `Kept` at the
     /// front of the kept list, and a version the list's limit of two cuts
-    /// off is deleted with its archive and rule set. Applying a `Kept`
-    /// version is a rollback; no order key is compared. The caller's
-    /// `applied_at` replaces the version's latest apply time. Applying an
-    /// enabled Sigma source also raises the endpoint target revision.
+    /// off is deleted with its archive, rule set and endpoint result.
+    /// Applying a `Kept` version is a rollback; no order key is compared.
+    /// The caller's `applied_at` replaces the version's latest apply time.
+    /// Applying an enabled Sigma source also raises the endpoint target revision.
     ///
     /// # Errors
     ///
@@ -1312,7 +1312,8 @@ impl Store {
     /// converter version and `reason`. Versions are left as they are.
     ///
     /// Returns the new push revision if the source was enabled, which
-    /// raises it, and `None` otherwise.
+    /// raises it, and `None` otherwise. Disabling a Sigma source with an
+    /// applied version also raises the endpoint target revision.
     ///
     /// # Errors
     ///
@@ -1358,6 +1359,8 @@ impl Store {
     ///
     /// Returns the new push revision if the flag changed, which raises it,
     /// and `None` if it already had the value.
+    /// Changing a Sigma source with an applied version also raises the
+    /// endpoint target revision.
     ///
     /// # Errors
     ///

@@ -357,6 +357,42 @@ fn marker_and_prune_races_are_safe_in_both_commit_orders() {
 }
 
 #[test]
+fn rewriting_a_pack_during_pruning_preserves_the_refreshed_pack() {
+    let (_permit, _db, _backup, store) = setup();
+    for rewrite_commits_first in [true, false] {
+        put(&store, 1, b"a", 1);
+        let rewrite =
+            |s: &Store| s.write_endpoint_pack(1, hash(b"a"), b"a", 3, &[source()], at(10));
+        if rewrite_commits_first {
+            let (pruned, written, attempts) =
+                interleave(&store, |s| s.prune_endpoint_packs(at(10)), rewrite);
+            written.unwrap();
+            assert_eq!(pruned.unwrap(), 0);
+            assert_eq!(attempts, 2);
+        } else {
+            let (written, pruned, attempts) =
+                interleave(&store, rewrite, |s| s.prune_endpoint_packs(at(10)));
+            assert_eq!(pruned.unwrap(), 1);
+            written.unwrap();
+            assert_eq!(attempts, 2);
+        }
+        assert_eq!(
+            store.endpoint_pack(1, hash(b"a")).unwrap(),
+            Some(b"a".to_vec())
+        );
+        assert_eq!(
+            store
+                .endpoint_pack_metadata(1, hash(b"a"))
+                .unwrap()
+                .unwrap()
+                .created_at,
+            at(10)
+        );
+        assert_eq!(store.remove_customer_endpoint_packs(1).unwrap(), (1, 0));
+    }
+}
+
+#[test]
 fn a_deletion_job_committed_during_a_pack_or_marker_write_refuses_it() {
     for operation in 0..3 {
         let (_permit, _db, _backup, store) = setup();

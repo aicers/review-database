@@ -1037,6 +1037,8 @@ impl Store {
     /// as it would through [`Store::update_indicator_list`], and the
     /// indicator push revision is raised exactly once, whether or not
     /// `edit` asked for it. The source's versions are left as they are.
+    /// Changing a Sigma source with an applied version also raises the
+    /// endpoint target revision in the same transaction.
     ///
     /// Returns what `edit` returned with both new push revisions. `edit`
     /// runs again when the commit conflicts with a concurrent change, so
@@ -1046,7 +1048,7 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error, and changes neither the flag, the list nor either
+    /// Returns an error, and changes neither the flag, the list nor any
     /// revision, if `edit` returns one, the database operation fails, a
     /// revision would overflow, or the validator rejects the proposal, in
     /// which case the error contains a
