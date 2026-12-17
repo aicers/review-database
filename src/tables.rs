@@ -406,6 +406,18 @@ pub(super) const SENTA_ENDPOINTS: &str = "senta endpoints";
 /// The state of each signature rule source: its enabled flag, applied,
 /// kept and staged versions and last reconversion; see `crate::signature`.
 pub(crate) const SIGNATURE_SOURCES: &str = "signature sources";
+/// The optional endpoint conversion result of each Sigma source version.
+pub(crate) const SIGNATURE_ENDPOINT_RESULTS: &str = "signature endpoint results";
+/// The installation-wide revision of the endpoint view.
+pub(crate) const ENDPOINT_TARGET_REVISION: &str = "endpoint target revision";
+/// Customer endpoint pack metadata, keyed by customer and SHA-256.
+pub(crate) const ENDPOINT_PACKS: &str = "endpoint packs";
+/// Opaque endpoint pack bytes, keyed by customer and SHA-256.
+pub(crate) const ENDPOINT_PACK_BYTES: &str = "endpoint pack bytes";
+/// Latest signed-pack markers, keyed by customer and target text.
+pub(crate) const ENDPOINT_PACK_MARKERS: &str = "endpoint pack markers";
+/// The common scan guard for endpoint pack and marker transactions.
+pub(crate) const ENDPOINT_PACK_GUARD: &str = "endpoint pack guard";
 /// The record of each signature source version, by version id.
 pub(crate) const SIGNATURE_SOURCE_VERSIONS: &str = "signature source versions";
 /// The original archive of each signature source version, by version id.
@@ -448,7 +460,7 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 128] = [
+pub(crate) const MAP_NAMES: [&str; 134] = [
     AGENTS,
     BATCH_INFO,
     CATEGORY,
@@ -561,6 +573,12 @@ pub(crate) const MAP_NAMES: [&str; 128] = [
     SIGNATURE_SOURCE_VERSIONS,
     SIGNATURE_SOURCE_ARCHIVES,
     SIGNATURE_RULE_SETS,
+    SIGNATURE_ENDPOINT_RESULTS,
+    ENDPOINT_TARGET_REVISION,
+    ENDPOINT_PACKS,
+    ENDPOINT_PACK_BYTES,
+    ENDPOINT_PACK_MARKERS,
+    ENDPOINT_PACK_GUARD,
     SIGNATURE_RULE_OVERRIDES,
     SIGNATURE_PUSH_REVISION,
     SIGNATURE_STATUS,

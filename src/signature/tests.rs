@@ -35,11 +35,13 @@ const OTHER_HOG: &str = "hog-2";
 const ENGINE: &str = "reconverge";
 
 /// Every family this crate keeps signature records in.
-const FAMILIES: [&str; 8] = [
+const FAMILIES: [&str; 10] = [
     tables::SIGNATURE_SOURCES,
     tables::SIGNATURE_SOURCE_VERSIONS,
     tables::SIGNATURE_SOURCE_ARCHIVES,
     tables::SIGNATURE_RULE_SETS,
+    tables::SIGNATURE_ENDPOINT_RESULTS,
+    tables::ENDPOINT_TARGET_REVISION,
     tables::SIGNATURE_RULE_OVERRIDES,
     tables::SIGNATURE_PUSH_REVISION,
     tables::SIGNATURE_STATUS,
@@ -128,7 +130,7 @@ fn ingest(
 }
 
 fn convert(store: &Store, id: u64) -> Result<()> {
-    store.complete_signature_conversion(id, "conv-1", &rules_of(id), &format!("summary {id}"))
+    store.complete_signature_conversion(id, "conv-1", &rules_of(id), &format!("summary {id}"), None)
 }
 
 /// Ingests and converts a version, returning its id.
@@ -141,7 +143,7 @@ fn stage(store: &Store, source: SignatureSource, digest: &str, day: i8) -> u64 {
 /// Ingests, converts and applies a version, returning its id.
 fn apply_new(store: &Store, source: SignatureSource, digest: &str, day: i8) -> u64 {
     let id = stage(store, source, digest, day);
-    store.apply_signature_version(id).unwrap();
+    store.apply_signature_version(id, at(200)).unwrap();
     id
 }
 
@@ -256,9 +258,9 @@ fn validator_observes_each_delivered_signature_change() {
         store.set_signature_source_enabled(ET, true).unwrap(),
         Some(1)
     );
-    assert_eq!(store.apply_signature_version(first).unwrap(), 2);
+    assert_eq!(store.apply_signature_version(first, at(200)).unwrap(), 2);
     let second = apply_new(store, ET, "second", 2);
-    assert_eq!(store.apply_signature_version(first).unwrap(), 4);
+    assert_eq!(store.apply_signature_version(first, at(200)).unwrap(), 4);
     assert_eq!(
         store
             .disable_signature_rule(SIGMA, HOG, "operator", at(110))
@@ -274,6 +276,7 @@ fn validator_observes_each_delivered_signature_change() {
     assert_eq!(store.enable_signature_rule(SIGMA, HOG).unwrap(), Some(6));
 
     let success = SignatureReconversionSuccess {
+        endpoint_target: None,
         converter_version: "conv-2",
         rule_set: b"recompiled",
         summary: "reconverted",
@@ -364,7 +367,7 @@ fn snapshot_budget_accepts_boundary_and_rejects_apply_atomically() {
         .unwrap();
     let excess = stage(store, SIGMA, "over-boundary", 1);
     let before = snapshot(store);
-    let rejected = store.apply_signature_version(excess).unwrap_err();
+    let rejected = store.apply_signature_version(excess, at(200)).unwrap_err();
     let rejection = rejected
         .downcast_ref::<SignatureSnapshotRejection>()
         .unwrap();
@@ -375,7 +378,7 @@ fn snapshot_budget_accepts_boundary_and_rejects_apply_atomically() {
     assert_eq!(snapshot(store), before);
 
     t.store.set_signature_snapshot_validator(None);
-    assert_eq!(t.store.apply_signature_version(excess).unwrap(), 5);
+    assert_eq!(t.store.apply_signature_version(excess, at(200)).unwrap(), 5);
 }
 
 #[test]
@@ -397,7 +400,7 @@ fn rejection_discards_rollback_overrides_and_reconversion() {
         assert!(result.unwrap_err().is::<SignatureSnapshotRejection>());
         assert_eq!(snapshot(store), before);
     };
-    assert_rejected(store.apply_signature_version(kept).map(Some));
+    assert_rejected(store.apply_signature_version(kept, at(200)).map(Some));
     assert_rejected(store.disable_signature_rule(ET, OTHER_HOG, "operator", at(111)));
     assert_rejected(store.enable_signature_rule(ET, HOG));
     assert_rejected(store.set_signature_source_enabled(ET, false));
@@ -405,6 +408,7 @@ fn rejection_discards_rollback_overrides_and_reconversion() {
     assert_rejected(store.complete_signature_reconversion(
         applied,
         &SignatureReconversionSuccess {
+            endpoint_target: None,
             converter_version: "conv-2",
             rule_set: b"recompiled",
             summary: "reconverted",
@@ -485,8 +489,8 @@ fn concurrent_snapshot_proposals_are_revalidated_after_a_conflict() {
         })));
     let store = &t.store;
     let results = std::thread::scope(|scope| {
-        let a = scope.spawn(|| store.apply_signature_version(first));
-        let b = scope.spawn(|| store.apply_signature_version(second));
+        let a = scope.spawn(|| store.apply_signature_version(first, at(200)));
+        let b = scope.spawn(|| store.apply_signature_version(second, at(200)));
         [a.join().unwrap(), b.join().unwrap()]
     });
     let mut committed = 0;
@@ -602,6 +606,7 @@ fn ingest_stores_a_converting_version_with_its_archive() {
             state: SignatureVersionState::Converting,
             failure_reason: None,
             summary: None,
+            applied_at: None,
         })
     );
     let uploaded = store.signature_version(second).unwrap().unwrap();
@@ -719,7 +724,7 @@ fn run_sequence(
             match ingest_as(store, source, version, digest, *order_key, *origin) {
                 Ok(id) => {
                     convert(store, id).unwrap();
-                    store.apply_signature_version(id).unwrap();
+                    store.apply_signature_version(id, at(200)).unwrap();
                     Ok(id)
                 }
                 Err(e) => Err(refusal(&e).clone()),
@@ -822,7 +827,7 @@ fn a_conversion_stages_the_version_and_discards_the_staged_one() {
     let first = ingest(store, ET, "a", key(2026, 3, 1, None)).unwrap();
     let second = ingest(store, ET, "b", key(2026, 3, 2, None)).unwrap();
     store
-        .complete_signature_conversion(first, "conv-1", b"rules", "1 rule")
+        .complete_signature_conversion(first, "conv-1", b"rules", "1 rule", None)
         .unwrap();
     let staged = store.signature_version(first).unwrap().unwrap();
     assert_eq!(staged.state, SignatureVersionState::Staged);
@@ -885,14 +890,14 @@ fn applying_moves_the_applied_version_to_the_front_of_the_kept_list() {
 
     // No kept version.
     let v1 = stage(store, ET, "a", 1);
-    assert_eq!(store.apply_signature_version(v1).unwrap(), 1);
+    assert_eq!(store.apply_signature_version(v1, at(200)).unwrap(), 1);
     let source = store.signature_source(ET).unwrap();
     assert_eq!((source.applied, source.staged), (Some(v1), None));
     assert_eq!(source.kept, Vec::<u64>::new());
 
     // One kept version.
     let v2 = stage(store, ET, "b", 2);
-    assert_eq!(store.apply_signature_version(v2).unwrap(), 2);
+    assert_eq!(store.apply_signature_version(v2, at(200)).unwrap(), 2);
     let source = store.signature_source(ET).unwrap();
     assert_eq!(source.applied, Some(v2));
     assert_eq!(source.kept, [v1]);
@@ -935,7 +940,10 @@ fn rollback_to_either_kept_version() {
         let (target, other) = if chosen == 0 { (b, a) } else { (a, b) };
         let revision = store.signature_push_revision().unwrap();
 
-        assert_eq!(store.apply_signature_version(target).unwrap(), revision + 1);
+        assert_eq!(
+            store.apply_signature_version(target, at(200)).unwrap(),
+            revision + 1
+        );
         let source = store.signature_source(ET).unwrap();
         assert_eq!(source.applied, Some(target));
         assert_eq!(source.kept, [c, other]);
@@ -1083,7 +1091,7 @@ fn operations_on_a_version_in_another_state_are_refused() {
         (
             "apply",
             &[Staged, Kept],
-            Box::new(|id| store.apply_signature_version(id).map(drop)),
+            Box::new(|id| store.apply_signature_version(id, at(200)).map(drop)),
         ),
         (
             "reconversion succeeded",
@@ -1093,6 +1101,7 @@ fn operations_on_a_version_in_another_state_are_refused() {
                     .complete_signature_reconversion(
                         id,
                         &SignatureReconversionSuccess {
+                            endpoint_target: None,
                             converter_version: "conv-2",
                             rule_set: b"new",
                             summary: "new",
@@ -1168,6 +1177,7 @@ fn a_successful_reconversion_replaces_the_rule_set_and_keeps_the_state() {
             .complete_signature_reconversion(
                 id,
                 &SignatureReconversionSuccess {
+                    endpoint_target: None,
                     converter_version: "conv-2",
                     rule_set: &rules,
                     summary: &summary,
@@ -1283,7 +1293,7 @@ fn enabling_and_disabling_a_source_leaves_its_versions() {
     assert!(!source.enabled);
     assert_eq!(source.staged, Some(staged));
     // Operations do not depend on the flag.
-    store.apply_signature_version(staged).unwrap();
+    store.apply_signature_version(staged, at(200)).unwrap();
     assert!(!store.signature_source(SIGMA).unwrap().enabled);
 }
 
@@ -1342,12 +1352,13 @@ fn rule_overrides_are_kept_across_versions() {
     // A new version whose rules differ, its apply and a rollback.
     let b = apply_new(store, ET, "b with another rule revision", 2);
     check(store);
-    store.apply_signature_version(a).unwrap();
+    store.apply_signature_version(a, at(200)).unwrap();
     check(store);
     store
         .complete_signature_reconversion(
             a,
             &SignatureReconversionSuccess {
+                endpoint_target: None,
                 converter_version: "conv-2",
                 rule_set: b"other",
                 summary: "",
@@ -1411,14 +1422,22 @@ fn the_push_revision_rises_once_per_change_and_never_on_a_no_op() {
     store.fail_signature_conversion(failed, "x").unwrap();
     raised(None, false, "failed conversion");
 
-    raised(store.apply_signature_version(first).ok(), true, "apply");
+    raised(
+        store.apply_signature_version(first, at(200)).ok(),
+        true,
+        "apply",
+    );
     let second = stage(store, ET, "b", 2);
     raised(
-        store.apply_signature_version(second).ok(),
+        store.apply_signature_version(second, at(200)).ok(),
         true,
         "apply another",
     );
-    raised(store.apply_signature_version(first).ok(), true, "rollback");
+    raised(
+        store.apply_signature_version(first, at(200)).ok(),
+        true,
+        "rollback",
+    );
     let dropped = stage(store, ET, "d", 3);
     store.discard_signature_version(dropped).unwrap();
     raised(None, false, "discard");
@@ -1466,6 +1485,7 @@ fn the_push_revision_rises_once_per_change_and_never_on_a_no_op() {
             .complete_signature_reconversion(
                 id,
                 &SignatureReconversionSuccess {
+                    endpoint_target: None,
                     converter_version: "conv-2",
                     rule_set: b"r",
                     summary: "s",
@@ -1563,7 +1583,7 @@ fn concurrent_version_operations_keep_the_slots_consistent() {
             for _ in 0..2 {
                 handles.push(s.spawn(move || {
                     barrier.wait();
-                    store.apply_signature_version(staged).map(Some)
+                    store.apply_signature_version(staged, at(200)).map(Some)
                 }));
             }
             handles.push(s.spawn(move || {
@@ -1603,7 +1623,7 @@ fn concurrent_version_operations_keep_the_slots_consistent() {
         assert_eq!(failed.len(), 1);
         assert!(converting[2..].contains(&failed[0].id));
         if let Some(staged) = source.staged {
-            store.apply_signature_version(staged).unwrap();
+            store.apply_signature_version(staged, at(200)).unwrap();
             previous = staged;
         }
         assert_consistent(store, ET);
@@ -1689,7 +1709,7 @@ fn concurrent_revision_raising_operations_yield_distinct_values() {
             // Only one apply finds the version staged.
             handles.push(s.spawn(move || {
                 barrier.wait();
-                store.apply_signature_version(staged).ok()
+                store.apply_signature_version(staged, at(200)).ok()
             }));
             // Only one enable changes the flag.
             handles.push(s.spawn(move || {
@@ -2195,6 +2215,9 @@ fn customer_data_deletion_leaves_the_signature_records() {
             at(2),
         )
         .unwrap();
+    let sigma = apply_new(store, SIGMA, "endpoint", 2);
+    reconvert_endpoint(store, sigma, Some(&endpoint_result())).unwrap();
+    store.set_signature_source_enabled(SIGMA, true).unwrap();
     let before = snapshot(store);
     assert!(before.values().all(|rows| !rows.is_empty()), "{before:?}");
 
@@ -2292,12 +2315,13 @@ fn the_agentic_attack_source_has_the_whole_lifecycle_on_its_own() {
     );
 
     // Rollback, reconversion, enabling and overrides.
-    store.apply_signature_version(a).unwrap();
+    store.apply_signature_version(a, at(200)).unwrap();
     assert_eq!(store.signature_source(AGENTIC).unwrap().kept, [b]);
     store
         .complete_signature_reconversion(
             a,
             &SignatureReconversionSuccess {
+                endpoint_target: None,
                 converter_version: "conv-2",
                 rule_set: b"reconverted",
                 summary: "again",
@@ -2624,5 +2648,425 @@ fn indicator_sums_of_the_same_text_stay_apart_across_reports() {
     for (i, key) in keys.iter().enumerate() {
         let sum = sums.iter().find(|s| &s.key == key).unwrap();
         assert_eq!(sum.count, 2 << i, "{key:?}");
+    }
+}
+
+fn endpoint_result() -> EndpointTargetResult {
+    let rule = |id: &str, senta_kind| EndpointRule {
+        rule_id: id.to_owned(),
+        kind: "process_create".to_owned(),
+        senta_kind,
+        title: "title".to_owned(),
+        severity: "verbatim".to_owned(),
+        rule: vec![0, 255, 1],
+    };
+    let dropped = DroppedEndpointRule {
+        rule_id: "dropped".to_owned(),
+        kind: "kind".to_owned(),
+        reason: "endpoint_regex".to_owned(),
+        title: "dropped title".to_owned(),
+        severity: None,
+    };
+    EndpointTargetResult {
+        rules: vec![rule("a", 1), rule("a", 2), rule("b", 0)],
+        dropped: vec![dropped.clone(), dropped],
+        summary: "opaque endpoint summary".to_owned(),
+    }
+}
+
+fn reconvert_endpoint(
+    store: &Store,
+    id: u64,
+    result: Option<&EndpointTargetResult>,
+) -> Result<Option<u64>> {
+    store.complete_signature_reconversion(
+        id,
+        &SignatureReconversionSuccess {
+            endpoint_target: result,
+            converter_version: "conv-2",
+            rule_set: b"new rules",
+            summary: "new summary",
+            previous_rule_count: Some(1),
+            rule_count: 2,
+            time: at(300),
+        },
+    )
+}
+
+#[test]
+fn endpoint_results_follow_conversion_reconversion_and_version_retention() {
+    let t = setup_store();
+    let store = &t.store;
+    let result = endpoint_result();
+    for source in [SIGMA, EMERGING] {
+        let a = ingest(store, source, "a", key(2026, 1, 1, None)).unwrap();
+        assert_eq!(store.signature_endpoint_target_result(a).unwrap(), None);
+        assert_eq!(
+            store.signature_version(a).unwrap().unwrap().applied_at,
+            None
+        );
+        store
+            .complete_signature_conversion(a, "conv-1", b"rules", "summary", Some(&result))
+            .unwrap();
+        assert_eq!(
+            store.signature_endpoint_target_result(a).unwrap(),
+            Some(result.clone())
+        );
+        let mut replacement = result.clone();
+        replacement.summary = "replacement".to_owned();
+        reconvert_endpoint(store, a, Some(&replacement)).unwrap();
+        assert_eq!(
+            store.signature_endpoint_target_result(a).unwrap(),
+            Some(replacement)
+        );
+        reconvert_endpoint(store, a, None).unwrap();
+        assert_eq!(store.signature_endpoint_target_result(a).unwrap(), None);
+        reconvert_endpoint(store, a, Some(&result)).unwrap();
+        store.apply_signature_version(a, at(10)).unwrap();
+        let b = apply_new(store, source, "b", 2);
+        assert_eq!(
+            store.signature_version(a).unwrap().unwrap().applied_at,
+            Some(at(10))
+        );
+        store.apply_signature_version(a, at(30)).unwrap();
+        assert_eq!(
+            store.signature_version(a).unwrap().unwrap().applied_at,
+            Some(at(30))
+        );
+        assert_eq!(
+            store.signature_endpoint_target_result(a).unwrap(),
+            Some(result.clone())
+        );
+        apply_new(store, source, "c", 3);
+        apply_new(store, source, "d", 4);
+        apply_new(store, source, "e", 5);
+        assert_eq!(store.signature_version(a).unwrap(), None);
+        assert_eq!(store.signature_endpoint_target_result(a).unwrap(), None);
+        assert_eq!(store.signature_rule_set(a).unwrap(), None);
+        assert_eq!(store.signature_version(b).unwrap(), None);
+        let staged = stage(store, source, "f", 6);
+        reconvert_endpoint(store, staged, Some(&result)).unwrap();
+        store.discard_signature_version(staged).unwrap();
+        assert_eq!(
+            store.signature_endpoint_target_result(staged).unwrap(),
+            None
+        );
+        let superseded = stage(store, source, "g", 7);
+        reconvert_endpoint(store, superseded, Some(&result)).unwrap();
+        stage(store, source, "h", 8);
+        assert_eq!(
+            store.signature_endpoint_target_result(superseded).unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
+fn invalid_endpoint_results_refuse_conversion_and_reconversion_without_writes() {
+    let t = setup_store();
+    let store = &t.store;
+    for source in ALL_SOURCES {
+        let mut cases = Vec::new();
+        if !is_sigma(source) {
+            cases.push(endpoint_result());
+        }
+        let mut descending = endpoint_result();
+        descending.rules.reverse();
+        cases.push(descending);
+        let mut duplicate = endpoint_result();
+        duplicate
+            .rules
+            .insert(0, duplicate.rules.first().unwrap().clone());
+        cases.push(duplicate);
+        let id = ingest(store, source, "a", key(2026, 1, 1, None)).unwrap();
+        for result in &cases {
+            let before = snapshot(store);
+            assert!(
+                store
+                    .complete_signature_conversion(id, "bad", b"bad", "bad", Some(result))
+                    .is_err()
+            );
+            assert_eq!(snapshot(store), before);
+        }
+        convert(store, id).unwrap();
+        store.apply_signature_version(id, at(10)).unwrap();
+        store.set_signature_source_enabled(source, true).unwrap();
+        for result in &cases {
+            let before = snapshot(store);
+            assert!(reconvert_endpoint(store, id, Some(result)).is_err());
+            assert_eq!(snapshot(store), before);
+        }
+    }
+}
+
+#[test]
+fn endpoint_revision_counts_only_changes_to_enabled_applied_sigma_sources() {
+    let t = setup_store();
+    let store = &t.store;
+    let mut expected = 0;
+    assert_eq!(store.endpoint_target_revision().unwrap(), expected);
+    for source in ALL_SOURCES {
+        let bump = u64::from(is_sigma(source));
+        store.set_signature_source_enabled(source, true).unwrap();
+        let a = stage(store, source, "a", 1);
+        reconvert_endpoint(store, a, None).unwrap();
+        assert_eq!(store.endpoint_target_revision().unwrap(), expected);
+        store.apply_signature_version(a, at(10)).unwrap();
+        expected += bump;
+        assert_eq!(store.endpoint_target_revision().unwrap(), expected);
+        reconvert_endpoint(store, a, None).unwrap();
+        expected += bump;
+        assert_eq!(store.endpoint_target_revision().unwrap(), expected);
+        store
+            .disable_signature_rule(source, "a", "user", at(11))
+            .unwrap();
+        store.enable_signature_rule(source, "a").unwrap();
+        assert_eq!(store.endpoint_target_revision().unwrap(), expected);
+        let b = stage(store, source, "b", 2);
+        store
+            .fail_signature_reconversion(b, "conv-2", "failure", at(12))
+            .unwrap();
+        expected += bump;
+        assert_eq!(store.endpoint_target_revision().unwrap(), expected);
+        store
+            .fail_signature_reconversion(a, "conv-2", "again", at(12))
+            .unwrap();
+        store.apply_signature_version(b, at(20)).unwrap();
+        reconvert_endpoint(store, b, None).unwrap();
+        reconvert_endpoint(store, a, None).unwrap();
+        assert_eq!(store.endpoint_target_revision().unwrap(), expected);
+        store.set_signature_source_enabled(source, true).unwrap();
+        expected += bump;
+        store.set_signature_source_enabled(source, true).unwrap();
+        assert_eq!(store.endpoint_target_revision().unwrap(), expected);
+        store.apply_signature_version(a, at(30)).unwrap();
+        expected += bump;
+        assert_eq!(store.endpoint_target_revision().unwrap(), expected);
+        store.set_signature_source_enabled(source, false).unwrap();
+        expected += bump;
+        store.set_signature_source_enabled(source, false).unwrap();
+        assert_eq!(store.endpoint_target_revision().unwrap(), expected);
+    }
+    let node = insert_node(store, "status-node");
+    store
+        .set_signature_status_report(&instance(node.id, HOG), &report(Vec::new()), at(40))
+        .unwrap();
+    assert_eq!(store.endpoint_target_revision().unwrap(), expected);
+}
+
+#[test]
+fn endpoint_view_is_a_single_snapshot_even_when_a_change_commits_during_the_read() {
+    let t = setup_store();
+    let store = &t.store;
+    let a = apply_new(store, SIGMA, "a", 1);
+    reconvert_endpoint(store, a, Some(&endpoint_result())).unwrap();
+    let b = stage(store, SIGMA, "b", 2);
+    apply_new(store, EMERGING, "a", 1);
+    apply_new(store, ET, "a", 1);
+    for source in [SIGMA, ET] {
+        store.set_signature_source_enabled(source, true).unwrap();
+    }
+    store
+        .disable_signature_rule(ET, "override", "user", at(1))
+        .unwrap();
+    let before = store.endpoint_view().unwrap();
+    assert_eq!(
+        before.signature_push_revision,
+        store.signature_push_revision().unwrap()
+    );
+    assert_eq!(
+        before.endpoint_target_revision,
+        store.endpoint_target_revision().unwrap()
+    );
+    assert_eq!(
+        before.disabled_rules,
+        store.signature_disabled_rules().unwrap()
+    );
+    assert_eq!(before.sources.len(), 1);
+    let source = before.sources.first().unwrap();
+    assert_eq!(source.version_id, a);
+    assert_eq!(source.source, SIGMA);
+    assert_eq!(source.applied_at, at(200));
+    assert_eq!(source.converter_version, "conv-2");
+    assert_eq!(source.endpoint_target, Some(endpoint_result()));
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            barrier.wait();
+            store.apply_signature_version(b, at(500)).unwrap();
+            store
+                .disable_signature_rule(SIGMA, "new", "user", at(500))
+                .unwrap();
+            barrier.wait();
+        });
+        let barrier = Arc::clone(&barrier);
+        AFTER_SOURCE_READ.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move || {
+                barrier.wait();
+                barrier.wait();
+            }));
+        });
+        assert_eq!(store.endpoint_view().unwrap(), before);
+        AFTER_SOURCE_READ.with_borrow_mut(|hook| *hook = None);
+        writer.join().unwrap();
+    });
+    let after = store.endpoint_view().unwrap();
+    assert_eq!(
+        after.signature_push_revision,
+        store.signature_push_revision().unwrap()
+    );
+    assert_eq!(
+        after.endpoint_target_revision,
+        before.endpoint_target_revision + 1
+    );
+    assert_eq!(
+        after.disabled_rules,
+        store.signature_disabled_rules().unwrap()
+    );
+    assert_eq!(after.sources.first().unwrap().version_id, b);
+    assert_eq!(after.sources.first().unwrap().endpoint_target, None);
+    store.set_signature_source_enabled(EMERGING, true).unwrap();
+    assert_eq!(
+        store
+            .endpoint_view()
+            .unwrap()
+            .sources
+            .iter()
+            .map(|s| s.source)
+            .collect::<Vec<_>>(),
+        [SIGMA, EMERGING]
+    );
+}
+
+#[test]
+fn combined_flag_and_indicator_list_changes_raise_the_endpoint_revision_atomically() {
+    let t = setup_store();
+    let store = &t.store;
+    store
+        .insert_indicator_list(&crate::NewIndicatorList {
+            id: "list",
+            name: "list",
+            model: DetectionModel::ThreatFeedMatch,
+            score: 0.5,
+            prefilled: false,
+            state: crate::IndicatorListState::On,
+            auto_apply_paused: false,
+            definition: b"opaque",
+            definition_approved: true,
+        })
+        .unwrap();
+    apply_new(store, SIGMA, "a", 1);
+    assert_eq!(store.endpoint_target_revision().unwrap(), 0);
+    let before = snapshot(store);
+    assert!(
+        store
+            .set_signature_source_enabled_with_indicator_list(SIGMA, true, "missing", |_| Ok(()))
+            .is_err()
+    );
+    assert_eq!(snapshot(store), before);
+    for (enabled, revision) in [(true, 1), (true, 1), (false, 2), (false, 2)] {
+        store
+            .set_signature_source_enabled_with_indicator_list(SIGMA, enabled, "list", |_| Ok(()))
+            .unwrap();
+        assert_eq!(store.endpoint_target_revision().unwrap(), revision);
+    }
+}
+
+#[test]
+fn endpoint_revision_overflow_and_validator_refusal_write_nothing() {
+    let mut t = setup_store();
+    let id = stage(&t.store, SIGMA, "a", 1);
+    t.store.set_signature_source_enabled(SIGMA, true).unwrap();
+    let db = t.store.states.db();
+    db.put_cf(
+        db.cf_handle(tables::ENDPOINT_TARGET_REVISION).unwrap(),
+        PUSH_REVISION_KEY,
+        u64::MAX.to_be_bytes(),
+    )
+    .unwrap();
+    let before = snapshot(&t.store);
+    assert!(t.store.apply_signature_version(id, at(1)).is_err());
+    assert_eq!(snapshot(&t.store), before);
+    db.delete_cf(
+        db.cf_handle(tables::ENDPOINT_TARGET_REVISION).unwrap(),
+        PUSH_REVISION_KEY,
+    )
+    .unwrap();
+    t.store
+        .set_signature_snapshot_validator(Some(Box::new(|_, _| anyhow::bail!("refused"))));
+    let before = snapshot(&t.store);
+    assert!(t.store.apply_signature_version(id, at(1)).is_err());
+    assert_eq!(snapshot(&t.store), before);
+}
+
+#[test]
+fn endpoint_storage_survives_reopening_and_backup_restore() {
+    let TestStore {
+        _permit,
+        mut store,
+        _db_dir: db,
+        _backup_dir: backup,
+    } = setup_store();
+    crate::write_version_markers(
+        db.path(),
+        backup.path(),
+        crate::migration::DATABASE_FORMAT_VERSION,
+    )
+    .unwrap();
+    let id = stage(&store, SIGMA, "a", 1);
+    reconvert_endpoint(&store, id, Some(&endpoint_result())).unwrap();
+    store.set_signature_source_enabled(SIGMA, true).unwrap();
+    store.apply_signature_version(id, at(10)).unwrap();
+    let pack = b"opaque pack";
+    let hash: [u8; 32] = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, pack)
+        .as_ref()
+        .try_into()
+        .unwrap();
+    let sources = [crate::EndpointPackSource {
+        source: SIGMA,
+        source_version: "a".to_owned(),
+        converter_version: "conv-2".to_owned(),
+        applied_at: at(10),
+    }];
+    store
+        .write_endpoint_pack(1, hash, pack, 3, &sources, at(20))
+        .unwrap();
+    let marker = crate::EndpointPackMarker {
+        recovery_epoch: 1,
+        version: 2,
+        pack_sha256: Some(hash),
+    };
+    store
+        .write_endpoint_pack_marker(1, "group", &marker)
+        .unwrap();
+    let view = store.endpoint_view().unwrap();
+    let version = store.signature_version(id).unwrap();
+    let metadata = store.endpoint_pack_metadata(1, hash).unwrap();
+    store.backup(true, 1).unwrap();
+    drop(store);
+    let mut store = Store::new(db.path(), backup.path(), None).unwrap();
+    for restore in [false, true] {
+        if restore {
+            store.remove_customer_endpoint_packs(1).unwrap();
+            store.set_signature_source_enabled(SIGMA, false).unwrap();
+            reconvert_endpoint(&store, id, None).unwrap();
+            store.restore_from_backup(1).unwrap();
+        }
+        assert_eq!(store.endpoint_view().unwrap(), view);
+        assert_eq!(store.endpoint_target_revision().unwrap(), 1);
+        assert_eq!(store.signature_version(id).unwrap(), version);
+        assert_eq!(
+            store.signature_endpoint_target_result(id).unwrap(),
+            Some(endpoint_result())
+        );
+        assert_eq!(
+            store.endpoint_pack(1, hash).unwrap().as_deref(),
+            Some(pack.as_slice())
+        );
+        assert_eq!(store.endpoint_pack_metadata(1, hash).unwrap(), metadata);
+        assert_eq!(
+            store.endpoint_pack_marker(1, "group").unwrap(),
+            Some(marker.clone())
+        );
     }
 }
