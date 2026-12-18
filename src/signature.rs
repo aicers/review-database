@@ -578,6 +578,7 @@ fn indicator_kind_tag(kind: IndicatorKind) -> u8 {
         IndicatorKind::Url => 2,
         IndicatorKind::Ja3 => 3,
         IndicatorKind::UserAgent => 4,
+        IndicatorKind::Sha256 => 5,
     }
 }
 
@@ -588,6 +589,7 @@ fn indicator_kind_of(tag: u8) -> Result<IndicatorKind> {
         2 => IndicatorKind::Url,
         3 => IndicatorKind::Ja3,
         4 => IndicatorKind::UserAgent,
+        5 => IndicatorKind::Sha256,
         _ => return Err(anyhow!("unknown indicator kind tag {tag}")),
     })
 }
