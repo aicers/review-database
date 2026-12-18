@@ -1364,6 +1364,8 @@ fn insert_hog(store: &Store) -> ModelInstance {
 
 fn indicator_report() -> SignatureStatusReport {
     SignatureStatusReport {
+        applied_revision: None,
+        first_seen_binary: None,
         loaded: Vec::new(),
         truncated: vec![TruncatedCount {
             detection_model: FEED,

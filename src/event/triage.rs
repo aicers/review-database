@@ -9,19 +9,20 @@ use std::{
 
 use attrievent::attribute::{
     AmsiAttr, ArpAttr, AuditdAttr, BootpAttr, ConnAttr, CreateRemoteThreadAttr, DceRpcAttr,
-    DhcpAttr, DnsAttr, DnsQueryAttr, DriverLoadAttr, EtwAttr, FileCreateAttr,
-    FileCreateStreamHashAttr, FileCreateTimeAttr, FileDeleteAttr, FileDeleteDetectedAttr, FtpAttr,
-    HttpAttr, IcmpAttr, ImageLoadAttr, JournaldAttr, KerberosAttr, LdapAttr, MalformedDnsAttr,
-    MqttAttr, Netflow5Attr, Netflow9Attr, NetworkConnectAttr, NfsAttr, NtlmAttr, PipeEventAttr,
-    ProcessAccessAttr, ProcessCreateAttr, ProcessTamperAttr, ProcessTerminateAttr, RadiusAttr,
-    RawAccessReadAttr, RawEventAttrKind, RdpAttr, RegistryKeyRenameAttr, RegistryObjectAddDelAttr,
+    DhcpAttr, DnsAttr, DnsQueryAttr, DriverLoadAttr, EndpointVerdictAttr,
+    EndpointVerdictRecordAttr, EtwAttr, FileCreateAttr, FileCreateStreamHashAttr,
+    FileCreateTimeAttr, FileDeleteAttr, FileDeleteDetectedAttr, FtpAttr, HttpAttr, IcmpAttr,
+    ImageLoadAttr, JournaldAttr, KerberosAttr, LdapAttr, MalformedDnsAttr, MqttAttr, Netflow5Attr,
+    Netflow9Attr, NetworkConnectAttr, NfsAttr, NtlmAttr, PipeEventAttr, ProcessAccessAttr,
+    ProcessCreateAttr, ProcessTamperAttr, ProcessTerminateAttr, RadiusAttr, RawAccessReadAttr,
+    RawEventAttrKind, RdpAttr, RegistryKeyRenameAttr, RegistryObjectAddDelAttr,
     RegistryValueSetAttr, SmbAttr, SmtpAttr, SshAttr, SysmonConfigChangeAttr, SysmonErrorAttr,
     SysmonServiceStateChangeAttr, TlsAttr, WindowsEventLogAttr,
 };
 use bincode::Options;
 use review_protocol::types::{
     RawEventBody, RawEventKind, Target,
-    raw_event::{AuditRecord, EventData, LogField, LogValue},
+    raw_event::{self, AuditRecord, EndpointVerdictRecord, EventData, LogField, LogValue},
 };
 use serde::{Deserialize, Serialize};
 
@@ -273,6 +274,439 @@ macro_rules! network_attr {
     };
 }
 
+fn process_create_attr<'a>(
+    b: &'a raw_event::ProcessCreate,
+    attr: &ProcessCreateAttr,
+) -> Option<AttrValue<'a>> {
+    Some(match attr {
+        ProcessCreateAttr::AgentName => AttrValue::String(&b.agent_name),
+        ProcessCreateAttr::AgentId => AttrValue::String(&b.agent_id),
+        ProcessCreateAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        ProcessCreateAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        ProcessCreateAttr::Image => AttrValue::String(&b.image),
+        ProcessCreateAttr::FileVersion => AttrValue::String(&b.file_version),
+        ProcessCreateAttr::Description => AttrValue::String(&b.description),
+        ProcessCreateAttr::Product => AttrValue::String(&b.product),
+        ProcessCreateAttr::Company => AttrValue::String(&b.company),
+        ProcessCreateAttr::OriginalFileName => AttrValue::String(&b.original_file_name),
+        ProcessCreateAttr::CommandLine => AttrValue::String(&b.command_line),
+        ProcessCreateAttr::CurrentDirectory => AttrValue::String(&b.current_directory),
+        ProcessCreateAttr::User => AttrValue::String(&b.user),
+        ProcessCreateAttr::LogonGuid => AttrValue::String(&b.logon_guid),
+        ProcessCreateAttr::LogonId => AttrValue::UInt(b.logon_id.into()),
+        ProcessCreateAttr::TerminalSessionId => AttrValue::UInt(b.terminal_session_id.into()),
+        ProcessCreateAttr::IntegrityLevel => AttrValue::String(&b.integrity_level),
+        ProcessCreateAttr::Hashes => AttrValue::VecString(Cow::Borrowed(&b.hashes)),
+        ProcessCreateAttr::ParentProcessGuid => AttrValue::String(&b.parent_process_guid),
+        ProcessCreateAttr::ParentProcessId => AttrValue::UInt(b.parent_process_id.into()),
+        ProcessCreateAttr::ParentImage => AttrValue::String(&b.parent_image),
+        ProcessCreateAttr::ParentCommandLine => AttrValue::String(&b.parent_command_line),
+        ProcessCreateAttr::ParentUser => AttrValue::String(&b.parent_user),
+        ProcessCreateAttr::LogonIdFull => AttrValue::UInt(b.logon_id_full?),
+    })
+}
+
+fn file_create_time_attr<'a>(
+    b: &'a raw_event::FileCreateTime,
+    attr: &FileCreateTimeAttr,
+) -> AttrValue<'a> {
+    match attr {
+        FileCreateTimeAttr::AgentName => AttrValue::String(&b.agent_name),
+        FileCreateTimeAttr::AgentId => AttrValue::String(&b.agent_id),
+        FileCreateTimeAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        FileCreateTimeAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        FileCreateTimeAttr::Image => AttrValue::String(&b.image),
+        FileCreateTimeAttr::TargetFilename => AttrValue::String(&b.target_filename),
+        FileCreateTimeAttr::CreationUtcTime => AttrValue::SInt(b.creation_utc_time),
+        FileCreateTimeAttr::PreviousCreationUtcTime => {
+            AttrValue::SInt(b.previous_creation_utc_time)
+        }
+        FileCreateTimeAttr::User => AttrValue::String(&b.user),
+    }
+}
+
+fn network_connect_attr<'a>(
+    b: &'a raw_event::NetworkConnect,
+    attr: &NetworkConnectAttr,
+) -> AttrValue<'a> {
+    match attr {
+        NetworkConnectAttr::AgentName => AttrValue::String(&b.agent_name),
+        NetworkConnectAttr::AgentId => AttrValue::String(&b.agent_id),
+        NetworkConnectAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        NetworkConnectAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        NetworkConnectAttr::Image => AttrValue::String(&b.image),
+        NetworkConnectAttr::User => AttrValue::String(&b.user),
+        NetworkConnectAttr::Protocol => AttrValue::String(&b.protocol),
+        NetworkConnectAttr::Initiated => AttrValue::Bool(b.initiated),
+        NetworkConnectAttr::SourceIsIpv6 => AttrValue::Bool(b.source_is_ipv6),
+        NetworkConnectAttr::SourceIp => AttrValue::Addr(b.source_ip),
+        NetworkConnectAttr::SourceHostname => AttrValue::String(&b.source_hostname),
+        NetworkConnectAttr::SourcePort => AttrValue::UInt(b.source_port.into()),
+        NetworkConnectAttr::SourcePortName => AttrValue::String(&b.source_port_name),
+        NetworkConnectAttr::DestinationIsIpv6 => AttrValue::Bool(b.destination_is_ipv6),
+        NetworkConnectAttr::DestinationIp => AttrValue::Addr(b.destination_ip),
+        NetworkConnectAttr::DestinationHostname => AttrValue::String(&b.destination_hostname),
+        NetworkConnectAttr::DestinationPort => AttrValue::UInt(b.destination_port.into()),
+        NetworkConnectAttr::DestinationPortName => AttrValue::String(&b.destination_port_name),
+    }
+}
+
+fn process_terminate_attr<'a>(
+    b: &'a raw_event::ProcessTerminate,
+    attr: &ProcessTerminateAttr,
+) -> AttrValue<'a> {
+    match attr {
+        ProcessTerminateAttr::AgentName => AttrValue::String(&b.agent_name),
+        ProcessTerminateAttr::AgentId => AttrValue::String(&b.agent_id),
+        ProcessTerminateAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        ProcessTerminateAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        ProcessTerminateAttr::Image => AttrValue::String(&b.image),
+        ProcessTerminateAttr::User => AttrValue::String(&b.user),
+    }
+}
+
+fn driver_load_attr<'a>(b: &'a raw_event::DriverLoad, attr: &DriverLoadAttr) -> AttrValue<'a> {
+    match attr {
+        DriverLoadAttr::AgentName => AttrValue::String(&b.agent_name),
+        DriverLoadAttr::AgentId => AttrValue::String(&b.agent_id),
+        DriverLoadAttr::ImageLoaded => AttrValue::String(&b.image_loaded),
+        DriverLoadAttr::Hashes => AttrValue::VecString(Cow::Borrowed(&b.hashes)),
+        DriverLoadAttr::Signed => AttrValue::Bool(b.signed),
+        DriverLoadAttr::Signature => AttrValue::String(&b.signature),
+        DriverLoadAttr::SignatureStatus => AttrValue::String(&b.signature_status),
+    }
+}
+
+fn image_load_attr<'a>(b: &'a raw_event::ImageLoad, attr: &ImageLoadAttr) -> AttrValue<'a> {
+    match attr {
+        ImageLoadAttr::AgentName => AttrValue::String(&b.agent_name),
+        ImageLoadAttr::AgentId => AttrValue::String(&b.agent_id),
+        ImageLoadAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        ImageLoadAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        ImageLoadAttr::Image => AttrValue::String(&b.image),
+        ImageLoadAttr::ImageLoaded => AttrValue::String(&b.image_loaded),
+        ImageLoadAttr::FileVersion => AttrValue::String(&b.file_version),
+        ImageLoadAttr::Description => AttrValue::String(&b.description),
+        ImageLoadAttr::Product => AttrValue::String(&b.product),
+        ImageLoadAttr::Company => AttrValue::String(&b.company),
+        ImageLoadAttr::OriginalFileName => AttrValue::String(&b.original_file_name),
+        ImageLoadAttr::Hashes => AttrValue::VecString(Cow::Borrowed(&b.hashes)),
+        ImageLoadAttr::Signed => AttrValue::Bool(b.signed),
+        ImageLoadAttr::Signature => AttrValue::String(&b.signature),
+        ImageLoadAttr::SignatureStatus => AttrValue::String(&b.signature_status),
+        ImageLoadAttr::User => AttrValue::String(&b.user),
+    }
+}
+
+fn create_remote_thread_attr<'a>(
+    b: &'a raw_event::CreateRemoteThread,
+    attr: &CreateRemoteThreadAttr,
+) -> AttrValue<'a> {
+    match attr {
+        CreateRemoteThreadAttr::AgentName => AttrValue::String(&b.agent_name),
+        CreateRemoteThreadAttr::AgentId => AttrValue::String(&b.agent_id),
+        CreateRemoteThreadAttr::SourceProcessGuid => AttrValue::String(&b.source_process_guid),
+        CreateRemoteThreadAttr::SourceProcessId => AttrValue::UInt(b.source_process_id.into()),
+        CreateRemoteThreadAttr::SourceImage => AttrValue::String(&b.source_image),
+        CreateRemoteThreadAttr::TargetProcessGuid => AttrValue::String(&b.target_process_guid),
+        CreateRemoteThreadAttr::TargetProcessId => AttrValue::UInt(b.target_process_id.into()),
+        CreateRemoteThreadAttr::TargetImage => AttrValue::String(&b.target_image),
+        CreateRemoteThreadAttr::NewThreadId => AttrValue::UInt(b.new_thread_id.into()),
+        CreateRemoteThreadAttr::StartAddress => AttrValue::String(&b.start_address),
+        CreateRemoteThreadAttr::StartModule => AttrValue::String(&b.start_module),
+        CreateRemoteThreadAttr::StartFunction => AttrValue::String(&b.start_function),
+        CreateRemoteThreadAttr::SourceUser => AttrValue::String(&b.source_user),
+        CreateRemoteThreadAttr::TargetUser => AttrValue::String(&b.target_user),
+    }
+}
+
+fn raw_access_read_attr<'a>(
+    b: &'a raw_event::RawAccessRead,
+    attr: &RawAccessReadAttr,
+) -> AttrValue<'a> {
+    match attr {
+        RawAccessReadAttr::AgentName => AttrValue::String(&b.agent_name),
+        RawAccessReadAttr::AgentId => AttrValue::String(&b.agent_id),
+        RawAccessReadAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        RawAccessReadAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        RawAccessReadAttr::Image => AttrValue::String(&b.image),
+        RawAccessReadAttr::Device => AttrValue::String(&b.device),
+        RawAccessReadAttr::User => AttrValue::String(&b.user),
+    }
+}
+
+fn process_access_attr<'a>(
+    b: &'a raw_event::ProcessAccess,
+    attr: &ProcessAccessAttr,
+) -> AttrValue<'a> {
+    match attr {
+        ProcessAccessAttr::AgentName => AttrValue::String(&b.agent_name),
+        ProcessAccessAttr::AgentId => AttrValue::String(&b.agent_id),
+        ProcessAccessAttr::SourceProcessGuid => AttrValue::String(&b.source_process_guid),
+        ProcessAccessAttr::SourceProcessId => AttrValue::UInt(b.source_process_id.into()),
+        ProcessAccessAttr::SourceThreadId => AttrValue::UInt(b.source_thread_id.into()),
+        ProcessAccessAttr::SourceImage => AttrValue::String(&b.source_image),
+        ProcessAccessAttr::TargetProcessGuid => AttrValue::String(&b.target_process_guid),
+        ProcessAccessAttr::TargetProcessId => AttrValue::UInt(b.target_process_id.into()),
+        ProcessAccessAttr::TargetImage => AttrValue::String(&b.target_image),
+        ProcessAccessAttr::GrantedAccess => AttrValue::UInt(b.granted_access),
+        ProcessAccessAttr::CallTrace => AttrValue::String(&b.call_trace),
+        ProcessAccessAttr::SourceUser => AttrValue::String(&b.source_user),
+        ProcessAccessAttr::TargetUser => AttrValue::String(&b.target_user),
+    }
+}
+
+fn file_create_attr<'a>(b: &'a raw_event::FileCreate, attr: &FileCreateAttr) -> AttrValue<'a> {
+    match attr {
+        FileCreateAttr::AgentName => AttrValue::String(&b.agent_name),
+        FileCreateAttr::AgentId => AttrValue::String(&b.agent_id),
+        FileCreateAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        FileCreateAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        FileCreateAttr::Image => AttrValue::String(&b.image),
+        FileCreateAttr::TargetFilename => AttrValue::String(&b.target_filename),
+        FileCreateAttr::CreationUtcTime => AttrValue::SInt(b.creation_utc_time),
+        FileCreateAttr::User => AttrValue::String(&b.user),
+    }
+}
+
+fn registry_object_add_del_attr<'a>(
+    b: &'a raw_event::RegistryObjectAddDel,
+    attr: &RegistryObjectAddDelAttr,
+) -> AttrValue<'a> {
+    match attr {
+        RegistryObjectAddDelAttr::AgentName => AttrValue::String(&b.agent_name),
+        RegistryObjectAddDelAttr::AgentId => AttrValue::String(&b.agent_id),
+        RegistryObjectAddDelAttr::EventType => AttrValue::String(&b.event_type),
+        RegistryObjectAddDelAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        RegistryObjectAddDelAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        RegistryObjectAddDelAttr::Image => AttrValue::String(&b.image),
+        RegistryObjectAddDelAttr::TargetObject => AttrValue::String(&b.target_object),
+        RegistryObjectAddDelAttr::User => AttrValue::String(&b.user),
+    }
+}
+
+fn registry_value_set_attr<'a>(
+    b: &'a raw_event::RegistryValueSet,
+    attr: &RegistryValueSetAttr,
+) -> AttrValue<'a> {
+    match attr {
+        RegistryValueSetAttr::AgentName => AttrValue::String(&b.agent_name),
+        RegistryValueSetAttr::AgentId => AttrValue::String(&b.agent_id),
+        RegistryValueSetAttr::EventType => AttrValue::String(&b.event_type),
+        RegistryValueSetAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        RegistryValueSetAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        RegistryValueSetAttr::Image => AttrValue::String(&b.image),
+        RegistryValueSetAttr::TargetObject => AttrValue::String(&b.target_object),
+        RegistryValueSetAttr::Details => AttrValue::String(&b.details),
+        RegistryValueSetAttr::User => AttrValue::String(&b.user),
+    }
+}
+
+fn registry_key_rename_attr<'a>(
+    b: &'a raw_event::RegistryKeyRename,
+    attr: &RegistryKeyRenameAttr,
+) -> AttrValue<'a> {
+    match attr {
+        RegistryKeyRenameAttr::AgentName => AttrValue::String(&b.agent_name),
+        RegistryKeyRenameAttr::AgentId => AttrValue::String(&b.agent_id),
+        RegistryKeyRenameAttr::EventType => AttrValue::String(&b.event_type),
+        RegistryKeyRenameAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        RegistryKeyRenameAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        RegistryKeyRenameAttr::Image => AttrValue::String(&b.image),
+        RegistryKeyRenameAttr::TargetObject => AttrValue::String(&b.target_object),
+        RegistryKeyRenameAttr::NewName => AttrValue::String(&b.new_name),
+        RegistryKeyRenameAttr::User => AttrValue::String(&b.user),
+    }
+}
+
+fn file_create_stream_hash_attr<'a>(
+    b: &'a raw_event::FileCreateStreamHash,
+    attr: &FileCreateStreamHashAttr,
+) -> AttrValue<'a> {
+    match attr {
+        FileCreateStreamHashAttr::AgentName => AttrValue::String(&b.agent_name),
+        FileCreateStreamHashAttr::AgentId => AttrValue::String(&b.agent_id),
+        FileCreateStreamHashAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        FileCreateStreamHashAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        FileCreateStreamHashAttr::Image => AttrValue::String(&b.image),
+        FileCreateStreamHashAttr::TargetFilename => AttrValue::String(&b.target_filename),
+        FileCreateStreamHashAttr::CreationUtcTime => AttrValue::SInt(b.creation_utc_time),
+        FileCreateStreamHashAttr::Hash => AttrValue::VecString(Cow::Borrowed(&b.hash)),
+        FileCreateStreamHashAttr::Contents => AttrValue::String(&b.contents),
+        FileCreateStreamHashAttr::User => AttrValue::String(&b.user),
+    }
+}
+
+fn pipe_event_attr<'a>(b: &'a raw_event::PipeEvent, attr: &PipeEventAttr) -> AttrValue<'a> {
+    match attr {
+        PipeEventAttr::AgentName => AttrValue::String(&b.agent_name),
+        PipeEventAttr::AgentId => AttrValue::String(&b.agent_id),
+        PipeEventAttr::EventType => AttrValue::String(&b.event_type),
+        PipeEventAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        PipeEventAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        PipeEventAttr::PipeName => AttrValue::String(&b.pipe_name),
+        PipeEventAttr::Image => AttrValue::String(&b.image),
+        PipeEventAttr::User => AttrValue::String(&b.user),
+    }
+}
+
+fn dns_query_attr<'a>(b: &'a raw_event::DnsQuery, attr: &DnsQueryAttr) -> AttrValue<'a> {
+    match attr {
+        DnsQueryAttr::AgentName => AttrValue::String(&b.agent_name),
+        DnsQueryAttr::AgentId => AttrValue::String(&b.agent_id),
+        DnsQueryAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        DnsQueryAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        DnsQueryAttr::QueryName => AttrValue::String(&b.query_name),
+        DnsQueryAttr::QueryStatus => AttrValue::UInt(b.query_status.into()),
+        DnsQueryAttr::QueryResults => AttrValue::VecString(Cow::Borrowed(&b.query_results)),
+        DnsQueryAttr::Image => AttrValue::String(&b.image),
+        DnsQueryAttr::User => AttrValue::String(&b.user),
+    }
+}
+
+fn file_delete_attr<'a>(b: &'a raw_event::FileDelete, attr: &FileDeleteAttr) -> AttrValue<'a> {
+    match attr {
+        FileDeleteAttr::AgentName => AttrValue::String(&b.agent_name),
+        FileDeleteAttr::AgentId => AttrValue::String(&b.agent_id),
+        FileDeleteAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        FileDeleteAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        FileDeleteAttr::User => AttrValue::String(&b.user),
+        FileDeleteAttr::Image => AttrValue::String(&b.image),
+        FileDeleteAttr::TargetFilename => AttrValue::String(&b.target_filename),
+        FileDeleteAttr::Hashes => AttrValue::VecString(Cow::Borrowed(&b.hashes)),
+        FileDeleteAttr::IsExecutable => AttrValue::Bool(b.is_executable),
+        FileDeleteAttr::Archived => AttrValue::Bool(b.archived),
+    }
+}
+
+fn process_tamper_attr<'a>(
+    b: &'a raw_event::ProcessTamper,
+    attr: &ProcessTamperAttr,
+) -> AttrValue<'a> {
+    match attr {
+        ProcessTamperAttr::AgentName => AttrValue::String(&b.agent_name),
+        ProcessTamperAttr::AgentId => AttrValue::String(&b.agent_id),
+        ProcessTamperAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        ProcessTamperAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        ProcessTamperAttr::Image => AttrValue::String(&b.image),
+        ProcessTamperAttr::TamperType => AttrValue::String(&b.tamper_type),
+        ProcessTamperAttr::User => AttrValue::String(&b.user),
+    }
+}
+
+fn file_delete_detected_attr<'a>(
+    b: &'a raw_event::FileDeleteDetected,
+    attr: &FileDeleteDetectedAttr,
+) -> AttrValue<'a> {
+    match attr {
+        FileDeleteDetectedAttr::AgentName => AttrValue::String(&b.agent_name),
+        FileDeleteDetectedAttr::AgentId => AttrValue::String(&b.agent_id),
+        FileDeleteDetectedAttr::ProcessGuid => AttrValue::String(&b.process_guid),
+        FileDeleteDetectedAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
+        FileDeleteDetectedAttr::User => AttrValue::String(&b.user),
+        FileDeleteDetectedAttr::Image => AttrValue::String(&b.image),
+        FileDeleteDetectedAttr::TargetFilename => AttrValue::String(&b.target_filename),
+        FileDeleteDetectedAttr::Hashes => AttrValue::VecString(Cow::Borrowed(&b.hashes)),
+        FileDeleteDetectedAttr::IsExecutable => AttrValue::Bool(b.is_executable),
+    }
+}
+
+fn sysmon_service_state_change_attr<'a>(
+    b: &'a raw_event::SysmonServiceStateChange,
+    attr: &SysmonServiceStateChangeAttr,
+) -> AttrValue<'a> {
+    match attr {
+        SysmonServiceStateChangeAttr::AgentName => AttrValue::String(&b.agent_name),
+        SysmonServiceStateChangeAttr::AgentId => AttrValue::String(&b.agent_id),
+        SysmonServiceStateChangeAttr::State => AttrValue::String(&b.state),
+        SysmonServiceStateChangeAttr::Version => AttrValue::String(&b.version),
+        SysmonServiceStateChangeAttr::SchemaVersion => AttrValue::String(&b.schema_version),
+    }
+}
+
+fn sysmon_config_change_attr<'a>(
+    b: &'a raw_event::SysmonConfigChange,
+    attr: &SysmonConfigChangeAttr,
+) -> AttrValue<'a> {
+    match attr {
+        SysmonConfigChangeAttr::AgentName => AttrValue::String(&b.agent_name),
+        SysmonConfigChangeAttr::AgentId => AttrValue::String(&b.agent_id),
+        SysmonConfigChangeAttr::Configuration => AttrValue::String(&b.configuration),
+        SysmonConfigChangeAttr::ConfigurationFileHash => {
+            AttrValue::String(&b.configuration_file_hash)
+        }
+    }
+}
+
+fn sysmon_error_attr<'a>(b: &'a raw_event::SysmonError, attr: &SysmonErrorAttr) -> AttrValue<'a> {
+    match attr {
+        SysmonErrorAttr::AgentName => AttrValue::String(&b.agent_name),
+        SysmonErrorAttr::AgentId => AttrValue::String(&b.agent_id),
+        SysmonErrorAttr::Id => AttrValue::String(&b.id),
+        SysmonErrorAttr::Description => AttrValue::String(&b.description),
+    }
+}
+
+fn windows_event_log_attr<'a>(
+    b: &'a raw_event::WindowsEventLog,
+    attr: &WindowsEventLogAttr,
+) -> Option<AttrValue<'a>> {
+    Some(match attr {
+        WindowsEventLogAttr::Channel => AttrValue::String(b.channel.as_deref()?),
+        WindowsEventLogAttr::Provider => AttrValue::String(b.provider.as_deref()?),
+        WindowsEventLogAttr::EventId => AttrValue::UInt(b.event_id?.into()),
+        WindowsEventLogAttr::Version => AttrValue::UInt(b.version?.into()),
+        WindowsEventLogAttr::Level => AttrValue::UInt(b.level?.into()),
+        WindowsEventLogAttr::Task => AttrValue::UInt(b.task?.into()),
+        WindowsEventLogAttr::Opcode => AttrValue::UInt(b.opcode?.into()),
+        WindowsEventLogAttr::Keywords => AttrValue::UInt(b.keywords?),
+        WindowsEventLogAttr::RecordId => AttrValue::UInt(b.record_id?),
+        WindowsEventLogAttr::Computer => AttrValue::String(b.computer.as_deref()?),
+        WindowsEventLogAttr::UserSid => AttrValue::String(b.user_sid.as_deref()?),
+        WindowsEventLogAttr::EventData => {
+            list_strings(b.event_data.as_deref(), ListElement::EventData)
+        }
+        WindowsEventLogAttr::UserDataXml => AttrValue::String(b.user_data_xml.as_deref()?),
+    })
+}
+
+fn journald_attr<'a>(b: &'a raw_event::Journald, attr: &JournaldAttr) -> AttrValue<'a> {
+    match attr {
+        JournaldAttr::Fields => list_strings(b.fields.as_deref(), ListElement::LogField),
+    }
+}
+
+fn auditd_attr<'a>(b: &'a raw_event::Auditd, attr: &AuditdAttr) -> Option<AttrValue<'a>> {
+    Some(match attr {
+        AuditdAttr::Serial => AttrValue::UInt(b.serial?),
+        AuditdAttr::Records => list_strings(b.records.as_deref(), ListElement::AuditRecord),
+    })
+}
+
+fn amsi_attr<'a>(b: &'a raw_event::Amsi, attr: &AmsiAttr) -> Option<AttrValue<'a>> {
+    Some(match attr {
+        AmsiAttr::AppName => AttrValue::String(&b.app_name),
+        AmsiAttr::AppFamily => AttrValue::String(&b.app_family),
+        AmsiAttr::ContentName => AttrValue::String(b.content_name.as_deref()?),
+        AmsiAttr::Session => AttrValue::UInt(b.session?),
+        AmsiAttr::ProcessId => AttrValue::UInt(b.process_id?.into()),
+        AmsiAttr::ProcessStartTime => AttrValue::SInt(b.process_start_time?),
+        AmsiAttr::ProcessImage => AttrValue::String(b.process_image.as_deref()?),
+        AmsiAttr::UserSid => AttrValue::String(b.user_sid.as_deref()?),
+        AmsiAttr::ContentState => AttrValue::String(&b.content_state),
+        AmsiAttr::ContentText => AttrValue::String(b.content_text.as_deref()?),
+        AmsiAttr::ContentBytes => AttrValue::VecString(Cow::Owned(vec![
+            data_encoding::HEXLOWER.encode(b.content_bytes.as_deref()?),
+        ])),
+        AmsiAttr::OriginalSize => AttrValue::UInt(b.original_size),
+        AmsiAttr::Truncated => AttrValue::Bool(b.truncated),
+        AmsiAttr::ContentSha256 => AttrValue::String(&b.content_sha256),
+        AmsiAttr::StoredSha256 => AttrValue::String(b.stored_sha256.as_deref()?),
+        AmsiAttr::SuppressedCount => AttrValue::UInt(b.suppressed_count?),
+        AmsiAttr::ProviderDropped => AttrValue::UInt(b.provider_dropped),
+    })
+}
+
 /// Reads the attribute `attr` from `body`.
 ///
 /// Returns `None` when `attr` belongs to another kind than `body`, for
@@ -285,10 +719,259 @@ macro_rules! network_attr {
 ///
 /// Every kind and every attribute has its own arm, with no wildcard, so
 /// that an attribute added to attrievent fails to compile here until it is
-/// read.
+/// handled.
 #[allow(clippy::too_many_lines)]
 pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<AttrValue<'_>> {
     let value = match attr {
+        RawEventAttrKind::EndpointVerdict(attr) => {
+            let RawEventBody::EndpointVerdict(b) = body else {
+                return None;
+            };
+            match attr {
+                EndpointVerdictAttr::VerdictId => {
+                    AttrValue::VecString(Cow::Owned(vec![b.verdict_id.to_string()]))
+                }
+                EndpointVerdictAttr::Reason => {
+                    AttrValue::VecString(Cow::Owned(vec![b.reason.to_string()]))
+                }
+                EndpointVerdictAttr::Action => {
+                    AttrValue::VecString(Cow::Owned(vec![b.action.as_ref()?.to_string()]))
+                }
+                EndpointVerdictAttr::PackSha256 => AttrValue::String(&b.pack_sha256),
+                EndpointVerdictAttr::PackVersion => AttrValue::UInt(b.pack_version),
+                EndpointVerdictAttr::HogRevision => AttrValue::UInt(b.hog_revision),
+                EndpointVerdictAttr::MatchedKind => AttrValue::UInt(b.matched_kind?.into()),
+                EndpointVerdictAttr::EventRecordId => AttrValue::UInt(b.event_record_id?),
+                EndpointVerdictAttr::RuleSource => AttrValue::String(&b.rule.as_ref()?.source),
+                EndpointVerdictAttr::RuleId => AttrValue::String(&b.rule.as_ref()?.source_rule_id),
+                EndpointVerdictAttr::RuleVersion => {
+                    AttrValue::String(&b.rule.as_ref()?.source_version)
+                }
+                EndpointVerdictAttr::RuleTitle => AttrValue::String(&b.rule.as_ref()?.title),
+                EndpointVerdictAttr::RuleSeverity => AttrValue::String(&b.rule.as_ref()?.severity),
+                EndpointVerdictAttr::RuleAuthor => {
+                    AttrValue::String(b.rule.as_ref()?.author.as_deref()?)
+                }
+                EndpointVerdictAttr::RuleLicense => {
+                    AttrValue::String(b.rule.as_ref()?.license.as_deref()?)
+                }
+                EndpointVerdictAttr::RuleTechniques => {
+                    AttrValue::VecString(Cow::Borrowed(&b.rule.as_ref()?.techniques))
+                }
+                EndpointVerdictAttr::RuleTactics => {
+                    AttrValue::VecString(Cow::Borrowed(&b.rule.as_ref()?.tactics))
+                }
+                EndpointVerdictAttr::MatchedFields => {
+                    AttrValue::VecString(Cow::Borrowed(&b.matched_fields))
+                }
+                EndpointVerdictAttr::ValueTruncated => AttrValue::Bool(b.value_truncated?),
+                EndpointVerdictAttr::RecordTruncated => AttrValue::Bool(b.record_truncated?),
+                EndpointVerdictAttr::DedupKey => AttrValue::VecRaw(b.dedup_key.as_deref()?),
+                EndpointVerdictAttr::ProcessGuid => AttrValue::String(b.process_guid.as_deref()?),
+                EndpointVerdictAttr::ParentProcessGuid => {
+                    AttrValue::String(b.parent_process_guid.as_deref()?)
+                }
+                EndpointVerdictAttr::Image => AttrValue::String(b.image.as_deref()?),
+                EndpointVerdictAttr::TargetFilename => {
+                    AttrValue::String(b.target_filename.as_deref()?)
+                }
+                EndpointVerdictAttr::Sha256 => AttrValue::String(b.sha256.as_deref()?),
+                EndpointVerdictAttr::Record(attr) => {
+                    return match attr {
+                        EndpointVerdictRecordAttr::ProcessCreate(attr) => {
+                            let EndpointVerdictRecord::ProcessCreate(record) = b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            process_create_attr(record, &attr)
+                        }
+                        EndpointVerdictRecordAttr::FileCreateTime(attr) => {
+                            let EndpointVerdictRecord::FileCreateTime(record) =
+                                b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(file_create_time_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::NetworkConnect(attr) => {
+                            let EndpointVerdictRecord::NetworkConnect(record) =
+                                b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(network_connect_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::ProcessTerminate(attr) => {
+                            let EndpointVerdictRecord::ProcessTerminate(record) =
+                                b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(process_terminate_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::DriverLoad(attr) => {
+                            let EndpointVerdictRecord::DriverLoad(record) = b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(driver_load_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::ImageLoad(attr) => {
+                            let EndpointVerdictRecord::ImageLoad(record) = b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(image_load_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::CreateRemoteThread(attr) => {
+                            let EndpointVerdictRecord::CreateRemoteThread(record) =
+                                b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(create_remote_thread_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::RawAccessRead(attr) => {
+                            let EndpointVerdictRecord::RawAccessRead(record) = b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(raw_access_read_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::ProcessAccess(attr) => {
+                            let EndpointVerdictRecord::ProcessAccess(record) = b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(process_access_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::FileCreate(attr) => {
+                            let EndpointVerdictRecord::FileCreate(record) = b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(file_create_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::RegistryObjectAddDel(attr) => {
+                            let EndpointVerdictRecord::RegistryObjectAddDel(record) =
+                                b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(registry_object_add_del_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::RegistryValueSet(attr) => {
+                            let EndpointVerdictRecord::RegistryValueSet(record) =
+                                b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(registry_value_set_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::RegistryKeyRename(attr) => {
+                            let EndpointVerdictRecord::RegistryKeyRename(record) =
+                                b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(registry_key_rename_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::FileCreateStreamHash(attr) => {
+                            let EndpointVerdictRecord::FileCreateStreamHash(record) =
+                                b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(file_create_stream_hash_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::PipeEvent(attr) => {
+                            let EndpointVerdictRecord::PipeEvent(record) = b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(pipe_event_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::DnsQuery(attr) => {
+                            let EndpointVerdictRecord::DnsQuery(record) = b.record.as_ref()? else {
+                                return None;
+                            };
+                            Some(dns_query_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::FileDelete(attr) => {
+                            let EndpointVerdictRecord::FileDelete(record) = b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(file_delete_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::ProcessTamper(attr) => {
+                            let EndpointVerdictRecord::ProcessTamper(record) = b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(process_tamper_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::FileDeleteDetected(attr) => {
+                            let EndpointVerdictRecord::FileDeleteDetected(record) =
+                                b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(file_delete_detected_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::SysmonServiceStateChange(attr) => {
+                            let EndpointVerdictRecord::SysmonServiceStateChange(record) =
+                                b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(sysmon_service_state_change_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::SysmonConfigChange(attr) => {
+                            let EndpointVerdictRecord::SysmonConfigChange(record) =
+                                b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(sysmon_config_change_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::SysmonError(attr) => {
+                            let EndpointVerdictRecord::SysmonError(record) = b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            Some(sysmon_error_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::WindowsEventLog(attr) => {
+                            let EndpointVerdictRecord::WindowsEventLog(record) =
+                                b.record.as_ref()?
+                            else {
+                                return None;
+                            };
+                            windows_event_log_attr(record, &attr)
+                        }
+                        EndpointVerdictRecordAttr::Journald(attr) => {
+                            let EndpointVerdictRecord::Journald(record) = b.record.as_ref()? else {
+                                return None;
+                            };
+                            Some(journald_attr(record, &attr))
+                        }
+                        EndpointVerdictRecordAttr::Auditd(attr) => {
+                            let EndpointVerdictRecord::Auditd(record) = b.record.as_ref()? else {
+                                return None;
+                            };
+                            auditd_attr(record, &attr)
+                        }
+                        EndpointVerdictRecordAttr::Amsi(attr) => {
+                            let EndpointVerdictRecord::Amsi(record) = b.record.as_ref()? else {
+                                return None;
+                            };
+                            amsi_attr(record, &attr)
+                        }
+                    };
+                }
+            }
+        }
         RawEventAttrKind::HostState(attr) => match attr {},
         RawEventAttrKind::Arp(attr) => {
             let RawEventBody::Arp(b) = body else {
@@ -723,259 +1406,85 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
             let RawEventBody::ProcessCreate(b) = body else {
                 return None;
             };
-            match attr {
-                ProcessCreateAttr::AgentName => AttrValue::String(&b.agent_name),
-                ProcessCreateAttr::AgentId => AttrValue::String(&b.agent_id),
-                ProcessCreateAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                ProcessCreateAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                ProcessCreateAttr::Image => AttrValue::String(&b.image),
-                ProcessCreateAttr::FileVersion => AttrValue::String(&b.file_version),
-                ProcessCreateAttr::Description => AttrValue::String(&b.description),
-                ProcessCreateAttr::Product => AttrValue::String(&b.product),
-                ProcessCreateAttr::Company => AttrValue::String(&b.company),
-                ProcessCreateAttr::OriginalFileName => AttrValue::String(&b.original_file_name),
-                ProcessCreateAttr::CommandLine => AttrValue::String(&b.command_line),
-                ProcessCreateAttr::CurrentDirectory => AttrValue::String(&b.current_directory),
-                ProcessCreateAttr::User => AttrValue::String(&b.user),
-                ProcessCreateAttr::LogonGuid => AttrValue::String(&b.logon_guid),
-                ProcessCreateAttr::LogonId => AttrValue::UInt(b.logon_id.into()),
-                ProcessCreateAttr::TerminalSessionId => {
-                    AttrValue::UInt(b.terminal_session_id.into())
-                }
-                ProcessCreateAttr::IntegrityLevel => AttrValue::String(&b.integrity_level),
-                ProcessCreateAttr::Hashes => AttrValue::VecString(Cow::Borrowed(&b.hashes)),
-                ProcessCreateAttr::ParentProcessGuid => AttrValue::String(&b.parent_process_guid),
-                ProcessCreateAttr::ParentProcessId => AttrValue::UInt(b.parent_process_id.into()),
-                ProcessCreateAttr::ParentImage => AttrValue::String(&b.parent_image),
-                ProcessCreateAttr::ParentCommandLine => AttrValue::String(&b.parent_command_line),
-                ProcessCreateAttr::ParentUser => AttrValue::String(&b.parent_user),
-                ProcessCreateAttr::LogonIdFull => AttrValue::UInt(b.logon_id_full?),
-            }
+            return process_create_attr(b, &attr);
         }
         RawEventAttrKind::FileCreateTime(attr) => {
             let RawEventBody::FileCreateTime(b) = body else {
                 return None;
             };
-            match attr {
-                FileCreateTimeAttr::AgentName => AttrValue::String(&b.agent_name),
-                FileCreateTimeAttr::AgentId => AttrValue::String(&b.agent_id),
-                FileCreateTimeAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                FileCreateTimeAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                FileCreateTimeAttr::Image => AttrValue::String(&b.image),
-                FileCreateTimeAttr::TargetFilename => AttrValue::String(&b.target_filename),
-                FileCreateTimeAttr::CreationUtcTime => AttrValue::SInt(b.creation_utc_time),
-                FileCreateTimeAttr::PreviousCreationUtcTime => {
-                    AttrValue::SInt(b.previous_creation_utc_time)
-                }
-                FileCreateTimeAttr::User => AttrValue::String(&b.user),
-            }
+            return Some(file_create_time_attr(b, &attr));
         }
         RawEventAttrKind::NetworkConnect(attr) => {
             let RawEventBody::NetworkConnect(b) = body else {
                 return None;
             };
-            match attr {
-                NetworkConnectAttr::AgentName => AttrValue::String(&b.agent_name),
-                NetworkConnectAttr::AgentId => AttrValue::String(&b.agent_id),
-                NetworkConnectAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                NetworkConnectAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                NetworkConnectAttr::Image => AttrValue::String(&b.image),
-                NetworkConnectAttr::User => AttrValue::String(&b.user),
-                NetworkConnectAttr::Protocol => AttrValue::String(&b.protocol),
-                NetworkConnectAttr::Initiated => AttrValue::Bool(b.initiated),
-                NetworkConnectAttr::SourceIsIpv6 => AttrValue::Bool(b.source_is_ipv6),
-                NetworkConnectAttr::SourceIp => AttrValue::Addr(b.source_ip),
-                NetworkConnectAttr::SourceHostname => AttrValue::String(&b.source_hostname),
-                NetworkConnectAttr::SourcePort => AttrValue::UInt(b.source_port.into()),
-                NetworkConnectAttr::SourcePortName => AttrValue::String(&b.source_port_name),
-                NetworkConnectAttr::DestinationIsIpv6 => AttrValue::Bool(b.destination_is_ipv6),
-                NetworkConnectAttr::DestinationIp => AttrValue::Addr(b.destination_ip),
-                NetworkConnectAttr::DestinationHostname => {
-                    AttrValue::String(&b.destination_hostname)
-                }
-                NetworkConnectAttr::DestinationPort => AttrValue::UInt(b.destination_port.into()),
-                NetworkConnectAttr::DestinationPortName => {
-                    AttrValue::String(&b.destination_port_name)
-                }
-            }
+            return Some(network_connect_attr(b, &attr));
         }
         RawEventAttrKind::ProcessTerminate(attr) => {
             let RawEventBody::ProcessTerminate(b) = body else {
                 return None;
             };
-            match attr {
-                ProcessTerminateAttr::AgentName => AttrValue::String(&b.agent_name),
-                ProcessTerminateAttr::AgentId => AttrValue::String(&b.agent_id),
-                ProcessTerminateAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                ProcessTerminateAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                ProcessTerminateAttr::Image => AttrValue::String(&b.image),
-                ProcessTerminateAttr::User => AttrValue::String(&b.user),
-            }
+            return Some(process_terminate_attr(b, &attr));
         }
         RawEventAttrKind::ImageLoad(attr) => {
             let RawEventBody::ImageLoad(b) = body else {
                 return None;
             };
-            match attr {
-                ImageLoadAttr::AgentName => AttrValue::String(&b.agent_name),
-                ImageLoadAttr::AgentId => AttrValue::String(&b.agent_id),
-                ImageLoadAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                ImageLoadAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                ImageLoadAttr::Image => AttrValue::String(&b.image),
-                ImageLoadAttr::ImageLoaded => AttrValue::String(&b.image_loaded),
-                ImageLoadAttr::FileVersion => AttrValue::String(&b.file_version),
-                ImageLoadAttr::Description => AttrValue::String(&b.description),
-                ImageLoadAttr::Product => AttrValue::String(&b.product),
-                ImageLoadAttr::Company => AttrValue::String(&b.company),
-                ImageLoadAttr::OriginalFileName => AttrValue::String(&b.original_file_name),
-                ImageLoadAttr::Hashes => AttrValue::VecString(Cow::Borrowed(&b.hashes)),
-                ImageLoadAttr::Signed => AttrValue::Bool(b.signed),
-                ImageLoadAttr::Signature => AttrValue::String(&b.signature),
-                ImageLoadAttr::SignatureStatus => AttrValue::String(&b.signature_status),
-                ImageLoadAttr::User => AttrValue::String(&b.user),
-            }
+            return Some(image_load_attr(b, &attr));
         }
         RawEventAttrKind::FileCreate(attr) => {
             let RawEventBody::FileCreate(b) = body else {
                 return None;
             };
-            match attr {
-                FileCreateAttr::AgentName => AttrValue::String(&b.agent_name),
-                FileCreateAttr::AgentId => AttrValue::String(&b.agent_id),
-                FileCreateAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                FileCreateAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                FileCreateAttr::Image => AttrValue::String(&b.image),
-                FileCreateAttr::TargetFilename => AttrValue::String(&b.target_filename),
-                FileCreateAttr::CreationUtcTime => AttrValue::SInt(b.creation_utc_time),
-                FileCreateAttr::User => AttrValue::String(&b.user),
-            }
+            return Some(file_create_attr(b, &attr));
         }
         RawEventAttrKind::RegistryValueSet(attr) => {
             let RawEventBody::RegistryValueSet(b) = body else {
                 return None;
             };
-            match attr {
-                RegistryValueSetAttr::AgentName => AttrValue::String(&b.agent_name),
-                RegistryValueSetAttr::AgentId => AttrValue::String(&b.agent_id),
-                RegistryValueSetAttr::EventType => AttrValue::String(&b.event_type),
-                RegistryValueSetAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                RegistryValueSetAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                RegistryValueSetAttr::Image => AttrValue::String(&b.image),
-                RegistryValueSetAttr::TargetObject => AttrValue::String(&b.target_object),
-                RegistryValueSetAttr::Details => AttrValue::String(&b.details),
-                RegistryValueSetAttr::User => AttrValue::String(&b.user),
-            }
+            return Some(registry_value_set_attr(b, &attr));
         }
         RawEventAttrKind::RegistryKeyRename(attr) => {
             let RawEventBody::RegistryKeyRename(b) = body else {
                 return None;
             };
-            match attr {
-                RegistryKeyRenameAttr::AgentName => AttrValue::String(&b.agent_name),
-                RegistryKeyRenameAttr::AgentId => AttrValue::String(&b.agent_id),
-                RegistryKeyRenameAttr::EventType => AttrValue::String(&b.event_type),
-                RegistryKeyRenameAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                RegistryKeyRenameAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                RegistryKeyRenameAttr::Image => AttrValue::String(&b.image),
-                RegistryKeyRenameAttr::TargetObject => AttrValue::String(&b.target_object),
-                RegistryKeyRenameAttr::NewName => AttrValue::String(&b.new_name),
-                RegistryKeyRenameAttr::User => AttrValue::String(&b.user),
-            }
+            return Some(registry_key_rename_attr(b, &attr));
         }
         RawEventAttrKind::FileCreateStreamHash(attr) => {
             let RawEventBody::FileCreateStreamHash(b) = body else {
                 return None;
             };
-            match attr {
-                FileCreateStreamHashAttr::AgentName => AttrValue::String(&b.agent_name),
-                FileCreateStreamHashAttr::AgentId => AttrValue::String(&b.agent_id),
-                FileCreateStreamHashAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                FileCreateStreamHashAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                FileCreateStreamHashAttr::Image => AttrValue::String(&b.image),
-                FileCreateStreamHashAttr::TargetFilename => AttrValue::String(&b.target_filename),
-                FileCreateStreamHashAttr::CreationUtcTime => AttrValue::SInt(b.creation_utc_time),
-                FileCreateStreamHashAttr::Hash => AttrValue::VecString(Cow::Borrowed(&b.hash)),
-                FileCreateStreamHashAttr::Contents => AttrValue::String(&b.contents),
-                FileCreateStreamHashAttr::User => AttrValue::String(&b.user),
-            }
+            return Some(file_create_stream_hash_attr(b, &attr));
         }
         RawEventAttrKind::PipeEvent(attr) => {
             let RawEventBody::PipeEvent(b) = body else {
                 return None;
             };
-            match attr {
-                PipeEventAttr::AgentName => AttrValue::String(&b.agent_name),
-                PipeEventAttr::AgentId => AttrValue::String(&b.agent_id),
-                PipeEventAttr::EventType => AttrValue::String(&b.event_type),
-                PipeEventAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                PipeEventAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                PipeEventAttr::PipeName => AttrValue::String(&b.pipe_name),
-                PipeEventAttr::Image => AttrValue::String(&b.image),
-                PipeEventAttr::User => AttrValue::String(&b.user),
-            }
+            return Some(pipe_event_attr(b, &attr));
         }
         RawEventAttrKind::DnsQuery(attr) => {
             let RawEventBody::DnsQuery(b) = body else {
                 return None;
             };
-            match attr {
-                DnsQueryAttr::AgentName => AttrValue::String(&b.agent_name),
-                DnsQueryAttr::AgentId => AttrValue::String(&b.agent_id),
-                DnsQueryAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                DnsQueryAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                DnsQueryAttr::QueryName => AttrValue::String(&b.query_name),
-                DnsQueryAttr::QueryStatus => AttrValue::UInt(b.query_status.into()),
-                DnsQueryAttr::QueryResults => AttrValue::VecString(Cow::Borrowed(&b.query_results)),
-                DnsQueryAttr::Image => AttrValue::String(&b.image),
-                DnsQueryAttr::User => AttrValue::String(&b.user),
-            }
+            return Some(dns_query_attr(b, &attr));
         }
         RawEventAttrKind::FileDelete(attr) => {
             let RawEventBody::FileDelete(b) = body else {
                 return None;
             };
-            match attr {
-                FileDeleteAttr::AgentName => AttrValue::String(&b.agent_name),
-                FileDeleteAttr::AgentId => AttrValue::String(&b.agent_id),
-                FileDeleteAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                FileDeleteAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                FileDeleteAttr::User => AttrValue::String(&b.user),
-                FileDeleteAttr::Image => AttrValue::String(&b.image),
-                FileDeleteAttr::TargetFilename => AttrValue::String(&b.target_filename),
-                FileDeleteAttr::Hashes => AttrValue::VecString(Cow::Borrowed(&b.hashes)),
-                FileDeleteAttr::IsExecutable => AttrValue::Bool(b.is_executable),
-                FileDeleteAttr::Archived => AttrValue::Bool(b.archived),
-            }
+            return Some(file_delete_attr(b, &attr));
         }
         RawEventAttrKind::ProcessTamper(attr) => {
             let RawEventBody::ProcessTamper(b) = body else {
                 return None;
             };
-            match attr {
-                ProcessTamperAttr::AgentName => AttrValue::String(&b.agent_name),
-                ProcessTamperAttr::AgentId => AttrValue::String(&b.agent_id),
-                ProcessTamperAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                ProcessTamperAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                ProcessTamperAttr::Image => AttrValue::String(&b.image),
-                ProcessTamperAttr::TamperType => AttrValue::String(&b.tamper_type),
-                ProcessTamperAttr::User => AttrValue::String(&b.user),
-            }
+            return Some(process_tamper_attr(b, &attr));
         }
         RawEventAttrKind::FileDeleteDetected(attr) => {
             let RawEventBody::FileDeleteDetected(b) = body else {
                 return None;
             };
-            match attr {
-                FileDeleteDetectedAttr::AgentName => AttrValue::String(&b.agent_name),
-                FileDeleteDetectedAttr::AgentId => AttrValue::String(&b.agent_id),
-                FileDeleteDetectedAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                FileDeleteDetectedAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                FileDeleteDetectedAttr::User => AttrValue::String(&b.user),
-                FileDeleteDetectedAttr::Image => AttrValue::String(&b.image),
-                FileDeleteDetectedAttr::TargetFilename => AttrValue::String(&b.target_filename),
-                FileDeleteDetectedAttr::Hashes => AttrValue::VecString(Cow::Borrowed(&b.hashes)),
-                FileDeleteDetectedAttr::IsExecutable => AttrValue::Bool(b.is_executable),
-            }
+            return Some(file_delete_detected_attr(b, &attr));
         }
         RawEventAttrKind::Netflow5(attr) => {
             let RawEventBody::Netflow5(b) = body else {
@@ -1027,185 +1536,67 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
             let RawEventBody::DriverLoad(b) = body else {
                 return None;
             };
-            match attr {
-                DriverLoadAttr::AgentName => AttrValue::String(&b.agent_name),
-                DriverLoadAttr::AgentId => AttrValue::String(&b.agent_id),
-                DriverLoadAttr::ImageLoaded => AttrValue::String(&b.image_loaded),
-                DriverLoadAttr::Hashes => AttrValue::VecString(Cow::Borrowed(&b.hashes)),
-                DriverLoadAttr::Signed => AttrValue::Bool(b.signed),
-                DriverLoadAttr::Signature => AttrValue::String(&b.signature),
-                DriverLoadAttr::SignatureStatus => AttrValue::String(&b.signature_status),
-            }
+            return Some(driver_load_attr(b, &attr));
         }
         RawEventAttrKind::CreateRemoteThread(attr) => {
             let RawEventBody::CreateRemoteThread(b) = body else {
                 return None;
             };
-            match attr {
-                CreateRemoteThreadAttr::AgentName => AttrValue::String(&b.agent_name),
-                CreateRemoteThreadAttr::AgentId => AttrValue::String(&b.agent_id),
-                CreateRemoteThreadAttr::SourceProcessGuid => {
-                    AttrValue::String(&b.source_process_guid)
-                }
-                CreateRemoteThreadAttr::SourceProcessId => {
-                    AttrValue::UInt(b.source_process_id.into())
-                }
-                CreateRemoteThreadAttr::SourceImage => AttrValue::String(&b.source_image),
-                CreateRemoteThreadAttr::TargetProcessGuid => {
-                    AttrValue::String(&b.target_process_guid)
-                }
-                CreateRemoteThreadAttr::TargetProcessId => {
-                    AttrValue::UInt(b.target_process_id.into())
-                }
-                CreateRemoteThreadAttr::TargetImage => AttrValue::String(&b.target_image),
-                CreateRemoteThreadAttr::NewThreadId => AttrValue::UInt(b.new_thread_id.into()),
-                CreateRemoteThreadAttr::StartAddress => AttrValue::String(&b.start_address),
-                CreateRemoteThreadAttr::StartModule => AttrValue::String(&b.start_module),
-                CreateRemoteThreadAttr::StartFunction => AttrValue::String(&b.start_function),
-                CreateRemoteThreadAttr::SourceUser => AttrValue::String(&b.source_user),
-                CreateRemoteThreadAttr::TargetUser => AttrValue::String(&b.target_user),
-            }
+            return Some(create_remote_thread_attr(b, &attr));
         }
         RawEventAttrKind::RawAccessRead(attr) => {
             let RawEventBody::RawAccessRead(b) = body else {
                 return None;
             };
-            match attr {
-                RawAccessReadAttr::AgentName => AttrValue::String(&b.agent_name),
-                RawAccessReadAttr::AgentId => AttrValue::String(&b.agent_id),
-                RawAccessReadAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                RawAccessReadAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                RawAccessReadAttr::Image => AttrValue::String(&b.image),
-                RawAccessReadAttr::Device => AttrValue::String(&b.device),
-                RawAccessReadAttr::User => AttrValue::String(&b.user),
-            }
+            return Some(raw_access_read_attr(b, &attr));
         }
         RawEventAttrKind::ProcessAccess(attr) => {
             let RawEventBody::ProcessAccess(b) = body else {
                 return None;
             };
-            match attr {
-                ProcessAccessAttr::AgentName => AttrValue::String(&b.agent_name),
-                ProcessAccessAttr::AgentId => AttrValue::String(&b.agent_id),
-                ProcessAccessAttr::SourceProcessGuid => AttrValue::String(&b.source_process_guid),
-                ProcessAccessAttr::SourceProcessId => AttrValue::UInt(b.source_process_id.into()),
-                ProcessAccessAttr::SourceThreadId => AttrValue::UInt(b.source_thread_id.into()),
-                ProcessAccessAttr::SourceImage => AttrValue::String(&b.source_image),
-                ProcessAccessAttr::TargetProcessGuid => AttrValue::String(&b.target_process_guid),
-                ProcessAccessAttr::TargetProcessId => AttrValue::UInt(b.target_process_id.into()),
-                ProcessAccessAttr::TargetImage => AttrValue::String(&b.target_image),
-                ProcessAccessAttr::GrantedAccess => AttrValue::UInt(b.granted_access),
-                ProcessAccessAttr::CallTrace => AttrValue::String(&b.call_trace),
-                ProcessAccessAttr::SourceUser => AttrValue::String(&b.source_user),
-                ProcessAccessAttr::TargetUser => AttrValue::String(&b.target_user),
-            }
+            return Some(process_access_attr(b, &attr));
         }
         RawEventAttrKind::RegistryObjectAddDel(attr) => {
             let RawEventBody::RegistryObjectAddDel(b) = body else {
                 return None;
             };
-            match attr {
-                RegistryObjectAddDelAttr::AgentName => AttrValue::String(&b.agent_name),
-                RegistryObjectAddDelAttr::AgentId => AttrValue::String(&b.agent_id),
-                RegistryObjectAddDelAttr::EventType => AttrValue::String(&b.event_type),
-                RegistryObjectAddDelAttr::ProcessGuid => AttrValue::String(&b.process_guid),
-                RegistryObjectAddDelAttr::ProcessId => AttrValue::UInt(b.process_id.into()),
-                RegistryObjectAddDelAttr::Image => AttrValue::String(&b.image),
-                RegistryObjectAddDelAttr::TargetObject => AttrValue::String(&b.target_object),
-                RegistryObjectAddDelAttr::User => AttrValue::String(&b.user),
-            }
+            return Some(registry_object_add_del_attr(b, &attr));
         }
         RawEventAttrKind::WindowsEventLog(attr) => {
             let RawEventBody::WindowsEventLog(b) = body else {
                 return None;
             };
-            match attr {
-                WindowsEventLogAttr::Channel => AttrValue::String(b.channel.as_deref()?),
-                WindowsEventLogAttr::Provider => AttrValue::String(b.provider.as_deref()?),
-                WindowsEventLogAttr::EventId => AttrValue::UInt(b.event_id?.into()),
-                WindowsEventLogAttr::Version => AttrValue::UInt(b.version?.into()),
-                WindowsEventLogAttr::Level => AttrValue::UInt(b.level?.into()),
-                WindowsEventLogAttr::Task => AttrValue::UInt(b.task?.into()),
-                WindowsEventLogAttr::Opcode => AttrValue::UInt(b.opcode?.into()),
-                WindowsEventLogAttr::Keywords => AttrValue::UInt(b.keywords?),
-                WindowsEventLogAttr::RecordId => AttrValue::UInt(b.record_id?),
-                WindowsEventLogAttr::Computer => AttrValue::String(b.computer.as_deref()?),
-                WindowsEventLogAttr::UserSid => AttrValue::String(b.user_sid.as_deref()?),
-                WindowsEventLogAttr::EventData => {
-                    list_strings(b.event_data.as_deref(), ListElement::EventData)
-                }
-                WindowsEventLogAttr::UserDataXml => AttrValue::String(b.user_data_xml.as_deref()?),
-            }
+            return windows_event_log_attr(b, &attr);
         }
         RawEventAttrKind::Journald(attr) => {
             let RawEventBody::Journald(b) = body else {
                 return None;
             };
-            match attr {
-                JournaldAttr::Fields => list_strings(b.fields.as_deref(), ListElement::LogField),
-            }
+            return Some(journald_attr(b, &attr));
         }
         RawEventAttrKind::SysmonServiceStateChange(attr) => {
             let RawEventBody::SysmonServiceStateChange(b) = body else {
                 return None;
             };
-            match attr {
-                SysmonServiceStateChangeAttr::AgentName => AttrValue::String(&b.agent_name),
-                SysmonServiceStateChangeAttr::AgentId => AttrValue::String(&b.agent_id),
-                SysmonServiceStateChangeAttr::State => AttrValue::String(&b.state),
-                SysmonServiceStateChangeAttr::Version => AttrValue::String(&b.version),
-                SysmonServiceStateChangeAttr::SchemaVersion => AttrValue::String(&b.schema_version),
-            }
+            return Some(sysmon_service_state_change_attr(b, &attr));
         }
         RawEventAttrKind::SysmonConfigChange(attr) => {
             let RawEventBody::SysmonConfigChange(b) = body else {
                 return None;
             };
-            match attr {
-                SysmonConfigChangeAttr::AgentName => AttrValue::String(&b.agent_name),
-                SysmonConfigChangeAttr::AgentId => AttrValue::String(&b.agent_id),
-                SysmonConfigChangeAttr::Configuration => AttrValue::String(&b.configuration),
-                SysmonConfigChangeAttr::ConfigurationFileHash => {
-                    AttrValue::String(&b.configuration_file_hash)
-                }
-            }
+            return Some(sysmon_config_change_attr(b, &attr));
         }
         RawEventAttrKind::SysmonError(attr) => {
             let RawEventBody::SysmonError(b) = body else {
                 return None;
             };
-            match attr {
-                SysmonErrorAttr::AgentName => AttrValue::String(&b.agent_name),
-                SysmonErrorAttr::AgentId => AttrValue::String(&b.agent_id),
-                SysmonErrorAttr::Id => AttrValue::String(&b.id),
-                SysmonErrorAttr::Description => AttrValue::String(&b.description),
-            }
+            return Some(sysmon_error_attr(b, &attr));
         }
         RawEventAttrKind::Amsi(attr) => {
             let RawEventBody::Amsi(b) = body else {
                 return None;
             };
-            match attr {
-                AmsiAttr::AppName => AttrValue::String(&b.app_name),
-                AmsiAttr::AppFamily => AttrValue::String(&b.app_family),
-                AmsiAttr::ContentName => AttrValue::String(b.content_name.as_deref()?),
-                AmsiAttr::Session => AttrValue::UInt(b.session?),
-                AmsiAttr::ProcessId => AttrValue::UInt(b.process_id?.into()),
-                AmsiAttr::ProcessStartTime => AttrValue::SInt(b.process_start_time?),
-                AmsiAttr::ProcessImage => AttrValue::String(b.process_image.as_deref()?),
-                AmsiAttr::UserSid => AttrValue::String(b.user_sid.as_deref()?),
-                AmsiAttr::ContentState => AttrValue::String(&b.content_state),
-                AmsiAttr::ContentText => AttrValue::String(b.content_text.as_deref()?),
-                AmsiAttr::ContentBytes => AttrValue::VecString(Cow::Owned(vec![
-                    data_encoding::HEXLOWER.encode(b.content_bytes.as_deref()?),
-                ])),
-                AmsiAttr::OriginalSize => AttrValue::UInt(b.original_size),
-                AmsiAttr::Truncated => AttrValue::Bool(b.truncated),
-                AmsiAttr::ContentSha256 => AttrValue::String(&b.content_sha256),
-                AmsiAttr::StoredSha256 => AttrValue::String(b.stored_sha256.as_deref()?),
-                AmsiAttr::SuppressedCount => AttrValue::UInt(b.suppressed_count?),
-                AmsiAttr::ProviderDropped => AttrValue::UInt(b.provider_dropped),
-            }
+            return amsi_attr(b, &attr);
         }
         RawEventAttrKind::Etw(attr) => {
             let RawEventBody::Etw(b) = body else {
@@ -1233,10 +1624,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
             let RawEventBody::Auditd(b) = body else {
                 return None;
             };
-            match attr {
-                AuditdAttr::Serial => AttrValue::UInt(b.serial?),
-                AuditdAttr::Records => list_strings(b.records.as_deref(), ListElement::AuditRecord),
-            }
+            return auditd_attr(b, &attr);
         }
     };
     Some(value)
@@ -1437,10 +1825,11 @@ mod tests {
 
     use attrievent::attribute::{
         AmsiAttr, ArpAttr, AuditdAttr, ConnAttr, CreateRemoteThreadAttr, DhcpAttr, DnsAttr,
-        DriverLoadAttr, EtwAttr, HttpAttr, JournaldAttr, Netflow5Attr, Netflow9Attr,
-        NetworkConnectAttr, ProcessAccessAttr, ProcessCreateAttr, RawAccessReadAttr,
-        RawEventAttrKind, RegistryObjectAddDelAttr, SysmonConfigChangeAttr, SysmonErrorAttr,
-        SysmonServiceStateChangeAttr, TlsAttr, WindowsEventLogAttr,
+        DriverLoadAttr, EndpointVerdictAttr, EndpointVerdictRecordAttr, EtwAttr, HttpAttr,
+        JournaldAttr, Netflow5Attr, Netflow9Attr, NetworkConnectAttr, ProcessAccessAttr,
+        ProcessCreateAttr, RawAccessReadAttr, RawEventAttrKind, RegistryObjectAddDelAttr,
+        SysmonConfigChangeAttr, SysmonErrorAttr, SysmonServiceStateChangeAttr, TlsAttr,
+        WindowsEventLogAttr,
     };
     use bincode::Options;
     use review_protocol::types::{
@@ -1558,6 +1947,232 @@ mod tests {
             detection_model: model,
             score,
             weight,
+        }
+    }
+
+    /// Makes a comparison policy for a scalar or one element of a list.
+    fn verdict_comparison(name: &str, value: AttrValue<'_>) -> PacketAttr {
+        let (kind, bytes) = match value {
+            AttrValue::String(v) => (ValueKind::String, serialize(&v)),
+            AttrValue::VecString(v) => (ValueKind::String, serialize(v.first().unwrap())),
+            AttrValue::UInt(v) => (ValueKind::UInteger, serialize(&v)),
+            AttrValue::SInt(v) => (ValueKind::Integer, serialize(&v)),
+            AttrValue::Bool(v) => (ValueKind::Bool, serialize(&v)),
+            AttrValue::Addr(v) => (ValueKind::IpAddr, serialize(&v)),
+            AttrValue::VecRaw(v) => (ValueKind::Vector, v.to_vec()),
+            _ => panic!("unexpected verdict comparison type"),
+        };
+        let comparison = if matches!(kind, ValueKind::Vector | ValueKind::String) {
+            AttrCmpKind::Contain
+        } else {
+            AttrCmpKind::Equal
+        };
+        attr(
+            RawEventKind::EndpointVerdict,
+            name,
+            kind,
+            comparison,
+            bytes,
+            Some(1.0),
+        )
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn verdict_fields_score_their_values_and_skip_absent_fields() {
+        use crate::event::fixture::endpoint_verdict_body;
+        let body = RawEventBody::EndpointVerdict(endpoint_verdict_body());
+        let expected = [
+            ("Verdict ID", endpoint_verdict_body().verdict_id.to_string()),
+            ("Reason", "not_sent".into()),
+            ("Action", "none".into()),
+            ("Pack SHA-256", "pack-hash".into()),
+            ("Pack Version", "7".into()),
+            ("Hog Revision", "8".into()),
+            ("Rule Source", "sigma_hq".into()),
+            ("Rule ID", "rule-id".into()),
+            ("Rule Version", "rule-version".into()),
+            ("Rule Title", "rule-title".into()),
+            ("Rule Severity", "high".into()),
+            ("Rule Author", "author".into()),
+            ("Rule License", "license".into()),
+            ("Rule Techniques", "T1234".into()),
+            ("Rule Tactics", "execution".into()),
+            ("Matched Kind", "1".into()),
+            ("Matched Fields", "Image".into()),
+            ("Value Truncated", "true".into()),
+            ("Dedup Key", "[1, 2, 3]".into()),
+            ("Process GUID", "process-guid".into()),
+            ("Parent Process GUID", "parent-guid".into()),
+            ("Image", "image".into()),
+            ("Target Filename", "target".into()),
+            ("SHA-256", "sha256".into()),
+            ("Event Record ID", "9".into()),
+            ("Record Truncated", "false".into()),
+        ];
+        assert_eq!(
+            EndpointVerdictAttr::iter()
+                .filter(|a| !matches!(a, EndpointVerdictAttr::Record(_)))
+                .count(),
+            expected.len()
+        );
+        for (name, want) in expected {
+            let parsed = raw_event_attribute(RawEventKind::EndpointVerdict, name).unwrap();
+            assert_eq!(text(attr_value(&body, parsed).unwrap()), want, "{name}");
+            let value = attr_value(
+                &body,
+                raw_event_attribute(RawEventKind::EndpointVerdict, name).unwrap(),
+            )
+            .unwrap();
+            let entry = verdict_comparison(name, value);
+            assert_score(
+                score_of(
+                    &on(body.clone()),
+                    policy(1, vec![entry.clone()], vec![], 0.0),
+                ),
+                1.0,
+            );
+            let mut wrong = entry;
+            wrong.first_value = match wrong.value_kind {
+                ValueKind::Bool => serialize(&(want != "true")),
+                ValueKind::UInteger => serialize(&999_u64),
+                ValueKind::Vector => vec![255],
+                _ => serialize(&"different"),
+            };
+            assert_score(
+                score_of(&on(body.clone()), policy(1, vec![wrong], vec![], 0.0)),
+                0.0,
+            );
+        }
+        let mut summary = endpoint_verdict_body();
+        summary.rule = None;
+        summary.matched_kind = None;
+        summary.action = None;
+        summary.value_truncated = None;
+        summary.dedup_key = None;
+        summary.process_guid = None;
+        summary.parent_process_guid = None;
+        summary.image = None;
+        summary.target_filename = None;
+        summary.sha256 = None;
+        summary.event_record_id = None;
+        summary.record_truncated = None;
+        let summary = RawEventBody::EndpointVerdict(summary);
+        for a in EndpointVerdictAttr::iter() {
+            if a.to_string().starts_with("Rule ")
+                || matches!(
+                    a,
+                    EndpointVerdictAttr::MatchedKind
+                        | EndpointVerdictAttr::Action
+                        | EndpointVerdictAttr::ValueTruncated
+                        | EndpointVerdictAttr::DedupKey
+                        | EndpointVerdictAttr::ProcessGuid
+                        | EndpointVerdictAttr::ParentProcessGuid
+                        | EndpointVerdictAttr::Image
+                        | EndpointVerdictAttr::TargetFilename
+                        | EndpointVerdictAttr::Sha256
+                        | EndpointVerdictAttr::EventRecordId
+                        | EndpointVerdictAttr::RecordTruncated
+                )
+            {
+                assert!(attr_value(&summary, RawEventAttrKind::EndpointVerdict(a)).is_none());
+            }
+        }
+        for wire in ["future_value", ""] {
+            let mut b = endpoint_verdict_body();
+            b.reason = raw_event::EndpointVerdictReason::from(wire);
+            b.action = Some(raw_event::EndpointVerdictAction::from(wire));
+            let b = RawEventBody::EndpointVerdict(b);
+            for a in [EndpointVerdictAttr::Reason, EndpointVerdictAttr::Action] {
+                assert_eq!(
+                    text(attr_value(&b, RawEventAttrKind::EndpointVerdict(a)).unwrap()),
+                    wire
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verdict_nested_attributes_score_only_the_matching_record_kind() {
+        use crate::event::fixture::{endpoint_verdict_body, verdict_records};
+        let records = verdict_records();
+        assert_eq!(records.len(), 26);
+        for (index, record) in records.iter().enumerate() {
+            let kind = record.raw_event_kind();
+            let prefix = format!("Record {kind:?}: ");
+            let mut verdict = endpoint_verdict_body();
+            verdict.record = Some(record.clone());
+            let body = RawEventBody::EndpointVerdict(verdict);
+            let mut absent = endpoint_verdict_body();
+            absent.record = None;
+            let absent = RawEventBody::EndpointVerdict(absent);
+            let mut other = endpoint_verdict_body();
+            other.record = Some(records.get((index + 1) % records.len()).unwrap().clone());
+            let other = RawEventBody::EndpointVerdict(other);
+            let mut checked = 0;
+            for a in EndpointVerdictRecordAttr::iter() {
+                let name = format!("Record {a}");
+                if !name.starts_with(&prefix) {
+                    continue;
+                }
+                checked += 1;
+                let parsed = raw_event_attribute(RawEventKind::EndpointVerdict, &name).unwrap();
+                let value = attr_value(&body, parsed).unwrap();
+                let entry = verdict_comparison(&name, value);
+                assert_score(
+                    score_of(
+                        &on(body.clone()),
+                        policy(1, vec![entry.clone()], vec![], 0.0),
+                    ),
+                    1.0,
+                );
+                for missing in [&absent, &other] {
+                    assert!(
+                        attr_value(
+                            missing,
+                            raw_event_attribute(RawEventKind::EndpointVerdict, &name).unwrap()
+                        )
+                        .is_none(),
+                        "{name}"
+                    );
+                    assert_score(
+                        score_of(
+                            &on(missing.clone()),
+                            policy(1, vec![entry.clone()], vec![], 0.0),
+                        ),
+                        0.0,
+                    );
+                }
+            }
+            assert!(checked > 0, "{kind:?}");
+        }
+        let process =
+            RawEventBody::ProcessCreate(crate::event::fixture::process_create_body(Some(1)));
+        let mut verdict = endpoint_verdict_body();
+        verdict.record = Some(raw_event::EndpointVerdictRecord::ProcessCreate(Box::new(
+            crate::event::fixture::process_create_body(Some(1)),
+        )));
+        let verdict = RawEventBody::EndpointVerdict(verdict);
+        for (kind, name, body) in [
+            (
+                RawEventKind::EndpointVerdict,
+                "Record ProcessCreate: Image",
+                process,
+            ),
+            (RawEventKind::ProcessCreate, "Image", verdict),
+        ] {
+            let entry = attr(
+                kind,
+                name,
+                ValueKind::String,
+                AttrCmpKind::Contain,
+                serialize(&"C:\\synthetic.exe"),
+                Some(1.0),
+            );
+            assert_score(
+                score_of(&on(body), policy(1, vec![entry], vec![], 0.0)),
+                0.0,
+            );
         }
     }
 
@@ -1937,7 +2552,7 @@ mod tests {
         let attrs = comparisons
             .into_iter()
             .map(|(name, kind, value)| {
-                let cmp = if kind == ValueKind::Vector {
+                let cmp = if matches!(kind, ValueKind::Vector | ValueKind::String) {
                     AttrCmpKind::Contain
                 } else {
                     AttrCmpKind::Equal

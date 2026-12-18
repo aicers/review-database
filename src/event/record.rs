@@ -219,7 +219,8 @@ pub(super) fn body_endpoints(body: &RawEventBody) -> Option<(IpAddr, IpAddr)> {
         | RawEventBody::SysmonError(_)
         | RawEventBody::Amsi(_)
         | RawEventBody::Etw(_)
-        | RawEventBody::Auditd(_) => None,
+        | RawEventBody::Auditd(_)
+        | RawEventBody::EndpointVerdict(_) => None,
     }
 }
 

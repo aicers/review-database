@@ -29,7 +29,7 @@ const DETECTION_MODELS: &str = "detection_models";
 const ENABLED: &str = "enabled";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 39] = [
+const ALL_MODELS: [DetectionModel; 41] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -69,6 +69,8 @@ const ALL_MODELS: [DetectionModel; 39] = [
     DetectionModel::SourceConcentratedOutlier,
     DetectionModel::ClusterNovelty,
     DetectionModel::ClusterInflowSurge,
+    DetectionModel::EndpointVerdict,
+    DetectionModel::CustomerFirstSeenBinary,
 ];
 
 /// Every event category, in number order.
@@ -186,6 +188,35 @@ const INDICATOR_KINDS: &[RawEventKind] = &[
     RawEventKind::Tls,
     RawEventKind::Ssh,
     RawEventKind::Smtp,
+];
+
+/// Network and host records that can carry threat-feed indicators.
+const THREAT_FEED_KINDS: &[RawEventKind] = &[
+    RawEventKind::Bootp,
+    RawEventKind::Conn,
+    RawEventKind::DceRpc,
+    RawEventKind::Dns,
+    RawEventKind::Dhcp,
+    RawEventKind::Kerberos,
+    RawEventKind::Http,
+    RawEventKind::Ftp,
+    RawEventKind::Nfs,
+    RawEventKind::MalformedDns,
+    RawEventKind::Mqtt,
+    RawEventKind::Ldap,
+    RawEventKind::Smb,
+    RawEventKind::Radius,
+    RawEventKind::Rdp,
+    RawEventKind::Ntlm,
+    RawEventKind::Tls,
+    RawEventKind::Ssh,
+    RawEventKind::Smtp,
+    RawEventKind::ProcessCreate,
+    RawEventKind::DriverLoad,
+    RawEventKind::ImageLoad,
+    RawEventKind::FileCreateStreamHash,
+    RawEventKind::FileDelete,
+    RawEventKind::FileDeleteDetected,
 ];
 
 /// The detection technique a model belongs to.
@@ -991,8 +1022,8 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
             const {
                 &semi_supervised(
                     KnownThreat,
-                    &[CommandAndControl, InitialAccess],
-                    INDICATOR_KINDS,
+                    &[CommandAndControl, InitialAccess, Execution],
+                    THREAT_FEED_KINDS,
                     RawEvent,
                     "Severity assigned to the matched list",
                 )
@@ -1101,6 +1132,28 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                 )
             }
         }
+        DetectionModel::EndpointVerdict => {
+            const {
+                &semi_supervised(
+                    KnownThreat,
+                    &ALL_CATEGORIES,
+                    &[RawEventKind::EndpointVerdict],
+                    RawEvent,
+                    SIGNATURE_SCORE_MEANING,
+                )
+            }
+        }
+        DetectionModel::CustomerFirstSeenBinary => {
+            const {
+                &semi_supervised(
+                    BaselineDeviation,
+                    &[Execution, Persistence],
+                    &[RawEventKind::ProcessCreate, RawEventKind::DriverLoad],
+                    RawEvent,
+                    "Fixed.",
+                )
+            }
+        }
         DetectionModel::EndpointTelemetryGap => {
             const {
                 &semi_supervised(
@@ -1158,6 +1211,8 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::SourceConcentratedOutlier => "source_concentrated_outlier",
         DetectionModel::ClusterNovelty => "cluster_novelty",
         DetectionModel::ClusterInflowSurge => "cluster_inflow_surge",
+        DetectionModel::EndpointVerdict => "endpoint_verdict",
+        DetectionModel::CustomerFirstSeenBinary => "customer_first_seen_binary",
     }
 }
 
@@ -3484,7 +3539,7 @@ rdp_brute_force.enabled = false
             ),
         ];
         assert_eq!(
-            ALL_MODELS.get(35..),
+            ALL_MODELS.get(35..39),
             Some(&rows.map(|(model, ..)| model)[..])
         );
         for (model, section, primary_subject, score_meaning) in rows {
@@ -3800,6 +3855,76 @@ rdp_brute_force.enabled = false
     ];
 
     #[test]
+    fn endpoint_verdict_and_first_seen_binary_rows_and_sections() {
+        for (number, model, section, family, categories, kinds, meaning) in [
+            (
+                39,
+                DetectionModel::EndpointVerdict,
+                "endpoint_verdict",
+                DetectionFamily::KnownThreat,
+                ALL_CATEGORIES.as_slice(),
+                &[R::EndpointVerdict][..],
+                SIGNATURE_SCORE_MEANING,
+            ),
+            (
+                40,
+                DetectionModel::CustomerFirstSeenBinary,
+                "customer_first_seen_binary",
+                DetectionFamily::BaselineDeviation,
+                &[C::Execution, C::Persistence][..],
+                &[R::ProcessCreate, R::DriverLoad][..],
+                "Fixed.",
+            ),
+        ] {
+            assert_eq!(u32::from(model), number);
+            assert_eq!(
+                ALL_MODELS.get(usize::try_from(number).unwrap()),
+                Some(&model)
+            );
+            assert_eq!(section_name(model), section);
+            assert_eq!(
+                properties(model),
+                &DetectionModelProperties {
+                    family,
+                    categories,
+                    raw_event_kinds: kinds,
+                    learning_method: LearningMethod::SemiSupervised,
+                    primary_subject: PrimarySubjectKind::RawEvent,
+                    score_meaning: meaning,
+                    requires_device_account_identification: false,
+                    operator_values: ENABLED_TRUE,
+                }
+            );
+            let completed = semi("").unwrap();
+            let document = Document::parse(&completed).unwrap();
+            assert_eq!(
+                document["detection_models"][section]["enabled"].as_bool(),
+                Some(true)
+            );
+            let disabled = format!("[detection_models.{section}]\nenabled = false\n");
+            let completed = semi(&disabled).unwrap();
+            let document = Document::parse(&completed).unwrap();
+            assert_eq!(
+                document["detection_models"][section]["enabled"].as_bool(),
+                Some(false)
+            );
+        }
+        let mut expected = NETWORK_KINDS.to_vec();
+        expected.extend([
+            R::ProcessCreate,
+            R::DriverLoad,
+            R::ImageLoad,
+            R::FileCreateStreamHash,
+            R::FileDelete,
+            R::FileDeleteDetected,
+        ]);
+        assert_eq!(
+            properties(DetectionModel::ThreatFeedMatch).raw_event_kinds,
+            expected
+        );
+    }
+
+    #[test]
     fn threat_feed_and_agentic_attack_rows() {
         let indicator_categories: &[EventCategory] = &[C::CommandAndControl, C::InitialAccess];
         let rows: [Row; 3] = [
@@ -3807,8 +3932,8 @@ rdp_brute_force.enabled = false
                 DetectionModel::ThreatFeedMatch,
                 "threat_feed_match",
                 DetectionFamily::KnownThreat,
-                indicator_categories,
-                &NETWORK_KINDS,
+                &[C::CommandAndControl, C::InitialAccess, C::Execution],
+                THREAT_FEED_KINDS,
                 PrimarySubjectKind::RawEvent,
                 "Severity assigned to the matched list",
             ),
@@ -4077,7 +4202,7 @@ rdp_brute_force.enabled = false
                 DetectionModel::ClusterInflowSurge,
             ]
         );
-        assert_eq!(semi_models().count(), 32);
+        assert_eq!(semi_models().count(), 34);
     }
 
     #[test]
@@ -4087,7 +4212,7 @@ rdp_brute_force.enabled = false
             .lines()
             .filter(|line| line.starts_with('['))
             .collect();
-        assert_eq!(headers.len(), 32);
+        assert_eq!(headers.len(), 34);
         assert!(!output.contains("label_db_match"));
         assert!(!output.contains("far_outlier"));
         let output = semi("detection_models = {}").unwrap();

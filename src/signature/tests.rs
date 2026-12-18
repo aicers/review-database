@@ -1809,6 +1809,8 @@ fn truncated_key(
 
 fn report(truncated: Vec<TruncatedCount>) -> SignatureStatusReport {
     SignatureStatusReport {
+        applied_revision: None,
+        first_seen_binary: None,
         loaded: vec![LoadedSignatureSet {
             source: ET,
             source_version: "7000".to_owned(),
@@ -1905,6 +1907,11 @@ fn a_status_report_is_stored_and_replaced_per_instance() {
     assert_eq!(store.signature_status(&other).unwrap(), None);
 
     let mut second = report(Vec::new());
+    second.applied_revision = Some(7);
+    second.first_seen_binary = Some(review_protocol::types::FirstSeenBinaryStatus {
+        records_without_sha256: 13,
+        hashes_evicted: 17,
+    });
     second.loaded.clear();
     second.home_net_fallback = false;
     store
@@ -2542,7 +2549,7 @@ fn indicator_counts_add_into_daily_sums_apart_from_rules() {
 
 #[test]
 fn daily_keys_never_collide_or_share_a_list_prefix() {
-    use IndicatorKind::{Domain, IpNetwork, Ja3, Url, UserAgent};
+    use IndicatorKind::{Domain, IpNetwork, Ja3, Sha256, Url, UserAgent};
 
     let day = date(2026, 3, 14);
     let model = DetectionModel::ThreatFeedMatch;
@@ -2556,6 +2563,7 @@ fn daily_keys_never_collide_or_share_a_list_prefix() {
         indicator_key("a", IpNetwork, "10.0.0.0/8"),
         indicator_key("a", Url, "10.0.0.0/8"),
         indicator_key("a", Ja3, "10.0.0.0/8"),
+        indicator_key("a", Sha256, "10.0.0.0/8"),
         indicator_key("a", UserAgent, "10.0.0.0/8"),
         indicator_key("a", Domain, "10.0.0.0/8"),
         // A list id whose bytes look like a kind tag and a value.
@@ -2610,11 +2618,12 @@ fn daily_keys_never_collide_or_share_a_list_prefix() {
     }
 
     // Each kind has its own tag.
-    let tags: BTreeSet<u8> = [IpNetwork, Domain, Url, Ja3, UserAgent]
+    let tags: BTreeSet<u8> = [IpNetwork, Domain, Url, Ja3, UserAgent, Sha256]
         .into_iter()
         .map(indicator_kind_tag)
         .collect();
-    assert_eq!(tags.len(), 5);
+    assert_eq!(tags.len(), 6);
+    assert_eq!(indicator_kind_tag(Sha256), 5);
 }
 
 #[test]
@@ -2632,6 +2641,7 @@ fn indicator_sums_of_the_same_text_stay_apart_across_reports() {
         indicator_key("ab", IndicatorKind::Domain, "c"),
         indicator_key("a", IndicatorKind::Domain, "evil.example"),
         indicator_key("a", IndicatorKind::UserAgent, "evil.example"),
+        indicator_key("a", IndicatorKind::Sha256, "evil.example"),
     ];
     for round in 0..2 {
         let counts = keys

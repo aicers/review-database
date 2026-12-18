@@ -8,7 +8,10 @@ use std::{
     },
 };
 
-use review_protocol::types::DetectionEvent;
+use review_protocol::types::{
+    CustomerFirstSeenBinaryDetail, Detail, DetectionEvent, DetectionModel, EndpointVerdictDetail,
+    EndpointVerdictRuleDetail, RawEventBody, SignatureSource, Target,
+};
 use uuid::Uuid;
 
 use super::{EndpointDetectionEventError, HookPoint, Method};
@@ -33,8 +36,14 @@ const B: &str = "10.0.0.2";
 /// A read size and scan cap no test reaches.
 const NO_CAP: usize = 1_000;
 
-/// Both kinds of event about an endpoint.
-const EVENTS: [fn(&str) -> DetectionEvent; 2] = [event, host_event];
+/// Subject and raw-record events about an endpoint.
+const EVENTS: [fn(&str) -> DetectionEvent; 5] = [
+    event,
+    host_event,
+    verdict_event,
+    first_process_event,
+    first_driver_event,
+];
 
 /// The two stores of an endpoint detection event.
 #[derive(Clone, Copy, Debug)]
@@ -191,6 +200,81 @@ fn host_event(addr: &str) -> DetectionEvent {
     event
 }
 
+fn verdict_event(_: &str) -> DetectionEvent {
+    let mut event = crate::event::fixture::raw_event_event(
+        crate::event::fixture::time(),
+        &endpoint_sensor(),
+        RawEventBody::EndpointVerdict(crate::event::fixture::endpoint_verdict_body()),
+    );
+    event.detection_model = DetectionModel::EndpointVerdict;
+    let body = crate::event::fixture::endpoint_verdict_body();
+    let rule = body.rule.unwrap();
+    event.detail = Detail::EndpointVerdict(EndpointVerdictDetail {
+        rule: EndpointVerdictRuleDetail {
+            source: SignatureSource::SigmaHq,
+            rule_id: rule.source_rule_id,
+            source_version: rule.source_version,
+            title: rule.title,
+            severity: rule.severity,
+            author: rule.author,
+            license: rule.license,
+            techniques: rule.techniques,
+            tactics: rule.tactics,
+        },
+        pack_version: body.pack_version,
+        matched_kind: body.matched_kind.unwrap(),
+        matched_fields: body.matched_fields,
+        reason: body.reason,
+        action: body.action.unwrap(),
+        process_guid: body.process_guid,
+        parent_process_guid: body.parent_process_guid,
+        image: body.image,
+        target_filename: body.target_filename,
+        sha256: body.sha256,
+        event_record_id: body.event_record_id,
+    });
+    event
+}
+fn first_process_event(_: &str) -> DetectionEvent {
+    let mut event = crate::event::fixture::raw_event_event(
+        crate::event::fixture::time(),
+        &endpoint_sensor(),
+        RawEventBody::ProcessCreate(crate::event::fixture::process_create_body(Some(1))),
+    );
+    event.detection_model = DetectionModel::CustomerFirstSeenBinary;
+    event.detail = Detail::CustomerFirstSeenBinary(CustomerFirstSeenBinaryDetail {
+        sha256: "a".repeat(64),
+        kind: event.raw_event_kind,
+        image: "binary".into(),
+        first_seen: 1,
+        endpoints_seen: vec![ENDPOINT_ID],
+        endpoints_seen_overflow: false,
+        signed: None,
+        signature: None,
+        truncated: 0,
+    });
+    event
+}
+fn first_driver_event(_: &str) -> DetectionEvent {
+    let mut event = crate::event::fixture::raw_event_event(
+        crate::event::fixture::time(),
+        &endpoint_sensor(),
+        RawEventBody::DriverLoad(crate::event::fixture::driver_load_body()),
+    );
+    event.detection_model = DetectionModel::CustomerFirstSeenBinary;
+    event.detail = Detail::CustomerFirstSeenBinary(CustomerFirstSeenBinaryDetail {
+        sha256: "a".repeat(64),
+        kind: event.raw_event_kind,
+        image: "binary".into(),
+        first_seen: 1,
+        endpoints_seen: vec![ENDPOINT_ID],
+        endpoints_seen_overflow: false,
+        signed: None,
+        signature: None,
+        truncated: 0,
+    });
+    event
+}
 /// A store with a node of [`CUSTOMER`] and the endpoint of [`CUSTOMER`],
 /// with the node's ID.
 struct Fixture {
@@ -444,7 +528,11 @@ fn stores_what_put_stores() {
         assert_eq!(record.1.stamp(), &stamp);
         assert_eq!(
             record.1.country_codes().collect::<Vec<_>>(),
-            [(ip(A), *b"KR")]
+            if matches!(event.target, Target::RawEvent { .. }) {
+                Vec::new()
+            } else {
+                vec![(ip(A), *b"KR")]
+            }
         );
     }
 }

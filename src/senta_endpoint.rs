@@ -3,9 +3,10 @@
 //! endpoint, which check the endpoint, the engine's customer and the
 //! customer's data deletion job in the same transaction.
 //!
-//! An event about an endpoint is either an `Endpoint` subject event or a
-//! `Host` subject event whose `sensor` is a registered endpoint id. In both
-//! cases, `endpoint_id` is the endpoint whose id is the event's `sensor`.
+//! An event about an endpoint is an `Endpoint` subject event or a
+//! `Host` subject event or a `Target::RawEvent` event whose `sensor` is a
+//! registered endpoint id. In all cases, `endpoint_id` is the endpoint
+//! whose id is the event's `sensor`.
 //!
 //! # Transactions
 //!
@@ -939,9 +940,10 @@ impl Store {
     /// Stores a detection event about an endpoint, as [`EventDb::put`] stores
     /// it, and returns the record's key.
     ///
-    /// An event about an endpoint is either an `Endpoint` subject event or a
-    /// `Host` subject event whose `sensor` is a registered endpoint id. In both
-    /// cases, `endpoint_id` is the endpoint whose id, in `Display` form, is the
+    /// An event about an endpoint is an `Endpoint` subject event or a
+    /// `Host` subject event or a `Target::RawEvent` event whose `sensor` is a
+    /// registered endpoint id. In all cases, `endpoint_id` is the
+    /// endpoint whose id, in `Display` form, is the
     /// event's `sensor`. The event is stored only if the endpoint has
     /// a row, whatever its standing; its customer is the current customer of
     /// the engine's node, which is the customer of the applied profile of
@@ -1006,9 +1008,10 @@ impl Store {
     /// Stores a detection event about an endpoint unless the same event is
     /// already stored, as [`EventDb::put_unless_stored`] stores it.
     ///
-    /// An event about an endpoint is either an `Endpoint` subject event or a
-    /// `Host` subject event whose `sensor` is a registered endpoint id. In both
-    /// cases, `endpoint_id` is the endpoint whose id, in `Display` form, is the
+    /// An event about an endpoint is an `Endpoint` subject event or a
+    /// `Host` subject event or a `Target::RawEvent` event whose `sensor` is a
+    /// registered endpoint id. In all cases, `endpoint_id` is the
+    /// endpoint whose id, in `Display` form, is the
     /// event's `sensor`.
     ///
     /// The event is stored, or refused, as
