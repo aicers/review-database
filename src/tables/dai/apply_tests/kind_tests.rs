@@ -224,6 +224,21 @@ fn dns_names_map_each_source() {
     ] {
         assert!(names.contains(&(name.to_string(), source)), "{names:?}");
     }
+    let sources: Vec<_> = f
+        .rows(super::super::super::DAI_DEVICE_CHANGES)
+        .iter()
+        .flat_map(|(_, value)| {
+            let entry: ChangeEntry = super::super::super::deserialize(value).unwrap();
+            entry
+                .fields
+                .into_iter()
+                .filter(|field| field.path == "names")
+        })
+        .map(|field| serde_json::from_str::<serde_json::Value>(&field.after).unwrap())
+        .collect();
+    for source in ["dns_query", "dns_canonical", "dns_ptr"] {
+        assert!(sources.iter().any(|value| value["source"] == source));
+    }
 }
 
 #[test]
@@ -499,6 +514,143 @@ fn fingerprints_without_a_default_site_are_not_applied() {
     f.observed(D, &observed_bodies("10.0.0.1")[0], m(1), m(1));
     assert_eq!(f.counter(OTHER, DaiCounterKind::NotApplied), before + 1);
     assert_eq!(f.rows(super::super::super::DAI_DHCP_FINGERPRINTS), []);
+}
+
+#[test]
+fn observed_detail_orders_each_list_by_latest_sighting() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(m(0), "10.0.0.1", 9));
+    let device = f.owner(9);
+    let before = f.device(device);
+    let changes = f.rows(super::super::super::DAI_DEVICE_CHANGES);
+    let mut fingerprint = observed_bodies("10.0.0.1")[0].clone();
+    f.observed(A, &fingerprint, m(1), m(1));
+    if let DaiObservationBody::DhcpFingerprint { param_req_list, .. } = &mut fingerprint {
+        param_req_list.push(6);
+    }
+    f.observed(A, &fingerprint, m(3), m(3));
+    assert_eq!(f.device(device), before);
+    assert_eq!(f.rows(super::super::super::DAI_DEVICE_CHANGES), changes);
+
+    let mut syn = observed_bodies("10.0.0.1")[3].clone();
+    if let DaiObservationBody::SynFingerprint { mac, .. } = &mut syn {
+        *mac = None;
+    }
+    f.observed(A, &syn, m(1), m(1));
+    if let DaiObservationBody::SynFingerprint { window, .. } = &mut syn {
+        *window = 2048;
+    }
+    f.observed(A, &syn, m(3), m(3));
+    let detail = f.store.dai_device(CUSTOMER, device, m(4)).unwrap().unwrap();
+    assert_eq!(
+        detail
+            .dhcp_fingerprints
+            .iter()
+            .map(|r| r.last_seen)
+            .collect::<Vec<_>>(),
+        [m(3), m(1)]
+    );
+    assert_eq!(
+        detail
+            .observed_attributes
+            .iter()
+            .map(|r| r.last_seen)
+            .collect::<Vec<_>>(),
+        [m(3), m(1)]
+    );
+    assert_eq!(f.device(device), before);
+    assert_eq!(f.rows(super::super::super::DAI_DEVICE_CHANGES), changes);
+}
+
+#[test]
+fn observed_attributes_need_the_whole_sighting_covered_and_widen_repeats() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(m(1), "10.0.0.1", 9));
+    let device = f.owner(9);
+    let mut bodies = observed_bodies("10.0.0.1");
+    if let DaiObservationBody::MdnsAdvert { host, services, .. } = &mut bodies[2] {
+        host.clear();
+        services.push("_ipp._tcp".to_string());
+    }
+    let before = f.device(device);
+    let changes = f.rows(super::super::super::DAI_DEVICE_CHANGES);
+    let bindings = f.bindings();
+    for i in [2, 3, 5] {
+        // The last sighting is covered, but the first predates the binding.
+        f.observed(A, &bodies[i], m(0), m(2));
+    }
+    assert_eq!(f.count(super::super::super::DAI_DEVICE_ATTRIBUTES), 0);
+    assert_eq!(f.device(device), before);
+    for i in [2, 3, 5] {
+        f.observed(A, &bodies[i], m(3), m(4));
+        f.observed(A, &bodies[i], m(2), m(3));
+    }
+    let detail = f.store.dai_device(CUSTOMER, device, m(5)).unwrap().unwrap();
+    assert_eq!(detail.observed_attributes.len(), 3);
+    for attribute in detail.observed_attributes {
+        assert_eq!((attribute.first_seen, attribute.last_seen), (m(2), m(4)));
+    }
+    assert_eq!(f.device(device).version, before.version);
+    assert_eq!(f.rows(super::super::super::DAI_DEVICE_CHANGES), changes);
+    assert_eq!(f.bindings(), bindings);
+}
+
+#[test]
+fn disabling_kinds_keeps_pending_and_stored_observed_rows() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(m(0), "10.0.0.1", 9));
+    let kinds = [Kind::DhcpFingerprint, Kind::SynFingerprint];
+    f.update_settings(|settings| {
+        for kind in kinds {
+            if !settings.observation_kinds.contains(&kind) {
+                settings.observation_kinds.push(kind);
+            }
+        }
+    });
+    let bodies = observed_bodies("10.0.0.1");
+    for i in [0, 3] {
+        f.enqueue(A, &bodies[i], m(1), m(2));
+    }
+    f.update_settings(|settings| settings.observation_kinds.retain(|k| !kinds.contains(k)));
+    f.apply_all();
+    for family in [
+        super::super::super::DAI_DHCP_FINGERPRINTS,
+        super::super::super::DAI_DEVICE_ATTRIBUTES,
+    ] {
+        assert_eq!(f.count(family), 1);
+    }
+}
+
+#[test]
+fn split_uses_the_last_sighting_after_the_address_changes_owner() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    let body = observed_bodies("10.0.0.1")[5].clone();
+    f.applied(A, &Lease::ack(m(0), "10.0.0.1", 9));
+    let one = f.owner(9);
+    f.observed(A, &body, m(1), m(2));
+    f.applied(A, &Lease::ack(m(3), "10.0.0.1", 8));
+    let two = f.owner(8);
+    f.observed(A, &body, m(4), m(5));
+    f.store.merge_dai_devices(CUSTOMER, one, &[two]).unwrap();
+    let new = f
+        .store
+        .split_dai_device(CUSTOMER, one, &[DaiIdentifier::from(&mac_id(8))])
+        .unwrap();
+    let original = f.store.dai_device(CUSTOMER, one, m(6)).unwrap().unwrap();
+    let split = f.store.dai_device(CUSTOMER, new, m(6)).unwrap().unwrap();
+    assert_eq!(original.observed_attributes, []);
+    assert_eq!(split.observed_attributes.len(), 1);
+    assert_eq!(
+        (
+            split.observed_attributes[0].first_seen,
+            split.observed_attributes[0].last_seen
+        ),
+        (m(1), m(5))
+    );
 }
 
 #[test]
