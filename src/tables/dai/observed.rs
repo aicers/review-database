@@ -1,0 +1,146 @@
+//! Observed bodies, independent of binding evidence and device change history.
+
+use std::net::IpAddr;
+
+use anyhow::Result;
+use review_protocol::types::{DaiObservationBody, DaiObservationKind};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{
+    Dai, KeyWriter, Txn, device::device_prefix, hash::identifier_hash, observation::body_kind,
+};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(super) struct ObservedRow {
+    pub body: DaiObservationBody,
+    pub first_seen: i64,
+    pub last_seen: i64,
+}
+
+impl ObservedRow {
+    pub(super) fn widen(&mut self, other: &Self) {
+        self.first_seen = self.first_seen.min(other.first_seen);
+        self.last_seen = self.last_seen.max(other.last_seen);
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(super) struct AttributeRow {
+    pub observed: ObservedRow,
+    pub site: String,
+    pub ip: IpAddr,
+}
+
+impl AttributeRow {
+    pub(super) fn widen(&mut self, other: &Self) {
+        if other.observed.last_seen > self.observed.last_seen {
+            self.site.clone_from(&other.site);
+            self.ip = other.ip;
+        }
+        self.observed.widen(&other.observed);
+    }
+}
+
+pub(super) fn mac_text(mac: [u8; 6]) -> String {
+    mac.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+pub(super) fn fingerprint_prefix(customer: u32, mac: &str) -> Vec<u8> {
+    KeyWriter::default().u32(customer).str(mac).finish()
+}
+
+pub(super) fn attribute_key(
+    customer: u32,
+    device: Uuid,
+    body: &DaiObservationBody,
+) -> Result<Vec<u8>> {
+    Ok(KeyWriter::default()
+        .u32(customer)
+        .uuid(device)
+        .dai_kind(body_kind(body))
+        .hash(&identifier_hash(body)?)
+        .finish())
+}
+
+impl Dai<'_> {
+    pub(super) fn write_fingerprint(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        mac: [u8; 6],
+        row: &ObservedRow,
+    ) -> Result<()> {
+        let mut key = fingerprint_prefix(customer, &mac_text(mac));
+        key.extend_from_slice(&identifier_hash(&row.body)?);
+        let mut merged = Self::get_row::<ObservedRow>(txn, &self.fingerprints, &key)?
+            .unwrap_or_else(|| row.clone());
+        merged.widen(row);
+        Self::put_row(txn, &self.fingerprints, &key, &merged)
+    }
+
+    pub(super) fn write_attribute(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        device: Uuid,
+        row: &AttributeRow,
+    ) -> Result<()> {
+        // Serializes insertions with operator merge and split scans.
+        self.lock_device(txn, customer, device)?;
+        let key = attribute_key(customer, device, &row.observed.body)?;
+        let mut merged = Self::get_row::<AttributeRow>(txn, &self.attributes, &key)?
+            .unwrap_or_else(|| row.clone());
+        merged.widen(row);
+        Self::put_row(txn, &self.attributes, &key, &merged)
+    }
+
+    pub(super) fn merge_attributes(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        from: Uuid,
+        to: Uuid,
+    ) -> Result<()> {
+        for (key, _) in Self::scan(&self.attributes, txn, &device_prefix(customer, from))? {
+            if let Some(row) = Self::get_row::<AttributeRow>(txn, &self.attributes, &key)? {
+                self.write_attribute(txn, customer, to, &row)?;
+                Self::delete_row(txn, &self.attributes, &key)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A DHCP fingerprint observed for a MAC identifier held by a device.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiDhcpFingerprint {
+    /// The MAC identifier, in colon-separated lowercase hexadecimal.
+    pub mac: String,
+    /// The observed DHCP fingerprint body.
+    pub body: DaiObservationBody,
+    /// The first sighting, in nanoseconds since the UNIX epoch.
+    pub first_seen: i64,
+    /// The last sighting, in nanoseconds since the UNIX epoch.
+    pub last_seen: i64,
+}
+
+/// An observed device attribute attached through a covering address binding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiObservedAttribute {
+    /// The observation kind.
+    pub kind: DaiObservationKind,
+    /// The body as received; no type, OS or product is inferred.
+    pub body: DaiObservationBody,
+    /// The site token of the attachment address.
+    pub site: String,
+    /// The IP address through which the attribute was attached.
+    pub ip: IpAddr,
+    /// The first sighting, in nanoseconds since the UNIX epoch.
+    pub first_seen: i64,
+    /// The last sighting, in nanoseconds since the UNIX epoch.
+    pub last_seen: i64,
+}

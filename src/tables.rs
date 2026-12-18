@@ -90,16 +90,17 @@ pub use self::dai::{
     DaiChangeKind, DaiChangeOp, DaiChangeSource, DaiCollectionStatus, DaiComparedValue,
     DaiConfigError, DaiCurrentIp, DaiCursorLag, DaiDailyCount, DaiDecidingBinding, DaiDeviceAlias,
     DaiDeviceBinding, DaiDeviceChange, DaiDeviceDetail, DaiDeviceError, DaiDeviceFilter,
-    DaiDeviceIdentifier, DaiDeviceListRow, DaiDeviceName, DaiDevicesByIdError, DaiEvidenceRef,
-    DaiEvidenceSource, DaiExplanation, DaiFieldChange, DaiGapCause, DaiIdentifier,
+    DaiDeviceIdentifier, DaiDeviceListRow, DaiDeviceName, DaiDevicesByIdError, DaiDhcpFingerprint,
+    DaiEvidenceRef, DaiEvidenceSource, DaiExplanation, DaiFieldChange, DaiGapCause, DaiIdentifier,
     DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome, DaiImportRow, DaiImportRowError,
     DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter, DaiIpDeviceRow, DaiKindReceipt,
-    DaiNameSource, DaiNetworks, DaiObservationKindSetting, DaiOrigin, DaiPage, DaiPageDirection,
-    DaiPageRequest, DaiPendingHead, DaiRangeCandidate, DaiRangeError, DaiRelaySite, DaiRelaySites,
-    DaiResolveAnswer, DaiResolveError, DaiResolveItem, DaiResolveItemError, DaiResolveWhen,
-    DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiSensorCollection,
-    DaiService, DaiSettings, DaiSettingsUpdate, DaiSite, DaiSiteActiveQuery, DaiSiteCollection,
-    DaiSoftware, DaiStoreOutcome, DaiSubjectKind, DaiTimeRange, DaiVerdict, dai_network_digest,
+    DaiNameSource, DaiNetworks, DaiObservationKindSetting, DaiObservedAttribute, DaiOrigin,
+    DaiPage, DaiPageDirection, DaiPageRequest, DaiPendingHead, DaiRangeCandidate, DaiRangeError,
+    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveError, DaiResolveItem,
+    DaiResolveItemError, DaiResolveWhen, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult,
+    DaiSearchTarget, DaiSensorCollection, DaiService, DaiSettings, DaiSettingsUpdate, DaiSite,
+    DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware, DaiStoreOutcome, DaiSubjectKind,
+    DaiTimeRange, DaiVerdict, dai_network_digest,
 };
 pub(crate) use self::engine_instance::{
     DetectorIdMarks, EngineExclusionCounts, EngineInstances, Row as EngineInstanceRow,
@@ -302,6 +303,10 @@ pub(super) const DAI_FIXED_IPS: &str = "dai fixed ips";
 pub(super) const DAI_CONFLICTS: &str = "dai conflicts";
 /// The services of each device.
 pub(super) const DAI_SERVICES: &str = "dai services";
+/// DHCP fingerprint bodies keyed by customer and MAC.
+pub(super) const DAI_DHCP_FINGERPRINTS: &str = "dai dhcp fingerprints";
+/// Observed attribute bodies attached to each device.
+pub(super) const DAI_DEVICE_ATTRIBUTES: &str = "dai device attributes";
 /// The software strings of each device.
 pub(super) const DAI_SOFTWARE_STRINGS: &str = "dai software strings";
 /// The change history of each device.
@@ -460,7 +465,7 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 134] = [
+pub(crate) const MAP_NAMES: [&str; 136] = [
     AGENTS,
     BATCH_INFO,
     CATEGORY,
@@ -565,6 +570,8 @@ pub(crate) const MAP_NAMES: [&str; 134] = [
     DAI_CONFLICTS,
     DAI_SERVICES,
     DAI_SOFTWARE_STRINGS,
+    DAI_DHCP_FINGERPRINTS,
+    DAI_DEVICE_ATTRIBUTES,
     DAI_DEVICE_CHANGES,
     ENGINE_EXCLUSION_COUNTS,
     DETECTION_EVENT_ARRIVAL,

@@ -386,7 +386,11 @@ impl<'e> Env<'e> {
             DaiObservationBody::DhcpServer { .. }
             | DaiObservationBody::Service { .. }
             | DaiObservationBody::SoftwareString { .. }
-            | DaiObservationBody::DnsName { .. } => {
+            | DaiObservationBody::DnsName { .. }
+            | DaiObservationBody::MdnsAdvert { .. }
+            | DaiObservationBody::SynFingerprint { .. }
+            | DaiObservationBody::NbnsLlmnrName { .. }
+            | DaiObservationBody::SsdpAdvert { .. } => {
                 self.apply_attribute(addresses, &mut edits, &site, row)?;
             }
             DaiObservationBody::ArpPair { ip, .. }
@@ -410,12 +414,19 @@ impl<'e> Env<'e> {
                 prefix_len: Some(_),
                 ..
             }
-            | DaiObservationBody::DhcpFingerprint { .. }
-            | DaiObservationBody::AccountString { .. }
-            | DaiObservationBody::MdnsAdvert { .. }
-            | DaiObservationBody::SynFingerprint { .. }
-            | DaiObservationBody::NbnsLlmnrName { .. }
-            | DaiObservationBody::SsdpAdvert { .. } => {}
+            | DaiObservationBody::AccountString { .. } => {}
+            DaiObservationBody::DhcpFingerprint { mac, .. } => {
+                self.dai.write_fingerprint(
+                    self.txn,
+                    self.customer,
+                    *mac,
+                    &super::observed::ObservedRow {
+                        body: row.body.clone(),
+                        first_seen: first,
+                        last_seen: last,
+                    },
+                )?;
+            }
         }
         edits.flush(
             self.dai,
@@ -426,8 +437,7 @@ impl<'e> Env<'e> {
         )
     }
 
-    /// Applies an O3, O7, O8 or O22 at `site` through the binding covering
-    /// it.
+    /// Applies an address-bound attribute or name through its covering binding.
     fn apply_attribute(
         &self,
         addresses: &mut Addresses,
@@ -477,18 +487,104 @@ impl<'e> Env<'e> {
                     self.widen_times(device, &key, first, last)?;
                 }
             }
-            DaiObservationBody::DnsName { name, ip, .. } => {
-                let address = self.address(addresses, site, *ip)?;
-                if let Some(device) = covering_device(address, first, last)
-                    && let Some(edit) = edits.get(self.dai, self.txn, self.customer, device)?
-                {
-                    edit.touch(first, last);
-                    if !name.is_empty() {
-                        edit.add_name(name, NameSource::Dns, last);
-                    }
-                }
+            DaiObservationBody::DnsName { ip, .. }
+            | DaiObservationBody::MdnsAdvert { ip, .. }
+            | DaiObservationBody::SynFingerprint { ip, .. }
+            | DaiObservationBody::NbnsLlmnrName { ip, .. }
+            | DaiObservationBody::SsdpAdvert { ip, .. } => {
+                self.apply_observed(addresses, edits, site, *ip, row)?;
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn apply_observed(
+        &self,
+        addresses: &mut Addresses,
+        edits: &mut DeviceEdits,
+        site: &str,
+        ip: IpAddr,
+        row: &SeenRow,
+    ) -> Result<()> {
+        use review_protocol::types::{DaiDnsNameSource, DaiLocalNameSource};
+
+        use super::observed::{AttributeRow, ObservedRow, mac_text};
+        let (first, last) = (row.first_seen, row.last_seen);
+        let address = self.address(addresses, site, ip)?;
+        let Some(device) = covering_device(address, first, last) else {
+            return Ok(());
+        };
+        let mut attribute = false;
+        let mut touch = true;
+        let name = match &row.body {
+            DaiObservationBody::DnsName { name, source, .. } => Some((
+                name,
+                match source {
+                    DaiDnsNameSource::Query => NameSource::DnsQuery,
+                    DaiDnsNameSource::Canonical => NameSource::DnsCanonical,
+                    DaiDnsNameSource::Ptr => NameSource::DnsPtr,
+                },
+            )),
+            DaiObservationBody::MdnsAdvert {
+                host,
+                services,
+                txt,
+                ..
+            } => {
+                attribute = !services.is_empty() || !txt.is_empty();
+                Some((host, NameSource::Mdns))
+            }
+            DaiObservationBody::NbnsLlmnrName { name, source, .. } => Some((
+                name,
+                match source {
+                    DaiLocalNameSource::Nbns => NameSource::Nbns,
+                    DaiLocalNameSource::Llmnr => NameSource::Llmnr,
+                },
+            )),
+            DaiObservationBody::SynFingerprint { mac, .. } => {
+                attribute = true;
+                touch = false;
+                if let Some(mac) = mac
+                    && let Some(edit) = edits.get(self.dai, self.txn, self.customer, device)?
+                {
+                    touch = edit
+                        .row
+                        .identifiers
+                        .contains(&Identifier::mac(&mac_text(*mac)));
+                }
+                None
+            }
+            DaiObservationBody::SsdpAdvert { .. } => {
+                attribute = true;
+                None
+            }
+            _ => None,
+        };
+        if touch {
+            self.touch(edits, device, first, last)?;
+        }
+        if let Some((name, source)) = name
+            && !name.is_empty()
+            && let Some(edit) = edits.get(self.dai, self.txn, self.customer, device)?
+        {
+            edit.add_name(name, source, last);
+        }
+        if attribute {
+            self.dai.write_attribute(
+                self.txn,
+                self.customer,
+                device,
+                &AttributeRow {
+                    observed: ObservedRow {
+                        body: row.body.clone(),
+                        first_seen: first,
+                        last_seen: last,
+                    },
+                    site: site.to_string(),
+                    ip,
+                },
+            )?;
         }
         Ok(())
     }

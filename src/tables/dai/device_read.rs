@@ -102,8 +102,18 @@ impl From<Origin> for DaiOrigin {
 /// The source of a name of a device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DaiNameSource {
-    /// A DNS name resolved to the device's address.
-    Dns,
+    /// A DNS query name.
+    DnsQuery,
+    /// A DNS canonical name.
+    DnsCanonical,
+    /// A DNS reverse lookup name.
+    DnsPtr,
+    /// An NBNS name.
+    Nbns,
+    /// An LLMNR name.
+    Llmnr,
+    /// An mDNS host name.
+    Mdns,
     /// A DHCP hostname.
     Dhcp,
     /// A name an operator set.
@@ -113,7 +123,12 @@ pub enum DaiNameSource {
 impl From<NameSource> for DaiNameSource {
     fn from(source: NameSource) -> Self {
         match source {
-            NameSource::Dns => Self::Dns,
+            NameSource::DnsQuery => Self::DnsQuery,
+            NameSource::DnsCanonical => Self::DnsCanonical,
+            NameSource::DnsPtr => Self::DnsPtr,
+            NameSource::Nbns => Self::Nbns,
+            NameSource::Llmnr => Self::Llmnr,
+            NameSource::Mdns => Self::Mdns,
             NameSource::Dhcp => Self::Dhcp,
             NameSource::Operator => Self::Operator,
         }
@@ -479,6 +494,10 @@ pub struct DaiDeviceDetail {
     /// Ordered by port and protocol.
     pub services: Vec<DaiService>,
     pub software: Vec<DaiSoftware>,
+    /// DHCP fingerprints of every held MAC, newest last sighting first.
+    pub dhcp_fingerprints: Vec<super::DaiDhcpFingerprint>,
+    /// Observed attributes, by kind number then newest last sighting first.
+    pub observed_attributes: Vec<super::DaiObservedAttribute>,
     /// In version order.
     pub changes: Vec<DaiDeviceChange>,
     /// The old ids aliased to it, ordered by time and then id.
@@ -923,6 +942,8 @@ impl Dai<'_> {
 
         let prefix = device_prefix(customer, current);
         let (services, software) = self.device_services(&snapshot, &prefix, now)?;
+        let (dhcp_fingerprints, observed_attributes) =
+            self.device_observed(&snapshot, customer, &prefix, &row.identifiers)?;
         let (changes, aliases) = self.device_history(&snapshot, customer, current, &prefix)?;
 
         Ok(Some(DaiDeviceDetail {
@@ -953,9 +974,59 @@ impl Dai<'_> {
             ip_history,
             services,
             software,
+            dhcp_fingerprints,
+            observed_attributes,
             changes,
             aliases,
         }))
+    }
+
+    /// Reads both observed-body lists from the same device-detail snapshot.
+    fn device_observed(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        prefix: &[u8],
+        identifiers: &[Identifier],
+    ) -> Result<(
+        Vec<super::DaiDhcpFingerprint>,
+        Vec<super::DaiObservedAttribute>,
+    )> {
+        let mut dhcp_fingerprints = Vec::new();
+        for id in identifiers
+            .iter()
+            .filter(|id| id.kind == IdentifierKind::Mac)
+        {
+            for (_, value) in Self::scan(
+                &self.fingerprints,
+                snapshot,
+                &super::observed::fingerprint_prefix(customer, &id.value),
+            )? {
+                let stored: super::observed::ObservedRow = super::super::deserialize(&value)?;
+                dhcp_fingerprints.push(super::DaiDhcpFingerprint {
+                    mac: id.value.clone(),
+                    body: stored.body,
+                    first_seen: stored.first_seen,
+                    last_seen: stored.last_seen,
+                });
+            }
+        }
+        dhcp_fingerprints.sort_unstable_by_key(|r| std::cmp::Reverse(r.last_seen));
+        let mut observed_attributes = Vec::new();
+        for (_, value) in Self::scan(&self.attributes, snapshot, prefix)? {
+            let stored: super::observed::AttributeRow = super::super::deserialize(&value)?;
+            observed_attributes.push(super::DaiObservedAttribute {
+                kind: super::observation::body_kind(&stored.observed.body),
+                body: stored.observed.body,
+                site: stored.site,
+                ip: stored.ip,
+                first_seen: stored.observed.first_seen,
+                last_seen: stored.observed.last_seen,
+            });
+        }
+        observed_attributes
+            .sort_unstable_by_key(|r| (super::kind_number(r.kind), std::cmp::Reverse(r.last_seen)));
+        Ok((dhcp_fingerprints, observed_attributes))
     }
 
     /// Returns the services and software strings of the device whose rows

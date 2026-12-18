@@ -411,7 +411,8 @@ impl Store {
     /// address at a time, in transactions that read the address's IP state
     /// for update before its bindings and evidence and write it, so a writer
     /// of the address racing the deletion conflicts; its fixed IPs,
-    /// conflicts, services, software strings and device changes; then the
+    /// conflicts, services, software strings, DHCP fingerprints, observed
+    /// attributes and device changes; then the
     /// customer's active query settings, site settings, IP state, answers and
     /// daily counts; then its settings, sites, relay site table and site
     /// policy guard.
@@ -612,12 +613,13 @@ impl Store {
     ///    180 days, which a recomputation may still replay; the device
     ///    aliases (by the time they became one); the device changes (by
     ///    time); the conflicts (by last time); the services and software
-    ///    strings (by last seen); the IP states (by the time of their order
+    ///    strings, DHCP fingerprints and observed attributes (by last seen);
+    ///    the IP states (by the time of their order
     ///    key); and the earlier owners of an identifier (by the time the
     ///    identifier left them), except one whose device still has a stored
     ///    binding with that identifier as its evidence identifier;
-    /// 4. removes the names of source DHCP or DNS last seen more than 180
-    ///    days ago, with one change entry of source expiry per device; a name
+    /// 4. removes the names of every source except operator last seen more
+    ///    than 180 days ago, with one change entry of source expiry per device; a name
     ///    an operator set never expires.
     ///
     /// Devices, identifiers (including the ownership history of a MAC an
@@ -702,12 +704,39 @@ impl Store {
     ///   strong evidence time, O3 sets the DHCP server flag, O7 widens a
     ///   service, O8 a software string and O22 adds a DNS name. None of them
     ///   creates a device or a binding. O20, O27 and O31 are not binding
-    ///   evidence and change no device or binding; O2, O6, O19, O21, O28 and
-    ///   O29, an O27 without a `framed_ip` and an O31 of a delegated prefix
-    ///   do nothing when applied. O22's `source`, and the `server_ip` of O4
-    ///   and O5, are stored but not read: every DNS name has the source DNS.
+    ///   evidence and change no device or binding. O6, an O27 without a
+    ///   `framed_ip` and an O31 of a delegated prefix do nothing when applied.
+    /// - **Observed bodies.** O2 stores a DHCP fingerprint by customer, MAC
+    ///   and body identifier hash, even without a device holding that MAC.
+    ///   It touches no device or binding. O19 with services or TXT, every
+    ///   O21 and every O29 store attributes on the device of the binding
+    ///   covering the whole sighting at the sensor's site and body IP.
+    ///   Without a covering binding they attach nothing. Repeated bodies
+    ///   widen first and last seen; attributes keep the attachment site and
+    ///   IP of the latest sighting. O19 and O29 touch the covered device.
+    ///   O21 touches it only if its optional MAC matches a held MAC identifier,
+    ///   like an unverified O4. It leaves binding last strong, inactivity and
+    ///   end unchanged. These kinds create no device or binding and write no
+    ///   evidence. Attribute and fingerprint writes add no version or change.
+    ///   No device type, OS or product is inferred. A customer without a
+    ///   default site applies none of these and counts them as not applied.
+    /// - **Names.** O22 maps Query, Canonical and Ptr to `dns_query`,
+    ///   `dns_canonical` and `dns_ptr`. O19 host adds mdns; O28 name adds nbns
+    ///   or llmnr by source. They touch only the device of the covering
+    ///   binding, store names as received and ignore empty names. O28 unit ID
+    ///   is neither stored on a device nor used to find, create or link one.
+    ///   Sources rank lowest first: `dns_query`, `dns_canonical`, `dns_ptr`, nbns,
+    ///   llmnr, mdns, dhcp, operator. The newest name of the highest source
+    ///   represents the device; change entries use these source spellings.
+    ///   The server IP of O4 and O5 is stored but not read.
     /// - **History.** Each substantive device change increments its version
     ///   and writes one change entry.
+    ///
+    /// Applying reads no per-kind enablement: receipt drops disabled kinds
+    /// when a send finishes. Turning one off leaves already queued rows
+    /// applicable and stored attributes and fingerprints until retention.
+    /// New tables receive only newly applied observations, without migration
+    /// or backfill. Backups and online restores preserve both tables.
     ///
     /// The transaction reads the customer's `dai site policy guard` row for
     /// update, without incrementing it, before the configuration, so a
@@ -784,11 +813,16 @@ impl Store {
     /// Merges the devices `others` into `survivor` in one transaction, and
     /// returns the survivor's current id.
     ///
+    /// Attribute rows move to the survivor. Same-kind, same-body rows widen
+    /// their times and keep the attachment address of the later sighting.
+    /// MAC-keyed fingerprints do not move.
+    ///
     /// The survivor takes the absorbed devices' bindings with their reverse
     /// index rows, identifiers, names (the union), DHCP server flag (or),
     /// services (a service both have widens its times, ors its external
     /// client flag and stays removed only if both were), software strings
-    /// (widening times) and fixed IPs; its first and last seen times widen,
+    /// (widening times), observed attributes and fixed IPs; its first and
+    /// last seen times widen,
     /// a time it has none of taking the absorbed one's; an operator asset id
     /// or a memo only an absorbed device has moves to it; it keeps its
     /// verdict, activity and origin. Each absorbed device's row is deleted
@@ -846,8 +880,10 @@ impl Store {
     /// account a binding that stays. The new device's first and last seen
     /// times are the earliest start and the latest last strong evidence time
     /// of its bindings, or the time of the split if it has none. Names,
-    /// services, software strings, fixed IPs and the memo stay. Both devices
-    /// get one change entry of kind split, source operator, naming the
+    /// services, software strings, fixed IPs and the memo stay. An attribute
+    /// moves only when a binding of the new device at its stored site and IP
+    /// covers its last seen time; otherwise it stays. MAC-keyed fingerprints
+    /// do not move. Both devices get one change entry of kind split, source operator, naming the
     /// other.
     ///
     /// # Errors
@@ -1127,6 +1163,12 @@ impl Store {
     /// "not seen" when last seen more than 30 days before `now`), software
     /// strings, change history in version order and the old ids aliased to
     /// it.
+    ///
+    /// The detail includes DHCP fingerprints of every MAC identifier held
+    /// by the device, newest last seen first, and its observed attributes,
+    /// by kind number then newest last seen first. Both include the body and
+    /// first and last seen times; fingerprints include MAC, attributes include
+    /// kind and attachment site token and IP.
     ///
     /// # Errors
     ///

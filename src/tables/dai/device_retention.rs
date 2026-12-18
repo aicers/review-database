@@ -128,6 +128,20 @@ impl Dai<'_> {
         self.delete_where(&self.software, |_, value| {
             Ok(super::super::deserialize::<SeenTimes>(value)?.last_seen < long_ago)
         })?;
+        self.delete_where(&self.fingerprints, |_, value| {
+            Ok(
+                super::super::deserialize::<super::observed::ObservedRow>(value)?.last_seen
+                    < long_ago,
+            )
+        })?;
+        self.delete_where(&self.attributes, |_, value| {
+            Ok(
+                super::super::deserialize::<super::observed::AttributeRow>(value)?
+                    .observed
+                    .last_seen
+                    < long_ago,
+            )
+        })?;
         self.delete_where(&self.ip_state, |_, value| {
             Ok(super::super::deserialize::<OrderKey>(value)?.time < long_ago)
         })?;
@@ -292,7 +306,7 @@ impl Dai<'_> {
         )
     }
 
-    /// Removes from every device the names of source DHCP or DNS last seen
+    /// Removes from every device the names of every source except operator last seen
     /// before `long_ago`.
     fn expire_names(&self, now: i64, long_ago: i64) -> Result<()> {
         let expired = move |source: NameSource, last_seen: i64| {
@@ -405,6 +419,8 @@ impl Dai<'_> {
             &self.conflicts,
             &self.services,
             &self.software,
+            &self.fingerprints,
+            &self.attributes,
             &self.changes,
         ] {
             self.delete_prefix(map, &prefix)?;
