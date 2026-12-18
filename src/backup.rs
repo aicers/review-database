@@ -1345,8 +1345,8 @@ mod tests {
                                       \"dai bindings\", \"dai catchup gaps\", \"dai conflicts\", \
                                       \"dai counters\", \"dai cursors\", \
                                       \"dai customer settings\", \"dai device aliases\", \
-                                      \"dai device bindings\", \"dai device changes\", \
-                                      \"dai device identifiers\", \"dai devices\", \
+                                      \"dai device attributes\", \"dai device bindings\", \"dai device changes\", \
+                                      \"dai device identifiers\", \"dai devices\", \"dai dhcp fingerprints\", \
                                       \"dai earliest pending\", \"dai evidence\", \
                                       \"dai fixed ips\", \"dai ip activity\", \"dai ip state\", \
                                       \"dai meta\", \"dai observation summaries\", \
@@ -1388,9 +1388,12 @@ mod tests {
                                       \"signature status\", \"signature truncation daily\", \
                                       \"time series generation policy\", \"training filter reports\"";
 
+    const OBSERVED_FAMILIES: [&str; 2] = ["dai device attributes", "dai dhcp fingerprints"];
+
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
         names.extend(ENDPOINT_PACK_FAMILIES.map(|name| format!("\"{name}\"")));
+        names.extend(OBSERVED_FAMILIES.map(|name| format!("\"{name}\"")));
         names.sort_unstable();
         names.join(", ")
     }
@@ -1909,7 +1912,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 134);
+        assert_eq!(MAP_NAMES.len(), 136);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -1919,6 +1922,7 @@ mod tests {
             .into_iter()
             .filter(|name| {
                 !ENDPOINT_PACK_FAMILIES.contains(name)
+                    && !OBSERVED_FAMILIES.contains(name)
                     && !SIGNATURE_FAMILIES.contains(name)
                     && !ACTIVE_QUERY_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
@@ -1933,6 +1937,7 @@ mod tests {
             .chain(ACTIVE_QUERY_FAMILIES)
             .chain(INDICATOR_FAMILIES)
             .chain(ENDPOINT_PACK_FAMILIES)
+            .chain(OBSERVED_FAMILIES)
             .chain([
                 "training filter reports",
                 SENTA_ENDPOINT_IP_HISTORY,
@@ -1988,7 +1993,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 134);
+        assert_eq!(MAP_NAMES.len(), 136);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -1998,6 +2003,7 @@ mod tests {
             .into_iter()
             .filter(|name| {
                 !ENDPOINT_PACK_FAMILIES.contains(name)
+                    && !OBSERVED_FAMILIES.contains(name)
                     && !ACTIVE_QUERY_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
@@ -2010,6 +2016,7 @@ mod tests {
             .into_iter()
             .chain(INDICATOR_FAMILIES)
             .chain(ENDPOINT_PACK_FAMILIES)
+            .chain(OBSERVED_FAMILIES)
             .chain([
                 "training filter reports",
                 SENTA_ENDPOINT_IP_HISTORY,
@@ -2065,11 +2072,12 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 134);
+        assert_eq!(MAP_NAMES.len(), 136);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
                 !ENDPOINT_PACK_FAMILIES.contains(name)
+                    && !OBSERVED_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
                     && *name != SENTA_ENDPOINT_IP_HISTORY
@@ -2126,11 +2134,12 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 134);
+        assert_eq!(MAP_NAMES.len(), 136);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
                 !ENDPOINT_PACK_FAMILIES.contains(name)
+                    && !OBSERVED_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })

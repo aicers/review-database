@@ -809,6 +809,10 @@ impl Dai<'_> {
             Self::delete_row(txn, &self.device_bindings, &key)?;
         }
 
+        for &device in &absorbed {
+            self.merge_attributes(txn, customer, device, survivor)?;
+        }
+
         // The services and software strings.
         for &device in &absorbed {
             for (key, _) in Self::scan(&self.services, txn, &device_prefix(customer, device))? {
@@ -1009,6 +1013,24 @@ impl Dai<'_> {
             }
         }
 
+        for (key, _) in Self::scan(&self.attributes, txn, &device_prefix(customer, original))? {
+            let Some(row) =
+                Self::get_row::<super::observed::AttributeRow>(txn, &self.attributes, &key)?
+            else {
+                continue;
+            };
+            let bindings = Bindings(self.bindings_in(txn, customer, &row.site, row.ip)?);
+            let time = row.observed.last_seen;
+            if bindings
+                .covering(time, time)
+                .and_then(|start| bindings.get(start))
+                .is_some_and(|b| b.device == new)
+            {
+                let target = super::observed::attribute_key(customer, new, &row.observed.body)?;
+                Self::put_row(txn, &self.attributes, &target, &row)?;
+                Self::delete_row(txn, &self.attributes, &key)?;
+            }
+        }
         let (first_seen, last_seen) = seen.unwrap_or((now, now));
         let edit = edits.insert(
             new,

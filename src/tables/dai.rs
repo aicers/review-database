@@ -55,7 +55,7 @@
 //! - `dai range ignores`: the ranges each customer ignores, keyed by
 //!   (customer, range).
 //!
-//! Thirteen more hold the devices that slot application derives from the
+//! Fifteen more hold the devices that slot application derives from the
 //! pending observations and the operator operations change; see `device`
 //! (their rows and the IP state lock), `binding` (the binding rules),
 //! `apply` (slot application), `operator` (import, merge, split, state
@@ -77,6 +77,9 @@
 //!   device holds;
 //! - `dai services`, `dai software strings` and `dai device changes`: the
 //!   services, software strings and change history of each device.
+//! - `dai dhcp fingerprints`: observed bodies keyed by customer, MAC and hash;
+//! - `dai device attributes`: observed bodies keyed by customer, device, kind
+//!   and hash, with their latest attachment address.
 //!
 //! Six more hold active query settings and display-only results; see `active_query`:
 //!
@@ -123,6 +126,7 @@ mod device_read;
 mod device_retention;
 mod hash;
 mod observation;
+mod observed;
 mod operator;
 mod range;
 mod resolve;
@@ -160,6 +164,7 @@ pub use self::device_read::{
 };
 pub use self::hash::{DaiNetworks, dai_network_digest};
 pub use self::observation::{DaiBatchError, DaiStoreOutcome};
+pub use self::observed::{DaiDhcpFingerprint, DaiObservedAttribute};
 pub use self::operator::{
     DAI_IMPORT_MAX_ROWS, DAI_STATE_CHANGE_MAX_DEVICES, DaiActivityChange, DaiDeviceError,
     DaiIdentifier, DaiIdentifierKind, DaiImportOutcome, DaiImportRow, DaiImportRowError,
@@ -989,6 +994,8 @@ pub(crate) struct Dai<'d> {
     fixed_ips: Map<'d>,
     conflicts: Map<'d>,
     services: Map<'d>,
+    fingerprints: Map<'d>,
+    attributes: Map<'d>,
     software: Map<'d>,
     changes: Map<'d>,
     active_query_settings: Map<'d>,
@@ -1038,6 +1045,8 @@ impl<'d> Dai<'d> {
             fixed_ips: Map::open(db, super::DAI_FIXED_IPS)?,
             conflicts: Map::open(db, super::DAI_CONFLICTS)?,
             services: Map::open(db, super::DAI_SERVICES)?,
+            fingerprints: Map::open(db, super::DAI_DHCP_FINGERPRINTS)?,
+            attributes: Map::open(db, super::DAI_DEVICE_ATTRIBUTES)?,
             software: Map::open(db, super::DAI_SOFTWARE_STRINGS)?,
             changes: Map::open(db, super::DAI_DEVICE_CHANGES)?,
             active_query_settings: Map::open(db, super::DAI_ACTIVE_QUERY_SETTINGS)?,

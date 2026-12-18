@@ -116,8 +116,18 @@ impl Identifier {
 /// is the most recently seen value of the highest source.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) enum NameSource {
-    /// A DNS name resolved to the device's address.
-    Dns,
+    /// A DNS query name.
+    DnsQuery,
+    /// A DNS canonical name.
+    DnsCanonical,
+    /// A DNS reverse lookup name.
+    DnsPtr,
+    /// An NBNS name.
+    Nbns,
+    /// An LLMNR name.
+    Llmnr,
+    /// An mDNS host name.
+    Mdns,
     /// A DHCP hostname.
     Dhcp,
     /// A name an operator set; it never expires.
@@ -127,7 +137,12 @@ pub(crate) enum NameSource {
 impl NameSource {
     fn json_name(self) -> &'static str {
         match self {
-            Self::Dns => "dns",
+            Self::DnsQuery => "dns_query",
+            Self::DnsCanonical => "dns_canonical",
+            Self::DnsPtr => "dns_ptr",
+            Self::Nbns => "nbns",
+            Self::Llmnr => "llmnr",
+            Self::Mdns => "mdns",
             Self::Dhcp => "dhcp",
             Self::Operator => "operator",
         }
@@ -1718,7 +1733,7 @@ mod tests {
         let mut row = DeviceRow {
             identifiers: Vec::new(),
             names: vec![
-                name("dns-new", NameSource::Dns, 30),
+                name("dns-new", NameSource::DnsQuery, 30),
                 name("dhcp-old", NameSource::Dhcp, 10),
             ],
             was_dhcp_server: false,
@@ -1739,6 +1754,29 @@ mod tests {
         row.names.push(name("operator", NameSource::Operator, 0));
         assert_eq!(row.representative_name(), Some("operator"));
         row.names.clear();
+        for (rank, source) in [
+            NameSource::DnsQuery,
+            NameSource::DnsCanonical,
+            NameSource::DnsPtr,
+            NameSource::Nbns,
+            NameSource::Llmnr,
+            NameSource::Mdns,
+            NameSource::Dhcp,
+            NameSource::Operator,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            row.names.push(name(
+                source.json_name(),
+                source,
+                -i64::try_from(rank).unwrap(),
+            ));
+        }
+        while let Some(highest) = row.names.last() {
+            assert_eq!(row.representative_name(), Some(highest.value.as_str()));
+            row.names.pop();
+        }
         assert_eq!(row.representative_name(), None);
     }
 

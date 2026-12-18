@@ -49,7 +49,7 @@ const SERVER: &str = "10.0.0.254";
 /// The confirmed Kerberos realm of [`CUSTOMER`].
 const REALM: &str = "CORP.EXAMPLE";
 /// The DAI device column families.
-const DEVICE_FAMILIES: [&str; 13] = [
+const DEVICE_FAMILIES: [&str; 15] = [
     super::super::DAI_RESOLVER_POINTS,
     super::super::DAI_DEVICES,
     super::super::DAI_DEVICE_IDENTIFIERS,
@@ -62,6 +62,8 @@ const DEVICE_FAMILIES: [&str; 13] = [
     super::super::DAI_CONFLICTS,
     super::super::DAI_SERVICES,
     super::super::DAI_SOFTWARE_STRINGS,
+    super::super::DAI_DHCP_FINGERPRINTS,
+    super::super::DAI_DEVICE_ATTRIBUTES,
     super::super::DAI_DEVICE_CHANGES,
 ];
 
@@ -1791,7 +1793,7 @@ fn attributes_attach_through_the_covering_binding() {
     assert!(
         row.names
             .iter()
-            .any(|n| n.value == "dns-name.example" && n.source == NameSource::Dns)
+            .any(|n| n.value == "dns-name.example" && n.source == NameSource::DnsQuery)
     );
     assert_eq!(row.representative_name(), Some("dhcp-name"));
     assert_eq!(f.device(server).names, []);
@@ -1802,7 +1804,7 @@ fn attributes_attach_through_the_covering_binding() {
     let name = row
         .names
         .iter()
-        .find(|n| n.source == NameSource::Dns)
+        .find(|n| n.source == NameSource::DnsQuery)
         .unwrap();
     assert_eq!(name.last_seen, m(25));
     assert_eq!(f.changes(device).len(), 3);
@@ -2175,6 +2177,20 @@ fn customer_deletion_removes_the_device_rows_of_the_customer_only() {
     f.applied(D, &Lease::ack(t(10), "10.0.0.1", 1));
     f.observed(D, &service, t(30), t(30));
     f.observed(D, &ssh, t(35), t(35));
+    for sensor in [A, D] {
+        for body in kind_tests::observed_bodies("10.0.0.1")
+            .into_iter()
+            .filter(|body| {
+                matches!(
+                    body,
+                    DaiObservationBody::DhcpFingerprint { .. }
+                        | DaiObservationBody::SynFingerprint { .. }
+                )
+            })
+        {
+            f.observed(sensor, &body, t(40), t(40));
+        }
+    }
     for customer in [CUSTOMER, OTHER] {
         f.put(
             super::super::DAI_FIXED_IPS,

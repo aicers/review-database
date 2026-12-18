@@ -54,8 +54,8 @@ fn dhcpv6(time: i64, addr: &str, prefix_len: Option<u8>) -> DaiObservationBody {
     }
 }
 
-/// One body of each settable kind that applies nothing, at `addr`.
-fn inert(addr: &str) -> Vec<DaiObservationBody> {
+/// Sample bodies of the newly supported observation kinds, at `addr`.
+pub(super) fn observed_bodies(addr: &str) -> Vec<DaiObservationBody> {
     vec![
         DaiObservationBody::DhcpFingerprint {
             mac: MAC,
@@ -152,9 +152,6 @@ fn arp_radius_and_dhcpv6_addresses_index_evidence_and_change_no_device() {
     f.observed(A, &radius(m(4), None), m(4), m(4));
     f.observed(A, &dhcpv6(m(5), "fd00::5", None), m(5), m(5));
     f.observed(A, &dhcpv6(m(6), "fd00:1::", Some(64)), m(6), m(6));
-    for body in inert("10.0.0.1") {
-        f.observed(A, &body, m(7), m(7));
-    }
 
     let mut indexed = evidence_at(&f);
     indexed.retain(|(_, _, kind)| *kind != Kind::DhcpLease);
@@ -193,7 +190,7 @@ fn the_same_arp_pair_applied_again_merges_into_its_evidence() {
 }
 
 #[test]
-fn a_dns_name_keeps_the_dns_source_whatever_its_source() {
+fn dns_names_map_each_source() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
     f.applied(A, &Lease::ack(m(0), "10.0.0.1", 1));
@@ -220,10 +217,325 @@ fn a_dns_name_keeps_the_dns_source_whatever_its_source() {
         .iter()
         .map(|name| (name.value.clone(), name.source))
         .collect();
-    for name in ["query.example", "cname.example", "ptr.example"] {
+    for (name, source) in [
+        ("query.example", NameSource::DnsQuery),
+        ("cname.example", NameSource::DnsCanonical),
+        ("ptr.example", NameSource::DnsPtr),
+    ] {
+        assert!(names.contains(&(name.to_string(), source)), "{names:?}");
+    }
+}
+
+#[test]
+fn fingerprints_are_independent_and_attributes_require_covering_bindings() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    let bodies = observed_bodies("10.0.0.1");
+    for body in &bodies {
+        f.observed(A, body, m(1), m(2));
+    }
+    assert!(f.devices().is_empty());
+    assert_eq!(f.evidence(), []);
+    assert_eq!(f.rows(super::super::super::DAI_DHCP_FINGERPRINTS).len(), 1);
+    assert_eq!(f.rows(super::super::super::DAI_DEVICE_ATTRIBUTES), []);
+    f.applied(A, &Lease::ack(m(0), "10.0.0.1", 9));
+    let device = f.owner(9);
+    f.observed(A, &bodies[0], m(0), m(3));
+    let before = f.device(device);
+    let bindings = f.bindings();
+    let evidence = f.evidence();
+    // A SYN without a MAC stores an attribute but does not touch the device.
+    let mut syn = bodies[3].clone();
+    if let DaiObservationBody::SynFingerprint { mac, .. } = &mut syn {
+        *mac = None;
+    }
+    f.observed(A, &syn, m(1), m(2));
+    assert_eq!(f.device(device), before);
+    let detail = f.store.dai_device(CUSTOMER, device, m(3)).unwrap().unwrap();
+    assert_eq!(detail.dhcp_fingerprints.len(), 1);
+    assert_eq!(
+        (
+            detail.dhcp_fingerprints[0].first_seen,
+            detail.dhcp_fingerprints[0].last_seen
+        ),
+        (m(0), m(3))
+    );
+    assert_eq!(detail.observed_attributes.len(), 1);
+    assert_eq!(detail.observed_attributes[0].site, site);
+    assert_eq!(detail.observed_attributes[0].ip, ip("10.0.0.1"));
+    // A mismatching MAC also stores without touching.
+    if let DaiObservationBody::SynFingerprint { mac, .. } = &mut syn {
+        *mac = Some([2, 0, 0, 0, 0, 8]);
+    }
+    f.observed(A, &syn, m(1), m(3));
+    assert_eq!(f.device(device), before);
+    f.observed(A, &bodies[3], m(1), m(4));
+    assert_eq!(f.device(device).last_seen, Some(m(4)));
+    assert_eq!(f.device(device).version, before.version);
+    assert_eq!(f.bindings(), bindings);
+    assert_eq!(f.evidence(), evidence);
+    let mut mdns = bodies[2].clone();
+    if let DaiObservationBody::MdnsAdvert { host, services, .. } = &mut mdns {
+        host.clear();
+        services.push("_ipp._tcp".to_string());
+    }
+    let changes = f.rows(super::super::super::DAI_DEVICE_CHANGES);
+    f.observed(A, &mdns, m(2), m(4));
+    f.observed(A, &bodies[5], m(2), m(4));
+    assert_eq!(f.device(device).version, before.version);
+    assert_eq!(f.rows(super::super::super::DAI_DEVICE_CHANGES), changes);
+    let detail = f.store.dai_device(CUSTOMER, device, m(4)).unwrap().unwrap();
+    assert_eq!(detail.observed_attributes.len(), 5);
+    assert_eq!(
+        detail
+            .observed_attributes
+            .iter()
+            .map(|a| a.kind)
+            .collect::<Vec<_>>(),
+        [
+            Kind::MdnsAdvert,
+            Kind::SynFingerprint,
+            Kind::SynFingerprint,
+            Kind::SynFingerprint,
+            Kind::SsdpAdvert
+        ]
+    );
+}
+
+#[test]
+fn local_names_keep_sources_and_ignore_unit_id() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(m(0), "10.0.0.1", 9));
+    let device = f.owner(9);
+    let identifiers = f.device(device).identifiers;
+    let mut bodies = observed_bodies("10.0.0.1");
+    f.observed(A, &bodies[2], m(1), m(1));
+    f.observed(A, &bodies[4], m(2), m(2));
+    if let DaiObservationBody::NbnsLlmnrName {
+        source,
+        unit_id,
+        name,
+        ..
+    } = &mut bodies[4]
+    {
+        *source = DaiLocalNameSource::Nbns;
+        *unit_id = Some([2, 1, 2, 3, 4, 5]);
+        *name = "NBNS".to_string();
+    }
+    f.observed(A, &bodies[4], m(3), m(3));
+    let row = f.device(device);
+    assert_eq!(row.identifiers, identifiers);
+    assert_eq!(row.representative_name(), Some("printer.local"));
+    for source in [NameSource::Mdns, NameSource::Llmnr, NameSource::Nbns] {
+        assert!(row.names.iter().any(|n| n.source == source));
+    }
+    let changes = f.rows(super::super::super::DAI_DEVICE_CHANGES);
+    let changes: Vec<ChangeEntry> = changes
+        .iter()
+        .map(|(_, v)| super::super::super::deserialize(v).unwrap())
+        .collect();
+    for source in ["mdns", "llmnr", "nbns"] {
         assert!(
-            names.contains(&(name.to_string(), NameSource::Dns)),
-            "{names:?}"
+            changes
+                .iter()
+                .any(|entry| format!("{entry:?}").contains(source))
         );
     }
+    assert_eq!(f.rows(super::super::super::DAI_DEVICE_ATTRIBUTES), []);
+}
+
+#[test]
+fn observed_rows_expire_and_customer_deletion_erases_them() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(m(0), "10.0.0.1", 9));
+    let bodies = observed_bodies("10.0.0.1");
+    for i in [0, 3] {
+        f.observed(A, &bodies[i], m(1), m(1));
+    }
+    f.retention(m(1) + 180 * DAY);
+    for family in [
+        super::super::super::DAI_DHCP_FINGERPRINTS,
+        super::super::super::DAI_DEVICE_ATTRIBUTES,
+    ] {
+        assert_eq!(f.count(family), 1);
+    }
+    f.retention(m(1) + 180 * DAY + 1);
+    for family in [
+        super::super::super::DAI_DHCP_FINGERPRINTS,
+        super::super::super::DAI_DEVICE_ATTRIBUTES,
+    ] {
+        assert_eq!(f.count(family), 0);
+    }
+    for i in [0, 3] {
+        f.observed(A, &bodies[i], m(1), m(1));
+    }
+    f.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
+    for family in [
+        super::super::super::DAI_DHCP_FINGERPRINTS,
+        super::super::super::DAI_DEVICE_ATTRIBUTES,
+    ] {
+        assert_eq!(f.count(family), 0);
+    }
+}
+
+#[test]
+fn attribute_merge_and_split_follow_attachment_address() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(m(0), "10.0.0.1", 9));
+    f.applied(A, &Lease::ack(m(0), "10.0.0.2", 8));
+    for (n, time) in [(9, m(1)), (8, m(2))] {
+        let mut body = observed_bodies("10.0.0.1")[0].clone();
+        if let DaiObservationBody::DhcpFingerprint { mac, .. } = &mut body {
+            mac[5] = n;
+        }
+        f.observed(A, &body, time, time);
+    }
+    let one = f.owner(9);
+    let two = f.owner(8);
+    for addr in ["10.0.0.1", "10.0.0.2"] {
+        f.observed(A, &observed_bodies(addr)[5], m(1), m(2));
+    }
+    f.store.merge_dai_devices(CUSTOMER, one, &[two]).unwrap();
+    assert_eq!(
+        f.store
+            .dai_device(CUSTOMER, one, m(3))
+            .unwrap()
+            .unwrap()
+            .observed_attributes
+            .len(),
+        2
+    );
+    assert_eq!(
+        f.store
+            .dai_device(CUSTOMER, one, m(3))
+            .unwrap()
+            .unwrap()
+            .dhcp_fingerprints
+            .len(),
+        2
+    );
+    let new = f
+        .store
+        .split_dai_device(CUSTOMER, one, &[DaiIdentifier::from(&mac_id(8))])
+        .unwrap();
+    for (device, addr) in [(one, "10.0.0.1"), (new, "10.0.0.2")] {
+        let detail = f.store.dai_device(CUSTOMER, device, m(3)).unwrap().unwrap();
+        assert_eq!(detail.observed_attributes.len(), 1);
+        assert_eq!(detail.dhcp_fingerprints.len(), 1);
+        assert_eq!(detail.observed_attributes[0].ip, ip(addr));
+    }
+}
+
+#[test]
+fn backup_online_restore_keeps_observed_rows() {
+    let mut f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(m(0), "10.0.0.1", 9));
+    let bodies = observed_bodies("10.0.0.1");
+    for i in [0, 3] {
+        f.observed(A, &bodies[i], m(1), m(1));
+    }
+    let before = [
+        super::super::super::DAI_DHCP_FINGERPRINTS,
+        super::super::super::DAI_DEVICE_ATTRIBUTES,
+    ]
+    .map(|family| f.rows(family));
+    f.store.backup(true, 1).unwrap();
+    f.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
+    f.store.restore_from_latest_backup().unwrap();
+    let after = [
+        super::super::super::DAI_DHCP_FINGERPRINTS,
+        super::super::super::DAI_DEVICE_ATTRIBUTES,
+    ]
+    .map(|family| f.rows(family));
+    assert_eq!(before, after);
+}
+
+#[test]
+fn same_body_merge_widens_times_and_keeps_the_latest_attachment() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(m(0), "10.0.0.1", 9));
+    let one = f.owner(9);
+    let body = observed_bodies("10.0.0.1")[5].clone();
+    f.observed(A, &body, m(1), m(2));
+    let east = f
+        .dai()
+        .create_site(CUSTOMER, "east", &[B.to_string()], &(NOON - FIVE_MINUTES))
+        .unwrap();
+    f.applied(B, &Lease::ack(m(3), "10.0.0.1", 8));
+    let two = f.owner(8);
+    f.observed(B, &body, m(4), m(5));
+    f.store.merge_dai_devices(CUSTOMER, one, &[two]).unwrap();
+    let detail = f.store.dai_device(CUSTOMER, one, m(6)).unwrap().unwrap();
+    assert_eq!(detail.observed_attributes.len(), 1);
+    assert_eq!(detail.observed_attributes[0].site, east);
+    assert_eq!(
+        (
+            detail.observed_attributes[0].first_seen,
+            detail.observed_attributes[0].last_seen
+        ),
+        (m(1), m(5))
+    );
+    // Reapplying the earlier sighting cannot narrow it.
+    f.observed(A, &body, m(1), m(2));
+    assert_eq!(
+        f.store
+            .dai_device(CUSTOMER, one, m(6))
+            .unwrap()
+            .unwrap()
+            .observed_attributes,
+        detail.observed_attributes
+    );
+}
+
+#[test]
+fn fingerprints_without_a_default_site_are_not_applied() {
+    let f = setup();
+    let before = f.counter(OTHER, DaiCounterKind::NotApplied);
+    f.observed(D, &observed_bodies("10.0.0.1")[0], m(1), m(1));
+    assert_eq!(f.counter(OTHER, DaiCounterKind::NotApplied), before + 1);
+    assert_eq!(f.rows(super::super::super::DAI_DHCP_FINGERPRINTS), []);
+}
+
+#[test]
+fn matching_syn_reactivates_only_the_device_and_txt_alone_is_an_attribute() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(m(0), "10.0.0.1", 9));
+    let device = f.owner(9);
+    let mut row = f.device(device);
+    row.activity = Activity::NotSeen;
+    f.put(
+        super::super::super::DAI_DEVICES,
+        &device_key(CUSTOMER, device),
+        &row,
+    );
+    let bindings = f.bindings();
+    f.observed(A, &observed_bodies("10.0.0.1")[3], m(1), m(2));
+    assert_eq!(f.device(device).activity, Activity::Active);
+    assert_eq!(f.bindings(), bindings);
+    f.observed(
+        A,
+        &DaiObservationBody::MdnsAdvert {
+            ip: ip("10.0.0.1"),
+            host: String::new(),
+            services: Vec::new(),
+            txt: vec!["key=value".to_string()],
+        },
+        m(3),
+        m(3),
+    );
+    assert_eq!(
+        f.store
+            .dai_device(CUSTOMER, device, m(4))
+            .unwrap()
+            .unwrap()
+            .observed_attributes
+            .len(),
+        2
+    );
 }
