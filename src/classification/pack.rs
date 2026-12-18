@@ -374,7 +374,9 @@ impl ClassificationPack {
     /// Returns [`ClassificationPackError::UnsupportedFormat`] if the
     /// manifest names a format other than 1, and
     /// [`ClassificationPackError::InvalidPack`] if a file is missing or does
-    /// not parse, including a rule row with an unknown column.
+    /// not parse, including a rule row of a `.jsonl` file with an unknown
+    /// column. The rows of `ua/regexes.json` are left to
+    /// [`check`](Self::check).
     pub fn from_files<'a>(
         mut file: impl FnMut(&str) -> Option<&'a [u8]>,
     ) -> Result<Self, ClassificationPackError> {
@@ -434,8 +436,8 @@ impl ClassificationPack {
     ///   beside an OS name is that name's, and an OS version comes with an
     ///   OS name and has a row under it;
     /// - has regexes that each compile with the default settings of the
-    ///   `regex` crate, and a `ua/regexes.json` a `ua-parser` extractor is
-    ///   built from.
+    ///   `regex` crate, and a `ua/regexes.json` that has no unknown column in
+    ///   a row and that a `ua-parser` extractor is built from.
     ///
     /// # Errors
     ///

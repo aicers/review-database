@@ -649,6 +649,70 @@ fn every_rule_file_refuses_an_unknown_column() {
             "unknown field `hostname`",
         );
     }
+
+    // `ua-parser` reads the rows of these lists, and ignores such a column.
+    for (regex, subject, list) in [
+        (
+            r#""(Firefox)/(\\d+)\\.(\\d+)""#,
+            r"(Firefox)/(\d+)\.(\d+)",
+            "user_agent_parsers",
+        ),
+        (r#""(Ubuntu)""#, "(Ubuntu)", "os_parsers"),
+        (
+            r#""; (AcmePhone) Build""#,
+            "; (AcmePhone) Build",
+            "device_parsers",
+        ),
+    ] {
+        assert_refused(
+            &test,
+            (UA_REGEXES, regex, &format!(r#"{regex}, "hostname": "x""#)),
+            Some(subject),
+            &format!("unknown field `hostname` in {list}"),
+        );
+    }
+    // A column of another list is unknown too.
+    assert_refused(
+        &test,
+        (
+            UA_REGEXES,
+            r#""(Ubuntu)""#,
+            r#""(Ubuntu)", "regex_flag": "i""#,
+        ),
+        Some("(Ubuntu)"),
+        "unknown field `regex_flag` in os_parsers",
+    );
+}
+
+#[test]
+fn every_column_of_the_ua_parsers_is_taken() {
+    let mut pack = test_pack();
+    pack.ua_regexes = serde_json::json!({
+        "user_agent_parsers": [{
+            "regex": "(a)",
+            "family_replacement": "b",
+            "v1_replacement": "1",
+            "v2_replacement": "2",
+            "v3_replacement": "3",
+            "v4_replacement": "4",
+        }],
+        "os_parsers": [{
+            "regex": "(a)",
+            "os_replacement": "b",
+            "os_v1_replacement": "1",
+            "os_v2_replacement": "2",
+            "os_v3_replacement": "3",
+            "os_v4_replacement": "4",
+        }],
+        "device_parsers": [{
+            "regex": "(a)",
+            "regex_flag": "i",
+            "device_replacement": "b",
+            "brand_replacement": "c",
+            "model_replacement": "d",
+        }],
+    });
+    pack.check().unwrap();
 }
 
 #[test]

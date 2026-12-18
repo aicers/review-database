@@ -12,6 +12,43 @@ use super::{
     pack::{DHCP, DHCP_VENDOR_CLASS, MDNS, ROLES, SSDP, SSH, UA_REGEXES, invalid},
 };
 
+/// The lists of `ua/regexes.json` and the columns their rows may have: those
+/// `ua-parser` reads.
+const UA_LISTS: [(&str, &[&str]); 3] = [
+    (
+        "user_agent_parsers",
+        &[
+            "regex",
+            "family_replacement",
+            "v1_replacement",
+            "v2_replacement",
+            "v3_replacement",
+            "v4_replacement",
+        ],
+    ),
+    (
+        "os_parsers",
+        &[
+            "regex",
+            "os_replacement",
+            "os_v1_replacement",
+            "os_v2_replacement",
+            "os_v3_replacement",
+            "os_v4_replacement",
+        ],
+    ),
+    (
+        "device_parsers",
+        &[
+            "regex",
+            "regex_flag",
+            "device_replacement",
+            "brand_replacement",
+            "model_replacement",
+        ],
+    ),
+];
+
 /// The rules and the vocabulary of the applied classification pack, compiled
 /// and held in memory.
 ///
@@ -239,6 +276,24 @@ fn compile_rows<R>(
         .collect()
 }
 
+/// Checks that no row of `ua/regexes.json` has an unknown column, which
+/// `ua-parser` would ignore.
+fn check_ua_columns(regexes: &serde_json::Value) -> Result<(), ClassificationPackError> {
+    for (list, columns) in UA_LISTS {
+        let rows = regexes.get(list).and_then(serde_json::Value::as_array);
+        for row in rows.into_iter().flatten().filter_map(|row| row.as_object()) {
+            if let Some(column) = row.keys().find(|key| !columns.contains(&key.as_str())) {
+                return Err(invalid(
+                    UA_REGEXES,
+                    row.get("regex").and_then(serde_json::Value::as_str),
+                    format!("unknown field `{column}` in {list}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Builds the `ua-parser` extractor of the content of `ua/regexes.json`.
 fn user_agent_extractor(
     regexes: &serde_json::Value,
@@ -253,6 +308,7 @@ fn user_agent_extractor(
         push(builder, parser).map_err(|e| invalid(UA_REGEXES, Some(regex), e.to_string()))
     }
 
+    check_ua_columns(regexes)?;
     let regexes: Regexes<'static> =
         Regexes::deserialize(regexes).map_err(|e| invalid(UA_REGEXES, None, e.to_string()))?;
     let mut ua = user_agent::Builder::new();
