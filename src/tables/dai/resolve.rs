@@ -18,7 +18,7 @@ use super::{
     },
     kind_from_number,
     view::{
-        CustomerView, DaiComparedValue, EVIDENCE_KINDS, Gap, SensorCollection, in_effect_at,
+        CustomerView, DaiComparedValue, Gap, SensorCollection, gap_kinds, in_effect_at,
         reported_end,
     },
 };
@@ -200,7 +200,7 @@ struct ResolveContext<'a> {
     snapshot: &'a Snapshot<'a>,
     view: CustomerView,
     collections: BTreeMap<String, SensorCollection>,
-    /// The catch-up gaps of the customer's sensors' O1, O4 and O5 pairs.
+    /// The catch-up gaps of the customer's sensors' pairs of the gap kinds.
     gaps: Vec<Gap>,
     with_explanation: bool,
     now: i64,
@@ -225,10 +225,11 @@ impl Dai<'_> {
             self.include_sensor_history(&snapshot, &mut view, sensor)?;
         }
         let collections = self.collections(&snapshot, &view)?;
+        let gap_kinds = gap_kinds(&view.settings);
         let gaps = self
             .customer_gaps(&snapshot, &view)?
             .into_iter()
-            .filter(|gap| EVIDENCE_KINDS.contains(&gap.kind))
+            .filter(|gap| gap_kinds.contains(&gap.kind))
             .collect();
         let context = ResolveContext {
             snapshot: &snapshot,

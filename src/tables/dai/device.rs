@@ -1593,6 +1593,7 @@ mod tests {
             accepted: true,
             preauth: 2,
             error_code: None,
+            server_ip: "10.0.0.250".parse().unwrap(),
         };
         assert_eq!(
             machine_account(&body("corp.example", &["host1$"])).as_deref(),
@@ -1772,6 +1773,7 @@ mod tests {
             DaiObservationBody::DnsName {
                 name: "x".to_string(),
                 ip: "10.0.0.1".parse().unwrap(),
+                source: review_protocol::types::DaiDnsNameSource::Query,
             },
         ]
         .iter()

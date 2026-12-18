@@ -389,7 +389,33 @@ impl<'e> Env<'e> {
             | DaiObservationBody::DnsName { .. } => {
                 self.apply_attribute(addresses, &mut edits, &site, row)?;
             }
-            DaiObservationBody::IpActivity { .. } => {}
+            DaiObservationBody::ArpPair { ip, .. }
+            | DaiObservationBody::RadiusSession {
+                framed_ip: Some(ip),
+                ..
+            }
+            | DaiObservationBody::Dhcpv6Lease {
+                ip,
+                prefix_len: None,
+                ..
+            } => {
+                let address = self.address(addresses, &site, *ip)?;
+                self.index_evidence(address, &site, *ip, pending, false)?;
+            }
+            DaiObservationBody::IpActivity { .. }
+            | DaiObservationBody::RadiusSession {
+                framed_ip: None, ..
+            }
+            | DaiObservationBody::Dhcpv6Lease {
+                prefix_len: Some(_),
+                ..
+            }
+            | DaiObservationBody::DhcpFingerprint { .. }
+            | DaiObservationBody::AccountString { .. }
+            | DaiObservationBody::MdnsAdvert { .. }
+            | DaiObservationBody::SynFingerprint { .. }
+            | DaiObservationBody::NbnsLlmnrName { .. }
+            | DaiObservationBody::SsdpAdvert { .. } => {}
         }
         edits.flush(
             self.dai,
@@ -451,7 +477,7 @@ impl<'e> Env<'e> {
                     self.widen_times(device, &key, first, last)?;
                 }
             }
-            DaiObservationBody::DnsName { name, ip } => {
+            DaiObservationBody::DnsName { name, ip, .. } => {
                 let address = self.address(addresses, site, *ip)?;
                 if let Some(device) = covering_device(address, first, last)
                     && let Some(edit) = edits.get(self.dai, self.txn, self.customer, device)?

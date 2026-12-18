@@ -6,8 +6,8 @@ use std::{
 };
 
 use review_protocol::types::{
-    DaiDhcpMsg, DaiLateSlot, DaiObservation, DaiObservationBatch, DaiObservationBody,
-    DaiObservationKind as Kind, DaiReextractMark, DaiSide, DaiSoftwareSource,
+    DaiDhcpMsg, DaiDnsNameSource, DaiLateSlot, DaiObservation, DaiObservationBatch,
+    DaiObservationBody, DaiObservationKind as Kind, DaiReextractMark, DaiSide, DaiSoftwareSource,
     HostNetworkGroup as ProtocolGroup,
 };
 use tempfile::TempDir;
@@ -117,6 +117,7 @@ fn cidr_group(cidrs: &[&str]) -> HostNetworkGroup {
 fn settings_update(enabled: bool) -> DaiSettingsUpdate {
     DaiSettingsUpdate {
         device_account_identification: enabled,
+        observation_kinds: DaiSettings::default().enabled_observation_kinds(),
         inactivity_multiplier: 2,
         no_lease_inactivity_secs: 3600,
         evidence_aging_secs: 86_400,
@@ -365,6 +366,7 @@ fn dns(name: &str, first: i64, last: i64, count: u32) -> DaiObservation {
         body: DaiObservationBody::DnsName {
             name: name.to_string(),
             ip: ip("10.0.0.1"),
+            source: DaiDnsNameSource::Query,
         },
     }
 }
@@ -422,6 +424,7 @@ fn kerberos(first: i64, last: i64) -> DaiObservation {
             accepted: true,
             preauth: 2,
             error_code: None,
+            server_ip: ip("10.0.0.250"),
         },
     }
 }
@@ -473,10 +476,11 @@ fn the_identifier_hash_covers_the_identifier_fields_only() {
     let dns_body = DaiObservationBody::DnsName {
         name: "host".to_string(),
         ip: ip("10.0.0.1"),
+        source: DaiDnsNameSource::Canonical,
     };
     assert_eq!(
         identifier_hash(&dns_body).unwrap(),
-        expected_hash(&("host", ip("10.0.0.1")))
+        expected_hash(&("host", ip("10.0.0.1"), DaiDnsNameSource::Canonical))
     );
 
     // The value fields leave it as it is.
@@ -532,6 +536,7 @@ fn the_identifier_hash_follows_the_formula_for_every_other_variant() {
     let msg_type: u8 = 30;
     let preauth: u8 = 2;
     let error_code: u32 = 24;
+    let kdc = ip("10.0.0.250");
     assert_eq!(
         identifier_hash(&DaiObservationBody::Kerberos {
             client_ip,
@@ -542,6 +547,7 @@ fn the_identifier_hash_follows_the_formula_for_every_other_variant() {
             accepted: false,
             preauth,
             error_code: Some(error_code),
+            server_ip: kdc,
         })
         .unwrap(),
         expected_hash(&(
@@ -553,6 +559,7 @@ fn the_identifier_hash_follows_the_formula_for_every_other_variant() {
             false,
             preauth,
             Some(error_code),
+            kdc,
         ))
     );
 
@@ -564,9 +571,10 @@ fn the_identifier_hash_follows_the_formula_for_every_other_variant() {
             user: "alice".to_string(),
             domain: "CORP".to_string(),
             success: true,
+            server_ip: kdc,
         })
         .unwrap(),
-        expected_hash(&(addr, "WS01", "alice", "CORP", true))
+        expected_hash(&(addr, "WS01", "alice", "CORP", true, kdc))
     );
 
     let port: u16 = 443;
@@ -701,6 +709,7 @@ fn every_identifier_field_changes_the_identifier_hash() {
         user: user.to_string(),
         domain: "d".to_string(),
         success,
+        server_ip: ip("10.0.0.250"),
     };
     let base = identifier_hash(&ntlm("u", true)).unwrap();
     assert_ne!(identifier_hash(&ntlm("v", true)).unwrap(), base);
@@ -953,6 +962,16 @@ fn the_network_digest_depends_only_on_the_groups() {
 
 // ---- Cursors ----
 
+/// Returns the kinds a customer with the default settings has on, in number
+/// order.
+fn default_kinds() -> Vec<Kind> {
+    let settings = DaiSettings::default();
+    KINDS
+        .into_iter()
+        .filter(|kind| settings.is_kind_enabled(*kind))
+        .collect()
+}
+
 #[test]
 fn a_cursor_read_creates_the_missing_rows() {
     let f = setup();
@@ -961,7 +980,11 @@ fn a_cursor_read_creates_the_missing_rows() {
     assert!(cursors.range_days.is_empty(), "{:?}", cursors.range_days);
     let expected: Vec<(String, Kind)> = [A, B, D]
         .iter()
-        .flat_map(|sensor| KINDS.map(|kind| (sensor.to_string(), kind)))
+        .flat_map(|sensor| {
+            default_kinds()
+                .into_iter()
+                .map(|kind| (sensor.to_string(), kind))
+        })
         .collect();
     let got: Vec<(String, Kind)> = cursors
         .entries
@@ -1011,7 +1034,7 @@ fn all_stands_for_every_customer_sensor() {
     assert_eq!(sensors, [A, B, C, D, GONE]);
     let named = f.cursors(&["all", A], at(0));
     assert!(named.entries.iter().all(|e| e.sensor == A));
-    assert_eq!(named.entries.len(), KINDS.len());
+    assert_eq!(named.entries.len(), default_kinds().len());
 }
 
 #[test]
@@ -1038,7 +1061,7 @@ fn turning_the_setting_on_again_moves_every_cursor_of_the_customer() {
     assert_eq!(f.row(A, Kind::DnsName).unwrap(), row);
     f.set_enabled(CUSTOMER, true, at(62));
     for sensor in [A, B] {
-        for kind in KINDS {
+        for kind in default_kinds() {
             let row = f.row(sensor, kind).unwrap();
             assert_eq!(row.read_floor, at(62));
             assert_eq!(row.cursor, at(60));
@@ -1073,7 +1096,7 @@ fn a_creation_racing_an_enable_ends_after_the_enable_time() {
         set_enabled(&Dai::open(db).unwrap(), CUSTOMER, true, at(20));
     }));
     let cursors = f.cursors(&[A], at(10));
-    assert_eq!(cursors.entries.len(), KINDS.len());
+    assert_eq!(cursors.entries.len(), default_kinds().len());
     for entry in &cursors.entries {
         assert_eq!(entry.read_floor, at(20));
         assert_eq!(entry.cursor, at(20));
@@ -2851,5 +2874,9 @@ fn observation_keys_read_back_and_order_by_their_components() {
     for kind in KINDS {
         assert_eq!(kind_from_number(kind_number(kind)), Some(kind));
     }
-    assert_eq!(kind_from_number(2), None);
+    assert_eq!(kind_from_number(2), Some(Kind::DhcpFingerprint));
+    assert_eq!(kind_from_number(9), None);
 }
+
+#[cfg(test)]
+mod kind_tests;

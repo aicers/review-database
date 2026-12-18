@@ -199,16 +199,40 @@ const SITE_TOKEN_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 /// The characters a site's display name may not contain.
 const FORBIDDEN_SITE_NAME_CHARS: [char; 4] = ['|', ';', ',', '"'];
 /// The observation kinds, in the order of their numbers.
-const KINDS: [DaiObservationKind; 8] = [
+const KINDS: [DaiObservationKind; 17] = [
     DaiObservationKind::DhcpLease,
+    DaiObservationKind::DhcpFingerprint,
     DaiObservationKind::DhcpServer,
     DaiObservationKind::Kerberos,
     DaiObservationKind::Ntlm,
+    DaiObservationKind::AccountString,
     DaiObservationKind::Service,
     DaiObservationKind::SoftwareString,
+    DaiObservationKind::MdnsAdvert,
+    DaiObservationKind::ArpPair,
+    DaiObservationKind::SynFingerprint,
     DaiObservationKind::DnsName,
+    DaiObservationKind::RadiusSession,
+    DaiObservationKind::NbnsLlmnrName,
+    DaiObservationKind::SsdpAdvert,
+    DaiObservationKind::Dhcpv6Lease,
     DaiObservationKind::IpActivity,
 ];
+/// The observation kinds a customer can turn on and off, in the order of
+/// their numbers; every other kind of [`KINDS`] is always on.
+const SETTABLE_KINDS: [DaiObservationKind; 9] = [
+    DaiObservationKind::DhcpFingerprint,
+    DaiObservationKind::AccountString,
+    DaiObservationKind::MdnsAdvert,
+    DaiObservationKind::ArpPair,
+    DaiObservationKind::SynFingerprint,
+    DaiObservationKind::RadiusSession,
+    DaiObservationKind::NbnsLlmnrName,
+    DaiObservationKind::SsdpAdvert,
+    DaiObservationKind::Dhcpv6Lease,
+];
+/// The settable kinds a customer with no stored settings has off.
+const DEFAULT_DISABLED_KINDS: [DaiObservationKind; 1] = [DaiObservationKind::SynFingerprint];
 /// The number of rows a retention or deletion transaction handles at most.
 const ROWS_PER_TRANSACTION: usize = 1_000;
 
@@ -223,7 +247,15 @@ type RawRow = (Box<[u8]>, Box<[u8]>);
 /// The device identification (DAI) settings of a customer.
 ///
 /// A customer with no stored settings has the [`Default`] ones: disabled,
-/// never enabled, the default durations, no realm, and both revisions 0.
+/// never enabled, the default durations, no realm, both revisions 0, and
+/// every settable observation kind on except `SynFingerprint`, none with an
+/// enable time.
+///
+/// The observation kinds O1, O3, O4, O5, O7, O8, O22 and O34 are always on.
+/// The nine others (`DhcpFingerprint`, `AccountString`, `MdnsAdvert`,
+/// `ArpPair`, `SynFingerprint`, `RadiusSession`, `NbnsLlmnrName`,
+/// `SsdpAdvert` and `Dhcpv6Lease`) are settable per customer, in
+/// [`observation_kinds`](Self::observation_kinds).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaiSettings {
     /// Whether device account identification is enabled.
@@ -231,6 +263,13 @@ pub struct DaiSettings {
     /// When `device_account_identification` was last turned on, in
     /// nanoseconds since the UNIX epoch; `None` if it never was.
     pub last_enabled_time: Option<i64>,
+    /// When `device_account_identification` was first turned on, in
+    /// nanoseconds since the UNIX epoch; `None` if it never was. Once set it
+    /// never changes.
+    pub first_enabled_time: Option<i64>,
+    /// Each settable observation kind with whether it is on, all nine in
+    /// the order of their numbers.
+    pub observation_kinds: Vec<DaiObservationKindSetting>,
     /// The multiple of a lease time after which a device with a lease is
     /// inactive.
     pub inactivity_multiplier: u32,
@@ -254,6 +293,15 @@ impl Default for DaiSettings {
         Self {
             device_account_identification: false,
             last_enabled_time: None,
+            first_enabled_time: None,
+            observation_kinds: SETTABLE_KINDS
+                .into_iter()
+                .map(|kind| DaiObservationKindSetting {
+                    kind,
+                    enabled: !DEFAULT_DISABLED_KINDS.contains(&kind),
+                    enabled_at: None,
+                })
+                .collect(),
             inactivity_multiplier: DEFAULT_INACTIVITY_MULTIPLIER,
             no_lease_inactivity_secs: DEFAULT_NO_LEASE_INACTIVITY_SECS,
             evidence_aging_secs: DEFAULT_EVIDENCE_AGING_SECS,
@@ -264,12 +312,72 @@ impl Default for DaiSettings {
     }
 }
 
+impl DaiSettings {
+    /// Returns whether observations of `kind` are collected for the
+    /// customer: always for a kind that is always on, and for a settable
+    /// kind while it is on.
+    #[must_use]
+    pub fn is_kind_enabled(&self, kind: DaiObservationKind) -> bool {
+        if !SETTABLE_KINDS.contains(&kind) {
+            return true;
+        }
+        self.observation_kinds
+            .iter()
+            .any(|setting| setting.kind == kind && setting.enabled)
+    }
+
+    /// Returns the settable observation kinds that are on, in the order of
+    /// their numbers: the `kinds` of the customer's sensors in the
+    /// extractor configuration.
+    #[must_use]
+    pub fn enabled_observation_kinds(&self) -> Vec<DaiObservationKind> {
+        SETTABLE_KINDS
+            .into_iter()
+            .filter(|kind| self.is_kind_enabled(*kind))
+            .collect()
+    }
+
+    /// Returns the effective enable time of `kind`: the later of the kind's
+    /// `enabled_at` and `last_enabled_time`, or `last_enabled_time` alone
+    /// when the kind has no `enabled_at` or is always on; `None` if neither
+    /// is set.
+    #[must_use]
+    pub fn effective_enable_time(&self, kind: DaiObservationKind) -> Option<i64> {
+        let kind_enabled_at = self
+            .observation_kinds
+            .iter()
+            .find(|setting| setting.kind == kind)
+            .and_then(|setting| setting.enabled_at);
+        // `None` orders before every time, so the later of the two is
+        // whichever is set when only one is.
+        kind_enabled_at.max(self.last_enabled_time)
+    }
+}
+
+/// Whether a settable observation kind is on for a customer, in
+/// [`DaiSettings::observation_kinds`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DaiObservationKindSetting {
+    /// The observation kind.
+    pub kind: DaiObservationKind,
+    /// Whether observations of the kind are collected.
+    pub enabled: bool,
+    /// When the kind was last turned on, in nanoseconds since the UNIX
+    /// epoch; `None` while it is off, and for a kind on since the customer's
+    /// default settings.
+    pub enabled_at: Option<i64>,
+}
+
 /// The settable fields of [`DaiSettings`], for
 /// [`Store::set_dai_settings`](crate::Store::set_dai_settings).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiSettingsUpdate {
     /// Whether device account identification is enabled.
     pub device_account_identification: bool,
+    /// The settable observation kinds to have on, in any order; each one at
+    /// most once, and none of the kinds that are always on. The settable
+    /// kinds not listed are turned off.
+    pub observation_kinds: Vec<DaiObservationKind>,
     /// At least 1.
     pub inactivity_multiplier: u32,
     /// At least 1.
@@ -326,8 +434,9 @@ pub enum DaiConfigError {
     /// The expected revision is not the stored one.
     #[error("the expected revision is not the stored revision {stored}")]
     StaleRevision { stored: u64 },
-    /// A settings field is out of range or empty.
-    #[error("the DAI setting {field} is out of range or empty")]
+    /// A settings field is out of range or empty, or `observation_kinds`
+    /// lists a kind that is always on or a kind twice.
+    #[error("the DAI setting {field} is out of range, empty or repeats a value")]
     InvalidSettings {
         /// The name of the [`DaiSettingsUpdate`] field.
         field: &'static str,
@@ -445,12 +554,21 @@ impl SensorState {
 pub(super) fn kind_number(kind: DaiObservationKind) -> u8 {
     match kind {
         DaiObservationKind::DhcpLease => 1,
+        DaiObservationKind::DhcpFingerprint => 2,
         DaiObservationKind::DhcpServer => 3,
         DaiObservationKind::Kerberos => 4,
         DaiObservationKind::Ntlm => 5,
+        DaiObservationKind::AccountString => 6,
         DaiObservationKind::Service => 7,
         DaiObservationKind::SoftwareString => 8,
+        DaiObservationKind::MdnsAdvert => 19,
+        DaiObservationKind::ArpPair => 20,
+        DaiObservationKind::SynFingerprint => 21,
         DaiObservationKind::DnsName => 22,
+        DaiObservationKind::RadiusSession => 27,
+        DaiObservationKind::NbnsLlmnrName => 28,
+        DaiObservationKind::SsdpAdvert => 29,
+        DaiObservationKind::Dhcpv6Lease => 31,
         DaiObservationKind::IpActivity => 34,
     }
 }
@@ -1125,15 +1243,30 @@ impl<'d> Dai<'d> {
             }
             let toggled =
                 stored.device_account_identification != update.device_account_identification;
-            let last_enabled_time =
-                if update.device_account_identification && !stored.device_account_identification {
-                    Some(now)
-                } else {
-                    stored.last_enabled_time
-                };
+            let turned_on = toggled && update.device_account_identification;
+            let last_enabled_time = if turned_on {
+                Some(now)
+            } else {
+                stored.last_enabled_time
+            };
+            let first_enabled_time = match stored.first_enabled_time {
+                None if turned_on => Some(now),
+                time => time,
+            };
+            let observation_kinds = updated_kinds(&stored, &update.observation_kinds, now);
+            let kinds_turned_on: Vec<DaiObservationKind> = observation_kinds
+                .iter()
+                .filter(|setting| setting.enabled && !stored.is_kind_enabled(setting.kind))
+                .map(|setting| setting.kind)
+                .collect();
+            let kinds_changed = observation_kinds
+                .iter()
+                .any(|setting| setting.enabled != stored.is_kind_enabled(setting.kind));
             let settings = DaiSettings {
                 device_account_identification: update.device_account_identification,
                 last_enabled_time,
+                first_enabled_time,
+                observation_kinds,
                 inactivity_multiplier: update.inactivity_multiplier,
                 no_lease_inactivity_secs: update.no_lease_inactivity_secs,
                 evidence_aging_secs: update.evidence_aging_secs,
@@ -1143,11 +1276,24 @@ impl<'d> Dai<'d> {
             };
             let mut sites = self.sites_in(txn, customer_id)?;
             self.ensure_default_site_in(txn, customer_id, &mut sites)?;
-            if toggled {
+            if toggled || kinds_changed {
                 let sensors = self.customer_sensors(txn, customer_id, &sites, &[])?;
                 self.bump_epochs(txn, &sensors)?;
-                if update.device_account_identification {
-                    self.move_cursors_to_enable(txn, &sensors, now)?;
+                if turned_on {
+                    let enabled: Vec<DaiObservationKind> = KINDS
+                        .into_iter()
+                        .filter(|kind| settings.is_kind_enabled(*kind))
+                        .collect();
+                    self.move_cursors_to_enable(txn, &sensors, &enabled, now, &BTreeSet::new())?;
+                }
+                if !kinds_turned_on.is_empty() {
+                    let own: BTreeSet<String> = self
+                        .customer_sensors_in(txn)?
+                        .iter()
+                        .filter(|(_, customer)| *customer == customer_id)
+                        .map(|(sensor, _)| sensor.to_string())
+                        .collect();
+                    self.move_cursors_to_enable(txn, &sensors, &kinds_turned_on, now, &own)?;
                 }
             }
             self.put_settings(txn, customer_id, &settings)?;
@@ -1898,12 +2044,55 @@ fn check_settings(update: &DaiSettingsUpdate) -> Result<(), DaiConfigError> {
         Some("evidence_aging_secs")
     } else if update.kerberos_preauth_realms.iter().any(String::is_empty) {
         Some("kerberos_preauth_realms")
+    } else if !valid_kind_list(&update.observation_kinds) {
+        Some("observation_kinds")
     } else {
         None
     };
     field.map_or(Ok(()), |field| {
         Err(DaiConfigError::InvalidSettings { field })
     })
+}
+
+/// Returns whether `kinds` lists only settable observation kinds, each at
+/// most once.
+fn valid_kind_list(kinds: &[DaiObservationKind]) -> bool {
+    let mut seen = BTreeSet::new();
+    kinds
+        .iter()
+        .all(|kind| SETTABLE_KINDS.contains(kind) && seen.insert(*kind))
+}
+
+/// Returns the settable kinds of settings `stored` after a write at `now`
+/// that has the kinds `enabled` on: a kind the write turns on gets `now` as
+/// its enable time, a kind left on keeps its own, and a kind off has none.
+fn updated_kinds(
+    stored: &DaiSettings,
+    enabled: &[DaiObservationKind],
+    now: i64,
+) -> Vec<DaiObservationKindSetting> {
+    SETTABLE_KINDS
+        .into_iter()
+        .map(|kind| {
+            let on = enabled.contains(&kind);
+            let enabled_at = if !on {
+                None
+            } else if stored.is_kind_enabled(kind) {
+                stored
+                    .observation_kinds
+                    .iter()
+                    .find(|setting| setting.kind == kind)
+                    .and_then(|setting| setting.enabled_at)
+            } else {
+                Some(now)
+            };
+            DaiObservationKindSetting {
+                kind,
+                enabled: on,
+                enabled_at,
+            }
+        })
+        .collect()
 }
 
 /// Checks the display name of a site other than the default site.

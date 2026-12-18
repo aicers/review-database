@@ -4,7 +4,7 @@
 use std::{cell::Cell, collections::BTreeMap, net::IpAddr, rc::Rc};
 
 use review_protocol::types::{
-    DaiDhcpMsg, DaiObservation, DaiObservationBatch, DaiObservationBody,
+    DaiDhcpMsg, DaiDnsNameSource, DaiObservation, DaiObservationBatch, DaiObservationBody,
     DaiObservationKind as Kind, DaiSide, DaiSoftwareSource,
 };
 use tempfile::TempDir;
@@ -153,6 +153,7 @@ fn krb(client: &str, realm: &str, cname: &str, msg_type: u8, preauth: u8) -> Dai
         accepted: true,
         preauth,
         error_code: None,
+        server_ip: ip("10.0.0.250"),
     }
 }
 
@@ -168,6 +169,7 @@ fn ntlm(client: &str) -> DaiObservationBody {
         user: "user".to_string(),
         domain: "CORP".to_string(),
         success: true,
+        server_ip: ip("10.0.0.250"),
     }
 }
 
@@ -175,6 +177,7 @@ fn dns(name: &str, addr: &str) -> DaiObservationBody {
     DaiObservationBody::DnsName {
         name: name.to_string(),
         ip: ip(addr),
+        source: DaiDnsNameSource::Query,
     }
 }
 
@@ -279,6 +282,7 @@ impl Fixture {
     fn update_settings(&self, change: impl FnOnce(&mut DaiSettingsUpdate)) {
         let mut update = DaiSettingsUpdate {
             device_account_identification: true,
+            observation_kinds: DaiSettings::default().enabled_observation_kinds(),
             inactivity_multiplier: 2,
             no_lease_inactivity_secs: 3600,
             evidence_aging_secs: 180 * 86_400,
@@ -286,6 +290,7 @@ impl Fixture {
         };
         let stored = self.dai().settings(CUSTOMER).unwrap();
         if stored.revision > 0 {
+            update.observation_kinds = stored.enabled_observation_kinds();
             update.inactivity_multiplier = stored.inactivity_multiplier;
             update.no_lease_inactivity_secs = stored.no_lease_inactivity_secs;
             update.evidence_aging_secs = stored.evidence_aging_secs;
@@ -753,6 +758,7 @@ fn a_configuration_write_racing_an_apply_is_read_by_the_retry() {
         let stored = dai.settings(CUSTOMER).unwrap();
         let update = DaiSettingsUpdate {
             device_account_identification: true,
+            observation_kinds: stored.enabled_observation_kinds(),
             inactivity_multiplier: 5,
             no_lease_inactivity_secs: stored.no_lease_inactivity_secs,
             evidence_aging_secs: stored.evidence_aging_secs,
@@ -2469,5 +2475,6 @@ fn customer_deletion_deletes_an_address_over_several_transactions() {
     assert_eq!(snapshot, again);
 }
 
+mod kind_tests;
 mod operator_tests;
 mod read_tests;

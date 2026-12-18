@@ -29,13 +29,36 @@ use super::{
 };
 use crate::{HostNetworkGroup, OwnedNetworkTable};
 
-/// The observation kinds whose collection decides an evidence gap: O1, O4
-/// and O5.
-pub(super) const EVIDENCE_KINDS: [DaiObservationKind; 3] = [
+/// The observation kinds whose collection always decides an evidence gap:
+/// O1, O4 and O5.
+const EVIDENCE_KINDS: [DaiObservationKind; 3] = [
     DaiObservationKind::DhcpLease,
     DaiObservationKind::Kerberos,
     DaiObservationKind::Ntlm,
 ];
+/// The settable observation kinds whose collection decides an evidence gap
+/// while the customer has them on: O20, O27 and O31.
+const SETTABLE_EVIDENCE_KINDS: [DaiObservationKind; 3] = [
+    DaiObservationKind::ArpPair,
+    DaiObservationKind::RadiusSession,
+    DaiObservationKind::Dhcpv6Lease,
+];
+
+/// Returns the observation kinds whose collection decides an evidence gap
+/// for a customer with `settings`, in the order of their numbers: O1, O4 and
+/// O5, and each of O20, O27 and O31 the customer has on.
+pub(super) fn gap_kinds(settings: &DaiSettings) -> Vec<DaiObservationKind> {
+    let mut kinds: Vec<DaiObservationKind> = EVIDENCE_KINDS
+        .into_iter()
+        .chain(
+            SETTABLE_EVIDENCE_KINDS
+                .into_iter()
+                .filter(|kind| settings.is_kind_enabled(*kind)),
+        )
+        .collect();
+    kinds.sort_unstable_by_key(|kind| super::kind_number(*kind));
+    kinds
+}
 /// How recent a sensor's last received record time must be for the sensor
 /// to count toward its site's compared time: 24 hours, ending at "now"; a
 /// time after "now" is not recent.
@@ -70,13 +93,14 @@ pub(super) struct Compared {
 pub(super) struct SensorCollection {
     /// Its last received record time.
     pub(super) last_record_time: Option<i64>,
-    /// The cursor of each kind with a cursor row, in kind order.
+    /// The cursor of each kind the customer has on with a cursor row, in
+    /// kind order.
     pub(super) cursors: Vec<(DaiObservationKind, i64)>,
-    /// The O1, O4 and O5 pairs with a cursor row whose first send has not
-    /// finished, in kind order.
+    /// The pairs of the gap kinds (see [`gap_kinds`]) with a cursor row whose
+    /// first send has not finished, in kind order.
     pub(super) unsent: Vec<DaiObservationKind>,
     /// Its compared time, the earliest of its values, or `None` if none of
-    /// its O1, O4 and O5 pairs is included.
+    /// its pairs of the gap kinds is included.
     pub(super) compared: Option<(i64, DaiComparedValue)>,
 }
 
@@ -408,25 +432,35 @@ impl Dai<'_> {
         snapshot: &Snapshot<'_, impl rocksdb::DBAccess>,
         view: &CustomerView,
     ) -> Result<BTreeMap<String, SensorCollection>> {
+        let gap_kinds = gap_kinds(&view.settings);
         view.sensors
             .iter()
-            .map(|sensor| Ok((sensor.clone(), self.collection(snapshot, sensor)?)))
+            .map(|sensor| {
+                Ok((
+                    sensor.clone(),
+                    self.collection(snapshot, sensor, &view.settings, &gap_kinds)?,
+                ))
+            })
             .collect()
     }
 
-    /// Returns the collection state of `sensor` as `snapshot` holds it.
+    /// Returns the collection state of `sensor`, of a customer with
+    /// `settings` whose gap kinds are `gap_kinds`, as `snapshot` holds it.
     ///
-    /// Its compared time is the earliest of: the cursors of its O1, O4 and
-    /// O5 pairs, its last received record time, its resolver point and the
-    /// earliest pending slots of its O1, O4 and O5 pairs, leaving out each
+    /// Its compared time is the earliest of: the cursors of its pairs of the
+    /// gap kinds, its last received record time, its resolver point and the
+    /// earliest pending slots of its pairs of the gap kinds, leaving out each
     /// pair whose first send has not finished since its cursor row was
     /// created; it has none if no pair is left in. A stored resolver point
     /// of `None` sets no limit; a sensor with none stored takes the earliest
-    /// of its earliest pending slots of every kind.
+    /// of its earliest pending slots of every kind. The cursors of the kinds
+    /// the customer has off are left out.
     fn collection(
         &self,
         snapshot: &Snapshot<'_, impl rocksdb::DBAccess>,
         sensor: &str,
+        settings: &DaiSettings,
+        gap_kinds: &[DaiObservationKind],
     ) -> Result<SensorCollection> {
         let state: SensorState =
             Self::value_in(snapshot, &self.sensor_state, &sensor_key(sensor))?.unwrap_or_default();
@@ -442,11 +476,14 @@ impl Dai<'_> {
             {
                 earliest_pending.insert(super::kind_number(kind), (kind, slot_start));
             }
+            if !settings.is_kind_enabled(kind) {
+                continue;
+            }
             let Some(row) = Self::value_in::<CursorRow>(snapshot, &self.cursors, &key)? else {
                 continue;
             };
             collection.cursors.push((kind, row.cursor));
-            if EVIDENCE_KINDS.contains(&kind) {
+            if gap_kinds.contains(&kind) {
                 if row.first_send_finished {
                     included.push((kind, row.cursor));
                 } else {

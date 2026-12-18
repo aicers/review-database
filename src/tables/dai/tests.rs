@@ -219,6 +219,7 @@ fn policy_error(error: &anyhow::Error) -> &TimeSeriesGenerationPolicyError {
 fn settings_update(enabled: bool) -> DaiSettingsUpdate {
     DaiSettingsUpdate {
         device_account_identification: enabled,
+        observation_kinds: DaiSettings::default().enabled_observation_kinds(),
         inactivity_multiplier: 3,
         no_lease_inactivity_secs: 3600,
         evidence_aging_secs: 86_400,
@@ -307,6 +308,25 @@ fn a_customer_without_settings_reads_the_defaults() {
         DaiSettings {
             device_account_identification: false,
             last_enabled_time: None,
+            first_enabled_time: None,
+            observation_kinds: [
+                (DaiObservationKind::DhcpFingerprint, true),
+                (DaiObservationKind::AccountString, true),
+                (DaiObservationKind::MdnsAdvert, true),
+                (DaiObservationKind::ArpPair, true),
+                (DaiObservationKind::SynFingerprint, false),
+                (DaiObservationKind::RadiusSession, true),
+                (DaiObservationKind::NbnsLlmnrName, true),
+                (DaiObservationKind::SsdpAdvert, true),
+                (DaiObservationKind::Dhcpv6Lease, true),
+            ]
+            .into_iter()
+            .map(|(kind, enabled)| DaiObservationKindSetting {
+                kind,
+                enabled,
+                enabled_at: None,
+            })
+            .collect(),
             inactivity_multiplier: 2,
             no_lease_inactivity_secs: 24 * 60 * 60,
             evidence_aging_secs: 180 * 24 * 60 * 60,
@@ -430,6 +450,233 @@ fn out_of_range_settings_are_refused() {
     update.evidence_aging_secs = 1;
     update.kerberos_preauth_realms.clear();
     f.store.set_dai_settings(CUSTOMER, 0, &update).unwrap();
+}
+
+/// Returns `settings_update(enabled)` with the settable kinds `kinds` on.
+fn kinds_update(enabled: bool, kinds: &[DaiObservationKind]) -> DaiSettingsUpdate {
+    DaiSettingsUpdate {
+        observation_kinds: kinds.to_vec(),
+        ..settings_update(enabled)
+    }
+}
+
+/// Returns whether `kind` is on in `settings` and its `enabled_at`.
+fn kind_setting(settings: &DaiSettings, kind: DaiObservationKind) -> (bool, Option<i64>) {
+    settings
+        .observation_kinds
+        .iter()
+        .find(|setting| setting.kind == kind)
+        .map_or_else(
+            || panic!("{kind:?} is not listed"),
+            |setting| (setting.enabled, setting.enabled_at),
+        )
+}
+
+#[test]
+fn the_default_settings_enable_every_settable_kind_but_syn_fingerprint() {
+    let settings = DaiSettings::default();
+    assert_eq!(
+        settings.enabled_observation_kinds(),
+        [
+            DaiObservationKind::DhcpFingerprint,
+            DaiObservationKind::AccountString,
+            DaiObservationKind::MdnsAdvert,
+            DaiObservationKind::ArpPair,
+            DaiObservationKind::RadiusSession,
+            DaiObservationKind::NbnsLlmnrName,
+            DaiObservationKind::SsdpAdvert,
+            DaiObservationKind::Dhcpv6Lease,
+        ]
+    );
+    assert_eq!(settings.observation_kinds.len(), 9);
+    assert!(
+        settings
+            .observation_kinds
+            .iter()
+            .all(|setting| setting.enabled_at.is_none())
+    );
+    assert!(!settings.is_kind_enabled(DaiObservationKind::SynFingerprint));
+    for kind in KINDS {
+        if !SETTABLE_KINDS.contains(&kind) {
+            assert!(settings.is_kind_enabled(kind), "{kind:?}");
+        }
+    }
+    assert_eq!(settings.first_enabled_time, None);
+}
+
+#[test]
+fn a_kind_write_records_when_each_kind_was_turned_on() {
+    let f = setup();
+    let dai = f.dai();
+    let arp = DaiObservationKind::ArpPair;
+    let syn = DaiObservationKind::SynFingerprint;
+    let radius = DaiObservationKind::RadiusSession;
+    // The first write keeps ARP on with no enable time, turns SYN on and
+    // RADIUS off.
+    let first = dai
+        .set_settings(CUSTOMER, 0, &kinds_update(true, &[syn, arp]), &at(1, 0))
+        .unwrap();
+    assert_eq!(first.enabled_observation_kinds(), [arp, syn]);
+    assert_eq!(kind_setting(&first, arp), (true, None));
+    assert_eq!(kind_setting(&first, syn), (true, Some(at(1, 0))));
+    assert_eq!(kind_setting(&first, radius), (false, None));
+    assert_eq!(
+        first
+            .observation_kinds
+            .iter()
+            .map(|setting| setting.kind)
+            .collect::<Vec<_>>(),
+        SETTABLE_KINDS
+    );
+    // A kind left on keeps its time, one turned on gets the write's.
+    let second = dai
+        .set_settings(CUSTOMER, 1, &kinds_update(true, &[radius, syn]), &at(2, 0))
+        .unwrap();
+    assert_eq!(kind_setting(&second, syn), (true, Some(at(1, 0))));
+    assert_eq!(kind_setting(&second, radius), (true, Some(at(2, 0))));
+    assert_eq!(kind_setting(&second, arp), (false, None));
+    assert_eq!(f.store.dai_settings(CUSTOMER).unwrap(), second);
+}
+
+#[test]
+fn the_effective_enable_time_is_the_later_of_the_kind_and_the_customer() {
+    let mut settings = DaiSettings::default();
+    let arp = DaiObservationKind::ArpPair;
+    assert_eq!(settings.effective_enable_time(arp), None);
+    assert_eq!(
+        settings.effective_enable_time(DaiObservationKind::DhcpLease),
+        None
+    );
+    settings.last_enabled_time = Some(at(5, 0));
+    // No enable time of the kind: the customer's.
+    assert_eq!(settings.effective_enable_time(arp), Some(at(5, 0)));
+    assert_eq!(
+        settings.effective_enable_time(DaiObservationKind::DhcpLease),
+        Some(at(5, 0))
+    );
+    for setting in &mut settings.observation_kinds {
+        if setting.kind == arp {
+            setting.enabled_at = Some(at(7, 0));
+        }
+    }
+    assert_eq!(settings.effective_enable_time(arp), Some(at(7, 0)));
+    settings.last_enabled_time = Some(at(9, 0));
+    assert_eq!(settings.effective_enable_time(arp), Some(at(9, 0)));
+    // Always-on kinds take the customer's alone.
+    assert_eq!(
+        settings.effective_enable_time(DaiObservationKind::Kerberos),
+        Some(at(9, 0))
+    );
+}
+
+#[test]
+fn the_first_enabled_time_is_set_by_the_first_turn_on_only() {
+    let f = setup();
+    let dai = f.dai();
+    let off = dai
+        .set_settings(CUSTOMER, 0, &settings_update(false), &at(1, 0))
+        .unwrap();
+    assert_eq!(off.first_enabled_time, None);
+    let on = dai
+        .set_settings(CUSTOMER, 1, &settings_update(true), &at(2, 0))
+        .unwrap();
+    assert_eq!(on.first_enabled_time, Some(at(2, 0)));
+    for (revision, enabled, minutes) in [(2, true, 3), (3, false, 4), (4, true, 5)] {
+        let settings = dai
+            .set_settings(
+                CUSTOMER,
+                revision,
+                &settings_update(enabled),
+                &at(minutes, 0),
+            )
+            .unwrap();
+        assert_eq!(settings.first_enabled_time, Some(at(2, 0)));
+    }
+    assert_eq!(
+        f.store.dai_settings(CUSTOMER).unwrap().last_enabled_time,
+        Some(at(5, 0))
+    );
+}
+
+#[test]
+fn an_always_on_or_repeated_kind_is_refused() {
+    let f = setup();
+    let before = f.dump();
+    for kinds in [
+        vec![DaiObservationKind::DhcpLease],
+        vec![DaiObservationKind::ArpPair, DaiObservationKind::IpActivity],
+        vec![DaiObservationKind::ArpPair, DaiObservationKind::ArpPair],
+        vec![
+            DaiObservationKind::SsdpAdvert,
+            DaiObservationKind::ArpPair,
+            DaiObservationKind::SsdpAdvert,
+        ],
+    ] {
+        let err = f
+            .store
+            .set_dai_settings(CUSTOMER, 0, &kinds_update(true, &kinds))
+            .unwrap_err();
+        assert_eq!(
+            dai_error(&err),
+            &DaiConfigError::InvalidSettings {
+                field: "observation_kinds"
+            }
+        );
+    }
+    assert_eq!(f.dump(), before);
+    // Any order of distinct settable kinds is accepted; none at all, too.
+    let settings = f
+        .store
+        .set_dai_settings(
+            CUSTOMER,
+            0,
+            &kinds_update(
+                true,
+                &[DaiObservationKind::SsdpAdvert, DaiObservationKind::ArpPair],
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        settings.enabled_observation_kinds(),
+        [DaiObservationKind::ArpPair, DaiObservationKind::SsdpAdvert]
+    );
+    let settings = f
+        .store
+        .set_dai_settings(CUSTOMER, 1, &kinds_update(true, &[]))
+        .unwrap();
+    assert_eq!(settings.enabled_observation_kinds(), []);
+}
+
+#[test]
+fn changing_the_enabled_kinds_increments_every_sensor_epoch() {
+    let f = setup();
+    let dai = f.dai();
+    let defaults = DaiSettings::default().enabled_observation_kinds();
+    dai.set_settings(CUSTOMER, 0, &kinds_update(false, &defaults), &at(0, 0))
+        .unwrap();
+    assert_eq!(f.epochs(&[A, B, C, D]), [0, 0, 0, 0]);
+    // The same set in another order changes nothing.
+    let mut reversed = defaults.clone();
+    reversed.reverse();
+    dai.set_settings(CUSTOMER, 1, &kinds_update(false, &reversed), &at(0, 0))
+        .unwrap();
+    assert_eq!(f.epochs(&[A, B, C, D]), [0, 0, 0, 0]);
+    // Turning one off, then on.
+    let fewer: Vec<_> = defaults
+        .iter()
+        .copied()
+        .filter(|kind| *kind != DaiObservationKind::MdnsAdvert)
+        .collect();
+    dai.set_settings(CUSTOMER, 2, &kinds_update(false, &fewer), &at(0, 0))
+        .unwrap();
+    assert_eq!(f.epochs(&[A, B, C, D]), [1, 1, 1, 0]);
+    dai.set_settings(CUSTOMER, 3, &kinds_update(false, &defaults), &at(0, 0))
+        .unwrap();
+    assert_eq!(f.epochs(&[A, B, C, D]), [2, 2, 2, 0]);
+    // Toggling identification and a kind in one write increments once.
+    dai.set_settings(CUSTOMER, 4, &kinds_update(true, &fewer), &at(0, 0))
+        .unwrap();
+    assert_eq!(f.epochs(&[A, B, C, D]), [3, 3, 3, 0]);
 }
 
 // ---- Sites ----
