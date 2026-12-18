@@ -1210,6 +1210,7 @@ fn late_day_marks_and_slot_marks_share_one_counter() {
             revision,
             &DaiSettingsUpdate {
                 device_account_identification: true,
+                observation_kinds: DaiSettings::default().enabled_observation_kinds(),
                 inactivity_multiplier: 2,
                 no_lease_inactivity_secs: 3600,
                 evidence_aging_secs: 86_400,

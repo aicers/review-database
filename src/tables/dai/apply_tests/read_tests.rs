@@ -806,7 +806,10 @@ fn a_pair_counts_once_its_first_send_has_finished() {
         [
             (A.to_string(), Kind::DhcpLease),
             (A.to_string(), Kind::Kerberos),
-            (A.to_string(), Kind::Ntlm)
+            (A.to_string(), Kind::Ntlm),
+            (A.to_string(), Kind::ArpPair),
+            (A.to_string(), Kind::RadiusSession),
+            (A.to_string(), Kind::Dhcpv6Lease),
         ]
     );
 
@@ -823,14 +826,20 @@ fn a_pair_counts_once_its_first_send_has_finished() {
     let status = f.store.dai_collection_status(CUSTOMER, NOW).unwrap();
     assert_eq!(
         status.sites[0].unsent_pairs,
-        [(A.to_string(), Kind::Kerberos), (A.to_string(), Kind::Ntlm)]
+        [
+            (A.to_string(), Kind::Kerberos),
+            (A.to_string(), Kind::Ntlm),
+            (A.to_string(), Kind::ArpPair),
+            (A.to_string(), Kind::RadiusSession),
+            (A.to_string(), Kind::Dhcpv6Lease),
+        ]
     );
 
     // Turning the setting on again moves the cursor, not the flag.
     f.update_settings(|update| update.device_account_identification = false);
     f.update_settings(|update| update.device_account_identification = true);
     let status = f.store.dai_collection_status(CUSTOMER, NOW).unwrap();
-    assert_eq!(status.sites[0].unsent_pairs.len(), 2);
+    assert_eq!(status.sites[0].unsent_pairs.len(), 5);
 }
 
 #[test]
@@ -1891,6 +1900,9 @@ fn the_collection_status_reports_sites_sensors_gaps_and_counters() {
             (Kind::DhcpLease, Some(m(15)), Some(B.to_string())),
             (Kind::Kerberos, Some(m(12)), Some(A.to_string())),
             (Kind::Ntlm, None, None),
+            (Kind::ArpPair, None, None),
+            (Kind::RadiusSession, None, None),
+            (Kind::Dhcpv6Lease, None, None),
         ]
     );
     assert_eq!(
@@ -1899,6 +1911,9 @@ fn the_collection_status_reports_sites_sensors_gaps_and_counters() {
             (Kind::DhcpLease, None, None),
             (Kind::Kerberos, None, None),
             (Kind::Ntlm, Some(m(13)), Some(C.to_string())),
+            (Kind::ArpPair, None, None),
+            (Kind::RadiusSession, None, None),
+            (Kind::Dhcpv6Lease, None, None),
         ]
     );
     assert_eq!(site(&default).quiet_sensors, [B.to_string()]);
@@ -2437,4 +2452,204 @@ fn device_rows_by_id_do_not_follow_another_customers_alias() {
     );
     let rows = f.store.dai_devices_by_id(OTHER, &[old], NOW).unwrap();
     assert_eq!(rows.first().unwrap().1.as_ref().unwrap().device, current);
+}
+
+// ---- Settable kinds ----
+
+/// Writes [`CUSTOMER`]'s settings with the default settable kinds on except
+/// `off`.
+fn kinds_off(f: &Fixture, off: &[Kind]) {
+    f.update_settings(|update| {
+        update.observation_kinds = DaiSettings::default()
+            .enabled_observation_kinds()
+            .into_iter()
+            .filter(|kind| !off.contains(kind))
+            .collect();
+    });
+}
+
+#[test]
+fn a_disabled_arp_radius_or_dhcpv6_pair_makes_no_evidence_gap() {
+    let f = setup();
+    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+    collecting(&f, A, m(30));
+    set_resolver_point(&f, A, None);
+    // A lagging ARP cursor, an early pending RADIUS slot and a DHCPv6
+    // catch-up gap.
+    set_cursor(&f, A, Kind::ArpPair, m(5), true);
+    set_cursor(&f, A, Kind::RadiusSession, m(30), true);
+    set_earliest(&f, A, Kind::RadiusSession, m(3));
+    set_cursor(&f, A, Kind::Dhcpv6Lease, m(30), true);
+    set_gap(&f, A, Kind::Dhcpv6Lease, m(10), m(12));
+    // A disabled kind that is not a gap kind either way.
+    set_cursor(&f, A, Kind::SynFingerprint, m(0), true);
+
+    // On, as by default, each makes a gap.
+    assert_eq!(
+        compared_cause(&f, at(None, "10.0.0.1", m(20))),
+        Some((
+            A.to_string(),
+            DaiComparedValue::EarliestPending(Kind::RadiusSession),
+            m(3)
+        ))
+    );
+    assert!(causes(&f, at(Some(&default), "10.0.0.1", m(11))).contains(
+        &DaiGapCause::SkippedByCatchup {
+            sensor: A.to_string(),
+            kind: Kind::Dhcpv6Lease,
+            start: m(10),
+            end: m(12),
+        }
+    ));
+    kinds_off(&f, &[Kind::RadiusSession]);
+    assert_eq!(
+        compared_cause(&f, at(None, "10.0.0.1", m(20))),
+        Some((A.to_string(), DaiComparedValue::Cursor(Kind::ArpPair), m(5)))
+    );
+
+    // Off, none of them does.
+    kinds_off(&f, &[Kind::ArpPair, Kind::RadiusSession, Kind::Dhcpv6Lease]);
+    assert_eq!(compared_cause(&f, at(None, "10.0.0.1", m(20))), None);
+    assert_none(&causes(&f, at(Some(&default), "10.0.0.1", m(11))));
+    assert_eq!(
+        answer(&f, at(None, "10.0.0.1", m(20))).kind,
+        DaiSubjectKind::Ip
+    );
+
+    // Turned on again, ARP moves to the time of the write and decides.
+    kinds_off(&f, &[Kind::RadiusSession, Kind::Dhcpv6Lease]);
+    assert_eq!(
+        compared_cause(&f, at(None, "10.0.0.1", m(20))),
+        Some((
+            A.to_string(),
+            DaiComparedValue::Cursor(Kind::ArpPair),
+            NOON - HOUR
+        ))
+    );
+}
+
+#[test]
+fn the_collection_status_shows_only_kinds_on() {
+    let f = setup();
+    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+    collecting(&f, A, m(30));
+    set_cursor(&f, A, Kind::ArpPair, m(5), false);
+    set_cursor(&f, A, Kind::Dhcpv6Lease, m(6), true);
+    set_cursor(&f, A, Kind::SynFingerprint, m(7), true);
+    f.put(
+        super::super::super::DAI_SENSOR_KIND_STATE,
+        &pair_key(A, Kind::ArpPair),
+        &m(8),
+    );
+    let status_kinds = |f: &Fixture| {
+        let status = f.store.dai_collection_status(CUSTOMER, NOW).unwrap();
+        let site = status.sites.iter().find(|s| s.site == default).unwrap();
+        let receipts: Vec<(Kind, Option<i64>)> =
+            site.receipts.iter().map(|r| (r.kind, r.time)).collect();
+        let unsent = site.unsent_pairs.clone();
+        let cursors: Vec<Kind> = status.sensors[0].cursors.iter().map(|c| c.kind).collect();
+        (receipts, unsent, cursors)
+    };
+
+    let (receipts, unsent, cursors) = status_kinds(&f);
+    assert_eq!(
+        receipts,
+        [
+            (Kind::DhcpLease, None),
+            (Kind::Kerberos, None),
+            (Kind::Ntlm, None),
+            (Kind::ArpPair, Some(m(8))),
+            (Kind::RadiusSession, None),
+            (Kind::Dhcpv6Lease, None),
+        ]
+    );
+    assert_eq!(unsent, [(A.to_string(), Kind::ArpPair)]);
+    assert_eq!(
+        cursors,
+        [
+            Kind::DhcpLease,
+            Kind::Kerberos,
+            Kind::Ntlm,
+            Kind::ArpPair,
+            Kind::Dhcpv6Lease
+        ]
+    );
+
+    kinds_off(&f, &[Kind::ArpPair, Kind::RadiusSession]);
+    let (receipts, unsent, cursors) = status_kinds(&f);
+    assert_eq!(
+        receipts,
+        [
+            (Kind::DhcpLease, None),
+            (Kind::Kerberos, None),
+            (Kind::Ntlm, None),
+            (Kind::Dhcpv6Lease, None),
+        ]
+    );
+    assert_none(&unsent);
+    assert_eq!(
+        cursors,
+        [
+            Kind::DhcpLease,
+            Kind::Kerberos,
+            Kind::Ntlm,
+            Kind::Dhcpv6Lease
+        ]
+    );
+
+    // SYN turned on shows its cursor, moved to the time of the write.
+    f.update_settings(|update| update.observation_kinds.push(Kind::SynFingerprint));
+    let status = f.store.dai_collection_status(CUSTOMER, NOW).unwrap();
+    assert!(
+        status.sensors[0]
+            .cursors
+            .iter()
+            .any(|c| c.kind == Kind::SynFingerprint && c.cursor == NOON - HOUR)
+    );
+}
+
+#[test]
+fn a_disabled_kind_pending_slot_holds_back_no_resolver_point() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    collecting(&f, A, m(30));
+    let cause = |f: &Fixture| compared_cause(f, at(None, "10.0.0.1", m(20)));
+    // Never applied: no resolver point is stored, so the earliest pending
+    // slot of the kinds on stands in for it.
+    set_earliest(&f, A, Kind::RadiusSession, m(3));
+    assert!(!f.has_resolver_point(A));
+    assert_eq!(
+        cause(&f),
+        Some((A.to_string(), DaiComparedValue::ResolverPoint, m(3)))
+    );
+
+    // RADIUS off: its pending slot no longer holds the sensor back.
+    kinds_off(&f, &[Kind::RadiusSession]);
+    assert!(!f.has_resolver_point(A));
+    assert_eq!(cause(&f), None);
+    // A kind on, even one that is not a gap kind, still does.
+    set_earliest(&f, A, Kind::DnsName, m(4));
+    assert_eq!(
+        cause(&f),
+        Some((A.to_string(), DaiComparedValue::ResolverPoint, m(4)))
+    );
+
+    // A stored point only the RADIUS slot holds back gives way to the kinds
+    // on.
+    set_resolver_point(&f, A, Some(m(3)));
+    assert_eq!(
+        cause(&f),
+        Some((A.to_string(), DaiComparedValue::ResolverPoint, m(4)))
+    );
+    set_earliest(&f, A, Kind::DnsName, m(5));
+    assert_eq!(
+        cause(&f),
+        Some((A.to_string(), DaiComparedValue::ResolverPoint, m(5)))
+    );
+    // One a kind on also holds back stays.
+    set_earliest(&f, A, Kind::DnsName, m(3));
+    assert_eq!(
+        cause(&f),
+        Some((A.to_string(), DaiComparedValue::ResolverPoint, m(3)))
+    );
 }

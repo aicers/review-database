@@ -8,7 +8,7 @@
 //! the agent that a backup was restored and its state is stale.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     path::Path,
 };
 
@@ -206,11 +206,21 @@ impl Dai<'_> {
             let customers = self.customer_sensors_in(txn)?;
             let selected = select_sensors(sensors, &customers);
 
+            let mut settings: BTreeMap<u32, DaiSettings> = BTreeMap::new();
             let mut rows: BTreeMap<(&str, u8), (DaiObservationKind, CursorRow)> = BTreeMap::new();
             let mut missing: BTreeMap<u32, BTreeMap<&str, Vec<DaiObservationKind>>> =
                 BTreeMap::new();
             for (sensor, customer) in &selected {
+                let customer_settings = match settings.entry(*customer) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        entry.insert(self.stored_settings(txn, *customer)?.unwrap_or_default())
+                    }
+                };
                 for kind in KINDS {
+                    if !customer_settings.is_kind_enabled(kind) {
+                        continue;
+                    }
                     match self.cursor_in(txn, sensor, kind)? {
                         Some(row) => {
                             rows.insert((sensor, super::kind_number(kind)), (kind, row));
@@ -228,8 +238,9 @@ impl Dai<'_> {
             let create = !missing.is_empty();
             for (customer, sensors) in missing {
                 self.lock_customer(txn, customer)?;
-                let settings = self.stored_settings(txn, customer)?.unwrap_or_default();
-                let read_floor = creation_floor(&settings, now);
+                let customer_settings = settings
+                    .get(&customer)
+                    .context("the settings of a customer with missing rows are read")?;
                 for (sensor, kinds) in sensors {
                     let mut state = self.sensor_state_for_update(txn, sensor)?;
                     if state.first_cursor_time.is_none() {
@@ -237,7 +248,7 @@ impl Dai<'_> {
                         self.put_sensor_state(txn, sensor, &state)?;
                     }
                     for kind in kinds {
-                        let row = CursorRow::at(read_floor)?;
+                        let row = CursorRow::at(creation_floor(customer_settings, kind, now))?;
                         self.put_cursor(txn, sensor, kind, &row)?;
                         rows.insert((sensor, super::kind_number(kind)), (kind, row));
                     }
@@ -293,28 +304,32 @@ impl Dai<'_> {
             .and_then(|state| state.first_cursor_time))
     }
 
-    /// Moves, within `txn`, every cursor row of `sensors` to the enable time
-    /// `enabled_at`: the read floor to it, the cursor to the start of the
-    /// slot holding it, with no confirmed slot and no re-extract mark. The
-    /// arrival delays and whether a send has finished stay: the row is moved,
-    /// not created.
+    /// Moves, within `txn`, the cursor row of each of `kinds` of each of
+    /// `sensors` to the enable time `enabled_at`: the read floor to it, the
+    /// cursor to the start of the slot holding it, with no confirmed slot
+    /// and no re-extract mark. The arrival delays and whether a send has
+    /// finished stay: the row is moved, not created. A missing row is
+    /// created there if `create_missing`, and left missing otherwise.
     pub(super) fn move_cursors_to_enable(
         &self,
         txn: &Txn<'_>,
         sensors: &BTreeSet<String>,
+        kinds: &[DaiObservationKind],
         enabled_at: i64,
+        create_missing: bool,
     ) -> Result<()> {
         for sensor in sensors {
-            for (key, _) in Self::scan(&self.cursors, txn, &sensor_key(sensor))? {
-                let Some(row) = Self::get_row::<CursorRow>(txn, &self.cursors, &key)? else {
-                    continue;
+            for kind in kinds {
+                let moved = match self.cursor_in(txn, sensor, *kind)? {
+                    Some(row) => CursorRow {
+                        delays: row.delays,
+                        first_send_finished: row.first_send_finished,
+                        ..CursorRow::at(enabled_at)?
+                    },
+                    None if create_missing => CursorRow::at(enabled_at)?,
+                    None => continue,
                 };
-                let moved = CursorRow {
-                    delays: row.delays,
-                    first_send_finished: row.first_send_finished,
-                    ..CursorRow::at(enabled_at)?
-                };
-                Self::put_row(txn, &self.cursors, &key, &moved)?;
+                self.put_cursor(txn, sensor, *kind, &moved)?;
             }
         }
         Ok(())
@@ -364,8 +379,8 @@ impl Dai<'_> {
     /// of 24 hours and the longest arrival delay recorded in the last 30
     /// days up to `now`, rounded down to a slot boundary, never before the
     /// start of the slot holding the read floor nor of the slot holding the
-    /// last-enabled time of the sensor's customer, and never after the
-    /// restored cursor. The confirmed slots are cleared; the read floor and
+    /// effective enable time of the cursor's kind for the sensor's customer,
+    /// and never after the restored cursor. The confirmed slots are cleared; the read floor and
     /// the re-extract marks stay.
     fn move_cursors_back(
         &self,
@@ -375,7 +390,7 @@ impl Dai<'_> {
     ) -> Result<()> {
         let today = date_of(now)?;
         let customers = self.customer_sensors_in(txn)?;
-        let mut enabled_at: BTreeMap<u32, Option<i64>> = BTreeMap::new();
+        let mut settings: BTreeMap<u32, DaiSettings> = BTreeMap::new();
         for RestoredCursor {
             sensor,
             kind,
@@ -386,16 +401,13 @@ impl Dai<'_> {
             let mut cursor = slot_floor(row.cursor.saturating_sub(lookback))?;
             cursor = cursor.max(slot_floor(row.read_floor)?);
             if let Some(customer) = customers.customer(&sensor) {
-                let last_enabled = if let Some(time) = enabled_at.get(&customer) {
-                    *time
-                } else {
-                    let time = self
-                        .stored_settings(txn, customer)?
-                        .and_then(|settings| settings.last_enabled_time);
-                    enabled_at.insert(customer, time);
-                    time
+                let customer_settings = match settings.entry(customer) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        entry.insert(self.stored_settings(txn, customer)?.unwrap_or_default())
+                    }
                 };
-                if let Some(time) = last_enabled {
+                if let Some(time) = customer_settings.effective_enable_time(kind) {
                     cursor = cursor.max(slot_floor(time)?);
                 }
             }
@@ -407,11 +419,16 @@ impl Dai<'_> {
     }
 }
 
-/// Returns the read floor of a cursor row created at `now` for a sensor of
-/// a customer with `settings`: `now`, or the last-enabled time if the
-/// customer is enabled and that is later.
-fn creation_floor(settings: &DaiSettings, now: i64) -> i64 {
-    match settings.last_enabled_time {
+/// Returns the read floor of a cursor row of `kind` created at `now` for a
+/// sensor of a customer with `settings`: `now`, or, if the customer is
+/// enabled, the later of `now` and the effective enable time of `kind`.
+///
+/// For a customer that is enabled this is the later of `now`, its
+/// last-enabled time and the kind's `enabled_at`; a disabled customer's
+/// enable times are not used, as no observation of it is collected until it
+/// is turned on, which moves the rows again.
+fn creation_floor(settings: &DaiSettings, kind: DaiObservationKind, now: i64) -> i64 {
+    match settings.effective_enable_time(kind) {
         Some(enabled) if settings.device_account_identification => now.max(enabled),
         _ => now,
     }

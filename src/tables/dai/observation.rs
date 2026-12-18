@@ -382,15 +382,34 @@ pub(super) fn body_kind(body: &DaiObservationBody) -> DaiObservationKind {
         DaiObservationBody::SoftwareString { .. } => DaiObservationKind::SoftwareString,
         DaiObservationBody::DnsName { .. } => DaiObservationKind::DnsName,
         DaiObservationBody::IpActivity { .. } => DaiObservationKind::IpActivity,
+        DaiObservationBody::DhcpFingerprint { .. } => DaiObservationKind::DhcpFingerprint,
+        DaiObservationBody::AccountString { .. } => DaiObservationKind::AccountString,
+        DaiObservationBody::MdnsAdvert { .. } => DaiObservationKind::MdnsAdvert,
+        DaiObservationBody::ArpPair { .. } => DaiObservationKind::ArpPair,
+        DaiObservationBody::SynFingerprint { .. } => DaiObservationKind::SynFingerprint,
+        DaiObservationBody::RadiusSession { .. } => DaiObservationKind::RadiusSession,
+        DaiObservationBody::NbnsLlmnrName { .. } => DaiObservationKind::NbnsLlmnrName,
+        DaiObservationBody::SsdpAdvert { .. } => DaiObservationKind::SsdpAdvert,
+        DaiObservationBody::Dhcpv6Lease { .. } => DaiObservationKind::Dhcpv6Lease,
     }
 }
 
-/// Returns whether a string of `body` is longer than [`MAX_STRING_LEN`]
-/// bytes.
+/// Returns whether a string, a byte field or an element of a string list of
+/// `body` is longer than [`MAX_STRING_LEN`] bytes.
 fn has_long_string(body: &DaiObservationBody) -> bool {
     let long = |text: &String| text.len() > MAX_STRING_LEN;
+    let long_bytes = |bytes: &Vec<u8>| bytes.len() > MAX_STRING_LEN;
     match body {
-        DaiObservationBody::DhcpLease { hostname, .. } => hostname.as_ref().is_some_and(long),
+        DaiObservationBody::DhcpLease {
+            chaddr,
+            client_id,
+            hostname,
+            ..
+        } => {
+            long_bytes(chaddr)
+                || client_id.as_ref().is_some_and(long_bytes)
+                || hostname.as_ref().is_some_and(long)
+        }
         DaiObservationBody::Kerberos {
             realm,
             cname,
@@ -404,10 +423,51 @@ fn has_long_string(body: &DaiObservationBody) -> bool {
             ..
         } => long(workstation) || long(user) || long(domain),
         DaiObservationBody::SoftwareString { text, .. } => long(text),
-        DaiObservationBody::DnsName { name, .. } => long(name),
+        DaiObservationBody::DnsName { name, .. }
+        | DaiObservationBody::NbnsLlmnrName { name, .. } => long(name),
+        DaiObservationBody::DhcpFingerprint {
+            param_req_list,
+            class_id,
+            sname,
+            file,
+            ..
+        } => long_bytes(param_req_list) || long_bytes(class_id) || long(sname) || long(file),
+        DaiObservationBody::AccountString { account, .. } => long(account),
+        DaiObservationBody::MdnsAdvert {
+            host,
+            services,
+            txt,
+            ..
+        } => long(host) || services.iter().chain(txt).any(long),
+        DaiObservationBody::SynFingerprint { options, .. } => long_bytes(options),
+        DaiObservationBody::RadiusSession {
+            session_id,
+            user,
+            calling_station_id,
+            called_station_id,
+            nas_id,
+            nas_port_id,
+            ..
+        } => [
+            session_id,
+            user,
+            calling_station_id,
+            called_station_id,
+            nas_id,
+            nas_port_id,
+        ]
+        .into_iter()
+        .any(long),
+        DaiObservationBody::SsdpAdvert {
+            kind, usn, server, ..
+        } => long(kind) || long(usn) || long(server),
+        DaiObservationBody::Dhcpv6Lease {
+            duid, server_duid, ..
+        } => long_bytes(duid) || long_bytes(server_duid),
         DaiObservationBody::DhcpServer { .. }
         | DaiObservationBody::Service { .. }
-        | DaiObservationBody::IpActivity { .. } => false,
+        | DaiObservationBody::IpActivity { .. }
+        | DaiObservationBody::ArpPair { .. } => false,
     }
 }
 
@@ -424,13 +484,17 @@ fn rejection(
     if !slot.contains(&observation.first_seen) || !slot.contains(&observation.last_seen) {
         return Some("its first or last seen time is outside the slot");
     }
-    if let DaiObservationBody::DhcpLease { time, .. } = observation.body
+    if let DaiObservationBody::DhcpLease { time, .. }
+    | DaiObservationBody::RadiusSession { time, .. }
+    | DaiObservationBody::Dhcpv6Lease { time, .. } = observation.body
         && !slot.contains(&time)
     {
-        return Some("its DHCP lease time is outside the slot");
+        return Some("its record time is outside the slot");
     }
     if has_long_string(&observation.body) {
-        return Some("a string of its body is longer than 512 bytes");
+        return Some(
+            "a string, byte field or string list element of its body is longer than 512 bytes",
+        );
     }
     None
 }
@@ -676,6 +740,7 @@ impl Dai<'_> {
             batch,
             &slot,
             customer,
+            settings.is_kind_enabled(batch.kind),
             &mut state,
             &mut cursors,
             &observations,
@@ -713,6 +778,8 @@ impl Dai<'_> {
     ///
     /// `cursors` holds the cursor rows of the batch kind and of every
     /// late-slot kind, keyed by kind number, which the caller writes back.
+    /// With `kind_enabled` false, the batch kind is disabled for the
+    /// customer and every observation of the send is filtered.
     #[allow(clippy::too_many_arguments)] // The state of one send, passed apart to borrow it.
     fn finish(
         &self,
@@ -720,6 +787,7 @@ impl Dai<'_> {
         batch: &DaiObservationBatch,
         slot: &std::ops::Range<i64>,
         customer: u32,
+        kind_enabled: bool,
         state: &mut SensorState,
         cursors: &mut BTreeMap<u8, (DaiObservationKind, CursorRow)>,
         observations: &[DaiObservation],
@@ -734,6 +802,10 @@ impl Dai<'_> {
         let mut filtered = 0_u64;
         let mut stored = 0_usize;
         for observation in observations {
+            if !kind_enabled {
+                filtered += 1;
+                continue;
+            }
             if let Some(reason) = rejection(observation, kind, slot) {
                 tracing::warn!(
                     "dropping a DAI observation of sensor {sensor:?}, kind {}, slot {}: {reason}",
@@ -756,6 +828,14 @@ impl Dai<'_> {
                 observation,
             )?;
             stored += 1;
+        }
+        if !kind_enabled && filtered > 0 {
+            tracing::warn!(
+                "dropping {filtered} DAI observations of sensor {sensor:?}, kind {}, slot {}: \
+                 the kind is disabled for the sensor's customer",
+                kind_number(kind),
+                slot.start
+            );
         }
         if filtered > 0 {
             self.add_counter(

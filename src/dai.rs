@@ -123,9 +123,24 @@ impl Store {
     /// Returns the DAI settings of the customer.
     ///
     /// A customer with no stored settings reads as [`DaiSettings::default`]:
-    /// disabled, never enabled, an inactivity multiplier of 2, 24 hours
-    /// without a lease, 180 days of evidence aging, no Kerberos realm and
-    /// both revisions 0.
+    /// disabled, never enabled (no last-enabled and no first-enabled time),
+    /// an inactivity multiplier of 2, 24 hours without a lease, 180 days of
+    /// evidence aging, no Kerberos realm, both revisions 0, and every
+    /// settable observation kind on except `SynFingerprint`, none with an
+    /// enable time.
+    ///
+    /// The observation kinds O1, O3, O4, O5, O7, O8, O22 and O34 are always
+    /// on. The nine others (`DhcpFingerprint` 2, `AccountString` 6,
+    /// `MdnsAdvert` 19, `ArpPair` 20, `SynFingerprint` 21, `RadiusSession`
+    /// 27, `NbnsLlmnrName` 28, `SsdpAdvert` 29 and `Dhcpv6Lease` 31) are
+    /// settable, and [`DaiSettings::observation_kinds`] lists all nine in
+    /// number order with whether each is on and when it was last turned on.
+    /// [`DaiSettings::enabled_observation_kinds`] gives those on, in number
+    /// order: the `kinds` of the customer's sensors in the extractor
+    /// configuration. The *effective enable time* of a kind,
+    /// [`DaiSettings::effective_enable_time`], is the later of the kind's
+    /// `enabled_at` and the last-enabled time, and the last-enabled time
+    /// alone when the kind has no `enabled_at` or is always on.
     ///
     /// # Errors
     ///
@@ -140,22 +155,39 @@ impl Store {
     /// The settings revision is incremented and the relay site table
     /// revision is left as it is. Turning `device_account_identification` on
     /// sets the last-enabled time to the time of the write; turning it off,
-    /// or a write that leaves it on, keeps it. A write that changes
-    /// `device_account_identification` increments the configuration epoch of
-    /// every sensor of the customer. The customer's default site is created,
-    /// in the same transaction, if it has none.
+    /// or a write that leaves it on, keeps it. The first write that turns it
+    /// on while the first-enabled time is `None` sets that to the time of
+    /// the write; no later write changes it. A write that changes
+    /// `device_account_identification`, or the set of settable observation
+    /// kinds that are on, increments the configuration epoch of every sensor
+    /// of the customer. The customer's default site is created, in the same
+    /// transaction, if it has none.
     ///
-    /// Turning it on also moves, in the same transaction, every existing DAI
-    /// cursor row of the customer's sensors to the time of the write: the
-    /// read floor to it and the cursor to the start of the slot holding it,
-    /// with no confirmed slot and no re-extract mark. So a re-enable never
-    /// fills in the time it was off.
+    /// `update.observation_kinds` lists the settable kinds to have on; the
+    /// others are turned off. A kind the write turns on gets the time of the
+    /// write as its `enabled_at`, a kind it leaves on keeps its own, and a
+    /// kind off has none.
+    ///
+    /// Turning `device_account_identification` on also moves, in the same
+    /// transaction, every existing DAI cursor row of the customer's sensors
+    /// of a kind that is on to the time of the write: the read floor to it
+    /// and the cursor to the start of the slot holding it, with no confirmed
+    /// slot and no re-extract mark, keeping the arrival delays and whether a
+    /// send has finished. Turning a settable kind on moves the rows of that
+    /// kind of every sensor of the customer the same way and creates the
+    /// missing ones at the time of the write. So a re-enable never fills in
+    /// the time it was off. The rows of a kind that is off stay as they are.
+    /// The customer's sensors here are those the node table gives the
+    /// customer at the write; a sensor a site of the customer still lists
+    /// but the node table gives another customer keeps its rows as they are.
     ///
     /// # Errors
     ///
     /// Returns, inside the error and changing nothing,
     /// [`DaiConfigError::InvalidSettings`](crate::DaiConfigError::InvalidSettings)
-    /// if the multiplier or a duration is 0 or a realm name is empty, and
+    /// if the multiplier or a duration is 0, a realm name is empty, or
+    /// `observation_kinds` lists a kind that is always on or a kind twice
+    /// (with the field `observation_kinds`), and
     /// [`DaiConfigError::StaleRevision`](crate::DaiConfigError::StaleRevision)
     /// if `expected_revision` is not the stored settings revision. Returns an
     /// error if the database operation fails.
@@ -418,10 +450,13 @@ impl Store {
     ///
     /// `sensors` that is exactly `["all"]` stands for every customer sensor;
     /// any other list is answered for its customer sensors only, and the
-    /// other names are skipped. For each such sensor and each of the eight
-    /// observation kinds, an entry holds the cursor, the read floor and the
-    /// slots marked for re-extraction with their marks, ordered by slot
-    /// start. Entries are ordered by sensor name and then kind number.
+    /// other names are skipped. For each such sensor and each observation
+    /// kind on for its customer (the eight observation kinds that are always
+    /// on, and each settable kind the customer has on), an entry holds the
+    /// cursor, the read floor and the slots marked for re-extraction with
+    /// their marks, ordered by slot start. Entries are ordered by sensor name
+    /// and then kind number. A kind the customer has off gets no entry, and
+    /// no row is created for it; a stored row of it is kept, untouched.
     ///
     /// `range_days` lists, for each such sensor and each range evidence, the
     /// dates within the 30 days ending with the date of `now`, strictly
@@ -433,16 +468,20 @@ impl Store {
     /// version, both `None` for a date with no row, and they are ordered by
     /// sensor name, then date, then evidence. Listing them writes nothing.
     ///
-    /// A missing (sensor, kind) row is created in the same transaction, for
-    /// a disabled customer's sensor too: its read floor is `now`, or, for an
-    /// enabled customer, the later of `now` and its last-enabled time, and
-    /// its cursor the start of the slot holding the read floor. The first
+    /// A missing (sensor, kind) row of a kind that is on is created in the
+    /// same transaction, for a disabled customer's sensor too: its read floor
+    /// is `now`, or, for an enabled customer, the later of `now` and the
+    /// effective enable time of the kind (the later of the kind's
+    /// `enabled_at` and the last-enabled time; see
+    /// [`dai_settings`](Self::dai_settings)), and its cursor the start of the
+    /// slot holding the read floor. The first
     /// time a sensor gets cursor rows, `now` is recorded as its first cursor
-    /// time. Before it creates a row for a customer's sensor, the read reads
-    /// and increments the customer's `dai site policy guard` row and then
-    /// reads its settings, so a creation racing a settings write that turns
-    /// device identification on conflicts with it and is retried. A read
-    /// that creates nothing writes nothing.
+    /// time. The read reads the settings of each customer of the sensors for
+    /// update, and, before it creates a row for a customer's sensor, reads
+    /// and increments the customer's `dai site policy guard` row, so a
+    /// creation racing a settings write that turns device identification or
+    /// a kind on or off conflicts with it and is retried. A read that
+    /// creates nothing writes nothing.
     ///
     /// # Errors
     ///
@@ -495,6 +534,18 @@ impl Store {
     ///    that started more than 7 days before `now` widens the summary
     ///    instead of a per-slot row, first folding into it the slot's
     ///    per-slot row that retention has not folded yet.
+    ///
+    /// Finishing a send filters out, one at a time, each observation whose
+    /// body variant is not of the batch kind; whose first or last seen time,
+    /// or the `time` of a `DhcpLease`, `RadiusSession` or `Dhcpv6Lease`, is
+    /// outside the slot; or that has a string field, a byte field
+    /// (`Vec<u8>`) or an element of a string list longer than 512 bytes. If
+    /// the batch kind is a settable kind the customer has off when the send
+    /// finishes, every observation of the send is filtered out, and nothing
+    /// of it is stored or applied; the send is otherwise handled as any
+    /// other. Every filtered observation counts in the date's
+    /// filtered-at-receipt count, and the warnings logged name the sensor,
+    /// the kind number and the slot, never a value of the body.
     ///
     /// The method reads the customer's `dai site policy guard` row for update
     /// before it reads the settings, the configuration epoch, the site or
@@ -619,7 +670,9 @@ impl Store {
     ///   as relay DHCP whose site could not be determined. A customer without
     ///   a default site does not apply it and counts it as not applied.
     /// - **Evidence.** Every O1, O4 and O5 applied is indexed at its site and
-    ///   IP; the same observation applied again (stored again with a filled
+    ///   IP, and so is every O20 at its `ip`, every O27 with a `framed_ip` at
+    ///   it and every O31 of an address (with no `prefix_len`) at its `ip`;
+    ///   the same observation applied again (stored again with a filled
     ///   value or wider times, or from another sensor of the site) merges
     ///   into the evidence of its slot, kind and identifier hash and changes
     ///   no binding.
@@ -648,7 +701,11 @@ impl Store {
     ///   conflict if another device holds it) and moves the binding's last
     ///   strong evidence time, O3 sets the DHCP server flag, O7 widens a
     ///   service, O8 a software string and O22 adds a DNS name. None of them
-    ///   creates a device or a binding.
+    ///   creates a device or a binding. O20, O27 and O31 are not binding
+    ///   evidence and change no device or binding; O2, O6, O19, O21, O28 and
+    ///   O29, an O27 without a `framed_ip` and an O31 of a delegated prefix
+    ///   do nothing when applied. O22's `source`, and the `server_ip` of O4
+    ///   and O5, are stored but not read: every DNS name has the source DNS.
     /// - **History.** Each substantive device change increments its version
     ///   and writes one change entry.
     ///
@@ -929,21 +986,26 @@ impl Store {
     /// the subject id the evidence so far gives, when either holds:
     ///
     /// - `t` (a window's `to`) is after its site's compared time at that
-    ///   time. A sensor's compared time is the earliest of the cursors of
-    ///   its O1, O4 and O5 pairs, its last received record time, its
-    ///   resolver point and the earliest pending slots of its O1, O4 and O5
-    ///   pairs, each pair whose first send has not finished since its cursor
-    ///   row was created left out; with none of the three pairs left in it
-    ///   has none. A resolver point stored as caught up sets no limit; a
+    ///   time. The *gap kinds* are O1, O4 and O5, and each of O20, O27 and
+    ///   O31 the customer has on; a kind it has off never makes or delays a
+    ///   gap. A sensor's compared time is the earliest of the cursors of its
+    ///   pairs of the gap kinds, its last received record time, its resolver
+    ///   point and the earliest pending slots of its pairs of the gap kinds,
+    ///   each pair whose first send has not finished since its cursor row
+    ///   was created left out; with none of those pairs left in it has
+    ///   none. A resolver point stored as caught up sets no limit; a
     ///   sensor with none stored (never applied) takes the earliest of its
-    ///   earliest pending slots of every kind. A site's compared time at a
+    ///   earliest pending slots of the kinds the customer has on. A stored
+    ///   resolver point that only earliest pending slots of kinds the
+    ///   customer has off hold back (no kind on has one at or before it)
+    ///   is replaced the same way. A site's compared time at a
     ///   time `u` is the earliest compared time among the sensors whose site
     ///   at `u` is the site and whose last received record time is within
     ///   24 hours before `now` (and not after it), or, if none is, that of
     ///   the one with the
     ///   latest last received record time.
-    /// - `t` (a part of the window) lies in a catch-up gap of an O1, O4 or
-    ///   O5 pair of one of the customer's sensors whose site at that time
+    /// - `t` (a part of the window) lies in a catch-up gap of a pair of a gap
+    ///   kind of one of the customer's sensors whose site at that time
     ///   was the item's site, even if a binding was opened there later.
     ///
     /// **Explanation.** Each deciding binding with its start, end, whether
@@ -1114,15 +1176,17 @@ impl Store {
     /// Returns the customer's collection status at `now`, as one database
     /// snapshot holds it.
     ///
-    /// It lists, per stored site, the latest time a send carrying DHCP,
-    /// Kerberos and NTLM observations finished for one of its current
-    /// sensors, with that sensor, active query enable state, DNS availability,
-    /// last query, daily and thirty-day counts and up to 10,000 waiting targets,
-    /// the current sensors the evidence gap's
-    /// 24-hour rule leaves out of the site's compared time, and the pairs
-    /// left out because their first send has not finished; per sensor of
-    /// the customer, its current site, last received record time, and the
-    /// cursor and lag (`now` minus the cursor) of each kind; the catch-up
+    /// It lists, per stored site, for each gap kind (O1, O4 and O5, then each
+    /// of O20, O27 and O31 the customer has on, in kind number order; see
+    /// [`dai_resolve`](Self::dai_resolve)) the latest time a send carrying
+    /// observations of it finished for one of its current sensors, with that
+    /// sensor, active query enable state, DNS availability, last query,
+    /// daily and thirty-day counts and up to 10,000 waiting targets, the
+    /// current sensors the evidence gap's 24-hour rule leaves out of the
+    /// site's compared time, and the pairs of the gap kinds left out because
+    /// their first send has not finished; per sensor of the customer, its
+    /// current site, last received record time, and the cursor and lag
+    /// (`now` minus the cursor) of each kind the customer has on; the catch-up
     /// gaps still stored; the daily counts of slots skipped by the catch-up
     /// limit, relay DHCP whose site could not be determined, observations
     /// filtered at receipt and observations not applied; and the number of
