@@ -68,10 +68,17 @@
 //! application, retention or another operation is never refused for that
 //! and never loses the other's change. A device's version and change
 //! history follow its row: only a change to an identifier, a name, the
-//! operator asset id, the memo, the origin, the verdict or the activity, or
-//! a merge or a split, increments the version and writes one change entry,
-//! and only when a value actually changes. Their refusals are a
+//! operator asset id, the memo, the origin, the verdict, the activity or an
+//! inferred value, or a merge or a split, increments the version and writes
+//! one change entry, and only when a value actually changes. Their refusals are a
 //! [`DaiDeviceError`](crate::DaiDeviceError) inside the error.
+//!
+//! # Classification
+//!
+//! A change of an input of a device's [`DaiDeviceClassification`], which
+//! holds the rules, computes it again in the same transaction, with the
+//! tables of the applied classification pack. A change of an inferred value
+//! is a change of the device like the others.
 //!
 //! # Active queries
 //!
@@ -99,6 +106,8 @@
 //! it from the removal on; a merge makes the survivor the owner wherever an
 //! absorbed device was; a split makes the new device the owner of each
 //! moved identifier wherever the device split was.
+//!
+//! [`DaiDeviceClassification`]: crate::DaiDeviceClassification
 
 use std::net::IpAddr;
 
@@ -116,8 +125,8 @@ use crate::{
 };
 
 impl Store {
-    fn dai(&self) -> Dai<'_> {
-        self.states.dai()
+    pub(crate) fn dai(&self) -> Dai<'_> {
+        self.states.dai().with_packs(&self.classification)
     }
 
     /// Returns the DAI settings of the customer.
@@ -412,7 +421,7 @@ impl Store {
     /// for update before its bindings and evidence and write it, so a writer
     /// of the address racing the deletion conflicts; its fixed IPs,
     /// conflicts, services, software strings, DHCP fingerprints, observed
-    /// attributes and device changes; then the
+    /// attributes, device classifications and device changes; then the
     /// customer's active query settings, site settings, IP state, answers and
     /// daily counts; then its settings, sites, relay site table and site
     /// policy guard.
@@ -623,6 +632,16 @@ impl Store {
     ///    than 180 days ago, with one change entry of source expiry per device; a name
     ///    an operator set never expires.
     ///
+    /// The services, software strings, DHCP fingerprints and observed
+    /// attributes are deleted device by device, the fingerprints of a MAC
+    /// with the device that holds it. A row is checked again in the
+    /// transaction that deletes it, so one seen again meanwhile stays. The
+    /// same transaction computes the device's [`DaiDeviceClassification`]
+    /// without the rows it deletes, at `now`, so this call can change a
+    /// device's version: a change of an inferred value is one version step
+    /// and one change entry of source expiry. The classifications themselves
+    /// never expire.
+    ///
     /// Devices, identifiers (including the ownership history of a MAC an
     /// import removed from its device) and fixed IPs are never removed by
     /// retention.
@@ -634,6 +653,8 @@ impl Store {
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
+    ///
+    /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
     pub fn apply_dai_retention(&self, now: i64) -> Result<()> {
         self.dai().apply_retention(now)
     }
@@ -651,7 +672,9 @@ impl Store {
     /// observations of any kind, or `None`, "caught up", if none remain. The
     /// resolver point is written even when nothing was applied, so a caller
     /// can call again for the sensor until it is caught up. `now` is used
-    /// only for the date of a counter.
+    /// for the date of a counter and as the computation time of the device
+    /// classifications it computes; change entries carry the time of the
+    /// observation instead.
     ///
     /// The rules read only the pending observation (body, first seen, last
     /// seen), so the observations of a slot already folded into the
@@ -718,9 +741,10 @@ impl Store {
     ///   O21 touches it only if its optional MAC matches a held MAC identifier,
     ///   like an unverified O4. It leaves binding last strong, inactivity and
     ///   end unchanged. These kinds create no device or binding and write no
-    ///   evidence. Attribute and fingerprint writes add no version or change.
-    ///   No device type, OS or product is inferred. A customer without a
-    ///   default site applies none of these and counts them as not applied.
+    ///   evidence. Attribute and fingerprint writes by themselves add no
+    ///   version or change; what is inferred from them does. A customer
+    ///   without a default site applies none of these and counts them as not
+    ///   applied.
     /// - **Names.** O22 maps Query, Canonical and Ptr to `dns_query`,
     ///   `dns_canonical` and `dns_ptr`. O19 host adds mdns; O28 name adds nbns
     ///   or llmnr by source. They touch only the device of the covering
@@ -730,8 +754,17 @@ impl Store {
     ///   llmnr, mdns, dhcp, operator. The newest name of the highest source
     ///   represents the device; change entries use these source spellings.
     ///   The server IP of O4 and O5 is stored but not read.
+    /// - **Classification.** An observation that adds a DHCP fingerprint, an
+    ///   attribute, a software string or a service, sets the DHCP server
+    ///   flag, or attaches a MAC to a device or moves it computes the
+    ///   [`DaiDeviceClassification`] of each device concerned from all its
+    ///   inputs, at `now`. One that only widens seen times computes none. A
+    ///   fingerprint concerns the device that holds its MAC now; if none
+    ///   does, it counts once one does.
     /// - **History.** Each substantive device change increments its version
-    ///   and writes one change entry.
+    ///   and writes one change entry. A change of an inferred value is one,
+    ///   in the same entry as the observation's other changes of the device,
+    ///   with the observation's kind as its source.
     ///
     /// Applying reads no per-kind enablement: receipt drops disabled kinds
     /// when a send finishes. Turning one off leaves already queued rows
@@ -747,12 +780,16 @@ impl Store {
     /// pending observation it applies for update, so a store overwriting it
     /// conflicts; and reads each address's `dai ip state` row for update
     /// before its bindings or evidence, writing it whenever it changes them,
-    /// so two applications at one address conflict.
+    /// so two applications at one address conflict. It conflicts likewise
+    /// with any other write that computes one of the same devices, and with
+    /// an apply of a classification pack if it computes any.
     ///
     /// # Errors
     ///
     /// Returns an error, writing nothing, if `max_count` is 0, and an error
     /// if the database operation fails.
+    ///
+    /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
     pub fn apply_dai_slot(
         &self,
         sensor: &str,
@@ -790,7 +827,9 @@ impl Store {
     /// (its bindings stay, and the MAC belongs to no device from the import
     /// time until a device next takes it), and a fixed IP it does not list
     /// is deleted. Its machine accounts and observed names stay. A MAC or
-    /// asset id the row adds is last confirmed at the import time. A row that
+    /// asset id the row adds is last confirmed at the import time. A MAC the
+    /// row adds or removes computes the device's [`DaiDeviceClassification`]
+    /// again, in the row's transaction and change entry. A row that
     /// changes the device writes one version and one change entry of source
     /// import (kind created or changed); a row equal to the stored values
     /// writes none and is reported as updated.
@@ -803,6 +842,8 @@ impl Store {
     /// [`DAI_IMPORT_MAX_ROWS`](crate::DAI_IMPORT_MAX_ROWS) rows. Returns an
     /// error if the database operation fails, the rows before the failing
     /// one being written.
+    ///
+    /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
     pub fn import_dai_devices(
         &self,
         customer_id: u32,
@@ -843,6 +884,10 @@ impl Store {
     /// naming the other side (the survivor's names the first absorbed
     /// device).
     ///
+    /// The survivor's [`DaiDeviceClassification`] is computed again from the
+    /// inputs it has then, a change of an inferred value being part of its
+    /// entry, and those of the absorbed devices are deleted.
+    ///
     /// # Errors
     ///
     /// Returns, inside the error and changing nothing, a
@@ -852,6 +897,8 @@ impl Store {
     /// of, the survivor; `AssetIdConflict` if two of the devices carry
     /// different operator asset ids. Returns an error if the database
     /// operation fails.
+    ///
+    /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
     pub fn merge_dai_devices(
         &self,
         customer_id: u32,
@@ -885,7 +932,8 @@ impl Store {
     /// moves only when a binding of the new device at its stored site and IP
     /// covers its last seen time; otherwise it stays. MAC-keyed fingerprints
     /// do not move. Both devices get one change entry of kind split, source operator, naming the
-    /// other.
+    /// other. The [`DaiDeviceClassification`] of each is computed from the
+    /// inputs it has then, as part of its entry.
     ///
     /// # Errors
     ///
@@ -895,6 +943,8 @@ impl Store {
     /// the customer; `IdentifierNotOnDevice` if one is not on it;
     /// `SplitAllIdentifiers` if they are all of its identifiers. Returns an
     /// error if the database operation fails.
+    ///
+    /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
     pub fn split_dai_device(
         &self,
         customer_id: u32,
@@ -935,8 +985,13 @@ impl Store {
     /// Sets the operator-removed flag of the service of `device` on `port`
     /// of the IP protocol number `protocol`.
     ///
-    /// A later observation of the service keeps the flag. The device's
-    /// version does not change.
+    /// A later observation of the service keeps the flag. Setting it
+    /// computes the device's [`DaiDeviceClassification`] again, at the
+    /// current time, so this call can change the device's version: if an
+    /// inferred value changes, it writes one version and one change entry of
+    /// source operator. No rule uses services yet, so that happens only where
+    /// another classification pack was applied since the device was last
+    /// computed. A flag already set changes nothing.
     ///
     /// # Errors
     ///
@@ -944,6 +999,8 @@ impl Store {
     /// [`DaiDeviceError`](crate::DaiDeviceError): `UnknownDevice` if `device`
     /// names no device of the customer; `UnknownService` if it has no such
     /// service. Returns an error if the database operation fails.
+    ///
+    /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
     pub fn remove_dai_service(
         &self,
         customer_id: u32,
@@ -952,7 +1009,7 @@ impl Store {
         protocol: u8,
     ) -> Result<()> {
         self.dai()
-            .remove_service(customer_id, device, port, protocol)
+            .remove_service(customer_id, device, port, protocol, &now_nanos)
     }
 
     /// Returns, ordered by sensor name, every sensor with pending DAI
@@ -993,8 +1050,10 @@ impl Store {
     ///
     /// The answer includes the resolved site's display name only for a
     /// multi-site customer at a stored non-default site, and the representative
-    /// device name whenever its subject is `dev:`, including an evidence gap.
-    /// Both names come from the same snapshot as the subject.
+    /// device name and the values of the [`DaiDeviceClassification`] whenever
+    /// its subject is `dev:`, including an evidence gap. The classification is
+    /// the device's current one, whatever the item's time, and empty if none
+    /// was computed. All come from the same snapshot as the subject.
     ///
     /// A binding is in effect over `[start, effective end)`, its effective
     /// end the earlier of its stored end, when that is not estimated, and
@@ -1069,6 +1128,7 @@ impl Store {
     /// [`DAI_EXPLANATION_EVIDENCE_ROWS`]: crate::DAI_EXPLANATION_EVIDENCE_ROWS
     /// [`DaiResolveError::TooManyItems`]: crate::DaiResolveError::TooManyItems
     /// [`DAI_RESOLVE_MAX_ITEMS`]: crate::DAI_RESOLVE_MAX_ITEMS
+    /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
     pub fn dai_resolve(
         &self,
         customer_id: u32,
@@ -1093,12 +1153,23 @@ impl Store {
     /// range matches a device whose first-to-last seen range overlaps it; a
     /// device never observed never matches it.
     ///
+    /// Each row carries the values of the device's
+    /// [`DaiDeviceClassification`], empty if none was computed, and whether a
+    /// field is in conflict. The device type, OS family and vendor filters
+    /// match the value; a field that is empty or in conflict matches none of
+    /// them. The vendor filter is a case-insensitive part of the vendor, with
+    /// surrounding whitespace trimmed, an empty one matching every device.
+    /// `type_unknown` selects the devices whose type is empty or in conflict
+    /// if `true`, the others if `false`.
+    ///
     /// A starting device id in `page` that is an old id is followed through
     /// its alias, so the page starts at the current device's place.
     ///
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
+    ///
+    /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
     pub fn dai_devices(
         &self,
         customer_id: u32,
@@ -1169,11 +1240,15 @@ impl Store {
     /// by the device, newest last seen first, and its observed attributes,
     /// by kind number then newest last seen first. Both include the body and
     /// first and last seen times; fingerprints include MAC, attributes include
-    /// kind and attachment site token and IP.
+    /// kind and attachment site token and IP. It also holds the device's
+    /// whole [`DaiDeviceClassification`], with the evidence of each value,
+    /// empty if none was computed.
     ///
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
+    ///
+    /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
     pub fn dai_device(
         &self,
         customer_id: u32,

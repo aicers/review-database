@@ -29,10 +29,10 @@ pub(super) const ROLES: &str = "roles.jsonl";
 pub(super) const NORMALIZE: &str = "normalize.jsonl";
 pub(super) const PRODUCTS: &str = "products.jsonl";
 
-/// The prefix lengths an OUI rule may have, in bits.
-const OUI_BITS: [u8; 3] = [24, 28, 36];
-/// The initial TTLs a rule may name.
-const INITIAL_TTLS: [u8; 3] = [64, 128, 255];
+/// The prefix lengths an OUI rule may have, in bits, shortest first.
+pub(super) const OUI_BITS: [u8; 3] = [24, 28, 36];
+/// The initial TTLs a rule may name, lowest first.
+pub(super) const INITIAL_TTLS: [u8; 3] = [64, 128, 255];
 
 /// The content of a classification pack: every file of it but `eol.jsonl`,
 /// which this crate does not read.

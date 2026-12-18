@@ -28,6 +28,9 @@ use super::{
     observation::ActivityRow,
     view::{CustomerView, in_effect_at, reported_end},
 };
+use crate::classification::{
+    DaiClassificationSummary, DaiDeviceClassification, DaiDeviceType, DaiOsFamily,
+};
 
 /// How long an IP device row stays listed after its last seen time: 30
 /// days.
@@ -309,6 +312,17 @@ pub struct DaiDeviceFilter {
     /// Matches a device whose `[first seen, last seen]` overlaps it; a
     /// device with no seen times never matches.
     pub seen: Option<DaiTimeRange>,
+    /// The inferred device types. Like the next two, it matches no device
+    /// whose field is empty or in conflict.
+    pub device_types: Option<Vec<DaiDeviceType>>,
+    /// The inferred OS families.
+    pub os_families: Option<Vec<DaiOsFamily>>,
+    /// A part of the inferred vendor, ignoring case and surrounding
+    /// whitespace; an empty one matches every device.
+    pub vendor: Option<String>,
+    /// `true` matches the devices whose type is empty or in conflict,
+    /// `false` the others.
+    pub type_unknown: Option<bool>,
 }
 
 /// An IP address a device holds now.
@@ -349,6 +363,8 @@ pub struct DaiDeviceListRow {
     /// The binding with the latest start, for a device with no current IP
     /// that has a binding.
     pub latest_binding: Option<DaiBindingSpan>,
+    /// The inferred type, OS and vendor.
+    pub classification: DaiClassificationSummary,
 }
 
 /// The filter of the IP device rows; each field absent matches every row.
@@ -498,6 +514,8 @@ pub struct DaiDeviceDetail {
     pub dhcp_fingerprints: Vec<super::DaiDhcpFingerprint>,
     /// Observed attributes, by kind number then newest last sighting first.
     pub observed_attributes: Vec<super::DaiObservedAttribute>,
+    /// What is inferred of the device; empty if it was never computed.
+    pub classification: DaiDeviceClassification,
     /// In version order.
     pub changes: Vec<DaiDeviceChange>,
     /// The old ids aliased to it, ordered by time and then id.
@@ -561,6 +579,33 @@ fn location_matches(
         && network.is_none_or(|network| network.contains(&ip))
 }
 
+/// Returns whether a device classified as `classification` matches the
+/// fields of `filter` on it.
+fn classification_matches(
+    filter: &DaiDeviceFilter,
+    classification: &DaiClassificationSummary,
+) -> bool {
+    let device_type = classification.device_type.value();
+    let vendor_part = filter.vendor.as_deref().unwrap_or_default();
+    let vendor_part = vendor_part.trim().to_lowercase();
+    filter
+        .device_types
+        .as_ref()
+        .is_none_or(|types| device_type.is_some_and(|value| types.contains(value)))
+        && filter.os_families.as_ref().is_none_or(|families| {
+            let family = classification.os_family.value();
+            family.is_some_and(|value| families.contains(value))
+        })
+        && (vendor_part.is_empty()
+            || classification
+                .vendor
+                .value()
+                .is_some_and(|vendor| vendor.to_lowercase().contains(&vendor_part)))
+        && filter
+            .type_unknown
+            .is_none_or(|unknown| unknown == device_type.is_none())
+}
+
 /// Returns the MAC address `text` spells as `aa:bb:cc:dd:ee:ff`,
 /// `aa-bb-cc-dd-ee-ff` or `aabb.ccdd.eeff`, in any case, as lowercase
 /// colon-separated hex, or `None` if it spells none.
@@ -589,14 +634,15 @@ fn parse_mac(text: &str) -> Option<String> {
 }
 
 /// Returns the side whose `dai software strings` key byte is `number`.
-fn side_from_number(number: u8) -> Option<DaiSide> {
+pub(super) fn side_from_number(number: u8) -> Result<DaiSide> {
     [DaiSide::Client, DaiSide::Server]
         .into_iter()
         .find(|side| side_number(*side) == number)
+        .with_context(|| format!("invalid DAI software side {number}"))
 }
 
 /// Returns the source whose `dai software strings` key byte is `number`.
-fn source_from_number(number: u8) -> Option<DaiSoftwareSource> {
+pub(super) fn source_from_number(number: u8) -> Result<DaiSoftwareSource> {
     [
         DaiSoftwareSource::Ssh,
         DaiSoftwareSource::HttpUserAgent,
@@ -604,6 +650,7 @@ fn source_from_number(number: u8) -> Option<DaiSoftwareSource> {
     ]
     .into_iter()
     .find(|source| software_source_number(*source) == number)
+    .with_context(|| format!("invalid DAI software source {number}"))
 }
 
 impl Dai<'_> {
@@ -693,6 +740,9 @@ impl Dai<'_> {
                 }
             }
             let listed = self.device_list_row(&snapshot, customer, device, &row, &aliases, now)?;
+            if !classification_matches(filter, &listed.classification) {
+                continue;
+            }
             let current_ips = &listed.current_ips;
             let latest_binding = &listed.latest_binding;
             if sites.is_some() || network.is_some() {
@@ -786,6 +836,7 @@ impl Dai<'_> {
             last_seen: row.last_seen,
             current_ips,
             latest_binding,
+            classification: self.classification_summary(snapshot, customer, device)?,
         })
     }
 
@@ -976,6 +1027,7 @@ impl Dai<'_> {
             software,
             dhcp_fingerprints,
             observed_attributes,
+            classification: self.classification_in(&snapshot, customer, current)?,
             changes,
             aliases,
         }))
@@ -1058,10 +1110,8 @@ impl Dai<'_> {
             let (_, side, source, text) = decode_software_key(&key)?;
             let times: SeenTimes = super::super::deserialize(&value)?;
             software.push(DaiSoftware {
-                side: side_from_number(side)
-                    .with_context(|| format!("invalid DAI software side {side}"))?,
-                source: source_from_number(source)
-                    .with_context(|| format!("invalid DAI software source {source}"))?,
+                side: side_from_number(side)?,
+                source: source_from_number(source)?,
                 text,
                 first_seen: times.first_seen,
                 last_seen: times.last_seen,

@@ -313,6 +313,8 @@ pub(super) const DAI_SERVICES: &str = "dai services";
 pub(super) const DAI_DHCP_FINGERPRINTS: &str = "dai dhcp fingerprints";
 /// Observed attribute bodies attached to each device.
 pub(super) const DAI_DEVICE_ATTRIBUTES: &str = "dai device attributes";
+/// What was inferred of each device with the applied classification pack.
+pub(super) const DAI_DEVICE_CLASSIFICATION: &str = "dai device classification";
 /// The software strings of each device.
 pub(super) const DAI_SOFTWARE_STRINGS: &str = "dai software strings";
 /// The change history of each device.
@@ -471,7 +473,7 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 138] = [
+pub(crate) const MAP_NAMES: [&str; 139] = [
     AGENTS,
     BATCH_INFO,
     CATEGORY,
@@ -578,6 +580,7 @@ pub(crate) const MAP_NAMES: [&str; 138] = [
     DAI_SOFTWARE_STRINGS,
     DAI_DHCP_FINGERPRINTS,
     DAI_DEVICE_ATTRIBUTES,
+    DAI_DEVICE_CLASSIFICATION,
     DAI_DEVICE_CHANGES,
     ENGINE_EXCLUSION_COUNTS,
     DETECTION_EVENT_ARRIVAL,

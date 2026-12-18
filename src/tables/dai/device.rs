@@ -34,8 +34,14 @@ use rocksdb::IteratorMode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Dai, KeyReader, KeyWriter, RawRow, Txn, kind_number, observation::IdHash, sensor_key};
-use crate::Map;
+use super::{
+    Dai, KeyReader, KeyWriter, RawRow, Txn, classify::Classifier, kind_number, observation::IdHash,
+    sensor_key,
+};
+use crate::{
+    Map,
+    classification::{DaiDeviceClassification, DaiInferredField},
+};
 
 /// The number of bytes of a MAC address.
 const MAC_LEN: usize = 6;
@@ -1204,6 +1210,8 @@ pub(crate) struct DeviceEdit {
     fields: Vec<FieldChange>,
     /// Whether the row differs from the stored one.
     dirty: bool,
+    /// Whether an input of the device's classification changed.
+    inputs_changed: bool,
 }
 
 impl DeviceEdit {
@@ -1215,6 +1223,7 @@ impl DeviceEdit {
             related_device: None,
             fields: Vec::new(),
             dirty: created,
+            inputs_changed: false,
         }
     }
 
@@ -1226,6 +1235,50 @@ impl DeviceEdit {
             after,
         });
         self.dirty = true;
+    }
+
+    /// Has the classification computed again when the edits are written.
+    ///
+    /// The methods here that change an input call it themselves; a caller
+    /// that adds or deletes a row of an input table, or changes a service's
+    /// removed flag, calls it.
+    pub(crate) fn mark_inputs_changed(&mut self) {
+        self.inputs_changed = true;
+    }
+
+    /// Records the change of each field of the classification whose value,
+    /// grade or origin differs between `before` and `after`.
+    fn change_classification(
+        &mut self,
+        before: &DaiDeviceClassification,
+        after: &DaiDeviceClassification,
+    ) -> Result<()> {
+        self.change_inferred("device_type", &before.device_type, &after.device_type)?;
+        self.change_inferred("os_family", &before.os_family, &after.os_family)?;
+        self.change_inferred("os_name", &before.os_name, &after.os_name)?;
+        self.change_inferred("os_version", &before.os_version, &after.os_version)?;
+        self.change_inferred("vendor", &before.vendor, &after.vendor)
+    }
+
+    fn change_inferred<T: PartialEq + Serialize>(
+        &mut self,
+        field: &str,
+        before: &DaiInferredField<T>,
+        after: &DaiInferredField<T>,
+    ) -> Result<()> {
+        if before.inferred == after.inferred {
+            return Ok(());
+        }
+        let json = |field: &DaiInferredField<T>| {
+            serde_json::to_string(&field.inferred).context("cannot encode an inferred value")
+        };
+        self.change(
+            &format!("classification.{field}"),
+            ChangeOp::Set,
+            json(before)?,
+            json(after)?,
+        );
+        Ok(())
     }
 
     /// Widens the first and last seen times by `[first, last]`, and returns
@@ -1318,6 +1371,7 @@ impl DeviceEdit {
             return;
         }
         self.row.identifiers.push(id.clone());
+        self.inputs_changed |= id.kind == IdentifierKind::Mac;
         self.change(
             "identifiers",
             ChangeOp::Add,
@@ -1331,6 +1385,7 @@ impl DeviceEdit {
         let before = self.row.identifiers.len();
         self.row.identifiers.retain(|held| held != id);
         if self.row.identifiers.len() != before {
+            self.inputs_changed |= id.kind == IdentifierKind::Mac;
             self.change(
                 "identifiers",
                 ChangeOp::Remove,
@@ -1386,6 +1441,7 @@ impl DeviceEdit {
             return;
         }
         self.row.was_dhcp_server = true;
+        self.inputs_changed = true;
         self.change(
             "was_dhcp_server",
             ChangeOp::Set,
@@ -1400,14 +1456,17 @@ impl DeviceEdit {
     }
 
     /// Makes the change a merge or a split with `device`, which writes one
-    /// change entry of that kind naming it whatever else changes.
+    /// change entry of that kind naming it whatever else changes, and has
+    /// the classification computed again.
     pub(crate) fn mark(&mut self, kind: ChangeKind, device: Uuid) {
         self.kind = Some(kind);
         self.relate(device);
         self.dirty = true;
+        self.inputs_changed = true;
     }
 
-    /// Deletes the row when the edits are written, after its change entry.
+    /// Deletes the row, and that of the classification, when the edits are
+    /// written, after its change entry.
     pub(crate) fn delete(&mut self) {
         self.deleted = true;
         self.dirty = true;
@@ -1530,6 +1589,11 @@ impl DeviceEdits {
     /// incrementing the device's version and writing one change entry of
     /// `source` at `time`, and deletes each device an edit deletes after
     /// writing its entry.
+    ///
+    /// It first computes the classification of every device whose inputs
+    /// changed, from what `txn` holds by now, so the caller has written
+    /// every other row. A change of an inferred value is part of the
+    /// device's one entry.
     pub(crate) fn flush(
         self,
         dai: &Dai<'_>,
@@ -1537,8 +1601,29 @@ impl DeviceEdits {
         customer: u32,
         source: ChangeSource,
         time: i64,
+        classifier: &Classifier,
     ) -> Result<()> {
+        // Every one is read for update before any input is: a fingerprint of
+        // a MAC that moves between two of the devices may be missed by the
+        // scan for one and conflict only on the row of the other.
+        let mut stored_results = BTreeMap::new();
+        for (device, edit) in &self.edits {
+            if edit.inputs_changed || edit.deleted {
+                let stored = dai.lock_classification(txn, customer, *device)?;
+                stored_results.insert(*device, stored.unwrap_or_default());
+            }
+        }
         for (device, mut edit) in self.edits {
+            if let Some(before) = stored_results.get(&device) {
+                let key = device_key(customer, device);
+                if edit.deleted {
+                    Dai::delete_row(txn, &dai.classifications, &key)?;
+                } else {
+                    let after = dai.classify(txn, customer, device, &edit.row, classifier)?;
+                    edit.change_classification(before, &after)?;
+                    Dai::put_row(txn, &dai.classifications, &key, &after)?;
+                }
+            }
             if !edit.dirty {
                 continue;
             }

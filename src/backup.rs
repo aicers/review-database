@@ -1351,6 +1351,7 @@ mod tests {
                                       \"dai counters\", \"dai cursors\", \
                                       \"dai customer settings\", \"dai device aliases\", \
                                       \"dai device attributes\", \"dai device bindings\", \"dai device changes\", \
+                                      \"dai device classification\", \
                                       \"dai device identifiers\", \"dai devices\", \"dai dhcp fingerprints\", \
                                       \"dai earliest pending\", \"dai evidence\", \
                                       \"dai fixed ips\", \"dai ip activity\", \"dai ip state\", \
@@ -1395,10 +1396,14 @@ mod tests {
 
     const OBSERVED_FAMILIES: [&str; 2] = ["dai device attributes", "dai dhcp fingerprints"];
 
-    /// The families of the device classification packs, which every backup of
-    /// the `0.90.0` release and earlier lacks.
-    const CLASSIFICATION_FAMILIES: [&str; 2] =
-        [DAI_CLASSIFICATION_PACK_ARCHIVES, DAI_CLASSIFICATION_PACKS];
+    /// The families of the device classification packs and of the devices
+    /// classified with them, which every backup of the `0.90.0` release and
+    /// earlier lacks.
+    const CLASSIFICATION_FAMILIES: [&str; 3] = [
+        DAI_CLASSIFICATION_PACK_ARCHIVES,
+        DAI_CLASSIFICATION_PACKS,
+        "dai device classification",
+    ];
 
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
@@ -1924,7 +1929,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 138);
+        assert_eq!(MAP_NAMES.len(), 139);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2007,7 +2012,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 138);
+        assert_eq!(MAP_NAMES.len(), 139);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2088,7 +2093,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 138);
+        assert_eq!(MAP_NAMES.len(), 139);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2151,7 +2156,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 138);
+        assert_eq!(MAP_NAMES.len(), 139);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2206,7 +2211,7 @@ mod tests {
         );
     }
 
-    /// A backup of the `0.90.0` release lacks the two classification pack
+    /// A backup of the `0.90.0` release lacks the three classification
     /// families and is refused by id and as the latest, without restoring
     /// anything.
     #[test]
@@ -2228,7 +2233,8 @@ mod tests {
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
              families [], missing column families [\"dai classification pack archives\", \
-             \"dai classification packs\"]; nothing was restored"
+             \"dai classification packs\", \"dai device classification\"]; nothing was \
+             restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);

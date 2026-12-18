@@ -67,35 +67,43 @@ pub(super) fn attribute_key(
 }
 
 impl Dai<'_> {
+    /// Stores the DHCP fingerprint `row` of `mac`, widening the times of a
+    /// row with the same body, and returns whether it added a row.
     pub(super) fn write_fingerprint(
         &self,
         txn: &Txn<'_>,
         customer: u32,
-        mac: [u8; 6],
+        mac: &str,
         row: &ObservedRow,
-    ) -> Result<()> {
-        let mut key = fingerprint_prefix(customer, &mac_text(mac));
+    ) -> Result<bool> {
+        let mut key = fingerprint_prefix(customer, mac);
         key.extend_from_slice(&identifier_hash(&row.body)?);
-        let mut merged = Self::get_row::<ObservedRow>(txn, &self.fingerprints, &key)?
-            .unwrap_or_else(|| row.clone());
+        let stored = Self::get_row::<ObservedRow>(txn, &self.fingerprints, &key)?;
+        let added = stored.is_none();
+        let mut merged = stored.unwrap_or_else(|| row.clone());
         merged.widen(row);
-        Self::put_row(txn, &self.fingerprints, &key, &merged)
+        Self::put_row(txn, &self.fingerprints, &key, &merged)?;
+        Ok(added)
     }
 
+    /// Stores the observed attribute `row` of `device`, widening the times of
+    /// a row with the same body, and returns whether it added a row.
     pub(super) fn write_attribute(
         &self,
         txn: &Txn<'_>,
         customer: u32,
         device: Uuid,
         row: &AttributeRow,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Serializes insertions with operator merge and split scans.
         self.lock_device(txn, customer, device)?;
         let key = attribute_key(customer, device, &row.observed.body)?;
-        let mut merged = Self::get_row::<AttributeRow>(txn, &self.attributes, &key)?
-            .unwrap_or_else(|| row.clone());
+        let stored = Self::get_row::<AttributeRow>(txn, &self.attributes, &key)?;
+        let added = stored.is_none();
+        let mut merged = stored.unwrap_or_else(|| row.clone());
         merged.widen(row);
-        Self::put_row(txn, &self.attributes, &key, &merged)
+        Self::put_row(txn, &self.attributes, &key, &merged)?;
+        Ok(added)
     }
 
     pub(super) fn merge_attributes(
@@ -133,7 +141,8 @@ pub struct DaiDhcpFingerprint {
 pub struct DaiObservedAttribute {
     /// The observation kind.
     pub kind: DaiObservationKind,
-    /// The body as received; no type, OS or product is inferred.
+    /// The body as received. What is inferred from it is kept apart, in the
+    /// device's [`DaiDeviceClassification`](crate::DaiDeviceClassification).
     pub body: DaiObservationBody,
     /// The site token of the attachment address.
     pub site: String,

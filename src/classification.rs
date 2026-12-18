@@ -18,11 +18,20 @@
 //! changes nothing. An apply compiles the pack before it writes and
 //! replaces the in-memory tables after its transaction commits, still under
 //! the lock, so the tables always end as those of the version applied last.
+//!
+//! [`infer`](self::infer) matches the inputs of a device against the tables;
+//! the DAI tables read the inputs and store the result. A transaction that
+//! stores one takes the tables with [`Classification::tables_for`], which
+//! keeps it from committing after an apply that replaced them.
 
+mod device;
+mod infer;
+#[cfg(test)]
+mod infer_tests;
 mod pack;
 mod tables;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod vocabulary;
 
 use std::{
@@ -33,11 +42,17 @@ use std::{
 
 use anyhow::{Context, Result};
 use jiff::Timestamp;
-use rocksdb::{ColumnFamily, IteratorMode, OptimisticTransactionDB};
+use rocksdb::{ColumnFamily, IteratorMode, OptimisticTransactionDB, Transaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub(crate) use self::infer::Matcher;
 pub use self::{
+    device::{
+        DaiClassificationSummary, DaiConflictCandidate, DaiDeviceClassification,
+        DaiInferenceEvidence, DaiInferredField, DaiInferredRole, DaiInferredSummary,
+        DaiInferredValue,
+    },
     pack::{
         ClassificationPack, PackChanges, PackDhcpRule, PackManifest, PackMdnsRule,
         PackNormalizeKind, PackNormalizeRow, PackOuiRule, PackPatternRule, PackProductRow,
@@ -53,13 +68,18 @@ pub use self::{
     },
 };
 use crate::{
-    Store,
+    EXCLUSIVE, Store,
     signature::{Txn, deserialize, serialize},
     tables::{DAI_CLASSIFICATION_PACK_ARCHIVES, DAI_CLASSIFICATION_PACKS, StateDb},
 };
 
 /// The most versions kept for rollback.
 const MAX_KEPT: usize = 2;
+/// A key of the record family that never holds a row. Every apply deletes
+/// it, which conflicts like a write with each transaction that read it for
+/// update; unlike the record of the applied version, it is there to read
+/// when no version is applied.
+const APPLY_GUARD: &[u8] = b"apply guard";
 
 /// How a classification pack was received.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -239,12 +259,13 @@ impl fmt::Display for OrNone {
 }
 
 /// The in-memory side of the classification packs of a [`Store`].
+#[derive(Default)]
 pub(crate) struct Classification {
     /// Held throughout by every operation that writes to the two families.
     /// Compiling a pack happens under it and not under `tables`.
     writer: Mutex<()>,
-    /// The tables of the applied pack, locked only to copy or replace the
-    /// pointer.
+    /// The tables of the applied pack, locked to copy or replace the pointer
+    /// and, by an apply, while it commits.
     tables: RwLock<Arc<ClassificationTables>>,
 }
 
@@ -269,14 +290,38 @@ impl Classification {
         Arc::clone(&self.tables.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn replace(&self, tables: ClassificationTables) {
+    /// Returns the tables of the applied pack for a computation whose result
+    /// `txn`, a transaction on `db`, writes.
+    ///
+    /// The transaction does not commit once an apply has replaced the
+    /// tables. An apply that commits after the guard is read here conflicts
+    /// with it, and one that committed before holds the lock of the tables
+    /// until it has replaced them.
+    pub(crate) fn tables_for(
+        &self,
+        db: &OptimisticTransactionDB,
+        txn: &Transaction<'_, OptimisticTransactionDB>,
+    ) -> Result<Arc<ClassificationTables>> {
+        txn.get_for_update_cf(Families::open(db).packs, APPLY_GUARD, EXCLUSIVE)
+            .context("cannot read the classification pack guard")?;
+        Ok(self.tables())
+    }
+
+    /// Runs `commit` and, if it succeeds, replaces the tables, a reader of
+    /// them waiting meanwhile.
+    fn replace_after(
+        &self,
+        commit: impl FnOnce() -> Result<()>,
+        tables: ClassificationTables,
+    ) -> Result<()> {
         let tables = Arc::new(tables);
-        let replaced = std::mem::replace(
-            &mut *self.tables.write().unwrap_or_else(PoisonError::into_inner),
-            tables,
-        );
+        let mut current = self.tables.write().unwrap_or_else(PoisonError::into_inner);
+        commit()?;
+        let replaced = std::mem::replace(&mut *current, tables);
+        drop(current);
         // Dropped with the lock released: it may hold the last reference.
         drop(replaced);
+        Ok(())
     }
 }
 
@@ -477,7 +522,7 @@ impl Store {
             Ok(tables) => (tables, Ok(())),
             Err(error) => (ClassificationTables::default(), Err(error)),
         };
-        self.classification.replace(tables);
+        self.classification.replace_after(|| Ok(()), tables)?;
         result
     }
 
@@ -493,7 +538,7 @@ impl Store {
     /// and by every
     /// [`apply_classification_pack`](Self::apply_classification_pack), a
     /// rollback included, before it returns. This call never waits for a
-    /// pack being compiled.
+    /// pack being compiled, only for the commit of an apply.
     #[must_use]
     pub fn classification_tables(&self) -> Arc<ClassificationTables> {
         self.classification.tables()
@@ -585,6 +630,11 @@ impl Store {
     /// The pack is compiled first, without blocking readers of the tables,
     /// which keep the previous ones until the apply is stored.
     ///
+    /// No device is computed again: each keeps its
+    /// [`DaiDeviceClassification`] until one of its inputs changes. A
+    /// computation the apply races runs again with the new tables, so none
+    /// stores a result of the replaced version after the apply.
+    ///
     /// # Errors
     ///
     /// Returns an error, and changes neither the store nor the in-memory
@@ -638,17 +688,20 @@ impl Store {
         // Latest kept first, so the versions past the limit are the
         // earliest kept.
         kept.sort_unstable_by_key(|record| std::cmp::Reverse((record.kept_at, record.version())));
-        f.run("apply a classification pack", |txn| {
-            for record in &changed {
-                f.put_record(txn, record)?;
-            }
-            for record in kept.iter().skip(MAX_KEPT) {
-                f.discard(txn, record.clone())?;
-            }
-            Ok(())
-        })?;
-        self.classification.replace(tables);
-        Ok(())
+        let commit = || {
+            f.run("apply a classification pack", |txn| {
+                txn.delete_cf(f.packs, APPLY_GUARD)
+                    .context("cannot write the classification pack guard")?;
+                for record in &changed {
+                    f.put_record(txn, record)?;
+                }
+                for record in kept.iter().skip(MAX_KEPT) {
+                    f.discard(txn, record.clone())?;
+                }
+                Ok(())
+            })
+        };
+        self.classification.replace_after(commit, tables)
     }
 
     /// Discards a `Staged` or `Kept` classification pack version: it becomes

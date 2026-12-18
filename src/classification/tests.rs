@@ -107,7 +107,7 @@ fn parse(files: &Files) -> Result<ClassificationPack, ClassificationPackError> {
     ClassificationPack::from_files(|path| files.get(path).map(String::as_bytes))
 }
 
-fn test_pack() -> ClassificationPack {
+pub(crate) fn test_pack() -> ClassificationPack {
     parse(&files()).unwrap()
 }
 
@@ -831,11 +831,7 @@ fn pack_breaking_a_rule_check_is_refused() {
             "mdns-2",
             "regex parse error",
         ),
-        (
-            (SSH, r"^SSH-2\\.0-dropbear", "*"),
-            "ssh-2",
-            "regex parse error",
-        ),
+        ((SSH, "^dropbear", "*"), "ssh-2", "regex parse error"),
         (
             (SSDP, "(?i)globex tv", "a**("),
             "ssdp-1",
@@ -1428,7 +1424,7 @@ fn tables_hold_the_vocabulary_and_the_compiled_rules() {
     );
     assert_eq!(matches(&regexes.mdns, "Acme Cam 3"), [None, Some(true)]);
     assert_eq!(
-        matches(&regexes.ssh, "SSH-2.0-dropbear_2022.83"),
+        matches(&regexes.ssh, "dropbear_2022.83"),
         [Some(false), Some(true), Some(false)]
     );
     assert_eq!(matches(&regexes.ssdp, "GLOBEX TV"), [Some(true)]);
