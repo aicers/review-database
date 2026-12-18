@@ -868,6 +868,7 @@ fn seed_binding(f: &Fixture, site: &str, addr: &str, device: Uuid, kind: Kind) {
         last_strong: NOON,
         inactivity: HOUR,
         end_estimated: false,
+        exclusion_close: false,
     };
     f.put(
         super::super::super::DAI_BINDINGS,

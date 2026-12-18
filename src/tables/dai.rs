@@ -55,7 +55,7 @@
 //! - `dai range ignores`: the ranges each customer ignores, keyed by
 //!   (customer, range).
 //!
-//! Sixteen more hold the devices that slot application derives from the
+//! Nineteen more hold the devices that slot application derives from the
 //! pending observations and the operator operations change; see `device`
 //! (their rows and the IP state lock), `binding` (the binding rules),
 //! `apply` (slot application), `operator` (import, merge, split, state
@@ -83,7 +83,12 @@
 //!   and hash, with their latest attachment address;
 //! - `dai device classification`: the type, OS and vendor of each device, set
 //!   by an operator or inferred with a classification pack, keyed by customer
-//!   and device.
+//!   and device;
+//! - `dai arp macs`, `dai arp ips` and `dai arp creations`: the state O20
+//!   (ARP) binding evidence decides from: the IP addresses each (customer,
+//!   site, MAC, VLAN) was last seen with, the switch candidate of each
+//!   (customer, site, IP), and the devices O20 created per (customer, site,
+//!   UTC hour).
 //!
 //! One more, `dai classification recompute`, holds a single row: how far
 //! bringing the devices of every customer to the applied classification pack
@@ -1031,6 +1036,9 @@ pub(crate) struct Dai<'d> {
     account_bare_names: Map<'d>,
     account_evidence: Map<'d>,
     logons: Map<'d>,
+    arp_macs: Map<'d>,
+    arp_ips: Map<'d>,
+    arp_creations: Map<'d>,
     active_query_settings: Map<'d>,
     active_query_sites: Map<'d>,
     active_query_range_guard: Map<'d>,
@@ -1090,6 +1098,9 @@ impl<'d> Dai<'d> {
             account_bare_names: Map::open(db, super::DAI_ACCOUNT_BARE_NAMES)?,
             account_evidence: Map::open(db, super::DAI_ACCOUNT_EVIDENCE)?,
             logons: Map::open(db, super::DAI_LOGONS)?,
+            arp_macs: Map::open(db, super::DAI_ARP_MACS)?,
+            arp_ips: Map::open(db, super::DAI_ARP_IPS)?,
+            arp_creations: Map::open(db, super::DAI_ARP_CREATIONS)?,
             active_query_settings: Map::open(db, super::DAI_ACTIVE_QUERY_SETTINGS)?,
             active_query_sites: Map::open(db, super::DAI_ACTIVE_QUERY_SITES)?,
             active_query_range_guard: Map::open(db, super::DAI_ACTIVE_QUERY_RANGE_GUARD)?,

@@ -299,6 +299,23 @@ pub(super) fn identifier_hash(body: &DaiObservationBody) -> Result<[u8; IDENTIFI
         .context("a SHA-256 digest is shorter than an identifier hash")
 }
 
+/// Returns the identifier hash of the "ARP exclusion end" rows an O20 whose
+/// identifier hash is `crossing` writes: the first 16 bytes of SHA-256 over
+/// the bincode 2 `config::standard()` serde encoding of a fixed tag and
+/// `crossing`, so it is never the identifier hash of an observation body,
+/// whose encoding is a tuple of body fields.
+pub(super) fn exclusion_end_hash(
+    crossing: &[u8; IDENTIFIER_HASH_LEN],
+) -> Result<[u8; IDENTIFIER_HASH_LEN]> {
+    const TAG: &str = "dai arp exclusion end";
+    let encoded = encode(&(TAG, crossing))?;
+    digest::digest(&digest::SHA256, &encoded)
+        .as_ref()
+        .first_chunk::<IDENTIFIER_HASH_LEN>()
+        .copied()
+        .context("a SHA-256 digest is shorter than an identifier hash")
+}
+
 /// Returns the bincode 2 `config::standard()` serde encoding of `value`.
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     Ok(bincode2::serde::encode_to_vec(

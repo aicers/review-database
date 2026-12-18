@@ -457,18 +457,23 @@ pub(crate) struct BindingRow {
     /// How long after `last_strong` the binding ends, in nanoseconds; fixed
     /// when it starts.
     pub(crate) inactivity: i64,
-    /// Whether `end` is an estimate retention wrote, `last_strong +
-    /// inactivity`, rather than a close.
+    /// Whether `end` is an estimate rather than an observed close: one
+    /// retention wrote, `last_strong + inactivity`, or the close of an ARP
+    /// exclusion.
     pub(crate) end_estimated: bool,
+    /// Whether `end` is the estimated close of an ARP exclusion, which,
+    /// unlike an estimate retention wrote, ends the binding.
+    pub(crate) exclusion_close: bool,
 }
 
 impl BindingRow {
-    /// Returns when the binding stops being in effect: its non-estimated end
-    /// or `last_strong + inactivity`, whichever is earlier.
+    /// Returns when the binding stops being in effect: its end, unless it is
+    /// an estimate retention wrote, or `last_strong + inactivity`, whichever
+    /// is earlier.
     pub(crate) fn effective_end(&self) -> i64 {
         let inactive = self.last_strong.saturating_add(self.inactivity);
         match self.end {
-            Some(end) if !self.end_estimated => end.min(inactive),
+            Some(end) if !self.end_estimated || self.exclusion_close => end.min(inactive),
             _ => inactive,
         }
     }
@@ -530,13 +535,54 @@ pub(crate) struct EvidenceRow {
     /// on when first applied, if it counted on one: a repeat widens this
     /// row rather than the one its account and subjects would key now.
     pub(super) logon: Option<LogonKey>,
+    /// For O20, the decisions its first application made, which every later
+    /// application and every replay of it acts by; `None` otherwise.
+    pub(crate) arp: Option<ArpDecision>,
+    /// For an "ARP exclusion end" row, what it closes; `None` for an
+    /// observation. Such a row is keyed at the time of its close, with kind
+    /// O20 and an identifier hash of its own, and holds the body of the O20
+    /// that crossed the threshold as its `body` and that time as its
+    /// `first_seen`.
+    pub(crate) exclusion_end: Option<ArpExclusionEnd>,
+}
+
+/// What the first application of an O20 decided.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) enum ArpDecision {
+    /// Excluded: its MAC is a virtual MAC, or not a unicast MAC.
+    VirtualMac,
+    /// Excluded: its MAC was seen with too many IP addresses.
+    Threshold,
+    /// Not bound: its MAC needed a device, and the site's creation cap was
+    /// reached.
+    Capped,
+    /// Evidence: it applies by the binding rules; `switched` tells whether
+    /// it switched another device's O20 binding.
+    Evidence { switched: bool },
+}
+
+/// The close an "ARP exclusion end" row records.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct ArpExclusionEnd {
+    /// The MAC whose O20 binding it closes, as lowercase colon-separated hex.
+    pub(crate) mac: String,
+    /// The `dai evidence` key of the O20 that crossed the threshold, as it
+    /// was when the row was written.
+    pub(crate) crossing: Vec<u8>,
 }
 
 impl EvidenceRow {
     /// Returns whether the row is binding evidence: an O1 ACK, RELEASE or
-    /// DECLINE, or an O4 verified when applied.
+    /// DECLINE, an O4 verified when applied, or an O20. An "ARP exclusion
+    /// end" row is not.
     pub(crate) fn is_binding_evidence(&self) -> bool {
-        is_binding_evidence(&self.body, self.verified)
+        self.exclusion_end.is_none() && is_binding_evidence(&self.body, self.verified)
+    }
+
+    /// Returns whether a recomputation replays the row: binding evidence or
+    /// an "ARP exclusion end" row.
+    pub(crate) fn is_replayed(&self) -> bool {
+        self.exclusion_end.is_some() || self.is_binding_evidence()
     }
 }
 
@@ -548,6 +594,7 @@ pub(crate) fn is_binding_evidence(body: &DaiObservationBody, verified: bool) -> 
             !matches!(msg, review_protocol::types::DaiDhcpMsg::InformAck)
         }
         DaiObservationBody::Kerberos { .. } => verified,
+        DaiObservationBody::ArpPair { .. } => true,
         _ => false,
     }
 }

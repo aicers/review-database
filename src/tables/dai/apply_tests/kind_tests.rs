@@ -139,15 +139,22 @@ fn evidence_at(f: &Fixture) -> Vec<(String, IpAddr, Kind)> {
 }
 
 #[test]
-fn arp_radius_and_dhcpv6_addresses_index_evidence_and_change_no_device() {
+fn arp_radius_and_dhcpv6_addresses_index_evidence_and_only_arp_binds() {
     let f = setup();
     let site = f.store.ensure_default_site(CUSTOMER).unwrap();
     f.applied(A, &Lease::ack(m(0), "10.0.0.1", 1));
-    let before = device_rows(&f);
     let bindings = f.bindings();
     assert_eq!(evidence_at(&f).len(), 1);
 
+    // O20 is binding evidence: it creates the device of its MAC, but the
+    // address has another device's strong binding, which it leaves.
     f.observed(A, &arp("10.0.0.1"), m(1), m(2));
+    assert_eq!(f.bindings(), bindings);
+    let arp_device = f.owner(9);
+    assert_ne!(arp_device, f.owner(1));
+    assert_eq!(f.device(arp_device).identifiers, [mac_id(9)]);
+
+    let before = device_rows(&f);
     f.observed(A, &radius(m(3), Some("10.0.0.2")), m(3), m(3));
     f.observed(A, &radius(m(4), None), m(4), m(4));
     f.observed(A, &dhcpv6(m(5), "fd00::5", None), m(5), m(5));
@@ -163,10 +170,10 @@ fn arp_radius_and_dhcpv6_addresses_index_evidence_and_change_no_device() {
             (site, ip("fd00::5"), Kind::Dhcpv6Lease),
         ]
     );
-    // None of them is binding evidence.
+    // O20 is binding evidence; O27 and O31 are not yet.
     for (_, kind, row) in f.evidence() {
         if kind != Kind::DhcpLease {
-            assert!(!row.is_binding_evidence(), "{kind:?}");
+            assert_eq!(row.is_binding_evidence(), kind == Kind::ArpPair, "{kind:?}");
             assert!(!row.verified);
         }
     }
@@ -186,7 +193,17 @@ fn the_same_arp_pair_applied_again_merges_into_its_evidence() {
     let (last_seen, kind, row) = &evidence[0];
     assert_eq!((*last_seen, *kind), (m(3), Kind::ArpPair));
     assert_eq!(row.first_seen, m(1));
-    assert!(f.devices().is_empty());
+    assert_eq!(
+        row.arp,
+        Some(super::super::device::ArpDecision::Evidence { switched: false })
+    );
+    // One device and one binding, extended by the merged sighting.
+    let device = f.owner(9);
+    assert_eq!(f.devices().len(), 1);
+    assert_eq!(f.spans("10.0.0.1"), [(m(1), None)]);
+    let binding = f.binding("10.0.0.1", m(1));
+    assert_eq!((binding.device, binding.last_strong), (device, m(3)));
+    assert_eq!(f.device(device).last_seen, Some(m(3)));
 }
 
 #[test]

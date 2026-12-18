@@ -1349,6 +1349,7 @@ mod tests {
                                       \"dai active answers\", \"dai active query daily\", \
                                       \"dai active query ips\", \"dai active query range guard\", \
                                       \"dai active query settings\", \"dai active query sites\", \
+                                      \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
                                       \"dai bindings\", \"dai catchup gaps\", \
                                       \"dai classification pack archives\", \
                                       \"dai classification packs\", \
@@ -1421,8 +1422,13 @@ mod tests {
         DAI_LOGONS,
     ];
 
+    /// The families of the O20 (ARP) binding state, which every backup of
+    /// the `0.90.0` release and earlier lacks.
+    const ARP_FAMILIES: [&str; 3] = ["dai arp creations", "dai arp ips", "dai arp macs"];
+
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
+        names.extend(ARP_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(ENDPOINT_PACK_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(OBSERVED_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(CLASSIFICATION_FAMILIES.map(|name| format!("\"{name}\"")));
@@ -1949,7 +1955,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 145);
+        assert_eq!(MAP_NAMES.len(), 148);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -1962,6 +1968,7 @@ mod tests {
                     && !OBSERVED_FAMILIES.contains(name)
                     && !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !ARP_FAMILIES.contains(name)
                     && !SIGNATURE_FAMILIES.contains(name)
                     && !ACTIVE_QUERY_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
@@ -1979,6 +1986,7 @@ mod tests {
             .chain(OBSERVED_FAMILIES)
             .chain(CLASSIFICATION_FAMILIES)
             .chain(ACCOUNT_FAMILIES)
+            .chain(ARP_FAMILIES)
             .chain([
                 "training filter reports",
                 SENTA_ENDPOINT_IP_HISTORY,
@@ -2034,7 +2042,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 145);
+        assert_eq!(MAP_NAMES.len(), 148);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2047,6 +2055,7 @@ mod tests {
                     && !OBSERVED_FAMILIES.contains(name)
                     && !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !ARP_FAMILIES.contains(name)
                     && !ACTIVE_QUERY_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
@@ -2062,6 +2071,7 @@ mod tests {
             .chain(OBSERVED_FAMILIES)
             .chain(CLASSIFICATION_FAMILIES)
             .chain(ACCOUNT_FAMILIES)
+            .chain(ARP_FAMILIES)
             .chain([
                 "training filter reports",
                 SENTA_ENDPOINT_IP_HISTORY,
@@ -2117,7 +2127,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 145);
+        assert_eq!(MAP_NAMES.len(), 148);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2125,6 +2135,7 @@ mod tests {
                     && !OBSERVED_FAMILIES.contains(name)
                     && !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !ARP_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
                     && *name != SENTA_ENDPOINT_IP_HISTORY
@@ -2181,7 +2192,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 145);
+        assert_eq!(MAP_NAMES.len(), 148);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2189,6 +2200,7 @@ mod tests {
                     && !OBSERVED_FAMILIES.contains(name)
                     && !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !ARP_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
@@ -2238,15 +2250,18 @@ mod tests {
     }
 
     /// A backup of the `0.90.0` release lacks the four classification
-    /// families and the five account families and is refused by id and as
-    /// the latest, without restoring anything.
+    /// families, the five account families and the three O20 (ARP) state
+    /// families, and is refused by id and as the latest, without restoring
+    /// anything.
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_90_0_families() {
         let _permit = acquire_db_permit();
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                !CLASSIFICATION_FAMILIES.contains(name) && !ACCOUNT_FAMILIES.contains(name)
+                !CLASSIFICATION_FAMILIES.contains(name)
+                    && !ACCOUNT_FAMILIES.contains(name)
+                    && !ARP_FAMILIES.contains(name)
             })
             .collect();
         assert_eq!(families.len(), 136);
@@ -2262,6 +2277,7 @@ mod tests {
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
              families [], missing column families [\"dai account bare names\", \
              \"dai account evidence\", \"dai account names\", \"dai accounts\", \
+             \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
              \"dai classification pack archives\", \"dai classification packs\", \
              \"dai classification recompute\", \"dai device classification\", \
              \"dai logons\"]; nothing was restored"

@@ -24,6 +24,9 @@ use review_protocol::types::{
 };
 use uuid::Uuid;
 
+pub(super) mod arp;
+
+use self::arp::{ArpSwitch, LiveStep};
 use super::{
     Assignment, Dai, DaiSettings, FIVE_MINUTES, KINDS, KeyWriter, Txn,
     binding::{Bindings, NewBinding},
@@ -31,13 +34,14 @@ use super::{
     cursor::{decode_pair_key, pair_key},
     customer_key,
     device::{
-        BindingRow, ChangeSource, DeviceEdits, EarlierOwner, EvidenceRow, Identifier,
+        ArpDecision, BindingRow, ChangeSource, DeviceEdits, EarlierOwner, EvidenceRow, Identifier,
         IdentifierKind, IdentifierRow, IpStateLock, NameSource, OrderKey, SeenTimes, ServiceRow,
         address_key, decode_evidence_key, evidence_key, is_binding_evidence, machine_account,
         resolver_point_key, secs_to_nanos, service_key, software_key, valid_mac,
     },
     kind_number,
     observation::{DaiCounterKind, IdHash, SeenRow, decode_pending_key, merge_body},
+    observed::mac_text,
 };
 use crate::{EXCLUSIVE, HostNetworkGroup, OwnedNetworkTable};
 
@@ -163,6 +167,17 @@ struct Address {
 #[derive(Default)]
 struct Addresses(HashMap<(String, IpAddr), Address>);
 
+/// The evidence row an application wrote.
+struct Indexed {
+    /// The row of the same slot, kind and identifier hash the application
+    /// merged into, with its last seen time, if there was one.
+    stored: Option<(i64, EvidenceRow)>,
+    /// The key of the row written.
+    key: Vec<u8>,
+    /// The row written.
+    row: EvidenceRow,
+}
+
 /// How a verified O4 is applied.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum O4Mode {
@@ -210,15 +225,6 @@ struct Found {
     key: Box<[u8]>,
     last_seen: i64,
     row: EvidenceRow,
-}
-
-/// An evidence row as written by an application.
-struct Indexed {
-    key: Vec<u8>,
-    row: EvidenceRow,
-    /// Whether the row of the same slot, kind and identifier hash was there
-    /// before, and if so whether it was verified.
-    existed: Option<bool>,
 }
 
 impl<'e> Env<'e> {
@@ -432,8 +438,10 @@ impl<'e> Env<'e> {
             | DaiObservationBody::SsdpAdvert { .. } => {
                 self.apply_attribute(addresses, &mut edits, &site, row)?;
             }
-            DaiObservationBody::ArpPair { ip, .. }
-            | DaiObservationBody::RadiusSession {
+            DaiObservationBody::ArpPair { .. } => {
+                self.apply_arp(addresses, &mut edits, &site, pending)?;
+            }
+            DaiObservationBody::RadiusSession {
                 framed_ip: Some(ip),
                 ..
             }
@@ -503,7 +511,7 @@ impl<'e> Env<'e> {
     ) -> Result<Indexed> {
         let (first, last) = (pending.row.first_seen, pending.row.last_seen);
         let address = self.address(addresses, site, ip)?;
-        let indexed = self.index_evidence_row(address, site, ip, pending, false)?;
+        let indexed = self.index_evidence(address, site, ip, pending, false)?;
         if let Some(device) = covering_device(address, first, last) {
             self.touch(edits, device, first, last)?;
         }
@@ -688,24 +696,9 @@ impl<'e> Env<'e> {
 
     /// Writes the evidence row of `pending` at (`site`, `ip`), merging it
     /// into the row of the same slot, kind and identifier hash if there is
-    /// one, and returns, if there was, whether that row was verified.
+    /// one, which keeps the decisions it recorded, and returns what it wrote
+    /// and the row it merged into.
     fn index_evidence(
-        &self,
-        address: &mut Address,
-        site: &str,
-        ip: IpAddr,
-        pending: &Pending<'_>,
-        verified: bool,
-    ) -> Result<Option<bool>> {
-        Ok(self
-            .index_evidence_row(address, site, ip, pending, verified)?
-            .existed)
-    }
-
-    /// Writes the evidence row of `pending` at (`site`, `ip`) as
-    /// [`index_evidence`](Self::index_evidence) does, and returns the row
-    /// written with its key.
-    fn index_evidence_row(
         &self,
         address: &mut Address,
         site: &str,
@@ -753,7 +746,7 @@ impl<'e> Env<'e> {
 
     /// Writes the evidence row of `pending` at (`site`, `ip`), merging it
     /// into `existing`, the row [`find_evidence`](Self::find_evidence)
-    /// returned, if there is one.
+    /// returned, if there is one, which keeps the decisions it recorded.
     fn store_evidence(
         &self,
         address: &mut Address,
@@ -764,13 +757,13 @@ impl<'e> Env<'e> {
         existing: Option<Found>,
     ) -> Result<Indexed> {
         let row = pending.row;
-        let (merged, last_seen, existed) = match existing {
+        let (merged, last_seen) = match &existing {
             Some(Found {
                 key,
                 last_seen,
                 row: stored,
             }) => {
-                Dai::delete_row(self.txn, &self.dai.evidence, &key)?;
+                Dai::delete_row(self.txn, &self.dai.evidence, key)?;
                 (
                     EvidenceRow {
                         slot_start: pending.slot_start,
@@ -778,10 +771,11 @@ impl<'e> Env<'e> {
                         body: merge_body(&stored.body, &row.body),
                         first_seen: stored.first_seen.min(row.first_seen),
                         verified: stored.verified || verified,
-                        logon: stored.logon,
+                        logon: stored.logon.clone(),
+                        arp: stored.arp,
+                        exclusion_end: None,
                     },
-                    last_seen.max(row.last_seen),
-                    Some(stored.verified),
+                    (*last_seen).max(row.last_seen),
                 )
             }
             None => (
@@ -792,9 +786,10 @@ impl<'e> Env<'e> {
                     first_seen: row.first_seen,
                     verified,
                     logon: None,
+                    arp: None,
+                    exclusion_end: None,
                 },
                 row.last_seen,
-                None,
             ),
         };
         let key = evidence_key(
@@ -808,9 +803,9 @@ impl<'e> Env<'e> {
         Dai::put_row(self.txn, &self.dai.evidence, &key, &merged)?;
         address.written = true;
         Ok(Indexed {
+            stored: existing.map(|found| (found.last_seen, found.row)),
             key,
             row: merged,
-            existed,
         })
     }
 
@@ -840,6 +835,7 @@ impl<'e> Env<'e> {
         let address = self.address(addresses, site, *ip)?;
         let existed = self
             .index_evidence(address, site, *ip, pending, false)?
+            .stored
             .is_some();
 
         // The identifier steps.
@@ -857,7 +853,7 @@ impl<'e> Env<'e> {
                 .is_some_and(|latest| pending.order < latest);
             if late {
                 if !existed {
-                    self.recompute(&mut address.bindings, site, *ip, time)?;
+                    self.recompute(&mut address.bindings, site, *ip, time, None)?;
                 }
             } else {
                 match (msg, &mac, device) {
@@ -1008,11 +1004,14 @@ impl<'e> Env<'e> {
         let (first, last) = (pending.row.first_seen, pending.row.last_seen);
         let verified = verified_machine_account(body, &self.settings).is_some();
         let address = self.address(addresses, site, ip)?;
-        let indexed = self.index_evidence_row(address, site, ip, pending, verified)?;
+        let indexed = self.index_evidence(address, site, ip, pending, verified)?;
         // Whether this slot's row of the same O4 already was binding
         // evidence: one first applied unverified is not reflected in the
         // bindings yet.
-        let existed = indexed.existed == Some(true);
+        let existed = indexed
+            .stored
+            .as_ref()
+            .is_some_and(|(_, stored)| stored.verified);
         if !verified {
             if let Some(device) = covering_device(address, first, last) {
                 self.touch(edits, device, first, last)?;
@@ -1028,7 +1027,7 @@ impl<'e> Env<'e> {
             // remaining effects apply against the recomputed bindings. The
             // same O4 applied again changes no binding.
             if !existed {
-                self.recompute(&mut address.bindings, site, ip, pending.order.time)?;
+                self.recompute(&mut address.bindings, site, ip, pending.order.time, None)?;
             }
             self.verified_o4(
                 &mut address.bindings,
@@ -1144,13 +1143,25 @@ impl<'e> Env<'e> {
     /// Recomputes the bindings `bindings` of (`site`, `ip`) for a late
     /// observation at `time`: deletes the bindings starting at or after the
     /// replay start and derives them again by replaying the binding evidence
-    /// of the address from it, in order-key order. The replay moves bindings
-    /// only: it changes no device, identifier, conflict or change history,
-    /// not even for the late observation itself, whose remaining effects
-    /// the caller applies against the result. It writes back, unchanged,
-    /// the identifier row of each replayed ACK that binds an earlier owner,
-    /// so retention removing that owner conflicts with it.
-    fn recompute(&self, bindings: &mut Bindings, site: &str, ip: IpAddr, time: i64) -> Result<()> {
+    /// and the "ARP exclusion end" rows of the address from it, in order-key
+    /// order. The replay moves bindings only: it changes no device,
+    /// identifier, conflict, change history or O20 decision state, not even
+    /// for the late observation itself, whose remaining effects the caller
+    /// applies against the result. It writes back, unchanged, the
+    /// identifier row of each replayed ACK or O20 that binds an earlier
+    /// owner, so retention removing that owner conflicts with it.
+    ///
+    /// `live`, if given, is the order key of the late observation and the
+    /// step that applies it, which runs in its place in the order, against
+    /// the bindings the replay derived up to it, instead of its replay.
+    fn recompute(
+        &self,
+        bindings: &mut Bindings,
+        site: &str,
+        ip: IpAddr,
+        time: i64,
+        mut live: Option<LiveStep<'_>>,
+    ) -> Result<()> {
         let from = bindings.replay_start(time);
         let removed = bindings.split_off(from);
         let mut events = self.binding_evidence(site, ip)?;
@@ -1158,7 +1169,18 @@ impl<'e> Env<'e> {
         events.sort_unstable_by_key(|(order, _, _)| *order);
         // A replayed O4 reads and writes no device; it is never flushed.
         let mut edits = DeviceEdits::default();
-        for (_, last_seen, row) in events {
+        for (order, last_seen, row) in events {
+            if let Some((live_order, step)) = &mut live
+                && order == *live_order
+            {
+                step(bindings)?;
+                live = None;
+                continue;
+            }
+            if let Some(end) = &row.exclusion_end {
+                arp::replay_exclusion_end(bindings, &end.mac, row.first_seen);
+                continue;
+            }
             match &row.body {
                 DaiObservationBody::DhcpLease {
                     time,
@@ -1217,14 +1239,38 @@ impl<'e> Env<'e> {
                         O4Mode::Replay,
                     )?;
                 }
+                DaiObservationBody::ArpPair { mac, .. } => {
+                    let Some(ArpDecision::Evidence { switched }) = row.arp else {
+                        continue;
+                    };
+                    let mac = mac_text(*mac);
+                    let Some(device) = self.arp_owner(&mac, row.first_seen)? else {
+                        continue;
+                    };
+                    let kept = removed.get(&(row.first_seen, device)).copied();
+                    self.bind_arp(
+                        bindings,
+                        device,
+                        &mac,
+                        (row.first_seen, last_seen),
+                        ArpSwitch::Recorded(switched),
+                        || kept.unwrap_or_else(|| self.inactivity(None)),
+                    )?;
+                }
                 _ => {}
             }
+        }
+        // The late observation is always among the evidence replayed; should
+        // it not be, it applies after everything else.
+        if let Some((_, step)) = live {
+            step(bindings)?;
         }
         Ok(())
     }
 
-    /// Returns the binding evidence stored at (`site`, `ip`), each with its
-    /// order key and last seen time, in no particular order.
+    /// Returns the binding evidence and the "ARP exclusion end" rows stored
+    /// at (`site`, `ip`), each with its order key and last seen time, in no
+    /// particular order.
     ///
     /// The caller has read the address's IP state for update.
     fn binding_evidence(
@@ -1240,7 +1286,7 @@ impl<'e> Env<'e> {
         )? {
             let decoded = decode_evidence_key(&key)?;
             let row: EvidenceRow = super::super::deserialize(&value)?;
-            if row.is_binding_evidence() {
+            if row.is_replayed() {
                 let order = OrderKey::of(&row.body, row.first_seen, &decoded.hash);
                 events.push((order, decoded.last_seen, row));
             }
@@ -1357,7 +1403,7 @@ impl Dai<'_> {
         now: i64,
     ) -> Result<()> {
         let (site, ip) = address;
-        Env::for_replay(self, txn, customer, now)?.recompute(bindings, site, ip, time)
+        Env::for_replay(self, txn, customer, now)?.recompute(bindings, site, ip, time, None)
     }
 
     /// Runs one attempt of [`apply_slot`](Self::apply_slot) within `txn`.
@@ -1553,6 +1599,7 @@ mod tests {
                 last_strong: 0,
                 inactivity: 100,
                 end_estimated: false,
+                exclusion_close: false,
             };
             let mut bindings = Bindings(BTreeMap::from([(0, row)]));
             dai.read(|txn| {

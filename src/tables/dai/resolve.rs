@@ -449,13 +449,20 @@ impl Dai<'_> {
         if since < past {
             let low = evidence_key_prefix(customer, site, ip, since);
             let high = evidence_key_prefix(customer, site, ip, past);
-            for (key, value) in Self::range_in(
+            // An "ARP exclusion end" row records a close, not evidence.
+            for (key, value) in Self::range_where(
                 snapshot,
                 &self.evidence,
-                &low,
-                &high,
+                (&low, &high),
                 true,
                 DAI_EXPLANATION_EVIDENCE_ROWS,
+                |_, value| {
+                    Ok(
+                        super::super::deserialize::<super::device::EvidenceRow>(value)?
+                            .exclusion_end
+                            .is_none(),
+                    )
+                },
             )? {
                 let key = decode_evidence_key(&key)?;
                 let stored: super::device::EvidenceRow = super::super::deserialize(&value)?;

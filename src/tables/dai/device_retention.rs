@@ -127,6 +127,7 @@ impl Locks {
 impl Dai<'_> {
     /// Applies the retention rules of the device tables at the time `now`.
     pub(super) fn apply_device_retention(&self, now: i64) -> Result<()> {
+        self.apply_arp_retention(now)?;
         self.estimate_binding_ends(now)?;
         self.expire_activity(now)?;
         let long_ago = now.saturating_sub(HISTORY_AGE);
@@ -210,9 +211,9 @@ impl Dai<'_> {
     }
 
     /// Deletes every evidence row last seen before `long_ago`, except binding
-    /// evidence at or after the start of a stored binding of its address
-    /// that has no end or ended at or after `long_ago`, which a
-    /// recomputation may still replay.
+    /// evidence and "ARP exclusion end" rows at or after the start of a
+    /// stored binding of its address that has no end or ended at or after
+    /// `long_ago`, which a recomputation may still replay.
     fn delete_old_evidence(&self, long_ago: i64) -> Result<()> {
         let rows = self.scan_rows(&self.evidence, &[], |key, _| {
             Ok(decode_evidence_key(key)?.last_seen < long_ago)
@@ -239,8 +240,7 @@ impl Dai<'_> {
                     };
                     let keep_from = kept_from.get(&address).copied().flatten();
                     let order = OrderKey::of(&row.body, row.first_seen, &decoded.hash);
-                    if row.is_binding_evidence() && keep_from.is_some_and(|from| order.time >= from)
-                    {
+                    if row.is_replayed() && keep_from.is_some_and(|from| order.time >= from) {
                         continue;
                     }
                     Self::delete_row(txn, &self.evidence, key)?;
@@ -516,6 +516,9 @@ impl Dai<'_> {
             &self.attributes,
             &self.classifications,
             &self.changes,
+            &self.arp_macs,
+            &self.arp_ips,
+            &self.arp_creations,
         ] {
             self.delete_prefix(map, &prefix)?;
         }

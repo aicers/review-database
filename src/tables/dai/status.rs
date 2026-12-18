@@ -119,8 +119,40 @@ pub struct DaiCollectionStatus {
     /// new accounts, per date and responding server, in date and then
     /// server IP order.
     pub account_cap_exceeded: Vec<DaiServerDailyCount>,
+    /// The devices O20 (ARP) did not create because its creation cap was
+    /// reached, per date.
+    pub arp_device_cap_exceeded: Vec<DaiDailyCount>,
     /// The number of candidate unregistered ranges.
     pub candidate_ranges: usize,
+}
+
+impl DaiCollectionStatus {
+    /// Returns the per-date list of the counter whose kind number is
+    /// `counter`, or `None` if the status lists no such counter.
+    fn daily_counts(&mut self, counter: u8) -> Option<&mut Vec<DaiDailyCount>> {
+        [
+            (
+                DaiCounterKind::SkippedByCatchup,
+                &mut self.skipped_by_catchup,
+            ),
+            (
+                DaiCounterKind::RelaySiteUnknown,
+                &mut self.relay_site_unknown,
+            ),
+            (
+                DaiCounterKind::FilteredAtReceipt,
+                &mut self.filtered_at_receipt,
+            ),
+            (DaiCounterKind::NotApplied, &mut self.not_applied),
+            (
+                DaiCounterKind::ArpDeviceCapExceeded,
+                &mut self.arp_device_cap_exceeded,
+            ),
+        ]
+        .into_iter()
+        .find(|(kind, _)| kind.number() == counter)
+        .map(|(_, list)| list)
+    }
 }
 
 impl Dai<'_> {
@@ -236,18 +268,9 @@ impl Dai<'_> {
                 }
                 continue;
             }
-            let list = if counter == DaiCounterKind::SkippedByCatchup.number() {
-                &mut status.skipped_by_catchup
-            } else if counter == DaiCounterKind::RelaySiteUnknown.number() {
-                &mut status.relay_site_unknown
-            } else if counter == DaiCounterKind::FilteredAtReceipt.number() {
-                &mut status.filtered_at_receipt
-            } else if counter == DaiCounterKind::NotApplied.number() {
-                &mut status.not_applied
-            } else {
-                continue;
-            };
-            list.push(DaiDailyCount { date, count });
+            if let Some(list) = status.daily_counts(counter) {
+                list.push(DaiDailyCount { date, count });
+            }
         }
         status
             .account_cap_exceeded

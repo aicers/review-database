@@ -578,6 +578,7 @@ fn resolve_only_enriches_ip_and_gap_explanations() {
             last_strong: NOW,
             inactivity: DAY,
             end_estimated: false,
+            exclusion_close: false,
         },
     );
     let cases = [

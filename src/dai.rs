@@ -443,7 +443,9 @@ impl Store {
     /// conflicts, services, software strings, DHCP fingerprints, observed
     /// attributes, device classifications and device changes; its logons,
     /// account evidence, account bare-name and name index entries and
-    /// accounts; then the
+    /// accounts; its O20 (ARP) counting rows, switch candidates and device
+    /// creation counts (its "ARP exclusion end" rows go with its evidence,
+    /// and its counts of devices not created with its counters); then the
     /// customer's active query settings, site settings, IP state, answers and
     /// daily counts; then its settings, sites, relay site table, site policy
     /// guard and recompute progress.
@@ -628,30 +630,36 @@ impl Store {
     ///
     /// Then, for the device tables, it:
     ///
-    /// 1. gives every binding with no end whose last strong evidence time
+    /// 1. deletes the O20 (ARP) state that is no longer read: the IP
+    ///    addresses of each (site, MAC, VLAN) counting row last seen more
+    ///    than 24 hours before `now`, and a row with none left; the switch
+    ///    candidates written more than 1 hour before `now`; and the device
+    ///    creation counts of the UTC hours before the hour of `now`;
+    /// 2. gives every binding with no end whose last strong evidence time
     ///    plus inactivity time is before `now` that time as its end, marked
     ///    estimated (a rule applying an observation timed before it treats
     ///    the binding as it did before the end was written);
-    /// 2. makes every active device holding a MAC or an operator asset id
+    /// 3. makes every active device holding a MAC or an operator asset id
     ///    last seen more than 90 days ago "not seen", with one change entry
     ///    of source expiry; a device no observation has applied to yet, as
     ///    one an import created, has no last seen time and counts from its
     ///    creation, until the first observation applied to it sets its
     ///    first and last seen times and makes it active; a hidden device
     ///    stays hidden;
-    /// 3. deletes, when their time is more than 180 days ago: the ended
+    /// 4. deletes, when their time is more than 180 days ago: the ended
     ///    bindings (by end) with their reverse index rows; the evidence (by
-    ///    last seen), except binding evidence at or after the start of a
-    ///    stored binding of its (site, IP) that has no end or ended within
-    ///    180 days, which a recomputation may still replay; the device
-    ///    aliases (by the time they became one); the device changes (by
-    ///    time); the conflicts (by last time); the services and software
-    ///    strings, DHCP fingerprints and observed attributes (by last seen);
+    ///    last seen), except binding evidence and "ARP exclusion end" rows at
+    ///    or after the start of a stored binding of its (site, IP) that has
+    ///    no end or ended within 180 days, which a recomputation may still
+    ///    replay; the device aliases (by the time they became one); the
+    ///    device changes (by time); the conflicts (by last time); the
+    ///    services and software strings, DHCP fingerprints and observed
+    ///    attributes (by last seen);
     ///    the IP states (by the time of their order
     ///    key); and the earlier owners of an identifier (by the time the
     ///    identifier left them), except one whose device still has a stored
     ///    binding with that identifier as its evidence identifier;
-    /// 4. removes the names of every source except operator last seen more
+    /// 5. removes the names of every source except operator last seen more
     ///    than 180 days ago, with one change entry of source expiry per device; a name
     ///    an operator set never expires.
     ///
@@ -733,22 +741,85 @@ impl Store {
     ///   the same observation applied again (stored again with a filled
     ///   value or wider times, or from another sensor of the site) merges
     ///   into the evidence of its slot, kind and identifier hash and changes
-    ///   no binding.
-    /// - **Bindings.** O1 ACK, RELEASE and DECLINE and a verified O4 are
-    ///   binding evidence, the only observations that start, extend or close
-    ///   bindings. An ACK whose `chaddr` is a MAC (6 bytes, not all `00` or
-    ///   `FF`, group bit 0) creates the MAC's device if no device holds it,
-    ///   extends that device's open binding at the address, or closes another
-    ///   device's and starts its own, with an inactivity time fixed from its
-    ///   `lease_secs` and the settings; an ACK with any other `chaddr` closes
-    ///   the open binding. RELEASE and DECLINE close the open binding with
-    ///   their MAC and `server_id`. Past its last strong evidence time plus
-    ///   inactivity time a binding counts as ended.
+    ///   no binding, except that an O20 whose merged times widen extends
+    ///   what it bound as a replay of the merged row would.
+    /// - **Bindings.** O1 ACK, RELEASE and DECLINE, a verified O4 and O20
+    ///   are binding evidence, the only observations that start, extend or
+    ///   close bindings. A binding's evidence kind is that of the strongest
+    ///   evidence holding it: an O1 (DHCP) binding is *strong* (as are the
+    ///   RADIUS and `DHCPv6` kinds), an O20 (ARP) binding is weak. An ACK whose
+    ///   `chaddr` is a MAC (6 bytes, not all `00` or `FF`, group bit 0)
+    ///   creates the MAC's device if no device holds it, extends that
+    ///   device's open strong binding at the address, or closes the open
+    ///   binding (another device's, or the device's own O20 binding) and
+    ///   starts its own, with its `server_id` and an inactivity time fixed
+    ///   from its `lease_secs` and the settings; an ACK with any other
+    ///   `chaddr` closes the open binding. RELEASE and DECLINE close the open
+    ///   binding with their MAC and `server_id`. Past its last strong
+    ///   evidence time plus inactivity time a binding counts as ended.
+    /// - **O20 (ARP).** An O20's time is its first seen time, which decides
+    ///   the device holding its MAC, the binding open at its site and `ip`,
+    ///   where a binding it opens starts and when one it closes ends; a
+    ///   binding it opens or extends takes its last seen time as its last
+    ///   strong evidence time. It is applied as follows.
+    ///   - *Exclusion.* An O20 whose MAC is a virtual router MAC (VRRP
+    ///     `00:00:5e:00:01:xx` and `00:00:5e:00:02:xx`, HSRP
+    ///     `00:00:0c:07:ac:xx` and `00:00:0c:9f:fx:xx`) or not a unicast MAC
+    ///     (6 bytes, not all `00` or `FF`, group bit 0) is excluded. Every
+    ///     other O20 adds its `ip`, with its last seen time, to the IP
+    ///     addresses of its (site, MAC, VLAN), a missing VLAN being a value of
+    ///     its own; it is excluded when 16 or more distinct addresses of that
+    ///     row were last seen within the 24 hours up to its last seen time,
+    ///     itself included. The O20 that raises that count from below 16 to
+    ///     16 or more closes, at its time, every O20 binding of its MAC open
+    ///     then at any IP address of the site, with an estimated end that
+    ///     still ends it, and writes an "ARP exclusion end" evidence row,
+    ///     holding the MAC and the evidence key of that O20, at each address
+    ///     where it closed one. Once the count is below 16 again, later O20
+    ///     of the MAC are evidence again; a binding an exclusion closed is
+    ///     never reopened. An excluded O20 keeps its evidence row and creates,
+    ///     opens, extends or switches nothing, and changes no switch
+    ///     candidate.
+    ///   - *Device.* An O20 that is not excluded applies to the device
+    ///     holding its MAC at its time. If none does, it creates one holding
+    ///     the MAC from its time, last confirmed then, unless 200 devices were
+    ///     already created from O20 in the site in the UTC hour of `now`;
+    ///     past that cap it creates no device, binds nothing and counts one
+    ///     device not created for the date of `now`. An O20 changes no other
+    ///     last confirmed time and runs no evidence aging.
+    ///   - *Binding.* With no binding open at the address, it opens an O20
+    ///     binding of the device by its MAC, with no `server_id` and the
+    ///     no-lease inactivity time. It extends the device's own open O20
+    ///     binding. An open strong binding stays as it is: the device is
+    ///     touched if it is the device's, and nothing happens if it is
+    ///     another device's. Another device's open O20 binding is switched
+    ///     only by the switch rule: the address's switch candidate is set to
+    ///     the O20's MAC and slot unless it already holds that MAC; when it
+    ///     holds the MAC from a different slot, the open binding is closed
+    ///     at the O20's time and an O20 binding of the device opened then,
+    ///     and the candidate is cleared; an O20 of the bound device clears
+    ///     it; a candidate written more than 1 hour before an O20's time
+    ///     counts as absent. The device is touched whenever it is bound or
+    ///     its binding is extended.
+    ///   - *Recorded decisions.* The first application of an O20 records in
+    ///     its evidence row whether it was excluded (virtual MAC or
+    ///     threshold), not bound because of the cap, and whether it switched
+    ///     a binding. The same O20 applied again (re-sent, or from another
+    ///     sensor of the site) keeps that record and acts by it, deciding
+    ///     nothing again and creating no device. The 16 addresses, 24 hours,
+    ///     200 devices per hour, two slots and 1 hour are fixed, not
+    ///     settings.
     /// - **Late evidence.** Binding evidence earlier in order than the latest
     ///   applied at its address recomputes that address's bindings from the
-    ///   binding in effect at its time, replaying the stored evidence, so
-    ///   the bindings equal those of applying everything in order under the
-    ///   identifier ownership history.
+    ///   binding in effect at its time, replaying the stored evidence and
+    ///   "ARP exclusion end" rows, so the bindings equal those of applying
+    ///   everything in order under the identifier ownership history. A late
+    ///   O20 is decided in its place in that replay. The replay acts by the
+    ///   decisions each O20 recorded, never deciding again from the current
+    ///   counting rows or switch candidates, binds with the device holding
+    ///   the MAC at the O20's time, and changes no device and no O20 state;
+    ///   each "ARP exclusion end" row closes, with an estimated end, the
+    ///   open O20 binding of its MAC.
     /// - **Evidence aging.** An ACK whose MAC was last confirmed more than the
     ///   evidence aging time before it moves the MAC to a new device, unless
     ///   its device has an operator asset id or is confirmed.
@@ -762,10 +833,9 @@ impl Store {
     ///   alike when applied and when a recomputation replays it; O3 sets
     ///   the DHCP server flag, O7 widens a
     ///   service, O8 a software string and O22 adds a DNS name. None of them
-    ///   creates a device or a binding. O20, O27 and O31 are not binding
-    ///   evidence and change no device or binding. An O27 without a
-    ///   `framed_ip` and an O31 of a delegated prefix do nothing when
-    ///   applied.
+    ///   creates a device or a binding. O27 and O31 are not binding evidence
+    ///   and change no device or binding. An O27 without a `framed_ip` and
+    ///   an O31 of a delegated prefix do nothing when applied.
     /// - **Observed bodies.** O2 stores a DHCP fingerprint by customer, MAC
     ///   and body identifier hash, even without a device holding that MAC.
     ///   It touches no device or binding. O19 with services or TXT, every
@@ -895,9 +965,12 @@ impl Store {
     /// when a send finishes. Turning one off leaves already queued rows
     /// applicable and stored attributes and fingerprints until retention.
     /// Turning `AccountString` off deletes no account or logon; they expire
-    /// by retention. New tables receive only newly applied observations,
-    /// without migration or backfill. Backups and online restores preserve
-    /// the fingerprint, attribute and account tables.
+    /// by retention. Turning O20 off neither stops O20 stored while it was
+    /// on from being applied nor closes O20 bindings or deletes O20 state,
+    /// which end and expire by the rules above and retention. New tables
+    /// receive only newly applied observations, without migration or
+    /// backfill. Backups and online restores preserve the fingerprint,
+    /// attribute, account and O20 tables.
     ///
     /// The transaction reads the customer's `dai site policy guard` row for
     /// update, without incrementing it, before the configuration, so a
@@ -1385,11 +1458,13 @@ impl Store {
     /// the end is estimated, its evidence kind and up to
     /// [`DAI_EXPLANATION_EVIDENCE_ROWS`] evidence rows at the address last
     /// seen within it and at or before `t` (within the window), newest
-    /// first, as kind, last seen time and sensor only; and each cause of an
-    /// evidence gap. IP and evidence gap explanations also carry active query
-    /// values valid at `t` (a window's `to`), in kind order. These values are
-    /// display-only and do not affect the subject or evidence sources. No
-    /// observation body, user name, account name or realm is part of an answer.
+    /// first, as kind, last seen time and sensor only ("ARP exclusion end"
+    /// rows record a close, not evidence, and are not listed); and each
+    /// cause of an evidence gap. IP and evidence gap explanations also
+    /// carry active query values valid at `t` (a window's `to`), in kind
+    /// order. These values are display-only and do not affect the subject
+    /// or evidence sources. No observation body, user name, account name or
+    /// realm is part of an answer.
     ///
     /// # Errors
     ///
@@ -1586,11 +1661,12 @@ impl Store {
     /// (`now` minus the cursor) of each kind the customer has on; the catch-up
     /// gaps still stored; the daily counts of slots skipped by the catch-up
     /// limit, relay DHCP whose site could not be determined, observations
-    /// filtered at receipt and observations not applied; the daily counts of
-    /// account creations refused by the per-server daily cap, per date and
-    /// responding server, in date and then server IP order (see
-    /// [`apply_dai_slot`](Self::apply_dai_slot)); and the number of
-    /// candidate ranges, as
+    /// filtered at receipt, observations not applied and devices O20 (ARP)
+    /// did not create because its per-site hourly creation cap was reached;
+    /// the daily counts of account creations refused by the per-server
+    /// daily cap, per date and responding server, in date and then server
+    /// IP order (see [`apply_dai_slot`](Self::apply_dai_slot)); and the
+    /// number of candidate ranges, as
     /// [`dai_range_candidates`](Self::dai_range_candidates) computes them.
     ///
     /// # Errors
