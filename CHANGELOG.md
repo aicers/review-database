@@ -5,6 +5,13 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.91.0](https://github.com/aicers/review-database/compare/0.90.0...0.91.0) - 2026-12-18
+
+### Added
+
+- [**breaking**] store device classification packs and load their rule tables ([#1293](https://github.com/aicers/review-database/pull/1293))
+- [**breaking**] add DAI fingerprints, observed attributes and name sources ([#1283](https://github.com/aicers/review-database/pull/1283))
+
 ## [0.90.0](https://github.com/aicers/review-database/compare/0.89.0...0.90.0) - 2026-12-18
 
 ### Added
