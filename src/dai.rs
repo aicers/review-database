@@ -418,8 +418,9 @@ impl Store {
     /// policy guard.
     /// Every customer-keyed row is deleted after every sensor-keyed one, so
     /// an application racing the deletion conflicts on the pending
-    /// observations it reads. The restore generation and global active query
-    /// range guard stay. An interrupted call repeated with the same names
+    /// observations it reads. The restore generation, the global active query
+    /// range guard and the classification packs, which belong to no customer,
+    /// stay. An interrupted call repeated with the same names
     /// removes the rest, and a repeated call after success changes nothing.
     /// The customer's time
     /// series generation policies are left to

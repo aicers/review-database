@@ -1,0 +1,18 @@
+{
+  "user_agent_parsers": [
+    { "regex": "(Firefox)/(\\d+)\\.(\\d+)" }
+  ],
+  "os_parsers": [
+    { "regex": "(Windows NT 10\\.0)", "os_replacement": "Windows", "os_v1_replacement": "10" },
+    { "regex": "(Ubuntu)" }
+  ],
+  "device_parsers": [
+    {
+      "regex": "; (AcmePhone) Build",
+      "regex_flag": "i",
+      "device_replacement": "$1",
+      "brand_replacement": "Acme",
+      "model_replacement": "$1"
+    }
+  ]
+}

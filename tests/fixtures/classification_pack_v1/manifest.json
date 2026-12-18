@@ -1,0 +1,29 @@
+{
+  "format": 1,
+  "version": "20261218.1",
+  "built_at": "2026-12-18T03:04:05Z",
+  "sources": [
+    {
+      "name": "example-oui",
+      "version": "2026-12-17",
+      "license": "CC0-1.0",
+      "url": "https://example.com/oui",
+      "files": [
+        {
+          "name": "oui.csv",
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      ]
+    },
+    {
+      "name": "example-rules",
+      "version": "7",
+      "license": "Apache-2.0",
+      "url": "https://example.com/rules"
+    }
+  ],
+  "files": {
+    "oui.jsonl": "2222222222222222222222222222222222222222222222222222222222222222",
+    "ua/regexes.json": "3333333333333333333333333333333333333333333333333333333333333333"
+  }
+}

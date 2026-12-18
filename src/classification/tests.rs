@@ -1,0 +1,1559 @@
+//! Tests of the classification packs: their checks, their store and the
+//! in-memory tables.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt::{Debug, Display},
+    str::FromStr,
+    sync::atomic::{AtomicBool, AtomicU16, Ordering},
+};
+
+use regex::{Regex, RegexSet};
+use serde::de::DeserializeOwned;
+use tempfile::TempDir;
+
+use super::{
+    ClassificationPackState::{Applied, Discarded, Kept, Staged},
+    pack::{
+        DHCP, DHCP_VENDOR_CLASS, MANIFEST, MDNS, NORMALIZE, OUI, PRODUCTS, ROLES, SSDP, SSH, SYN,
+        UA_MAP, UA_REGEXES,
+    },
+    *,
+};
+use crate::{
+    DaiSettingsUpdate,
+    test::{DbGuard, acquire_db_permit},
+};
+
+const CUSTOMER: u32 = 7;
+
+/// The files of the test pack, by their paths in a pack.
+const FILES: [(&str, &str); 15] = [
+    (
+        "manifest.json",
+        include_str!("../../tests/fixtures/classification_pack_v1/manifest.json"),
+    ),
+    (
+        "changes.json",
+        include_str!("../../tests/fixtures/classification_pack_v1/changes.json"),
+    ),
+    (
+        "NOTICE",
+        include_str!("../../tests/fixtures/classification_pack_v1/NOTICE"),
+    ),
+    (
+        "oui.jsonl",
+        include_str!("../../tests/fixtures/classification_pack_v1/oui.jsonl"),
+    ),
+    (
+        "dhcp.jsonl",
+        include_str!("../../tests/fixtures/classification_pack_v1/dhcp.jsonl"),
+    ),
+    (
+        "dhcp_vendor_class.jsonl",
+        include_str!("../../tests/fixtures/classification_pack_v1/dhcp_vendor_class.jsonl"),
+    ),
+    (
+        "mdns.jsonl",
+        include_str!("../../tests/fixtures/classification_pack_v1/mdns.jsonl"),
+    ),
+    (
+        "syn.jsonl",
+        include_str!("../../tests/fixtures/classification_pack_v1/syn.jsonl"),
+    ),
+    (
+        "ssh.jsonl",
+        include_str!("../../tests/fixtures/classification_pack_v1/ssh.jsonl"),
+    ),
+    (
+        "ssdp.jsonl",
+        include_str!("../../tests/fixtures/classification_pack_v1/ssdp.jsonl"),
+    ),
+    (
+        "ua/regexes.json",
+        include_str!("../../tests/fixtures/classification_pack_v1/ua/regexes.json"),
+    ),
+    (
+        "ua_map.jsonl",
+        include_str!("../../tests/fixtures/classification_pack_v1/ua_map.jsonl"),
+    ),
+    (
+        "roles.jsonl",
+        include_str!("../../tests/fixtures/classification_pack_v1/roles.jsonl"),
+    ),
+    (
+        "normalize.jsonl",
+        include_str!("../../tests/fixtures/classification_pack_v1/normalize.jsonl"),
+    ),
+    (
+        "products.jsonl",
+        include_str!("../../tests/fixtures/classification_pack_v1/products.jsonl"),
+    ),
+];
+
+type Files = BTreeMap<&'static str, String>;
+
+/// A key and a value of a column family.
+type Row = (Box<[u8]>, Box<[u8]>);
+
+fn files() -> Files {
+    FILES
+        .into_iter()
+        .map(|(path, text)| (path, text.to_owned()))
+        .collect()
+}
+
+fn parse(files: &Files) -> Result<ClassificationPack, ClassificationPackError> {
+    ClassificationPack::from_files(|path| files.get(path).map(String::as_bytes))
+}
+
+fn test_pack() -> ClassificationPack {
+    parse(&files()).unwrap()
+}
+
+/// The test pack as `version`, defining the version's text as a vendor so
+/// that its vocabulary is its own.
+fn pack_of(version: PackVersion) -> ClassificationPack {
+    let mut pack = test_pack();
+    pack.manifest.version = version;
+    pack.normalize.push(PackNormalizeRow {
+        kind: PackNormalizeKind::Vendor,
+        value: version.to_string(),
+        family: None,
+        os_name: None,
+        display: None,
+    });
+    pack
+}
+
+fn v(text: &str) -> PackVersion {
+    text.parse().unwrap()
+}
+
+fn at(secs: i64) -> Timestamp {
+    crate::test::from_second(secs, 0)
+}
+
+struct TestStore {
+    store: Option<Store>,
+    db_dir: TempDir,
+    backup_dir: TempDir,
+    _permit: DbGuard<'static>,
+}
+
+impl std::ops::Deref for TestStore {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        self.store.as_ref().unwrap()
+    }
+}
+
+impl std::ops::DerefMut for TestStore {
+    fn deref_mut(&mut self) -> &mut Store {
+        self.store.as_mut().unwrap()
+    }
+}
+
+impl TestStore {
+    fn new() -> Self {
+        let permit = acquire_db_permit();
+        let db_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(db_dir.path(), backup_dir.path(), None).unwrap();
+        Self {
+            store: Some(store),
+            db_dir,
+            backup_dir,
+            _permit: permit,
+        }
+    }
+
+    fn reopen(&mut self) -> Result<()> {
+        self.store = None;
+        self.store = Some(Store::new(
+            self.db_dir.path(),
+            self.backup_dir.path(),
+            None,
+        )?);
+        Ok(())
+    }
+
+    fn stage(&self, version: &str) -> Result<()> {
+        stage(self, v(version))
+    }
+
+    fn stage_and_apply(&self, version: &str, time: i64) {
+        self.stage(version).unwrap();
+        self.apply_classification_pack(v(version), at(time))
+            .unwrap();
+    }
+
+    fn state(&self, version: &str) -> Option<ClassificationPackState> {
+        self.classification_pack(v(version))
+            .unwrap()
+            .map(|record| record.state)
+    }
+
+    /// Every version and its state, newest first.
+    fn states(&self) -> Vec<(String, ClassificationPackState)> {
+        self.classification_packs()
+            .unwrap()
+            .into_iter()
+            .map(|record| (record.version().to_string(), record.state))
+            .collect()
+    }
+
+    /// Every row of the two families.
+    fn rows(&self) -> Vec<Row> {
+        let f = self.classification_families();
+        [f.packs, f.archives]
+            .into_iter()
+            .flat_map(|cf| f.db.iterator_cf(cf, IteratorMode::Start))
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// Asserts that the in-memory tables are those of `version`.
+    fn assert_tables(&self, version: Option<&str>) {
+        assert_tables(&self.classification_tables(), version.map(v));
+        assert_eq!(
+            self.classification_packs()
+                .unwrap()
+                .iter()
+                .find(|record| record.state == ClassificationPackState::Applied)
+                .map(ClassificationPackRecord::version),
+            version.map(v)
+        );
+    }
+
+    /// Replaces the stored pack of `version` with `pack`.
+    fn overwrite_pack(&self, version: &str, pack: &[u8]) {
+        let f = self.classification_families();
+        let row = serialize(&ArchiveRow {
+            archive: b"archive",
+            pack,
+        })
+        .unwrap();
+        f.db.put_cf(f.archives, v(version).key(), row).unwrap();
+    }
+}
+
+fn assert_tables(tables: &ClassificationTables, version: Option<PackVersion>) {
+    assert_eq!(tables.version(), version);
+    let rules = tables.rules.as_ref();
+    assert_eq!(rules.map(|rules| rules.pack.manifest.version), version);
+    assert_eq!(
+        tables.vendors().last().cloned(),
+        version.map(|version| version.to_string())
+    );
+    assert_eq!(tables.os_families().is_empty(), version.is_none());
+}
+
+fn archive_of(version: PackVersion) -> Vec<u8> {
+    format!("archive {version}").into_bytes()
+}
+
+fn stage(store: &Store, version: PackVersion) -> Result<()> {
+    stage_pack(store, &pack_of(version))
+}
+
+fn stage_pack(store: &Store, pack: &ClassificationPack) -> Result<()> {
+    store.stage_classification_pack(&NewClassificationPack {
+        pack,
+        archive: &archive_of(pack.manifest.version),
+        archive_sha256: [9; 32],
+        origin: ClassificationPackOrigin::Fetch,
+        fetched_url: Some("https://example.com/pack"),
+        received_at: at(5),
+    })
+}
+
+fn refusal<T: Debug>(result: Result<T>) -> ClassificationPackError {
+    result.unwrap_err().downcast().unwrap()
+}
+
+#[test]
+fn vocabulary_round_trips_through_its_text() {
+    fn check<T>(values: &[(T, &str)])
+    where
+        T: Copy + Debug + Display + DeserializeOwned + FromStr + PartialEq + Serialize,
+        T::Err: Debug,
+    {
+        for (value, text) in values {
+            assert_eq!(value.to_string(), *text);
+            assert_eq!(text.parse::<T>().unwrap(), *value);
+            let json = serde_json::to_string(value).unwrap();
+            assert_eq!(json, format!("\"{text}\""));
+            assert_eq!(serde_json::from_str::<T>(&json).unwrap(), *value);
+        }
+        for text in ["", "Windows", "unknown"] {
+            assert!(text.parse::<T>().is_err());
+            assert!(serde_json::from_str::<T>(&format!("\"{text}\"")).is_err());
+        }
+    }
+
+    check(&[
+        (DaiDeviceType::Workstation, "workstation"),
+        (DaiDeviceType::Server, "server"),
+        (DaiDeviceType::Mobile, "mobile"),
+        (DaiDeviceType::Printer, "printer"),
+        (DaiDeviceType::Network, "network"),
+        (DaiDeviceType::Iot, "iot"),
+        (DaiDeviceType::Media, "media"),
+        (DaiDeviceType::Voip, "voip"),
+    ]);
+    check(&[
+        (DaiOsFamily::Windows, "windows"),
+        (DaiOsFamily::Macos, "macos"),
+        (DaiOsFamily::Ios, "ios"),
+        (DaiOsFamily::Android, "android"),
+        (DaiOsFamily::Linux, "linux"),
+        (DaiOsFamily::Bsd, "bsd"),
+        (DaiOsFamily::Chromeos, "chromeos"),
+        (DaiOsFamily::Embedded, "embedded"),
+    ]);
+    check(&[
+        (DaiDeviceRole::DomainController, "domain_controller"),
+        (DaiDeviceRole::DnsServer, "dns_server"),
+        (DaiDeviceRole::DhcpServer, "dhcp_server"),
+        (DaiDeviceRole::Printer, "printer"),
+        (DaiDeviceRole::IotCandidate, "iot_candidate"),
+        (DaiDeviceRole::SharedIpOwner, "shared_ip_owner"),
+    ]);
+    let grades = [
+        (DaiConfidence::Low, "low"),
+        (DaiConfidence::Medium, "medium"),
+        (DaiConfidence::High, "high"),
+    ];
+    check(&grades);
+    assert!(grades.is_sorted_by(|a, b| a.0 < b.0));
+    check(&[
+        (DaiInferenceOrigin::Pack, "pack"),
+        (DaiInferenceOrigin::DeviceOperator, "device_operator"),
+        (
+            DaiInferenceOrigin::FingerprintOperator,
+            "fingerprint_operator",
+        ),
+    ]);
+    let kinds = [
+        (DaiInputKind::Oui, "oui"),
+        (DaiInputKind::Dhcp, "dhcp"),
+        (DaiInputKind::DhcpVendorClass, "dhcp_vendor_class"),
+        (DaiInputKind::Mdns, "mdns"),
+        (DaiInputKind::Syn, "syn"),
+        (DaiInputKind::Ssdp, "ssdp"),
+        (DaiInputKind::UserAgent, "user_agent"),
+        (DaiInputKind::SshBanner, "ssh_banner"),
+        (DaiInputKind::Service, "service"),
+        (DaiInputKind::DhcpServer, "dhcp_server"),
+        (DaiInputKind::Role, "role"),
+    ];
+    check(&kinds);
+    assert!(kinds.is_sorted_by(|a, b| a.0 < b.0));
+}
+
+#[test]
+fn pack_version_text_and_order() {
+    for (text, date, number) in [
+        ("20261218.1", 20_261_218, 1),
+        ("20261218.0", 20_261_218, 0),
+        ("20240229.65535", 20_240_229, u16::MAX),
+        ("00010203.4", 10_203, 4),
+    ] {
+        let version = v(text);
+        assert_eq!((version.date(), version.number()), (date, number));
+        assert_eq!(version, PackVersion::new(date, number).unwrap());
+        assert_eq!(version.to_string(), text);
+        let json = serde_json::to_string(&version).unwrap();
+        assert_eq!(json, format!("\"{text}\""));
+        assert_eq!(serde_json::from_str::<PackVersion>(&json).unwrap(), version);
+    }
+    for text in [
+        "",
+        "20261218",
+        "20261218.",
+        ".1",
+        "20261218.01",
+        "20261218.+1",
+        "+2026121.1",
+        "20261218.65536",
+        "20261218.1.1",
+        "20261218.1 ",
+        "2026121.1",
+        "020261218.1",
+        "20261301.1",
+        "20250229.1",
+    ] {
+        assert!(text.parse::<PackVersion>().is_err(), "{text}");
+    }
+    assert!(PackVersion::new(20_261_200, 1).is_err());
+    assert!(PackVersion::new(u32::MAX, 1).is_err());
+
+    // Ascending, as versions and as the keys they are stored under.
+    let ascending = ["20251231.300", "20261218.9", "20261218.10", "20261219.1"].map(v);
+    assert!(ascending.is_sorted_by(|a, b| a < b));
+    assert!(ascending.is_sorted_by(|a, b| a.key() < b.key()));
+}
+
+#[test]
+fn full_pack_passes_the_checks_and_reads_back_equal() {
+    let test = TestStore::new();
+    let pack = test_pack();
+    assert_eq!(pack.oui.len(), 3);
+    assert_eq!(pack.roles.len(), 4);
+    assert_eq!(pack.ssh[1].result, None);
+    assert_eq!(pack.manifest.sources[1].files, None);
+    for (file, rows) in [
+        ("dhcp", pack.dhcp.len()),
+        ("dhcp_vendor_class", pack.dhcp_vendor_class.len()),
+        ("mdns", pack.mdns.len()),
+        ("syn", pack.syn.len()),
+        ("ssh", pack.ssh.len()),
+        ("ssdp", pack.ssdp.len()),
+        ("ua_map", pack.ua_map.len()),
+        ("normalize", pack.normalize.len()),
+        ("products", pack.products.len()),
+    ] {
+        assert!(rows > 0, "{file}");
+    }
+    pack.check().unwrap();
+    stage_pack(&test, &pack).unwrap();
+
+    let version = v("20261218.1");
+    let stored: ClassificationPack = test
+        .classification_families()
+        .archive_row(version, |row| Ok(serde_json::from_slice(row.pack)?))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored, pack);
+    assert_eq!(
+        test.classification_pack(version).unwrap().unwrap(),
+        ClassificationPackRecord {
+            manifest: pack.manifest.clone(),
+            received_at: at(5),
+            origin: ClassificationPackOrigin::Fetch,
+            fetched_url: Some("https://example.com/pack".to_owned()),
+            archive_sha256: [9; 32],
+            state: ClassificationPackState::Staged,
+            preview: ClassificationPackPreview::default(),
+            applied_at: None,
+            kept_at: None,
+        }
+    );
+    assert_eq!(
+        test.classification_pack_notes(version).unwrap().unwrap(),
+        ClassificationPackNotes {
+            changes: pack.changes,
+            notice: pack.notice,
+        }
+    );
+    assert_eq!(
+        test.classification_pack_archive(version).unwrap().unwrap(),
+        archive_of(version)
+    );
+}
+
+#[test]
+fn pack_with_empty_rule_files_passes() {
+    let mut files = files();
+    for (path, text) in &mut files {
+        if !["manifest.json", "changes.json", "normalize.jsonl"].contains(path) {
+            text.clear();
+        }
+    }
+    files.insert(
+        "ua/regexes.json",
+        r#"{"user_agent_parsers":[],"os_parsers":[],"device_parsers":[]}"#.to_owned(),
+    );
+    parse(&files).unwrap().check().unwrap();
+}
+
+#[test]
+fn from_files_asks_for_every_file_and_no_other() {
+    let files = files();
+    let mut asked = HashSet::new();
+    ClassificationPack::from_files(|path| {
+        asked.insert(path.to_owned());
+        files.get(path).map(String::as_bytes)
+    })
+    .unwrap();
+    assert_eq!(asked, files.keys().map(|path| (*path).to_owned()).collect());
+
+    for missing in files.keys() {
+        let mut files = files.clone();
+        files.remove(missing);
+        let error = parse(&files).unwrap_err();
+        assert!(
+            matches!(&error, ClassificationPackError::InvalidPack { file, .. } if file == missing),
+            "{error}"
+        );
+    }
+}
+
+/// Stages the test pack with `from` in `file` replaced by `to`, and asserts
+/// that it is refused, naming the file and `subject` with a reason
+/// containing `reason`, and that nothing is stored.
+fn assert_refused(
+    store: &TestStore,
+    (file, from, to): (&'static str, &str, &str),
+    subject: Option<&str>,
+    reason: &str,
+) {
+    let mut files = files();
+    let text = files.get_mut(file).unwrap();
+    assert!(text.contains(from), "{file} does not contain {from}");
+    *text = text.replacen(from, to, 1);
+    let error = parse(&files)
+        .map_err(anyhow::Error::from)
+        .and_then(|pack| stage_pack(store, &pack))
+        .unwrap_err();
+    let message = error.to_string();
+    let ClassificationPackError::InvalidPack {
+        file: named,
+        subject: found,
+        reason: given,
+    } = error.downcast().unwrap()
+    else {
+        panic!("{message}");
+    };
+    assert_eq!((named, found.as_deref()), (file, subject), "{message}");
+    assert!(given.contains(reason), "{message}");
+    assert!(message.contains(file), "{message}");
+    assert!(message.contains(subject.unwrap_or(file)), "{message}");
+    assert_eq!(store.rows(), Vec::<Row>::new());
+}
+
+#[test]
+fn pack_outside_the_vocabulary_or_the_ranges_is_refused() {
+    let test = TestStore::new();
+    for (edit, subject, reason) in [
+        // A value outside the vocabulary or the range of its column.
+        (
+            (OUI, r#""grade":"low""#, r#""grade":"sure""#),
+            "oui-1",
+            "line 1: unknown variant `sure`",
+        ),
+        (
+            (
+                DHCP,
+                r#""device_type":"workstation""#,
+                r#""device_type":"pc""#,
+            ),
+            "dhcp-1",
+            "unknown variant `pc`",
+        ),
+        (
+            (SYN, r#""os_family":"linux""#, r#""os_family":"plan9""#),
+            "syn-1",
+            "unknown variant `plan9`",
+        ),
+        (
+            (ROLES, r#""role":"dns_server""#, r#""role":"mail""#),
+            "role-2",
+            "line 2: unknown variant `mail`",
+        ),
+        (
+            (ROLES, r#""proto":"tcp""#, r#""proto":"sctp""#),
+            "role-1",
+            "unknown variant `sctp`",
+        ),
+        (
+            (UA_MAP, r#""field":"os""#, r#""field":"browser""#),
+            "ua-1",
+            "unknown variant `browser`",
+        ),
+        ((OUI, r#""bits":24"#, r#""bits":32"#), "oui-1", "bits is 32"),
+        ((OUI, "00005e1ab", "00005e1a"), "oui-3", "9 lowercase"),
+        ((OUI, "00005e1ab", "00005E1AB"), "oui-3", "9 lowercase"),
+        ((OUI, "00005e1ab", "00005g1ab"), "oui-3", "9 lowercase"),
+        (
+            (DHCP, r#""ip_ttl":128"#, r#""ip_ttl":127"#),
+            "dhcp-1",
+            "127",
+        ),
+        ((DHCP, "[1,3]", "[1,256]"), "dhcp-2", "256"),
+        ((SYN, r#""ttl":64"#, r#""ttl":63"#), "syn-1", "ttl is 63"),
+        (
+            (SSH, r#""version_group":1"#, r#""version_group":2"#),
+            "ssh-1",
+            "version_group is 2",
+        ),
+        (
+            (NORMALIZE, r#""kind":"vendor""#, r#""kind":"maker""#),
+            "Acme",
+            "unknown variant `maker`",
+        ),
+        // An unknown column of a rule row, at any depth.
+        (
+            (SYN, r#""df":true"#, r#""df":true,"ecn":true"#),
+            "syn-1",
+            "unknown field `ecn`",
+        ),
+        (
+            (
+                SSDP,
+                r#""vendor":"Globex""#,
+                r#""vendor":"Globex","model":"X""#,
+            ),
+            "ssdp-1",
+            "unknown field `model`",
+        ),
+        (
+            (ROLES, r#""port":88"#, r#""port":88,"tls":true"#),
+            "role-1",
+            "unknown field `tls`",
+        ),
+        // A required column that is missing.
+        ((OUI, r#""vendor":"Acme","#, ""), "oui-1", "missing field"),
+        (
+            (ROLES, r#""role":"printer","#, ""),
+            "role-4",
+            "missing field",
+        ),
+    ] {
+        assert_refused(&test, edit, Some(subject), reason);
+    }
+    assert_refused(
+        &test,
+        (MANIFEST, "20261218.1", "20261232.1"),
+        None,
+        "20261232.1",
+    );
+    assert_refused(
+        &test,
+        (OUI, r#"{"id":"oui-1","#, r#"{id:"oui-1","#),
+        None,
+        "line 1",
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one entry per check
+fn pack_breaking_a_rule_check_is_refused() {
+    let test = TestStore::new();
+    for (edit, subject, reason) in [
+        // Ids are unique, within a file and across files.
+        ((OUI, "oui-2", "oui-1"), "oui-1", OUI),
+        ((ROLES, "role-3", "syn-2"), "syn-2", SYN),
+        // Every rule yields something.
+        (
+            (DHCP, r#"{"os_family":"linux"}"#, "{}"),
+            "dhcp-2",
+            "the result has no value",
+        ),
+        (
+            (
+                SSH,
+                r#""result":{"device_type":"network","vendor":"Acme"}"#,
+                r#""result":{}"#,
+            ),
+            "ssh-3",
+            "the result has no value",
+        ),
+        (
+            (SSH, r#""product":"dropbear","#, ""),
+            "ssh-2",
+            "neither result nor product",
+        ),
+        // The conditions of mDNS, SSH and role rules.
+        (
+            (MDNS, r#""service":"_ipp._tcp","#, ""),
+            "mdns-1",
+            "neither service nor txt_key",
+        ),
+        (
+            (MDNS, r#""pattern":"^Acme Cam","#, ""),
+            "mdns-2",
+            "txt_key without pattern",
+        ),
+        (
+            (SSH, r#""product":"openssh","#, ""),
+            "ssh-1",
+            "version_group without product",
+        ),
+        (
+            (ROLES, r#""dhcp_server":true,"#, ""),
+            "role-3",
+            "no condition",
+        ),
+        (
+            (ROLES, r#""dhcp_server":true,"#, r#""all_services":[],"#),
+            "role-3",
+            "no condition",
+        ),
+        (
+            (
+                ROLES,
+                r#""role":"dhcp_server""#,
+                r#""role":"shared_ip_owner""#,
+            ),
+            "role-3",
+            "shared_ip_owner",
+        ),
+        // Every regex compiles.
+        (
+            (DHCP, r"^MSFT 5\\.0$", r"^MSFT 5\\.0("),
+            "dhcp-1",
+            "regex parse error",
+        ),
+        (
+            (DHCP_VENDOR_CLASS, "^android-dhcp-14", "["),
+            "vendor-class-1",
+            "regex parse error",
+        ),
+        (
+            (MDNS, "^Acme Cam", "(?=Acme)"),
+            "mdns-2",
+            "regex parse error",
+        ),
+        (
+            (SSH, r"^SSH-2\\.0-dropbear", "*"),
+            "ssh-2",
+            "regex parse error",
+        ),
+        (
+            (SSDP, "(?i)globex tv", "a**("),
+            "ssdp-1",
+            "regex parse error",
+        ),
+        ((ROLES, "(?i)print", "(?z)"), "role-4", "regex parse error"),
+        (
+            (UA_REGEXES, r"(Ubuntu)", "(Ubuntu"),
+            "(Ubuntu",
+            "SyntaxError",
+        ),
+        (
+            (
+                UA_REGEXES,
+                r#""regex": "(Firefox)/(\\d+)\\.(\\d+)""#,
+                r#""regex": "Firefox", "family_replacement": "$1""#,
+            ),
+            "Firefox",
+            "MissingGroup",
+        ),
+    ] {
+        assert_refused(&test, edit, Some(subject), reason);
+    }
+    assert_refused(
+        &test,
+        (UA_REGEXES, r#""device_parsers""#, r#""devices""#),
+        None,
+        "device_parsers",
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one entry per check
+fn pack_breaking_a_normalize_check_is_refused() {
+    let test = TestStore::new();
+    for (edit, subject, reason) in [
+        // The columns and the rows `normalize.jsonl` needs.
+        (
+            (
+                NORMALIZE,
+                r#""value":"bsd","display":"BSD""#,
+                r#""value":"bsd""#,
+            ),
+            "bsd",
+            "no display",
+        ),
+        (
+            (
+                NORMALIZE,
+                r#""value":"Ubuntu","family":"linux""#,
+                r#""value":"Ubuntu""#,
+            ),
+            "Ubuntu",
+            "no family",
+        ),
+        (
+            (
+                NORMALIZE,
+                r#""value":"15","os_name":"Android""#,
+                r#""value":"15""#,
+            ),
+            "15",
+            "no os_name",
+        ),
+        (
+            (
+                NORMALIZE,
+                "{\"kind\":\"os_family\",\"value\":\"ios\",\"display\":\"iOS\"}\n",
+                "",
+            ),
+            "ios",
+            "no row",
+        ),
+        (
+            (NORMALIZE, r#""value":"macos""#, r#""value":"windows""#),
+            "windows",
+            "more than one row",
+        ),
+        (
+            (NORMALIZE, r#""value":"macos""#, r#""value":"plan9""#),
+            "plan9",
+            "not an OS family",
+        ),
+        (
+            (NORMALIZE, r#""value":"Windows","#, r#""value":"Ubuntu","#),
+            "Ubuntu",
+            "different families",
+        ),
+        // Every value yielded is defined.
+        (
+            (OUI, r#""vendor":"Acme""#, r#""vendor":"Initech""#),
+            "oui-1",
+            "vendor \"Initech\" has no row",
+        ),
+        (
+            (SSDP, r#""vendor":"Globex""#, r#""vendor":"Initech""#),
+            "ssdp-1",
+            "vendor \"Initech\" has no row",
+        ),
+        (
+            (
+                UA_MAP,
+                r#""os_name":"Windows""#,
+                r#""os_name":"Windows 12""#,
+            ),
+            "ua-1",
+            "OS name \"Windows 12\" has no row",
+        ),
+        (
+            (SSH, r#""product":"dropbear""#, r#""product":"dropbear-x""#),
+            "ssh-2",
+            "product \"dropbear-x\" has no row",
+        ),
+        (
+            (PRODUCTS, r#""product":"openssh""#, r#""product":"ssh""#),
+            "OpenSSH",
+            "product \"ssh\" has no row",
+        ),
+        (
+            (SSH, r#""os_family":"linux""#, r#""os_family":"bsd""#),
+            "ssh-1",
+            "whose family is linux",
+        ),
+        (
+            (DHCP_VENDOR_CLASS, r#""os_name":"Android","#, ""),
+            "vendor-class-1",
+            "no OS name",
+        ),
+        // 24.04 is a version, but of another OS.
+        (
+            (
+                DHCP_VENDOR_CLASS,
+                r#""os_version":"14""#,
+                r#""os_version":"24.04""#,
+            ),
+            "vendor-class-1",
+            "no row under OS name \"Android\"",
+        ),
+    ] {
+        assert_refused(&test, edit, Some(subject), reason);
+    }
+}
+
+#[test]
+fn another_format_is_its_own_refusal() {
+    let test = TestStore::new();
+    // Whatever the rest of the pack looks like.
+    for manifest in [
+        r#"{"format":2}"#.to_owned(),
+        files()[MANIFEST].replace("\"format\": 1", "\"format\": 2"),
+    ] {
+        let files = Files::from([(MANIFEST, manifest)]);
+        assert_eq!(
+            parse(&files).unwrap_err(),
+            ClassificationPackError::UnsupportedFormat { format: 2 }
+        );
+    }
+    let mut pack = test_pack();
+    pack.manifest.format = 2;
+    pack.oui[0].bits = 1;
+    assert_eq!(
+        refusal(stage_pack(&test, &pack)),
+        ClassificationPackError::UnsupportedFormat { format: 2 }
+    );
+    assert_eq!(test.rows(), Vec::<Row>::new());
+}
+
+#[test]
+fn regexes_are_not_combined() {
+    let mut pack = test_pack();
+    let patterns: Vec<String> = (0..6).map(|i| format!(r"^{i}\w{{60}}$")).collect();
+    assert!(patterns.iter().all(|pattern| Regex::new(pattern).is_ok()));
+    assert!(RegexSet::new(&patterns).is_err());
+    for (i, pattern) in patterns.into_iter().enumerate() {
+        pack.ssdp.push(PackPatternRule {
+            id: format!("large-{i}"),
+            pattern,
+            ..pack.ssdp[0].clone()
+        });
+    }
+    pack.check().unwrap();
+}
+
+fn states(expected: &[(&str, ClassificationPackState)]) -> Vec<(String, ClassificationPackState)> {
+    expected
+        .iter()
+        .map(|(version, state)| ((*version).to_owned(), *state))
+        .collect()
+}
+
+/// Asserts that a discarded version has a record and nothing else.
+fn assert_discarded(test: &TestStore, version: &str) {
+    assert_eq!(test.state(version), Some(Discarded));
+    let version = v(version);
+    assert_eq!(test.classification_pack_notes(version).unwrap(), None);
+    assert_eq!(test.classification_pack_archive(version).unwrap(), None);
+    let f = test.classification_families();
+    assert_eq!(f.db.get_cf(f.archives, version.key()).unwrap(), None);
+}
+
+fn assert_stored(test: &TestStore, version: &str) {
+    let version = v(version);
+    assert!(test.classification_pack_notes(version).unwrap().is_some());
+    assert_eq!(
+        test.classification_pack_archive(version).unwrap(),
+        Some(archive_of(version))
+    );
+}
+
+#[test]
+fn versions_move_between_the_states() {
+    let test = TestStore::new();
+    test.stage("20261201.1").unwrap();
+    test.stage("20261202.1").unwrap();
+    assert_eq!(
+        test.states(),
+        states(&[("20261202.1", Staged), ("20261201.1", Discarded)])
+    );
+    assert_discarded(&test, "20261201.1");
+    assert_stored(&test, "20261202.1");
+    test.assert_tables(None);
+
+    test.apply_classification_pack(v("20261202.1"), at(10))
+        .unwrap();
+    test.assert_tables(Some("20261202.1"));
+    let record = test.classification_pack(v("20261202.1")).unwrap().unwrap();
+    assert_eq!((record.applied_at, record.kept_at), (Some(at(10)), None));
+
+    test.stage_and_apply("20261203.1", 20);
+    let record = test.classification_pack(v("20261202.1")).unwrap().unwrap();
+    assert_eq!(
+        (record.state, record.applied_at, record.kept_at),
+        (Kept, Some(at(10)), Some(at(20)))
+    );
+    test.stage_and_apply("20261204.1", 30);
+    assert_eq!(
+        test.states(),
+        states(&[
+            ("20261204.1", Applied),
+            ("20261203.1", Kept),
+            ("20261202.1", Kept),
+            ("20261201.1", Discarded),
+        ])
+    );
+    test.assert_tables(Some("20261204.1"));
+
+    // Rolling back without a staged version swaps the two.
+    test.apply_classification_pack(v("20261202.1"), at(40))
+        .unwrap();
+    assert_eq!(
+        test.states(),
+        states(&[
+            ("20261204.1", Kept),
+            ("20261203.1", Kept),
+            ("20261202.1", Applied),
+            ("20261201.1", Discarded),
+        ])
+    );
+    test.assert_tables(Some("20261202.1"));
+    let record = test.classification_pack(v("20261202.1")).unwrap().unwrap();
+    assert_eq!(record.applied_at, Some(at(40)));
+
+    // Rolling back with a staged version leaves it staged.
+    test.stage("20261205.1").unwrap();
+    test.apply_classification_pack(v("20261204.1"), at(50))
+        .unwrap();
+    assert_eq!(
+        test.states(),
+        states(&[
+            ("20261205.1", Staged),
+            ("20261204.1", Applied),
+            ("20261203.1", Kept),
+            ("20261202.1", Kept),
+            ("20261201.1", Discarded),
+        ])
+    );
+    test.assert_tables(Some("20261204.1"));
+
+    // The third kept version discards the one kept the earliest: 1203, kept
+    // at 30, though 1202, kept at 50, is older.
+    test.apply_classification_pack(v("20261205.1"), at(60))
+        .unwrap();
+    assert_eq!(
+        test.states(),
+        states(&[
+            ("20261205.1", Applied),
+            ("20261204.1", Kept),
+            ("20261203.1", Discarded),
+            ("20261202.1", Kept),
+            ("20261201.1", Discarded),
+        ])
+    );
+    assert_discarded(&test, "20261203.1");
+    for version in ["20261205.1", "20261204.1", "20261202.1"] {
+        assert_stored(&test, version);
+    }
+}
+
+#[test]
+fn versions_kept_at_the_same_time_are_discarded_oldest_first() {
+    let test = TestStore::new();
+    for version in ["20261201.9", "20261201.10", "20261201.11"] {
+        test.stage_and_apply(version, 10);
+    }
+    test.stage_and_apply("20261201.12", 10);
+    assert_eq!(
+        test.states(),
+        states(&[
+            ("20261201.12", Applied),
+            ("20261201.11", Kept),
+            ("20261201.10", Kept),
+            ("20261201.9", Discarded),
+        ])
+    );
+}
+
+#[test]
+fn discard_takes_staged_and_kept_versions_only() {
+    let test = TestStore::new();
+    test.stage_and_apply("20261201.1", 10);
+    test.stage_and_apply("20261202.1", 20);
+    test.stage("20261203.1").unwrap();
+    let tables = test.classification_tables();
+
+    for version in ["20261203.1", "20261201.1"] {
+        test.discard_classification_pack(v(version)).unwrap();
+        assert_discarded(&test, version);
+    }
+    let rows = test.rows();
+    for (version, state) in [
+        ("20261202.1", Applied),
+        ("20261203.1", Discarded),
+        ("20261201.1", Discarded),
+    ] {
+        let version = v(version);
+        let expected = ClassificationPackError::InvalidState { version, state };
+        assert_eq!(refusal(test.discard_classification_pack(version)), expected);
+        assert_eq!(
+            refusal(test.apply_classification_pack(version, at(30))),
+            expected
+        );
+    }
+    let version = v("20261204.1");
+    let expected = ClassificationPackError::UnknownVersion { version };
+    assert_eq!(refusal(test.discard_classification_pack(version)), expected);
+    assert_eq!(
+        refusal(test.apply_classification_pack(version, at(30))),
+        expected
+    );
+    assert_eq!(
+        refusal(test.set_classification_pack_preview(
+            version,
+            None,
+            &ClassificationPackPreview::default()
+        )),
+        expected
+    );
+    assert_eq!(test.classification_pack(version).unwrap(), None);
+    assert_eq!(test.classification_pack_notes(version).unwrap(), None);
+    assert_eq!(test.classification_pack_archive(version).unwrap(), None);
+    assert_eq!(test.rows(), rows);
+    assert!(Arc::ptr_eq(&tables, &test.classification_tables()));
+}
+
+#[test]
+fn staging_refuses_present_and_older_versions() {
+    let test = TestStore::new();
+    let not_newer =
+        |version, applied: Option<&str>, staged: Option<&str>| ClassificationPackError::NotNewer {
+            version: v(version),
+            applied: applied.map(v),
+            staged: staged.map(v),
+        };
+
+    // Against the staged version alone.
+    test.stage("20261210.2").unwrap();
+    let rows = test.rows();
+    assert_eq!(
+        refusal(test.stage("20261210.1")),
+        not_newer("20261210.1", None, Some("20261210.2"))
+    );
+    assert_eq!(test.rows(), rows);
+
+    // Against the applied version alone.
+    test.apply_classification_pack(v("20261210.2"), at(10))
+        .unwrap();
+    assert_eq!(
+        refusal(test.stage("20261210.1")),
+        not_newer("20261210.1", Some("20261210.2"), None)
+    );
+
+    // Against both: between them, and older than both.
+    test.stage("20261214.1").unwrap();
+    for version in ["20261212.1", "20261209.1"] {
+        assert_eq!(
+            refusal(test.stage(version)),
+            not_newer(version, Some("20261210.2"), Some("20261214.1"))
+        );
+    }
+
+    // Staged before, rolled back after: newer than the applied, not than
+    // the staged version, and the other way around.
+    test.stage_and_apply("20261215.1", 20);
+    test.stage("20261216.1").unwrap();
+    test.apply_classification_pack(v("20261210.2"), at(30))
+        .unwrap();
+    test.discard_classification_pack(v("20261216.1")).unwrap();
+    test.stage("20261217.1").unwrap();
+
+    let rows = test.rows();
+    for (version, state) in [
+        ("20261217.1", Staged),
+        ("20261216.1", Discarded),
+        ("20261215.1", Kept),
+        ("20261214.1", Discarded),
+        ("20261210.2", Applied),
+    ] {
+        assert_eq!(test.state(version), Some(state));
+        let error = test.stage(version).unwrap_err();
+        assert!(error.to_string().contains(version), "{error}");
+        assert_eq!(
+            refusal::<()>(Err(error)),
+            ClassificationPackError::AlreadyPresent {
+                version: v(version)
+            }
+        );
+    }
+    assert_eq!(test.rows(), rows);
+    assert_eq!(
+        not_newer("20261210.1", None, Some("20261210.2")).to_string(),
+        "classification pack 20261210.1 is not newer than the applied version (none) and the \
+         staged version (20261210.2)"
+    );
+}
+
+fn preview(devices: u64, finished: bool) -> ClassificationPackPreview {
+    ClassificationPackPreview {
+        changed_devices: BTreeMap::from([(1, devices), (CUSTOMER, 2)]),
+        finished,
+    }
+}
+
+#[test]
+fn preview_is_stored_for_the_applied_version_and_reset_by_an_apply() {
+    let test = TestStore::new();
+    let stored = |version| {
+        test.classification_pack(v(version))
+            .unwrap()
+            .unwrap()
+            .preview
+    };
+    let set = |version, against: Option<&str>, preview: &ClassificationPackPreview| {
+        test.set_classification_pack_preview(v(version), against.map(v), preview)
+    };
+    let stale = |computed_against: Option<&str>, applied: Option<&str>| {
+        ClassificationPackError::StalePreview {
+            version: v("20261202.1"),
+            computed_against: computed_against.map(v),
+            applied: applied.map(v),
+        }
+    };
+
+    // With no applied version.
+    test.stage("20261201.1").unwrap();
+    set("20261201.1", None, &preview(3, true)).unwrap();
+    assert_eq!(stored("20261201.1"), preview(3, true));
+    test.apply_classification_pack(v("20261201.1"), at(10))
+        .unwrap();
+
+    test.stage("20261202.1").unwrap();
+    assert_eq!(stored("20261202.1"), ClassificationPackPreview::default());
+    set("20261202.1", Some("20261201.1"), &preview(1, false)).unwrap();
+    assert_eq!(stored("20261202.1"), preview(1, false));
+    set("20261202.1", Some("20261201.1"), &preview(5, true)).unwrap();
+    assert_eq!(stored("20261202.1"), preview(5, true));
+
+    for against in [None, Some("20261202.1")] {
+        assert_eq!(
+            refusal(set("20261202.1", against, &preview(9, true))),
+            stale(against, Some("20261201.1"))
+        );
+    }
+    assert_eq!(stored("20261202.1"), preview(5, true));
+
+    // Applying another version resets it, whether the version applied is
+    // newer or older.
+    test.apply_classification_pack(v("20261202.1"), at(20))
+        .unwrap();
+    test.stage("20261203.1").unwrap();
+    set("20261203.1", Some("20261202.1"), &preview(4, true)).unwrap();
+    test.apply_classification_pack(v("20261201.1"), at(30))
+        .unwrap();
+    assert_eq!(test.state("20261203.1"), Some(Staged));
+    assert_eq!(stored("20261203.1"), ClassificationPackPreview::default());
+    assert_eq!(
+        refusal(set("20261203.1", Some("20261202.1"), &preview(4, true))),
+        ClassificationPackError::StalePreview {
+            version: v("20261203.1"),
+            computed_against: Some(v("20261202.1")),
+            applied: Some(v("20261201.1")),
+        }
+    );
+    assert_eq!(stored("20261203.1"), ClassificationPackPreview::default());
+
+    // Only a staged version takes one.
+    test.discard_classification_pack(v("20261203.1")).unwrap();
+    for (version, state) in [
+        ("20261203.1", Discarded),
+        ("20261202.1", Kept),
+        ("20261201.1", Applied),
+    ] {
+        assert_eq!(
+            refusal(set(version, Some("20261201.1"), &preview(4, true))),
+            ClassificationPackError::InvalidState {
+                version: v(version),
+                state
+            }
+        );
+    }
+}
+
+#[test]
+fn tables_hold_the_vocabulary_and_the_compiled_rules() {
+    let test = TestStore::new();
+    let empty = test.classification_tables();
+    assert_eq!(empty.version(), None);
+    assert_eq!(empty.os_families(), []);
+    assert_eq!(empty.os_names(), []);
+    assert_eq!(empty.vendors(), Vec::<String>::new());
+    assert_eq!(empty.products(), []);
+
+    stage_pack(&test, &test_pack()).unwrap();
+    test.apply_classification_pack(v("20261218.1"), at(10))
+        .unwrap();
+    let tables = test.classification_tables();
+    assert_eq!(tables.version(), Some(v("20261218.1")));
+    assert_eq!(tables.os_families().len(), 8);
+    assert_eq!(
+        tables.os_families()[1],
+        ClassificationOsFamily {
+            family: DaiOsFamily::Macos,
+            display: "macOS".to_owned(),
+        }
+    );
+    let os_name = |name: &str, family, versions: &[&str]| ClassificationOsName {
+        name: name.to_owned(),
+        family,
+        versions: versions.iter().map(|text| (*text).to_owned()).collect(),
+    };
+    assert_eq!(
+        tables.os_names(),
+        [
+            os_name("Windows", DaiOsFamily::Windows, &[]),
+            os_name("Android", DaiOsFamily::Android, &["14", "15"]),
+            os_name("Ubuntu", DaiOsFamily::Linux, &["24.04"]),
+        ]
+    );
+    assert_eq!(tables.vendors(), ["Acme", "Globex"]);
+    assert_eq!(
+        tables.products(),
+        [
+            ClassificationProduct {
+                name: "openssh".to_owned(),
+                display: Some("OpenSSH".to_owned()),
+            },
+            ClassificationProduct {
+                name: "dropbear".to_owned(),
+                display: None,
+            },
+        ]
+    );
+
+    // Each regex is at the index of its rule.
+    let rules = tables.rules.as_ref().unwrap();
+    let matches = |regexes: &[Option<Regex>], text: &str| -> Vec<Option<bool>> {
+        regexes
+            .iter()
+            .map(|regex| regex.as_ref().map(|regex| regex.is_match(text)))
+            .collect()
+    };
+    let regexes = &rules.regexes;
+    assert_eq!(rules.pack, test_pack());
+    assert_eq!(
+        matches(&regexes.dhcp_class_id, "MSFT 5.0"),
+        [Some(true), None]
+    );
+    assert_eq!(
+        matches(&regexes.dhcp_vendor_class, "android-dhcp-14"),
+        [Some(true)]
+    );
+    assert_eq!(matches(&regexes.mdns, "Acme Cam 3"), [None, Some(true)]);
+    assert_eq!(
+        matches(&regexes.ssh, "SSH-2.0-dropbear_2022.83"),
+        [Some(false), Some(true), Some(false)]
+    );
+    assert_eq!(matches(&regexes.ssdp, "GLOBEX TV"), [Some(true)]);
+    assert_eq!(
+        matches(&regexes.role_dhcp_vendor_class, "Printer"),
+        [None, None, None, Some(true)]
+    );
+    let (agent, os, device) = regexes
+        .user_agent
+        .extract("Mozilla/5.0 (Windows NT 10.0; acmephone build) Firefox/140.0");
+    assert_eq!(agent.unwrap().family, "Firefox");
+    assert_eq!(os.unwrap().os, "Windows");
+    assert_eq!(device.unwrap().brand.unwrap(), "Acme");
+}
+
+#[test]
+fn a_reader_keeps_its_tables_across_an_apply() {
+    let test = TestStore::new();
+    test.stage_and_apply("20261201.1", 10);
+    let held = test.classification_tables();
+    test.stage_and_apply("20261202.1", 20);
+    assert_tables(&held, Some(v("20261201.1")));
+    test.assert_tables(Some("20261202.1"));
+
+    // A pack is compiled under the writer lock, which a reader never takes.
+    let _compiling = test.classification.lock();
+    assert_tables(&test.classification_tables(), Some(v("20261202.1")));
+}
+
+#[test]
+fn tables_follow_the_applied_version_of_an_opened_and_a_restored_store() {
+    let mut test = TestStore::new();
+    test.stage("20261201.1").unwrap();
+    test.reopen().unwrap();
+    test.assert_tables(None);
+    test.backup(true, 5).unwrap();
+
+    test.apply_classification_pack(v("20261201.1"), at(10))
+        .unwrap();
+    test.reopen().unwrap();
+    test.assert_tables(Some("20261201.1"));
+    test.backup(true, 5).unwrap();
+
+    test.stage_and_apply("20261202.1", 20);
+    test.reopen().unwrap();
+    test.assert_tables(Some("20261202.1"));
+
+    test.restore_from_latest_backup().unwrap();
+    test.assert_tables(Some("20261201.1"));
+    test.restore_from_backup(1).unwrap();
+    test.assert_tables(None);
+    assert_eq!(test.state("20261201.1"), Some(Staged));
+    test.restore_from_backup(2).unwrap();
+    test.assert_tables(Some("20261201.1"));
+
+    // A refused restore changes nothing.
+    let held = test.classification_tables();
+    test.restore_from_backup(9).unwrap_err();
+    assert!(Arc::ptr_eq(&held, &test.classification_tables()));
+}
+
+#[test]
+fn an_apply_that_fails_changes_nothing() {
+    let test = TestStore::new();
+    test.stage_and_apply("20261201.1", 10);
+    let mut uncompilable = pack_of(v("20261202.1"));
+    uncompilable.ssdp[0].pattern = "(".to_owned();
+    for pack in [
+        b"not a pack".to_vec(),
+        serde_json::to_vec(&uncompilable).unwrap(),
+    ] {
+        if test.state("20261202.1").is_none() {
+            test.stage("20261202.1").unwrap();
+        }
+        test.overwrite_pack("20261202.1", &pack);
+        let rows = test.rows();
+        let tables = test.classification_tables();
+        let error = test
+            .apply_classification_pack(v("20261202.1"), at(20))
+            .unwrap_err();
+        assert!(error.to_string().contains("20261202.1"), "{error}");
+        assert_eq!(test.rows(), rows);
+        assert!(Arc::ptr_eq(&tables, &test.classification_tables()));
+    }
+}
+
+#[test]
+fn opening_or_restoring_a_store_whose_applied_pack_is_unusable_fails() {
+    for latest in [false, true] {
+        let mut test = TestStore::new();
+        test.stage_and_apply("20261201.1", 10);
+        test.stage_and_apply("20261202.1", 20);
+        let mut uncompilable = pack_of(v("20261202.1"));
+        uncompilable.ssdp[0].pattern = "(".to_owned();
+        test.overwrite_pack("20261202.1", &serde_json::to_vec(&uncompilable).unwrap());
+        test.backup(true, 5).unwrap();
+        test.apply_classification_pack(v("20261201.1"), at(30))
+            .unwrap();
+        test.assert_tables(Some("20261201.1"));
+
+        let error = if latest {
+            test.restore_from_latest_backup()
+        } else {
+            test.restore_from_backup(1)
+        }
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("20261202.1"), "{error:#}");
+        // The restored store is open, without the tables it cannot compile.
+        assert_eq!(test.state("20261202.1"), Some(Applied));
+        assert_tables(&test.classification_tables(), None);
+
+        let error = test.reopen().unwrap_err();
+        assert!(format!("{error:#}").contains("20261202.1"), "{error:#}");
+    }
+}
+
+#[test]
+fn a_rollback_recovers_a_restored_store_whose_applied_pack_is_unusable() {
+    let mut test = TestStore::new();
+    test.stage_and_apply("20261201.1", 10);
+    test.stage_and_apply("20261202.1", 20);
+    test.overwrite_pack("20261202.1", b"not a pack");
+    test.backup(true, 5).unwrap();
+    test.restore_from_backup(1).unwrap_err();
+
+    test.apply_classification_pack(v("20261201.1"), at(30))
+        .unwrap();
+    test.assert_tables(Some("20261201.1"));
+    test.reopen().unwrap();
+    test.assert_tables(Some("20261201.1"));
+}
+
+#[test]
+fn concurrent_operations_keep_the_limits_of_the_states() {
+    const STAGERS: usize = 3;
+    const APPLIERS: usize = 3;
+    const STAGES: u16 = 8;
+
+    /// Asserts that `records` hold no more versions in a state than it
+    /// takes.
+    fn check(records: &[ClassificationPackRecord]) {
+        let count = |state| records.iter().filter(|r| r.state == state).count();
+        assert!(count(Staged) <= 1);
+        assert!(count(Applied) <= 1);
+        assert!(count(Kept) <= MAX_KEPT);
+    }
+
+    /// Passes over the refusals that another thread being first explains.
+    fn allow_race(result: Result<()>) {
+        if let Err(error) = result {
+            let error: ClassificationPackError = error.downcast().unwrap();
+            assert!(
+                matches!(
+                    error,
+                    ClassificationPackError::NotNewer { .. }
+                        | ClassificationPackError::InvalidState { .. }
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    let test = TestStore::new();
+    let store: &Store = &test;
+    let number = AtomicU16::new(1);
+    let staging = AtomicBool::new(true);
+    std::thread::scope(|scope| {
+        let stagers: Vec<_> = (0..STAGERS)
+            .map(|_| {
+                scope.spawn(|| {
+                    for _ in 0..STAGES {
+                        let number = number.fetch_add(1, Ordering::Relaxed);
+                        allow_race(stage(store, PackVersion::new(20_261_218, number).unwrap()));
+                    }
+                })
+            })
+            .collect();
+        for applier in 0..APPLIERS {
+            let staging = &staging;
+            scope.spawn(move || {
+                let mut time = 0;
+                loop {
+                    let last = !staging.load(Ordering::Relaxed);
+                    let records = store.classification_packs().unwrap();
+                    check(&records);
+                    // One of the appliers rolls back.
+                    let state = if applier == 0 { Kept } else { Staged };
+                    if let Some(record) = records.iter().find(|r| r.state == state) {
+                        time += 1;
+                        allow_race(store.apply_classification_pack(record.version(), at(time)));
+                    }
+                    let tables = store.classification_tables();
+                    assert_tables(&tables, tables.version());
+                    if last {
+                        break;
+                    }
+                }
+            });
+        }
+        for stager in stagers {
+            stager.join().unwrap();
+        }
+        staging.store(false, Ordering::Relaxed);
+    });
+
+    let records = store.classification_packs().unwrap();
+    check(&records);
+    let applied = version_in(&records, Applied);
+    assert!(applied.is_some());
+    assert_tables(&store.classification_tables(), applied);
+    for record in &records {
+        assert_eq!(
+            store
+                .classification_pack_archive(record.version())
+                .unwrap()
+                .is_some(),
+            record.state != Discarded
+        );
+    }
+}
+
+#[test]
+fn customer_operations_change_neither_the_packs_nor_the_tables() {
+    let test = TestStore::new();
+    test.stage_and_apply("20261201.1", 10);
+    test.stage("20261202.1").unwrap();
+    test.set_classification_pack_preview(v("20261202.1"), Some(v("20261201.1")), &preview(3, true))
+        .unwrap();
+    let rows = test.rows();
+    let tables = test.classification_tables();
+
+    for (revision, enabled) in [(0, true), (1, false), (2, true)] {
+        test.set_dai_settings(
+            CUSTOMER,
+            revision,
+            &DaiSettingsUpdate {
+                device_account_identification: enabled,
+                observation_kinds: Vec::new(),
+                inactivity_multiplier: 2,
+                no_lease_inactivity_secs: 1,
+                evidence_aging_secs: 1,
+                kerberos_preauth_realms: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(test.rows(), rows);
+        assert!(Arc::ptr_eq(&tables, &test.classification_tables()));
+    }
+    test.delete_dai_customer(CUSTOMER, &[]).unwrap();
+    assert_eq!(test.rows(), rows);
+    assert!(Arc::ptr_eq(&tables, &test.classification_tables()));
+}

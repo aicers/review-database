@@ -260,6 +260,12 @@ pub(super) const DAI_COUNTERS: &str = "dai counters";
 /// The earliest slot start of the pending observations of each sensor and
 /// observation kind.
 pub(super) const DAI_EARLIEST_PENDING: &str = "dai earliest pending";
+/// The record of each classification pack version, by pack version; see
+/// `crate::classification`.
+pub(crate) const DAI_CLASSIFICATION_PACKS: &str = "dai classification packs";
+/// The original archive and the parsed pack of each classification pack
+/// version that is not discarded, by pack version.
+pub(crate) const DAI_CLASSIFICATION_PACK_ARCHIVES: &str = "dai classification pack archives";
 /// The observations of each slot.
 pub(super) const DAI_OBSERVATIONS: &str = "dai observations";
 /// The observations folded out of their slots.
@@ -465,7 +471,7 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 136] = [
+pub(crate) const MAP_NAMES: [&str; 138] = [
     AGENTS,
     BATCH_INFO,
     CATEGORY,
@@ -602,6 +608,8 @@ pub(crate) const MAP_NAMES: [&str; 136] = [
     INDICATOR_LIST_ARCHIVES,
     INDICATOR_LIST_SETS,
     INDICATOR_PUSH_REVISION,
+    DAI_CLASSIFICATION_PACKS,
+    DAI_CLASSIFICATION_PACK_ARCHIVES,
 ];
 
 // Keys for the meta map.

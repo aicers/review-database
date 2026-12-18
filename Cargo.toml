@@ -20,6 +20,7 @@ memchr = "2"
 num-derive = "0.5"
 num-traits = "0.2"
 rand = "0.10"
+regex = "1"
 review-protocol = { git = "https://github.com/aicers/review-protocol.git", tag = "0.49.0" }
 rocksdb = "0.25"
 semver = "1"
@@ -34,6 +35,7 @@ toml = "1"
 toml_edit = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+ua-parser = "0.2"
 uuid = { version = "1", features = ["serde"] }
 
 [dev-dependencies]

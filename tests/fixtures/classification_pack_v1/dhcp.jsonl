@@ -1,0 +1,2 @@
+{"id":"dhcp-1","param_req_list":[1,3,6,15,31,33],"class_id":"^MSFT 5\\.0$","client_id_type":1,"client_arch":[0,7],"ip_ttl":128,"result":{"device_type":"workstation","os_family":"windows"},"grade":"high"}
+{"id":"dhcp-2","param_req_list":[1,3],"result":{"os_family":"linux"},"grade":"low"}

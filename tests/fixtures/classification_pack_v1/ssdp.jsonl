@@ -1,0 +1,1 @@
+{"id":"ssdp-1","pattern":"(?i)globex tv","result":{"device_type":"media","vendor":"Globex"},"grade":"medium"}
