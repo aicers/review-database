@@ -1275,14 +1275,16 @@ impl Store {
     /// [`write_version_markers`].
     ///
     /// Returns an error when backup engine fails or restoration fails after
-    /// the check has passed, in which case the database is left closed.
+    /// the check has passed, in which case the database is left closed. If
+    /// only the change of the DAI state failed, the restored database is open
+    /// and the in-memory classification tables are those of its applied pack.
     ///
     /// Returns an error if the restored database's applied classification
     /// pack cannot be read or compiled, in which case the restored database
     /// is open and the in-memory classification tables are empty.
     pub fn restore_from_backup(&mut self, backup_id: u32) -> Result<()> {
-        self.states.restore_from_backup(backup_id)?;
-        self.reload_classification_tables()
+        let restored = self.states.restore_from_backup(backup_id);
+        self.classification_tables_after_restore(restored)
     }
 
     /// Restore from the latest backup on file
@@ -1303,14 +1305,16 @@ impl Store {
     /// [`write_version_markers`].
     ///
     /// Returns an error when backup engine fails or restoration fails after
-    /// the check has passed, in which case the database is left closed.
+    /// the check has passed, in which case the database is left closed. If
+    /// only the change of the DAI state failed, the restored database is open
+    /// and the in-memory classification tables are those of its applied pack.
     ///
     /// Returns an error if the restored database's applied classification
     /// pack cannot be read or compiled, in which case the restored database
     /// is open and the in-memory classification tables are empty.
     pub fn restore_from_latest_backup(&mut self) -> Result<()> {
-        self.states.restore_from_latest_backup()?;
-        self.reload_classification_tables()
+        let restored = self.states.restore_from_latest_backup();
+        self.classification_tables_after_restore(restored)
     }
 
     /// Purge old backups and only keep `num_backups_to_keep` backups on file

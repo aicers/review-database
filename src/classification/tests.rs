@@ -629,6 +629,71 @@ fn pack_outside_the_vocabulary_or_the_ranges_is_refused() {
 }
 
 #[test]
+fn every_rule_file_refuses_an_unknown_column() {
+    let test = TestStore::new();
+    for (file, id) in [
+        (OUI, "oui-1"),
+        (DHCP, "dhcp-1"),
+        (DHCP_VENDOR_CLASS, "vendor-class-1"),
+        (MDNS, "mdns-1"),
+        (SYN, "syn-1"),
+        (SSH, "ssh-1"),
+        (SSDP, "ssdp-1"),
+        (UA_MAP, "ua-1"),
+        (ROLES, "role-1"),
+    ] {
+        assert_refused(
+            &test,
+            (file, r#""grade":"#, r#""hostname":"x","grade":"#),
+            Some(id),
+            "unknown field `hostname`",
+        );
+    }
+}
+
+#[test]
+fn every_file_with_results_refuses_an_empty_one() {
+    let test = TestStore::new();
+    for (file, id, result) in [
+        (
+            DHCP,
+            "dhcp-1",
+            r#"{"device_type":"workstation","os_family":"windows"}"#,
+        ),
+        (
+            DHCP_VENDOR_CLASS,
+            "vendor-class-1",
+            r#"{"device_type":"mobile","os_family":"android","os_name":"Android","os_version":"14"}"#,
+        ),
+        (MDNS, "mdns-1", r#"{"device_type":"printer"}"#),
+        (SYN, "syn-1", r#"{"os_family":"linux"}"#),
+        (SSH, "ssh-3", r#"{"device_type":"network","vendor":"Acme"}"#),
+        (
+            SSDP,
+            "ssdp-1",
+            r#"{"device_type":"media","vendor":"Globex"}"#,
+        ),
+        (
+            UA_MAP,
+            "ua-1",
+            r#"{"os_family":"windows","os_name":"Windows"}"#,
+        ),
+    ] {
+        assert_refused(
+            &test,
+            (file, result, "{}"),
+            Some(id),
+            "the result has no value",
+        );
+    }
+
+    // The product of an SSH rule is what it yields.
+    let mut pack = test_pack();
+    pack.ssh[1].result = Some(PackResult::default());
+    pack.check().unwrap();
+}
+
+#[test]
 #[allow(clippy::too_many_lines)] // one entry per check
 fn pack_breaking_a_rule_check_is_refused() {
     let test = TestStore::new();
@@ -637,20 +702,6 @@ fn pack_breaking_a_rule_check_is_refused() {
         ((OUI, "oui-2", "oui-1"), "oui-1", OUI),
         ((ROLES, "role-3", "syn-2"), "syn-2", SYN),
         // Every rule yields something.
-        (
-            (DHCP, r#"{"os_family":"linux"}"#, "{}"),
-            "dhcp-2",
-            "the result has no value",
-        ),
-        (
-            (
-                SSH,
-                r#""result":{"device_type":"network","vendor":"Acme"}"#,
-                r#""result":{}"#,
-            ),
-            "ssh-3",
-            "the result has no value",
-        ),
         (
             (SSH, r#""product":"dropbear","#, ""),
             "ssh-2",
@@ -1364,6 +1415,26 @@ fn tables_follow_the_applied_version_of_an_opened_and_a_restored_store() {
     let held = test.classification_tables();
     test.restore_from_backup(9).unwrap_err();
     assert!(Arc::ptr_eq(&held, &test.classification_tables()));
+}
+
+/// A restore that fails after the restored database is open leaves the
+/// tables of that database and not those of the replaced one.
+#[test]
+fn tables_follow_a_restored_store_whose_last_restore_step_fails() {
+    let mut test = TestStore::new();
+    test.stage_and_apply("20261201.1", 10);
+    {
+        // A key the step that moves the DAI cursors back cannot decode.
+        let db = test.states.db();
+        let cursors = db.cf_handle("dai cursors").unwrap();
+        db.put_cf(cursors, b"not a cursor key", b"").unwrap();
+    }
+    test.backup(true, 5).unwrap();
+
+    test.stage_and_apply("20261202.1", 20);
+    test.restore_from_backup(1).unwrap_err();
+    assert!(test.states.is_open());
+    test.assert_tables(Some("20261201.1"));
 }
 
 #[test]

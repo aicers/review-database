@@ -736,6 +736,12 @@ impl StateDb {
         self.inner.as_ref().expect("database must be open")
     }
 
+    /// Returns whether the database is open. It is not after a restore that
+    /// failed between closing and reopening it.
+    pub(crate) fn is_open(&self) -> bool {
+        self.inner.is_some()
+    }
+
     /// Returns the read view of the previous training results.
     #[must_use]
     pub(crate) fn previous_training_results(&self) -> PreviousTrainingResults<'_> {

@@ -339,6 +339,14 @@ impl<'d> Families<'d> {
             .collect()
     }
 
+    /// Returns the applied version, if any.
+    fn applied(&self) -> Result<Option<PackVersion>> {
+        Ok(version_in(
+            &self.records()?,
+            ClassificationPackState::Applied,
+        ))
+    }
+
     fn record(&self, version: PackVersion) -> Result<Option<ClassificationPackRecord>> {
         self.db
             .get_cf(self.packs, version.key())
@@ -423,7 +431,7 @@ fn version_in(
 /// pack is applied.
 fn load_tables(db: &OptimisticTransactionDB) -> Result<ClassificationTables> {
     let f = Families::open(db);
-    version_in(&f.records()?, ClassificationPackState::Applied)
+    f.applied()?
         .map_or_else(|| Ok(ClassificationTables::default()), |v| f.compile(v))
         .context("cannot load the applied classification pack")
 }
@@ -433,10 +441,31 @@ impl Store {
         Families::open(self.states.db())
     }
 
+    /// Brings the in-memory classification tables in line with the database
+    /// after an online restore that ended with `restored`, and returns that
+    /// result or the failure to load the tables.
+    ///
+    /// A restore can fail with the restored database already open, so the
+    /// tables are replaced then too. One that was refused leaves the
+    /// database, and so the tables, as they were.
+    pub(crate) fn classification_tables_after_restore(&self, restored: Result<()>) -> Result<()> {
+        let Err(error) = restored else {
+            return self.reload_classification_tables();
+        };
+        if self.states.is_open() {
+            let applied = self.classification_families().applied();
+            if !applied.is_ok_and(|version| version == self.classification.tables().version())
+                && let Err(e) = self.reload_classification_tables()
+            {
+                tracing::warn!("{e:#}");
+            }
+        }
+        Err(error)
+    }
+
     /// Replaces the in-memory classification tables with those of the pack
-    /// applied in a restored database, or with empty ones if they cannot be
-    /// loaded.
-    pub(crate) fn reload_classification_tables(&self) -> Result<()> {
+    /// applied in the database, or with empty ones if they cannot be loaded.
+    fn reload_classification_tables(&self) -> Result<()> {
         let (tables, result) = match load_tables(self.states.db()) {
             Ok(tables) => (tables, Ok(())),
             Err(error) => (ClassificationTables::default(), Err(error)),
@@ -667,7 +696,7 @@ impl Store {
         let _writer = self.classification.lock();
         let f = self.classification_families();
         let mut record = f.record_in(version, &[ClassificationPackState::Staged])?;
-        let applied = version_in(&f.records()?, ClassificationPackState::Applied);
+        let applied = f.applied()?;
         if computed_against != applied {
             return Err(ClassificationPackError::StalePreview {
                 version,
