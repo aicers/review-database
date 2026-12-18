@@ -5,6 +5,13 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.89.0](https://github.com/aicers/review-database/compare/0.88.1...0.89.0) - 2026-12-18
+
+### Added
+
+- [**breaking**] support endpoint verdict and first-seen binary detections ([#1280](https://github.com/aicers/review-database/pull/1280))
+- [**breaking**] store endpoint conversion results and customer rule packs ([#1267](https://github.com/aicers/review-database/pull/1267))
+
 ## [0.88.1](https://github.com/aicers/review-database/compare/0.88.0...0.88.1) - 2026-12-16
 
 ### Added
