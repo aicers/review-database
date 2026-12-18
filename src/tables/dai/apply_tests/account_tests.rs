@@ -213,7 +213,7 @@ fn accepted_o4_and_successful_o5_create_accounts() {
             name: "ALICE@CORP.EXAMPLE".to_string(),
             name_part: "ALICE".to_string(),
             realm_form: true,
-            forms: vec!["alice@corp.example".to_string()],
+            forms: vec!["alice".to_string()],
             kind: AccountKind::User,
             kind_source: KindSource::Name,
             privileged: false,
@@ -224,7 +224,7 @@ fn accepted_o4_and_successful_o5_create_accounts() {
         }
     );
     let (bob, row) = &accounts["CORP\\BOB"];
-    assert_eq!(row.forms, ["corp\\Bob"]);
+    assert_eq!(row.forms, ["Bob"]);
     assert_eq!(row.kind, AccountKind::User);
     for name in ["CORP\\PC01$", "PC01$"] {
         assert_eq!(accounts[name].1.kind, AccountKind::Machine, "{name}");
@@ -339,7 +339,10 @@ fn other_evidence_counts_only_on_existing_accounts() {
         ]
     );
     let (_, row) = f.account("CORP\\CAROL");
-    assert_eq!(row.forms, ["CORP\\carol", "corp\\Carol", "corp\\carol"]);
+    // The O5 forms are the `user` texts as received, without the domain the
+    // canonical name takes, so the bare texts stay apart from the O6's
+    // qualified one.
+    assert_eq!(row.forms, ["carol", "Carol", "corp\\carol"]);
     assert_eq!((row.first_seen, row.last_seen), (m(6), m(10)));
 }
 
@@ -561,6 +564,74 @@ fn an_observation_counts_once_across_repeats_and_sensors() {
         .count();
     assert_eq!(o6_evidence, 1);
     assert_eq!(f.account_evidence().len(), 2);
+}
+
+#[test]
+fn a_repeat_widens_the_logon_row_it_first_counted_on() {
+    const KDC_SUBJECT: &str = "ip:10.0.0.250";
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(m(0), "10.0.0.1", 1));
+    f.applied(A, &Lease::ack(m(0), "10.0.0.2", 2));
+    let (one, two) = (f.owner(1), f.owner(2));
+    let ntlm = o5("10.0.0.1", "CORP", "alice", true, KDC);
+    f.observed(A, &ntlm, m(1), m(1));
+    let (alice, _) = f.account("CORP\\ALICE");
+    let from_one = key(
+        alice,
+        &format!("dev:{one}"),
+        KDC_SUBJECT,
+        LogonProtocol::Ntlm,
+    );
+    assert_eq!(
+        f.logons_of(alice),
+        [(from_one.clone(), counts(1, 0, 0, m(1), m(1)))]
+    );
+
+    // After the merge, the client's binding names the survivor, and another
+    // observation counts on a row of its subject.
+    f.store.merge_dai_devices(CUSTOMER, two, &[one]).unwrap();
+    f.observed(A, &o5("10.0.0.1", "CORP", "alice", false, KDC), m(2), m(2));
+    let from_two = key(
+        alice,
+        &format!("dev:{two}"),
+        KDC_SUBJECT,
+        LogonProtocol::Ntlm,
+    );
+    // The first observation applied again, from another sensor, widens the
+    // row it counted on, not the one its subjects key now.
+    f.observed(B, &ntlm, m(1), m(3));
+    let mut logons = f.logons_of(alice);
+    logons.sort_unstable_by_key(|(key, _)| key.source == from_two.source);
+    assert_eq!(
+        logons,
+        [
+            (from_one, counts(1, 0, 0, m(1), m(3))),
+            (from_two, counts(0, 1, 0, m(2), m(2))),
+        ]
+    );
+
+    // An O6 counted through the bare-name index, applied again once the
+    // NAME lists several accounts, widens the row it counted on.
+    f.observed(A, &o5("10.0.0.3", "CORP", "carol", true, KDC), m(1), m(1));
+    let (carol, _) = f.account("CORP\\CAROL");
+    let rdp = o6("10.0.0.3", DaiAccountSource::Rdp, "carol", None);
+    f.observed(A, &rdp, m(4), m(4));
+    f.observed(A, &o4("10.0.0.4", "carol", O4::Accepted), m(4), m(4));
+    f.observed(B, &rdp, m(4), m(5));
+    let rdp_rows: Vec<LogonRow> = f
+        .logons_of(carol)
+        .into_iter()
+        .filter(|(key, _)| key.protocol == LogonProtocol::Rdp.number())
+        .map(|(_, row)| row)
+        .collect();
+    assert_eq!(rdp_rows, [counts(0, 0, 1, m(4), m(5))]);
+    let o6_evidence = f
+        .evidence()
+        .into_iter()
+        .filter(|(_, kind, _)| *kind == Kind::AccountString)
+        .count();
+    assert_eq!(o6_evidence, 1);
 }
 
 #[test]

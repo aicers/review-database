@@ -81,8 +81,9 @@ pub(super) struct CanonicalName {
     pub(super) bare: String,
     /// Whether it is of the form `NAME@REALM`.
     pub(super) realm_form: bool,
-    /// The text as received, trimmed, with the source's own domain or realm
-    /// when the text names none: a form of the account.
+    /// The text as received, trimmed: a form of the account. The source's
+    /// own domain or realm, which rule 6 applies to the canonical name, is
+    /// not added to it.
     pub(super) form: String,
 }
 
@@ -193,22 +194,8 @@ pub(super) fn canonical_name(text: &str, source: TextSource<'_>) -> Option<Canon
         return CanonicalName::with_realm(name, realm, text);
     }
     match source {
-        TextSource::Kerberos { realm } => {
-            let form = if realm.is_empty() {
-                text.to_string()
-            } else {
-                format!("{text}@{realm}")
-            };
-            CanonicalName::with_realm(text, realm, &form)
-        }
-        TextSource::Ntlm { domain } => {
-            let form = if domain.is_empty() {
-                text.to_string()
-            } else {
-                format!("{domain}\\{text}")
-            };
-            CanonicalName::with_domain(domain, text, &form)
-        }
+        TextSource::Kerberos { realm } => CanonicalName::with_realm(text, realm, text),
+        TextSource::Ntlm { domain } => CanonicalName::with_domain(domain, text, text),
         TextSource::AccountString | TextSource::Radius => CanonicalName::bare(text, text),
     }
 }
@@ -347,7 +334,7 @@ pub(super) enum AccountEvidenceSource {
 }
 
 /// The components of a `dai logons` key after the customer id.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct LogonKey {
     pub(super) account: Uuid,
     /// The UTC date of the observation's first seen time.
@@ -912,21 +899,19 @@ mod tests {
 
     #[test]
     fn the_source_domain_applies_last() {
+        // The source's realm or domain names the account, and the form keeps
+        // the text as received.
         assert_eq!(
-            name("alice", KRB),
-            Some((
-                "ALICE@CORP.LOCAL".to_string(),
-                "alice@corp.local".to_string(),
-                false
-            ))
+            name(" alice ", KRB),
+            Some(("ALICE@CORP.LOCAL".to_string(), "alice".to_string(), false))
         );
         assert_eq!(
             canonical("alice", TextSource::Kerberos { realm: "" }).as_deref(),
             Some("ALICE")
         );
         assert_eq!(
-            name("alice", NTLM),
-            Some(("CORP\\ALICE".to_string(), "corp\\alice".to_string(), false))
+            name("Alice", NTLM),
+            Some(("CORP\\ALICE".to_string(), "Alice".to_string(), false))
         );
         assert_eq!(
             canonical("alice", TextSource::Ntlm { domain: "" }).as_deref(),

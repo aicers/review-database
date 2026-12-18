@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::{
     super::{
+        Dai,
         account::{
             ACCOUNT_CAP_GRACE, AccountEvidenceSource, CanonicalName, LogonKey, LogonOutcome,
             LogonProtocol, body_canonical_name,
@@ -15,7 +16,7 @@ use super::{
         cursor::date_of,
         resolve::site_ip_subject,
     },
-    Addresses, Env, Pending, covering_device,
+    Addresses, Env, Indexed, Pending, covering_device,
 };
 
 /// What an applied O4, O5 or O6 says of an account.
@@ -113,58 +114,57 @@ impl AccountObservation {
 impl Env<'_> {
     /// Applies the account effects of an O4, O5 or O6 at `site`.
     ///
-    /// `indexed` is, for an O4 or O5, whether its evidence row of the same
-    /// slot, kind and identifier hash was there before this application
-    /// indexed it; `None` for an O6, whose evidence row this indexes only
-    /// when it matches an account.
+    /// `indexed` is, for an O4 or O5, its evidence row as indexed by this
+    /// application; `None` for an O6, whose evidence row this indexes only
+    /// when it repeats an observation already indexed or matches an
+    /// account.
     ///
     /// An observation whose evidence row was there only widens the times of
-    /// its logon row; otherwise it counts one logon on the account of its
-    /// canonical name, which an accepted O4 or a successful O5 creates
-    /// first, under the per-server daily cap, if there is none.
+    /// the logon row that row records it counted on, if any: what the
+    /// account, the subjects or the bare-name match would be now does not
+    /// move it to another row. Otherwise it counts one logon on the account
+    /// of its canonical name, which an accepted O4 or a successful O5
+    /// creates first, under the per-server daily cap, if there is none, and
+    /// records that logon row in its evidence row.
     pub(super) fn apply_account(
         &self,
         addresses: &mut Addresses,
         site: &str,
         pending: &Pending<'_>,
-        indexed: Option<bool>,
+        indexed: Option<Indexed>,
     ) -> Result<()> {
         let row = pending.row;
         let Some(observation) = AccountObservation::of(&row.body) else {
             return Ok(());
         };
         let (first, last) = (row.first_seen, row.last_seen);
-        let canonical = &observation.canonical;
-        let mut account = self
-            .dai
-            .account_named(self.txn, self.customer, &canonical.name)?;
-        if account.is_none() && observation.by_bare_name && canonical.is_bare() {
-            let ids = self
-                .dai
-                .accounts_with_bare_name(self.txn, self.customer, &canonical.bare)?;
-            if let [only] = ids.as_slice() {
-                account = Some(*only);
+        let (mut indexed, account) = match indexed {
+            Some(indexed) if indexed.existed.is_some() => (indexed, None),
+            Some(indexed) => (indexed, self.matching_account(&observation)?),
+            None => {
+                let ip = observation.client;
+                let existing = self.find_evidence(site, ip, pending)?;
+                let account = if existing.is_some() {
+                    None
+                } else {
+                    let Some(account) = self.matching_account(&observation)? else {
+                        return Ok(());
+                    };
+                    Some(account)
+                };
+                let address = self.address(addresses, site, ip)?;
+                let indexed = self.store_evidence(address, site, ip, pending, false, existing)?;
+                (indexed, account)
             }
-        }
-        let existed = if let Some(existed) = indexed {
-            existed
-        } else {
-            if account.is_none() {
-                return Ok(());
-            }
-            let ip = observation.client;
-            let address = self.address(addresses, site, ip)?;
-            self.index_evidence(address, site, ip, pending, false)?
-                .is_some()
         };
-        if existed {
-            if let Some(account) = account {
-                let key = self.logon_key(addresses, site, &observation, account, (first, last))?;
+        if indexed.existed.is_some() {
+            if let Some(key) = &indexed.row.logon {
                 self.dai
-                    .put_logon(self.txn, self.customer, &key, None, first, last)?;
+                    .put_logon(self.txn, self.customer, key, None, first, last)?;
             }
             return Ok(());
         }
+        let canonical = &observation.canonical;
         let account = if let Some(account) = account {
             self.dai.widen_account(
                 self.txn,
@@ -191,6 +191,8 @@ impl Env<'_> {
             first,
             last,
         )?;
+        indexed.row.logon = Some(key);
+        Dai::put_row(self.txn, &self.dai.evidence, &indexed.key, &indexed.row)?;
         if let Some(source) = observation.authenticated
             && !canonical.is_machine()
         {
@@ -204,6 +206,29 @@ impl Env<'_> {
             )?;
         }
         Ok(())
+    }
+
+    /// Returns the account `observation` counts on when first applied: the
+    /// account of exactly its canonical name, else, for an O6 whose
+    /// canonical name is a bare `NAME`, the one account the bare-name index
+    /// lists for that NAME if it lists exactly one.
+    fn matching_account(&self, observation: &AccountObservation) -> Result<Option<Uuid>> {
+        let canonical = &observation.canonical;
+        if let Some(account) = self
+            .dai
+            .account_named(self.txn, self.customer, &canonical.name)?
+        {
+            return Ok(Some(account));
+        }
+        if observation.by_bare_name && canonical.is_bare() {
+            let ids = self
+                .dai
+                .accounts_with_bare_name(self.txn, self.customer, &canonical.bare)?;
+            if let [only] = ids.as_slice() {
+                return Ok(Some(*only));
+            }
+        }
+        Ok(None)
     }
 
     /// Takes one account creation of the responding server `server` under

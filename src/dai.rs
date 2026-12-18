@@ -800,10 +800,11 @@ impl Store {
     ///   machine account, any other a user account, whatever the form
     ///   (`CORP\PC01$` and `PC01$` are machine accounts); its kind source
     ///   is the name, and it is not privileged. It keeps the first 16
-    ///   distinct texts it was seen as (trimmed, case as received, with the
-    ///   source's realm or domain when the text names none, as
-    ///   `corp\alice` or `alice@corp.local`), and its first and last seen
-    ///   times widen with every observation that counts for it. A non-machine
+    ///   distinct texts it was seen as (the account text, trimmed, case as
+    ///   received, as `corp\alice`, `alice@corp.local` or `alice`; the
+    ///   source's realm or domain that rule 6 applies to the canonical name
+    ///   is not added to it), and its first and last seen times widen with
+    ///   every observation that counts for it. A non-machine
     ///   account is listed under its name part in a bare-name index.
     ///   - *Creation.* An accepted O4 (`accepted`: AS-REP or TGS-REP) and an
     ///     O5 with `success` create the account of their canonical name
@@ -841,12 +842,16 @@ impl Store {
     ///     rows are not rewritten when a device they name is merged or split.
     ///   - *Once per observation.* An observation counts only when its
     ///     evidence row of its slot, kind and identifier hash at (sensor's
-    ///     site, client IP) was not there yet. The same observation applied
-    ///     again, from the same or another sensor of the site, only widens
-    ///     the first and last seen times of its logon row, if there is one:
-    ///     it creates no account and adds no refused creation, even when its
-    ///     first application created nothing. An O6 that matches no account
-    ///     writes no evidence.
+    ///     site, client IP) was not there yet; that evidence row then records
+    ///     the logon row it counted on. The same observation applied again,
+    ///     from the same or another sensor of the site, only widens the
+    ///     first and last seen times of that recorded logon row, if there is
+    ///     one, whatever the account, subjects or bare-name match would be
+    ///     now (after a merge or split of a device it named, or once its
+    ///     bare NAME lists several accounts): it creates no account, counts
+    ///     on no other row and adds no refused creation, even when its first
+    ///     application created nothing. An O6 that matches no account, and
+    ///     is not such a repeat, writes no evidence.
     ///   - *Account evidence.* An accepted O4 and a successful O5 that count
     ///     on a non-machine account write one account evidence row at
     ///     (sensor's site, client IP, the observation's last seen time, the

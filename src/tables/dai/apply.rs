@@ -204,6 +204,23 @@ struct Pending<'p> {
     row: &'p SeenRow,
 }
 
+/// An evidence row of the same slot, kind and identifier hash as a pending
+/// observation, as found before applying it.
+struct Found {
+    key: Box<[u8]>,
+    last_seen: i64,
+    row: EvidenceRow,
+}
+
+/// An evidence row as written by an application.
+struct Indexed {
+    key: Vec<u8>,
+    row: EvidenceRow,
+    /// Whether the row of the same slot, kind and identifier hash was there
+    /// before, and if so whether it was verified.
+    existed: Option<bool>,
+}
+
 impl<'e> Env<'e> {
     /// Reads, within `txn`, what an application of `sensor`'s slot starting
     /// at `slot_start` for `customer` reads once: first the customer's guard
@@ -394,13 +411,13 @@ impl<'e> Env<'e> {
                 self.apply_lease(addresses, &mut edits, &site, pending)?;
             }
             DaiObservationBody::Kerberos { client_ip, .. } => {
-                let existed =
+                let indexed =
                     self.apply_kerberos(addresses, &mut edits, &site, *client_ip, pending)?;
-                self.apply_account(addresses, &site, pending, Some(existed))?;
+                self.apply_account(addresses, &site, pending, Some(indexed))?;
             }
             DaiObservationBody::Ntlm { ip, .. } => {
-                let existed = self.apply_ntlm(addresses, &mut edits, &site, *ip, pending)?;
-                self.apply_account(addresses, &site, pending, Some(existed))?;
+                let indexed = self.apply_ntlm(addresses, &mut edits, &site, *ip, pending)?;
+                self.apply_account(addresses, &site, pending, Some(indexed))?;
             }
             DaiObservationBody::AccountString { .. } => {
                 self.apply_account(addresses, &site, pending, None)?;
@@ -474,8 +491,8 @@ impl<'e> Env<'e> {
     }
 
     /// Applies an O5 at (`site`, `ip`): indexes its evidence and confirms
-    /// the device of its covering binding. Returns whether its evidence row
-    /// of the same slot, kind and identifier hash was there.
+    /// the device of its covering binding. Returns its evidence row as
+    /// indexed.
     fn apply_ntlm(
         &self,
         addresses: &mut Addresses,
@@ -483,16 +500,14 @@ impl<'e> Env<'e> {
         site: &str,
         ip: IpAddr,
         pending: &Pending<'_>,
-    ) -> Result<bool> {
+    ) -> Result<Indexed> {
         let (first, last) = (pending.row.first_seen, pending.row.last_seen);
         let address = self.address(addresses, site, ip)?;
-        let existed = self
-            .index_evidence(address, site, ip, pending, false)?
-            .is_some();
+        let indexed = self.index_evidence_row(address, site, ip, pending, false)?;
         if let Some(device) = covering_device(address, first, last) {
             self.touch(edits, device, first, last)?;
         }
-        Ok(existed)
+        Ok(indexed)
     }
 
     /// Applies an address-bound attribute or name through its covering binding.
@@ -682,12 +697,40 @@ impl<'e> Env<'e> {
         pending: &Pending<'_>,
         verified: bool,
     ) -> Result<Option<bool>> {
+        Ok(self
+            .index_evidence_row(address, site, ip, pending, verified)?
+            .existed)
+    }
+
+    /// Writes the evidence row of `pending` at (`site`, `ip`) as
+    /// [`index_evidence`](Self::index_evidence) does, and returns the row
+    /// written with its key.
+    fn index_evidence_row(
+        &self,
+        address: &mut Address,
+        site: &str,
+        ip: IpAddr,
+        pending: &Pending<'_>,
+        verified: bool,
+    ) -> Result<Indexed> {
+        let existing = self.find_evidence(site, ip, pending)?;
+        self.store_evidence(address, site, ip, pending, verified, existing)
+    }
+
+    /// Returns the evidence row of the same slot, kind and identifier hash
+    /// as `pending` at (`site`, `ip`), with its key and last seen time, if
+    /// there is one.
+    fn find_evidence(
+        &self,
+        site: &str,
+        ip: IpAddr,
+        pending: &Pending<'_>,
+    ) -> Result<Option<Found>> {
         let prefix = || KeyWriter::default().u32(self.customer).str(site).ip(ip);
         let from = prefix().i64(pending.slot_start).finish();
         let to = prefix()
             .i64(pending.slot_start.saturating_add(FIVE_MINUTES))
             .finish();
-        let mut existing = None;
         for (key, _) in Dai::scan_range(&self.dai.evidence, self.txn, &from, &to)? {
             let decoded = decode_evidence_key(&key)?;
             if decoded.kind != pending.kind || decoded.hash != *pending.hash {
@@ -698,14 +741,36 @@ impl<'e> Env<'e> {
                 continue;
             };
             if stored.slot_start == pending.slot_start {
-                existing = Some((key, decoded.last_seen, stored));
-                break;
+                return Ok(Some(Found {
+                    key,
+                    last_seen: decoded.last_seen,
+                    row: stored,
+                }));
             }
         }
+        Ok(None)
+    }
+
+    /// Writes the evidence row of `pending` at (`site`, `ip`), merging it
+    /// into `existing`, the row [`find_evidence`](Self::find_evidence)
+    /// returned, if there is one.
+    fn store_evidence(
+        &self,
+        address: &mut Address,
+        site: &str,
+        ip: IpAddr,
+        pending: &Pending<'_>,
+        verified: bool,
+        existing: Option<Found>,
+    ) -> Result<Indexed> {
         let row = pending.row;
-        let (merged, last_seen) = match &existing {
-            Some((key, last_seen, stored)) => {
-                Dai::delete_row(self.txn, &self.dai.evidence, key)?;
+        let (merged, last_seen, existed) = match existing {
+            Some(Found {
+                key,
+                last_seen,
+                row: stored,
+            }) => {
+                Dai::delete_row(self.txn, &self.dai.evidence, &key)?;
                 (
                     EvidenceRow {
                         slot_start: pending.slot_start,
@@ -713,8 +778,10 @@ impl<'e> Env<'e> {
                         body: merge_body(&stored.body, &row.body),
                         first_seen: stored.first_seen.min(row.first_seen),
                         verified: stored.verified || verified,
+                        logon: stored.logon,
                     },
-                    (*last_seen).max(row.last_seen),
+                    last_seen.max(row.last_seen),
+                    Some(stored.verified),
                 )
             }
             None => (
@@ -724,8 +791,10 @@ impl<'e> Env<'e> {
                     body: row.body.clone(),
                     first_seen: row.first_seen,
                     verified,
+                    logon: None,
                 },
                 row.last_seen,
+                None,
             ),
         };
         let key = evidence_key(
@@ -738,7 +807,11 @@ impl<'e> Env<'e> {
         );
         Dai::put_row(self.txn, &self.dai.evidence, &key, &merged)?;
         address.written = true;
-        Ok(existing.map(|(_, _, stored)| stored.verified))
+        Ok(Indexed {
+            key,
+            row: merged,
+            existed,
+        })
     }
 
     /// Applies an O1.
@@ -921,8 +994,8 @@ impl<'e> Env<'e> {
         Ok(owner)
     }
 
-    /// Applies an O4 at (`site`, `ip`), and returns whether its evidence
-    /// row of the same slot, kind and identifier hash was there.
+    /// Applies an O4 at (`site`, `ip`), and returns its evidence row as
+    /// indexed.
     fn apply_kerberos(
         &self,
         addresses: &mut Addresses,
@@ -930,21 +1003,21 @@ impl<'e> Env<'e> {
         site: &str,
         ip: IpAddr,
         pending: &Pending<'_>,
-    ) -> Result<bool> {
+    ) -> Result<Indexed> {
         let body = &pending.row.body;
         let (first, last) = (pending.row.first_seen, pending.row.last_seen);
         let verified = verified_machine_account(body, &self.settings).is_some();
         let address = self.address(addresses, site, ip)?;
-        let indexed = self.index_evidence(address, site, ip, pending, verified)?;
+        let indexed = self.index_evidence_row(address, site, ip, pending, verified)?;
         // Whether this slot's row of the same O4 already was binding
         // evidence: one first applied unverified is not reflected in the
         // bindings yet.
-        let existed = indexed == Some(true);
+        let existed = indexed.existed == Some(true);
         if !verified {
             if let Some(device) = covering_device(address, first, last) {
                 self.touch(edits, device, first, last)?;
             }
-            return Ok(indexed.is_some());
+            return Ok(indexed);
         }
         let late = address
             .lock
@@ -976,7 +1049,7 @@ impl<'e> Env<'e> {
             )?;
             address.lock.raise(pending.order);
         }
-        Ok(indexed.is_some())
+        Ok(indexed)
     }
 
     /// Applies a verified O4 of `body` seen from `first` to `last` to the
