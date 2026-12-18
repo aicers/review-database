@@ -2093,6 +2093,46 @@ mod tests {
     }
 
     #[test]
+    fn verdict_optional_metadata_and_empty_lists_keep_comparison_semantics() {
+        let mut verdict = crate::event::fixture::endpoint_verdict_body();
+        let rule = verdict.rule.as_mut().unwrap();
+        rule.author = None;
+        rule.license = None;
+        rule.techniques.clear();
+        rule.tactics.clear();
+        verdict.matched_fields.clear();
+        let body = RawEventBody::EndpointVerdict(verdict);
+        for (name, is_list) in [
+            ("Rule Author", false),
+            ("Rule License", false),
+            ("Rule Techniques", true),
+            ("Rule Tactics", true),
+            ("Matched Fields", true),
+        ] {
+            for comparison in [AttrCmpKind::Contain, AttrCmpKind::NotContain] {
+                let entry = attr(
+                    RawEventKind::EndpointVerdict,
+                    name,
+                    ValueKind::String,
+                    comparison,
+                    serialize(&""),
+                    Some(1.0),
+                );
+                assert_score(
+                    score_of(&on(body.clone()), policy(1, vec![entry], vec![], 0.0)),
+                    // Empty lists satisfy negative comparisons, as for other kinds;
+                    // absent scalar fields never participate in comparisons.
+                    if is_list && comparison == AttrCmpKind::NotContain {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
     fn verdict_nested_attributes_score_only_the_matching_record_kind() {
         use crate::event::fixture::{endpoint_verdict_body, verdict_records};
         let records = verdict_records();
