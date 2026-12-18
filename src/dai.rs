@@ -177,6 +177,9 @@ impl Store {
     /// kind of every sensor of the customer the same way and creates the
     /// missing ones at the time of the write. So a re-enable never fills in
     /// the time it was off. The rows of a kind that is off stay as they are.
+    /// The customer's sensors here are those the node table gives the
+    /// customer at the write; a sensor a site of the customer still lists
+    /// but the node table gives another customer keeps its rows as they are.
     ///
     /// # Errors
     ///
@@ -992,7 +995,10 @@ impl Store {
     ///   was created left out; with none of those pairs left in it has
     ///   none. A resolver point stored as caught up sets no limit; a
     ///   sensor with none stored (never applied) takes the earliest of its
-    ///   earliest pending slots of every kind. A site's compared time at a
+    ///   earliest pending slots of the kinds the customer has on. A stored
+    ///   resolver point that only earliest pending slots of kinds the
+    ///   customer has off hold back (no kind on has one at or before it)
+    ///   is replaced the same way. A site's compared time at a
     ///   time `u` is the earliest compared time among the sensors whose site
     ///   at `u` is the site and whose last received record time is within
     ///   24 hours before `now` (and not after it), or, if none is, that of

@@ -305,21 +305,20 @@ impl Dai<'_> {
     }
 
     /// Moves, within `txn`, the cursor row of each of `kinds` of each of
-    /// `sensors` and `create` to the enable time `enabled_at`: the read floor to it, the
+    /// `sensors` to the enable time `enabled_at`: the read floor to it, the
     /// cursor to the start of the slot holding it, with no confirmed slot
     /// and no re-extract mark. The arrival delays and whether a send has
-    /// finished stay: the row is moved, not created. A missing row of a
-    /// sensor of `create` is created there; one of another sensor is left
-    /// missing.
+    /// finished stay: the row is moved, not created. A missing row is
+    /// created there if `create_missing`, and left missing otherwise.
     pub(super) fn move_cursors_to_enable(
         &self,
         txn: &Txn<'_>,
         sensors: &BTreeSet<String>,
         kinds: &[DaiObservationKind],
         enabled_at: i64,
-        create: &BTreeSet<String>,
+        create_missing: bool,
     ) -> Result<()> {
-        for sensor in sensors.iter().chain(create.difference(sensors)) {
+        for sensor in sensors {
             for kind in kinds {
                 let moved = match self.cursor_in(txn, sensor, *kind)? {
                     Some(row) => CursorRow {
@@ -327,7 +326,7 @@ impl Dai<'_> {
                         first_send_finished: row.first_send_finished,
                         ..CursorRow::at(enabled_at)?
                     },
-                    None if create.contains(sensor) => CursorRow::at(enabled_at)?,
+                    None if create_missing => CursorRow::at(enabled_at)?,
                     None => continue,
                 };
                 self.put_cursor(txn, sensor, *kind, &moved)?;

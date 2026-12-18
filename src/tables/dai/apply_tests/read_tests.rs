@@ -2607,3 +2607,49 @@ fn the_collection_status_shows_only_kinds_on() {
             .any(|c| c.kind == Kind::SynFingerprint && c.cursor == NOON - HOUR)
     );
 }
+
+#[test]
+fn a_disabled_kind_pending_slot_holds_back_no_resolver_point() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    collecting(&f, A, m(30));
+    let cause = |f: &Fixture| compared_cause(f, at(None, "10.0.0.1", m(20)));
+    // Never applied: no resolver point is stored, so the earliest pending
+    // slot of the kinds on stands in for it.
+    set_earliest(&f, A, Kind::RadiusSession, m(3));
+    assert!(!f.has_resolver_point(A));
+    assert_eq!(
+        cause(&f),
+        Some((A.to_string(), DaiComparedValue::ResolverPoint, m(3)))
+    );
+
+    // RADIUS off: its pending slot no longer holds the sensor back.
+    kinds_off(&f, &[Kind::RadiusSession]);
+    assert!(!f.has_resolver_point(A));
+    assert_eq!(cause(&f), None);
+    // A kind on, even one that is not a gap kind, still does.
+    set_earliest(&f, A, Kind::DnsName, m(4));
+    assert_eq!(
+        cause(&f),
+        Some((A.to_string(), DaiComparedValue::ResolverPoint, m(4)))
+    );
+
+    // A stored point only the RADIUS slot holds back gives way to the kinds
+    // on.
+    set_resolver_point(&f, A, Some(m(3)));
+    assert_eq!(
+        cause(&f),
+        Some((A.to_string(), DaiComparedValue::ResolverPoint, m(4)))
+    );
+    set_earliest(&f, A, Kind::DnsName, m(5));
+    assert_eq!(
+        cause(&f),
+        Some((A.to_string(), DaiComparedValue::ResolverPoint, m(5)))
+    );
+    // One a kind on also holds back stays.
+    set_earliest(&f, A, Kind::DnsName, m(3));
+    assert_eq!(
+        cause(&f),
+        Some((A.to_string(), DaiComparedValue::ResolverPoint, m(3)))
+    );
+}

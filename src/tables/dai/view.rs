@@ -453,8 +453,10 @@ impl Dai<'_> {
     /// pair whose first send has not finished since its cursor row was
     /// created; it has none if no pair is left in. A stored resolver point
     /// of `None` sets no limit; a sensor with none stored takes the earliest
-    /// of its earliest pending slots of every kind. The cursors of the kinds
-    /// the customer has off are left out.
+    /// of its earliest pending slots of the kinds the customer has on, and
+    /// so does a stored resolver point that only earliest pending slots of
+    /// kinds it has off hold back. The cursors and earliest pending slots of
+    /// the kinds the customer has off are left out.
     fn collection(
         &self,
         snapshot: &Snapshot<'_, impl rocksdb::DBAccess>,
@@ -469,14 +471,24 @@ impl Dai<'_> {
             ..SensorCollection::default()
         };
         let mut earliest_pending = BTreeMap::new();
+        // The earliest pending slot of the kinds on, and of the kinds off.
+        let mut earliest_on: Option<i64> = None;
+        let mut earliest_off: Option<i64> = None;
         let mut included = Vec::new();
         for kind in KINDS {
             let key = pair_key(sensor, kind);
+            let enabled = settings.is_kind_enabled(kind);
             if let Some(slot_start) = Self::value_in::<i64>(snapshot, &self.earliest_pending, &key)?
             {
                 earliest_pending.insert(super::kind_number(kind), (kind, slot_start));
+                let earliest = if enabled {
+                    &mut earliest_on
+                } else {
+                    &mut earliest_off
+                };
+                *earliest = Some(earliest.map_or(slot_start, |e| e.min(slot_start)));
             }
-            if !settings.is_kind_enabled(kind) {
+            if !enabled {
                 continue;
             }
             let Some(row) = Self::value_in::<CursorRow>(snapshot, &self.cursors, &key)? else {
@@ -499,8 +511,17 @@ impl Dai<'_> {
             &self.resolver_points,
             &super::device::resolver_point_key(sensor),
         )? {
+            // A stored point that only pending slots of kinds off hold back
+            // gives way to the kinds on: no kind on is pending at or before
+            // it, and a kind off is.
+            Some(Some(point))
+                if earliest_on.is_none_or(|start| start > point)
+                    && earliest_off.is_some_and(|start| start <= point) =>
+            {
+                earliest_on
+            }
             Some(stored) => stored,
-            None => earliest_pending.values().map(|(_, start)| *start).min(),
+            None => earliest_on,
         };
         let mut values: Vec<(i64, DaiComparedValue)> = included
             .iter()

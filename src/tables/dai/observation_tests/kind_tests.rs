@@ -688,6 +688,47 @@ fn turning_a_kind_on_moves_its_rows_and_creates_the_missing_ones() {
 }
 
 #[test]
+fn turning_a_kind_on_leaves_the_rows_of_a_sensor_another_customer_now_has() {
+    let f = setup();
+    // C is listed on a site of the customer, reads its cursors, then moves
+    // to the other customer; the site still lists it.
+    f.dai()
+        .create_site(CUSTOMER, "east", &[C.to_string()], &at(-40))
+        .unwrap();
+    f.cursors(&[A, C], at(-30));
+    set_kinds(
+        &f.dai(),
+        CUSTOMER,
+        false,
+        &defaults_without(Kind::ArpPair),
+        at(-20),
+    );
+    change_node(&f, "c", OTHER);
+    let site = f
+        .dai()
+        .sites(CUSTOMER)
+        .unwrap()
+        .into_iter()
+        .find(|site| site.name == "east")
+        .unwrap();
+    assert_eq!(site.sensors, [C.to_string()]);
+    f.cursors(&[C], at(-10));
+    let foreign: Vec<_> = KINDS.into_iter().map(|kind| f.row(C, kind)).collect();
+    assert!(f.row(C, Kind::ArpPair).is_some());
+    assert_eq!(f.row(C, Kind::SynFingerprint), None);
+
+    // Turning identification, ARP and SYN on together moves A's rows only.
+    let mut on = DaiSettings::default().enabled_observation_kinds();
+    on.push(Kind::SynFingerprint);
+    set_kinds(&f.dai(), CUSTOMER, true, &on, at(62));
+    assert_eq!(f.row(A, Kind::ArpPair).unwrap().read_floor, at(62));
+    assert_eq!(f.row(A, Kind::DnsName).unwrap().read_floor, at(62));
+    assert_eq!(f.row(A, Kind::SynFingerprint).unwrap().read_floor, at(62));
+    let after: Vec<_> = KINDS.into_iter().map(|kind| f.row(C, kind)).collect();
+    assert_eq!(after, foreign);
+}
+
+#[test]
 fn turning_identification_on_moves_only_the_rows_of_kinds_on() {
     let f = setup();
     f.cursors(&[A], at(-30));

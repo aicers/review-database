@@ -1279,21 +1279,24 @@ impl<'d> Dai<'d> {
             if toggled || kinds_changed {
                 let sensors = self.customer_sensors(txn, customer_id, &sites, &[])?;
                 self.bump_epochs(txn, &sensors)?;
-                if turned_on {
-                    let enabled: Vec<DaiObservationKind> = KINDS
-                        .into_iter()
-                        .filter(|kind| settings.is_kind_enabled(*kind))
-                        .collect();
-                    self.move_cursors_to_enable(txn, &sensors, &enabled, now, &BTreeSet::new())?;
-                }
-                if !kinds_turned_on.is_empty() {
+                // Cursors move only for the sensors the node table gives the
+                // customer now: a sensor a site still lists may be another
+                // customer's, and its cursors are that customer's.
+                if turned_on || !kinds_turned_on.is_empty() {
                     let own: BTreeSet<String> = self
                         .customer_sensors_in(txn)?
                         .iter()
                         .filter(|(_, customer)| *customer == customer_id)
                         .map(|(sensor, _)| sensor.to_string())
                         .collect();
-                    self.move_cursors_to_enable(txn, &sensors, &kinds_turned_on, now, &own)?;
+                    if turned_on {
+                        let enabled: Vec<DaiObservationKind> = KINDS
+                            .into_iter()
+                            .filter(|kind| settings.is_kind_enabled(*kind))
+                            .collect();
+                        self.move_cursors_to_enable(txn, &own, &enabled, now, false)?;
+                    }
+                    self.move_cursors_to_enable(txn, &own, &kinds_turned_on, now, true)?;
                 }
             }
             self.put_settings(txn, customer_id, &settings)?;
