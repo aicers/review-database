@@ -686,6 +686,8 @@ impl Drop for OpenStateDb {
 #[allow(clippy::module_name_repetitions)]
 pub(crate) struct StateDb {
     inner: Option<rocksdb::OptimisticTransactionDB>,
+    /// How often the database was reopened; see [`StateDb::reopens`].
+    reopens: u64,
     /// The arrival lock every detection-event view of the database shares.
     arrival: Arc<event::ArrivalState>,
     backup: PathBuf,
@@ -700,6 +702,7 @@ impl StateDb {
         let open = Self::record_open(path)?;
         let state = Self::open_db(path).map(|db| Self {
             inner: Some(db),
+            reopens: 0,
             arrival: Arc::default(),
             backup,
             db: path.to_owned(),
@@ -736,10 +739,12 @@ impl StateDb {
         self.inner.as_ref().expect("database must be open")
     }
 
-    /// Returns whether the database is open. It is not after a restore that
-    /// failed between closing and reopening it.
-    pub(crate) fn is_open(&self) -> bool {
-        self.inner.is_some()
+    /// Returns how often the database was reopened since this value was
+    /// created. A restore that changes it has put the restored database in
+    /// place and opened it, whatever the restore returns; one that does not
+    /// was refused or has left the database closed.
+    pub(crate) fn reopens(&self) -> u64 {
+        self.reopens
     }
 
     /// Returns the read view of the previous training results.
@@ -1222,6 +1227,7 @@ impl StateDb {
         let db = rocksdb::OptimisticTransactionDB::open_cf(&opts, &self.db, MAP_NAMES)?;
 
         self.inner = Some(db);
+        self.reopens += 1;
         // The reopened database may be a restored one, so the last arrival
         // time is read from its `meta` again.
         self.arrival.forget();

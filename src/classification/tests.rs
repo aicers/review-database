@@ -237,6 +237,15 @@ impl TestStore {
         .unwrap();
         f.db.put_cf(f.archives, v(version).key(), row).unwrap();
     }
+
+    /// Makes the last step of restoring a backup taken from now on fail,
+    /// with the restored database open: adds a key the step that moves the
+    /// DAI cursors back cannot decode.
+    fn break_last_restore_step(&self) {
+        let db = self.states.db();
+        let cursors = db.cf_handle("dai cursors").unwrap();
+        db.put_cf(cursors, b"not a cursor key", b"").unwrap();
+    }
 }
 
 fn assert_tables(tables: &ClassificationTables, version: Option<PackVersion>) {
@@ -1487,18 +1496,55 @@ fn tables_follow_the_applied_version_of_an_opened_and_a_restored_store() {
 fn tables_follow_a_restored_store_whose_last_restore_step_fails() {
     let mut test = TestStore::new();
     test.stage_and_apply("20261201.1", 10);
-    {
-        // A key the step that moves the DAI cursors back cannot decode.
-        let db = test.states.db();
-        let cursors = db.cf_handle("dai cursors").unwrap();
-        db.put_cf(cursors, b"not a cursor key", b"").unwrap();
-    }
+    test.break_last_restore_step();
     test.backup(true, 5).unwrap();
 
     test.stage_and_apply("20261202.1", 20);
     test.restore_from_backup(1).unwrap_err();
-    assert!(test.states.is_open());
     test.assert_tables(Some("20261201.1"));
+}
+
+/// A backup that lacks a version lets it be staged again with other
+/// content, so two databases can hold different packs of one version. The
+/// tables are those of the restored one, even if its last step fails.
+#[test]
+fn tables_follow_a_restored_store_with_other_content_of_the_same_version() {
+    for unusable in [false, true] {
+        let version = v("20261201.1");
+        let first = pack_of(version);
+        let mut second = pack_of(version);
+        second.ssdp[0].pattern = "another pattern".to_owned();
+        assert_ne!(first, second);
+
+        let mut test = TestStore::new();
+        test.backup(true, 5).unwrap();
+        stage_pack(&test, &first).unwrap();
+        test.apply_classification_pack(version, at(10)).unwrap();
+        if unusable {
+            test.overwrite_pack("20261201.1", b"not a pack");
+        }
+        test.break_last_restore_step();
+        test.backup(true, 5).unwrap();
+
+        test.restore_from_backup(1).unwrap();
+        stage_pack(&test, &second).unwrap();
+        test.apply_classification_pack(version, at(20)).unwrap();
+        let pack = |test: &TestStore| {
+            let tables = test.classification_tables();
+            tables.rules.as_ref().map(|rules| rules.pack.clone())
+        };
+        assert_eq!(pack(&test), Some(second));
+
+        let error = test.restore_from_backup(2).unwrap_err();
+        // The error is that of the restore step, not of the pack.
+        assert!(!format!("{error:#}").contains("20261201.1"), "{error:#}");
+        assert_eq!(test.state("20261201.1"), Some(Applied));
+        assert_eq!(pack(&test), (!unusable).then_some(first));
+        assert_eq!(
+            test.classification_tables().version(),
+            (!unusable).then_some(version)
+        );
+    }
 }
 
 #[test]

@@ -55,7 +55,7 @@ pub use self::{
 use crate::{
     Store,
     signature::{Txn, deserialize, serialize},
-    tables::{DAI_CLASSIFICATION_PACK_ARCHIVES, DAI_CLASSIFICATION_PACKS},
+    tables::{DAI_CLASSIFICATION_PACK_ARCHIVES, DAI_CLASSIFICATION_PACKS, StateDb},
 };
 
 /// The most versions kept for rollback.
@@ -441,26 +441,33 @@ impl Store {
         Families::open(self.states.db())
     }
 
-    /// Brings the in-memory classification tables in line with the database
-    /// after an online restore that ended with `restored`, and returns that
-    /// result or the failure to load the tables.
+    /// Runs `restore`, an online restore of the database, and replaces the
+    /// in-memory classification tables with those of the restored database.
+    /// Returns the error of `restore` or else the failure to load the
+    /// tables.
     ///
     /// A restore can fail with the restored database already open, so the
-    /// tables are replaced then too. One that was refused leaves the
-    /// database, and so the tables, as they were.
-    pub(crate) fn classification_tables_after_restore(&self, restored: Result<()>) -> Result<()> {
-        let Err(error) = restored else {
-            return self.reload_classification_tables();
-        };
-        if self.states.is_open() {
-            let applied = self.classification_families().applied();
-            if !applied.is_ok_and(|version| version == self.classification.tables().version())
-                && let Err(e) = self.reload_classification_tables()
-            {
-                tracing::warn!("{e:#}");
-            }
+    /// tables are replaced whenever the database was reopened. They are
+    /// replaced even if the applied version is the same as before, since the
+    /// restored database may hold other content, or none that can be read,
+    /// for it. A restore that was refused leaves the database, and so the
+    /// tables, as they were.
+    pub(crate) fn restore_states(
+        &mut self,
+        restore: impl FnOnce(&mut StateDb) -> Result<()>,
+    ) -> Result<()> {
+        let reopens = self.states.reopens();
+        let restored = restore(&mut self.states);
+        if self.states.reopens() == reopens {
+            return restored;
         }
-        Err(error)
+        let loaded = self.reload_classification_tables();
+        if restored.is_err()
+            && let Err(error) = &loaded
+        {
+            tracing::warn!("{error:#}");
+        }
+        restored.and(loaded)
     }
 
     /// Replaces the in-memory classification tables with those of the pack
