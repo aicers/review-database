@@ -260,6 +260,12 @@ pub(super) const DAI_COUNTERS: &str = "dai counters";
 /// The earliest slot start of the pending observations of each sensor and
 /// observation kind.
 pub(super) const DAI_EARLIEST_PENDING: &str = "dai earliest pending";
+/// The record of each classification pack version, by pack version; see
+/// `crate::classification`.
+pub(crate) const DAI_CLASSIFICATION_PACKS: &str = "dai classification packs";
+/// The original archive and the parsed pack of each classification pack
+/// version that is not discarded, by pack version.
+pub(crate) const DAI_CLASSIFICATION_PACK_ARCHIVES: &str = "dai classification pack archives";
 /// The observations of each slot.
 pub(super) const DAI_OBSERVATIONS: &str = "dai observations";
 /// The observations folded out of their slots.
@@ -465,7 +471,7 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 136] = [
+pub(crate) const MAP_NAMES: [&str; 138] = [
     AGENTS,
     BATCH_INFO,
     CATEGORY,
@@ -602,6 +608,8 @@ pub(crate) const MAP_NAMES: [&str; 136] = [
     INDICATOR_LIST_ARCHIVES,
     INDICATOR_LIST_SETS,
     INDICATOR_PUSH_REVISION,
+    DAI_CLASSIFICATION_PACKS,
+    DAI_CLASSIFICATION_PACK_ARCHIVES,
 ];
 
 // Keys for the meta map.
@@ -678,6 +686,8 @@ impl Drop for OpenStateDb {
 #[allow(clippy::module_name_repetitions)]
 pub(crate) struct StateDb {
     inner: Option<rocksdb::OptimisticTransactionDB>,
+    /// How often the database was reopened; see [`StateDb::reopens`].
+    reopens: u64,
     /// The arrival lock every detection-event view of the database shares.
     arrival: Arc<event::ArrivalState>,
     backup: PathBuf,
@@ -692,6 +702,7 @@ impl StateDb {
         let open = Self::record_open(path)?;
         let state = Self::open_db(path).map(|db| Self {
             inner: Some(db),
+            reopens: 0,
             arrival: Arc::default(),
             backup,
             db: path.to_owned(),
@@ -726,6 +737,14 @@ impl StateDb {
     /// Returns the open database.
     pub(crate) fn db(&self) -> &rocksdb::OptimisticTransactionDB {
         self.inner.as_ref().expect("database must be open")
+    }
+
+    /// Returns how often the database was reopened since this value was
+    /// created. A restore that changes it has put the restored database in
+    /// place and opened it, whatever the restore returns; one that does not
+    /// was refused or has left the database closed.
+    pub(crate) fn reopens(&self) -> u64 {
+        self.reopens
     }
 
     /// Returns the read view of the previous training results.
@@ -1208,6 +1227,7 @@ impl StateDb {
         let db = rocksdb::OptimisticTransactionDB::open_cf(&opts, &self.db, MAP_NAMES)?;
 
         self.inner = Some(db);
+        self.reopens += 1;
         // The reopened database may be a restored one, so the last arrival
         // time is read from its `meta` again.
         self.arrival.forget();

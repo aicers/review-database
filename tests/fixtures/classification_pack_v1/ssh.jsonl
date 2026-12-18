@@ -1,0 +1,3 @@
+{"id":"ssh-1","pattern":"^SSH-2\\.0-OpenSSH_([0-9.]+p[0-9]+) Ubuntu","result":{"os_family":"linux","os_name":"Ubuntu"},"product":"openssh","version_group":1,"grade":"high"}
+{"id":"ssh-2","pattern":"^SSH-2\\.0-dropbear","product":"dropbear","grade":"medium"}
+{"id":"ssh-3","pattern":"^SSH-2\\.0-AcmeSwitch","result":{"device_type":"network","vendor":"Acme"},"grade":"medium"}

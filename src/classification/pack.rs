@@ -1,0 +1,805 @@
+//! The content of a classification pack, its parsing and its checks.
+
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use super::{
+    ClassificationPackError, DaiConfidence, DaiDeviceRole, DaiDeviceType, DaiOsFamily, PackVersion,
+    tables::PackRegexes,
+};
+
+/// The only pack format this crate takes.
+const FORMAT: u32 = 1;
+
+pub(super) const MANIFEST: &str = "manifest.json";
+pub(super) const CHANGES: &str = "changes.json";
+pub(super) const NOTICE: &str = "NOTICE";
+pub(super) const OUI: &str = "oui.jsonl";
+pub(super) const DHCP: &str = "dhcp.jsonl";
+pub(super) const DHCP_VENDOR_CLASS: &str = "dhcp_vendor_class.jsonl";
+pub(super) const MDNS: &str = "mdns.jsonl";
+pub(super) const SYN: &str = "syn.jsonl";
+pub(super) const SSH: &str = "ssh.jsonl";
+pub(super) const SSDP: &str = "ssdp.jsonl";
+pub(super) const UA_REGEXES: &str = "ua/regexes.json";
+pub(super) const UA_MAP: &str = "ua_map.jsonl";
+pub(super) const ROLES: &str = "roles.jsonl";
+pub(super) const NORMALIZE: &str = "normalize.jsonl";
+pub(super) const PRODUCTS: &str = "products.jsonl";
+
+/// The prefix lengths an OUI rule may have, in bits.
+const OUI_BITS: [u8; 3] = [24, 28, 36];
+/// The initial TTLs a rule may name.
+const INITIAL_TTLS: [u8; 3] = [64, 128, 255];
+
+/// The content of a classification pack: every file of it but `eol.jsonl`,
+/// which this crate does not read.
+///
+/// [`from_files`](Self::from_files) builds it from the unpacked files. Each
+/// field can also be deserialized on its own from the pack's JSON, a
+/// `.jsonl` file one row per line. [`check`](Self::check) tells whether the
+/// content is that of a valid pack; staging a pack runs it.
+///
+/// An optional column that is absent is `None`. An optional condition of a
+/// rule that is `None` is not compared.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ClassificationPack {
+    /// `manifest.json`.
+    pub manifest: PackManifest,
+    /// `changes.json`.
+    pub changes: PackChanges,
+    /// `NOTICE`.
+    pub notice: String,
+    /// `oui.jsonl`.
+    pub oui: Vec<PackOuiRule>,
+    /// `dhcp.jsonl`.
+    pub dhcp: Vec<PackDhcpRule>,
+    /// `dhcp_vendor_class.jsonl`.
+    pub dhcp_vendor_class: Vec<PackPatternRule>,
+    /// `mdns.jsonl`.
+    pub mdns: Vec<PackMdnsRule>,
+    /// `syn.jsonl`.
+    pub syn: Vec<PackSynRule>,
+    /// `ssh.jsonl`.
+    pub ssh: Vec<PackSshRule>,
+    /// `ssdp.jsonl`.
+    pub ssdp: Vec<PackPatternRule>,
+    /// `ua/regexes.json`: the `regexes.yaml` of uap-core as JSON.
+    pub ua_regexes: serde_json::Value,
+    /// `ua_map.jsonl`.
+    pub ua_map: Vec<PackUaMapRule>,
+    /// `roles.jsonl`.
+    pub roles: Vec<PackRoleRule>,
+    /// `normalize.jsonl`.
+    pub normalize: Vec<PackNormalizeRow>,
+    /// `products.jsonl`.
+    pub products: Vec<PackProductRow>,
+}
+
+/// The `manifest.json` of a classification pack.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PackManifest {
+    /// The format of the pack; only 1 is supported.
+    pub format: u32,
+    pub version: PackVersion,
+    pub built_at: Timestamp,
+    /// The sources the rules were made from.
+    pub sources: Vec<PackSource>,
+    /// The SHA-256 of each file of the pack, by path. This crate does not
+    /// compare them.
+    pub files: BTreeMap<String, String>,
+}
+
+/// A source the rules of a classification pack were made from.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PackSource {
+    pub name: String,
+    /// The source's own version text.
+    pub version: String,
+    pub license: String,
+    pub url: String,
+    pub files: Option<Vec<PackSourceFile>>,
+}
+
+/// A file of a [`PackSource`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PackSourceFile {
+    pub name: String,
+    pub sha256: String,
+}
+
+/// The `changes.json` of a classification pack: what changed since the pack
+/// published before it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PackChanges {
+    /// The version the changes are against, or `None` for the first pack.
+    pub previous_version: Option<PackVersion>,
+    pub rules: PackRuleChanges,
+    pub sources: Vec<PackSourceChange>,
+}
+
+/// The ids of the rules a classification pack added, changed and removed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PackRuleChanges {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+/// The change of the version of a source of a classification pack.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PackSourceChange {
+    pub name: String,
+    /// The version before, or `None` if the source is new.
+    pub from: Option<String>,
+    /// The version after, or `None` if the source was removed.
+    pub to: Option<String>,
+}
+
+/// What a rule tells about a device.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackResult {
+    pub device_type: Option<DaiDeviceType>,
+    pub os_family: Option<DaiOsFamily>,
+    pub os_name: Option<String>,
+    pub os_version: Option<String>,
+    pub vendor: Option<String>,
+}
+
+impl PackResult {
+    fn is_empty(&self) -> bool {
+        let Self {
+            device_type,
+            os_family,
+            os_name,
+            os_version,
+            vendor,
+        } = self;
+        device_type.is_none()
+            && os_family.is_none()
+            && os_name.is_none()
+            && os_version.is_none()
+            && vendor.is_none()
+    }
+}
+
+/// A row of `oui.jsonl`: the vendor of a MAC address prefix.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackOuiRule {
+    pub id: String,
+    /// The prefix in `bits / 4` lowercase hexadecimal digits.
+    pub prefix: String,
+    /// The length of the prefix: 24, 28 or 36.
+    pub bits: u8,
+    pub vendor: String,
+    pub grade: DaiConfidence,
+}
+
+/// A row of `dhcp.jsonl`: a DHCP fingerprint.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackDhcpRule {
+    pub id: String,
+    /// The parameter request list, in order.
+    pub param_req_list: Vec<u8>,
+    /// A regex on the vendor class identifier.
+    pub class_id: Option<String>,
+    pub client_id_type: Option<u8>,
+    pub client_arch: Option<Vec<u16>>,
+    /// The initial TTL: 64, 128 or 255.
+    pub ip_ttl: Option<u8>,
+    pub result: PackResult,
+    pub grade: DaiConfidence,
+}
+
+/// A row of `dhcp_vendor_class.jsonl` or `ssdp.jsonl`: a regex on one text.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackPatternRule {
+    pub id: String,
+    /// The regex.
+    pub pattern: String,
+    pub result: PackResult,
+    pub grade: DaiConfidence,
+}
+
+/// A row of `mdns.jsonl`: a service or a TXT record value.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackMdnsRule {
+    pub id: String,
+    pub service: Option<String>,
+    /// The TXT key whose value `pattern` is matched against.
+    pub txt_key: Option<String>,
+    /// A regex; required with `txt_key`.
+    pub pattern: Option<String>,
+    pub result: PackResult,
+    pub grade: DaiConfidence,
+}
+
+/// A row of `syn.jsonl`: a TCP SYN fingerprint.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackSynRule {
+    pub id: String,
+    /// The initial TTL: 64, 128 or 255.
+    pub ttl: u8,
+    /// Whether the don't-fragment flag is set.
+    pub df: bool,
+    pub window: u16,
+    pub window_scale: Option<u8>,
+    pub mss: Option<u16>,
+    /// The TCP option kind numbers, in order.
+    pub options: Vec<u8>,
+    pub result: PackResult,
+    pub grade: DaiConfidence,
+}
+
+/// A row of `ssh.jsonl`: a regex on an SSH banner, yielding a result, a
+/// product or both.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackSshRule {
+    pub id: String,
+    /// The regex.
+    pub pattern: String,
+    pub result: Option<PackResult>,
+    pub product: Option<String>,
+    /// The number of the capture group of `pattern` holding the version of
+    /// the product; only with `product`.
+    pub version_group: Option<u32>,
+    pub grade: DaiConfidence,
+}
+
+/// What a row of `ua_map.jsonl` compares its family with.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackUaField {
+    /// The operating system family a user agent parses to.
+    Os,
+    /// The device family a user agent parses to.
+    Device,
+}
+
+/// A row of `ua_map.jsonl`: what a family a user agent parses to stands
+/// for.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackUaMapRule {
+    pub id: String,
+    pub field: PackUaField,
+    pub family: String,
+    pub result: PackResult,
+    pub grade: DaiConfidence,
+}
+
+/// A row of `roles.jsonl`: the conditions a device with a role meets.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackRoleRule {
+    pub id: String,
+    /// The role; never [`DaiDeviceRole::SharedIpOwner`].
+    pub role: DaiDeviceRole,
+    pub all_services: Option<Vec<PackService>>,
+    pub any_service: Option<Vec<PackService>>,
+    pub any_mdns_service: Option<Vec<String>>,
+    pub dhcp_server: Option<bool>,
+    /// A regex on the DHCP vendor class.
+    pub dhcp_vendor_class: Option<String>,
+    pub grade: DaiConfidence,
+}
+
+impl PackRoleRule {
+    /// Returns whether the rule has a condition. An empty list names
+    /// nothing to look for, so it is none.
+    fn has_condition(&self) -> bool {
+        let any = |services: &Option<Vec<PackService>>| {
+            services.as_ref().is_some_and(|list| !list.is_empty())
+        };
+        any(&self.all_services)
+            || any(&self.any_service)
+            || self
+                .any_mdns_service
+                .as_ref()
+                .is_some_and(|list| !list.is_empty())
+            || self.dhcp_server.is_some()
+            || self.dhcp_vendor_class.is_some()
+    }
+}
+
+/// A transport port a rule of `roles.jsonl` names.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackService {
+    pub port: u16,
+    pub proto: PackProtocol,
+}
+
+/// The transport protocol of a [`PackService`].
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackProtocol {
+    Tcp,
+    Udp,
+}
+
+/// The kind of value a row of `normalize.jsonl` defines.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackNormalizeKind {
+    OsFamily,
+    OsName,
+    OsVersion,
+    Vendor,
+    Product,
+}
+
+/// A row of `normalize.jsonl`: a value the rules may yield.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PackNormalizeRow {
+    pub kind: PackNormalizeKind,
+    pub value: String,
+    /// The OS family of an OS name; required for one.
+    pub family: Option<DaiOsFamily>,
+    /// The OS name of an OS version; required for one.
+    pub os_name: Option<String>,
+    /// The display name; required for an OS family.
+    pub display: Option<String>,
+}
+
+/// A row of `products.jsonl`: the product a name of a source stands for.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PackProductRow {
+    pub source: String,
+    pub name: String,
+    pub product: String,
+}
+
+impl ClassificationPack {
+    /// Builds a pack from its unpacked files, `file` returning the bytes of
+    /// the file at a path in the pack, or `None` if the pack has none.
+    ///
+    /// Every file this type holds must be there; a rule file may be empty.
+    /// `eol.jsonl` is not asked for. The format is read before anything
+    /// else, so a pack of another format is told apart however its files
+    /// look. The checks on values and between rows are
+    /// [`check`](Self::check)'s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClassificationPackError::UnsupportedFormat`] if the
+    /// manifest names a format other than 1, and
+    /// [`ClassificationPackError::InvalidPack`] if a file is missing or does
+    /// not parse, including a rule row of a `.jsonl` file with an unknown
+    /// column. The rows of `ua/regexes.json` are left to
+    /// [`check`](Self::check).
+    pub fn from_files<'a>(
+        mut file: impl FnMut(&str) -> Option<&'a [u8]>,
+    ) -> Result<Self, ClassificationPackError> {
+        #[derive(Deserialize)]
+        struct Format {
+            format: u32,
+        }
+
+        let mut read = |name| file(name).ok_or_else(|| invalid(name, None, "the file is missing"));
+
+        let manifest = read(MANIFEST)?;
+        let Format { format } = parse_json(MANIFEST, manifest)?;
+        check_format(format)?;
+        Ok(Self {
+            manifest: parse_json(MANIFEST, manifest)?,
+            changes: parse_json(CHANGES, read(CHANGES)?)?,
+            notice: std::str::from_utf8(read(NOTICE)?)
+                .map_err(|e| invalid(NOTICE, None, e.to_string()))?
+                .to_owned(),
+            oui: parse_rows(OUI, read(OUI)?)?,
+            dhcp: parse_rows(DHCP, read(DHCP)?)?,
+            dhcp_vendor_class: parse_rows(DHCP_VENDOR_CLASS, read(DHCP_VENDOR_CLASS)?)?,
+            mdns: parse_rows(MDNS, read(MDNS)?)?,
+            syn: parse_rows(SYN, read(SYN)?)?,
+            ssh: parse_rows(SSH, read(SSH)?)?,
+            ssdp: parse_rows(SSDP, read(SSDP)?)?,
+            ua_regexes: parse_json(UA_REGEXES, read(UA_REGEXES)?)?,
+            ua_map: parse_rows(UA_MAP, read(UA_MAP)?)?,
+            roles: parse_rows(ROLES, read(ROLES)?)?,
+            normalize: parse_rows(NORMALIZE, read(NORMALIZE)?)?,
+            products: parse_rows(PRODUCTS, read(PRODUCTS)?)?,
+        })
+    }
+
+    /// Checks that this is the content of a valid pack.
+    ///
+    /// A valid pack
+    ///
+    /// - has format 1;
+    /// - has a distinct id for every rule, across its files;
+    /// - has every number in its range: the prefix of an OUI rule is
+    ///   `bits / 4` lowercase hexadecimal digits with `bits` 24, 28 or 36,
+    ///   an initial TTL is 64, 128 or 255, and `version_group` is the number
+    ///   of a capture group of its pattern;
+    /// - yields something from every rule: a `result` has a value, or the
+    ///   rule of `ssh.jsonl` has a product;
+    /// - has a service or a TXT key in every rule of `mdns.jsonl`, with a
+    ///   pattern beside every TXT key;
+    /// - has a condition in every rule of `roles.jsonl`, an empty list being
+    ///   none, and no such rule for the role `shared_ip_owner`;
+    /// - has a `version_group` only beside a product;
+    /// - has exactly one row per OS family in `normalize.jsonl`, with its
+    ///   display name, the family of every OS name there, the same one if
+    ///   the name is repeated, and the OS name of every OS version;
+    /// - has a row in `normalize.jsonl` for every OS name, vendor and
+    ///   product a rule or a row of `products.jsonl` yields; an OS family
+    ///   beside an OS name is that name's, and an OS version comes with an
+    ///   OS name and has a row under it;
+    /// - has regexes that each compile with the default settings of the
+    ///   `regex` crate, and a `ua/regexes.json` that has no unknown column in
+    ///   a row and that a `ua-parser` extractor is built from.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClassificationPackError::UnsupportedFormat`] if the format
+    /// is not 1, and [`ClassificationPackError::InvalidPack`], naming the
+    /// file and the rule id or the value, if any other check fails.
+    pub fn check(&self) -> Result<(), ClassificationPackError> {
+        check_format(self.manifest.format)?;
+        self.check_ids()?;
+        let vocabulary = KnownValues::new(&self.normalize)?;
+        self.check_rules(&vocabulary)?;
+        for row in &self.products {
+            vocabulary.check_product(PRODUCTS, &row.name, &row.product)?;
+        }
+        PackRegexes::compile(self).map(drop)
+    }
+
+    fn check_ids(&self) -> Result<(), ClassificationPackError> {
+        fn ids<'a, R>(
+            file: &'static str,
+            rows: &'a [R],
+            id: fn(&R) -> &str,
+        ) -> impl Iterator<Item = (&'static str, &'a str)> {
+            rows.iter().map(move |row| (file, id(row)))
+        }
+
+        let mut seen = HashMap::new();
+        for (file, id) in ids(OUI, &self.oui, |r| &r.id)
+            .chain(ids(DHCP, &self.dhcp, |r| &r.id))
+            .chain(ids(DHCP_VENDOR_CLASS, &self.dhcp_vendor_class, |r| &r.id))
+            .chain(ids(MDNS, &self.mdns, |r| &r.id))
+            .chain(ids(SYN, &self.syn, |r| &r.id))
+            .chain(ids(SSH, &self.ssh, |r| &r.id))
+            .chain(ids(SSDP, &self.ssdp, |r| &r.id))
+            .chain(ids(UA_MAP, &self.ua_map, |r| &r.id))
+            .chain(ids(ROLES, &self.roles, |r| &r.id))
+        {
+            if let Some(other) = seen.insert(id, file) {
+                return Err(invalid(
+                    file,
+                    Some(id),
+                    format!("the rule id is already used in {other}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_rules(&self, vocabulary: &KnownValues<'_>) -> Result<(), ClassificationPackError> {
+        for rule in &self.oui {
+            check_oui(rule)?;
+            vocabulary.check_vendor(OUI, &rule.id, &rule.vendor)?;
+        }
+        for rule in &self.dhcp {
+            if let Some(ttl) = rule.ip_ttl {
+                check_ttl(DHCP, &rule.id, "ip_ttl", ttl)?;
+            }
+            vocabulary.check_result(DHCP, &rule.id, &rule.result)?;
+        }
+        for rule in &self.dhcp_vendor_class {
+            vocabulary.check_result(DHCP_VENDOR_CLASS, &rule.id, &rule.result)?;
+        }
+        for rule in &self.mdns {
+            let fail = |reason| Err(invalid(MDNS, Some(&rule.id), reason));
+            if rule.service.is_none() && rule.txt_key.is_none() {
+                return fail("the rule has neither service nor txt_key");
+            }
+            if rule.txt_key.is_some() && rule.pattern.is_none() {
+                return fail("the rule has txt_key without pattern");
+            }
+            vocabulary.check_result(MDNS, &rule.id, &rule.result)?;
+        }
+        for rule in &self.syn {
+            check_ttl(SYN, &rule.id, "ttl", rule.ttl)?;
+            vocabulary.check_result(SYN, &rule.id, &rule.result)?;
+        }
+        for rule in &self.ssh {
+            let fail = |reason| Err(invalid(SSH, Some(&rule.id), reason));
+            match (&rule.result, &rule.product) {
+                (None, None) => return fail("the rule has neither result nor product"),
+                // The product is what the rule yields.
+                (Some(result), Some(_)) if result.is_empty() => {}
+                (Some(result), _) => vocabulary.check_result(SSH, &rule.id, result)?,
+                (None, Some(_)) => {}
+            }
+            if let Some(product) = &rule.product {
+                vocabulary.check_product(SSH, &rule.id, product)?;
+            } else if rule.version_group.is_some() {
+                return fail("the rule has version_group without product");
+            }
+        }
+        for rule in &self.ssdp {
+            vocabulary.check_result(SSDP, &rule.id, &rule.result)?;
+        }
+        for rule in &self.ua_map {
+            vocabulary.check_result(UA_MAP, &rule.id, &rule.result)?;
+        }
+        for rule in &self.roles {
+            let fail = |reason| Err(invalid(ROLES, Some(&rule.id), reason));
+            if rule.role == DaiDeviceRole::SharedIpOwner {
+                return fail("no rule yields the role shared_ip_owner");
+            }
+            if !rule.has_condition() {
+                return fail("the rule has no condition");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns the refusal of a pack for `reason`, found in `file` at the rule
+/// or the value `subject`.
+pub(super) fn invalid(
+    file: &'static str,
+    subject: Option<&str>,
+    reason: impl Into<String>,
+) -> ClassificationPackError {
+    ClassificationPackError::InvalidPack {
+        file,
+        subject: subject.map(ToOwned::to_owned),
+        reason: reason.into(),
+    }
+}
+
+fn check_format(format: u32) -> Result<(), ClassificationPackError> {
+    if format == FORMAT {
+        Ok(())
+    } else {
+        Err(ClassificationPackError::UnsupportedFormat { format })
+    }
+}
+
+fn check_oui(rule: &PackOuiRule) -> Result<(), ClassificationPackError> {
+    let fail = |reason| Err(invalid(OUI, Some(&rule.id), reason));
+    if !OUI_BITS.contains(&rule.bits) {
+        return fail(format!("bits is {}, not 24, 28 or 36", rule.bits));
+    }
+    let digits = usize::from(rule.bits / 4);
+    if rule.prefix.len() != digits
+        || !rule
+            .prefix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return fail(format!(
+            "prefix \"{}\" is not {digits} lowercase hexadecimal digits",
+            rule.prefix
+        ));
+    }
+    Ok(())
+}
+
+fn check_ttl(
+    file: &'static str,
+    id: &str,
+    column: &str,
+    ttl: u8,
+) -> Result<(), ClassificationPackError> {
+    if INITIAL_TTLS.contains(&ttl) {
+        Ok(())
+    } else {
+        Err(invalid(
+            file,
+            Some(id),
+            format!("{column} is {ttl}, not 64, 128 or 255"),
+        ))
+    }
+}
+
+/// The values `normalize.jsonl` defines, for looking up those the rules
+/// yield.
+struct KnownValues<'p> {
+    os_names: HashMap<&'p str, DaiOsFamily>,
+    /// Each OS version with the OS name it is of.
+    os_versions: HashSet<(&'p str, &'p str)>,
+    vendors: HashSet<&'p str>,
+    products: HashSet<&'p str>,
+}
+
+impl<'p> KnownValues<'p> {
+    fn new(rows: &'p [PackNormalizeRow]) -> Result<Self, ClassificationPackError> {
+        let mut known = Self {
+            os_names: HashMap::new(),
+            os_versions: HashSet::new(),
+            vendors: HashSet::new(),
+            products: HashSet::new(),
+        };
+        let mut families = HashSet::new();
+        for row in rows {
+            let value = row.value.as_str();
+            let fail = |reason| Err::<Self, _>(invalid(NORMALIZE, Some(value), reason));
+            match row.kind {
+                PackNormalizeKind::OsFamily => {
+                    let Ok(family) = value.parse::<DaiOsFamily>() else {
+                        return fail("the value is not an OS family");
+                    };
+                    if row.display.is_none() {
+                        return fail("the os_family row has no display");
+                    }
+                    if !families.insert(family) {
+                        return fail("the OS family has more than one row");
+                    }
+                }
+                PackNormalizeKind::OsName => {
+                    let Some(family) = row.family else {
+                        return fail("the os_name row has no family");
+                    };
+                    match known.os_names.entry(value) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(family);
+                        }
+                        Entry::Occupied(entry) if *entry.get() == family => {}
+                        Entry::Occupied(_) => {
+                            return fail("the OS name has rows with different families");
+                        }
+                    }
+                }
+                PackNormalizeKind::OsVersion => {
+                    let Some(os_name) = &row.os_name else {
+                        return fail("the os_version row has no os_name");
+                    };
+                    known.os_versions.insert((os_name, value));
+                }
+                PackNormalizeKind::Vendor => {
+                    known.vendors.insert(value);
+                }
+                PackNormalizeKind::Product => {
+                    known.products.insert(value);
+                }
+            }
+        }
+        if let Some(missing) = DaiOsFamily::ALL.iter().find(|f| !families.contains(f)) {
+            return Err(invalid(
+                NORMALIZE,
+                Some(&missing.to_string()),
+                "the OS family has no row",
+            ));
+        }
+        Ok(known)
+    }
+
+    /// Checks that the rule's result has a value and that its values are
+    /// defined.
+    fn check_result(
+        &self,
+        file: &'static str,
+        id: &str,
+        result: &PackResult,
+    ) -> Result<(), ClassificationPackError> {
+        let fail = |reason: String| Err(invalid(file, Some(id), reason));
+        if result.is_empty() {
+            return fail("the result has no value".to_owned());
+        }
+        if let Some(name) = &result.os_name {
+            let Some(family) = self.os_names.get(name.as_str()) else {
+                return fail(format!("OS name \"{name}\" has no row in {NORMALIZE}"));
+            };
+            if let Some(yielded) = result.os_family
+                && yielded != *family
+            {
+                return fail(format!(
+                    "OS family {yielded} is beside OS name \"{name}\", whose family is {family}"
+                ));
+            }
+        }
+        if let Some(version) = &result.os_version {
+            let Some(name) = &result.os_name else {
+                return fail(format!("OS version \"{version}\" has no OS name beside it"));
+            };
+            if !self
+                .os_versions
+                .contains(&(name.as_str(), version.as_str()))
+            {
+                return fail(format!(
+                    "OS version \"{version}\" has no row under OS name \"{name}\" in {NORMALIZE}"
+                ));
+            }
+        }
+        result
+            .vendor
+            .as_deref()
+            .map_or(Ok(()), |vendor| self.check_vendor(file, id, vendor))
+    }
+
+    fn check_vendor(
+        &self,
+        file: &'static str,
+        id: &str,
+        vendor: &str,
+    ) -> Result<(), ClassificationPackError> {
+        check_defined(&self.vendors, "vendor", file, id, vendor)
+    }
+
+    /// Checks that the product the row `subject` of `file` yields is
+    /// defined.
+    fn check_product(
+        &self,
+        file: &'static str,
+        subject: &str,
+        product: &str,
+    ) -> Result<(), ClassificationPackError> {
+        check_defined(&self.products, "product", file, subject, product)
+    }
+}
+
+fn check_defined(
+    defined: &HashSet<&str>,
+    what: &str,
+    file: &'static str,
+    subject: &str,
+    value: &str,
+) -> Result<(), ClassificationPackError> {
+    if defined.contains(value) {
+        Ok(())
+    } else {
+        Err(invalid(
+            file,
+            Some(subject),
+            format!("{what} \"{value}\" has no row in {NORMALIZE}"),
+        ))
+    }
+}
+
+fn parse_json<T: DeserializeOwned>(
+    file: &'static str,
+    bytes: &[u8],
+) -> Result<T, ClassificationPackError> {
+    serde_json::from_slice(bytes).map_err(|e| invalid(file, None, e.to_string()))
+}
+
+/// Parses the rows of a `.jsonl` file, one per line. Blank lines are
+/// skipped.
+fn parse_rows<T: DeserializeOwned>(
+    file: &'static str,
+    bytes: &[u8],
+) -> Result<Vec<T>, ClassificationPackError> {
+    bytes
+        .split(|b| *b == b'\n')
+        .enumerate()
+        .filter(|(_, line)| !line.trim_ascii().is_empty())
+        .map(|(index, line)| {
+            serde_json::from_slice(line).map_err(|e| {
+                let error = e.to_string();
+                // The error's own position counts from the start of the row.
+                let reason = error
+                    .rsplit_once(" at line ")
+                    .map_or(error.as_str(), |(reason, _)| reason);
+                invalid(
+                    file,
+                    row_subject(line).as_deref(),
+                    format!("line {}: {reason}", index + 1),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Returns what names a row that does not parse as one of its file: its
+/// rule id, or the value or the name it defines.
+fn row_subject(line: &[u8]) -> Option<String> {
+    let row: serde_json::Value = serde_json::from_slice(line).ok()?;
+    ["id", "value", "name"]
+        .iter()
+        .find_map(|column| row.get(column)?.as_str().map(ToOwned::to_owned))
+}

@@ -1,0 +1,4 @@
+{"id":"role-1","role":"domain_controller","all_services":[{"port":88,"proto":"tcp"},{"port":389,"proto":"tcp"}],"grade":"high"}
+{"id":"role-2","role":"dns_server","any_service":[{"port":53,"proto":"udp"},{"port":53,"proto":"tcp"}],"grade":"medium"}
+{"id":"role-3","role":"dhcp_server","dhcp_server":true,"grade":"high"}
+{"id":"role-4","role":"printer","any_mdns_service":["_ipp._tcp","_printer._tcp"],"dhcp_vendor_class":"(?i)print","grade":"medium"}

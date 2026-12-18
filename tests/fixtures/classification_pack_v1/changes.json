@@ -1,0 +1,13 @@
+{
+  "previous_version": "20261211.1",
+  "rules": {
+    "added": ["oui-1"],
+    "changed": ["dhcp-1", "ssh-1"],
+    "removed": ["syn-0"]
+  },
+  "sources": [
+    { "name": "example-oui", "from": "2026-12-10", "to": "2026-12-17" },
+    { "name": "example-rules", "from": null, "to": "7" },
+    { "name": "example-retired", "from": "3", "to": null }
+  ]
+}

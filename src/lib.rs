@@ -1,6 +1,7 @@
 pub mod backup;
 mod batch_info;
 mod category;
+mod classification;
 mod classifier_fs;
 mod cluster;
 mod clustering_model_type;
@@ -51,6 +52,17 @@ use thiserror::Error;
 
 pub use self::batch_info::BatchInfo;
 pub use self::category::Category;
+pub use self::classification::{
+    ClassificationOsFamily, ClassificationOsName, ClassificationPack, ClassificationPackError,
+    ClassificationPackNotes, ClassificationPackOrigin, ClassificationPackPreview,
+    ClassificationPackRecord, ClassificationPackState, ClassificationProduct, ClassificationTables,
+    DaiConfidence, DaiDeviceRole, DaiDeviceType, DaiInferenceOrigin, DaiInputKind, DaiOsFamily,
+    NewClassificationPack, PackChanges, PackDhcpRule, PackManifest, PackMdnsRule,
+    PackNormalizeKind, PackNormalizeRow, PackOuiRule, PackPatternRule, PackProductRow,
+    PackProtocol, PackResult, PackRoleRule, PackRuleChanges, PackService, PackSource,
+    PackSourceChange, PackSourceFile, PackSshRule, PackSynRule, PackUaField, PackUaMapRule,
+    PackVersion, PackVersionError,
+};
 pub use self::cluster::*;
 pub use self::clustering_model_type::{
     ClusteringApproach, ClusteringModelType, ClusteringModelTypeRef, DefinitionValue,
@@ -185,6 +197,7 @@ pub struct Store {
     classifier_fm: classifier_fs::ClassifierFileManager,
     country_lookup: Option<geo::SharedCountryLookup>,
     signature_snapshot_validator: Option<Box<SignatureSnapshotValidator>>,
+    classification: classification::Classification,
     /// The model-files lock. Every operation that reads a model record and
     /// then writes or removes its classifier files, or reads a classifier
     /// file for a record, holds it throughout; see `model_lifecycle`.
@@ -207,9 +220,13 @@ impl Store {
     /// codes when `ip2location` is `None`. With a locator, failed or invalid
     /// lookups store [`COUNTRY_CODE_UNKNOWN`].
     ///
+    /// The in-memory tables of the applied classification pack are compiled
+    /// here; see [`classification_tables`](Self::classification_tables).
+    ///
     /// # Errors
     ///
-    /// Returns an error if the key-value store or its backup cannot be opened.
+    /// Returns an error if the key-value store or its backup cannot be opened,
+    /// or if the applied classification pack cannot be read or compiled.
     pub fn new(
         path: &Path,
         backup: &Path,
@@ -239,12 +256,14 @@ impl Store {
             return Err(anyhow::anyhow!("{e}"));
         }
         let classifier_fm = classifier_fs::ClassifierFileManager::new(path)?;
+        let classification = classification::Classification::load(states.db())?;
         let store = Self {
             states,
             pretrained,
             classifier_fm,
             country_lookup,
             signature_snapshot_validator: None,
+            classification,
             model_files: Mutex::new(()),
             #[cfg(test)]
             model_files_hook: Mutex::new(None),
@@ -1240,6 +1259,11 @@ impl Store {
     /// of the store, after [`backup::restore_states_offline`] or after a
     /// restore whose process stopped before this step was written.
     ///
+    /// The in-memory classification tables are then replaced with those of
+    /// the classification pack applied in the restored database, or with
+    /// empty ones if none is; see
+    /// [`classification_tables`](Self::classification_tables).
+    ///
     /// # Errors
     ///
     /// Returns an error, before closing anything, if no backup has id
@@ -1251,14 +1275,22 @@ impl Store {
     /// [`write_version_markers`].
     ///
     /// Returns an error when backup engine fails or restoration fails after
-    /// the check has passed, in which case the database is left closed.
+    /// the check has passed, in which case the database is left closed. If
+    /// only the change of the DAI state failed, the restored database is open
+    /// and the in-memory classification tables are those of its applied pack,
+    /// or empty if that pack cannot be read or compiled.
+    ///
+    /// Returns an error if the restored database's applied classification
+    /// pack cannot be read or compiled, in which case the restored database
+    /// is open and the in-memory classification tables are empty.
     pub fn restore_from_backup(&mut self, backup_id: u32) -> Result<()> {
-        self.states.restore_from_backup(backup_id)
+        self.restore_states(|states| states.restore_from_backup(backup_id))
     }
 
     /// Restore from the latest backup on file
     ///
-    /// The DAI restore generation and cursors change as after
+    /// The DAI restore generation and cursors, and the in-memory
+    /// classification tables, change as after
     /// [`restore_from_backup`](Self::restore_from_backup).
     ///
     /// # Errors
@@ -1273,9 +1305,16 @@ impl Store {
     /// [`write_version_markers`].
     ///
     /// Returns an error when backup engine fails or restoration fails after
-    /// the check has passed, in which case the database is left closed.
+    /// the check has passed, in which case the database is left closed. If
+    /// only the change of the DAI state failed, the restored database is open
+    /// and the in-memory classification tables are those of its applied pack,
+    /// or empty if that pack cannot be read or compiled.
+    ///
+    /// Returns an error if the restored database's applied classification
+    /// pack cannot be read or compiled, in which case the restored database
+    /// is open and the in-memory classification tables are empty.
     pub fn restore_from_latest_backup(&mut self) -> Result<()> {
-        self.states.restore_from_latest_backup()
+        self.restore_states(StateDb::restore_from_latest_backup)
     }
 
     /// Purge old backups and only keep `num_backups_to_keep` backups on file

@@ -1,0 +1,2 @@
+{"id":"mdns-1","service":"_ipp._tcp","result":{"device_type":"printer"},"grade":"medium"}
+{"id":"mdns-2","txt_key":"model","pattern":"^Acme Cam","result":{"device_type":"iot","vendor":"Acme"},"grade":"medium"}

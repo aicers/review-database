@@ -108,7 +108,9 @@ pub fn list(store: &Arc<RwLock<Store>>) -> Result<Vec<BackupInfo>> {
 /// followed by [`crate::write_version_markers`].
 ///
 /// Returns an error if the restore operation fails after the check has
-/// passed, in which case the database is left closed.
+/// passed, in which case the database is left closed, or if the restored
+/// database's applied classification pack cannot be loaded, in which case the
+/// database is left open; see [`Store::restore_from_backup`].
 ///
 /// # Panics
 ///
@@ -648,13 +650,14 @@ mod tests {
         DEFAULT_STATES, DetectionEventStamp, ModelInstance, Store,
         migration::DATABASE_FORMAT_VERSION,
         tables::{
-            CONFIG_REVISIONS, ENGINE_EXCLUSION_COUNTS, INDICATOR_LIST_ARCHIVES,
-            INDICATOR_LIST_DEFINITIONS, INDICATOR_LIST_SETS, INDICATOR_LIST_VERSIONS,
-            INDICATOR_LISTS, INDICATOR_PUSH_REVISION, MAP_NAMES, SENTA_ENDPOINT_IP_HISTORY,
-            SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS, SENTA_ENDPOINTS, SIGNATURE_PUSH_REVISION,
-            SIGNATURE_RULE_OVERRIDES, SIGNATURE_RULE_SETS, SIGNATURE_SOURCE_ARCHIVES,
-            SIGNATURE_SOURCE_VERSIONS, SIGNATURE_SOURCES, SIGNATURE_STATUS,
-            SIGNATURE_TRUNCATION_DAILY, TIME_SERIES_GENERATION_POLICY, open_rocksdb_backup_engine,
+            CONFIG_REVISIONS, DAI_CLASSIFICATION_PACK_ARCHIVES, DAI_CLASSIFICATION_PACKS,
+            ENGINE_EXCLUSION_COUNTS, INDICATOR_LIST_ARCHIVES, INDICATOR_LIST_DEFINITIONS,
+            INDICATOR_LIST_SETS, INDICATOR_LIST_VERSIONS, INDICATOR_LISTS, INDICATOR_PUSH_REVISION,
+            MAP_NAMES, SENTA_ENDPOINT_IP_HISTORY, SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS,
+            SENTA_ENDPOINTS, SIGNATURE_PUSH_REVISION, SIGNATURE_RULE_OVERRIDES,
+            SIGNATURE_RULE_SETS, SIGNATURE_SOURCE_ARCHIVES, SIGNATURE_SOURCE_VERSIONS,
+            SIGNATURE_SOURCES, SIGNATURE_STATUS, SIGNATURE_TRUNCATION_DAILY,
+            TIME_SERIES_GENERATION_POLICY, open_rocksdb_backup_engine,
         },
     };
 
@@ -1342,7 +1345,9 @@ mod tests {
                                       \"dai active answers\", \"dai active query daily\", \
                                       \"dai active query ips\", \"dai active query range guard\", \
                                       \"dai active query settings\", \"dai active query sites\", \
-                                      \"dai bindings\", \"dai catchup gaps\", \"dai conflicts\", \
+                                      \"dai bindings\", \"dai catchup gaps\", \
+                                      \"dai classification pack archives\", \
+                                      \"dai classification packs\", \"dai conflicts\", \
                                       \"dai counters\", \"dai cursors\", \
                                       \"dai customer settings\", \"dai device aliases\", \
                                       \"dai device attributes\", \"dai device bindings\", \"dai device changes\", \
@@ -1390,10 +1395,16 @@ mod tests {
 
     const OBSERVED_FAMILIES: [&str; 2] = ["dai device attributes", "dai dhcp fingerprints"];
 
+    /// The families of the device classification packs, which every backup of
+    /// the `0.90.0` release and earlier lacks.
+    const CLASSIFICATION_FAMILIES: [&str; 2] =
+        [DAI_CLASSIFICATION_PACK_ARCHIVES, DAI_CLASSIFICATION_PACKS];
+
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
         names.extend(ENDPOINT_PACK_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(OBSERVED_FAMILIES.map(|name| format!("\"{name}\"")));
+        names.extend(CLASSIFICATION_FAMILIES.map(|name| format!("\"{name}\"")));
         names.sort_unstable();
         names.join(", ")
     }
@@ -1864,6 +1875,7 @@ mod tests {
             INDICATOR_LIST_ARCHIVES,
             INDICATOR_LIST_SETS,
             INDICATOR_PUSH_REVISION,
+            DAI_CLASSIFICATION_PACKS,
             last,
         ] {
             let data_dir = tempfile::tempdir().unwrap();
@@ -1912,7 +1924,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 136);
+        assert_eq!(MAP_NAMES.len(), 138);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -1923,6 +1935,7 @@ mod tests {
             .filter(|name| {
                 !ENDPOINT_PACK_FAMILIES.contains(name)
                     && !OBSERVED_FAMILIES.contains(name)
+                    && !CLASSIFICATION_FAMILIES.contains(name)
                     && !SIGNATURE_FAMILIES.contains(name)
                     && !ACTIVE_QUERY_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
@@ -1938,6 +1951,7 @@ mod tests {
             .chain(INDICATOR_FAMILIES)
             .chain(ENDPOINT_PACK_FAMILIES)
             .chain(OBSERVED_FAMILIES)
+            .chain(CLASSIFICATION_FAMILIES)
             .chain([
                 "training filter reports",
                 SENTA_ENDPOINT_IP_HISTORY,
@@ -1993,7 +2007,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 136);
+        assert_eq!(MAP_NAMES.len(), 138);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2004,6 +2018,7 @@ mod tests {
             .filter(|name| {
                 !ENDPOINT_PACK_FAMILIES.contains(name)
                     && !OBSERVED_FAMILIES.contains(name)
+                    && !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACTIVE_QUERY_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
@@ -2017,6 +2032,7 @@ mod tests {
             .chain(INDICATOR_FAMILIES)
             .chain(ENDPOINT_PACK_FAMILIES)
             .chain(OBSERVED_FAMILIES)
+            .chain(CLASSIFICATION_FAMILIES)
             .chain([
                 "training filter reports",
                 SENTA_ENDPOINT_IP_HISTORY,
@@ -2072,12 +2088,13 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 136);
+        assert_eq!(MAP_NAMES.len(), 138);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
                 !ENDPOINT_PACK_FAMILIES.contains(name)
                     && !OBSERVED_FAMILIES.contains(name)
+                    && !CLASSIFICATION_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
                     && *name != SENTA_ENDPOINT_IP_HISTORY
@@ -2134,12 +2151,13 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 136);
+        assert_eq!(MAP_NAMES.len(), 138);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
                 !ENDPOINT_PACK_FAMILIES.contains(name)
                     && !OBSERVED_FAMILIES.contains(name)
+                    && !CLASSIFICATION_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
@@ -2186,6 +2204,42 @@ mod tests {
             dir_entries(&private_dir(backup_dir.path(), 2)),
             private_before
         );
+    }
+
+    /// A backup of the `0.90.0` release lacks the two classification pack
+    /// families and is refused by id and as the latest, without restoring
+    /// anything.
+    #[test]
+    fn online_restore_refuses_a_backup_of_the_0_90_0_families() {
+        let _permit = acquire_db_permit();
+        let families: Vec<&str> = MAP_NAMES
+            .into_iter()
+            .filter(|name| !CLASSIFICATION_FAMILIES.contains(name))
+            .collect();
+        assert_eq!(families.len(), 136);
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = open_current_store(data_dir.path(), backup_dir.path());
+        put_event(&store);
+        add_backup_with_families(backup_dir.path(), &families);
+        let before = RestoreState::read(&store, data_dir.path(), backup_dir.path());
+
+        let expected = format!(
+            "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
+             families [], missing column families [\"dai classification pack archives\", \
+             \"dai classification packs\"]; nothing was restored"
+        );
+        let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        let err = store
+            .write()
+            .unwrap()
+            .restore_from_latest_backup()
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
     }
 
     /// A backup that has every family of the current format and the
