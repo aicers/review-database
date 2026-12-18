@@ -1,0 +1,269 @@
+//! Accounts and logons of applied O4, O5 and O6.
+
+use std::net::IpAddr;
+
+use anyhow::Result;
+use review_protocol::types::{DaiAccountSource, DaiObservationBody};
+use uuid::Uuid;
+
+use super::{
+    super::{
+        account::{
+            ACCOUNT_CAP_GRACE, AccountEvidenceSource, CanonicalName, LogonKey, LogonOutcome,
+            LogonProtocol, body_canonical_name,
+        },
+        cursor::date_of,
+        resolve::site_ip_subject,
+    },
+    Addresses, Env, Pending, covering_device,
+};
+
+/// What an applied O4, O5 or O6 says of an account.
+struct AccountObservation {
+    canonical: CanonicalName,
+    /// The client's address.
+    client: IpAddr,
+    /// The server whose subject is the logon's target: none for O4.
+    target: Option<IpAddr>,
+    /// The responding server, whose daily cap a creation counts against.
+    server: IpAddr,
+    protocol: LogonProtocol,
+    outcome: LogonOutcome,
+    /// For an accepted O4 or a successful O5: it creates the account when
+    /// none has its canonical name, and writes account evidence of this
+    /// source for a non-machine account.
+    authenticated: Option<AccountEvidenceSource>,
+    /// Whether it is an O6, which also matches through the bare-name index.
+    by_bare_name: bool,
+}
+
+impl AccountObservation {
+    /// Returns what `body` says of an account, if it is an O4, O5 or O6
+    /// with a canonical name.
+    fn of(body: &DaiObservationBody) -> Option<Self> {
+        let canonical = body_canonical_name(body)?;
+        let observation = match body {
+            DaiObservationBody::Kerberos {
+                client_ip,
+                accepted,
+                error_code,
+                server_ip,
+                ..
+            } => Self {
+                canonical,
+                client: *client_ip,
+                target: None,
+                server: *server_ip,
+                protocol: LogonProtocol::Kerberos,
+                outcome: if *accepted {
+                    LogonOutcome::Success
+                } else if error_code.is_some() {
+                    LogonOutcome::Failure
+                } else {
+                    LogonOutcome::Unknown
+                },
+                authenticated: accepted.then_some(AccountEvidenceSource::Kerberos),
+                by_bare_name: false,
+            },
+            DaiObservationBody::Ntlm {
+                ip,
+                success,
+                server_ip,
+                ..
+            } => Self {
+                canonical,
+                client: *ip,
+                target: Some(*server_ip),
+                server: *server_ip,
+                protocol: LogonProtocol::Ntlm,
+                outcome: if *success {
+                    LogonOutcome::Success
+                } else {
+                    LogonOutcome::Failure
+                },
+                authenticated: success.then_some(AccountEvidenceSource::Ntlm),
+                by_bare_name: false,
+            },
+            DaiObservationBody::AccountString {
+                client_ip,
+                server_ip,
+                source,
+                success,
+                ..
+            } => Self {
+                canonical,
+                client: *client_ip,
+                target: Some(*server_ip),
+                server: *server_ip,
+                protocol: LogonProtocol::of(*source),
+                outcome: match (source, success) {
+                    (DaiAccountSource::Ldap, Some(true)) => LogonOutcome::Success,
+                    (DaiAccountSource::Ldap, Some(false)) => LogonOutcome::Failure,
+                    _ => LogonOutcome::Unknown,
+                },
+                authenticated: None,
+                by_bare_name: true,
+            },
+            _ => return None,
+        };
+        Some(observation)
+    }
+}
+
+impl Env<'_> {
+    /// Applies the account effects of an O4, O5 or O6 at `site`.
+    ///
+    /// `indexed` is, for an O4 or O5, whether its evidence row of the same
+    /// slot, kind and identifier hash was there before this application
+    /// indexed it; `None` for an O6, whose evidence row this indexes only
+    /// when it matches an account.
+    ///
+    /// An observation whose evidence row was there only widens the times of
+    /// its logon row; otherwise it counts one logon on the account of its
+    /// canonical name, which an accepted O4 or a successful O5 creates
+    /// first, under the per-server daily cap, if there is none.
+    pub(super) fn apply_account(
+        &self,
+        addresses: &mut Addresses,
+        site: &str,
+        pending: &Pending<'_>,
+        indexed: Option<bool>,
+    ) -> Result<()> {
+        let row = pending.row;
+        let Some(observation) = AccountObservation::of(&row.body) else {
+            return Ok(());
+        };
+        let (first, last) = (row.first_seen, row.last_seen);
+        let canonical = &observation.canonical;
+        let mut account = self
+            .dai
+            .account_named(self.txn, self.customer, &canonical.name)?;
+        if account.is_none() && observation.by_bare_name && canonical.is_bare() {
+            let ids = self
+                .dai
+                .accounts_with_bare_name(self.txn, self.customer, &canonical.bare)?;
+            if let [only] = ids.as_slice() {
+                account = Some(*only);
+            }
+        }
+        let existed = if let Some(existed) = indexed {
+            existed
+        } else {
+            if account.is_none() {
+                return Ok(());
+            }
+            let ip = observation.client;
+            let address = self.address(addresses, site, ip)?;
+            self.index_evidence(address, site, ip, pending, false)?
+                .is_some()
+        };
+        if existed {
+            if let Some(account) = account {
+                let key = self.logon_key(addresses, site, &observation, account, (first, last))?;
+                self.dai
+                    .put_logon(self.txn, self.customer, &key, None, first, last)?;
+            }
+            return Ok(());
+        }
+        let account = if let Some(account) = account {
+            self.dai.widen_account(
+                self.txn,
+                self.customer,
+                account,
+                &canonical.form,
+                first,
+                last,
+            )?;
+            account
+        } else {
+            if observation.authenticated.is_none() || !self.take_creation(observation.server)? {
+                return Ok(());
+            }
+            self.dai
+                .create_account(self.txn, self.customer, canonical, first, last)?
+        };
+        let key = self.logon_key(addresses, site, &observation, account, (first, last))?;
+        self.dai.put_logon(
+            self.txn,
+            self.customer,
+            &key,
+            Some(observation.outcome),
+            first,
+            last,
+        )?;
+        if let Some(source) = observation.authenticated
+            && !canonical.is_machine()
+        {
+            self.dai.put_account_evidence(
+                self.txn,
+                self.customer,
+                (site, observation.client),
+                last,
+                account,
+                source,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Takes one account creation of the responding server `server` under
+    /// the per-server daily cap, which does not apply, and counts nothing,
+    /// from the customer's first enable time until 7 days after it.
+    fn take_creation(&self, server: IpAddr) -> Result<bool> {
+        if let Some(enabled) = self.settings.first_enabled_time
+            && self.now >= enabled
+            && self.now < enabled.saturating_add(ACCOUNT_CAP_GRACE)
+        {
+            return Ok(true);
+        }
+        self.dai
+            .take_account_creation(self.txn, self.customer, server, date_of(self.now)?)
+    }
+
+    /// Returns the key of the logon row of `account` that `observation`,
+    /// seen from `first` to `last`, counts on: the date of `first`, the
+    /// subjects of its client and target addresses at `site`, and its
+    /// protocol.
+    fn logon_key(
+        &self,
+        addresses: &mut Addresses,
+        site: &str,
+        observation: &AccountObservation,
+        account: Uuid,
+        (first, last): (i64, i64),
+    ) -> Result<LogonKey> {
+        let source = self.subject(addresses, site, observation.client, first, last)?;
+        let target = match observation.target {
+            Some(ip) => self.subject(addresses, site, ip, first, last)?,
+            None => String::new(),
+        };
+        Ok(LogonKey {
+            account,
+            date: date_of(first)?,
+            source,
+            target,
+            protocol: observation.protocol.number(),
+        })
+    }
+
+    /// Returns the subject id of (`site`, `ip`) for an observation seen from
+    /// `first` to `last`: `dev:<device id>` of the device of the binding
+    /// covering it, else the IP subject id resolve gives.
+    fn subject(
+        &self,
+        addresses: &mut Addresses,
+        site: &str,
+        ip: IpAddr,
+        first: i64,
+        last: i64,
+    ) -> Result<String> {
+        let address = self.address(addresses, site, ip)?;
+        if let Some(device) = covering_device(address, first, last) {
+            return Ok(format!("dev:{device}"));
+        }
+        let scoped = self.multi_site
+            && self.settings.device_account_identification
+            && self.internal.iter().any(|group| group.contains(ip));
+        Ok(site_ip_subject(scoped, site, ip))
+    }
+}

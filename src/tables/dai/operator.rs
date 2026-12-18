@@ -749,6 +749,15 @@ impl Dai<'_> {
             edit.delete();
         }
 
+        // The accounts of the absorbed devices' machine accounts.
+        for row in &rows {
+            for id in &row.identifiers {
+                if id.kind == IdentifierKind::MachineAccount {
+                    self.set_machine_account_device(txn, customer, &id.value, survivor)?;
+                }
+            }
+        }
+
         let prefix = customer_key(customer);
         // The identifiers and the ownership history.
         for (key, value) in Self::scan(&self.identifiers, txn, &prefix)? {
@@ -982,6 +991,9 @@ impl Dai<'_> {
                 && row.rename(&from, new)
             {
                 self.put_identifier(txn, customer, id, &row)?;
+            }
+            if id.kind == IdentifierKind::MachineAccount {
+                self.set_machine_account_device(txn, customer, &id.value, new)?;
             }
         }
 

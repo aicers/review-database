@@ -115,6 +115,12 @@ pub(crate) enum DaiCounterKind {
     RelaySiteUnknown,
     /// Slots skipped by the catch-up limit.
     SkippedByCatchup,
+    /// Account creations refused by the per-server daily cap, per
+    /// responding server.
+    AccountCapExceeded,
+    /// Accounts created under the per-server daily cap, per responding
+    /// server; kept only for the day it counts.
+    AccountsCreated,
 }
 
 impl DaiCounterKind {
@@ -125,7 +131,15 @@ impl DaiCounterKind {
             Self::NotApplied => 2,
             Self::RelaySiteUnknown => 3,
             Self::SkippedByCatchup => 4,
+            Self::AccountCapExceeded => 5,
+            Self::AccountsCreated => 6,
         }
+    }
+
+    /// Returns whether the keys of the counter kind of `number` hold a
+    /// server IP after the date.
+    pub(super) fn is_per_server(number: u8) -> bool {
+        number == Self::AccountCapExceeded.number() || number == Self::AccountsCreated.number()
     }
 }
 
@@ -250,14 +264,41 @@ pub(super) fn counter_key(customer_id: u32, counter: u8, date: i32) -> Vec<u8> {
         .finish()
 }
 
+/// Returns the key of a `dai counters` row of a per-server counter kind.
+pub(super) fn server_counter_key(
+    customer_id: u32,
+    counter: DaiCounterKind,
+    date: i32,
+    server: IpAddr,
+) -> Vec<u8> {
+    KeyWriter::default()
+        .u32(customer_id)
+        .byte(counter.number())
+        .date(date)
+        .ip(server)
+        .finish()
+}
+
 /// Decodes the key of a `dai counters` row.
 pub(super) fn decode_counter_key(key: &[u8]) -> Result<(u32, u8, i32)> {
+    let (customer_id, counter, date, _) = decode_server_counter_key(key)?;
+    Ok((customer_id, counter, date))
+}
+
+/// Decodes the key of a `dai counters` row, with its server IP if its
+/// counter kind is a per-server one.
+pub(super) fn decode_server_counter_key(key: &[u8]) -> Result<(u32, u8, i32, Option<IpAddr>)> {
     let mut reader = KeyReader::new(key);
     let customer_id = reader.u32()?;
     let counter = reader.byte()?;
     let date = reader.date()?;
+    let server = if DaiCounterKind::is_per_server(counter) {
+        Some(reader.ip()?)
+    } else {
+        None
+    };
     reader.finish()?;
-    Ok((customer_id, counter, date))
+    Ok((customer_id, counter, date, server))
 }
 
 fn observation_key(

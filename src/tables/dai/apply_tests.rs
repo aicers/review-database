@@ -49,7 +49,7 @@ const SERVER: &str = "10.0.0.254";
 /// The confirmed Kerberos realm of [`CUSTOMER`].
 const REALM: &str = "CORP.EXAMPLE";
 /// The DAI device column families.
-const DEVICE_FAMILIES: [&str; 16] = [
+const DEVICE_FAMILIES: [&str; 21] = [
     super::super::DAI_RESOLVER_POINTS,
     super::super::DAI_DEVICES,
     super::super::DAI_DEVICE_IDENTIFIERS,
@@ -66,6 +66,11 @@ const DEVICE_FAMILIES: [&str; 16] = [
     super::super::DAI_DEVICE_ATTRIBUTES,
     super::super::DAI_DEVICE_CLASSIFICATION,
     super::super::DAI_DEVICE_CHANGES,
+    super::super::DAI_ACCOUNTS,
+    super::super::DAI_ACCOUNT_NAMES,
+    super::super::DAI_ACCOUNT_BARE_NAMES,
+    super::super::DAI_ACCOUNT_EVIDENCE,
+    super::super::DAI_LOGONS,
 ];
 
 /// Returns the time `secs` seconds after [`NOON`].
@@ -2185,6 +2190,11 @@ fn customer_deletion_removes_the_device_rows_of_the_customer_only() {
     f.applied(D, &Lease::ack(t(10), "10.0.0.1", 1));
     f.observed(D, &service, t(30), t(30));
     f.observed(D, &ssh, t(35), t(35));
+    // An accepted O4 of a user account: an account with its name index
+    // entries, a logon and account evidence.
+    let user = krb("10.0.0.1", REALM, "alice", 11, 0);
+    f.observed(A, &user, t(36), t(36));
+    f.observed(D, &user, t(37), t(37));
     for sensor in [A, D] {
         for body in kind_tests::observed_bodies("10.0.0.1")
             .into_iter()
@@ -2499,6 +2509,7 @@ fn customer_deletion_deletes_an_address_over_several_transactions() {
     assert_eq!(snapshot, again);
 }
 
+mod account_tests;
 mod classify_tests;
 mod kind_tests;
 mod operator_tests;
