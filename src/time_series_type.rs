@@ -52,7 +52,7 @@ const SERVER_DAILY_HTTP_EPS: f64 = 313.0;
 /// distance of 3 occurs and the engine counts only distances strictly below
 /// `eps`.
 const HOST_DAILY_TLS_EPS: f64 = 3.01;
-/// `eps` of `server_daily_tls`, on which `WindowOutlier` runs: the first
+/// `eps` of `server_daily_tls`, on which `WindowOutlier` first ran: the first
 /// value that also leaves no outlier window on any detection day (51.06),
 /// rounded up.
 const SERVER_DAILY_TLS_EPS: f64 = 52.0;
@@ -67,8 +67,8 @@ const SERVER_DAILY_TLS_EPS: f64 = 52.0;
 pub struct TimeSeriesType {
     /// The snake-case identifier, never changed.
     pub id: &'static str,
-    /// The version, raised by 1 whenever the fixed values or the allowed
-    /// detection models change.
+    /// The version, raised by 1 whenever the fixed values change. A change
+    /// to only the allowed detection models does not raise it.
     pub version: u32,
     /// The position in the catalog.
     pub order: u32,
@@ -180,6 +180,34 @@ const CATALOG: &[TimeSeriesType] = &[
 /// The length of one slot of every type, in seconds, as the training
 /// definition's `slot_size` writes it.
 const SLOT_SECONDS: i64 = 300;
+
+/// The detection models of a type the Unsupervised Engine trains on that
+/// leaves out `TimeSeriesFirstSeen`: the Unsupervised Engine's time-series
+/// models and `TimeOfWeekDeviation`.
+const TRAINED_MODELS: &[DetectionModel] = &[
+    DetectionModel::WindowOutlier,
+    DetectionModel::WindowClusterNovelty,
+    DetectionModel::WindowClusterShift,
+    DetectionModel::TimeOfWeekDeviation,
+];
+
+/// The detection models of a type the Unsupervised Engine trains on that
+/// also allows `TimeSeriesFirstSeen`: [`TRAINED_MODELS`] and
+/// `TimeSeriesFirstSeen`.
+const TRAINED_FIRST_SEEN_MODELS: &[DetectionModel] = &[
+    DetectionModel::WindowOutlier,
+    DetectionModel::WindowClusterNovelty,
+    DetectionModel::WindowClusterShift,
+    DetectionModel::TimeOfWeekDeviation,
+    DetectionModel::TimeSeriesFirstSeen,
+];
+
+/// The detection models of a type the Unsupervised Engine does not train
+/// on, which only the Semi-supervised Engine's models use.
+const UNTRAINED_MODELS: &[DetectionModel] = &[
+    DetectionModel::TimeOfWeekDeviation,
+    DetectionModel::TimeSeriesFirstSeen,
+];
 
 /// The values every type shares. Each type sets the others; the ones given
 /// here for them are only placeholders.
@@ -321,6 +349,7 @@ const HOST_DAILY_ACTIVITY_SOURCE: TimeSeriesType = TimeSeriesType {
     threat_role: ThreatRole::Actor,
     fixed: &trained_fixed("conn", "source", "actor", HOST_DAILY_ACTIVITY_SOURCE_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
+    detection_models: TRAINED_MODELS,
     description_en: "Host daily activity (source). Counts the Conn events of each source IP, \
         per 5-minute slot of a day.",
     description_ko: "호스트 하루 행동(출발지). 출발지 IP마다 Conn 이벤트 수를 하루의 5분 \
@@ -343,6 +372,7 @@ const HOST_DAILY_ACTIVITY_DESTINATION: TimeSeriesType = TimeSeriesType {
         HOST_DAILY_ACTIVITY_DESTINATION_EPS,
     ),
     operator_values: TRAINED_OPERATOR_VALUES,
+    detection_models: TRAINED_FIRST_SEEN_MODELS,
     description_en: "Host daily activity (destination). Counts the Conn events of each \
         destination IP, per 5-minute slot of a day.",
     description_ko: "호스트 하루 행동(목적지). 목적지 IP마다 Conn 이벤트 수를 하루의 5분 \
@@ -360,6 +390,7 @@ const HOST_DAILY_SENT_BYTES: TimeSeriesType = TimeSeriesType {
     threat_role: ThreatRole::Actor,
     fixed: &trained_fixed("conn", "source", "actor", HOST_DAILY_SENT_BYTES_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
+    detection_models: TRAINED_MODELS,
     description_en: "Host daily bytes sent. Sums the bytes each source IP sent in its Conn \
         events, per 5-minute slot of a day.",
     description_ko: "호스트 하루 송신량. 출발지 IP마다 Conn 이벤트에서 보낸 바이트를 하루의 \
@@ -384,6 +415,7 @@ const SERVER_DAILY_RESPONSE_BYTES: TimeSeriesType = TimeSeriesType {
         SERVER_DAILY_RESPONSE_BYTES_EPS,
     ),
     operator_values: TRAINED_OPERATOR_VALUES,
+    detection_models: TRAINED_MODELS,
     description_en: "Server daily response bytes. Sums the bytes each destination IP sent \
         back in its Conn events, per 5-minute slot of a day.",
     description_ko: "서버 하루 응답량. 목적지 IP마다 Conn 이벤트에서 응답으로 보낸 바이트를 \
@@ -401,6 +433,7 @@ const HOST_DAILY_DNS: TimeSeriesType = TimeSeriesType {
     threat_role: ThreatRole::Actor,
     fixed: &trained_fixed("dns", "source", "actor", HOST_DAILY_DNS_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
+    detection_models: TRAINED_MODELS,
     description_en: "Host daily DNS. Counts the DNS events of each source IP, per 5-minute \
         slot of a day.",
     description_ko: "호스트 하루 DNS. 출발지 IP마다 DNS 이벤트 수를 하루의 5분 슬롯별로 센다.",
@@ -417,6 +450,7 @@ const SERVER_DAILY_RDP: TimeSeriesType = TimeSeriesType {
     threat_role: ThreatRole::Target,
     fixed: &trained_fixed("rdp", "destination", "target", SERVER_DAILY_RDP_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
+    detection_models: TRAINED_FIRST_SEEN_MODELS,
     description_en: "Server daily RDP. Counts the RDP events of each destination IP, per \
         5-minute slot of a day.",
     description_ko: "서버 하루 RDP. 목적지 IP마다 RDP 이벤트 수를 하루의 5분 슬롯별로 센다.",
@@ -431,6 +465,7 @@ const HOST_DAILY_RDP: TimeSeriesType = TimeSeriesType {
     group_by: EndpointRole::Source,
     counterpart_scope: CounterpartScope::Any,
     threat_role: ThreatRole::Actor,
+    detection_models: UNTRAINED_MODELS,
     description_en: "Host daily RDP. Counts the RDP events of each source IP, per 5-minute \
         slot of a day.",
     description_ko: "호스트 하루 RDP. 출발지 IP마다 RDP 이벤트 수를 하루의 5분 슬롯별로 센다.",
@@ -447,6 +482,7 @@ const SERVER_DAILY_HTTP: TimeSeriesType = TimeSeriesType {
     threat_role: ThreatRole::Target,
     fixed: &trained_fixed("http", "destination", "target", SERVER_DAILY_HTTP_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
+    detection_models: TRAINED_MODELS,
     description_en: "Server daily HTTP. Counts the HTTP events of each destination IP, per \
         5-minute slot of a day.",
     description_ko: "서버 하루 HTTP. 목적지 IP마다 HTTP 이벤트 수를 하루의 5분 슬롯별로 센다.",
@@ -463,6 +499,7 @@ const HOST_DAILY_TLS: TimeSeriesType = TimeSeriesType {
     threat_role: ThreatRole::Actor,
     fixed: &trained_fixed("tls", "source", "actor", HOST_DAILY_TLS_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
+    detection_models: TRAINED_MODELS,
     description_en: "Host daily TLS. Counts the TLS events of each source IP, per 5-minute \
         slot of a day.",
     description_ko: "호스트 하루 TLS. 출발지 IP마다 TLS 이벤트 수를 하루의 5분 슬롯별로 센다.",
@@ -479,7 +516,7 @@ const SERVER_DAILY_TLS: TimeSeriesType = TimeSeriesType {
     threat_role: ThreatRole::Target,
     fixed: &trained_fixed("tls", "destination", "target", SERVER_DAILY_TLS_EPS),
     operator_values: TRAINED_OPERATOR_VALUES,
-    detection_models: &[DetectionModel::WindowOutlier],
+    detection_models: TRAINED_FIRST_SEEN_MODELS,
     description_en: "Server daily TLS. Counts the TLS events of each destination IP, per \
         5-minute slot of a day.",
     description_ko: "서버 하루 TLS. 목적지 IP마다 TLS 이벤트 수를 하루의 5분 슬롯별로 센다.",
@@ -494,6 +531,7 @@ const HOST_DAILY_EXTERNAL_INBOUND: TimeSeriesType = TimeSeriesType {
     group_by: EndpointRole::Destination,
     counterpart_scope: CounterpartScope::External,
     threat_role: ThreatRole::Target,
+    detection_models: UNTRAINED_MODELS,
     description_en: "Host daily external inbound. Counts the Conn events from an external \
         source to each destination IP, per 5-minute slot of a day.",
     description_ko: "호스트 하루 외부 수신. 목적지 IP마다 외부 출발지에서 온 Conn 이벤트 수를 \
@@ -509,6 +547,7 @@ const SERVER_DAILY_EXTERNAL_RDP: TimeSeriesType = TimeSeriesType {
     group_by: EndpointRole::Destination,
     counterpart_scope: CounterpartScope::External,
     threat_role: ThreatRole::Target,
+    detection_models: UNTRAINED_MODELS,
     description_en: "Server daily external RDP. Counts the RDP events from an external source \
         to each destination IP, per 5-minute slot of a day.",
     description_ko: "서버 하루 외부 RDP. 목적지 IP마다 외부 출발지에서 온 RDP 이벤트 수를 \
@@ -544,9 +583,28 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn the_catalog_holds_the_twelve_ip_types_in_order() {
         use CounterpartScope::{Any, External};
+        use DetectionModel::{
+            TimeOfWeekDeviation, TimeSeriesFirstSeen, WindowClusterNovelty, WindowClusterShift,
+            WindowOutlier,
+        };
         use EndpointRole::{Destination, Source};
         use RawEventKind::{Conn, Dns, Http, Rdp, Tls};
         use ThreatRole::{Actor, Target};
+
+        const TRAINED: &[DetectionModel] = &[
+            WindowOutlier,
+            WindowClusterNovelty,
+            WindowClusterShift,
+            TimeOfWeekDeviation,
+        ];
+        const TRAINED_FIRST_SEEN: &[DetectionModel] = &[
+            WindowOutlier,
+            WindowClusterNovelty,
+            WindowClusterShift,
+            TimeOfWeekDeviation,
+            TimeSeriesFirstSeen,
+        ];
+        const HOG_ONLY: &[DetectionModel] = &[TimeOfWeekDeviation, TimeSeriesFirstSeen];
 
         let expected: [Row; 12] = [
             (
@@ -557,7 +615,7 @@ mod tests {
                 Any,
                 Actor,
                 Some("none"),
-                &[],
+                TRAINED,
             ),
             (
                 "host_daily_activity_destination",
@@ -567,7 +625,7 @@ mod tests {
                 Any,
                 Target,
                 Some("none"),
-                &[],
+                TRAINED_FIRST_SEEN,
             ),
             (
                 "host_daily_sent_bytes",
@@ -577,7 +635,7 @@ mod tests {
                 Any,
                 Actor,
                 Some("none"),
-                &[],
+                TRAINED,
             ),
             (
                 "server_daily_response_bytes",
@@ -587,7 +645,7 @@ mod tests {
                 Any,
                 Actor,
                 Some("none"),
-                &[],
+                TRAINED,
             ),
             (
                 "host_daily_dns",
@@ -597,7 +655,7 @@ mod tests {
                 Any,
                 Actor,
                 Some("none"),
-                &[],
+                TRAINED,
             ),
             (
                 "server_daily_rdp",
@@ -607,7 +665,7 @@ mod tests {
                 Any,
                 Target,
                 Some("none"),
-                &[],
+                TRAINED_FIRST_SEEN,
             ),
             (
                 "host_daily_rdp",
@@ -617,7 +675,7 @@ mod tests {
                 Any,
                 Actor,
                 None,
-                &[],
+                HOG_ONLY,
             ),
             (
                 "server_daily_http",
@@ -627,7 +685,7 @@ mod tests {
                 Any,
                 Target,
                 Some("none"),
-                &[],
+                TRAINED,
             ),
             (
                 "host_daily_tls",
@@ -637,7 +695,7 @@ mod tests {
                 Any,
                 Actor,
                 Some("none"),
-                &[],
+                TRAINED,
             ),
             (
                 "server_daily_tls",
@@ -647,7 +705,7 @@ mod tests {
                 Any,
                 Target,
                 Some("none"),
-                &[DetectionModel::WindowOutlier],
+                TRAINED_FIRST_SEEN,
             ),
             (
                 "host_daily_external_inbound",
@@ -657,7 +715,7 @@ mod tests {
                 External,
                 Target,
                 None,
-                &[],
+                HOG_ONLY,
             ),
             (
                 "server_daily_external_rdp",
@@ -667,7 +725,7 @@ mod tests {
                 External,
                 Target,
                 None,
-                &[],
+                HOG_ONLY,
             ),
         ];
 

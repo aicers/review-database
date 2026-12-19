@@ -5,7 +5,8 @@ use std::{borrow::Cow, net::IpAddr};
 
 use anyhow::{Context, Result, bail};
 use review_protocol::types::{
-    Detail, DetectionEvent, EndpointRole, PrimarySubject, RawEventBody, RelatedIp, Target,
+    Detail, DetectionEvent, EndpointRole, PrimarySubject, RawEventBody, RelatedIp, SlotDeviation,
+    Target,
 };
 use serde::{Deserialize, Serialize};
 
@@ -330,6 +331,21 @@ fn is_negative_zero_f32(value: f32) -> bool {
     value.to_bits() == NEGATIVE_ZERO_BITS_F32
 }
 
+/// Returns whether a value of a slot in `slots` is a negative zero.
+fn slot_deviations_have_negative_zero(slots: &[SlotDeviation]) -> bool {
+    slots
+        .iter()
+        .any(|slot| is_negative_zero(slot.value) || is_negative_zero(slot.centroid_value))
+}
+
+/// Replaces every negative zero among the values of `slots` by a positive one.
+fn positive_zero_slot_deviations(slots: &mut [SlotDeviation]) {
+    for slot in slots {
+        slot.value = positive_zero(slot.value);
+        slot.centroid_value = positive_zero(slot.centroid_value);
+    }
+}
+
 /// Returns `event` with every negative zero replaced by a positive one.
 ///
 /// `-0.0` and `0.0` are equal values with different bytes; replacing one by
@@ -347,10 +363,35 @@ fn without_negative_zeros(event: &DetectionEvent) -> Cow<'_, DetectionEvent> {
         }
         Detail::WindowOutlier(detail) => {
             is_negative_zero(detail.distance)
-                || detail.top_slots.iter().any(|slot| {
-                    is_negative_zero(slot.value) || is_negative_zero(slot.centroid_value)
+                || slot_deviations_have_negative_zero(&detail.top_slots)
+        }
+        Detail::WindowClusterNovelty(detail) => {
+            is_negative_zero(detail.distance)
+                || is_negative_zero(detail.eps)
+                || slot_deviations_have_negative_zero(&detail.top_slots)
+        }
+        Detail::WindowClusterShift(detail) => {
+            is_negative_zero(detail.distance)
+                || slot_deviations_have_negative_zero(&detail.top_slots)
+        }
+        Detail::TimeOfWeekDeviation(detail) => {
+            is_negative_zero(detail.value)
+                || is_negative_zero(detail.usual_max)
+                || is_negative_zero(detail.usual_mean)
+                || is_negative_zero(detail.usual_std_dev)
+                || detail.slots.iter().any(|slot| {
+                    is_negative_zero(slot.value)
+                        || is_negative_zero(slot.usual_max)
+                        || is_negative_zero(slot.score)
+                })
+                || detail.day_total.as_ref().is_some_and(|total| {
+                    is_negative_zero(total.value)
+                        || is_negative_zero(total.usual_max)
+                        || is_negative_zero(total.usual_mean)
+                        || total.score.is_some_and(is_negative_zero)
                 })
         }
+        Detail::TimeSeriesFirstSeen(detail) => is_negative_zero(detail.value),
         _ => false,
     };
     if !is_negative_zero(event.score) && !detail_has_negative_zero {
@@ -370,10 +411,36 @@ fn without_negative_zeros(event: &DetectionEvent) -> Cow<'_, DetectionEvent> {
         }
         Detail::WindowOutlier(detail) => {
             detail.distance = positive_zero(detail.distance);
-            for slot in &mut detail.top_slots {
+            positive_zero_slot_deviations(&mut detail.top_slots);
+        }
+        Detail::WindowClusterNovelty(detail) => {
+            detail.distance = positive_zero(detail.distance);
+            detail.eps = positive_zero(detail.eps);
+            positive_zero_slot_deviations(&mut detail.top_slots);
+        }
+        Detail::WindowClusterShift(detail) => {
+            detail.distance = positive_zero(detail.distance);
+            positive_zero_slot_deviations(&mut detail.top_slots);
+        }
+        Detail::TimeOfWeekDeviation(detail) => {
+            detail.value = positive_zero(detail.value);
+            detail.usual_max = positive_zero(detail.usual_max);
+            detail.usual_mean = positive_zero(detail.usual_mean);
+            detail.usual_std_dev = positive_zero(detail.usual_std_dev);
+            for slot in &mut detail.slots {
                 slot.value = positive_zero(slot.value);
-                slot.centroid_value = positive_zero(slot.centroid_value);
+                slot.usual_max = positive_zero(slot.usual_max);
+                slot.score = positive_zero(slot.score);
             }
+            if let Some(total) = &mut detail.day_total {
+                total.value = positive_zero(total.value);
+                total.usual_max = positive_zero(total.usual_max);
+                total.usual_mean = positive_zero(total.usual_mean);
+                total.score = total.score.map(positive_zero);
+            }
+        }
+        Detail::TimeSeriesFirstSeen(detail) => {
+            detail.value = positive_zero(detail.value);
         }
         _ => {}
     }

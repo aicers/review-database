@@ -1048,7 +1048,7 @@ mod tests {
     /// version.
     const OLD_TLS: &str = "old-tls";
     /// A model of `host_daily_rdp`, a time-series type that allows no
-    /// detection model.
+    /// Unsupervised Engine model.
     const RDP: &str = "rdp";
     /// A model of the `process_command_line_windows` type at its current
     /// version.
@@ -1065,6 +1065,10 @@ mod tests {
     const USER_AGENT: &str = "user-agent";
     /// A model of the `http_url_profile` type at its current version.
     const URL_PROFILE: &str = "url-profile";
+
+    /// The prefix of a model named after the time-series type it is of, at
+    /// version 1: `series:<type id>`.
+    const SERIES_PREFIX: &str = "series:";
 
     fn types(name: &str) -> Option<ClusteringModelTypeRef> {
         let catalog = |id: &str, version| ClusteringModelTypeRef::Catalog {
@@ -1086,7 +1090,7 @@ mod tests {
             DNS_QUERY => Some(catalog("dns_query", 1)),
             USER_AGENT => Some(catalog("http_user_agent", 1)),
             URL_PROFILE => Some(catalog("http_url_profile", 1)),
-            _ => None,
+            _ => name.strip_prefix(SERIES_PREFIX).map(|id| catalog(id, 1)),
         }
     }
 
@@ -1910,30 +1914,46 @@ mod tests {
     const WINDOW_OUTLIER: &str = "[detectors.detection_models.window_outlier]\nenabled = \
                                  true\npcap_sessions = 100\n";
 
+    /// The sections completion adds to a detector of a time-series type the
+    /// Unsupervised Engine trains on: `window_outlier`,
+    /// `window_cluster_novelty` and `window_cluster_shift`, in model number
+    /// order.
+    const TIME_SERIES_SECTIONS: &str = "[detectors.detection_models.window_outlier]\n\
+                                        enabled = true\npcap_sessions = 100\n\n\
+                                        [detectors.detection_models.window_cluster_novelty]\n\
+                                        enabled = true\npcap_sessions = 100\n\n\
+                                        [detectors.detection_models.window_cluster_shift]\n\
+                                        enabled = true\npcap_sessions = 100\n";
+
     #[test]
     fn window_outlier_fills_pcap_sessions_in_each_section_form() {
         let head = format!("{}source_sensors = {{}}\n", detector(TLS));
         for (section, completed) in [
             (
                 "\n[detectors.detection_models.window_outlier]\nenabled = true\n",
-                format!("\n{WINDOW_OUTLIER}"),
+                format!("\n{TIME_SERIES_SECTIONS}"),
             ),
             (
                 "detection_models.window_outlier.enabled = true\n",
                 "detection_models.window_outlier.enabled = true\n\
-                 detection_models.window_outlier.pcap_sessions = 100\n"
+                 detection_models.window_outlier.pcap_sessions = 100\n\
+                 detection_models.window_cluster_novelty.enabled = true\n\
+                 detection_models.window_cluster_novelty.pcap_sessions = 100\n\
+                 detection_models.window_cluster_shift.enabled = true\n\
+                 detection_models.window_cluster_shift.pcap_sessions = 100\n"
                     .to_owned(),
             ),
             (
                 "detection_models = { window_outlier = { enabled = true } }\n",
                 "detection_models = { window_outlier = { enabled = true, pcap_sessions = \
-                 100 } }\n"
+                 100 }, window_cluster_novelty = { enabled = true, pcap_sessions = 100 }, \
+                 window_cluster_shift = { enabled = true, pcap_sessions = 100 } }\n"
                     .to_owned(),
             ),
         ] {
             both(&format!("{head}{section}"), &format!("{head}{completed}"));
         }
-        both(&head, &format!("{head}\n{WINDOW_OUTLIER}"));
+        both(&head, &format!("{head}\n{TIME_SERIES_SECTIONS}"));
     }
 
     #[test]
@@ -1942,7 +1962,11 @@ mod tests {
             let document = format!(
                 "{}source_sensors = {{}}\n\n{}",
                 detector(TLS),
-                WINDOW_OUTLIER.replace("pcap_sessions = 100", &format!("pcap_sessions = {value}"))
+                TIME_SERIES_SECTIONS.replacen(
+                    "pcap_sessions = 100",
+                    &format!("pcap_sessions = {value}"),
+                    1
+                )
             );
             both(&document, &document);
         }
@@ -2027,7 +2051,7 @@ mod tests {
     #[test]
     fn time_series_detector_gets_its_models_and_source_sensors() {
         let expected = format!(
-            "{}source_sensors = {{ \"42\" = [\"s1\", \"s2\"], \"43\" = [\"s3\"] }}\n\n{WINDOW_OUTLIER}",
+            "{}source_sensors = {{ \"42\" = [\"s1\", \"s2\"], \"43\" = [\"s3\"] }}\n\n{TIME_SERIES_SECTIONS}",
             sourced(TLS, r#"["42", "43"]"#)
         );
         both(&sourced(TLS, r#"["42", "43"]"#), &expected);
@@ -2048,6 +2072,76 @@ mod tests {
                 sourced(RDP, r#"["43"]"#)
             ),
         );
+    }
+
+    /// A detector of each catalog time-series type gets the sections of the
+    /// type's Unsupervised Engine models: the three window models for a type
+    /// the engine trains on, none for a type only the Semi-supervised Engine
+    /// uses. The Semi-supervised Engine's time-series models are refused, and
+    /// removed in recompletion, whatever the type allows.
+    #[test]
+    fn each_time_series_type_gets_its_unsupervised_engine_models() {
+        let trained = [
+            "host_daily_activity_source",
+            "host_daily_activity_destination",
+            "host_daily_sent_bytes",
+            "server_daily_response_bytes",
+            "host_daily_dns",
+            "server_daily_rdp",
+            "server_daily_http",
+            "host_daily_tls",
+            "server_daily_tls",
+        ];
+        let hog_only = [
+            "host_daily_rdp",
+            "host_daily_external_inbound",
+            "server_daily_external_rdp",
+        ];
+        assert_eq!(
+            crate::time_series_types().len(),
+            trained.len() + hog_only.len()
+        );
+        for id in trained.into_iter().chain(hog_only) {
+            let model = format!("{SERIES_PREFIX}{id}");
+            let head = format!("{}source_sensors = {{}}\n", detector(&model));
+            let expected = if trained.contains(&id) {
+                format!("{head}\n{TIME_SERIES_SECTIONS}")
+            } else {
+                head.clone()
+            };
+            both(&detector(&model), &expected);
+            assert_eq!(
+                trained.contains(&id),
+                crate::time_series_type::time_series_type(id)
+                    .is_some_and(crate::TimeSeriesType::trains),
+                "{id}"
+            );
+
+            for section in ["time_of_week_deviation", "time_series_first_seen"] {
+                let document = format!(
+                    "{head}\n[detectors.detection_models.{section}]\nenabled = true\n\
+                     pcap_sessions = 100\n"
+                );
+                assert_eq!(
+                    apply(&document),
+                    Err(at(
+                        0,
+                        DetectionModelsSectionError::ModelOfAnotherEngine {
+                            section: section.to_owned(),
+                            model_engine: LearningMethod::SemiSupervised,
+                            document_engine: LearningMethod::Unsupervised,
+                        },
+                        None
+                    )),
+                    "{id} {section}"
+                );
+                assert_eq!(
+                    recomplete(&document).as_deref(),
+                    Ok(expected.as_str()),
+                    "{id} {section}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2158,7 +2252,7 @@ mod tests {
             assert_eq!(
                 recomplete(&document).as_deref(),
                 Ok(format!(
-                    "{}source_sensors = {{ \"43\" = [\"s3\"] }}\n\n{WINDOW_OUTLIER}",
+                    "{}source_sensors = {{ \"43\" = [\"s3\"] }}\n\n{TIME_SERIES_SECTIONS}",
                     sourced(TLS, r#"["43"]"#)
                 )
                 .as_str())
@@ -2175,7 +2269,7 @@ mod tests {
             &sourced(TLS, sources),
             &format!(
                 "{}source_sensors = {{ \"42\" = [\"s1\", \"s2\"], \"042\" = [\"s1\", \"s2\"], \
-                 \"44\" = [] }}\n\n{WINDOW_OUTLIER}",
+                 \"44\" = [] }}\n\n{TIME_SERIES_SECTIONS}",
                 sourced(TLS, sources)
             ),
         );
@@ -2184,7 +2278,7 @@ mod tests {
             &sourced(TLS, r#"['42', "\u0034\u0033"]"#),
             &format!(
                 "{}source_sensors = {{ '42' = [\"s1\", \"s2\"], \"\\u0034\\u0033\" = [\"s3\"] \
-                 }}\n\n{WINDOW_OUTLIER}",
+                 }}\n\n{TIME_SERIES_SECTIONS}",
                 sourced(TLS, r#"['42', "\u0034\u0033"]"#)
             ),
         );
@@ -2194,7 +2288,7 @@ mod tests {
             &sourced(TLS, r#"["""42""", '''43''']"#),
             &format!(
                 "{}source_sensors = {{ \"42\" = [\"s1\", \"s2\"], \"43\" = [\"s3\"] \
-                 }}\n\n{WINDOW_OUTLIER}",
+                 }}\n\n{TIME_SERIES_SECTIONS}",
                 sourced(TLS, r#"["""42""", '''43''']"#)
             ),
         );
@@ -2206,7 +2300,7 @@ mod tests {
             };
             both(
                 &document,
-                &format!("{document}source_sensors = {{}}\n\n{WINDOW_OUTLIER}"),
+                &format!("{document}source_sensors = {{}}\n\n{TIME_SERIES_SECTIONS}"),
             );
         }
     }
@@ -2216,18 +2310,18 @@ mod tests {
         let head = sourced(TLS, r#"["42", "43"]"#);
         let completed = format!(
             "{head}source_sensors = {{ \"42\" = [\"s1\", \"s2\"], \"43\" = [\"s3\"] }}\n\n\
-             {WINDOW_OUTLIER}"
+             {TIME_SERIES_SECTIONS}"
         );
         // Equal, whatever the key order and the formatting.
         for equal in [
             "source_sensors = {\"43\"=[\"s3\"],42=['s1',\"s2\",]}\n".to_owned(),
             "source_sensors.\"43\" = [\"s3\"]\nsource_sensors.42 = [\"s1\", \"s2\"]\n".to_owned(),
         ] {
-            let document = format!("{head}{equal}\n{WINDOW_OUTLIER}");
+            let document = format!("{head}{equal}\n{TIME_SERIES_SECTIONS}");
             both(&document, &document);
         }
         let document = format!(
-            "{head}\n{WINDOW_OUTLIER}\n[detectors.source_sensors]\n43 = [\"s3\"]\n42 = [\"s1\", \
+            "{head}\n{TIME_SERIES_SECTIONS}\n[detectors.source_sensors]\n43 = [\"s3\"]\n42 = [\"s1\", \
              \"s2\"]\n"
         );
         both(&document, &document);
@@ -2242,7 +2336,7 @@ mod tests {
             r#""none""#,
             "[]",
         ] {
-            let document = format!("{head}source_sensors = {differing}\n\n{WINDOW_OUTLIER}");
+            let document = format!("{head}source_sensors = {differing}\n\n{TIME_SERIES_SECTIONS}");
             both(&document, &completed);
         }
         // A header or dotted table that differs is removed, and the value is
@@ -2282,7 +2376,11 @@ mod tests {
             &format!(
                 "{}detection_models.window_outlier.enabled = false\n\
                  source_sensors = {{ \"43\" = [\"s3\"] }}\n\
-                 detection_models.window_outlier.pcap_sessions = 100\n\n\
+                 detection_models.window_outlier.pcap_sessions = 100\n\
+                 detection_models.window_cluster_novelty.enabled = true\n\
+                 detection_models.window_cluster_novelty.pcap_sessions = 100\n\
+                 detection_models.window_cluster_shift.enabled = true\n\
+                 detection_models.window_cluster_shift.pcap_sessions = 100\n\n\
                  [detectors.extra]\nx = 1\n",
                 sourced(TLS, r#"["43"]"#)
             ),
@@ -2297,9 +2395,9 @@ mod tests {
         both(
             &document,
             &format!(
-                "{}source_sensors = {{ \"43\" = [\"s3\"] }}\n\n{WINDOW_OUTLIER}[[detectors]]\nmodel = \
+                "{}source_sensors = {{ \"43\" = [\"s3\"] }}\n\n{TIME_SERIES_SECTIONS}[[detectors]]\nmodel = \
                  \"{TLS}\"\nsources = [\"42\"]\nsource_sensors = {{ \"42\" = [\"s1\", \"s2\"] \
-                 }}\n\n{WINDOW_OUTLIER}",
+                 }}\n\n{TIME_SERIES_SECTIONS}",
                 sourced(TLS, r#"["43"]"#)
             ),
         );

@@ -29,7 +29,7 @@ const DETECTION_MODELS: &str = "detection_models";
 const ENABLED: &str = "enabled";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 41] = [
+const ALL_MODELS: [DetectionModel; 45] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -71,6 +71,10 @@ const ALL_MODELS: [DetectionModel; 41] = [
     DetectionModel::ClusterInflowSurge,
     DetectionModel::EndpointVerdict,
     DetectionModel::CustomerFirstSeenBinary,
+    DetectionModel::WindowClusterNovelty,
+    DetectionModel::WindowClusterShift,
+    DetectionModel::TimeOfWeekDeviation,
+    DetectionModel::TimeSeriesFirstSeen,
 ];
 
 /// Every event category, in number order.
@@ -539,9 +543,11 @@ const LABEL_DB_MATCH_VALUES: &[OperatorValueSpec] = &[
     },
 ];
 
-/// The operator values of `WindowOutlier`. `pcap_sessions` caps the sessions
-/// requested as PCAP per detection event. Its default is a starting value
-/// until a measurement settles it.
+/// The operator values of `WindowOutlier`, and of every other model that
+/// runs on time-series types: `WindowClusterNovelty`, `WindowClusterShift`,
+/// `TimeOfWeekDeviation` and `TimeSeriesFirstSeen`. `pcap_sessions` caps the
+/// sessions requested as PCAP per detection event. Its default is a starting
+/// value until a measurement settles it.
 const WINDOW_OUTLIER_VALUES: &[OperatorValueSpec] = &[
     OperatorValueSpec {
         name: ENABLED,
@@ -610,6 +616,76 @@ static WINDOW_OUTLIER: LazyLock<DetectionModelProperties> =
         primary_subject: PrimarySubjectKind::Host(RoleSource::TimeSeriesType),
         score_meaning: "Euclidean distance from the window, after the type's input transform, \
                         to the nearest cluster centroid",
+        requires_device_account_identification: false,
+        operator_values: WINDOW_OUTLIER_VALUES,
+    });
+
+/// The raw event kinds of `WindowClusterNovelty`, from the clustering model
+/// type and time-series type catalogs.
+static WINDOW_CLUSTER_NOVELTY_KINDS: LazyLock<Vec<RawEventKind>> =
+    LazyLock::new(|| raw_event_kinds_of(DetectionModel::WindowClusterNovelty));
+
+/// The raw event kinds of `WindowClusterShift`, from the clustering model
+/// type and time-series type catalogs.
+static WINDOW_CLUSTER_SHIFT_KINDS: LazyLock<Vec<RawEventKind>> =
+    LazyLock::new(|| raw_event_kinds_of(DetectionModel::WindowClusterShift));
+
+/// The raw event kinds of `TimeOfWeekDeviation`, from the clustering model
+/// type and time-series type catalogs.
+static TIME_OF_WEEK_DEVIATION_KINDS: LazyLock<Vec<RawEventKind>> =
+    LazyLock::new(|| raw_event_kinds_of(DetectionModel::TimeOfWeekDeviation));
+
+/// The raw event kinds of `TimeSeriesFirstSeen`, from the clustering model
+/// type and time-series type catalogs.
+static TIME_SERIES_FIRST_SEEN_KINDS: LazyLock<Vec<RawEventKind>> =
+    LazyLock::new(|| raw_event_kinds_of(DetectionModel::TimeSeriesFirstSeen));
+
+static WINDOW_CLUSTER_NOVELTY: LazyLock<DetectionModelProperties> =
+    LazyLock::new(|| DetectionModelProperties {
+        family: DetectionFamily::ClusteringAnomaly,
+        categories: &[],
+        learning_method: LearningMethod::Unsupervised,
+        raw_event_kinds: WINDOW_CLUSTER_NOVELTY_KINDS.as_slice(),
+        primary_subject: PrimarySubjectKind::Cluster,
+        score_meaning: "Distance from the new cluster's centroid to the nearest pre-existing \
+                        cluster centroid, divided by the type's eps.",
+        requires_device_account_identification: false,
+        operator_values: WINDOW_OUTLIER_VALUES,
+    });
+
+static WINDOW_CLUSTER_SHIFT: LazyLock<DetectionModelProperties> =
+    LazyLock::new(|| DetectionModelProperties {
+        family: DetectionFamily::BaselineDeviation,
+        categories: &[],
+        learning_method: LearningMethod::Unsupervised,
+        raw_event_kinds: WINDOW_CLUSTER_SHIFT_KINDS.as_slice(),
+        primary_subject: PrimarySubjectKind::Host(RoleSource::TimeSeriesType),
+        score_meaning: "Distance from the window to the centroid of the host's usual cluster.",
+        requires_device_account_identification: false,
+        operator_values: WINDOW_OUTLIER_VALUES,
+    });
+
+static TIME_OF_WEEK_DEVIATION: LazyLock<DetectionModelProperties> =
+    LazyLock::new(|| DetectionModelProperties {
+        family: DetectionFamily::BaselineDeviation,
+        categories: &[],
+        learning_method: LearningMethod::SemiSupervised,
+        raw_event_kinds: TIME_OF_WEEK_DEVIATION_KINDS.as_slice(),
+        primary_subject: PrimarySubjectKind::Host(RoleSource::TimeSeriesType),
+        score_meaning: "\u{2212}log10 of the negative binomial tail probability of the value \
+                        under the host's usual values, at most 300.",
+        requires_device_account_identification: false,
+        operator_values: WINDOW_OUTLIER_VALUES,
+    });
+
+static TIME_SERIES_FIRST_SEEN: LazyLock<DetectionModelProperties> =
+    LazyLock::new(|| DetectionModelProperties {
+        family: DetectionFamily::BaselineDeviation,
+        categories: &[],
+        learning_method: LearningMethod::SemiSupervised,
+        raw_event_kinds: TIME_SERIES_FIRST_SEEN_KINDS.as_slice(),
+        primary_subject: PrimarySubjectKind::Host(RoleSource::TimeSeriesType),
+        score_meaning: "Days without activity before the window.",
         requires_device_account_identification: false,
         operator_values: WINDOW_OUTLIER_VALUES,
     });
@@ -949,6 +1025,10 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
         DetectionModel::SourceConcentratedOutlier => &SOURCE_CONCENTRATED_OUTLIER,
         DetectionModel::ClusterNovelty => &CLUSTER_NOVELTY,
         DetectionModel::ClusterInflowSurge => &CLUSTER_INFLOW_SURGE,
+        DetectionModel::WindowClusterNovelty => &WINDOW_CLUSTER_NOVELTY,
+        DetectionModel::WindowClusterShift => &WINDOW_CLUSTER_SHIFT,
+        DetectionModel::TimeOfWeekDeviation => &TIME_OF_WEEK_DEVIATION,
+        DetectionModel::TimeSeriesFirstSeen => &TIME_SERIES_FIRST_SEEN,
         // Agentic attack signatures share the ET row: every category, the
         // same five kinds and the rule's severity as score.
         DetectionModel::EtSignature | DetectionModel::AgenticAttackSignature => {
@@ -1213,6 +1293,10 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::ClusterInflowSurge => "cluster_inflow_surge",
         DetectionModel::EndpointVerdict => "endpoint_verdict",
         DetectionModel::CustomerFirstSeenBinary => "customer_first_seen_binary",
+        DetectionModel::WindowClusterNovelty => "window_cluster_novelty",
+        DetectionModel::WindowClusterShift => "window_cluster_shift",
+        DetectionModel::TimeOfWeekDeviation => "time_of_week_deviation",
+        DetectionModel::TimeSeriesFirstSeen => "time_series_first_seen",
     }
 }
 
@@ -3590,7 +3674,7 @@ rdp_brute_force.enabled = false
             family: DetectionFamily::ClusteringAnomaly,
             categories: &[],
             learning_method: LearningMethod::Unsupervised,
-            raw_event_kinds: &[R::Tls],
+            raw_event_kinds: &[R::Conn, R::Dns, R::Rdp, R::Http, R::Tls],
             primary_subject: PrimarySubjectKind::Host(RoleSource::TimeSeriesType),
             score_meaning: "Euclidean distance from the window, after the type's input \
                             transform, to the nearest cluster centroid",
@@ -3611,6 +3695,142 @@ rdp_brute_force.enabled = false
             ],
         };
         assert_eq!(properties(DetectionModel::WindowOutlier), &expected);
+    }
+
+    #[test]
+    fn time_series_model_rows() {
+        // Model, section name, family, learning method, raw event kinds,
+        // primary subject and score meaning.
+        type TimeSeriesRow = (
+            DetectionModel,
+            &'static str,
+            DetectionFamily,
+            LearningMethod,
+            &'static [R],
+            PrimarySubjectKind,
+            &'static str,
+        );
+        const ALL_KINDS: &[R] = &[R::Conn, R::Dns, R::Rdp, R::Http, R::Tls];
+        const HOST: PrimarySubjectKind = PrimarySubjectKind::Host(RoleSource::TimeSeriesType);
+        let rows: [TimeSeriesRow; 4] = [
+            (
+                DetectionModel::WindowClusterNovelty,
+                "window_cluster_novelty",
+                DetectionFamily::ClusteringAnomaly,
+                LearningMethod::Unsupervised,
+                ALL_KINDS,
+                PrimarySubjectKind::Cluster,
+                "Distance from the new cluster's centroid to the nearest pre-existing cluster \
+                 centroid, divided by the type's eps.",
+            ),
+            (
+                DetectionModel::WindowClusterShift,
+                "window_cluster_shift",
+                DetectionFamily::BaselineDeviation,
+                LearningMethod::Unsupervised,
+                ALL_KINDS,
+                HOST,
+                "Distance from the window to the centroid of the host's usual cluster.",
+            ),
+            (
+                DetectionModel::TimeOfWeekDeviation,
+                "time_of_week_deviation",
+                DetectionFamily::BaselineDeviation,
+                LearningMethod::SemiSupervised,
+                ALL_KINDS,
+                HOST,
+                "\u{2212}log10 of the negative binomial tail probability of the value under the \
+                 host's usual values, at most 300.",
+            ),
+            (
+                DetectionModel::TimeSeriesFirstSeen,
+                "time_series_first_seen",
+                DetectionFamily::BaselineDeviation,
+                LearningMethod::SemiSupervised,
+                &[R::Conn, R::Rdp, R::Tls],
+                HOST,
+                "Days without activity before the window.",
+            ),
+        ];
+        assert_eq!(
+            ALL_MODELS.get(41..),
+            Some(&rows.map(|(model, ..)| model)[..])
+        );
+        for (number, (model, section, family, learning_method, kinds, subject, meaning)) in
+            (41_u32..).zip(rows)
+        {
+            assert_eq!(u32::from(model), number, "{model:?}");
+            assert_eq!(section_name(model), section, "{model:?}");
+            let expected = DetectionModelProperties {
+                family,
+                categories: &[],
+                learning_method,
+                raw_event_kinds: kinds,
+                primary_subject: subject,
+                score_meaning: meaning,
+                requires_device_account_identification: false,
+                operator_values: &[
+                    OperatorValueSpec {
+                        name: "enabled",
+                        kind: OperatorValueKind::Bool { default: true },
+                    },
+                    OperatorValueSpec {
+                        name: "pcap_sessions",
+                        kind: OperatorValueKind::Integer {
+                            min: 1,
+                            max: 1000,
+                            default: 100,
+                        },
+                    },
+                ],
+            };
+            assert_eq!(properties(model), &expected, "{model:?}");
+            assert_eq!(
+                properties(model).operator_values,
+                properties(DetectionModel::WindowOutlier).operator_values,
+                "{model:?}"
+            );
+        }
+    }
+
+    /// A Semi-supervised Engine document completed from empty gets the
+    /// sections of the Semi-supervised Engine's time-series models last, in
+    /// model number order, with `enabled` and `pcap_sessions` at their
+    /// defaults; the Unsupervised Engine's time-series models are refused
+    /// there.
+    #[test]
+    fn semi_supervised_completion_adds_the_time_series_models() {
+        let output = semi("").unwrap();
+        assert!(
+            output.ends_with(
+                "[detection_models.customer_first_seen_binary]\nenabled = true\n\n\
+                 [detection_models.time_of_week_deviation]\nenabled = true\npcap_sessions = 100\n\n\
+                 [detection_models.time_series_first_seen]\nenabled = true\npcap_sessions = 100\n"
+            ),
+            "{output}"
+        );
+        assert!(!output.contains("window_outlier"));
+        assert!(!output.contains("window_cluster_novelty"));
+        assert!(!output.contains("window_cluster_shift"));
+        assert_complete(&output);
+
+        for section in [
+            "window_outlier",
+            "window_cluster_novelty",
+            "window_cluster_shift",
+        ] {
+            assert_eq!(
+                semi(&format!(
+                    "[detection_models.{section}]\nenabled = true\npcap_sessions = 100\n"
+                )),
+                Err(DetectionModelsSectionError::ModelOfAnotherEngine {
+                    section: section.to_owned(),
+                    model_engine: LearningMethod::Unsupervised,
+                    document_engine: LearningMethod::SemiSupervised,
+                }),
+                "{section}"
+            );
+        }
     }
 
     /// The fourteen categories, in number order, as the signature rows list
@@ -4079,6 +4299,8 @@ rdp_brute_force.enabled = false
             DetectionModel::LabelDbMatch,
             DetectionModel::FarOutlier,
             DetectionModel::WindowOutlier,
+            DetectionModel::WindowClusterNovelty,
+            DetectionModel::WindowClusterShift,
         ] {
             let clustering = crate::clustering_model_types()
                 .iter()
@@ -4098,27 +4320,47 @@ rdp_brute_force.enabled = false
                 "{model:?}"
             );
         }
-        assert_eq!(
-            properties(DetectionModel::WindowOutlier).raw_event_kinds,
-            [R::Tls]
-        );
+        for model in [
+            DetectionModel::WindowOutlier,
+            DetectionModel::WindowClusterNovelty,
+            DetectionModel::WindowClusterShift,
+        ] {
+            assert_eq!(
+                properties(model).raw_event_kinds,
+                [R::Conn, R::Dns, R::Rdp, R::Http, R::Tls],
+                "{model:?}"
+            );
+        }
     }
 
-    /// A time-series detection model, one whose primary subject is a host
-    /// whose role a time-series type gives, is listed by the time-series
-    /// types only and reads exactly their raw event kinds, and every model
-    /// a time-series type lists is one.
+    /// The time-series detection models are listed by the time-series types
+    /// only and read exactly their raw event kinds, and every model a
+    /// time-series type lists is one of them. Every one of them but
+    /// `WindowClusterNovelty`, which reports a cluster, is about a host whose
+    /// role a time-series type gives, and no other model is.
     #[test]
     fn time_series_detection_models_agree_with_the_time_series_catalog() {
-        let is_time_series = |model: DetectionModel| {
-            properties(model).primary_subject
-                == PrimarySubjectKind::Host(RoleSource::TimeSeriesType)
-        };
-        let time_series_models: Vec<_> = ALL_MODELS
-            .into_iter()
-            .filter(|model| is_time_series(*model))
-            .collect();
-        assert_eq!(time_series_models, [DetectionModel::WindowOutlier]);
+        let time_series_models = [
+            DetectionModel::WindowOutlier,
+            DetectionModel::WindowClusterNovelty,
+            DetectionModel::WindowClusterShift,
+            DetectionModel::TimeOfWeekDeviation,
+            DetectionModel::TimeSeriesFirstSeen,
+        ];
+        let host_of_type = PrimarySubjectKind::Host(RoleSource::TimeSeriesType);
+        for model in time_series_models {
+            let expected = if model == DetectionModel::WindowClusterNovelty {
+                PrimarySubjectKind::Cluster
+            } else {
+                host_of_type
+            };
+            assert_eq!(properties(model).primary_subject, expected, "{model:?}");
+        }
+        for model in ALL_MODELS {
+            if !time_series_models.contains(&model) {
+                assert_ne!(properties(model).primary_subject, host_of_type, "{model:?}");
+            }
+        }
 
         for model in time_series_models {
             let listing: Vec<_> = crate::time_series_types()
@@ -4139,17 +4381,23 @@ rdp_brute_force.enabled = false
                 }
             }
             assert_eq!(properties(model).raw_event_kinds, from_catalog, "{model:?}");
+            let expected: &[R] = if model == DetectionModel::TimeSeriesFirstSeen {
+                &[R::Conn, R::Rdp, R::Tls]
+            } else {
+                &[R::Conn, R::Dns, R::Rdp, R::Http, R::Tls]
+            };
+            assert_eq!(properties(model).raw_event_kinds, expected, "{model:?}");
         }
 
         for t in crate::time_series_types() {
             for model in t.detection_models {
-                assert!(is_time_series(*model), "{} lists {model:?}", t.id);
+                assert!(
+                    time_series_models.contains(model),
+                    "{} lists {model:?}",
+                    t.id
+                );
             }
         }
-        assert_eq!(
-            properties(DetectionModel::WindowOutlier).raw_event_kinds,
-            [R::Tls]
-        );
     }
 
     #[test]
@@ -4200,9 +4448,11 @@ rdp_brute_force.enabled = false
                 DetectionModel::SourceConcentratedOutlier,
                 DetectionModel::ClusterNovelty,
                 DetectionModel::ClusterInflowSurge,
+                DetectionModel::WindowClusterNovelty,
+                DetectionModel::WindowClusterShift,
             ]
         );
-        assert_eq!(semi_models().count(), 34);
+        assert_eq!(semi_models().count(), 36);
     }
 
     #[test]
@@ -4212,7 +4462,7 @@ rdp_brute_force.enabled = false
             .lines()
             .filter(|line| line.starts_with('['))
             .collect();
-        assert_eq!(headers.len(), 34);
+        assert_eq!(headers.len(), 36);
         assert!(!output.contains("label_db_match"));
         assert!(!output.contains("far_outlier"));
         let output = semi("detection_models = {}").unwrap();
@@ -4221,7 +4471,13 @@ rdp_brute_force.enabled = false
 
     #[test]
     fn semi_supervised_document_with_an_unsupervised_section_is_rejected() {
-        for section in ["label_db_match", "far_outlier", "cluster_novelty"] {
+        for section in [
+            "label_db_match",
+            "far_outlier",
+            "cluster_novelty",
+            "window_cluster_novelty",
+            "window_cluster_shift",
+        ] {
             for document in [
                 format!("[detection_models.{section}]\nenabled = true\n"),
                 format!("[detection_models]\n{section} = {{}}\n"),
