@@ -798,9 +798,11 @@ impl Store {
     ///     the O20's MAC and slot unless it already holds that MAC; when it
     ///     holds the MAC from a different slot, the open binding is closed
     ///     at the O20's time and an O20 binding of the device opened then,
-    ///     and the candidate is cleared; an O20 of the bound device clears
-    ///     it, even one merged into an earlier evidence row; a candidate written more than 1 hour before an O20's time
-    ///     counts as absent. The device is touched whenever it is bound or
+    ///     and the candidate is cleared; an O20 of the bound device last
+    ///     seen at or after the candidate was written clears it, even one
+    ///     merged into an earlier evidence row, while one the candidate is
+    ///     newer than, such as an unchanged re-send, leaves it; a candidate
+    ///     written more than 1 hour before an O20's time counts as absent. The device is touched whenever it is bound or
     ///     its binding is extended.
     ///   - *Recorded decisions.* The first application of an O20 records in
     ///     its evidence row whether it was excluded (virtual MAC or

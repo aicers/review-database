@@ -286,8 +286,11 @@ impl Env<'_> {
     /// binding evidence of the address; recomputed from the row's time
     /// otherwise. The device holding its MAC is touched if it is bound at
     /// the address at this sighting's first seen time, and, if its own O20
-    /// binding is open then, the address's switch candidate is cleared, as
-    /// any sighting of the bound MAC clears it.
+    /// binding is open then, the address's switch candidate is cleared when
+    /// this sighting was last seen at or after the candidate was written,
+    /// as any sighting of the bound MAC between two sightings of the
+    /// candidate's MAC clears it. A sighting the candidate is newer than,
+    /// such as an unchanged re-send of an earlier row, leaves it.
     fn reapply_arp(
         &self,
         addresses: &mut Addresses,
@@ -333,8 +336,9 @@ impl Env<'_> {
                 // A sighting of the bound MAC clears the switch candidate,
                 // whether or not it merged into an earlier row: the
                 // candidate is state for later decisions, not one of this
-                // O20's own.
-                self.clear_candidate(site, ip)?;
+                // O20's own. Only a sighting not older than the candidate
+                // falls between the candidate's sightings.
+                self.clear_candidate(site, ip, last)?;
             }
             if matches!(target, ArpTarget::Own(_) | ArpTarget::Strong { same: true }) {
                 self.touch(edits, device, first, last)?;
@@ -595,7 +599,7 @@ impl Env<'_> {
             ArpTarget::Own(start) => {
                 bindings.extend(start, last);
                 if let ArpSwitch::Decide { site, ip, .. } = switch {
-                    self.clear_candidate(site, ip)?;
+                    self.clear_candidate(site, ip, last)?;
                 }
                 ArpBound {
                     touch: true,
@@ -662,10 +666,15 @@ impl Env<'_> {
         }
     }
 
-    /// Clears the switch candidate of (`site`, `ip`), if it has one.
-    fn clear_candidate(&self, site: &str, ip: IpAddr) -> Result<()> {
+    /// Clears the switch candidate of (`site`, `ip`) for a sighting of the
+    /// bound MAC last seen at `seen`, if it has one written at or before
+    /// `seen`: only such a sighting falls between the candidate's first
+    /// sighting and a later one of its MAC.
+    fn clear_candidate(&self, site: &str, ip: IpAddr, seen: i64) -> Result<()> {
         let key = address_key(self.customer, site, ip);
-        if Dai::get_row::<ArpCandidate>(self.txn, &self.dai.arp_ips, &key)?.is_some() {
+        if Dai::get_row::<ArpCandidate>(self.txn, &self.dai.arp_ips, &key)?
+            .is_some_and(|candidate| candidate.written <= seen)
+        {
             Dai::delete_row(self.txn, &self.dai.arp_ips, &key)?;
         }
         Ok(())

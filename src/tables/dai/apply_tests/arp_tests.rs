@@ -697,6 +697,25 @@ fn the_bound_mac_merged_into_its_row_prevents_a_switch() {
 }
 
 #[test]
+fn an_unchanged_resend_of_the_bound_mac_keeps_a_newer_candidate() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.observed(A, &arp(1, "10.0.0.1"), m(0), m(0));
+    f.observed(A, &arp(2, "10.0.0.1"), m(1), m(1));
+    assert_eq!(f.count(super::super::super::DAI_ARP_IPS), 1);
+    // The bound device's row re-sent unchanged: it was last seen before
+    // the candidate was written, so it does not fall between the
+    // candidate's sightings and leaves the candidate.
+    f.observed(A, &arp(1, "10.0.0.1"), m(0), m(0));
+    assert_eq!(decisions(&f, mac_n(1)).len(), 1);
+    assert_eq!(f.count(super::super::super::DAI_ARP_IPS), 1);
+    f.observed(A, &arp(2, "10.0.0.1"), m(6), m(6));
+    assert_eq!(f.spans("10.0.0.1"), [(m(0), Some(m(6))), (m(6), None)]);
+    assert_eq!(f.binding("10.0.0.1", m(6)).device, f.owner(2));
+    assert_eq!(f.count(super::super::super::DAI_ARP_IPS), 0);
+}
+
+#[test]
 fn a_candidate_over_an_hour_old_does_not_count() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
