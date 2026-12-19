@@ -232,12 +232,18 @@ impl Bindings {
     }
 
     /// Removes the bindings starting at or after `from` and returns the
-    /// inactivity time of each, keyed by (start, device).
-    pub(crate) fn split_off(&mut self, from: i64) -> BTreeMap<(i64, Uuid), i64> {
+    /// inactivity time of each, keyed by (start, device, evidence kind).
+    ///
+    /// The evidence kind is part of the key so that a replayed binding keeps
+    /// the inactivity of the binding it derives again, and never that of a
+    /// binding of another kind which started at the same time for the same
+    /// device: an ACK replayed where an O20 binding started takes the
+    /// ACK's inactivity.
+    pub(crate) fn split_off(&mut self, from: i64) -> BTreeMap<(i64, Uuid, u8), i64> {
         self.0
             .split_off(&from)
             .into_iter()
-            .map(|(start, row)| ((start, row.device), row.inactivity))
+            .map(|(start, row)| ((start, row.device, row.evidence_kind), row.inactivity))
             .collect()
     }
 }

@@ -1164,6 +1164,9 @@ impl<'e> Env<'e> {
     ) -> Result<()> {
         let from = bindings.replay_start(time);
         let removed = bindings.split_off(from);
+        let kept = |start: i64, device: Uuid, kind: DaiObservationKind| {
+            removed.get(&(start, device, kind_number(kind))).copied()
+        };
         let mut events = self.binding_evidence(site, ip)?;
         events.retain(|(order, _, _)| order.time >= from);
         events.sort_unstable_by_key(|(order, _, _)| *order);
@@ -1211,7 +1214,7 @@ impl<'e> Env<'e> {
                                 self.dai
                                     .put_identifier(self.txn, self.customer, &id, &owner)?;
                             }
-                            let kept = removed.get(&(*time, device)).copied();
+                            let kept = kept(*time, device, DaiObservationKind::DhcpLease);
                             bindings.ack(
                                 *time,
                                 &NewBinding {
@@ -1247,7 +1250,7 @@ impl<'e> Env<'e> {
                     let Some(device) = self.arp_owner(&mac, row.first_seen)? else {
                         continue;
                     };
-                    let kept = removed.get(&(row.first_seen, device)).copied();
+                    let kept = kept(row.first_seen, device, DaiObservationKind::ArpPair);
                     self.bind_arp(
                         bindings,
                         device,

@@ -538,6 +538,33 @@ fn an_ack_replaces_an_open_o20_binding_live_and_on_recomputation() {
     assert_eq!(f.binding_rows(CUSTOMER), before);
 }
 
+#[test]
+fn a_late_ack_at_the_time_of_an_o20_binding_takes_its_own_inactivity() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.observed(A, &arp(1, "10.0.0.1"), m(1), m(1));
+    let one = f.owner(1);
+    assert_eq!(f.binding("10.0.0.1", m(1)).inactivity, HOUR);
+
+    // An ACK of the same device at the same time orders before the O20, so
+    // it arrives late and recomputes the address: the binding it opens in
+    // the replay takes the ACK's inactivity, not the O20 binding's.
+    f.applied(A, &Lease::ack(m(1), "10.0.0.1", 1));
+    assert_eq!(f.spans("10.0.0.1"), [(m(1), None)]);
+    let row = f.binding("10.0.0.1", m(1));
+    assert_eq!(row.device, one);
+    assert_eq!(row.evidence_kind, kind_number(Kind::DhcpLease));
+    assert_eq!(row.server_id, Some(ip(SERVER)));
+    // 300 s × 2.
+    assert_eq!(row.inactivity, 10 * MINUTE);
+    let before = f.binding_rows(CUSTOMER);
+
+    // A late RELEASE of another MAC, ordered before the ACK, recomputes the
+    // address again and keeps it.
+    f.applied(A, &Lease::release(m(1), "10.0.0.1", 9));
+    assert_eq!(f.binding_rows(CUSTOMER), before);
+}
+
 // ---- The switch rule ----
 
 #[test]
