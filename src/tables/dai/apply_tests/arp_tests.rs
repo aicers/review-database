@@ -501,6 +501,66 @@ fn an_o20_at_a_strong_binding_touches_its_own_device_only() {
 }
 
 #[test]
+fn a_verified_o4_at_an_o20_binding_attaches_no_account_and_extends_nothing() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    let account = |name: &str| Identifier {
+        kind: IdentifierKind::MachineAccount,
+        value: name.to_string(),
+    };
+
+    // An O20 binding opened by an O20, stored with its evidence row.
+    f.observed(A, &arp(1, "10.0.0.1"), m(1), m(1));
+    let one = f.owner(1);
+    f.observed(A, &verified("10.0.0.1", "host1$"), m(5), m(6));
+    assert!(f.identifier(&account("HOST1$@CORP.EXAMPLE")).is_none());
+    assert!(
+        f.device(one)
+            .identifiers
+            .iter()
+            .all(|id| id.kind != IdentifierKind::MachineAccount)
+    );
+    assert_eq!(f.spans("10.0.0.1"), [(m(1), None)]);
+    let row = f.binding("10.0.0.1", m(1));
+    assert_eq!(row.evidence_kind, kind_number(Kind::ArpPair));
+    assert_eq!(row.last_strong, m(1));
+    // The device is touched only.
+    assert_eq!(f.device(one).last_seen, Some(m(6)));
+    let before = f.binding_rows(CUSTOMER);
+
+    // A late RELEASE of another MAC recomputes the address, replaying the
+    // O4 over the O20 binding: it still extends nothing.
+    f.applied(A, &Lease::release(m(3), "10.0.0.1", 9));
+    assert_eq!(f.binding_rows(CUSTOMER), before);
+    // A late verified O4 itself, replayed at its position: the same.
+    f.observed(A, &verified("10.0.0.1", "host2$"), m(2), m(2));
+    assert_eq!(f.binding_rows(CUSTOMER), before);
+    assert!(f.identifier(&account("HOST1$@CORP.EXAMPLE")).is_none());
+    assert!(f.identifier(&account("HOST2$@CORP.EXAMPLE")).is_none());
+
+    // A seeded O20 binding row of a device an ACK created.
+    f.applied(A, &Lease::ack(m(0), "10.0.0.2", 2));
+    let two = f.owner(2);
+    let mut seeded = f.binding("10.0.0.2", m(0));
+    seeded.evidence_kind = kind_number(Kind::ArpPair);
+    seeded.server_id = None;
+    f.put(
+        super::super::super::DAI_BINDINGS,
+        &binding_key(CUSTOMER, &site, ip("10.0.0.3"), m(0)),
+        &seeded,
+    );
+    f.put(
+        super::super::super::DAI_DEVICE_BINDINGS,
+        &device_binding_key(CUSTOMER, two, &site, ip("10.0.0.3"), m(0)),
+        &(),
+    );
+    f.observed(A, &verified("10.0.0.3", "host3$"), m(5), m(6));
+    assert!(f.identifier(&account("HOST3$@CORP.EXAMPLE")).is_none());
+    assert_eq!(f.binding("10.0.0.3", m(0)), seeded);
+    assert_eq!(f.device(two).last_seen, Some(m(6)));
+}
+
+#[test]
 fn an_ack_replaces_an_open_o20_binding_live_and_on_recomputation() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();

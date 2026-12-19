@@ -393,7 +393,8 @@ impl Env<'_> {
     /// threshold at `site`, every O20 binding of `mac` open then at any IP
     /// address of the site, with an estimated end, writing an "ARP exclusion
     /// end" row at each address where it closed one. `crossing_key` is the
-    /// evidence key of `crossing`.
+    /// evidence key of `crossing` now, recorded in each row as a historical
+    /// record that a later merge into `crossing`'s row may leave stale.
     ///
     /// The addresses are those of the bindings of every device that held
     /// `mac`, found through `dai device bindings`, and those this

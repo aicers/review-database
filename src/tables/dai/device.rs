@@ -572,6 +572,12 @@ pub(crate) struct ArpExclusionEnd {
     pub(crate) mac: String,
     /// The `dai evidence` key of the O20 that crossed the threshold, as it
     /// was when the row was written.
+    ///
+    /// This is a historical record, not a reference to a current row: the
+    /// key holds the O20's last seen time, and a later merge into the
+    /// crossing O20's row deletes that row and writes it again under a key
+    /// with the merged last seen time, so this key may name no row. Nothing
+    /// reads it to find the crossing O20; no rule depends on it.
     pub(crate) crossing: Vec<u8>,
 }
 

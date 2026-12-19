@@ -774,8 +774,9 @@ impl Store {
     ///     16 or more closes, at its time, every O20 binding of its MAC open
     ///     then at any IP address of the site, with an estimated end that
     ///     still ends it, and writes an "ARP exclusion end" evidence row,
-    ///     holding the MAC and the evidence key of that O20, at each address
-    ///     where it closed one. Once the count is below 16 again, later O20
+    ///     holding the MAC and the evidence key that O20 had when the row was
+    ///     written (a record only: a later merge into that O20's row moves it
+    ///     to another key), at each address where it closed one. Once the count is below 16 again, later O20
     ///     of the MAC are evidence again; a binding an exclusion closed is
     ///     never reopened. An excluded O20 keeps its evidence row and creates,
     ///     opens, extends or switches nothing, and changes no switch
