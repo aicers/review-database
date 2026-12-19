@@ -789,7 +789,6 @@ impl Store {
     ///   Sources rank lowest first: `dns_query`, `dns_canonical`, `dns_ptr`, nbns,
     ///   llmnr, mdns, dhcp, operator. The newest name of the highest source
     ///   represents the device; change entries use these source spellings.
-    ///   The server IP of O4 and O5 is stored but not read.
     /// - **Classification.** An observation that adds a DHCP fingerprint, an
     ///   attribute, a software string or a service, sets the DHCP server
     ///   flag, or attaches a MAC to a device or moves it computes the
@@ -1130,11 +1129,26 @@ impl Store {
     ///
     /// A later observation of the service keeps the flag. Setting it
     /// computes the device's [`DaiDeviceClassification`] again, at the
-    /// current time, so this call can change the device's version: if an
-    /// inferred value changes, it writes one version and one change entry of
-    /// source operator. No rule uses services yet, so that happens only where
-    /// another classification pack was applied since the device was last
-    /// computed. A flag already set changes nothing.
+    /// current time, with the applied classification pack, so this call can
+    /// change the device's version: if the value, grade or origin of any
+    /// field changes, it gives the device one version step and one change
+    /// entry of source operator. No rule uses services yet, so removing one
+    /// yields no inference candidate; a change comes only from the device's
+    /// other inputs, where its stored classification was not computed with
+    /// the applied pack. Either of these can be the cause:
+    ///
+    /// - The device has no stored classification: it was never computed.
+    ///   This first computation starts from an empty classification and can
+    ///   infer a value, such as a vendor from the device's MAC, with no
+    ///   pack applied after an earlier computation, as there was none.
+    /// - A pack was applied since the device was last computed, and
+    ///   [`recompute_dai_customer`](Self::recompute_dai_customer) has not
+    ///   reached it yet, or no recompute runs for its customer.
+    ///
+    /// A device whose classification was already computed with the applied
+    /// pack, as by an observation or by the recompute, gets the same values,
+    /// grades and origins, and so no version step. A flag already set
+    /// changes nothing.
     ///
     /// # Errors
     ///
