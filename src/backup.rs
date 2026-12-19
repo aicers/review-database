@@ -1373,7 +1373,7 @@ mod tests {
                                       \"dai sensor kind state\", \"dai sensor sites\", \
                                       \"dai sensor state\", \"dai services\", \
                                       \"dai site policy guard\", \"dai sites\", \
-                                      \"dai slot sends\", \"dai software strings\", \
+                                      \"dai slot sends\", \"dai software products\", \"dai software strings\", \
                                       \"detection event arrival\", \
                                       \"endpoint pack bytes\", \"endpoint pack guard\", \"endpoint pack markers\", \"endpoint packs\", \"endpoint target revision\", \"engine exclusion counts\", \
                                       \"format 0.63\", \"indicator list archives\", \
@@ -1408,11 +1408,12 @@ mod tests {
     /// The families of the device classification packs and of the devices
     /// classified with them, which every backup of the `0.90.0` release and
     /// earlier lacks.
-    const CLASSIFICATION_FAMILIES: [&str; 4] = [
+    const CLASSIFICATION_FAMILIES: [&str; 5] = [
         DAI_CLASSIFICATION_PACK_ARCHIVES,
         DAI_CLASSIFICATION_PACKS,
         DAI_CLASSIFICATION_RECOMPUTE,
         "dai device classification",
+        "dai software products",
     ];
 
     /// The families of the DAI accounts, which every backup of the `0.90.0`
@@ -1917,6 +1918,7 @@ mod tests {
             DAI_CLASSIFICATION_RECOMPUTE,
             DAI_ACCOUNTS,
             DAI_LOGONS,
+            "dai software products",
             last,
         ] {
             let data_dir = tempfile::tempdir().unwrap();
@@ -1965,7 +1967,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 151);
+        assert_eq!(MAP_NAMES.len(), 152);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2054,7 +2056,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 151);
+        assert_eq!(MAP_NAMES.len(), 152);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2141,7 +2143,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 151);
+        assert_eq!(MAP_NAMES.len(), 152);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2207,7 +2209,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 151);
+        assert_eq!(MAP_NAMES.len(), 152);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2265,8 +2267,8 @@ mod tests {
         );
     }
 
-    /// A backup of the `0.90.0` release lacks the four classification
-    /// families, the five account families, the three O20 (ARP) state
+    /// A backup of the `0.90.0` release lacks the classification and software
+    /// product families, the five account families, the three O20 (ARP) state
     /// families and the three `NetBIOS` families, and is refused by id and as
     /// the latest, without restoring anything.
     #[test]
@@ -2298,7 +2300,7 @@ mod tests {
              \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
              \"dai classification pack archives\", \"dai classification packs\", \
              \"dai classification recompute\", \"dai device classification\", \
-             \"dai logons\", \"dai netbios pending\", \"dai netbios realms\"]; nothing \
+             \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai software products\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2314,13 +2316,14 @@ mod tests {
     }
 
     /// A backup of the `0.92.0` release lacks the three `NetBIOS` families and
-    /// is refused by id and as the latest, without restoring anything.
+    /// the software product family, and is refused by id and as the latest,
+    /// without restoring anything.
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_92_0_families() {
         let _permit = acquire_db_permit();
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
-            .filter(|name| !NETBIOS_FAMILIES.contains(name))
+            .filter(|name| !NETBIOS_FAMILIES.contains(name) && *name != "dai software products")
             .collect();
         assert_eq!(families.len(), 148);
 
@@ -2334,7 +2337,7 @@ mod tests {
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
              families [], missing column families [\"dai account aliases\", \
-             \"dai netbios pending\", \"dai netbios realms\"]; nothing was restored"
+             \"dai netbios pending\", \"dai netbios realms\", \"dai software products\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);

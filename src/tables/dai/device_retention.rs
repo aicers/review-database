@@ -512,6 +512,7 @@ impl Dai<'_> {
             &self.conflicts,
             &self.services,
             &self.software,
+            &self.software_products,
             &self.fingerprints,
             &self.attributes,
             &self.classifications,

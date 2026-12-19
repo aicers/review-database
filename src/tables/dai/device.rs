@@ -1764,6 +1764,7 @@ impl DeviceEdits {
                 let key = device_key(customer, device);
                 if edit.deleted {
                     Dai::delete_row(txn, &dai.classifications, &key)?;
+                    dai.clear_software_products(txn, customer, device)?;
                 } else {
                     let after = dai.classify(txn, customer, device, &edit.row, classifier)?;
                     edit.change_classification(before, &after)?;

@@ -49,7 +49,7 @@ const SERVER: &str = "10.0.0.254";
 /// The confirmed Kerberos realm of [`CUSTOMER`].
 const REALM: &str = "CORP.EXAMPLE";
 /// The DAI device column families.
-const DEVICE_FAMILIES: [&str; 24] = [
+const DEVICE_FAMILIES: [&str; 25] = [
     super::super::DAI_RESOLVER_POINTS,
     super::super::DAI_DEVICES,
     super::super::DAI_DEVICE_IDENTIFIERS,
@@ -62,6 +62,7 @@ const DEVICE_FAMILIES: [&str; 24] = [
     super::super::DAI_CONFLICTS,
     super::super::DAI_SERVICES,
     super::super::DAI_SOFTWARE_STRINGS,
+    super::super::DAI_SOFTWARE_PRODUCTS,
     super::super::DAI_DHCP_FINGERPRINTS,
     super::super::DAI_DEVICE_ATTRIBUTES,
     super::super::DAI_DEVICE_CLASSIFICATION,
@@ -2173,6 +2174,7 @@ fn pending_expiry_rewrites_the_resolver_point() {
 #[allow(clippy::too_many_lines)] // One fixture, checked before and after two deletions.
 fn customer_deletion_removes_the_device_rows_of_the_customer_only() {
     let f = setup();
+    classify_tests::apply_pack(&f.store, "20261218.1", |_| {});
     let other_site = f.store.ensure_default_site(OTHER).unwrap();
     let service = DaiObservationBody::Service {
         server_ip: ip("10.0.0.1"),
@@ -2180,7 +2182,7 @@ fn customer_deletion_removes_the_device_rows_of_the_customer_only() {
         proto: 6,
         external_client: false,
     };
-    let ssh = software("10.0.0.1", "SSH-2.0-OpenSSH_9.6");
+    let ssh = software("10.0.0.1", "SSH-2.0-OpenSSH_9.6p1 Ubuntu");
     f.applied(
         A,
         &Lease {

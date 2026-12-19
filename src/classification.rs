@@ -313,6 +313,18 @@ impl Classification {
         Ok(self.tables())
     }
 
+    /// Captures a database snapshot while the applied tables cannot change.
+    pub(crate) fn snapshot_with_tables<'d>(
+        &self,
+        db: &'d OptimisticTransactionDB,
+    ) -> (
+        rocksdb::SnapshotWithThreadMode<'d, OptimisticTransactionDB>,
+        Arc<ClassificationTables>,
+    ) {
+        let tables = self.tables.read().unwrap_or_else(PoisonError::into_inner);
+        (db.snapshot(), Arc::clone(&tables))
+    }
+
     /// Runs `commit` and, if it succeeds, replaces the tables, a reader of
     /// them waiting meanwhile.
     fn replace_after(

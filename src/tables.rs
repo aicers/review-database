@@ -103,7 +103,8 @@ pub use self::dai::{
     DaiResolveItemError, DaiResolveWhen, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult,
     DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount, DaiService, DaiSettings,
     DaiSettingsUpdate, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware,
-    DaiStoreOutcome, DaiSubjectKind, DaiTimeRange, DaiVerdict, dai_network_digest,
+    DaiSoftwareProduct, DaiSoftwareProductVersion, DaiStoreOutcome, DaiSubjectKind, DaiTimeRange,
+    DaiVerdict, dai_network_digest,
 };
 pub(crate) use self::engine_instance::{
     DetectorIdMarks, EngineExclusionCounts, EngineInstances, Row as EngineInstanceRow,
@@ -329,6 +330,8 @@ pub(super) const DAI_ARP_MACS: &str = "dai arp macs";
 pub(super) const DAI_ARP_IPS: &str = "dai arp ips";
 /// The number of devices O20 (ARP) created per (customer, site, UTC hour).
 pub(super) const DAI_ARP_CREATIONS: &str = "dai arp creations";
+/// The derived canonical products of each device.
+pub(super) const DAI_SOFTWARE_PRODUCTS: &str = "dai software products";
 /// The software strings of each device.
 pub(super) const DAI_SOFTWARE_STRINGS: &str = "dai software strings";
 /// The change history of each device.
@@ -504,7 +507,7 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 151] = [
+pub(crate) const MAP_NAMES: [&str; 152] = [
     AGENTS,
     BATCH_INFO,
     CATEGORY,
@@ -609,6 +612,7 @@ pub(crate) const MAP_NAMES: [&str; 151] = [
     DAI_CONFLICTS,
     DAI_SERVICES,
     DAI_SOFTWARE_STRINGS,
+    DAI_SOFTWARE_PRODUCTS,
     DAI_DHCP_FINGERPRINTS,
     DAI_DEVICE_ATTRIBUTES,
     DAI_DEVICE_CLASSIFICATION,
