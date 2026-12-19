@@ -17,25 +17,40 @@ fn classify(
     pack: &ClassificationPack,
     add: impl FnOnce(&mut DeviceInputs<'_>),
 ) -> DaiDeviceClassification {
+    classify_set(pack, &DaiOperatorClassification::default(), add)
+}
+
+/// Returns the classification `add` gives a device with `pack` applied on
+/// which an operator set `set`.
+fn classify_set(
+    pack: &ClassificationPack,
+    set: &DaiOperatorClassification,
+    add: impl FnOnce(&mut DeviceInputs<'_>),
+) -> DaiDeviceClassification {
     pack.check().unwrap();
     let matcher = Matcher::new(Arc::new(
         ClassificationTables::compile(pack.clone()).unwrap(),
     ));
     let mut inputs = matcher.inputs();
     add(&mut inputs);
-    inputs.classify(NOW)
+    inputs.classify(set, NOW)
 }
 
 /// Returns the value and grade of each field that has a value, the conflicts
-/// as `?`, in the order type, family, name, version, vendor.
+/// as `?`, in the order type, family, name, version, vendor; the grade of a
+/// value an operator set is `set`.
 fn summary(classification: &DaiDeviceClassification) -> String {
     fn field<T: fmt::Display>(field: &DaiInferredField<T>) -> String {
         assert!(!field.in_conflict() || (field.inferred.is_none() && field.evidence.is_empty()));
-        assert!(field.inferred.is_none() || !field.evidence.is_empty());
         match &field.inferred {
             Some(inferred) => {
-                assert_eq!(inferred.origin, DaiInferenceOrigin::Pack);
-                format!("{}:{}", inferred.value, inferred.grade)
+                let (origin, grade) = match inferred.grade {
+                    Some(grade) => (DaiInferenceOrigin::Pack, grade.to_string()),
+                    None => (DaiInferenceOrigin::DeviceOperator, "set".to_owned()),
+                };
+                assert_eq!(inferred.origin, origin);
+                assert_eq!(field.evidence.is_empty(), inferred.grade.is_none());
+                format!("{}:{grade}", inferred.value)
             }
             None if field.in_conflict() => "?".to_owned(),
             None => "-".to_owned(),
@@ -186,7 +201,7 @@ fn the_longest_oui_prefix_wins_and_local_macs_match_nothing() {
             let (input, rule, observed) = entry(evidence);
             assert_eq!((input, observed), (DaiInputKind::Oui, mac));
             let inferred = vendor.inferred.clone().unwrap();
-            (inferred.value, inferred.grade, rule.to_owned())
+            (inferred.value, inferred.grade.unwrap(), rule.to_owned())
         })
     };
     let expected = |name: &str, grade, rule: &str| Some((name.to_owned(), grade, rule.to_owned()));
@@ -550,7 +565,7 @@ fn without_a_pack_a_computed_device_is_empty() {
         "SSH-2.0-AcmeSwitch",
     );
     assert_eq!(
-        inputs.classify(NOW),
+        inputs.classify(&DaiOperatorClassification::default(), NOW),
         DaiDeviceClassification {
             computed_at: Some(NOW),
             ..DaiDeviceClassification::default()
@@ -863,4 +878,110 @@ fn at_most_16_entries_are_kept_the_first_of_their_order() {
             .iter()
             .all(|candidate| candidate.value == "Acme")
     );
+}
+
+// ---- What an operator set ----
+
+#[test]
+fn a_set_field_wins_and_the_open_ones_follow_it() {
+    let rule = |id: &str, json: &str, grade| PackPatternRule {
+        id: id.to_owned(),
+        pattern: id.to_owned(),
+        result: result(json),
+        grade,
+    };
+    let mut pack = test_pack();
+    for (kind, value, family, os_name) in [
+        (
+            PackNormalizeKind::OsName,
+            "Debian",
+            Some(DaiOsFamily::Linux),
+            None,
+        ),
+        (PackNormalizeKind::OsVersion, "12", None, Some("Debian")),
+    ] {
+        pack.normalize.push(PackNormalizeRow {
+            kind,
+            value: value.to_owned(),
+            family,
+            os_name: os_name.map(ToOwned::to_owned),
+            display: None,
+        });
+    }
+    pack.ssdp = vec![
+        rule("a", r#"{"os_name":"Android","os_version":"14"}"#, HIGH),
+        rule("d", r#"{"os_name":"Debian","os_version":"12"}"#, MEDIUM),
+        rule("m", r#"{"device_type":"media","vendor":"Globex"}"#, MEDIUM),
+        rule("p", r#"{"device_type":"printer","vendor":"Acme"}"#, MEDIUM),
+        rule("u", r#"{"os_name":"Ubuntu","os_version":"24.04"}"#, MEDIUM),
+        rule("w", r#"{"os_name":"Ubuntu"}"#, LOW),
+    ];
+    let none = DaiOperatorClassification::default;
+    let of = |texts: &[&str], set: DaiOperatorClassification| {
+        let classification = classify_set(&pack, &set, |inputs| {
+            for text in texts {
+                inputs.add_body(&ssdp(text));
+            }
+        });
+        summary(&classification)
+    };
+    let name = |name: &str, version: Option<&str>| DaiOperatorClassification {
+        os_family: Some(DaiOsFamily::Linux),
+        os_name: Some(name.to_owned()),
+        os_version: version.map(ToOwned::to_owned),
+        ..none()
+    };
+    let family = |family| DaiOperatorClassification {
+        os_family: Some(family),
+        ..none()
+    };
+
+    // The name in conflict is set: the version is that of its own rules.
+    assert_eq!(of(&["u", "d"], none()), "- linux:medium ? - -");
+    let ubuntu = "- linux:set Ubuntu:set 24.04:medium -";
+    assert_eq!(of(&["u", "d"], name("Ubuntu", None)), ubuntu);
+    assert_eq!(
+        of(&["u", "d"], name("Debian", None)),
+        "- linux:set Debian:set 12:medium -"
+    );
+    // Also against a family of a higher grade.
+    assert_eq!(of(&["u", "a"], name("Ubuntu", None)), ubuntu);
+    // A version of a rule of another name fills nothing.
+    for texts in [&["d"][..], &["w", "d"], &[]] {
+        assert_eq!(
+            of(texts, name("Ubuntu", None)),
+            "- linux:set Ubuntu:set - -"
+        );
+    }
+    assert_eq!(
+        of(&["u", "a"], name("Debian", Some("12"))),
+        "- linux:set Debian:set 12:set -"
+    );
+
+    // Under a set family, only its names count.
+    assert_eq!(
+        of(&["u", "a"], family(DaiOsFamily::Linux)),
+        "- linux:set Ubuntu:medium 24.04:medium -"
+    );
+    assert_eq!(
+        of(&["u", "d", "a"], family(DaiOsFamily::Linux)),
+        "- linux:set ? - -"
+    );
+    assert_eq!(
+        of(&["u", "a"], family(DaiOsFamily::Windows)),
+        "- windows:set - - -"
+    );
+
+    // The type and the vendor are each on their own.
+    let device_type = DaiOperatorClassification {
+        device_type: Some(DaiDeviceType::Server),
+        ..none()
+    };
+    let vendor = DaiOperatorClassification {
+        vendor: Some("Initech".to_owned()),
+        ..none()
+    };
+    assert_eq!(of(&["m", "p"], none()), "? - - - ?");
+    assert_eq!(of(&["m", "p"], device_type), "server:set - - - ?");
+    assert_eq!(of(&["m"], vendor), "media:medium - - - Initech:set");
 }

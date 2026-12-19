@@ -13,6 +13,9 @@
 //! reads an archive. Both are installation-wide. Every time and the archive
 //! digest are the caller's; no operation reads the clock.
 //!
+//! An apply also writes the one row of `dai classification recompute`, which
+//! has every device computed again; the DAI tables keep its progress.
+//!
 //! Every operation that writes holds one lock throughout, so the operations
 //! run one after another, and writes in one transaction, so one that fails
 //! changes nothing. An apply compiles the pack before it writes and
@@ -51,7 +54,7 @@ pub use self::{
     device::{
         DaiClassificationSummary, DaiConflictCandidate, DaiDeviceClassification,
         DaiInferenceEvidence, DaiInferredField, DaiInferredRole, DaiInferredSummary,
-        DaiInferredValue,
+        DaiInferredValue, DaiOperatorClassification,
     },
     pack::{
         ClassificationPack, PackChanges, PackDhcpRule, PackManifest, PackMdnsRule,
@@ -70,7 +73,10 @@ pub use self::{
 use crate::{
     EXCLUSIVE, Store,
     signature::{Txn, deserialize, serialize},
-    tables::{DAI_CLASSIFICATION_PACK_ARCHIVES, DAI_CLASSIFICATION_PACKS, StateDb},
+    tables::{
+        DAI_CLASSIFICATION_PACK_ARCHIVES, DAI_CLASSIFICATION_PACKS, DAI_CLASSIFICATION_RECOMPUTE,
+        RECOMPUTE_KEY, RecomputeRow, StateDb,
+    },
 };
 
 /// The most versions kept for rollback.
@@ -342,6 +348,7 @@ struct Families<'d> {
     db: &'d OptimisticTransactionDB,
     packs: &'d ColumnFamily,
     archives: &'d ColumnFamily,
+    recompute: &'d ColumnFamily,
 }
 
 impl<'d> Families<'d> {
@@ -354,6 +361,7 @@ impl<'d> Families<'d> {
             db,
             packs: cf(DAI_CLASSIFICATION_PACKS),
             archives: cf(DAI_CLASSIFICATION_PACK_ARCHIVES),
+            recompute: cf(DAI_CLASSIFICATION_RECOMPUTE),
         }
     }
 
@@ -449,6 +457,24 @@ impl<'d> Families<'d> {
         let version = record.version();
         txn.put_cf(self.packs, version.key(), serialize(record)?)
             .with_context(|| format!("cannot write the record of classification pack {version}"))
+    }
+
+    /// Has every device computed again with `target`, applied at
+    /// `applied_at`, the progress made for an earlier version being cleared.
+    fn start_recompute(
+        &self,
+        txn: &Txn<'d>,
+        target: PackVersion,
+        applied_at: Timestamp,
+    ) -> Result<()> {
+        let previous: Option<RecomputeRow> = txn
+            .get_for_update_cf(self.recompute, RECOMPUTE_KEY, EXCLUSIVE)
+            .map_err(anyhow::Error::from)
+            .and_then(|row| row.map(|value| deserialize(&value)).transpose())
+            .context("cannot read the recompute of DAI devices")?;
+        let row = RecomputeRow::start(previous.as_ref(), target, applied_at);
+        txn.put_cf(self.recompute, RECOMPUTE_KEY, serialize(&row)?)
+            .context("cannot write the recompute of DAI devices")
     }
 
     /// Makes `record` `Discarded`, deleting its row in the archive family.
@@ -630,10 +656,18 @@ impl Store {
     /// The pack is compiled first, without blocking readers of the tables,
     /// which keep the previous ones until the apply is stored.
     ///
-    /// No device is computed again: each keeps its
-    /// [`DaiDeviceClassification`] until one of its inputs changes. A
-    /// computation the apply races runs again with the new tables, so none
-    /// stores a result of the replaced version after the apply.
+    /// No device is computed again here: each keeps its
+    /// [`DaiDeviceClassification`] until one of its inputs changes or the
+    /// recompute comes to it. The apply starts that recompute, to this
+    /// version and as of `applied_at`, and clears the progress of an earlier
+    /// one; [`recompute_dai_customer`](Self::recompute_dai_customer) carries
+    /// it out. What an operator set on a device stays as it is. A computation
+    /// the apply races runs again with the new tables, so none stores a
+    /// result of the replaced version after the apply.
+    ///
+    /// The recompute raises the version of each device whose classification
+    /// it changes, so after an apply a write that expects an older device
+    /// version is refused.
     ///
     /// # Errors
     ///
@@ -692,6 +726,7 @@ impl Store {
             f.run("apply a classification pack", |txn| {
                 txn.delete_cf(f.packs, APPLY_GUARD)
                     .context("cannot write the classification pack guard")?;
+                f.start_recompute(txn, version, applied_at)?;
                 for record in &changed {
                     f.put_record(txn, record)?;
                 }
@@ -769,6 +804,48 @@ impl Store {
         f.run("write a classification pack preview", |txn| {
             f.put_record(txn, &record)
         })
+    }
+
+    /// Returns how many of the customer's devices would have another value,
+    /// grade or origin in any field of their [`DaiDeviceClassification`] if
+    /// the `Staged` version `version` were applied now.
+    ///
+    /// Each device is classified with the staged pack and what an operator
+    /// set on it, and compared with its stored classification, every field of
+    /// a device never computed counting as empty. All devices are read from
+    /// one database snapshot, and nothing is written: the caller stores the
+    /// counts of the customers with
+    /// [`set_classification_pack_preview`](Self::set_classification_pack_preview),
+    /// naming the applied version it read before the first of them, which
+    /// refuses them if another version was applied meanwhile.
+    ///
+    /// For a customer whose recompute to the applied version is finished, it
+    /// is the number of devices the recompute to the staged version changes,
+    /// if nothing else changes its devices in between. Before that the two
+    /// can differ.
+    ///
+    /// The staged pack is read and compiled in each call, without blocking
+    /// the operations on packs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the version's content cannot be read or compiled
+    /// or a database operation fails, or with a [`ClassificationPackError`]
+    /// inside:
+    /// [`UnknownVersion`](ClassificationPackError::UnknownVersion) if the
+    /// version has no record, and
+    /// [`InvalidState`](ClassificationPackError::InvalidState) if it is not
+    /// `Staged`.
+    pub fn preview_classification_pack(
+        &self,
+        version: PackVersion,
+        customer_id: u32,
+    ) -> Result<u64> {
+        let f = self.classification_families();
+        f.record_in(version, &[ClassificationPackState::Staged])?;
+        let tables = f.compile(version)?;
+        self.dai()
+            .count_changed_devices(customer_id, Arc::new(tables))
     }
 
     /// Returns the records of every classification pack version ever staged,

@@ -59,8 +59,8 @@
 //! pending observations and the operator operations change; see `device`
 //! (their rows and the IP state lock), `binding` (the binding rules),
 //! `apply` (slot application), `operator` (import, merge, split, state
-//! change and service removal), `classify` (what is inferred of a device)
-//! and `device_retention`:
+//! change, service removal and the operator's classification), `classify`
+//! (what is inferred of a device) and `device_retention`:
 //!
 //! - `dai resolver points`: the resolver point of each sensor;
 //! - `dai devices`, `dai device identifiers` and `dai device aliases`: the
@@ -81,9 +81,13 @@
 //! - `dai dhcp fingerprints`: observed bodies keyed by customer, MAC and hash;
 //! - `dai device attributes`: observed bodies keyed by customer, device, kind
 //!   and hash, with their latest attachment address;
-//! - `dai device classification`: the type, OS and vendor inferred of each
-//!   device with the applied classification pack, keyed by customer and
-//!   device.
+//! - `dai device classification`: the type, OS and vendor of each device, set
+//!   by an operator or inferred with a classification pack, keyed by customer
+//!   and device.
+//!
+//! One more, `dai classification recompute`, holds a single row: how far
+//! bringing the devices of every customer to the applied classification pack
+//! has come; see `recompute`.
 //!
 //! Five more hold the accounts that slot application derives from O4, O5
 //! and O6; see `account`:
@@ -146,6 +150,7 @@ mod observation;
 mod observed;
 mod operator;
 mod range;
+mod recompute;
 mod resolve;
 mod retention;
 mod status;
@@ -189,6 +194,8 @@ pub use self::operator::{
 };
 pub use self::range::{DaiIgnoredRange, DaiRangeCandidate, DaiRangeError};
 pub(super) use self::range::{evidence_from_number, evidence_number};
+pub use self::recompute::DaiRecomputeState;
+pub(crate) use self::recompute::{RECOMPUTE_KEY, RecomputeRow};
 pub use self::resolve::{
     DAI_EXPLANATION_EVIDENCE_ROWS, DAI_RESOLVE_MAX_ITEMS, DaiDecidingBinding, DaiEvidenceRef,
     DaiEvidenceSource, DaiExplanation, DaiGapCause, DaiResolveAnswer, DaiResolveError,
@@ -1030,6 +1037,7 @@ pub(crate) struct Dai<'d> {
     active_query_ips: Map<'d>,
     active_answers: Map<'d>,
     active_query_daily: Map<'d>,
+    recompute: Map<'d>,
 }
 
 impl<'d> Dai<'d> {
@@ -1088,6 +1096,7 @@ impl<'d> Dai<'d> {
             active_query_ips: Map::open(db, super::DAI_ACTIVE_QUERY_IPS)?,
             active_answers: Map::open(db, super::DAI_ACTIVE_ANSWERS)?,
             active_query_daily: Map::open(db, super::DAI_ACTIVE_QUERY_DAILY)?,
+            recompute: Map::open(db, super::DAI_CLASSIFICATION_RECOMPUTE)?,
         })
     }
 
@@ -1349,6 +1358,9 @@ impl<'d> Dai<'d> {
                     }
                     self.move_cursors_to_enable(txn, &own, &kinds_turned_on, now, true)?;
                 }
+            }
+            if turned_on {
+                self.restart_recompute(txn, customer_id)?;
             }
             self.put_settings(txn, customer_id, &settings)?;
             Ok(settings)
@@ -2060,7 +2072,7 @@ impl<'d> Dai<'d> {
     }
 
     /// Deletes, in one transaction, the customer's settings, sites, relay
-    /// site table and site policy guard.
+    /// site table, site policy guard and recompute progress.
     fn delete_customer_rows(&self, customer_id: u32) -> Result<()> {
         self.write(|txn| {
             let key = customer_key(customer_id);
@@ -2074,6 +2086,7 @@ impl<'d> Dai<'d> {
             }
             txn.delete_cf(self.settings.cf, &key)
                 .context("cannot delete DAI customer settings")?;
+            self.remove_recompute(txn, customer_id)?;
             txn.delete_cf(self.guard.cf, &key)
                 .context("cannot delete the DAI site policy guard")
         })

@@ -651,14 +651,15 @@ mod tests {
         migration::DATABASE_FORMAT_VERSION,
         tables::{
             CONFIG_REVISIONS, DAI_ACCOUNT_BARE_NAMES, DAI_ACCOUNT_EVIDENCE, DAI_ACCOUNT_NAMES,
-            DAI_ACCOUNTS, DAI_CLASSIFICATION_PACK_ARCHIVES, DAI_CLASSIFICATION_PACKS, DAI_LOGONS,
-            ENGINE_EXCLUSION_COUNTS, INDICATOR_LIST_ARCHIVES, INDICATOR_LIST_DEFINITIONS,
-            INDICATOR_LIST_SETS, INDICATOR_LIST_VERSIONS, INDICATOR_LISTS, INDICATOR_PUSH_REVISION,
-            MAP_NAMES, SENTA_ENDPOINT_IP_HISTORY, SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS,
-            SENTA_ENDPOINTS, SIGNATURE_PUSH_REVISION, SIGNATURE_RULE_OVERRIDES,
-            SIGNATURE_RULE_SETS, SIGNATURE_SOURCE_ARCHIVES, SIGNATURE_SOURCE_VERSIONS,
-            SIGNATURE_SOURCES, SIGNATURE_STATUS, SIGNATURE_TRUNCATION_DAILY,
-            TIME_SERIES_GENERATION_POLICY, open_rocksdb_backup_engine,
+            DAI_ACCOUNTS, DAI_CLASSIFICATION_PACK_ARCHIVES, DAI_CLASSIFICATION_PACKS,
+            DAI_CLASSIFICATION_RECOMPUTE, DAI_LOGONS, ENGINE_EXCLUSION_COUNTS,
+            INDICATOR_LIST_ARCHIVES, INDICATOR_LIST_DEFINITIONS, INDICATOR_LIST_SETS,
+            INDICATOR_LIST_VERSIONS, INDICATOR_LISTS, INDICATOR_PUSH_REVISION, MAP_NAMES,
+            SENTA_ENDPOINT_IP_HISTORY, SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS, SENTA_ENDPOINTS,
+            SIGNATURE_PUSH_REVISION, SIGNATURE_RULE_OVERRIDES, SIGNATURE_RULE_SETS,
+            SIGNATURE_SOURCE_ARCHIVES, SIGNATURE_SOURCE_VERSIONS, SIGNATURE_SOURCES,
+            SIGNATURE_STATUS, SIGNATURE_TRUNCATION_DAILY, TIME_SERIES_GENERATION_POLICY,
+            open_rocksdb_backup_engine,
         },
     };
 
@@ -1350,7 +1351,8 @@ mod tests {
                                       \"dai active query settings\", \"dai active query sites\", \
                                       \"dai bindings\", \"dai catchup gaps\", \
                                       \"dai classification pack archives\", \
-                                      \"dai classification packs\", \"dai conflicts\", \
+                                      \"dai classification packs\", \
+                                      \"dai classification recompute\", \"dai conflicts\", \
                                       \"dai counters\", \"dai cursors\", \
                                       \"dai customer settings\", \"dai device aliases\", \
                                       \"dai device attributes\", \"dai device bindings\", \"dai device changes\", \
@@ -1402,9 +1404,10 @@ mod tests {
     /// The families of the device classification packs and of the devices
     /// classified with them, which every backup of the `0.90.0` release and
     /// earlier lacks.
-    const CLASSIFICATION_FAMILIES: [&str; 3] = [
+    const CLASSIFICATION_FAMILIES: [&str; 4] = [
         DAI_CLASSIFICATION_PACK_ARCHIVES,
         DAI_CLASSIFICATION_PACKS,
+        DAI_CLASSIFICATION_RECOMPUTE,
         "dai device classification",
     ];
 
@@ -1895,6 +1898,7 @@ mod tests {
             INDICATOR_LIST_SETS,
             INDICATOR_PUSH_REVISION,
             DAI_CLASSIFICATION_PACKS,
+            DAI_CLASSIFICATION_RECOMPUTE,
             DAI_ACCOUNTS,
             DAI_LOGONS,
             last,
@@ -1945,7 +1949,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 144);
+        assert_eq!(MAP_NAMES.len(), 145);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2030,7 +2034,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 144);
+        assert_eq!(MAP_NAMES.len(), 145);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2113,7 +2117,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 144);
+        assert_eq!(MAP_NAMES.len(), 145);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2177,7 +2181,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 144);
+        assert_eq!(MAP_NAMES.len(), 145);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2233,7 +2237,7 @@ mod tests {
         );
     }
 
-    /// A backup of the `0.90.0` release lacks the three classification
+    /// A backup of the `0.90.0` release lacks the four classification
     /// families and the five account families and is refused by id and as
     /// the latest, without restoring anything.
     #[test]
@@ -2259,7 +2263,8 @@ mod tests {
              families [], missing column families [\"dai account bare names\", \
              \"dai account evidence\", \"dai account names\", \"dai accounts\", \
              \"dai classification pack archives\", \"dai classification packs\", \
-             \"dai device classification\", \"dai logons\"]; nothing was restored"
+             \"dai classification recompute\", \"dai device classification\", \
+             \"dai logons\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);

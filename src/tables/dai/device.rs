@@ -40,7 +40,10 @@ use super::{
 };
 use crate::{
     Map,
-    classification::{DaiDeviceClassification, DaiInferredField},
+    classification::{
+        DaiDeviceClassification, DaiDeviceRole, DaiInferredField, DaiOperatorClassification,
+        PackVersion,
+    },
 };
 
 /// The number of bytes of a MAC address.
@@ -260,6 +263,9 @@ pub(crate) struct DeviceRow {
     /// token, IP): the device-side index of that table, written with it.
     /// It is not a device value: changing it changes no version.
     pub(crate) fixed_ips: BTreeSet<(String, IpAddr)>,
+    /// What an operator set of the device's classification; with an OS name,
+    /// its family is set too.
+    pub(crate) operator_classification: DaiOperatorClassification,
     /// Incremented by each substantive change; the version of the latest
     /// `dai device changes` entry.
     pub(crate) version: u64,
@@ -600,6 +606,14 @@ pub(crate) enum ChangeSource {
     Operator,
     /// Retention.
     Expiry,
+    /// The recompute after a classification pack was applied.
+    RuleRecompute {
+        /// The version the replaced classification was computed with; `None`
+        /// if there was none.
+        from: Option<PackVersion>,
+        /// The version applied.
+        to: PackVersion,
+    },
 }
 
 /// A field a change changed, with its values before and after as JSON
@@ -1244,8 +1258,8 @@ impl DeviceEdit {
     /// Has the classification computed again when the edits are written.
     ///
     /// The methods here that change an input call it themselves; a caller
-    /// that adds or deletes a row of an input table, or changes a service's
-    /// removed flag, calls it.
+    /// that adds or deletes a row of an input table, changes a service's
+    /// removed flag or brings the device to another pack calls it.
     pub(crate) fn mark_inputs_changed(&mut self) {
         self.inputs_changed = true;
     }
@@ -1270,18 +1284,66 @@ impl DeviceEdit {
         before: &DaiInferredField<T>,
         after: &DaiInferredField<T>,
     ) -> Result<()> {
-        if before.inferred == after.inferred {
+        self.change_value(
+            &format!("classification.{field}"),
+            before.inferred.as_ref(),
+            after.inferred.as_ref(),
+        )
+    }
+
+    /// Sets what an operator set of the classification, and has that computed
+    /// again if it changes anything.
+    pub(crate) fn set_operator_classification(
+        &mut self,
+        set: DaiOperatorClassification,
+    ) -> Result<()> {
+        fn some(roles: &BTreeSet<DaiDeviceRole>) -> Option<&BTreeSet<DaiDeviceRole>> {
+            Some(roles).filter(|roles| !roles.is_empty())
+        }
+        if self.row.operator_classification == set {
             return Ok(());
         }
-        let json = |field: &DaiInferredField<T>| {
-            serde_json::to_string(&field.inferred).context("cannot encode an inferred value")
-        };
-        self.change(
-            &format!("classification.{field}"),
-            ChangeOp::Set,
-            json(before)?,
-            json(after)?,
-        );
+        let after = set.clone();
+        let before = std::mem::replace(&mut self.row.operator_classification, set);
+        let (b, a) = (&before, &after);
+        self.change_set(
+            "device_type",
+            b.device_type.as_ref(),
+            a.device_type.as_ref(),
+        )?;
+        self.change_set("os_family", b.os_family.as_ref(), a.os_family.as_ref())?;
+        self.change_set("os_name", b.os_name.as_ref(), a.os_name.as_ref())?;
+        self.change_set("os_version", b.os_version.as_ref(), a.os_version.as_ref())?;
+        self.change_set("vendor", b.vendor.as_ref(), a.vendor.as_ref())?;
+        self.change_set("add_roles", some(&b.add_roles), some(&a.add_roles))?;
+        self.change_set("remove_roles", some(&b.remove_roles), some(&a.remove_roles))?;
+        self.mark_inputs_changed();
+        Ok(())
+    }
+
+    fn change_set<T: PartialEq + Serialize>(
+        &mut self,
+        field: &str,
+        before: Option<&T>,
+        after: Option<&T>,
+    ) -> Result<()> {
+        self.change_value(&format!("operator_classification.{field}"), before, after)
+    }
+
+    /// Records the change of the field at `path` from `before` to `after`,
+    /// with both as JSON, if they differ.
+    fn change_value<T: PartialEq + Serialize>(
+        &mut self,
+        path: &str,
+        before: Option<&T>,
+        after: Option<&T>,
+    ) -> Result<()> {
+        if before != after {
+            let json = |value: Option<&T>| {
+                serde_json::to_string(&value).context("cannot encode a value of a DAI device")
+            };
+            self.change(path, ChangeOp::Set, json(before)?, json(after)?);
+        }
         Ok(())
     }
 
@@ -1580,6 +1642,7 @@ impl DeviceEdits {
                 operator_asset_id: None,
                 memo: String::new(),
                 fixed_ips: BTreeSet::new(),
+                operator_classification: DaiOperatorClassification::default(),
                 version: 0,
             },
             true,
@@ -1835,6 +1898,7 @@ mod tests {
             operator_asset_id: None,
             memo: String::new(),
             fixed_ips: BTreeSet::new(),
+            operator_classification: DaiOperatorClassification::default(),
             version: 1,
         };
         assert_eq!(row.representative_name(), Some("dhcp-old"));

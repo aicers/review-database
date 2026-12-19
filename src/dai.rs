@@ -60,25 +60,39 @@
 //!
 //! An operator changes them with [`Store::import_dai_devices`],
 //! [`Store::merge_dai_devices`], [`Store::split_dai_device`],
-//! [`Store::set_dai_device_states`] and [`Store::remove_dai_service`]. Each
-//! is scoped to one customer, accepts an old device id (one a merge made an
-//! alias) wherever it takes one and acts on the current device, and is one
-//! optimistic transaction per unit (a whole call, or one import row),
-//! retried from the start on a commit conflict, so one racing slot
-//! application, retention or another operation is never refused for that
-//! and never loses the other's change. A device's version and change
-//! history follow its row: only a change to an identifier, a name, the
-//! operator asset id, the memo, the origin, the verdict, the activity or an
-//! inferred value, or a merge or a split, increments the version and writes
-//! one change entry, and only when a value actually changes. Their refusals are a
-//! [`DaiDeviceError`](crate::DaiDeviceError) inside the error.
+//! [`Store::set_dai_device_states`], [`Store::remove_dai_service`] and
+//! [`Store::set_dai_device_classification`]. Each is scoped to one customer,
+//! accepts an old device id (one a merge made an alias) wherever it takes one
+//! and acts on the current device, and is one optimistic transaction per unit
+//! (a whole call, or one import row), retried from the start on a commit
+//! conflict, so one racing slot application, retention or another operation
+//! is never refused for that and never loses the other's change. A device's
+//! version and change history follow its row: only a change to an identifier,
+//! a name, the operator asset id, the memo, the origin, the verdict, the
+//! activity, the operator's classification or a value of the device's
+//! classification, or a merge or a split, increments the version and writes
+//! one change entry, and only when a value actually changes. Their refusals
+//! are a [`DaiDeviceError`](crate::DaiDeviceError) inside the error.
 //!
 //! # Classification
 //!
 //! A change of an input of a device's [`DaiDeviceClassification`], which
 //! holds the rules, computes it again in the same transaction, with the
-//! tables of the applied classification pack. A change of an inferred value
+//! tables of the applied classification pack. A change of one of its values
 //! is a change of the device like the others.
+//!
+//! What an operator sets with [`Store::set_dai_device_classification`] always
+//! wins over the pack, field by field.
+//!
+//! Applying another pack version, a rollback included, leaves the devices as
+//! they are and starts a *recompute*, which a caller carries out: it calls
+//! [`Store::recompute_dai_customer`] for each of
+//! [`Store::dai_recompute_customers`] until none is left, following it with
+//! [`Store::dai_recompute_state`]. The store starts no thread. The recompute
+//! gives each device whose classification it changes one version step, so a
+//! write with a device version read before the apply can be refused after it.
+//! [`Store::preview_classification_pack`] counts those devices for a version
+//! that is only staged.
 //!
 //! # Active queries
 //!
@@ -117,10 +131,10 @@ use uuid::Uuid;
 
 use crate::{
     DaiActivityChange, DaiCollectionStatus, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceListRow,
-    DaiIdentifier, DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiPage,
-    DaiPageRequest, DaiPendingHead, DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveItem,
-    DaiResolveItemError, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSite, DaiStoreOutcome,
-    DaiVerdict, Store,
+    DaiIdentifier, DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow,
+    DaiOperatorClassification, DaiPage, DaiPageRequest, DaiPendingHead, DaiRecomputeState,
+    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
+    DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSite, DaiStoreOutcome, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -189,6 +203,11 @@ impl Store {
     /// The customer's sensors here are those the node table gives the
     /// customer at the write; a sensor a site of the customer still lists
     /// but the node table gives another customer keeps its rows as they are.
+    ///
+    /// Turning `device_account_identification` on also clears, in the same
+    /// transaction, the customer's recompute progress, so that
+    /// [`recompute_dai_customer`](Self::recompute_dai_customer) brings its
+    /// devices to a classification pack applied while it was off.
     ///
     /// # Errors
     ///
@@ -426,16 +445,16 @@ impl Store {
     /// account evidence, account bare-name and name index entries and
     /// accounts; then the
     /// customer's active query settings, site settings, IP state, answers and
-    /// daily counts; then its settings, sites, relay site table and site
-    /// policy guard.
+    /// daily counts; then its settings, sites, relay site table, site policy
+    /// guard and recompute progress.
     /// Every customer-keyed row is deleted after every sensor-keyed one, so
     /// an application racing the deletion conflicts on the pending
     /// observations it reads. The restore generation, the global active query
-    /// range guard and the classification packs, which belong to no customer,
-    /// stay. An interrupted call repeated with the same names
-    /// removes the rest, and a repeated call after success changes nothing.
-    /// The customer's time
-    /// series generation policies are left to
+    /// range guard, the classification packs and the rest of the recompute,
+    /// which belong to no customer, stay. An interrupted call repeated with
+    /// the same names removes the rest, and a repeated call after success
+    /// changes nothing. The customer's time series generation policies are
+    /// left to
     /// [`IndexedTable::remove_customer_policies`](crate::IndexedTable::remove_customer_policies).
     ///
     /// # Errors
@@ -992,6 +1011,14 @@ impl Store {
     /// naming the other side (the survivor's names the first absorbed
     /// device).
     ///
+    /// The survivor's [`DaiOperatorClassification`] takes over what it leaves
+    /// open from each absorbed device in the order of `others`, each merged
+    /// into the result so far: the type and the vendor each on their own, the
+    /// OS fields only all together, if the survivor sets none of them, and
+    /// the added and the removed roles in union, where a role one side adds
+    /// and the other removes follows the survivor. Its changes are part of
+    /// the survivor's entry.
+    ///
     /// The survivor's [`DaiDeviceClassification`] is computed again from the
     /// inputs it has then, a change of an inferred value being part of its
     /// entry, and those of the absorbed devices are deleted.
@@ -1040,7 +1067,8 @@ impl Store {
     /// account a binding that stays. The new device's first and last seen
     /// times are the earliest start and the latest last strong evidence time
     /// of its bindings, or the time of the split if it has none. Names,
-    /// services, software strings, fixed IPs and the memo stay. An attribute
+    /// services, software strings, fixed IPs, the memo and the operator's
+    /// classification stay, the new device having none. An attribute
     /// moves only when a binding of the new device at its stored site and IP
     /// covers its last seen time; otherwise it stays. MAC-keyed fingerprints
     /// do not move. Both devices get one change entry of kind split, source operator, naming the
@@ -1125,6 +1153,140 @@ impl Store {
     ) -> Result<()> {
         self.dai()
             .remove_service(customer_id, device, port, protocol, &now_nanos)
+    }
+
+    /// Replaces what an operator set of the classification of `device` by
+    /// `classification`, and returns the device's version afterwards.
+    ///
+    /// The whole [`DaiOperatorClassification`] is replaced; an empty one
+    /// removes it and brings back the pack's result. With an OS name, the
+    /// OS family is stored as that name's family, whether or not it is given.
+    /// What is stored decides the device's [`DaiDeviceClassification`], as
+    /// described there, and is not checked again when another pack is
+    /// applied. The role sets are stored and returned and have no effect yet.
+    ///
+    /// The change and the computation it causes are one transaction, one
+    /// version step and one change entry of source operator, even if the
+    /// resulting classification stays the same. The entry holds the changes
+    /// of `operator_classification.device_type`, `.os_family`, `.os_name`,
+    /// `.os_version`, `.vendor`, `.add_roles` and `.remove_roles`, with the
+    /// value before and after as JSON, the roles as an array in the order of
+    /// [`DaiDeviceRole`], and `null` for none, then those of
+    /// `classification.*`. Setting what is stored already, the family of a
+    /// name included, writes nothing; it is checked like any other, so a
+    /// stored value the applied pack lacks is refused when it is given again.
+    ///
+    /// `expected_version` is the device version the caller read. Any change
+    /// of the device raises it, and so can the recompute an apply of a
+    /// classification pack starts, so after an apply a write with an older
+    /// version is refused and has to be repeated on the device read again.
+    ///
+    /// # Errors
+    ///
+    /// Returns, inside the error and changing nothing, a
+    /// [`DaiDeviceError`](crate::DaiDeviceError), checked in this order
+    /// against the pack version applied when the write commits:
+    ///
+    /// - `UnknownDevice` if `device` names no device of the customer;
+    /// - `StaleDeviceVersion`, with the stored version, if `expected_version`
+    ///   is not the device's;
+    /// - `UnknownOsName`, `UnknownOsVersion` or `UnknownVendor` if the value
+    ///   is not in the pack's vocabulary, as none is with no pack applied;
+    /// - `OsFamilyMismatch` if the OS name is of another family than the one
+    ///   given;
+    /// - `OsVersionWithoutName` if an OS version is given without an OS name,
+    ///   and `OsVersionOfOtherName` if it is not one of that name's;
+    /// - `SharedIpOwnerRole` if `shared_ip_owner` is added or removed, and
+    ///   `RoleAddedAndRemoved` if a role is both.
+    ///
+    /// Returns an error if the database operation fails.
+    ///
+    /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
+    /// [`DaiDeviceRole`]: crate::DaiDeviceRole
+    pub fn set_dai_device_classification(
+        &self,
+        customer_id: u32,
+        device: Uuid,
+        expected_version: u64,
+        classification: &DaiOperatorClassification,
+    ) -> Result<u64> {
+        self.dai().set_operator_classification(
+            customer_id,
+            device,
+            expected_version,
+            classification,
+            &now_nanos,
+        )
+    }
+
+    /// Returns how far bringing the devices to the applied classification
+    /// pack has come, or `None` before the first apply.
+    ///
+    /// Every apply, a rollback included, starts a recompute to the version it
+    /// applies and clears the progress of every customer. The state counts
+    /// the customers with device identification on only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_recompute_state(&self) -> Result<Option<DaiRecomputeState>> {
+        self.dai().recompute_state()
+    }
+
+    /// Returns, in id order, the customers with device identification on
+    /// whose devices are not all brought to the applied classification pack;
+    /// none before the first apply.
+    ///
+    /// A caller passes each to
+    /// [`recompute_dai_customer`](Self::recompute_dai_customer) until it is
+    /// finished. A customer is left again after another apply, and after its
+    /// device identification was turned off and on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_recompute_customers(&self) -> Result<Vec<u32>> {
+        self.dai().recompute_customers()
+    }
+
+    /// Continues bringing the customer's devices to the applied
+    /// classification pack by at most 100 devices, at the time `now`, and
+    /// returns whether the customer is finished.
+    ///
+    /// The step goes on from the customer's stored progress in device id
+    /// order and stores how far it came, so repeating it finishes the
+    /// customer, also after the store was closed or a step was cut short. For
+    /// a customer with device identification off, or before the first apply,
+    /// nothing is to be done: the step does nothing and returns `true`.
+    ///
+    /// Each device is one transaction:
+    ///
+    /// - A device whose [`DaiDeviceClassification`] is of the applied version
+    ///   already, as after an observation, is skipped and nothing is written.
+    /// - Any other, one never computed included, is computed as on a change
+    ///   of an input, and the result is stored even if it is the same.
+    /// - A change of the value, grade or origin of a field gives the device
+    ///   one version step and one change entry at `now`, of source
+    ///   [`DaiChangeSource::RuleRecompute`](crate::DaiChangeSource::RuleRecompute).
+    ///   So a write with the device version from before is then refused.
+    /// - A device merged away before its turn is passed over.
+    ///
+    /// If another version is applied during the step, it stops at the next
+    /// device, and the customer starts over for that version. It also stops
+    /// when device identification is turned on for a customer meanwhile, and
+    /// then stores no progress; the next step skips what this one computed.
+    /// Steps can run at the same time, for one customer or several.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails, or if the in-memory
+    /// tables of the applied pack could not be loaded by a restore. The
+    /// devices computed before stay computed, and a later step goes over them
+    /// again.
+    ///
+    /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
+    pub fn recompute_dai_customer(&self, customer_id: u32, now: i64) -> Result<bool> {
+        self.dai().recompute_step(customer_id, now)
     }
 
     /// Returns, ordered by sensor name, every sensor with pending DAI
@@ -1269,11 +1431,12 @@ impl Store {
     /// device never observed never matches it.
     ///
     /// Each row carries the values of the device's
-    /// [`DaiDeviceClassification`], empty if none was computed, and whether a
-    /// field is in conflict. The device type, OS family and vendor filters
-    /// match the value; a field that is empty or in conflict matches none of
-    /// them. The vendor filter is a case-insensitive part of the vendor, with
-    /// surrounding whitespace trimmed, an empty one matching every device.
+    /// [`DaiDeviceClassification`], those an operator set included, empty if
+    /// none was computed, and whether a field is in conflict. The device type,
+    /// OS family and vendor filters match the value; a field that is empty or
+    /// in conflict matches none of them. The vendor filter is a
+    /// case-insensitive part of the vendor, with surrounding whitespace
+    /// trimmed, an empty one matching every device.
     /// `type_unknown` selects the devices whose type is empty or in conflict
     /// if `true`, the others if `false`.
     ///
@@ -1357,7 +1520,8 @@ impl Store {
     /// first and last seen times; fingerprints include MAC, attributes include
     /// kind and attachment site token and IP. It also holds the device's
     /// whole [`DaiDeviceClassification`], with the evidence of each value,
-    /// empty if none was computed.
+    /// empty if none was computed, and the [`DaiOperatorClassification`] as
+    /// it is stored, with the family of a set OS name.
     ///
     /// # Errors
     ///
