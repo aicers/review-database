@@ -14,9 +14,9 @@ use review_protocol::types::{DaiObservationBody, DaiSide, DaiSoftwareSource};
 
 use super::{
     ClassificationTables, DaiConfidence, DaiConflictCandidate, DaiDeviceClassification,
-    DaiDeviceType, DaiInferenceEvidence, DaiInferenceOrigin, DaiInferredField, DaiInferredValue,
-    DaiInputKind, DaiOperatorClassification, DaiOsFamily, PackDhcpRule, PackMdnsRule, PackResult,
-    PackSynRule,
+    DaiDeviceRole, DaiDeviceType, DaiInferenceEvidence, DaiInferenceOrigin, DaiInferredField,
+    DaiInferredRole, DaiInferredValue, DaiInputKind, DaiOperatorClassification, DaiOsFamily,
+    PackDhcpRule, PackMdnsRule, PackProtocol, PackResult, PackSynRule,
     pack::{INITIAL_TTLS, OUI_BITS},
     tables::CompiledRules,
 };
@@ -47,6 +47,10 @@ pub(crate) struct Matcher {
 pub(crate) struct DeviceInputs<'m> {
     matcher: &'m Matcher,
     matches: Vec<RuleMatch<'m>>,
+    services: BTreeSet<(u16, u8)>,
+    mdns: BTreeSet<String>,
+    vendor_classes: BTreeSet<String>,
+    dhcp_server: bool,
 }
 
 /// A rule that matched an input row: one candidate for each field it has.
@@ -109,6 +113,10 @@ impl Matcher {
         DeviceInputs {
             matcher: self,
             matches: Vec::new(),
+            services: BTreeSet::new(),
+            mdns: BTreeSet::new(),
+            vendor_classes: BTreeSet::new(),
+            dhcp_server: false,
         }
     }
 
@@ -200,6 +208,9 @@ impl<'m> DeviceInputs<'m> {
                 ..
             } => {
                 let class_id = class_id_text(class_id);
+                if !class_id.is_empty() {
+                    self.vendor_classes.insert(class_id.clone());
+                }
                 let observed = cut(&number_list(param_req_list));
                 let listed = rules.index.dhcp.get(param_req_list).into_iter().flatten();
                 for index in listed {
@@ -232,6 +243,7 @@ impl<'m> DeviceInputs<'m> {
                 }
             }
             DaiObservationBody::MdnsAdvert { services, txt, .. } => {
+                self.mdns.extend(services.iter().cloned());
                 for (rule, regex) in rules.pack.mdns.iter().zip(&rules.regexes.mdns) {
                     if let Some(observed) = mdns_match(rule, regex.as_ref(), services, txt) {
                         let observed = cut(&observed);
@@ -301,6 +313,89 @@ impl<'m> DeviceInputs<'m> {
         }
     }
 
+    /// Adds a service that has not been removed, without an age window.
+    pub(crate) fn add_service(&mut self, port: u16, proto: u8) {
+        self.services.insert((port, proto));
+    }
+
+    /// Sets the device's DHCP server flag.
+    pub(crate) fn set_dhcp_server(&mut self, value: bool) {
+        self.dhcp_server = value;
+    }
+
+    fn role_matches(&self) -> RoleMatches {
+        let mut result: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let Some(rules) = self.rules() else {
+            return result;
+        };
+        for (rule, regex) in rules
+            .pack
+            .roles
+            .iter()
+            .zip(&rules.regexes.role_dhcp_vendor_class)
+        {
+            let mut evidence = Vec::new();
+            let mut holds = true;
+            let mut add = |input, observed: &str| {
+                evidence.push((
+                    rule.grade,
+                    DaiInferenceEvidence {
+                        input,
+                        rule_id: Some(rule.id.clone()),
+                        observed: cut(observed).to_string(),
+                    },
+                ));
+            };
+            for (list, all) in [(&rule.all_services, true), (&rule.any_service, false)] {
+                if let Some(list) = list {
+                    let mut count = 0;
+                    for service in list {
+                        let (proto, name) = match service.proto {
+                            PackProtocol::Tcp => (6, "tcp"),
+                            PackProtocol::Udp => (17, "udp"),
+                        };
+                        if self.services.contains(&(service.port, proto)) {
+                            count += 1;
+                            add(DaiInputKind::Service, &format!("{}/{name}", service.port));
+                        }
+                    }
+                    holds &= count > 0 && (!all || count == list.len());
+                }
+            }
+            if let Some(list) = &rule.any_mdns_service {
+                let mut found = false;
+                for name in list.iter().filter(|name| self.mdns.contains(*name)) {
+                    found = true;
+                    add(DaiInputKind::Mdns, name);
+                }
+                holds &= found;
+            }
+            if let Some(value) = rule.dhcp_server {
+                holds &= value == self.dhcp_server;
+                add(
+                    DaiInputKind::DhcpServer,
+                    if self.dhcp_server { "true" } else { "false" },
+                );
+            }
+            if rule.dhcp_vendor_class.is_some() {
+                let mut found = false;
+                for value in self
+                    .vendor_classes
+                    .iter()
+                    .filter(|value| regex.as_ref().is_some_and(|r| r.is_match(value)))
+                {
+                    found = true;
+                    add(DaiInputKind::DhcpVendorClass, value);
+                }
+                holds &= found;
+            }
+            if holds {
+                result.entry(rule.role).or_default().extend(evidence);
+            }
+        }
+        result
+    }
+
     fn push(
         &mut self,
         input: DaiInputKind,
@@ -339,9 +434,14 @@ impl<'m> DeviceInputs<'m> {
         self.matches.dedup_by(|a, b| a.order() == b.order());
         let matches = &self.matches;
 
-        let device_type = set_or(set.device_type, || {
+        let role_matches = self.role_matches();
+        let roles = infer_roles(&role_matches, set);
+        let mut device_type = set_or(set.device_type, || {
             choose(matches.iter().filter_map(|m| Some((m.device_type?, m))))
         });
+        if device_type.inferred.is_none() && device_type.conflict.is_empty() {
+            device_type = type_from_roles(&roles, &role_matches);
+        }
         let vendor = set_or(set.vendor.clone(), || {
             choose(matches.iter().filter_map(|m| Some((m.vendor?, m))))
         });
@@ -374,10 +474,137 @@ impl<'m> DeviceInputs<'m> {
             os_name,
             os_version,
             vendor,
-            roles: Vec::new(),
+            roles,
             pack_version: self.matcher.tables.version(),
             computed_at: Some(now),
         }
+    }
+}
+
+type RoleMatches = BTreeMap<DaiDeviceRole, Vec<(DaiConfidence, DaiInferenceEvidence)>>;
+
+fn evidence_order(
+    entry: &(DaiConfidence, DaiInferenceEvidence),
+) -> (Reverse<DaiConfidence>, DaiInputKind, Option<&str>, &str) {
+    (
+        Reverse(entry.0),
+        entry.1.input,
+        entry.1.rule_id.as_deref(),
+        &entry.1.observed,
+    )
+}
+
+fn infer_roles(matches: &RoleMatches, set: &DaiOperatorClassification) -> Vec<DaiInferredRole> {
+    matches
+        .keys()
+        .chain(&set.add_roles)
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .difference(&set.remove_roles)
+        .map(|role| {
+            if set.add_roles.contains(role) {
+                return DaiInferredRole {
+                    role: *role,
+                    grade: None,
+                    origin: DaiInferenceOrigin::DeviceOperator,
+                    evidence: Vec::new(),
+                };
+            }
+            let mut entries = matches.get(role).cloned().unwrap_or_default();
+            entries.sort_unstable_by(|a, b| evidence_order(a).cmp(&evidence_order(b)));
+            entries.dedup();
+            DaiInferredRole {
+                role: *role,
+                grade: entries.first().map(|entry| entry.0),
+                origin: DaiInferenceOrigin::Pack,
+                evidence: entries
+                    .into_iter()
+                    .take(MAX_ENTRIES)
+                    .map(|entry| entry.1)
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+fn type_from_roles(
+    roles: &[DaiInferredRole],
+    matches: &RoleMatches,
+) -> DaiInferredField<DaiDeviceType> {
+    let mut candidates = Vec::new();
+    for role in roles {
+        let value = match role.role {
+            DaiDeviceRole::DomainController
+            | DaiDeviceRole::DnsServer
+            | DaiDeviceRole::DhcpServer => DaiDeviceType::Server,
+            DaiDeviceRole::Printer => DaiDeviceType::Printer,
+            DaiDeviceRole::IotCandidate | DaiDeviceRole::SharedIpOwner => continue,
+        };
+        let entries = if role.origin == DaiInferenceOrigin::DeviceOperator {
+            vec![(DaiConfidence::Medium, None)]
+        } else {
+            matches
+                .get(&role.role)
+                .into_iter()
+                .flatten()
+                .map(|(grade, evidence)| {
+                    (
+                        (*grade).min(DaiConfidence::Medium),
+                        evidence.rule_id.clone(),
+                    )
+                })
+                .collect()
+        };
+        for (grade, rule_id) in entries {
+            candidates.push(DaiConflictCandidate {
+                value,
+                grade,
+                evidence: DaiInferenceEvidence {
+                    input: DaiInputKind::Role,
+                    rule_id,
+                    observed: role.role.to_string(),
+                },
+            });
+        }
+    }
+    candidates.sort_unstable_by(|a, b| {
+        (
+            Reverse(a.grade),
+            a.evidence.rule_id.as_deref(),
+            &a.evidence.observed,
+        )
+            .cmp(&(
+                Reverse(b.grade),
+                b.evidence.rule_id.as_deref(),
+                &b.evidence.observed,
+            ))
+    });
+    candidates.dedup();
+    let Some(first) = candidates.first() else {
+        return DaiInferredField::default();
+    };
+    if candidates
+        .iter()
+        .any(|candidate| candidate.value != first.value)
+    {
+        return DaiInferredField {
+            inferred: None,
+            evidence: Vec::new(),
+            conflict: candidates.into_iter().take(MAX_ENTRIES).collect(),
+        };
+    }
+    DaiInferredField {
+        inferred: Some(DaiInferredValue {
+            value: first.value,
+            grade: Some(first.grade),
+            origin: DaiInferenceOrigin::Pack,
+        }),
+        evidence: candidates
+            .into_iter()
+            .take(MAX_ENTRIES)
+            .map(|candidate| candidate.evidence)
+            .collect(),
+        conflict: Vec::new(),
     }
 }
 

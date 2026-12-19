@@ -298,7 +298,11 @@ fn an_observation_that_adds_an_input_computes_its_device() {
         // Evidence only, then rows no rule reads.
         (printer("", "_b._tcp"), all, &[]),
         (service(22), all, &[]),
-        (dhcp_server, all, &["was_dhcp_server"]),
+        (
+            dhcp_server,
+            all,
+            &["was_dhcp_server", "classification.roles"],
+        ),
         (
             agent,
             "? linux:high Ubuntu:high - Acme:high",
@@ -1140,4 +1144,121 @@ fn a_vendor_in_conflict_matches_no_vendor_filter() {
     };
     assert_eq!(listed(&f, &filter("acme")), [] as [Uuid; 0]);
     assert_eq!(listed(&f, &filter("")), [device]);
+}
+
+#[test]
+fn service_roles_are_read_filtered_and_removed_in_one_history_step() {
+    use crate::DaiDeviceRole;
+    let f = classified();
+    observe(&f.store, &ack(m(0), acme(1)), m(0), 10);
+    let device = f.holder(acme(1));
+    let before = f.device(device).version;
+    observe(&f.store, &service(53), m(1), 11);
+    assert_eq!(f.device(device).version, before + 1);
+    assert_eq!(f.values(device), "server:medium - - - Acme:low");
+    let roles = &f.stored(device).unwrap().roles;
+    assert_eq!(roles.len(), 1);
+    assert_eq!(roles[0].role, DaiDeviceRole::DnsServer);
+    let filter = DaiDeviceFilter {
+        roles: Some(vec![DaiDeviceRole::Printer, DaiDeviceRole::DnsServer]),
+        ..Default::default()
+    };
+    assert_eq!(listed(&f, &filter), [device]);
+    assert_eq!(
+        listed(
+            &f,
+            &DaiDeviceFilter {
+                type_unknown: Some(true),
+                ..Default::default()
+            }
+        ),
+        [] as [Uuid; 0]
+    );
+    assert_eq!(
+        listed(
+            &f,
+            &DaiDeviceFilter {
+                device_types: Some(vec![DaiDeviceType::Server]),
+                ..Default::default()
+            }
+        ),
+        [device]
+    );
+    let detail = f.store.dai_device(CUSTOMER, device, NOW).unwrap().unwrap();
+    assert_eq!(&detail.classification.roles, roles);
+    let listed_row = f
+        .store
+        .dai_devices_by_id(CUSTOMER, &[device], NOW)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(listed_row.classification.roles.len(), 1);
+    let answer = f
+        .store
+        .dai_resolve(
+            CUSTOMER,
+            &[DaiResolveItem {
+                site: None,
+                sensors: Vec::new(),
+                ip: ip(ADDR),
+                when: DaiResolveWhen::At(m(1)),
+            }],
+            false,
+            NOW,
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        answer.classification.unwrap().roles,
+        listed_row.classification.roles
+    );
+    // Another supporting service changes evidence only.
+    let mut other = service(53);
+    if let Body::Service { proto, .. } = &mut other {
+        *proto = 17;
+    }
+    observe(&f.store, &other, m(2), 12);
+    assert_eq!(f.device(device).version, before + 1);
+    assert_eq!(f.stored(device).unwrap().roles[0].evidence.len(), 2);
+    f.dai()
+        .remove_service(CUSTOMER, device, 53, 6, &13)
+        .unwrap();
+    assert_eq!(f.device(device).version, before + 1);
+    f.dai()
+        .remove_service(CUSTOMER, device, 53, 17, &14)
+        .unwrap();
+    assert_eq!(f.device(device).version, before + 2);
+    assert_eq!(f.stored(device).unwrap().roles, []);
+    assert!(f.stored(device).unwrap().device_type.value().is_none());
+    let (source, paths) = f.latest_change(device);
+    assert_eq!(source, ChangeSource::Operator);
+    assert!(paths.contains(&"classification.roles".to_string()));
+    assert!(paths.contains(&"classification.device_type".to_string()));
+    assert_eq!(listed(&f, &filter), [] as [Uuid; 0]);
+    f.assert_current(device);
+}
+
+#[test]
+fn retention_removes_a_service_role_and_its_fallback_in_one_step() {
+    let f = classified();
+    observe(&f.store, &ack(m(0), acme(1)), m(0), 10);
+    observe(&f.store, &service(53), m(1), 11);
+    let device = f.holder(acme(1));
+    // Settle binding/activity expiry before crossing the service's boundary.
+    f.retention(m(1) + 180 * DAY);
+    assert_eq!(f.stored(device).unwrap().roles.len(), 1);
+    let version = f.device(device).version;
+    f.retention(m(1) + 180 * DAY + 1);
+    assert_eq!(f.device(device).version, version + 1);
+    assert_eq!(f.stored(device).unwrap().roles, []);
+    assert!(f.stored(device).unwrap().device_type.value().is_none());
+    let (source, paths) = f.latest_change(device);
+    assert_eq!(source, ChangeSource::Expiry);
+    assert!(paths.contains(&"classification.roles".to_string()));
+    assert!(paths.contains(&"classification.device_type".to_string()));
+    f.assert_current(device);
 }

@@ -186,7 +186,7 @@ pub struct DaiResolveAnswer {
     pub site_name: Option<String>,
     /// The representative name when `subject` names a device, if it has one.
     pub device_name: Option<String>,
-    /// The type, OS and vendor, inferred or set by an operator, the device
+    /// The type, OS, vendor and roles, inferred or set by an operator, the device
     /// has now, when `subject` names one.
     pub classification: Option<DaiClassificationSummary>,
     /// The current devices the evidence gives, in id order.

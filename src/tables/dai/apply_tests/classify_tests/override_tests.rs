@@ -320,7 +320,7 @@ fn a_change_is_one_version_and_one_entry_with_both_classifications() {
     }
     assert_eq!(f.everything(), before);
 
-    // Roles change no result, and still are a change.
+    // Added roles are stored in the result and recorded together with the override.
     let with_roles = DaiOperatorClassification {
         add_roles: roles(&[DaiDeviceRole::Printer, DaiDeviceRole::DomainController]),
         remove_roles: roles(&[DaiDeviceRole::DnsServer]),
@@ -340,9 +340,15 @@ fn a_change_is_one_version_and_one_entry_with_both_classifications() {
                 "null",
                 r#"["dns_server"]"#
             ),
+            change(
+                "classification.roles",
+                "null",
+                r#"[{"value":"domain_controller","grade":null,"origin":"device_operator"},{"value":"printer","grade":null,"origin":"device_operator"}]"#
+            ),
         ]
     );
-    assert_eq!(f.stored(device).unwrap().roles, []);
+    assert_eq!(f.stored(device).unwrap().roles.len(), 2);
+    assert!(f.stored(device).unwrap().device_type.in_conflict());
 
     // The detail shows what is stored.
     let detail = f.store.dai_device(CUSTOMER, device, NOW).unwrap().unwrap();
@@ -364,6 +370,7 @@ fn a_change_is_one_version_and_one_entry_with_both_classifications() {
             "classification.os_family",
             "classification.os_name",
             "classification.os_version",
+            "classification.roles",
         ]
     );
     let reset: Vec<_> = f.latest_values(device);
@@ -494,6 +501,16 @@ fn check_merge(
     assert_eq!(after.operator_classification, *expected);
     assert_eq!(after.version, before.version + 1);
     f.assert_current(devices[0]);
+    assert_eq!(
+        f.stored(devices[0])
+            .unwrap()
+            .roles
+            .iter()
+            .map(|r| r.role)
+            .collect::<BTreeSet<_>>(),
+        expected.add_roles
+    );
+
     let (source, paths) = f.latest_change(devices[0]);
     assert_eq!(source, ChangeSource::Operator);
     assert_eq!(
@@ -590,7 +607,11 @@ fn a_merge_takes_what_the_survivor_leaves_open() {
 fn a_split_leaves_the_classification_on_the_original() {
     let f = linux_names();
     let device = f.import_rows(&[row("asset", &[acme(1), globex(2)])])[0];
-    f.set(device, &named("Ubuntu")).unwrap();
+    let set = DaiOperatorClassification {
+        add_roles: roles(&[DaiDeviceRole::IotCandidate]),
+        ..named("Ubuntu")
+    };
+    f.set(device, &set).unwrap();
     let moved = [DaiIdentifier::from(&id(globex(2)))];
     let new = f
         .dai()
@@ -599,10 +620,14 @@ fn a_split_leaves_the_classification_on_the_original() {
     assert_eq!(f.values(device), "- linux:set Ubuntu:set - Acme:low");
     assert_eq!(f.values(new), "- - - - Globex:low");
     assert_eq!(f.device(new).operator_classification, none());
+    assert_eq!(f.stored(new).unwrap().roles, []);
     assert_eq!(
-        f.device(device).operator_classification,
-        linux(named("Ubuntu"))
+        f.stored(device).unwrap().roles[0].role,
+        DaiDeviceRole::IotCandidate
     );
+    f.assert_current(device);
+    f.assert_current(new);
+    assert_eq!(f.device(device).operator_classification, linux(set));
 }
 
 // ---- Concurrency ----

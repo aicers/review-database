@@ -1213,23 +1213,8 @@ impl Store {
     /// current time, with the applied classification pack, so this call can
     /// change the device's version: if the value, grade or origin of any
     /// field changes, it gives the device one version step and one change
-    /// entry of source operator. No rule uses services yet, so removing one
-    /// yields no inference candidate; a change comes only from the device's
-    /// other inputs, where its stored classification was not computed with
-    /// the applied pack. Either of these can be the cause:
-    ///
-    /// - The device has no stored classification: it was never computed.
-    ///   This first computation starts from an empty classification and can
-    ///   infer a value, such as a vendor from the device's MAC, with no
-    ///   pack applied after an earlier computation, as there was none.
-    /// - A pack was applied since the device was last computed, and
-    ///   [`recompute_dai_customer`](Self::recompute_dai_customer) has not
-    ///   reached it yet, or no recompute runs for its customer.
-    ///
-    /// A device whose classification was already computed with the applied
-    /// pack, as by an observation or by the recompute, gets the same values,
-    /// grades and origins, and so no version step. A flag already set
-    /// changes nothing.
+    /// entry of source operator. Removing a service can remove roles that
+    /// depended on it and the type filled from those roles, in that same step.
     ///
     /// # Errors
     ///
@@ -1258,7 +1243,7 @@ impl Store {
     /// OS family is stored as that name's family, whether or not it is given.
     /// What is stored decides the device's [`DaiDeviceClassification`], as
     /// described there, and is not checked again when another pack is
-    /// applied. The role sets are stored and returned and have no effect yet.
+    /// applied. The role sets add or remove inferred roles and may fill an empty type.
     ///
     /// The change and the computation it causes are one transaction, one
     /// version step and one change entry of source operator, even if the

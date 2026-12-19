@@ -771,3 +771,31 @@ fn a_restore_brings_back_the_override_and_the_progress() {
     assert_eq!(f.behind("20261219.1"), NO_DEVICE);
     assert_eq!(f.values(devices[0]), "- linux:set Ubuntu:set - Globex:low");
 }
+
+#[test]
+fn role_only_pack_changes_are_counted_and_recomputed() {
+    let f = classified();
+    observe(&f.store, &ack(m(0), acme(1)), m(0), 10);
+    let device = f.holder(acme(1));
+    // A pack type candidate prevents role fallback, isolating the role change.
+    observe(&f.store, &printer("", "_a._tcp"), m(1), 11);
+    f.finish_recompute();
+    stage_pack(&f.store, "20261219.1", |pack| {
+        pack.roles = serde_json::from_value(serde_json::json!([
+            {"id":"role-new","role":"iot_candidate","grade":"low","dhcp_server":false}
+        ]))
+        .unwrap();
+    });
+    let preview = f
+        .store
+        .preview_classification_pack(v("20261219.1"), CUSTOMER)
+        .unwrap();
+    assert_eq!(preview, 1);
+    let version = f.device(device).version;
+    apply_stored(&f.store, "20261219.1");
+    f.finish_recompute();
+    assert_eq!(f.device(device).version, version + 1);
+    assert_eq!(f.latest_change(device).1, ["classification.roles"]);
+    assert_eq!(f.recomputed().len(), 1);
+    f.assert_current(device);
+}

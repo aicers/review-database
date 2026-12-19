@@ -29,8 +29,8 @@ use super::{
     view::{CustomerView, in_effect_at, reported_end},
 };
 use crate::classification::{
-    DaiClassificationSummary, DaiDeviceClassification, DaiDeviceType, DaiOperatorClassification,
-    DaiOsFamily, PackVersion,
+    DaiClassificationSummary, DaiDeviceClassification, DaiDeviceRole, DaiDeviceType,
+    DaiOperatorClassification, DaiOsFamily, PackVersion,
 };
 
 /// How long an IP device row stays listed after its last seen time: 30
@@ -323,9 +323,11 @@ pub struct DaiDeviceFilter {
     /// Matches a device whose `[first seen, last seen]` overlaps it; a
     /// device with no seen times never matches.
     pub seen: Option<DaiTimeRange>,
-    /// The device types, inferred or set by an operator. Like the next two,
-    /// it matches no device whose field is empty or in conflict.
+    /// The device types, inferred or set by an operator. Like OS family and
+    /// vendor filters, it matches no empty or conflicting field.
     pub device_types: Option<Vec<DaiDeviceType>>,
+    /// Matches at least one stored role, of any grade or origin.
+    pub roles: Option<Vec<DaiDeviceRole>>,
     /// The OS families.
     pub os_families: Option<Vec<DaiOsFamily>>,
     /// A part of the vendor, ignoring case and surrounding whitespace; an
@@ -374,7 +376,7 @@ pub struct DaiDeviceListRow {
     /// The binding with the latest start, for a device with no current IP
     /// that has a binding.
     pub latest_binding: Option<DaiBindingSpan>,
-    /// The type, OS and vendor.
+    /// The type, OS, vendor and roles.
     pub classification: DaiClassificationSummary,
 }
 
@@ -607,6 +609,12 @@ fn classification_matches(
         .device_types
         .as_ref()
         .is_none_or(|types| device_type.is_some_and(|value| types.contains(value)))
+        && filter.roles.as_ref().is_none_or(|roles| {
+            classification
+                .roles
+                .iter()
+                .any(|role| roles.contains(&role.value))
+        })
         && filter.os_families.as_ref().is_none_or(|families| {
             let family = classification.os_family.value();
             family.is_some_and(|value| families.contains(value))

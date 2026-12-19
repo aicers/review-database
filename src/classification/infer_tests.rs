@@ -985,3 +985,209 @@ fn a_set_field_wins_and_the_open_ones_follow_it() {
     assert_eq!(of(&["m", "p"], device_type), "server:set - - - ?");
     assert_eq!(of(&["m"], vendor), "media:medium - - - Initech:set");
 }
+
+fn role_pack(rows: serde_json::Value) -> ClassificationPack {
+    let mut pack = test_pack();
+    pack.roles = serde_json::from_value(rows).unwrap();
+    pack
+}
+
+#[test]
+fn role_conditions_use_the_whole_device_and_exact_protocols_and_names() {
+    let pack = role_pack(serde_json::json!([{
+        "id":"whole", "role":"printer", "grade":"high",
+        "all_services":[{"port":88,"proto":"tcp"},{"port":389,"proto":"tcp"}],
+        "any_service":[{"port":53,"proto":"udp"}],
+        "any_mdns_service":["_printer._tcp"], "dhcp_server":false,
+        "dhcp_vendor_class":"^(Print|ff)$"
+    }]));
+    for missing in 0..8 {
+        let result = classify(&pack, |inputs| {
+            if missing != 1 {
+                inputs.add_service(88, 6);
+            }
+            inputs.add_service(389, if missing == 2 { 17 } else { 6 });
+            if missing != 3 {
+                inputs.add_service(53, 17);
+            }
+            let name = if missing == 4 {
+                "_printer._tcp.local"
+            } else {
+                "_printer._tcp"
+            };
+            inputs.add_body(&mdns(&[name], &[]));
+            inputs.add_body(&mdns(&[name], &[]));
+            inputs.set_dhcp_server(missing == 5);
+            let mut dhcp = Dhcp::new(&[]);
+            dhcp.class_id = match missing {
+                6 => vec![],
+                7 => vec![0xff],
+                _ => b"Print".to_vec(),
+            };
+            inputs.add_body(&dhcp.body());
+        });
+        if missing == 0 || missing == 7 {
+            assert_eq!(result.roles.len(), 1);
+            let role = &result.roles[0];
+            assert_eq!(role.grade, Some(HIGH));
+            assert_eq!(role.evidence.len(), 6);
+            assert_eq!(result.device_type.value(), Some(&DaiDeviceType::Printer));
+            assert_eq!(result.device_type.inferred.unwrap().grade, Some(MEDIUM));
+        } else {
+            assert!(result.roles.is_empty(), "case {missing}");
+        }
+    }
+    for condition in ["all_services", "any_service", "any_mdns_service"] {
+        let mut row =
+            serde_json::json!({"id":"empty","role":"dns_server","grade":"low","dhcp_server":false});
+        row[condition] = serde_json::json!([]);
+        let pack = role_pack(serde_json::json!([row]));
+        assert_eq!(classify(&pack, |_| {}).roles, []);
+    }
+}
+
+#[test]
+fn roles_aggregate_without_raising_and_overrides_replace_or_remove() {
+    let mut rows = Vec::new();
+    for n in 0..20 {
+        rows.push(serde_json::json!({"id":format!("r{n:02}"),"role":"dns_server","grade":if n==0 {"high"} else {"medium"},"dhcp_server":false}));
+    }
+    let pack = role_pack(serde_json::json!(rows));
+    let result = classify(&pack, |_| {});
+    assert_eq!(result.roles.len(), 1);
+    assert_eq!(result.roles[0].grade, Some(HIGH));
+    assert_eq!(result.roles[0].evidence.len(), 16);
+    assert_eq!(result.device_type.evidence.len(), 16);
+    let set = DaiOperatorClassification {
+        add_roles: [DaiDeviceRole::DnsServer].into(),
+        ..Default::default()
+    };
+    let added = classify_set(&pack, &set, |_| {});
+    assert_eq!(added.roles[0].grade, None);
+    assert_eq!(added.roles[0].origin, DaiInferenceOrigin::DeviceOperator);
+    assert_eq!(added.roles[0].evidence, []);
+    assert_eq!(added.device_type.evidence[0].rule_id, None);
+    let set = DaiOperatorClassification {
+        remove_roles: set.add_roles,
+        ..Default::default()
+    };
+    let removed = classify_set(&pack, &set, |_| {});
+    assert_eq!(removed.roles, []);
+    assert!(removed.device_type.value().is_none());
+    assert_eq!(result, classify(&pack, |_| {}));
+}
+
+#[test]
+fn role_type_candidates_keep_all_grades_and_respect_existing_types() {
+    for role in [
+        "domain_controller",
+        "dns_server",
+        "dhcp_server",
+        "printer",
+        "iot_candidate",
+    ] {
+        for grade in ["low", "medium", "high"] {
+            let pack = role_pack(
+                serde_json::json!([{"id":"r","role":role,"grade":grade,"dhcp_server":false}]),
+            );
+            let result = classify(&pack, |_| {});
+            if role == "iot_candidate" {
+                assert!(result.device_type.value().is_none());
+                continue;
+            }
+            assert_eq!(
+                result.device_type.inferred.as_ref().unwrap().grade,
+                Some(if grade == "low" { LOW } else { MEDIUM })
+            );
+            let set = DaiOperatorClassification {
+                device_type: Some(DaiDeviceType::Iot),
+                ..Default::default()
+            };
+            assert_eq!(
+                classify_set(&pack, &set, |_| {}).device_type.value(),
+                Some(&DaiDeviceType::Iot)
+            );
+        }
+    }
+    for grade in ["low", "medium", "high"] {
+        let pack = role_pack(serde_json::json!([
+            {"id":"s","role":"dns_server","grade":grade,"dhcp_server":false},
+            {"id":"p","role":"printer","grade":"medium","dhcp_server":false}
+        ]));
+        let result = classify(&pack, |_| {});
+        assert!(result.device_type.in_conflict());
+        assert_eq!(result.device_type.conflict.len(), 2);
+    }
+    let matcher = Matcher::new(Arc::new(ClassificationTables::default()));
+    let set = DaiOperatorClassification {
+        add_roles: [DaiDeviceRole::Printer].into(),
+        ..Default::default()
+    };
+    let result = matcher.inputs().classify(&set, NOW);
+    assert_eq!(result.roles[0].origin, DaiInferenceOrigin::DeviceOperator);
+    assert_eq!(result.device_type.value(), Some(&DaiDeviceType::Printer));
+    assert_eq!(
+        result.device_type.inferred.unwrap().origin,
+        DaiInferenceOrigin::Pack
+    );
+}
+
+#[test]
+fn any_pack_type_candidate_prevents_role_fallback() {
+    let mut pack = role_pack(serde_json::json!([
+        {"id":"role","role":"dns_server","grade":"high","dhcp_server":false}
+    ]));
+    for rule in &mut pack.mdns {
+        rule.grade = LOW;
+    }
+    let result = classify(&pack, |inputs| inputs.add_body(&mdns(&["_ipp._tcp"], &[])));
+    assert_eq!(result.device_type.value(), Some(&DaiDeviceType::Printer));
+    assert_eq!(result.device_type.inferred.unwrap().grade, Some(LOW));
+    assert!(
+        result
+            .device_type
+            .evidence
+            .iter()
+            .all(|entry| entry.input != DaiInputKind::Role)
+    );
+    pack.ssdp[0].grade = LOW;
+    let result = classify(&pack, |inputs| {
+        inputs.add_body(&mdns(&["_ipp._tcp"], &[]));
+        inputs.add_body(&ssdp("Globex TV"));
+    });
+    assert!(result.device_type.in_conflict());
+    assert_eq!(result.device_type.conflict.len(), 2);
+    assert!(
+        result
+            .device_type
+            .conflict
+            .iter()
+            .all(|candidate| candidate.evidence.input != DaiInputKind::Role)
+    );
+}
+
+#[test]
+fn role_evidence_is_bounded_and_input_order_does_not_raise_the_grade() {
+    let pack = role_pack(serde_json::json!([
+        {"id":"r","role":"iot_candidate","grade":"medium", "dhcp_server":false,
+         "any_mdns_service":["_thing._udp"], "dhcp_vendor_class":"^x"}
+    ]));
+    let mut dhcp = Dhcp::new(&[]);
+    dhcp.class_id = vec![b'x'; 2048];
+    let a = classify(&pack, |inputs| {
+        inputs.add_body(&dhcp.body());
+        inputs.add_body(&mdns(&["_thing._udp"], &[]));
+    });
+    let b = classify(&pack, |inputs| {
+        inputs.add_body(&mdns(&["_thing._udp"], &[]));
+        inputs.add_body(&dhcp.body());
+        inputs.add_body(&dhcp.body());
+    });
+    assert_eq!(a, b);
+    assert_eq!(a.roles[0].grade, Some(MEDIUM));
+    assert_eq!(a.roles[0].evidence.len(), 3);
+    assert_eq!(
+        a.roles[0].evidence.iter().map(|e| e.observed.len()).max(),
+        Some(1024)
+    );
+}
