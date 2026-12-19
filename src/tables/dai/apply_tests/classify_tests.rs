@@ -1,6 +1,9 @@
 //! Tests of the stored device classifications: what computes a device, the
 //! history it leaves, the races it survives and the reads that show it.
 
+mod override_tests;
+mod recompute_tests;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use review_protocol::types::{DaiDhcpClientMsg, DaiObservationBody as Body};
@@ -12,9 +15,9 @@ use super::*;
 use crate::{
     ClassificationPack, ClassificationPackOrigin, DaiClassificationSummary, DaiConfidence,
     DaiDeviceClassification, DaiDeviceFilter, DaiDeviceType, DaiIdentifier, DaiIdentifierKind,
-    DaiImportOutcome, DaiImportRow, DaiInferredField, DaiInputKind, DaiOsFamily, DaiPageDirection,
-    DaiPageRequest, DaiResolveItem, DaiResolveWhen, NewClassificationPack, PackVersion,
-    classification::tests::test_pack,
+    DaiImportOutcome, DaiImportRow, DaiInferenceOrigin, DaiInferredField, DaiInputKind,
+    DaiOsFamily, DaiPageDirection, DaiPageRequest, DaiResolveItem, DaiResolveWhen,
+    NewClassificationPack, PackVersion, classification::tests::test_pack,
 };
 
 const ADDR: &str = "10.0.0.1";
@@ -148,12 +151,20 @@ fn classified() -> Fixture {
 }
 
 /// Returns the value and grade of each field, in the order type, family,
-/// name, version, vendor, `?` for a conflict and `-` for an empty one.
+/// name, version, vendor, `?` for a conflict, `-` for an empty one and `set`
+/// as the grade of a value an operator set.
 fn text(summary: &DaiClassificationSummary) -> String {
     macro_rules! field {
         ($field:expr) => {
             match &$field.inferred {
-                Some(inferred) => format!("{}:{}", inferred.value, inferred.grade),
+                Some(inferred) => {
+                    let (origin, grade) = match inferred.grade {
+                        Some(grade) => (DaiInferenceOrigin::Pack, grade.to_string()),
+                        None => (DaiInferenceOrigin::DeviceOperator, "set".to_string()),
+                    };
+                    assert_eq!(inferred.origin, origin);
+                    format!("{}:{grade}", inferred.value)
+                }
                 None if $field.in_conflict => "?".to_string(),
                 None => "-".to_string(),
             }

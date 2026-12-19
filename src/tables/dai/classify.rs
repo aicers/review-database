@@ -1,5 +1,6 @@
 //! The stored classifications of devices: when a device is computed, what
-//! from, and what keeps the result that of all its inputs.
+//! from, and what keeps the result that of all its inputs. Computing every
+//! device again after an apply is in [`recompute`](super::recompute).
 //!
 //! A change of an input marks the device's edit (see
 //! [`DeviceEdit::mark_inputs_changed`]), and
@@ -25,7 +26,7 @@ use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use super::{
-    Dai, KeyReader, Txn,
+    Dai, DaiRead, KeyReader, Txn,
     device::{
         DeviceRow, Identifier, IdentifierKind, SeenTimes, ServiceRow, decode_software_key,
         device_key, device_prefix, identifier_key,
@@ -35,7 +36,9 @@ use super::{
 };
 use crate::{
     Map,
-    classification::{DaiClassificationSummary, DaiDeviceClassification, Matcher},
+    classification::{
+        ClassificationTables, DaiClassificationSummary, DaiDeviceClassification, Matcher,
+    },
 };
 
 /// What the computations of one transaction share: their time and the rule
@@ -64,6 +67,12 @@ impl Classifier {
             .context("the DAI tables were opened without the classification packs")?;
         let tables = packs.tables_for(dai.db, txn)?;
         Ok(self.matcher.get_or_init(|| Matcher::new(tables)))
+    }
+
+    /// Returns the tables the computations within `txn` use: those of the
+    /// pack applied when it commits.
+    pub(super) fn tables(&self, dai: &Dai<'_>, txn: &Txn<'_>) -> Result<&ClassificationTables> {
+        self.matcher(dai, txn).map(Matcher::tables)
     }
 }
 
@@ -139,7 +148,7 @@ impl Dai<'_> {
     }
 
     /// Computes the classification of `device`, whose row is `row`, from the
-    /// inputs `txn` sees.
+    /// inputs `txn` sees and what an operator set on it.
     ///
     /// The caller has read the stored classification for update and writes
     /// the result back, even an equal one.
@@ -152,6 +161,20 @@ impl Dai<'_> {
         classifier: &Classifier,
     ) -> Result<DaiDeviceClassification> {
         let matcher = classifier.matcher(self, txn)?;
+        self.classify_with(matcher, txn, customer, device, row, classifier.now)
+    }
+
+    /// Returns the classification `matcher` gives `device`, whose row is
+    /// `row`, from the inputs `reader` sees, as computed at `now`.
+    pub(super) fn classify_with(
+        &self,
+        matcher: &Matcher,
+        reader: &(impl DaiRead + ?Sized),
+        customer: u32,
+        device: Uuid,
+        row: &DeviceRow,
+        now: i64,
+    ) -> Result<DaiDeviceClassification> {
         let mut inputs = matcher.inputs();
         if matcher.has_rules() {
             for id in &row.identifiers {
@@ -160,22 +183,22 @@ impl Dai<'_> {
                 }
                 inputs.add_mac(&id.value);
                 let prefix = fingerprint_prefix(customer, &id.value);
-                for (_, value) in Self::scan(&self.fingerprints, txn, &prefix)? {
+                for (_, value) in Self::scan(&self.fingerprints, reader, &prefix)? {
                     let stored: ObservedRow = super::super::deserialize(&value)?;
                     inputs.add_body(&stored.body);
                 }
             }
             let prefix = device_prefix(customer, device);
-            for (_, value) in Self::scan(&self.attributes, txn, &prefix)? {
+            for (_, value) in Self::scan(&self.attributes, reader, &prefix)? {
                 let stored: AttributeRow = super::super::deserialize(&value)?;
                 inputs.add_body(&stored.observed.body);
             }
-            for (key, _) in Self::scan(&self.software, txn, &prefix)? {
+            for (key, _) in Self::scan(&self.software, reader, &prefix)? {
                 let (_, side, source, text) = decode_software_key(&key)?;
                 inputs.add_software(side_from_number(side)?, source_from_number(source)?, &text);
             }
         }
-        Ok(inputs.classify(classifier.now))
+        Ok(inputs.classify(&row.operator_classification, now))
     }
 
     /// Returns the device a DHCP fingerprint of `mac` that `txn` adds or

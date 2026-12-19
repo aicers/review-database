@@ -29,7 +29,8 @@ use super::{
     view::{CustomerView, in_effect_at, reported_end},
 };
 use crate::classification::{
-    DaiClassificationSummary, DaiDeviceClassification, DaiDeviceType, DaiOsFamily,
+    DaiClassificationSummary, DaiDeviceClassification, DaiDeviceType, DaiOperatorClassification,
+    DaiOsFamily, PackVersion,
 };
 
 /// How long an IP device row stays listed after its last seen time: 30
@@ -205,6 +206,15 @@ pub enum DaiChangeSource {
     Operator,
     /// Retention.
     Expiry,
+    /// The recompute after a classification pack was applied, which changed
+    /// the device's classification.
+    RuleRecompute {
+        /// The version the replaced classification was computed with; `None`
+        /// if it was never computed or computed with no pack applied.
+        from: Option<PackVersion>,
+        /// The version applied.
+        to: PackVersion,
+    },
 }
 
 impl From<ChangeSource> for DaiChangeSource {
@@ -214,6 +224,7 @@ impl From<ChangeSource> for DaiChangeSource {
             ChangeSource::Import => Self::Import,
             ChangeSource::Operator => Self::Operator,
             ChangeSource::Expiry => Self::Expiry,
+            ChangeSource::RuleRecompute { from, to } => Self::RuleRecompute { from, to },
         }
     }
 }
@@ -312,13 +323,13 @@ pub struct DaiDeviceFilter {
     /// Matches a device whose `[first seen, last seen]` overlaps it; a
     /// device with no seen times never matches.
     pub seen: Option<DaiTimeRange>,
-    /// The inferred device types. Like the next two, it matches no device
-    /// whose field is empty or in conflict.
+    /// The device types, inferred or set by an operator. Like the next two,
+    /// it matches no device whose field is empty or in conflict.
     pub device_types: Option<Vec<DaiDeviceType>>,
-    /// The inferred OS families.
+    /// The OS families.
     pub os_families: Option<Vec<DaiOsFamily>>,
-    /// A part of the inferred vendor, ignoring case and surrounding
-    /// whitespace; an empty one matches every device.
+    /// A part of the vendor, ignoring case and surrounding whitespace; an
+    /// empty one matches every device.
     pub vendor: Option<String>,
     /// `true` matches the devices whose type is empty or in conflict,
     /// `false` the others.
@@ -363,7 +374,7 @@ pub struct DaiDeviceListRow {
     /// The binding with the latest start, for a device with no current IP
     /// that has a binding.
     pub latest_binding: Option<DaiBindingSpan>,
-    /// The inferred type, OS and vendor.
+    /// The type, OS and vendor.
     pub classification: DaiClassificationSummary,
 }
 
@@ -514,8 +525,12 @@ pub struct DaiDeviceDetail {
     pub dhcp_fingerprints: Vec<super::DaiDhcpFingerprint>,
     /// Observed attributes, by kind number then newest last sighting first.
     pub observed_attributes: Vec<super::DaiObservedAttribute>,
-    /// What is inferred of the device; empty if it was never computed.
+    /// The type, OS and vendor of the device; empty if it was never
+    /// computed.
     pub classification: DaiDeviceClassification,
+    /// What an operator set of the classification, as it is stored: with a
+    /// set OS name, its family is set too.
+    pub operator_classification: DaiOperatorClassification,
     /// In version order.
     pub changes: Vec<DaiDeviceChange>,
     /// The old ids aliased to it, ordered by time and then id.
@@ -1028,6 +1043,7 @@ impl Dai<'_> {
             dhcp_fingerprints,
             observed_attributes,
             classification: self.classification_in(&snapshot, customer, current)?,
+            operator_classification: row.operator_classification,
             changes,
             aliases,
         }))

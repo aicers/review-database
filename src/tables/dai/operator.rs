@@ -1,5 +1,5 @@
 //! The operator operations on the DAI device tables: import, merge, split,
-//! state change and service removal.
+//! state change, service removal and the operator's classification.
 //!
 //! Each is one optimistic transaction per unit (a whole call, or one import
 //! row), retried from the start on a commit conflict, that reads every row
@@ -41,7 +41,10 @@ use super::{
         decode_software_key, device_prefix, service_key, software_key, valid_mac,
     },
 };
-use crate::EXCLUSIVE;
+use crate::{
+    EXCLUSIVE,
+    classification::{ClassificationTables, DaiDeviceRole, DaiOperatorClassification, DaiOsFamily},
+};
 
 /// The most rows one [`Store::import_dai_devices`](crate::Store::import_dai_devices)
 /// call takes.
@@ -209,6 +212,39 @@ pub enum DaiDeviceError {
         port: u16,
         protocol: u8,
     },
+    /// The expected version is not the version of the device.
+    #[error("the expected device version is not the stored version {stored}")]
+    StaleDeviceVersion { stored: u64 },
+    /// The applied classification pack has no such OS name, or no pack is
+    /// applied.
+    #[error("the OS name is not in the vocabulary of the applied classification pack")]
+    UnknownOsName,
+    /// The applied classification pack has no such OS version of any OS name,
+    /// or no pack is applied.
+    #[error("the OS version is not in the vocabulary of the applied classification pack")]
+    UnknownOsVersion,
+    /// The applied classification pack has no such vendor, or no pack is
+    /// applied.
+    #[error("the vendor is not in the vocabulary of the applied classification pack")]
+    UnknownVendor,
+    /// The OS name is of another OS family than the one given.
+    #[error("the OS name is of family {family}, not the one given")]
+    OsFamilyMismatch {
+        /// The family of the name in the applied classification pack.
+        family: DaiOsFamily,
+    },
+    /// An OS version is given without an OS name.
+    #[error("an OS version needs an OS name")]
+    OsVersionWithoutName,
+    /// The OS version is only one of other OS names than the one given.
+    #[error("the OS version is not one of the OS name")]
+    OsVersionOfOtherName,
+    /// `shared_ip_owner` is among the added or the removed roles.
+    #[error("role {} cannot be added or removed", DaiDeviceRole::SharedIpOwner)]
+    SharedIpOwnerRole,
+    /// A role is among both the added and the removed roles.
+    #[error("role {role} is both added and removed")]
+    RoleAddedAndRemoved { role: DaiDeviceRole },
 }
 
 /// Lists `devices` for an error message.
@@ -388,6 +424,61 @@ fn names_any(row: &IdentifierRow, devices: &BTreeSet<Uuid>) -> bool {
             .any(|owner| devices.contains(&owner.device))
 }
 
+/// Returns `given`, checked against `tables`, as it is stored: with a set OS
+/// name, the family is the name's.
+fn checked_classification(
+    given: &DaiOperatorClassification,
+    tables: &ClassificationTables,
+) -> Result<DaiOperatorClassification, DaiDeviceError> {
+    let has_version = |known: &[String], version: &str| known.iter().any(|v| v == version);
+    let mut family = given.os_family;
+    let mut name_versions = None;
+    if let Some(name) = &given.os_name {
+        let Some(known) = tables.os_names().iter().find(|known| known.name == *name) else {
+            return Err(DaiDeviceError::UnknownOsName);
+        };
+        family = Some(known.family);
+        name_versions = Some(&known.versions);
+    }
+    if let Some(version) = &given.os_version
+        && !tables
+            .os_names()
+            .iter()
+            .any(|known| has_version(&known.versions, version))
+    {
+        return Err(DaiDeviceError::UnknownOsVersion);
+    }
+    if let Some(vendor) = &given.vendor
+        && !tables.vendors().contains(vendor)
+    {
+        return Err(DaiDeviceError::UnknownVendor);
+    }
+    if let (Some(given), Some(family)) = (given.os_family, family)
+        && given != family
+    {
+        return Err(DaiDeviceError::OsFamilyMismatch { family });
+    }
+    if let Some(version) = &given.os_version {
+        let Some(versions) = name_versions else {
+            return Err(DaiDeviceError::OsVersionWithoutName);
+        };
+        if !has_version(versions, version) {
+            return Err(DaiDeviceError::OsVersionOfOtherName);
+        }
+    }
+    let shared = DaiDeviceRole::SharedIpOwner;
+    if given.add_roles.contains(&shared) || given.remove_roles.contains(&shared) {
+        return Err(DaiDeviceError::SharedIpOwnerRole);
+    }
+    if let Some(&role) = given.add_roles.intersection(&given.remove_roles).next() {
+        return Err(DaiDeviceError::RoleAddedAndRemoved { role });
+    }
+    Ok(DaiOperatorClassification {
+        os_family: family,
+        ..given.clone()
+    })
+}
+
 impl Dai<'_> {
     /// Runs `attempt` in an optimistic transaction and commits it, retrying
     /// from the start on a commit conflict, as [`Dai::write`] does, except
@@ -402,7 +493,10 @@ impl Dai<'_> {
     /// every row it read, so a conflict retries it against the new state,
     /// and only a failure every row read still supports is returned. A
     /// refusal is always decided before anything is written.
-    fn write_operation<T>(&self, mut attempt: impl FnMut(&Txn<'_>) -> Result<T>) -> Result<T> {
+    pub(super) fn write_operation<T>(
+        &self,
+        mut attempt: impl FnMut(&Txn<'_>) -> Result<T>,
+    ) -> Result<T> {
         crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();
             let result = attempt(&txn);
@@ -539,6 +633,7 @@ impl Dai<'_> {
                         operator_asset_id: None,
                         memo: String::new(),
                         fixed_ips: BTreeSet::new(),
+                        operator_classification: DaiOperatorClassification::default(),
                         version: 0,
                     },
                     true,
@@ -720,7 +815,9 @@ impl Dai<'_> {
 
         // The device rows.
         let edit = edits.existing(self, txn, customer, survivor)?;
+        let mut classification = edit.row.operator_classification.clone();
         for row in &rows {
+            classification.absorb(&row.operator_classification);
             for id in &row.identifiers {
                 edit.add_identifier(id);
             }
@@ -742,6 +839,7 @@ impl Dai<'_> {
             let fixed_ips = edit.row.fixed_ips.union(&row.fixed_ips).cloned().collect();
             edit.set_fixed_ips(fixed_ips);
         }
+        edit.set_operator_classification(classification)?;
         edit.mark(ChangeKind::Merged, first_absorbed);
         for &device in &absorbed {
             let edit = edits.existing(self, txn, customer, device)?;
@@ -1078,6 +1176,7 @@ impl Dai<'_> {
                 operator_asset_id: None,
                 memo: String::new(),
                 fixed_ips: BTreeSet::new(),
+                operator_classification: DaiOperatorClassification::default(),
                 version: 0,
             },
             false,
@@ -1151,6 +1250,49 @@ impl Dai<'_> {
                 &Classifier::new(now),
             )?;
             Ok(())
+        })
+    }
+
+    /// Replaces what an operator set of the classification of `device`, whose
+    /// version the caller takes for `expected_version`, by `given` at the
+    /// time `clock` gives, as
+    /// [`Store::set_dai_device_classification`](crate::Store::set_dai_device_classification)
+    /// describes, and returns the device's version afterwards.
+    pub(crate) fn set_operator_classification(
+        &self,
+        customer: u32,
+        device: Uuid,
+        expected_version: u64,
+        given: &DaiOperatorClassification,
+        clock: &dyn Clock,
+    ) -> Result<u64> {
+        self.write_operation(|txn| {
+            let now = clock.now()?;
+            let current = self
+                .resolve_device(txn, customer, device)?
+                .ok_or(DaiDeviceError::UnknownDevice { device })?;
+            let mut edits = DeviceEdits::default();
+            let edit = edits.existing(self, txn, customer, current)?;
+            let version = edit.row.version;
+            if version != expected_version {
+                return Err(DaiDeviceError::StaleDeviceVersion { stored: version }.into());
+            }
+            let classifier = Classifier::new(now);
+            let set = checked_classification(given, classifier.tables(self, txn)?)?;
+            if set == edit.row.operator_classification {
+                return Ok(version);
+            }
+            edit.set_operator_classification(set)?;
+            edits.flush(
+                self,
+                txn,
+                customer,
+                ChangeSource::Operator,
+                now,
+                &classifier,
+            )?;
+            // A field of it changed, which is one version step.
+            Ok(version.wrapping_add(1))
         })
     }
 

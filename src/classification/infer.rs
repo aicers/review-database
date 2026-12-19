@@ -15,7 +15,8 @@ use review_protocol::types::{DaiObservationBody, DaiSide, DaiSoftwareSource};
 use super::{
     ClassificationTables, DaiConfidence, DaiConflictCandidate, DaiDeviceClassification,
     DaiDeviceType, DaiInferenceEvidence, DaiInferenceOrigin, DaiInferredField, DaiInferredValue,
-    DaiInputKind, DaiOsFamily, PackDhcpRule, PackMdnsRule, PackResult, PackSynRule,
+    DaiInputKind, DaiOperatorClassification, DaiOsFamily, PackDhcpRule, PackMdnsRule, PackResult,
+    PackSynRule,
     pack::{INITIAL_TTLS, OUI_BITS},
     tables::CompiledRules,
 };
@@ -91,6 +92,11 @@ impl Matcher {
             tables,
             texts: RefCell::default(),
         }
+    }
+
+    /// Returns the tables it matches against.
+    pub(crate) fn tables(&self) -> &ClassificationTables {
+        &self.tables
     }
 
     /// Returns whether a pack is applied; without one no input matches.
@@ -321,31 +327,47 @@ impl<'m> DeviceInputs<'m> {
         });
     }
 
-    /// Returns the classification the inputs give, computed at `now`.
-    pub(crate) fn classify(mut self, now: i64) -> DaiDeviceClassification {
+    /// Returns the classification the inputs give a device on which an
+    /// operator set `set`, computed at `now`.
+    pub(crate) fn classify(
+        mut self,
+        set: &DaiOperatorClassification,
+        now: i64,
+    ) -> DaiDeviceClassification {
         self.matches
             .sort_unstable_by(|a, b| a.order().cmp(&b.order()));
         self.matches.dedup_by(|a, b| a.order() == b.order());
         let matches = &self.matches;
 
-        let device_type = choose(matches.iter().filter_map(|m| Some((m.device_type?, m))));
-        let vendor = choose(matches.iter().filter_map(|m| Some((m.vendor?, m))));
-        let os_family: DaiInferredField<DaiOsFamily> =
-            choose(matches.iter().filter_map(|m| Some((m.os_family?, m))));
+        let device_type = set_or(set.device_type, || {
+            choose(matches.iter().filter_map(|m| Some((m.device_type?, m))))
+        });
+        let vendor = set_or(set.vendor.clone(), || {
+            choose(matches.iter().filter_map(|m| Some((m.vendor?, m))))
+        });
+        // A set name has its family set with it, so going down from the
+        // family keeps the open fields consistent with the set ones.
+        let os_family = set_or(set.os_family, || {
+            choose(matches.iter().filter_map(|m| Some((m.os_family?, m))))
+        });
         let family = os_family.value().copied();
-        let os_name: DaiInferredField<String> = choose(
-            matches
-                .iter()
-                .filter(|m| family.is_some() && m.os_family == family)
-                .filter_map(|m| Some((m.os_name?, m))),
-        );
+        let os_name = set_or(set.os_name.clone(), || {
+            choose(
+                matches
+                    .iter()
+                    .filter(|m| family.is_some() && m.os_family == family)
+                    .filter_map(|m| Some((m.os_name?, m))),
+            )
+        });
         let name = os_name.value().map(String::as_str);
-        let os_version = choose(
-            matches
-                .iter()
-                .filter(|m| name.is_some() && m.os_name == name)
-                .filter_map(|m| Some((m.os_version?, m))),
-        );
+        let os_version = set_or(set.os_version.clone(), || {
+            choose(
+                matches
+                    .iter()
+                    .filter(|m| name.is_some() && m.os_name == name)
+                    .filter_map(|m| Some((m.os_version?, m))),
+            )
+        });
         DaiDeviceClassification {
             device_type,
             os_family,
@@ -357,6 +379,12 @@ impl<'m> DeviceInputs<'m> {
             computed_at: Some(now),
         }
     }
+}
+
+/// Returns the field with the value an operator set, or the one `choose` gives
+/// if none is set.
+fn set_or<V>(set: Option<V>, choose: impl FnOnce() -> DaiInferredField<V>) -> DaiInferredField<V> {
+    set.map_or_else(choose, DaiInferredField::set_by_operator)
 }
 
 /// Chooses the value of a field from its candidates, each a value and the
@@ -400,7 +428,7 @@ fn choose<'a, 'm: 'a, T: Copy + Ord, V: From<T>>(
         return DaiInferredField {
             inferred: Some(DaiInferredValue {
                 value: (*value).into(),
-                grade: highest,
+                grade: Some(highest),
                 origin: DaiInferenceOrigin::Pack,
             }),
             evidence: kept.map(|(_, matched)| matched.evidence()).collect(),

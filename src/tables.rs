@@ -78,7 +78,9 @@ pub use self::customer_data_deletion_job::{
     CustomerDataDeletionJob, CustomerDataDeletionService, CustomerDataDeletionServiceResult,
     CustomerDataDeletionStatus,
 };
-pub(crate) use self::dai::{Clock, Dai, DaiRead, mark_restored, now_nanos};
+pub(crate) use self::dai::{
+    Clock, Dai, DaiRead, RECOMPUTE_KEY, RecomputeRow, mark_restored, now_nanos,
+};
 pub use self::dai::{
     DAI_APPLY_DEFAULT_MAX_COUNT, DAI_DEVICES_BY_ID_MAX_IDS, DAI_EXPLANATION_EVIDENCE_ROWS,
     DAI_IMPORT_MAX_ROWS, DAI_RESOLVE_MAX_ITEMS, DAI_SEARCH_MAX_MATCHES,
@@ -96,10 +98,10 @@ pub use self::dai::{
     DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter, DaiIpDeviceRow, DaiKindReceipt,
     DaiNameSource, DaiNetworks, DaiObservationKindSetting, DaiObservedAttribute, DaiOrigin,
     DaiPage, DaiPageDirection, DaiPageRequest, DaiPendingHead, DaiRangeCandidate, DaiRangeError,
-    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveError, DaiResolveItem,
-    DaiResolveItemError, DaiResolveWhen, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult,
-    DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount, DaiService, DaiSettings,
-    DaiSettingsUpdate, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware,
+    DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveError,
+    DaiResolveItem, DaiResolveItemError, DaiResolveWhen, DaiSearchMatch, DaiSearchMatchKind,
+    DaiSearchResult, DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount, DaiService,
+    DaiSettings, DaiSettingsUpdate, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware,
     DaiStoreOutcome, DaiSubjectKind, DaiTimeRange, DaiVerdict, dai_network_digest,
 };
 pub(crate) use self::engine_instance::{
@@ -313,8 +315,12 @@ pub(super) const DAI_SERVICES: &str = "dai services";
 pub(super) const DAI_DHCP_FINGERPRINTS: &str = "dai dhcp fingerprints";
 /// Observed attribute bodies attached to each device.
 pub(super) const DAI_DEVICE_ATTRIBUTES: &str = "dai device attributes";
-/// What was inferred of each device with the applied classification pack.
+/// The type, OS and vendor of each device, set by an operator or inferred
+/// with a classification pack.
 pub(super) const DAI_DEVICE_CLASSIFICATION: &str = "dai device classification";
+/// How far bringing the devices to the applied classification pack has come:
+/// a single row.
+pub(crate) const DAI_CLASSIFICATION_RECOMPUTE: &str = "dai classification recompute";
 /// The software strings of each device.
 pub(super) const DAI_SOFTWARE_STRINGS: &str = "dai software strings";
 /// The change history of each device.
@@ -483,7 +489,7 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 144] = [
+pub(crate) const MAP_NAMES: [&str; 145] = [
     AGENTS,
     BATCH_INFO,
     CATEGORY,
@@ -628,6 +634,7 @@ pub(crate) const MAP_NAMES: [&str; 144] = [
     INDICATOR_PUSH_REVISION,
     DAI_CLASSIFICATION_PACKS,
     DAI_CLASSIFICATION_PACK_ARCHIVES,
+    DAI_CLASSIFICATION_RECOMPUTE,
 ];
 
 // Keys for the meta map.

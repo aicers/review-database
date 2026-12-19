@@ -1,4 +1,7 @@
-//! What was inferred about a device, as it is stored and read.
+//! What was inferred about a device and what an operator set on it, as they
+//! are stored and read.
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -7,8 +10,9 @@ use super::{
     PackVersion,
 };
 
-/// The classification of a device: the type, OS and vendor inferred from its
-/// observations with the applied classification pack.
+/// The classification of a device: the type, OS and vendor an operator set on
+/// it or, where none is set, inferred from its observations with the applied
+/// classification pack.
 ///
 /// It is stored apart from the observations, which it never changes, and is
 /// empty, as [`default`](Self::default) is, for a device never computed.
@@ -67,8 +71,19 @@ use super::{
 /// the others being left out before the steps above. Without a chosen family
 /// there is no name, and without a chosen name no version.
 ///
-/// The same inputs and pack always give the same classification, apart from
-/// [`computed_at`](Self::computed_at).
+/// # What an operator set
+///
+/// The device's [`DaiOperatorClassification`] comes before the candidates. A
+/// field it sets has the set value, with origin `DeviceOperator` and neither
+/// grade, evidence nor conflict candidates, whatever the pack yields and even
+/// with no pack applied. The type and the vendor are each set or chosen on
+/// their own. The OS fields it leaves open are chosen as above, in the same
+/// order, so under a set family only the names of that family count, and
+/// under a set name only the versions of rules that yielded that name. With
+/// no candidate left such a field is empty.
+///
+/// The same inputs, pack and operator's classification always give the same
+/// classification, apart from [`computed_at`](Self::computed_at).
 ///
 /// # When it is computed
 ///
@@ -77,16 +92,20 @@ use super::{
 /// observed attribute, a software string or a service is added to the device
 /// or deleted by retention, when a service's removed flag or the device's
 /// DHCP server flag changes, when a MAC identifier is attached to the device
-/// or leaves it, and when the device survives a merge or is either side of a
-/// split. An observation that only widens the seen times of rows computes
-/// nothing. A DHCP fingerprint of a MAC no device holds counts once one
-/// does.
+/// or leaves it, when the operator's classification of the device changes, and
+/// when the device survives a merge or is either side of a split. An
+/// observation that only widens the seen times of rows computes nothing. A
+/// DHCP fingerprint of a MAC no device holds counts once one does.
 ///
-/// Applying another classification pack computes nothing: a device keeps its
-/// classification, with the [`pack_version`](Self::pack_version) it came
-/// from, until one of its inputs changes. A result of a pack that is no
-/// longer applied is never written after the apply that replaced the pack.
-/// With no pack applied a computation leaves every field empty.
+/// Applying another classification pack, a rollback included, computes
+/// nothing itself but starts a recompute of every device:
+/// [`Store::recompute_dai_customer`](crate::Store::recompute_dai_customer),
+/// called repeatedly, computes each device whose
+/// [`pack_version`](Self::pack_version) is not the applied one. Until its
+/// turn comes, or one of its inputs changes, a device keeps the
+/// classification of the earlier pack. A result of a pack that is no longer
+/// applied is never written after the apply that replaced the pack. With no
+/// pack applied a computation leaves every field no operator set empty.
 ///
 /// # Version and change history
 ///
@@ -95,9 +114,14 @@ use super::{
 /// that caused it, under `classification.device_type`,
 /// `classification.os_family`, `classification.os_name`,
 /// `classification.os_version` or `classification.vendor`, with
-/// `{ value, grade, origin }` as JSON, or `null` for no value, before and
-/// after. A change of only the evidence, the conflict candidates, the pack
-/// version or the computation time is stored without a version step.
+/// `{ value, grade, origin }` as JSON, the grade being `null` for a value an
+/// operator set, or `null` for no value, before and after. A change of only
+/// the evidence, the conflict candidates, the pack version or the computation
+/// time is stored without a version step.
+///
+/// So applying a pack can raise the versions of devices: the recompute gives
+/// each device whose classification it changes one version step, and a write
+/// that expects the version from before is then refused.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaiDeviceClassification {
     /// The type of the device.
@@ -120,12 +144,73 @@ pub struct DaiDeviceClassification {
     pub computed_at: Option<i64>,
 }
 
-/// An inferred value with its grade and origin.
+/// The value of a field with its grade and origin.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaiInferredValue<T> {
     pub value: T,
-    pub grade: DaiConfidence,
+    /// How sure the pack's rules make the value; `None` for a value an
+    /// operator set.
+    pub grade: Option<DaiConfidence>,
     pub origin: DaiInferenceOrigin,
+}
+
+/// What an operator set on a device: any of its type, the fields of its OS,
+/// its vendor and its roles. Empty, as [`default`](Self::default) is, for a
+/// device nothing is set on.
+///
+/// [`Store::set_dai_device_classification`](crate::Store::set_dai_device_classification)
+/// writes it and [`DaiDeviceDetail`](crate::DaiDeviceDetail) holds it as it is
+/// stored: with a set OS name, its family is set too, as the family the name
+/// had in the pack applied when it was written. [`DaiDeviceClassification`]
+/// says how it decides the device's classification.
+///
+/// A stored one is not checked again: a value a later pack lacks stays in
+/// effect, and so does the family stored with a name. Applying a pack never
+/// changes it.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DaiOperatorClassification {
+    /// The type of the device.
+    pub device_type: Option<DaiDeviceType>,
+    /// The family of its operating system.
+    pub os_family: Option<DaiOsFamily>,
+    /// The name of its operating system.
+    pub os_name: Option<String>,
+    /// The version of its operating system; set only with a name.
+    pub os_version: Option<String>,
+    /// The vendor.
+    pub vendor: Option<String>,
+    /// The roles to add to those of the device. No role is inferred yet and
+    /// the two sets have no effect on the device's classification, whose
+    /// roles stay empty.
+    pub add_roles: BTreeSet<DaiDeviceRole>,
+    /// The roles to remove from those of the device.
+    pub remove_roles: BTreeSet<DaiDeviceRole>,
+}
+
+impl DaiOperatorClassification {
+    /// Takes over from `other`, that of a device merged into this one's, what
+    /// this one leaves open.
+    ///
+    /// The type and the vendor are each taken on their own, the OS fields
+    /// only all together, if none is set here, and the roles in union, a
+    /// role one of the two adds and the other removes staying as it is here.
+    pub(crate) fn absorb(&mut self, other: &Self) {
+        self.device_type = self.device_type.or(other.device_type);
+        if self.vendor.is_none() {
+            self.vendor.clone_from(&other.vendor);
+        }
+        if self.os_family.is_none() && self.os_name.is_none() && self.os_version.is_none() {
+            self.os_family = other.os_family;
+            self.os_name.clone_from(&other.os_name);
+            self.os_version.clone_from(&other.os_version);
+        }
+        let added = other.add_roles.difference(&self.remove_roles).copied();
+        let added: Vec<_> = added.collect();
+        let removed = other.remove_roles.difference(&self.add_roles).copied();
+        let removed: Vec<_> = removed.collect();
+        self.add_roles.extend(added);
+        self.remove_roles.extend(removed);
+    }
 }
 
 /// One field of a [`DaiDeviceClassification`] with what it rests on.
@@ -137,7 +222,7 @@ pub struct DaiInferredValue<T> {
 pub struct DaiInferredField<T> {
     /// The value; `None` if the field is empty or in conflict.
     pub inferred: Option<DaiInferredValue<T>>,
-    /// The candidates that gave the value.
+    /// The candidates that gave the value; none for a value an operator set.
     pub evidence: Vec<DaiInferenceEvidence>,
     /// The candidates of the values that share the highest grade, if the
     /// field is in conflict; otherwise empty. A value whose candidates are
@@ -219,7 +304,32 @@ impl<T> Default for DaiInferredSummary<T> {
     }
 }
 
+impl DaiDeviceClassification {
+    /// Returns whether the value, grade and origin of every field are those
+    /// of `other`.
+    pub(crate) fn has_values_of(&self, other: &Self) -> bool {
+        self.device_type.inferred == other.device_type.inferred
+            && self.os_family.inferred == other.os_family.inferred
+            && self.os_name.inferred == other.os_name.inferred
+            && self.os_version.inferred == other.os_version.inferred
+            && self.vendor.inferred == other.vendor.inferred
+    }
+}
+
 impl<T> DaiInferredField<T> {
+    /// Returns the field with the value an operator set on the device.
+    pub(super) fn set_by_operator(value: T) -> Self {
+        Self {
+            inferred: Some(DaiInferredValue {
+                value,
+                grade: None,
+                origin: DaiInferenceOrigin::DeviceOperator,
+            }),
+            evidence: Vec::new(),
+            conflict: Vec::new(),
+        }
+    }
+
     /// Returns the value, or `None` if the field is empty or in conflict.
     #[must_use]
     pub fn value(&self) -> Option<&T> {
