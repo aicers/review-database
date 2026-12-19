@@ -85,6 +85,17 @@
 //!   device with the applied classification pack, keyed by customer and
 //!   device.
 //!
+//! Five more hold the accounts that slot application derives from O4, O5
+//! and O6; see `account`:
+//!
+//! - `dai accounts`: each account, keyed by (customer, account id);
+//! - `dai account names` and `dai account bare names`: the account of each
+//!   canonical name, and the non-machine accounts of each name part;
+//! - `dai account evidence`: the authenticated logons of non-machine
+//!   accounts, keyed by (customer, site, IP, time, account id);
+//! - `dai logons`: the logon counts of each account, keyed by (customer,
+//!   account id, date, source subject, target subject, protocol).
+//!
 //! Six more hold active query settings and display-only results; see `active_query`:
 //!
 //! - `dai active query settings` and `dai active query sites`: customer and site settings;
@@ -121,6 +132,7 @@
 //! snapshots. Their site writes also take the customer policy guard and a global
 //! range guard, so concurrent range writes recheck all sites after a conflict.
 
+mod account;
 mod active_query;
 mod apply;
 mod binding;
@@ -184,7 +196,7 @@ pub use self::resolve::{
 };
 pub use self::status::{
     DaiCatchupGap, DaiCollectionStatus, DaiCursorLag, DaiDailyCount, DaiKindReceipt,
-    DaiSensorCollection, DaiSiteCollection,
+    DaiSensorCollection, DaiServerDailyCount, DaiSiteCollection,
 };
 pub use self::view::DaiComparedValue;
 use super::senta_endpoint::{KeyReader, KeyWriter};
@@ -1007,6 +1019,11 @@ pub(crate) struct Dai<'d> {
     classifications: Map<'d>,
     software: Map<'d>,
     changes: Map<'d>,
+    accounts: Map<'d>,
+    account_names: Map<'d>,
+    account_bare_names: Map<'d>,
+    account_evidence: Map<'d>,
+    logons: Map<'d>,
     active_query_settings: Map<'d>,
     active_query_sites: Map<'d>,
     active_query_range_guard: Map<'d>,
@@ -1060,6 +1077,11 @@ impl<'d> Dai<'d> {
             classifications: Map::open(db, super::DAI_DEVICE_CLASSIFICATION)?,
             software: Map::open(db, super::DAI_SOFTWARE_STRINGS)?,
             changes: Map::open(db, super::DAI_DEVICE_CHANGES)?,
+            accounts: Map::open(db, super::DAI_ACCOUNTS)?,
+            account_names: Map::open(db, super::DAI_ACCOUNT_NAMES)?,
+            account_bare_names: Map::open(db, super::DAI_ACCOUNT_BARE_NAMES)?,
+            account_evidence: Map::open(db, super::DAI_ACCOUNT_EVIDENCE)?,
+            logons: Map::open(db, super::DAI_LOGONS)?,
             active_query_settings: Map::open(db, super::DAI_ACTIVE_QUERY_SETTINGS)?,
             active_query_sites: Map::open(db, super::DAI_ACTIVE_QUERY_SITES)?,
             active_query_range_guard: Map::open(db, super::DAI_ACTIVE_QUERY_RANGE_GUARD)?,
@@ -1987,6 +2009,7 @@ impl<'d> Dai<'d> {
         self.delete_sensor_rows(customer_id, &names)?;
         self.delete_customer_observation_rows(customer_id)?;
         self.delete_customer_device_rows(customer_id)?;
+        self.delete_customer_account_rows(customer_id)?;
         self.delete_active_query_customer(customer_id)?;
         self.delete_customer_rows(customer_id)
     }

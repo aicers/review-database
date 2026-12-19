@@ -98,9 +98,9 @@ pub use self::dai::{
     DaiPage, DaiPageDirection, DaiPageRequest, DaiPendingHead, DaiRangeCandidate, DaiRangeError,
     DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveError, DaiResolveItem,
     DaiResolveItemError, DaiResolveWhen, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult,
-    DaiSearchTarget, DaiSensorCollection, DaiService, DaiSettings, DaiSettingsUpdate, DaiSite,
-    DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware, DaiStoreOutcome, DaiSubjectKind,
-    DaiTimeRange, DaiVerdict, dai_network_digest,
+    DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount, DaiService, DaiSettings,
+    DaiSettingsUpdate, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware,
+    DaiStoreOutcome, DaiSubjectKind, DaiTimeRange, DaiVerdict, dai_network_digest,
 };
 pub(crate) use self::engine_instance::{
     DetectorIdMarks, EngineExclusionCounts, EngineInstances, Row as EngineInstanceRow,
@@ -319,6 +319,16 @@ pub(super) const DAI_DEVICE_CLASSIFICATION: &str = "dai device classification";
 pub(super) const DAI_SOFTWARE_STRINGS: &str = "dai software strings";
 /// The change history of each device.
 pub(super) const DAI_DEVICE_CHANGES: &str = "dai device changes";
+/// The accounts of each customer; see `dai::account`.
+pub(super) const DAI_ACCOUNTS: &str = "dai accounts";
+/// The account of each canonical account name.
+pub(super) const DAI_ACCOUNT_NAMES: &str = "dai account names";
+/// The non-machine accounts of each account name part.
+pub(super) const DAI_ACCOUNT_BARE_NAMES: &str = "dai account bare names";
+/// The authenticated logons of non-machine accounts at each address.
+pub(super) const DAI_ACCOUNT_EVIDENCE: &str = "dai account evidence";
+/// The logon counts of each account.
+pub(super) const DAI_LOGONS: &str = "dai logons";
 /// Active query enablement and excluded ranges, keyed by customer.
 pub(super) const DAI_ACTIVE_QUERY_SETTINGS: &str = "dai active query settings";
 /// Active query ranges, DNS servers and rates, keyed by customer and site.
@@ -473,7 +483,7 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 139] = [
+pub(crate) const MAP_NAMES: [&str; 144] = [
     AGENTS,
     BATCH_INFO,
     CATEGORY,
@@ -582,6 +592,11 @@ pub(crate) const MAP_NAMES: [&str; 139] = [
     DAI_DEVICE_ATTRIBUTES,
     DAI_DEVICE_CLASSIFICATION,
     DAI_DEVICE_CHANGES,
+    DAI_ACCOUNTS,
+    DAI_ACCOUNT_NAMES,
+    DAI_ACCOUNT_BARE_NAMES,
+    DAI_ACCOUNT_EVIDENCE,
+    DAI_LOGONS,
     ENGINE_EXCLUSION_COUNTS,
     DETECTION_EVENT_ARRIVAL,
     TRUSTED_USER_AGENTS,

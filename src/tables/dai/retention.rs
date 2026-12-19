@@ -52,14 +52,18 @@ impl Dai<'_> {
         self.delete_where(&self.catchup_gaps, |_, value| {
             Ok(super::super::deserialize::<i64>(value)? < long_ago)
         })?;
-        let oldest_counter = i64::from(date_of(now)?) - i64::from(RECENT_DAYS);
+        let today = date_of(now)?;
+        let oldest_counter = i64::from(today) - i64::from(RECENT_DAYS);
+        // A per-day account creation tally is read only on its own day.
+        let tally = DaiCounterKind::AccountsCreated.number();
         self.delete_where(&self.counters, |key, _| {
-            let (_, _, date) = decode_counter_key(key)?;
-            Ok(i64::from(date) < oldest_counter)
+            let (_, counter, date) = decode_counter_key(key)?;
+            Ok(i64::from(date) < oldest_counter || (counter == tally && date < today))
         })?;
         self.expire_range_rows(now)?;
         self.apply_active_query_retention(now)?;
-        self.apply_device_retention(now)
+        self.apply_device_retention(now)?;
+        self.apply_account_retention(now)
     }
 
     /// Deletes every row of `map` that `expired` selects, each read for

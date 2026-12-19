@@ -413,7 +413,8 @@ impl Store {
     /// its pending observations, and, for a name it collected that the node
     /// table shows as a sensor of another customer, the observations naming
     /// this customer; every sensor site history row naming the customer, and
-    /// the sensor state rows of the names it owns; the customer's counters,
+    /// the sensor state rows of the names it owns; the customer's counters
+    /// (its per-server account cap counts and creation tallies included),
     /// address activity, range blocks, range subnets and ignored ranges; the
     /// customer's devices, device identifiers and device aliases; its
     /// bindings with their reverse index rows, evidence and IP states, one
@@ -421,7 +422,9 @@ impl Store {
     /// for update before its bindings and evidence and write it, so a writer
     /// of the address racing the deletion conflicts; its fixed IPs,
     /// conflicts, services, software strings, DHCP fingerprints, observed
-    /// attributes, device classifications and device changes; then the
+    /// attributes, device classifications and device changes; its logons,
+    /// account evidence, account bare-name and name index entries and
+    /// accounts; then the
     /// customer's active query settings, site settings, IP state, answers and
     /// daily counts; then its settings, sites, relay site table and site
     /// policy guard.
@@ -594,9 +597,10 @@ impl Store {
     /// staged parts; removes the re-extract marks whose slot started more
     /// than 30 days ago; and deletes the summaries and address activity last
     /// seen more than 180 days ago, the catch-up gaps that ended more than
-    /// 180 days ago, and the counters, range blocks, range subnets and range
-    /// days dated more than 30 days before the date of `now`. Ignored ranges
-    /// stay.
+    /// 180 days ago, and the counters (the per-server refused account
+    /// creations included), range blocks, range subnets and range days dated
+    /// more than 30 days before the date of `now`, and the per-server account
+    /// creation tallies of the days before it. Ignored ranges stay.
     ///
     /// Active query answers last seen and IP states last queried more than 180
     /// days ago, and active query daily counts dated more than 30 days before
@@ -645,6 +649,13 @@ impl Store {
     /// Devices, identifiers (including the ownership history of a MAC an
     /// import removed from its device) and fixed IPs are never removed by
     /// retention.
+    ///
+    /// Then, for the account tables, it deletes the logons dated more than
+    /// 180 days before the date of `now`, the account evidence whose time is
+    /// more than 180 days ago, and then each account last seen more than 180
+    /// days ago that no logon or account evidence row refers to, with its
+    /// canonical name and bare-name index entries; an account a row still
+    /// refers to stays.
     /// A step that changes a binding or evidence row reads the address's IP
     /// state for update first and writes it back.
     ///
@@ -697,7 +708,9 @@ impl Store {
     ///   a default site does not apply it and counts it as not applied.
     /// - **Evidence.** Every O1, O4 and O5 applied is indexed at its site and
     ///   IP, and so is every O20 at its `ip`, every O27 with a `framed_ip` at
-    ///   it and every O31 of an address (with no `prefix_len`) at its `ip`;
+    ///   it, every O31 of an address (with no `prefix_len`) at its `ip` and
+    ///   every O6 that matches an account (see **Accounts**) at its
+    ///   `client_ip`;
     ///   the same observation applied again (stored again with a filled
     ///   value or wider times, or from another sensor of the site) merges
     ///   into the evidence of its slot, kind and identifier hash and changes
@@ -723,13 +736,17 @@ impl Store {
     /// - **Other kinds.** An INFORM ACK confirms the open binding of its MAC.
     ///   O4, O5, O3, O7, O8 and O22 act only on the device of the one binding
     ///   in effect over their whole first-to-last-seen range: they confirm
-    ///   it, and a verified O4 attaches its machine account (or records a
-    ///   conflict if another device holds it) and moves the binding's last
-    ///   strong evidence time, O3 sets the DHCP server flag, O7 widens a
+    ///   it, and a verified O4, when that binding's evidence kind is
+    ///   `DhcpLease`, `RadiusSession` or `Dhcpv6Lease` (never `ArpPair`),
+    ///   attaches its machine account (or records a conflict if another
+    ///   device holds it) and moves the binding's last strong evidence time,
+    ///   alike when applied and when a recomputation replays it; O3 sets
+    ///   the DHCP server flag, O7 widens a
     ///   service, O8 a software string and O22 adds a DNS name. None of them
     ///   creates a device or a binding. O20, O27 and O31 are not binding
-    ///   evidence and change no device or binding. O6, an O27 without a
-    ///   `framed_ip` and an O31 of a delegated prefix do nothing when applied.
+    ///   evidence and change no device or binding. An O27 without a
+    ///   `framed_ip` and an O31 of a delegated prefix do nothing when
+    ///   applied.
     /// - **Observed bodies.** O2 stores a DHCP fingerprint by customer, MAC
     ///   and body identifier hash, even without a device holding that MAC.
     ///   It touches no device or binding. O19 with services or TXT, every
@@ -761,6 +778,95 @@ impl Store {
     ///   inputs, at `now`. One that only widens seen times computes none. A
     ///   fingerprint concerns the device that holds its MAC now; if none
     ///   does, it counts once one does.
+    /// - **Accounts.** An account is a customer's row named by a canonical
+    ///   name and identified by a random UUID v4 assigned at its creation.
+    ///   A canonical name is `NAME@REALM`, `DOMAIN\NAME` or `NAME`, NAME
+    ///   being its name part, read from the account text (the O4 `cname`
+    ///   components joined with `/`, the O5 `user`, the O6 `account`),
+    ///   trimmed, with only ASCII letters uppercased, by the first of these
+    ///   rules that applies: (1) an empty text, or an empty NAME after
+    ///   splitting, has none, and the observation counts no logon; (2) a
+    ///   text containing `=` (an LDAP DN) is `NAME`, unsplit; (3) a RADIUS
+    ///   user name `host/<host>` (prefix ignoring case) is `<FIRST
+    ///   LABEL>$@<REST>`, REST the text after the first dot, or `<HOST>$`
+    ///   with no dot; (4) a text containing `\` is `DOMAIN\NAME`, DOMAIN
+    ///   the part before the first `\` (`NAME` if it is empty); (5) a text
+    ///   containing `@` is `NAME@REALM`, REALM the part after the last `@`,
+    ///   a UPN suffix included (`NAME` if it is empty); (6) otherwise the
+    ///   source's own domain: `NAME@realm` for O4, `domain\NAME` for O5
+    ///   (each `NAME` if the `realm` or `domain` is empty; separators inside
+    ///   the O5 `user` win over its `domain`), `NAME` for O6. No O27 is read
+    ///   for accounts yet. An account whose name part ends in `$` is a
+    ///   machine account, any other a user account, whatever the form
+    ///   (`CORP\PC01$` and `PC01$` are machine accounts); its kind source
+    ///   is the name, and it is not privileged. It keeps the first 16
+    ///   distinct texts it was seen as (the account text, trimmed, case as
+    ///   received, as `corp\alice`, `alice@corp.local` or `alice`; the
+    ///   source's realm or domain that rule 6 applies to the canonical name
+    ///   is not added to it), and its first and last seen times widen with
+    ///   every observation that counts for it. A non-machine
+    ///   account is listed under its name part in a bare-name index.
+    ///   - *Creation.* An accepted O4 (`accepted`: AS-REP or TGS-REP) and an
+    ///     O5 with `success` create the account of their canonical name
+    ///     when there is none, then count on it. Any other O4, an O5 that
+    ///     did not succeed and an O6 never create one: they count only on
+    ///     the account of exactly their canonical name, or, for an O6 whose
+    ///     canonical name is a bare `NAME`, on the one account the
+    ///     bare-name index lists for that NAME, if it lists exactly one;
+    ///     otherwise they count nothing.
+    ///   - *Daily cap.* Each responding server (the `server_ip` of the O4 or
+    ///     O5) creates at most 200 accounts per UTC day of the application
+    ///     time `now`. Past that, an observation that would create an
+    ///     account creates none and counts nothing (its evidence is still
+    ///     indexed), adding 1 to the server's refused-creation count of the
+    ///     date, which [`dai_collection_status`](Self::dai_collection_status)
+    ///     lists; observations of existing accounts still count. From the
+    ///     customer's `first_enabled_time` until 7 days after it there is no
+    ///     cap and nothing is counted toward it.
+    ///   - *Logons.* Each counted observation adds one success, failure or
+    ///     unknown to the logon row of its account keyed by the UTC date of
+    ///     its first seen time, a source subject, a target subject and a
+    ///     protocol, and widens the row's first and last seen times. A
+    ///     subject is that of an address at the sensor's site when the
+    ///     observation is applied: `dev:<device id>` of the device of the
+    ///     binding covering the observation's first-to-last-seen range, else
+    ///     the IP subject id [`dai_resolve`](Self::dai_resolve) gives. The
+    ///     source is the client IP; the target the `server_ip` of an O5 or
+    ///     O6, and empty for an O4. The protocol is `Kerberos` for O4,
+    ///     `Ntlm` for O5 and the O6 `source` (`Rdp`, `Ldap`, `Http` or
+    ///     `Ftp`). An accepted O4 is a success, an O4 with an `error_code` a
+    ///     failure and any other O4 unknown; an O5 is a success or a failure
+    ///     by `success`; an O6 from `Ldap` is a success, a failure or unknown
+    ///     for `success` `Some(true)`, `Some(false)` or `None`, and one from
+    ///     `Rdp`, `Http` or `Ftp` is unknown whatever `success` holds. Logon
+    ///     rows are not rewritten when a device they name is merged or split.
+    ///   - *Once per observation.* An observation counts only when its
+    ///     evidence row of its slot, kind and identifier hash at (sensor's
+    ///     site, client IP) was not there yet; that evidence row then records
+    ///     the logon row it counted on. The same observation applied again,
+    ///     from the same or another sensor of the site, only widens the
+    ///     first and last seen times of that recorded logon row, if there is
+    ///     one, whatever the account, subjects or bare-name match would be
+    ///     now (after a merge or split of a device it named, or once its
+    ///     bare NAME lists several accounts): it creates no account, counts
+    ///     on no other row and adds no refused creation, even when its first
+    ///     application created nothing. An O6 that matches no account, and
+    ///     is not such a repeat, writes no evidence.
+    ///   - *Account evidence.* An accepted O4 and a successful O5 that count
+    ///     on a non-machine account write one account evidence row at
+    ///     (sensor's site, client IP, the observation's last seen time, the
+    ///     account), of source Kerberos or NTLM.
+    ///   - *Machine account device.* An account's machine account device is
+    ///     the device holding a machine account identifier exactly equal to
+    ///     its canonical name, or none; only a machine account of the form
+    ///     `NAME$@REALM` can have one. It is set when the account is created
+    ///     and when a verified O4 attaches that identifier, and kept by
+    ///     [`merge_dai_devices`](Self::merge_dai_devices) and
+    ///     [`split_dai_device`](Self::split_dai_device).
+    ///
+    ///   Accounts are changed only when an observation is applied, never by
+    ///   a recomputation of bindings, and change no device version or change
+    ///   history.
     /// - **History.** Each substantive device change increments its version
     ///   and writes one change entry. A change of an inferred value is one,
     ///   in the same entry as the observation's other changes of the device,
@@ -769,8 +875,10 @@ impl Store {
     /// Applying reads no per-kind enablement: receipt drops disabled kinds
     /// when a send finishes. Turning one off leaves already queued rows
     /// applicable and stored attributes and fingerprints until retention.
-    /// New tables receive only newly applied observations, without migration
-    /// or backfill. Backups and online restores preserve both tables.
+    /// Turning `AccountString` off deletes no account or logon; they expire
+    /// by retention. New tables receive only newly applied observations,
+    /// without migration or backfill. Backups and online restores preserve
+    /// the fingerprint, attribute and account tables.
     ///
     /// The transaction reads the customer's `dai site policy guard` row for
     /// update, without incrementing it, before the configuration, so a
@@ -888,6 +996,10 @@ impl Store {
     /// inputs it has then, a change of an inferred value being part of its
     /// entry, and those of the absorbed devices are deleted.
     ///
+    /// Each account whose canonical name equals a machine account identifier
+    /// of an absorbed device gets the survivor as its machine account
+    /// device. Logons naming an absorbed device are not rewritten.
+    ///
     /// # Errors
     ///
     /// Returns, inside the error and changing nothing, a
@@ -933,7 +1045,10 @@ impl Store {
     /// covers its last seen time; otherwise it stays. MAC-keyed fingerprints
     /// do not move. Both devices get one change entry of kind split, source operator, naming the
     /// other. The [`DaiDeviceClassification`] of each is computed from the
-    /// inputs it has then, as part of its entry.
+    /// inputs it has then, as part of its entry. Each account whose
+    /// canonical name equals a moved machine account identifier gets the
+    /// new device as its machine account device; logons naming the device
+    /// split are not rewritten.
     ///
     /// # Errors
     ///
@@ -1307,7 +1422,10 @@ impl Store {
     /// (`now` minus the cursor) of each kind the customer has on; the catch-up
     /// gaps still stored; the daily counts of slots skipped by the catch-up
     /// limit, relay DHCP whose site could not be determined, observations
-    /// filtered at receipt and observations not applied; and the number of
+    /// filtered at receipt and observations not applied; the daily counts of
+    /// account creations refused by the per-server daily cap, per date and
+    /// responding server, in date and then server IP order (see
+    /// [`apply_dai_slot`](Self::apply_dai_slot)); and the number of
     /// candidate ranges, as
     /// [`dai_range_candidates`](Self::dai_range_candidates) computes them.
     ///

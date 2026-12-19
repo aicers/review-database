@@ -534,7 +534,17 @@ fn covers(bindings: &[(i64, BindingRow)], from: i64, to: i64) -> bool {
 /// multi-site customer with device identification on and `ip` in one of its
 /// internal networks, else `ip:<IP>`.
 pub(super) fn ip_subject(view: &CustomerView, site: &str, ip: IpAddr) -> String {
-    if view.multi_site && view.settings.device_account_identification && view.is_internal(ip) {
+    site_ip_subject(
+        view.multi_site && view.settings.device_account_identification && view.is_internal(ip),
+        site,
+        ip,
+    )
+}
+
+/// Returns the IP subject id of `ip` at `site`: `ip:<site>/<IP>` if
+/// `scoped`, else `ip:<IP>`.
+pub(super) fn site_ip_subject(scoped: bool, site: &str, ip: IpAddr) -> String {
+    if scoped {
         format!("ip:{site}/{ip}")
     } else {
         format!("ip:{ip}")

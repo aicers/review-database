@@ -2,14 +2,16 @@
 //! sensor has received, what the evidence gap leaves out, the catch-up
 //! gaps, the daily counters and the number of candidate ranges.
 
+use std::net::IpAddr;
+
 use anyhow::Result;
 use review_protocol::types::DaiObservationKind;
 
 use super::{
-    Dai, DaiSiteActiveQuery,
+    Dai, DaiSiteActiveQuery, Snapshot,
     cursor::pair_key,
     customer_key,
-    observation::{DaiCounterKind, decode_counter_key},
+    observation::{DaiCounterKind, decode_server_counter_key},
     view::gap_kinds,
 };
 
@@ -83,6 +85,16 @@ pub struct DaiDailyCount {
     pub count: u64,
 }
 
+/// A count of a date and a responding server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DaiServerDailyCount {
+    /// The date, days since the UNIX epoch in UTC.
+    pub date: i32,
+    /// The responding server: the `server_ip` of an O4 or O5.
+    pub server_ip: IpAddr,
+    pub count: u64,
+}
+
 /// The collection status of a customer.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DaiCollectionStatus {
@@ -103,6 +115,10 @@ pub struct DaiCollectionStatus {
     /// The pending observations deleted before they were applied, per
     /// date.
     pub not_applied: Vec<DaiDailyCount>,
+    /// The account creations refused by the per-server daily cap of 200
+    /// new accounts, per date and responding server, in date and then
+    /// server IP order.
+    pub account_cap_exceeded: Vec<DaiServerDailyCount>,
     /// The number of candidate unregistered ranges.
     pub candidate_ranges: usize,
 }
@@ -194,12 +210,32 @@ impl Dai<'_> {
             catchup_gaps,
             ..DaiCollectionStatus::default()
         };
-        for (key, value) in Self::scan(&self.counters, &snapshot, &customer_key(customer))? {
-            let (_, counter, date) = decode_counter_key(&key)?;
-            let count = DaiDailyCount {
-                date,
-                count: super::super::deserialize(&value)?,
-            };
+        self.add_counters(&snapshot, customer, &mut status)?;
+        status.candidate_ranges = self.range_candidates_in(&snapshot, customer, now)?.len();
+        Ok(status)
+    }
+
+    /// Adds the customer's daily counters as `snapshot` holds them to
+    /// `status`.
+    fn add_counters(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        status: &mut DaiCollectionStatus,
+    ) -> Result<()> {
+        for (key, value) in Self::scan(&self.counters, snapshot, &customer_key(customer))? {
+            let (_, counter, date, server) = decode_server_counter_key(&key)?;
+            let count: u64 = super::super::deserialize(&value)?;
+            if counter == DaiCounterKind::AccountCapExceeded.number() {
+                if let Some(server_ip) = server {
+                    status.account_cap_exceeded.push(DaiServerDailyCount {
+                        date,
+                        server_ip,
+                        count,
+                    });
+                }
+                continue;
+            }
             let list = if counter == DaiCounterKind::SkippedByCatchup.number() {
                 &mut status.skipped_by_catchup
             } else if counter == DaiCounterKind::RelaySiteUnknown.number() {
@@ -211,9 +247,11 @@ impl Dai<'_> {
             } else {
                 continue;
             };
-            list.push(count);
+            list.push(DaiDailyCount { date, count });
         }
-        status.candidate_ranges = self.range_candidates_in(&snapshot, customer, now)?.len();
-        Ok(status)
+        status
+            .account_cap_exceeded
+            .sort_unstable_by_key(|count| (count.date, count.server_ip));
+        Ok(())
     }
 }

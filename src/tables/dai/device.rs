@@ -35,8 +35,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Dai, KeyReader, KeyWriter, RawRow, Txn, classify::Classifier, kind_number, observation::IdHash,
-    sensor_key,
+    Dai, KeyReader, KeyWriter, RawRow, Txn, account::LogonKey, classify::Classifier, kind_number,
+    observation::IdHash, sensor_key,
 };
 use crate::{
     Map,
@@ -520,6 +520,10 @@ pub(crate) struct EvidenceRow {
     pub(crate) first_seen: i64,
     /// For O4, whether it was verified when applied; `false` otherwise.
     pub(crate) verified: bool,
+    /// For O4, O5 and O6, the key of the logon row the observation counted
+    /// on when first applied, if it counted on one: a repeat widens this
+    /// row rather than the one its account and subjects would key now.
+    pub(super) logon: Option<LogonKey>,
 }
 
 impl EvidenceRow {
