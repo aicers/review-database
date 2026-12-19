@@ -11,9 +11,9 @@ use super::super::{
 use super::*;
 use crate::{
     ClassificationPack, ClassificationPackOrigin, DaiClassificationSummary, DaiConfidence,
-    DaiDeviceClassification, DaiDeviceFilter, DaiDeviceType, DaiIdentifier, DaiImportOutcome,
-    DaiImportRow, DaiInferredField, DaiInputKind, DaiOsFamily, DaiPageDirection, DaiPageRequest,
-    DaiResolveItem, DaiResolveWhen, NewClassificationPack, PackVersion,
+    DaiDeviceClassification, DaiDeviceFilter, DaiDeviceType, DaiIdentifier, DaiIdentifierKind,
+    DaiImportOutcome, DaiImportRow, DaiInferredField, DaiInputKind, DaiOsFamily, DaiPageDirection,
+    DaiPageRequest, DaiResolveItem, DaiResolveWhen, NewClassificationPack, PackVersion,
     classification::tests::test_pack,
 };
 
@@ -899,6 +899,33 @@ fn a_merge_leaves_the_survivor_a_row_and_a_split_both_devices() {
         f.assert_current(device);
     }
     assert_eq!(f.device(new).version, 1);
+}
+
+#[test]
+fn a_split_and_a_merge_that_move_no_mac_compute_the_devices() {
+    let f = classified();
+    let old = f.import_rows(&[row("asset", &[acme(1)])])[0];
+    let asset = DaiIdentifier {
+        kind: DaiIdentifierKind::OperatorAssetId,
+        value: "asset".to_string(),
+    };
+    let new = f
+        .dai()
+        .split_device(CUSTOMER, old, &[asset], &(NOW + 1))
+        .unwrap();
+    assert_eq!(f.values(old), "- - - - Acme:low");
+    assert_eq!(f.values(new), EMPTY);
+    for device in [old, new] {
+        assert_eq!(f.computed_at(device), NOW + 1);
+        f.assert_current(device);
+    }
+
+    f.dai()
+        .merge_devices(CUSTOMER, old, &[new], &(NOW + 2))
+        .unwrap();
+    assert_eq!(f.computed_at(old), NOW + 2);
+    f.assert_current(old);
+    assert_eq!(f.stored(new), None);
 }
 
 #[test]
