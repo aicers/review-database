@@ -2,20 +2,41 @@
 //! start, extend and close them.
 //!
 //! A binding is *open* at a time `t` when it started at or before `t`, has
-//! no non-estimated end at or before `t`, and `t` is before its last strong
-//! evidence time plus its inactivity time. An estimated end retention wrote
-//! is never by itself a reason for a binding not to be open, and past its
-//! last strong evidence time plus its inactivity time a binding counts as
-//! ended at that instant whether retention wrote the end or not; so every
-//! rule here reads [`BindingRow::effective_end`] and none reads an estimated
-//! end. A binding is *in effect* over `[start, effective_end)`.
+//! no end at or before `t` other than one retention estimated, and `t` is
+//! before its last strong evidence time plus its inactivity time. An
+//! estimated end retention wrote is never by itself a reason for a binding
+//! not to be open, and past its last strong evidence time plus its
+//! inactivity time a binding counts as ended at that instant whether
+//! retention wrote the end or not; so every rule here reads
+//! [`BindingRow::effective_end`] and none reads an estimated end. The close
+//! of an ARP exclusion is the one estimated end that ends a binding. A
+//! binding is *in effect* over `[start, effective_end)`.
+//!
+//! A binding's evidence kind is that of the strongest evidence holding it:
+//! O1 (DHCP), O27 (RADIUS) and O31 (`DHCPv6`) bindings are *strong*, and an
+//! O20 (ARP) binding is weak, which strong evidence replaces rather than
+//! extends.
 
 use std::{collections::BTreeMap, net::IpAddr};
 
+use review_protocol::types::DaiObservationKind;
 use uuid::Uuid;
 
 use super::device::{BindingRow, Identifier};
 use super::kind_number;
+
+/// The binding open at the time of an O20, as the O20's device sees it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ArpTarget {
+    /// No binding is open.
+    None,
+    /// The device's own O20 binding, starting at this time, is open.
+    Own(i64),
+    /// A strong binding is open; `same` tells whether it is the device's.
+    Strong { same: bool },
+    /// Another device's O20 binding, starting at this time, is open.
+    Other(i64),
+}
 
 /// The bindings of one address, keyed by start.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -61,26 +82,86 @@ impl Bindings {
         } else if let Some(row) = self.0.get_mut(&start) {
             row.end = Some(time);
             row.end_estimated = false;
+            row.exclusion_close = false;
+        }
+    }
+
+    /// Closes the binding starting at `start` at `time` as an ARP exclusion
+    /// does: like [`close`](Self::close), but the end stays marked as
+    /// estimated.
+    pub(crate) fn close_estimated(&mut self, start: i64, time: i64) {
+        if time <= start {
+            self.0.remove(&start);
+        } else if let Some(row) = self.0.get_mut(&start) {
+            row.end = Some(time);
+            row.end_estimated = true;
+            row.exclusion_close = true;
         }
     }
 
     /// Moves the last strong evidence time of the binding starting at
     /// `start` to `time` if that is later; extending a binding removes an
-    /// estimated end, which retention writes again once the new one passes.
+    /// estimated end retention wrote, which it writes again once the new one
+    /// passes.
     pub(crate) fn extend(&mut self, start: i64, time: i64) {
         if let Some(row) = self.0.get_mut(&start) {
             row.last_strong = row.last_strong.max(time);
-            if row.end_estimated {
+            if row.end_estimated && !row.exclusion_close {
                 row.end = None;
                 row.end_estimated = false;
             }
         }
     }
 
+    /// Returns the binding open at `time` as an O20 of `device` sees it.
+    pub(crate) fn arp_target(&self, time: i64, device: Uuid) -> ArpTarget {
+        let Some((start, row)) = self
+            .open_at(time)
+            .and_then(|start| self.0.get(&start).map(|row| (start, row)))
+        else {
+            return ArpTarget::None;
+        };
+        let same = row.device == device;
+        match (
+            row.evidence_kind == kind_number(DaiObservationKind::ArpPair),
+            same,
+        ) {
+            (true, true) => ArpTarget::Own(start),
+            (true, false) => ArpTarget::Other(start),
+            (false, _) => ArpTarget::Strong { same },
+        }
+    }
+
+    /// Starts an O20 binding of `device` by `mac` at `time`, last strong at
+    /// `last`, with the inactivity time `inactivity`.
+    pub(crate) fn open_arp(
+        &mut self,
+        time: i64,
+        last: i64,
+        device: Uuid,
+        mac: &str,
+        inactivity: i64,
+    ) {
+        self.0.insert(
+            time,
+            BindingRow {
+                end: None,
+                device,
+                evidence_kind: kind_number(DaiObservationKind::ArpPair),
+                evidence_identifier: Identifier::mac(mac),
+                server_id: None,
+                last_strong: last.max(time),
+                inactivity,
+                end_estimated: false,
+                exclusion_close: false,
+            },
+        );
+    }
+
     /// Applies an ACK with a valid MAC at `time` that binds `new.device`:
     /// extends the device's open binding, or closes another device's open
-    /// binding and starts a new one, or starts a new one. `inactivity` gives
-    /// a new binding's inactivity time.
+    /// binding or the device's own O20 binding and starts a new one, or
+    /// starts a new one. `inactivity` gives a new binding's inactivity time.
     pub(crate) fn ack(
         &mut self,
         time: i64,
@@ -88,11 +169,10 @@ impl Bindings {
         inactivity: impl FnOnce() -> i64,
     ) {
         if let Some(start) = self.open_at(time) {
-            if self
-                .0
-                .get(&start)
-                .is_some_and(|row| row.device == new.device)
-            {
+            if self.0.get(&start).is_some_and(|row| {
+                row.device == new.device
+                    && row.evidence_kind != kind_number(DaiObservationKind::ArpPair)
+            }) {
                 self.extend(start, time);
                 if let Some(row) = self.0.get_mut(&start) {
                     row.server_id = new.server_id;
@@ -106,12 +186,13 @@ impl Bindings {
             BindingRow {
                 end: None,
                 device: new.device,
-                evidence_kind: kind_number(review_protocol::types::DaiObservationKind::DhcpLease),
+                evidence_kind: kind_number(DaiObservationKind::DhcpLease),
                 evidence_identifier: Identifier::mac(new.mac),
                 server_id: new.server_id,
                 last_strong: time,
                 inactivity: inactivity(),
                 end_estimated: false,
+                exclusion_close: false,
             },
         );
     }
@@ -151,12 +232,18 @@ impl Bindings {
     }
 
     /// Removes the bindings starting at or after `from` and returns the
-    /// inactivity time of each, keyed by (start, device).
-    pub(crate) fn split_off(&mut self, from: i64) -> BTreeMap<(i64, Uuid), i64> {
+    /// inactivity time of each, keyed by (start, device, evidence kind).
+    ///
+    /// The evidence kind is part of the key so that a replayed binding keeps
+    /// the inactivity of the binding it derives again, and never that of a
+    /// binding of another kind which started at the same time for the same
+    /// device: an ACK replayed where an O20 binding started takes the
+    /// ACK's inactivity.
+    pub(crate) fn split_off(&mut self, from: i64) -> BTreeMap<(i64, Uuid, u8), i64> {
         self.0
             .split_off(&from)
             .into_iter()
-            .map(|(start, row)| ((start, row.device), row.inactivity))
+            .map(|(start, row)| ((start, row.device, row.evidence_kind), row.inactivity))
             .collect()
     }
 }
@@ -251,6 +338,88 @@ mod tests {
         set.release(60, Some(MAC_A), None);
         let row = set.get(10).unwrap();
         assert_eq!((row.end, row.end_estimated), (Some(60), false));
+    }
+
+    #[test]
+    fn an_ack_replaces_the_devices_own_o20_binding() {
+        let mut set = Bindings::default();
+        set.open_arp(10, 12, device(1), MAC_A, 100);
+        set.ack(20, &new(1, MAC_A), || 50);
+        let old = set.get(10).unwrap();
+        assert_eq!((old.end, old.end_estimated), (Some(20), false));
+        let row = set.get(20).unwrap();
+        assert_eq!(
+            (
+                row.device,
+                row.evidence_kind,
+                row.inactivity,
+                row.last_strong
+            ),
+            (
+                device(1),
+                kind_number(DaiObservationKind::DhcpLease),
+                50,
+                20
+            )
+        );
+        // The O1 binding is extended by the next ACK of the device.
+        set.ack(30, &new(1, MAC_A), || 50);
+        assert_eq!(set.0.len(), 2);
+        assert_eq!(set.get(20).unwrap().last_strong, 30);
+        // An O20 binding replaced at its own start is gone.
+        let mut set = Bindings::default();
+        set.open_arp(10, 10, device(1), MAC_A, 100);
+        set.ack(10, &new(1, MAC_A), || 50);
+        assert_eq!(set.0.len(), 1);
+        assert_eq!(
+            set.get(10).unwrap().evidence_kind,
+            kind_number(DaiObservationKind::DhcpLease)
+        );
+    }
+
+    #[test]
+    fn an_exclusion_close_ends_a_binding_with_an_estimated_end() {
+        let mut set = Bindings::default();
+        set.open_arp(10, 10, device(1), MAC_A, 100);
+        set.close_estimated(10, 40);
+        let row = set.get(10).unwrap();
+        assert_eq!(
+            (row.end, row.end_estimated, row.effective_end()),
+            (Some(40), true, 40)
+        );
+        assert_eq!(set.open_at(39), Some(10));
+        assert_eq!(set.open_at(40), None);
+        // Extending it does not reopen it.
+        set.extend(10, 30);
+        assert_eq!(set.get(10).unwrap().end, Some(40));
+        assert_eq!(set.open_at(45), None);
+        // An observed close before it replaces it.
+        set.close(10, 20);
+        let row = set.get(10).unwrap();
+        assert_eq!((row.end, row.end_estimated), (Some(20), false));
+        // Closed at its own start, it is removed.
+        set.open_arp(50, 50, device(1), MAC_A, 100);
+        set.close_estimated(50, 50);
+        assert_eq!(set.get(50), None);
+    }
+
+    #[test]
+    fn arp_targets() {
+        let mut set = Bindings::default();
+        assert_eq!(set.arp_target(10, device(1)), ArpTarget::None);
+        set.open_arp(10, 10, device(1), MAC_A, 100);
+        assert_eq!(set.arp_target(20, device(1)), ArpTarget::Own(10));
+        assert_eq!(set.arp_target(20, device(2)), ArpTarget::Other(10));
+        assert_eq!(set.arp_target(110, device(1)), ArpTarget::None);
+        set.ack(120, &new(2, MAC_B), || 100);
+        assert_eq!(
+            set.arp_target(130, device(2)),
+            ArpTarget::Strong { same: true }
+        );
+        assert_eq!(
+            set.arp_target(130, device(1)),
+            ArpTarget::Strong { same: false }
+        );
     }
 
     #[test]

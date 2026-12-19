@@ -298,16 +298,16 @@ impl Dai<'_> {
             .transpose()
     }
 
-    /// Returns the rows of `map` whose keys are in `[from, to)` as `reader`
-    /// sees them, in key order, or in reverse key order if `reverse`, at
-    /// most `limit` of them.
-    pub(super) fn range_in(
+    /// Returns up to `limit` rows of `map` whose keys are in the half-open
+    /// range `[from, to)` of `range` and that `kept` keeps, in key order, or
+    /// in reverse key order if `reverse`.
+    pub(super) fn range_where(
         reader: &(impl DaiRead + ?Sized),
         map: &Map<'_>,
-        from: &[u8],
-        to: &[u8],
+        (from, to): (&[u8], &[u8]),
         reverse: bool,
         limit: usize,
+        kept: impl Fn(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<Vec<RawRow>> {
         let mut opts = rocksdb::ReadOptions::default();
         opts.set_iterate_range(from.to_vec()..to.to_vec());
@@ -316,11 +316,17 @@ impl Dai<'_> {
         } else {
             IteratorMode::Start
         };
-        reader
-            .iter_rows(map, opts, mode)
-            .take(limit)
-            .map(|entry| entry.context("cannot read DAI tables"))
-            .collect()
+        let mut rows = Vec::new();
+        for entry in reader.iter_rows(map, opts, mode) {
+            if rows.len() >= limit {
+                break;
+            }
+            let (key, value) = entry.context("cannot read DAI tables")?;
+            if kept(&key, &value)? {
+                rows.push((key, value));
+            }
+        }
+        Ok(rows)
     }
 
     /// Returns the customer's configuration and sensors as `snapshot` holds
@@ -697,6 +703,7 @@ mod tests {
             last_strong,
             inactivity,
             end_estimated: estimated,
+            exclusion_close: false,
         }
     }
 

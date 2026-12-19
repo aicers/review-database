@@ -49,7 +49,7 @@ const SERVER: &str = "10.0.0.254";
 /// The confirmed Kerberos realm of [`CUSTOMER`].
 const REALM: &str = "CORP.EXAMPLE";
 /// The DAI device column families.
-const DEVICE_FAMILIES: [&str; 21] = [
+const DEVICE_FAMILIES: [&str; 24] = [
     super::super::DAI_RESOLVER_POINTS,
     super::super::DAI_DEVICES,
     super::super::DAI_DEVICE_IDENTIFIERS,
@@ -71,6 +71,9 @@ const DEVICE_FAMILIES: [&str; 21] = [
     super::super::DAI_ACCOUNT_BARE_NAMES,
     super::super::DAI_ACCOUNT_EVIDENCE,
     super::super::DAI_LOGONS,
+    super::super::DAI_ARP_MACS,
+    super::super::DAI_ARP_IPS,
+    super::super::DAI_ARP_CREATIONS,
 ];
 
 /// Returns the time `secs` seconds after [`NOON`].
@@ -2208,6 +2211,11 @@ fn customer_deletion_removes_the_device_rows_of_the_customer_only() {
         {
             f.observed(sensor, &body, t(40), t(40));
         }
+        // O20 state: a device's O20 binding and another MAC's switch
+        // candidate at its address.
+        for (n, time) in [(20, t(50)), (21, t(55))] {
+            f.observed(sensor, &arp_tests::arp(n, "10.0.0.7"), time, time);
+        }
     }
     for customer in [CUSTOMER, OTHER] {
         f.put(
@@ -2314,7 +2322,7 @@ fn customer_deletion_removes_the_device_rows_of_the_customer_only() {
     assert_eq!(other_rows(&f), before);
     assert_eq!(f.software_of(OTHER), other_software);
     assert_eq!(f.count(super::super::DAI_PENDING), 0);
-    assert_eq!(f.bindings_of(OTHER).len(), 1);
+    assert_eq!(f.bindings_of(OTHER).len(), 2);
 
     // A repeated call changes nothing.
     let snapshot: Vec<_> = DEVICE_FAMILIES
@@ -2510,6 +2518,7 @@ fn customer_deletion_deletes_an_address_over_several_transactions() {
 }
 
 mod account_tests;
+mod arp_tests;
 mod classify_tests;
 mod kind_tests;
 mod operator_tests;

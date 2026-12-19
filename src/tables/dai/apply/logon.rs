@@ -139,7 +139,7 @@ impl Env<'_> {
         };
         let (first, last) = (row.first_seen, row.last_seen);
         let (mut indexed, account) = match indexed {
-            Some(indexed) if indexed.existed.is_some() => (indexed, None),
+            Some(indexed) if indexed.stored.is_some() => (indexed, None),
             Some(indexed) => (indexed, self.matching_account(&observation)?),
             None => {
                 let ip = observation.client;
@@ -157,7 +157,7 @@ impl Env<'_> {
                 (indexed, account)
             }
         };
-        if indexed.existed.is_some() {
+        if indexed.stored.is_some() {
             if let Some(key) = &indexed.row.logon {
                 self.dai
                     .put_logon(self.txn, self.customer, key, None, first, last)?;

@@ -121,6 +121,8 @@ pub(crate) enum DaiCounterKind {
     /// Accounts created under the per-server daily cap, per responding
     /// server; kept only for the day it counts.
     AccountsCreated,
+    /// Devices O20 did not create because of the creation cap.
+    ArpDeviceCapExceeded,
 }
 
 impl DaiCounterKind {
@@ -133,6 +135,7 @@ impl DaiCounterKind {
             Self::SkippedByCatchup => 4,
             Self::AccountCapExceeded => 5,
             Self::AccountsCreated => 6,
+            Self::ArpDeviceCapExceeded => 7,
         }
     }
 

@@ -186,6 +186,7 @@ impl Fixture {
                 last_strong: start,
                 inactivity: end - start,
                 end_estimated: false,
+                exclusion_close: false,
             },
         );
     }

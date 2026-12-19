@@ -321,6 +321,13 @@ pub(super) const DAI_DEVICE_CLASSIFICATION: &str = "dai device classification";
 /// How far bringing the devices to the applied classification pack has come:
 /// a single row.
 pub(crate) const DAI_CLASSIFICATION_RECOMPUTE: &str = "dai classification recompute";
+/// The IP addresses each (customer, site, MAC, VLAN) was last seen with in
+/// O20 (ARP), for its exclusion.
+pub(super) const DAI_ARP_MACS: &str = "dai arp macs";
+/// The O20 (ARP) switch candidate of each (customer, site, IP).
+pub(super) const DAI_ARP_IPS: &str = "dai arp ips";
+/// The number of devices O20 (ARP) created per (customer, site, UTC hour).
+pub(super) const DAI_ARP_CREATIONS: &str = "dai arp creations";
 /// The software strings of each device.
 pub(super) const DAI_SOFTWARE_STRINGS: &str = "dai software strings";
 /// The change history of each device.
@@ -489,7 +496,7 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 145] = [
+pub(crate) const MAP_NAMES: [&str; 148] = [
     AGENTS,
     BATCH_INFO,
     CATEGORY,
@@ -603,6 +610,9 @@ pub(crate) const MAP_NAMES: [&str; 145] = [
     DAI_ACCOUNT_BARE_NAMES,
     DAI_ACCOUNT_EVIDENCE,
     DAI_LOGONS,
+    DAI_ARP_MACS,
+    DAI_ARP_IPS,
+    DAI_ARP_CREATIONS,
     ENGINE_EXCLUSION_COUNTS,
     DETECTION_EVENT_ARRIVAL,
     TRUSTED_USER_AGENTS,
