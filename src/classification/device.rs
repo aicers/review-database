@@ -317,7 +317,8 @@ pub struct DaiClassificationSummary {
 pub struct DaiInferredSummary<T> {
     /// The value; `None` if the field is empty or in conflict.
     pub inferred: Option<DaiInferredValue<T>>,
-    /// Whether two or more values share the highest grade.
+    /// Whether the field has conflicting candidates, including different-grade
+    /// candidates for a type filled from roles.
     pub in_conflict: bool,
 }
 

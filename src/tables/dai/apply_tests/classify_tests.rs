@@ -1262,3 +1262,222 @@ fn retention_removes_a_service_role_and_its_fallback_in_one_step() {
     assert!(paths.contains(&"classification.device_type".to_string()));
     f.assert_current(device);
 }
+
+#[test]
+fn a_later_type_candidate_replaces_role_fallback_and_override_reset_restores_roles() {
+    use crate::{DaiDeviceRole, DaiOperatorClassification};
+
+    let f = classified();
+    observe(&f.store, &ack(m(0), acme(1)), m(0), 10);
+    observe(&f.store, &service(53), m(1), 11);
+    let device = f.holder(acme(1));
+    assert_eq!(
+        f.stored(device).unwrap().device_type.value(),
+        Some(&DaiDeviceType::Server)
+    );
+    let version = f.device(device).version;
+    let entries = f.changes(device).len();
+    let removed = DaiOperatorClassification {
+        remove_roles: [DaiDeviceRole::DnsServer].into(),
+        ..Default::default()
+    };
+    f.set(device, &removed).unwrap();
+    assert_eq!(f.stored(device).unwrap().roles, []);
+    assert!(f.stored(device).unwrap().device_type.value().is_none());
+    f.set(device, &DaiOperatorClassification::default())
+        .unwrap();
+    assert_eq!(
+        f.stored(device).unwrap().roles[0].origin,
+        DaiInferenceOrigin::Pack
+    );
+    assert_eq!(f.device(device).version, version + 2);
+    assert_eq!(f.changes(device).len(), entries + 2);
+
+    observe(&f.store, &printer("", "_a._tcp"), m(2), 12);
+    let stored = f.stored(device).unwrap();
+    assert_eq!(stored.device_type.value(), Some(&DaiDeviceType::Printer));
+    assert_eq!(stored.roles[0].role, DaiDeviceRole::DnsServer);
+    assert!(
+        stored
+            .device_type
+            .evidence
+            .iter()
+            .all(|e| e.input != DaiInputKind::Role)
+    );
+    assert_eq!(f.device(device).version, version + 3);
+    assert_eq!(f.changes(device).len(), entries + 3);
+    f.assert_current(device);
+}
+
+#[test]
+fn merge_and_split_recompute_pack_roles_from_moved_fingerprints() {
+    use crate::DaiDeviceRole;
+
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    apply_pack(&f.store, "20261218.1", |pack| {
+        pack.roles = serde_json::from_value(serde_json::json!([
+            {"id":"dns", "role":"dns_server", "grade":"high",
+             "any_service":[{"port":53,"proto":"tcp"}]},
+            {"id":"print", "role":"printer", "grade":"low", "dhcp_vendor_class":"^Print$"}
+        ]))
+        .unwrap();
+    });
+    observe(&f.store, &ack(m(0), acme(1)), m(0), 10);
+    observe(&f.store, &ack_at(m(0), "10.0.0.2", globex(2)), m(0), 10);
+    observe(&f.store, &service(53), m(1), 11);
+    let mut body = fingerprint(globex(2));
+    if let Body::DhcpFingerprint { class_id, .. } = &mut body {
+        *class_id = b"Print".to_vec();
+    }
+    observe(&f.store, &body, m(1), 11);
+    let (one, two) = (f.holder(acme(1)), f.holder(globex(2)));
+    assert_eq!(
+        f.stored(one).unwrap().roles[0].role,
+        DaiDeviceRole::DnsServer
+    );
+    assert_eq!(f.stored(two).unwrap().roles[0].role, DaiDeviceRole::Printer);
+    let version = f.device(one).version;
+    let entries = f.changes(one).len();
+    f.dai().merge_devices(CUSTOMER, one, &[two], &NOW).unwrap();
+    let merged = f.stored(one).unwrap();
+    assert_eq!(
+        merged.roles.iter().map(|r| r.role).collect::<Vec<_>>(),
+        [DaiDeviceRole::DnsServer, DaiDeviceRole::Printer]
+    );
+    assert!(merged.device_type.in_conflict());
+    assert_eq!(f.device(one).version, version + 1);
+    assert_eq!(f.changes(one).len(), entries + 1);
+    assert_eq!(f.latest_change(one).0, ChangeSource::Operator);
+    assert!(
+        f.latest_change(one)
+            .1
+            .contains(&"classification.roles".to_string())
+    );
+
+    let new = f
+        .dai()
+        .split_device(
+            CUSTOMER,
+            one,
+            &[DaiIdentifier::from(&id(globex(2)))],
+            &(NOW + 1),
+        )
+        .unwrap();
+    assert_eq!(
+        f.stored(one).unwrap().roles[0].role,
+        DaiDeviceRole::DnsServer
+    );
+    assert_eq!(f.stored(new).unwrap().roles[0].role, DaiDeviceRole::Printer);
+    assert_eq!(f.stored(one).unwrap().roles.len(), 1);
+    assert_eq!(f.stored(new).unwrap().roles.len(), 1);
+    assert_eq!(
+        f.stored(one).unwrap().device_type.value(),
+        Some(&DaiDeviceType::Server)
+    );
+    assert_eq!(
+        f.stored(new).unwrap().device_type.value(),
+        Some(&DaiDeviceType::Printer)
+    );
+    assert_eq!(f.device(one).version, version + 2);
+    assert_eq!(f.changes(one).len(), entries + 2);
+    for device in [one, new] {
+        assert_eq!(f.latest_change(device).0, ChangeSource::Operator);
+        assert!(
+            f.latest_change(device)
+                .1
+                .contains(&"classification.roles".to_string())
+        );
+        f.assert_current(device);
+    }
+}
+
+#[test]
+fn mdns_role_changes_are_recorded_and_reads_preserve_all_role_metadata() {
+    use crate::DaiDeviceRole;
+
+    let f = classified();
+    observe(&f.store, &ack(m(0), acme(1)), m(0), 10);
+    let device = f.holder(acme(1));
+    let mut body = fingerprint(acme(1));
+    if let Body::DhcpFingerprint { class_id, .. } = &mut body {
+        *class_id = b"Print".to_vec();
+    }
+    observe(&f.store, &body, m(1), 11);
+    assert_eq!(f.stored(device).unwrap().roles, []);
+    let version = f.device(device).version;
+    let entries = f.changes(device).len();
+    observe(&f.store, &printer("", "_a._tcp"), m(2), 12);
+    assert_eq!(f.device(device).version, version + 1);
+    assert_eq!(f.changes(device).len(), entries + 1);
+    assert_eq!(
+        f.latest_change(device).0,
+        ChangeSource::Observation(kind_number(super::super::observation::body_kind(&printer(
+            "", "_a._tcp"
+        ))))
+    );
+    let change = f
+        .latest_values(device)
+        .into_iter()
+        .find(|(path, _, _)| path == "classification.roles")
+        .unwrap();
+    assert_eq!(change.1, "null");
+    assert_eq!(
+        change.2,
+        r#"[{"value":"printer","grade":"medium","origin":"pack"}]"#
+    );
+    observe(&f.store, &service(53), m(3), 13);
+    let roles = f.stored(device).unwrap().role_values();
+    assert_eq!(
+        roles.iter().map(|r| r.value).collect::<Vec<_>>(),
+        [DaiDeviceRole::DnsServer, DaiDeviceRole::Printer]
+    );
+    let row = f
+        .store
+        .dai_devices_by_id(CUSTOMER, &[device], NOW)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(row.classification.roles, roles);
+    let answer = f
+        .store
+        .dai_resolve(
+            CUSTOMER,
+            &[DaiResolveItem {
+                site: None,
+                sensors: Vec::new(),
+                ip: ip(ADDR),
+                when: DaiResolveWhen::At(m(3)),
+            }],
+            false,
+            NOW,
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer.classification.unwrap().roles, roles);
+    assert_eq!(
+        listed(
+            &f,
+            &DaiDeviceFilter {
+                roles: Some(vec![DaiDeviceRole::Printer]),
+                ..Default::default()
+            }
+        ),
+        [device]
+    );
+    assert_eq!(
+        listed(
+            &f,
+            &DaiDeviceFilter {
+                roles: Some(vec![DaiDeviceRole::DhcpServer]),
+                ..Default::default()
+            }
+        ),
+        [] as [Uuid; 0]
+    );
+    f.assert_current(device);
+}
