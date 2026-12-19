@@ -154,6 +154,34 @@ fn an_o20_never_changes_the_last_confirmed_time() {
 }
 
 #[test]
+fn an_o20_creates_a_device_for_a_mac_an_import_removed_as_an_ack_does() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(m(0), "10.0.0.1", 70));
+    let earlier = f.owner(70);
+    // The MAC left its device at m(5), as an import removing it leaves it,
+    // and was last confirmed later than the O20 below.
+    let mut row = f.identifier(&mac_id(70)).unwrap();
+    row.release(m(5));
+    row.last_confirmed = m(30);
+    f.put(
+        super::super::super::DAI_DEVICE_IDENTIFIERS,
+        &identifier_key(CUSTOMER, &mac_id(70)),
+        &row,
+    );
+    f.observed(A, &arp(70, "10.0.0.2"), m(10), m(10));
+    let held = f.identifier(&mac_id(70)).unwrap();
+    let device = held.device.expect("the O20 created a device");
+    assert_ne!(device, earlier);
+    // It holds the MAC from the removal on, and the later stored last
+    // confirmed time stays.
+    assert_eq!(held.owner_at(m(5) - 1), Some(earlier));
+    assert_eq!(held.owner_at(m(5)), Some(device));
+    assert_eq!(held.last_confirmed, m(30));
+    assert_eq!(f.binding("10.0.0.2", m(10)).device, device);
+}
+
+#[test]
 fn virtual_macs_bind_nothing_and_keep_their_evidence() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
@@ -174,6 +202,13 @@ fn virtual_macs_bind_nothing_and_keep_their_evidence() {
         assert_eq!(rows[0].2, Some(ArpDecision::VirtualMac));
     }
     assert_eq!(f.count(super::super::super::DAI_ARP_MACS), 0);
+
+    // A late ACK recomputes the address of one: the replay skips it, as it
+    // bound nothing.
+    f.applied(A, &Lease::ack(m(0), "10.0.0.0", 1));
+    assert_eq!(f.spans("10.0.0.0"), [(m(0), None)]);
+    assert_eq!(f.binding("10.0.0.0", m(0)).device, f.owner(1));
+    assert_eq!(f.devices().len(), 1);
 }
 
 // ---- The exclusion ----
@@ -299,6 +334,19 @@ fn ips_of_another_vlan_do_not_count() {
     assert!(closed.iter().all(|(.., row)| row.end == Some(t(30))));
     assert_eq!(f.spans(&addr(16)), []);
     assert_eq!(exclusion_ends(&f).len(), 17);
+    // A 17th IP address of VLAN 1 is excluded too, but no longer crosses:
+    // it closes nothing and writes no exclusion end row.
+    f.observed(A, &arp_body(mac_n(32), &addr(17), Some(1)), t(31), t(31));
+    assert_eq!(f.spans(&addr(17)), []);
+    assert_eq!(exclusion_ends(&f).len(), 17);
+    assert_eq!(
+        decisions(&f, mac_n(32))
+            .into_iter()
+            .filter(|(at, ..)| *at == ip(&addr(17)))
+            .map(|(.., decision)| decision)
+            .collect::<Vec<_>>(),
+        [Some(ArpDecision::Threshold)]
+    );
 }
 
 #[test]
@@ -639,6 +687,11 @@ fn a_switch_takes_the_new_mac_in_two_slots() {
     // Applied again into its row, it decides nothing again.
     f.observed(A, &arp(2, "10.0.0.1"), m(2), m(2));
     assert_eq!(f.spans("10.0.0.1"), [(m(0), None)]);
+    // Seen on another VLAN in the same slot, a row of its own: the
+    // candidate holds the MAC from this slot already, so no switch.
+    f.observed(A, &arp_body(mac_n(2), "10.0.0.1", Some(7)), m(3), m(3));
+    assert_eq!(f.spans("10.0.0.1"), [(m(0), None)]);
+    assert_eq!(f.count(super::super::super::DAI_ARP_IPS), 1);
     // A second slot switches, and clears the candidate.
     f.observed(A, &arp(2, "10.0.0.1"), m(6), m(7));
     assert_eq!(f.spans("10.0.0.1"), [(m(0), Some(m(6))), (m(6), None)]);
@@ -649,6 +702,11 @@ fn a_switch_takes_the_new_mac_in_two_slots() {
     assert_eq!(
         decisions(&f, mac_n(2)),
         [
+            (
+                ip("10.0.0.1"),
+                NOON,
+                Some(ArpDecision::Evidence { switched: false })
+            ),
             (
                 ip("10.0.0.1"),
                 NOON,
