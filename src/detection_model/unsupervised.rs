@@ -15,10 +15,10 @@ use super::{
     OperatorValueSpec, assignment, check_value, inline_insert, inline_pairs, newline_of,
     properties, section_insert, section_name,
 };
-use crate::ClusteringModelTypeRef;
 use crate::clustering_model_type::clustering_model_type;
 use crate::event::LearningMethod;
 use crate::time_series_type::time_series_type;
+use crate::{ClusteringModelTypeRef, TimeSeriesGenerationPolicy};
 
 /// The key of the array of tables holding the detectors.
 const DETECTORS: &str = "detectors";
@@ -142,7 +142,7 @@ pub(crate) fn source_policy_ids(
 pub(super) fn complete(
     document: &str,
     model_type: &dyn Fn(&str) -> Option<ClusteringModelTypeRef>,
-    policy_sensors: &dyn Fn(u32) -> Option<Vec<String>>,
+    policy: &dyn Fn(u32) -> Option<TimeSeriesGenerationPolicy>,
     mode: CompletionMode,
 ) -> Result<String, DetectionModelsSectionError> {
     let parsed = Document::parse(document)
@@ -162,7 +162,7 @@ pub(super) fn complete(
     };
     let mut edits = Edits::default();
     for (index, detector) in detectors.iter().enumerate() {
-        completion.detector(index, detector, model_type, policy_sensors, &mut edits)?;
+        completion.detector(index, detector, model_type, policy, &mut edits)?;
     }
     Ok(edits.apply(document))
 }
@@ -221,10 +221,10 @@ struct IncompleteEntry<'a> {
 }
 
 /// The document being completed, and how.
-struct Completion<'d> {
-    document: &'d str,
-    newline: &'static str,
-    mode: CompletionMode,
+pub(super) struct Completion<'d> {
+    pub(super) document: &'d str,
+    pub(super) newline: &'static str,
+    pub(super) mode: CompletionMode,
 }
 
 impl Completion<'_> {
@@ -234,7 +234,7 @@ impl Completion<'_> {
         index: usize,
         detector: &Table,
         model_type: &dyn Fn(&str) -> Option<ClusteringModelTypeRef>,
-        policy_sensors: &dyn Fn(u32) -> Option<Vec<String>>,
+        policy: &dyn Fn(u32) -> Option<TimeSeriesGenerationPolicy>,
         edits: &mut Edits,
     ) -> Result<(), DetectionModelsSectionError> {
         let model = match detector.get(MODEL).map(Child::from_item) {
@@ -250,7 +250,7 @@ impl Completion<'_> {
         };
         let type_of = TypeOf::of(model_type(model));
         if type_of.time_series {
-            self.source_sensors(detector, policy_sensors, edits);
+            self.source_sensors(detector, policy, edits);
         }
         let allowed = type_of.allowed.as_slice();
         let container = match detector.get(DETECTION_MODELS).map(Child::from_item) {
@@ -309,12 +309,12 @@ impl Completion<'_> {
     }
 
     /// Adds the edits that set the `source_sensors` of `detector`, a detector
-    /// of a time-series type's model, to the sensors `policy_sensors` gives
-    /// for its `sources`, unless it already holds an equal value.
+    /// of a time-series type's model, to the sensors of the policies `policy`
+    /// gives for its `sources`, unless it already holds an equal value.
     fn source_sensors(
         &self,
         detector: &Table,
-        policy_sensors: &dyn Fn(u32) -> Option<Vec<String>>,
+        policy: &dyn Fn(u32) -> Option<TimeSeriesGenerationPolicy>,
         edits: &mut Edits,
     ) {
         let mut used: Vec<&str> = Vec::new();
@@ -324,7 +324,7 @@ impl Completion<'_> {
             if used.contains(&name) {
                 continue;
             }
-            let Some(sensors) = policy_sensors(entry.id) else {
+            let Some(TimeSeriesGenerationPolicy { sensors, .. }) = policy(entry.id) else {
                 continue;
             };
             used.push(name);
@@ -630,7 +630,11 @@ impl Completion<'_> {
 
     /// Returns where and what to insert to add `lines` after the line
     /// holding offset `anchor`.
-    fn lines_after(&self, anchor: usize, lines: impl Iterator<Item = String>) -> (usize, String) {
+    pub(super) fn lines_after(
+        &self,
+        anchor: usize,
+        lines: impl Iterator<Item = String>,
+    ) -> (usize, String) {
         let (offset, at_eof) = self.after_line(anchor);
         let mut text = String::new();
         if at_eof {
@@ -689,7 +693,7 @@ impl Completion<'_> {
     /// `node`, a table under a detector. A header block is removed with the
     /// blank lines directly before its header. `covered` is whether the lines
     /// of `node`'s values are already removed with an enclosing header block.
-    fn remove(&self, node: Node<'_>, covered: bool, edits: &mut Edits) {
+    pub(super) fn remove(&self, node: Node<'_>, covered: bool, edits: &mut Edits) {
         let table = match node {
             Node::Inline(table) => {
                 if !covered {
@@ -948,7 +952,7 @@ fn detector_end(detector: &Table) -> usize {
 }
 
 /// Returns `name` as a TOML key.
-fn key_repr(name: &str) -> String {
+pub(super) fn key_repr(name: &str) -> String {
     toml_edit::Key::new(name).display_repr().into_owned()
 }
 
@@ -987,14 +991,14 @@ fn cell_assignment(cell: &CellSpec) -> String {
 
 /// Text edits of a document, applied together.
 #[derive(Default)]
-struct Edits {
+pub(super) struct Edits {
     /// Each range of the document to replace, with its replacement. An
     /// insertion has an empty range.
     edits: Vec<(Range<usize>, String)>,
 }
 
 impl Edits {
-    fn insert(&mut self, offset: usize, text: String) {
+    pub(super) fn insert(&mut self, offset: usize, text: String) {
         self.edits.push((offset..offset, text));
     }
 
@@ -1010,7 +1014,7 @@ impl Edits {
     /// offset order, insertions at one offset in the order they were added
     /// and before a range that starts there; a removed range overlapping one
     /// removed before is removed only past it.
-    fn apply(mut self, document: &str) -> String {
+    pub(super) fn apply(mut self, document: &str) -> String {
         if self.edits.is_empty() {
             return document.to_owned();
         }
@@ -1094,15 +1098,16 @@ mod tests {
         }
     }
 
-    /// The sensors of the policies 42, 43 and 44; no other policy exists.
-    fn policies(id: u32) -> Option<Vec<String>> {
+    /// The policies 42, 43 and 44, with their sensors; no other policy
+    /// exists.
+    fn policies(id: u32) -> Option<TimeSeriesGenerationPolicy> {
         let sensors: &[&str] = match id {
             42 => &["s1", "s2"],
             43 => &["s3"],
             44 => &[],
             _ => return None,
         };
-        Some(sensors.iter().map(|s| (*s).to_owned()).collect())
+        Some(super::super::time_series::test_policy(id, sensors))
     }
 
     fn run(document: &str, mode: CompletionMode) -> Result<String, DetectionModelsSectionError> {

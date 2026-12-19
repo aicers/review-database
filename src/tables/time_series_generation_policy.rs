@@ -6,7 +6,9 @@
 //! change, and it is assigned to a Time Series Generator agent through
 //! [`IndexedTable::assign`]. A policy is in use while a timeseries training
 //! definition, a detector of a timeseries model or a timeseries model names
-//! its ID as a source, and is deleted only by
+//! its ID as a source, or the applied or pending document of a
+//! Semi-supervised Engine agent selects it in its `time_series_sources`, and
+//! is deleted only by
 //! [`IndexedTable::remove_unused`], which refuses while it is in use, or by
 //! [`IndexedTable::remove_customer_policies`], for the deletion of its
 //! customer.
@@ -23,11 +25,14 @@
 //! Every writer is one optimistic transaction, retried from the start on a
 //! commit conflict; a refusal returns without committing and changes
 //! nothing. The uses a writer checks are found by scanning the training
-//! definitions, the `engine instances` rows and the models inside its
-//! transaction, reading each one examined for update, so a concurrent change
-//! of an existing one conflicts. A scan is not tracked: a use created by a
-//! concurrent transaction after the scan does not conflict, as with the
-//! guards of `model_guard`.
+//! definitions, the `engine instances` rows, the Semi-supervised Engine agent
+//! rows and the models inside its transaction, reading each one examined for
+//! update, so a concurrent change of an existing one conflicts. A scan is not
+//! tracked: a use created by a concurrent transaction after the scan does not
+//! conflict, as with the guards of `model_guard`. A Semi-supervised Engine
+//! agent write that adds or changes a document selecting a policy reads the
+//! policy for update and writes it back unchanged, so it and a delete of the
+//! policy conflict whichever commits first.
 
 use std::{
     borrow::Cow,
@@ -51,9 +56,10 @@ use super::{
     now_nanos,
 };
 use crate::{
-    Agent, AgentKind, EXCLUSIVE, Indexable, IndexedMap, IndexedMapUpdate, IndexedTable, Iterable,
-    Map, NodeTable, TimeSeriesType,
+    Agent, AgentConfig, AgentKind, EXCLUSIVE, Indexable, IndexedMap, IndexedMapUpdate,
+    IndexedTable, Iterable, Map, NodeTable, Table, TimeSeriesType,
     collections::Indexed,
+    detection_model::time_series_source_ids,
     model::ClusteringMethod,
     time_series_type::{find as find_time_series_type, time_series_types},
     types::FromKeyValue,
@@ -246,6 +252,15 @@ pub enum PolicyUse {
         /// Whether the pending document's detector names the policy.
         pending: bool,
     },
+    /// A Semi-supervised Engine (Hog) agent whose applied or pending
+    /// document selects the policy in its `time_series_sources`.
+    HogInstance {
+        instance: ModelInstance,
+        /// Whether the agent's `config` selects the policy.
+        applied: bool,
+        /// Whether the agent's `draft` selects the policy.
+        pending: bool,
+    },
     /// A timeseries model whose current classifier was trained on the
     /// policy.
     Model { name: String },
@@ -260,20 +275,36 @@ impl fmt::Display for PolicyUse {
                 detector_id,
                 applied,
                 pending,
-            } => {
-                let documents = match (applied, pending) {
-                    (true, true) => "applied and pending",
-                    (true, false) => "applied",
-                    _ => "pending",
-                };
-                write!(
-                    f,
-                    "detector {detector_id} of the {documents} document of agent {:?} of node {}",
-                    instance.agent_key, instance.node_id
-                )
-            }
+            } => write!(
+                f,
+                "detector {detector_id} of the {} document of agent {:?} of node {}",
+                documents(*applied, *pending),
+                instance.agent_key,
+                instance.node_id
+            ),
+            Self::HogInstance {
+                instance,
+                applied,
+                pending,
+            } => write!(
+                f,
+                "the {} document of Semi-supervised Engine agent {:?} of node {}",
+                documents(*applied, *pending),
+                instance.agent_key,
+                instance.node_id
+            ),
             Self::Model { name } => write!(f, "model {name:?}"),
         }
+    }
+}
+
+/// Names the documents of an engine instance that use a policy: the applied
+/// one, the pending one, or both.
+fn documents(applied: bool, pending: bool) -> &'static str {
+    match (applied, pending) {
+        (true, true) => "applied and pending",
+        (true, false) => "applied",
+        _ => "pending",
     }
 }
 
@@ -781,11 +812,21 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
             .context("model table must be present")?
             .iter(rocksdb::Direction::Forward, None)
             .collect::<Result<Vec<_>>>()?;
-        Ok(collect_uses(id, &definitions, &rows, &models))
+        let mut hogs = Vec::new();
+        for agent in Table::<Agent>::open(db)
+            .context("agent table must be present")?
+            .iter(rocksdb::Direction::Forward, None)
+        {
+            let agent = agent.context("cannot read agents")?;
+            if agent.kind == AgentKind::SemiSupervised {
+                hogs.push(agent);
+            }
+        }
+        Ok(collect_uses(id, &definitions, &rows, &hogs, &models))
     }
 
-    /// Returns the sensors of the policy `id` as `txn` sees it, or `None` if
-    /// no policy has the ID.
+    /// Returns the policy `id` as `txn` sees it, or `None` if no policy has
+    /// the ID.
     ///
     /// The index and the policy are read for update, and the policy is
     /// written back unchanged, so that a concurrent change or removal of it
@@ -794,11 +835,11 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
-    pub(crate) fn sensors_in_transaction(
+    pub(crate) fn read_for_update_in_transaction(
         &self,
         txn: &Txn<'_>,
         id: u32,
-    ) -> Result<Option<Vec<String>>> {
+    ) -> Result<Option<TimeSeriesGenerationPolicy>> {
         let Some(policy) = self
             .get_by_id_in_transaction(id, txn)
             .with_context(|| format!("cannot read time series generation policy {id}"))?
@@ -806,7 +847,7 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
             return Ok(None);
         };
         self.put_row(txn, &policy)?;
-        Ok(Some(policy.sensors))
+        Ok(Some(policy))
     }
 
     /// Returns each policy's id with the policy's sensors that belong to its
@@ -1046,9 +1087,9 @@ fn giganto_name(agent: &Agent) -> Option<String> {
 }
 
 /// Returns the uses of the policy `id` as `txn` sees them, reading every
-/// training definition, `engine instances` row and model it examines for
-/// update, so a concurrent change of one conflicts with `txn`. The scans
-/// that find them are not tracked.
+/// training definition, `engine instances` row, Semi-supervised Engine agent
+/// row and model it examines for update, so a concurrent change of one
+/// conflicts with `txn`. The scans that find them are not tracked.
 fn uses_in_transaction(
     db: &OptimisticTransactionDB,
     txn: &Txn<'_>,
@@ -1071,6 +1112,24 @@ fn uses_in_transaction(
             rows.push((instance, row));
         }
     }
+    let agents = Map::open(db, super::AGENTS).context("agent table must be present")?;
+    let mut hogs = Vec::new();
+    for entry in txn.iterator_cf(agents.cf, IteratorMode::Start) {
+        let (key, value) = entry.context("cannot read agents")?;
+        if Agent::from_key_value(&key, &value)?.kind != AgentKind::SemiSupervised {
+            continue;
+        }
+        let Some(value) = txn
+            .get_for_update_cf(agents.cf, &key, EXCLUSIVE)
+            .context("cannot read agent")?
+        else {
+            continue;
+        };
+        let agent = Agent::from_key_value(&key, &value)?;
+        if agent.kind == AgentKind::SemiSupervised {
+            hogs.push(agent);
+        }
+    }
     let model_table = IndexedTable::<Model>::open(db).context("model table must be present")?;
     let mut models = Vec::new();
     for scanned in model_table.scan(txn)? {
@@ -1078,14 +1137,25 @@ fn uses_in_transaction(
             models.push(model);
         }
     }
-    Ok(collect_uses(id, &definitions, &rows, &models))
+    #[cfg(test)]
+    super::config_revision::run_hook(super::HookPoint::PolicyUses, db);
+    Ok(collect_uses(id, &definitions, &rows, &hogs, &models))
 }
 
-/// Returns the uses of the policy `id` among `definitions`, `rows` and
-/// `models`: the timeseries definitions, in the order given, then the
+/// Returns whether `document`, a document of a Semi-supervised Engine agent,
+/// selects the policy `id`: whether its `time_series_sources` has an entry
+/// that is a string parsing as `id`.
+fn selects(document: Option<&AgentConfig>, id: u32) -> bool {
+    document.is_some_and(|document| time_series_source_ids(document.as_ref()).contains(&id))
+}
+
+/// Returns the uses of the policy `id` among `definitions`, `rows`, `hogs`
+/// and `models`: the timeseries definitions, in the order given, then the
 /// detectors of timeseries models, in the order of `rows`, then detector id,
-/// then the timeseries models, in the order given, that name the policy's
-/// decimal ID as a source.
+/// that name the policy's decimal ID as a source, then the Semi-supervised
+/// Engine agents of `hogs` whose `config` or `draft` selects the policy, in
+/// node id, then agent key order, then the timeseries models, in the order
+/// given, that name the policy's decimal ID as a source.
 ///
 /// A detector's model is timeseries if the model record of its name has the
 /// timeseries method. Engine documents name only stored models, and a model
@@ -1095,6 +1165,7 @@ fn collect_uses(
     id: u32,
     definitions: &[TrainingDefinition],
     rows: &[(ModelInstance, EngineInstanceRow)],
+    hogs: &[Agent],
     models: &[Model],
 ) -> Vec<PolicyUse> {
     let source = id.to_string();
@@ -1137,6 +1208,28 @@ fn collect_uses(
                 }),
         );
     }
+
+    let mut hog_uses: Vec<(&Agent, bool, bool)> = hogs
+        .iter()
+        .filter_map(|agent| {
+            let applied = selects(agent.config.as_ref(), id);
+            let pending = selects(agent.draft.as_ref(), id);
+            (applied || pending).then_some((agent, applied, pending))
+        })
+        .collect();
+    hog_uses.sort_unstable_by(|(a, ..), (b, ..)| (a.node_id, &a.key).cmp(&(b.node_id, &b.key)));
+    uses.extend(
+        hog_uses
+            .into_iter()
+            .map(|(agent, applied, pending)| PolicyUse::HogInstance {
+                instance: ModelInstance {
+                    node_id: agent.node_id,
+                    agent_key: agent.key.clone(),
+                },
+                applied,
+                pending,
+            }),
+    );
 
     uses.extend(
         models
@@ -1252,6 +1345,7 @@ mod test {
     use rocksdb::Direction;
 
     use super::*;
+    use crate::tables::{HookPoint, set_hook};
     use crate::test::{DbGuard, acquire_db_permit};
     use crate::{
         AgentStatus, EngineDetectorRef, EngineDocumentRefs, EngineDocumentWrite, HostNetworkGroup,
@@ -3525,5 +3619,475 @@ mod test {
         assert!(!selected_by(&f, &event, &[s1]));
         assert!(!selected_by(&f, &event, &[s2]));
         assert!(!selected_by(&f, &event, &[s1, s2, s3]));
+    }
+
+    // Semi-supervised Engine (Hog) documents selecting policies.
+
+    const HOG: &str = "hog";
+
+    /// Inserts a policy `name` of [`CUSTOMER`] made from the shipped type
+    /// `type_id`, with every value of the type, reading [`SENSOR_NAME`], at
+    /// UTC+9, and returns its id.
+    fn shipped_policy(f: &Fixture, name: &str, type_id: &str) -> u32 {
+        let t = crate::time_series_type::time_series_type(type_id).unwrap();
+        f.table()
+            .insert(NewTimeSeriesGenerationPolicy {
+                raw_event_kind: t.raw_event_kind,
+                measure: t.measure,
+                group_by: Some(t.group_by),
+                group_by_unit: t.group_by_unit,
+                counterpart_scope: t.counterpart_scope,
+                slot_size: t.slot_size,
+                window_size: t.window_size,
+                utc_offset: 32_400,
+                time_series_type: Some(TimeSeriesTypeRef {
+                    id: type_id.to_string(),
+                    version: t.version,
+                }),
+                ..new_policy(name)
+            })
+            .unwrap()
+    }
+
+    /// A Hog document selecting the policies `ids`.
+    fn sources(ids: &[u32]) -> String {
+        let ids: Vec<_> = ids.iter().map(|id| format!("\"{id}\"")).collect();
+        format!("time_series_sources = [{}]\n", ids.join(", "))
+    }
+
+    /// Returns node `node_id` as stored, and a copy whose Hog agent [`HOG`],
+    /// added if it has none, has `config` and `draft`.
+    fn with_hog(
+        store: &Store,
+        node_id: u32,
+        config: Option<&str>,
+        draft: Option<&str>,
+    ) -> (Node, Node) {
+        let stored = store.node_map().get_by_id(node_id).unwrap().unwrap().0;
+        let mut new = stored.clone();
+        let document = |text: Option<&str>| text.map(|t| t.to_string().try_into().unwrap());
+        if let Some(hog) = new.agents.iter_mut().find(|a| a.key == HOG) {
+            hog.config = document(config);
+            hog.draft = document(draft);
+        } else {
+            let mut hog = agent(HOG, AgentKind::SemiSupervised, config);
+            hog.draft = document(draft);
+            new.agents.push(hog);
+        }
+        (stored, new)
+    }
+
+    /// Writes `nodes`, a stored node and its new value, through the node
+    /// table of `db`.
+    fn write_node(db: &OptimisticTransactionDB, (old, new): (Node, Node)) {
+        NodeTable::open(db)
+            .unwrap()
+            .update(old.id, &old.into(), &new.into())
+            .unwrap();
+    }
+
+    /// Gives the Hog agent of node `node_id` `config` and `draft`, adding it
+    /// if the node has none.
+    fn set_hog(f: &Fixture, node_id: u32, config: Option<&str>, draft: Option<&str>) {
+        write_node(
+            f.store.states.db(),
+            with_hog(&f.store, node_id, config, draft),
+        );
+    }
+
+    fn stored_hog(f: &Fixture) -> Agent {
+        f.store.agents_map().get(f.node, HOG).unwrap().unwrap()
+    }
+
+    fn hog_use(node_id: u32, applied: bool, pending: bool) -> PolicyUse {
+        PolicyUse::HogInstance {
+            instance: instance(node_id, HOG),
+            applied,
+            pending,
+        }
+    }
+
+    /// Asserts that the policy `id` has exactly `uses`, and that neither its
+    /// delete nor its unassignment is accepted.
+    fn assert_in_use(f: &Fixture, id: u32, uses: &[PolicyUse]) {
+        assert_eq!(
+            f.store.time_series_generation_policy_uses(id).unwrap(),
+            uses
+        );
+        let expected = TimeSeriesGenerationPolicyError::PolicyInUse(uses.to_vec());
+        let error = f.table().remove_unused(id).unwrap_err();
+        assert_eq!(policy_error(&error), &expected);
+        let error = f.table().assign(id, None, false).unwrap_err();
+        assert_eq!(policy_error(&error), &expected);
+        assert!(f.table().get_by_id(id).unwrap().is_some());
+    }
+
+    #[test]
+    fn hog_documents_selecting_a_policy_are_its_uses() {
+        let f = setup();
+        let id = f.assigned("a");
+        let selected = sources(&[id]);
+
+        set_hog(&f, f.node, None, Some(&selected));
+        assert_in_use(&f, id, &[hog_use(f.node, false, true)]);
+
+        set_hog(&f, f.node, Some(&selected), Some(&selected));
+        assert_in_use(&f, id, &[hog_use(f.node, true, true)]);
+
+        // Another spelling of the id selects the policy too.
+        set_hog(
+            &f,
+            f.node,
+            Some(&format!("time_series_sources = [\"0{id}\"]")),
+            None,
+        );
+        assert_in_use(&f, id, &[hog_use(f.node, true, false)]);
+
+        // A document with no such entry selects nothing.
+        set_hog(
+            &f,
+            f.node,
+            Some(&format!("time_series_sources = [\"{}\"]", id + 1)),
+            Some(&format!(
+                "other = [\"{id}\"]\ntime_series_sources = \"{id}\""
+            )),
+        );
+        assert_eq!(
+            f.store.time_series_generation_policy_uses(id).unwrap(),
+            Vec::new()
+        );
+        f.table().assign(id, None, false).unwrap();
+        f.table().remove_unused(id).unwrap();
+    }
+
+    #[test]
+    fn hog_uses_follow_detectors_and_precede_models() {
+        let f = setup();
+        let id = f.assigned("a");
+        let mut uses = use_everywhere(&f, id);
+        set_hog(&f, f.generators, None, Some(&sources(&[id])));
+        set_hog(&f, f.node, Some(&sources(&[id])), None);
+        assert!(f.node < f.generators);
+        let model = uses.pop().unwrap();
+        uses.extend([
+            hog_use(f.node, true, false),
+            hog_use(f.generators, false, true),
+            model,
+        ]);
+        assert_in_use(&f, id, &uses);
+
+        // The transaction's view finds the same uses.
+        let txn = f.store.states.db().transaction();
+        assert_eq!(
+            uses_in_transaction(f.store.states.db(), &txn, id).unwrap(),
+            uses
+        );
+    }
+
+    /// An `engine instances` row as encoded before Hog instances were uses:
+    /// a row whose applied document has detector 1 of the model `series`
+    /// reading the source `"0"`.
+    const PRE_HOG_ROW: &[u8] = &[
+        0, 1, 2, 6, 115, 101, 114, 105, 101, 115, 1, 1, 48, 0, 0, 0, 0, 0,
+    ];
+
+    #[test]
+    fn engine_instance_rows_written_before_hog_uses_still_read() {
+        let f = setup();
+        let id = f.assigned("a");
+        assert_eq!(id, 0);
+        add_model(&f, "series", "Timeseries", &[]);
+        let row = EngineInstanceRow {
+            applied: EngineDocumentRefs {
+                detectors: vec![detector(1, "series", "0")],
+            },
+            ..EngineInstanceRow::default()
+        };
+        assert_eq!(super::super::serialize(&row).unwrap(), PRE_HOG_ROW);
+        let db = f.store.states.db();
+        let instances = Map::open(db, super::super::ENGINE_INSTANCES).unwrap();
+        db.put_cf(
+            instances.cf,
+            engine_instance_key(f.node, ENGINE),
+            PRE_HOG_ROW,
+        )
+        .unwrap();
+
+        set_hog(&f, f.node, None, Some(&sources(&[id])));
+        assert_in_use(
+            &f,
+            id,
+            &[
+                PolicyUse::Detector {
+                    instance: instance(f.node, ENGINE),
+                    detector_id: 1,
+                    applied: true,
+                    pending: false,
+                },
+                hog_use(f.node, false, true),
+            ],
+        );
+    }
+
+    #[test]
+    fn an_applied_hog_document_is_completed_with_its_policies() {
+        let f = setup();
+        let rdp = shipped_policy(&f, "rdp", "server_daily_rdp");
+        let bytes = shipped_policy(&f, "bytes", "host_daily_sent_bytes");
+        let custom = f.insert("custom");
+        let applied = sources(&[rdp, bytes, custom, 999]);
+        let draft = format!("{}[detection_models.port_scan]\n", sources(&[rdp]));
+        set_hog(&f, f.node, Some(&applied), Some(&draft));
+
+        let lookup = |id| f.table().get_by_id(id).unwrap();
+        let expected = crate::complete_engine_document(
+            AgentKind::SemiSupervised,
+            &applied,
+            &|_| None,
+            &lookup,
+            crate::CompletionMode::Apply,
+        )
+        .unwrap();
+        let stored = stored_hog(&f);
+        assert_eq!(
+            stored.config.as_ref().map(AsRef::as_ref),
+            Some(expected.as_str())
+        );
+        // A draft is stored as written.
+        assert_eq!(
+            stored.draft.as_ref().map(AsRef::as_ref),
+            Some(draft.as_str())
+        );
+        let hog = instance(f.node, HOG);
+        assert_eq!(f.store.config_revision(&hog).unwrap(), Some(1));
+
+        let parsed: toml::Table = expected.parse().unwrap();
+        let policies = parsed["time_series_policies"].as_table().unwrap();
+        let keys: Vec<_> = policies.keys().cloned().collect();
+        let mut wanted = vec![rdp.to_string(), bytes.to_string()];
+        wanted.sort_unstable();
+        assert_eq!(keys, wanted);
+        let entry = &policies[&rdp.to_string()];
+        assert_eq!(entry["type"].as_str(), Some("server_daily_rdp"));
+        assert_eq!(entry["measure"].as_str(), Some("count"));
+        assert_eq!(entry["utc_offset"].as_integer(), Some(32_400));
+        assert_eq!(
+            entry["sensors"].as_array().unwrap(),
+            &vec![toml::Value::from(SENSOR_NAME)]
+        );
+        assert_eq!(
+            policies[&bytes.to_string()]["measure"].as_str(),
+            Some("sum_orig_bytes")
+        );
+
+        // Writing the completed document again changes nothing.
+        set_hog(&f, f.node, Some(&expected), Some(&draft));
+        assert_eq!(f.store.config_revision(&hog).unwrap(), Some(1));
+        assert_eq!(f.store.recomplete_applied_documents().unwrap(), Vec::new());
+
+        // Recompletion follows a change of a policy's value.
+        let old = f.policy(bytes);
+        let mut new: TimeSeriesGenerationPolicyUpdate = old.clone().into();
+        new.utc_offset = 3_600;
+        f.table().update(bytes, &old.into(), &new).unwrap();
+        let recompleted = crate::complete_engine_document(
+            AgentKind::SemiSupervised,
+            &expected,
+            &|_| None,
+            &lookup,
+            crate::CompletionMode::Recomplete,
+        )
+        .unwrap();
+        assert_ne!(recompleted, expected);
+        assert!(recompleted.contains("utc_offset = 3600"));
+        assert_eq!(
+            f.store.recomplete_applied_documents().unwrap(),
+            vec![crate::RecompletedDocument {
+                instance: hog.clone(),
+                revision: 2,
+                document: recompleted.clone(),
+            }]
+        );
+        let stored = stored_hog(&f);
+        assert_eq!(
+            stored.config.as_ref().map(AsRef::as_ref),
+            Some(recompleted.as_str())
+        );
+        assert_eq!(
+            stored.draft.as_ref().map(AsRef::as_ref),
+            Some(draft.as_str())
+        );
+        assert_eq!(f.store.recomplete_applied_documents().unwrap(), Vec::new());
+        assert_eq!(f.store.config_revision(&hog).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn a_malformed_hog_document_is_refused() {
+        let f = setup();
+        for config in [
+            "time_series_sources = \"1\"",
+            "time_series_sources = [1]",
+            "time_series_policies = 1",
+        ] {
+            let (old, new) = with_hog(&f.store, f.node, Some(config), None);
+            let error = f
+                .store
+                .node_map()
+                .update(old.id, &old.into(), &new.into())
+                .unwrap_err();
+            assert!(
+                error.chain().any(|e| e
+                    .downcast_ref::<crate::DetectionModelsSectionError>()
+                    .is_some()),
+                "{config}: {error:#}"
+            );
+            assert!(f.store.agents_map().get(f.node, HOG).unwrap().is_none());
+        }
+    }
+
+    /// A Hog write to run on a database.
+    type HogWriteRun = Box<dyn FnOnce(&OptimisticTransactionDB)>;
+
+    /// A Hog write that selects a policy: one adding the Hog agent, through
+    /// the node table or the agent table, one saving its draft, or one
+    /// applying its document.
+    #[derive(Clone, Copy, Debug)]
+    enum HogWrite {
+        CreateThroughNode,
+        CreateThroughAgent,
+        SaveDraft,
+        Apply,
+    }
+
+    impl HogWrite {
+        const ALL: [Self; 4] = [
+            Self::CreateThroughNode,
+            Self::CreateThroughAgent,
+            Self::SaveDraft,
+            Self::Apply,
+        ];
+
+        /// Prepares the Hog agent the write starts from, and returns the
+        /// write, selecting the policy `id`, to run on a database, with the
+        /// hook point it reaches after reading the policy.
+        fn prepare(self, f: &Fixture, id: u32) -> (HogWriteRun, HookPoint) {
+            let selected = sources(&[id]);
+            match self {
+                Self::CreateThroughNode => {
+                    let nodes = with_hog(&f.store, f.node, Some(&selected), None);
+                    (
+                        Box::new(move |db| write_node(db, nodes)),
+                        HookPoint::ModelLookup,
+                    )
+                }
+                Self::CreateThroughAgent => {
+                    let mut hog = agent(HOG, AgentKind::SemiSupervised, None);
+                    hog.node_id = f.node;
+                    hog.draft = Some(selected.try_into().unwrap());
+                    (
+                        Box::new(move |db| {
+                            Table::<Agent>::open(db).unwrap().insert(&hog).unwrap();
+                        }),
+                        HookPoint::DraftPolicyLookup,
+                    )
+                }
+                Self::SaveDraft => {
+                    set_hog(f, f.node, Some(""), None);
+                    let config = stored_hog(f).config.map(|c| c.as_ref().to_owned());
+                    let nodes = with_hog(&f.store, f.node, config.as_deref(), Some(&selected));
+                    (
+                        Box::new(move |db| write_node(db, nodes)),
+                        HookPoint::DraftPolicyLookup,
+                    )
+                }
+                Self::Apply => {
+                    set_hog(f, f.node, Some(""), Some(""));
+                    let nodes = with_hog(&f.store, f.node, Some(&selected), Some(""));
+                    (
+                        Box::new(move |db| write_node(db, nodes)),
+                        HookPoint::ModelLookup,
+                    )
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_policy_deleted_after_a_hog_write_read_it_makes_the_write_retry() {
+        for write in HogWrite::ALL {
+            let f = setup();
+            let id = shipped_policy(&f, "rdp", "server_daily_rdp");
+            let (run, point) = write.prepare(&f, id);
+            let retried = std::rc::Rc::new(std::cell::Cell::new(false));
+            let flag = retried.clone();
+            set_hook(point, move |db| {
+                IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+                    .unwrap()
+                    .remove_unused(id)
+                    .unwrap();
+                // The write reaches the point again only if it is retried.
+                set_hook(point, move |_| flag.set(true));
+            });
+            run(f.store.states.db());
+            assert!(retried.get(), "{write:?} was not retried");
+
+            assert!(f.table().get_by_id(id).unwrap().is_none(), "{write:?}");
+            let stored = stored_hog(&f);
+            match write {
+                HogWrite::CreateThroughNode | HogWrite::Apply => {
+                    let config = stored.config.unwrap();
+                    let parsed: toml::Table = config.as_ref().parse().unwrap();
+                    assert!(
+                        parsed["time_series_policies"]
+                            .as_table()
+                            .unwrap()
+                            .is_empty(),
+                        "{write:?}: {}",
+                        config.as_ref()
+                    );
+                }
+                HogWrite::CreateThroughAgent | HogWrite::SaveDraft => {
+                    assert_eq!(
+                        stored.draft.as_ref().map(AsRef::as_ref),
+                        Some(sources(&[id]).as_str())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hog_write_committed_after_a_delete_read_the_uses_makes_the_delete_retry() {
+        for write in HogWrite::ALL {
+            let f = setup();
+            let id = shipped_policy(&f, "rdp", "server_daily_rdp");
+            let (run, _) = write.prepare(&f, id);
+            set_hook(HookPoint::PolicyUses, run);
+            let error = f.table().remove_unused(id).unwrap_err();
+            let (applied, pending) = match write {
+                HogWrite::CreateThroughNode | HogWrite::Apply => (true, false),
+                HogWrite::CreateThroughAgent | HogWrite::SaveDraft => (false, true),
+            };
+            assert_eq!(
+                policy_error(&error),
+                &TimeSeriesGenerationPolicyError::PolicyInUse(vec![hog_use(
+                    f.node, applied, pending
+                )]),
+                "{write:?}"
+            );
+            assert!(f.table().get_by_id(id).unwrap().is_some(), "{write:?}");
+            let stored = stored_hog(&f);
+            if applied {
+                let config = stored.config.unwrap();
+                let parsed: toml::Table = config.as_ref().parse().unwrap();
+                assert!(
+                    parsed["time_series_policies"]
+                        .as_table()
+                        .unwrap()
+                        .contains_key(&id.to_string()),
+                    "{write:?}"
+                );
+            }
+        }
     }
 }

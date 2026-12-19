@@ -276,6 +276,13 @@ struct Value {
 /// engine document leaves it with no current revision. Agents of other kinds
 /// are stored as written.
 ///
+/// A write that gives a Semi-supervised Engine agent a `config` or a `draft`
+/// different from the one stored at its key under the same kind reads every
+/// time series generation policy the document's `time_series_sources` names
+/// for update within the transaction, and writes it back unchanged, so that
+/// it and a concurrent delete of the policy conflict whichever commits first.
+/// The `draft` itself is stored as written.
+///
 /// A refused write stages nothing in its transaction, so it changes nothing
 /// at either key even when the caller of a `_with_transaction` form commits
 /// the transaction with other work.

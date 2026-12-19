@@ -1058,10 +1058,15 @@ impl Store {
     /// The uses are, in this order: each training definition with the
     /// timeseries method, in name order; each detector of an applied or
     /// pending engine document whose model is a timeseries model, in node
-    /// id, agent key, then detector id order, once per detector; and each
-    /// timeseries model whose `trained_sources` names it, in name order. A
-    /// detector's model is a timeseries model if the stored model of its
-    /// name has the timeseries kind. The policy is in use while the list is
+    /// id, agent key, then detector id order, once per detector; each
+    /// Semi-supervised Engine agent whose `config` or `draft` selects the
+    /// policy, in node id, then agent key order, once per agent, as a
+    /// [`PolicyUse::HogInstance`]; and each timeseries model whose
+    /// `trained_sources` names it, in name order. A detector's model is a
+    /// timeseries model if the stored model of its name has the timeseries
+    /// kind. A Semi-supervised Engine document selects the policy if it is
+    /// valid TOML whose root `time_series_sources` array has an entry that
+    /// is a string parsing as the ID. The policy is in use while the list is
     /// not empty; whether a policy has the ID is not checked.
     ///
     /// # Errors
