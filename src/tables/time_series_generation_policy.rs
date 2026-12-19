@@ -2711,6 +2711,64 @@ mod test {
         }
     }
 
+    /// A policy saved with a shipped type at version 1 still resolves to that
+    /// type after the type's allowed detection models changed, which does not
+    /// raise its version: inserting it and updating it as a draft, both of
+    /// which check the type, succeed.
+    #[test]
+    fn a_policy_at_version_1_of_a_type_whose_models_changed_still_resolves() {
+        let f = setup();
+        for id in [
+            "host_daily_activity_source",
+            "host_daily_rdp",
+            "server_daily_tls",
+        ] {
+            let t = find_time_series_type(time_series_types(), id).unwrap();
+            assert_eq!(t.version, 1, "{id}");
+            let policy = NewTimeSeriesGenerationPolicy {
+                name: id.to_string(),
+                raw_event_kind: t.raw_event_kind,
+                measure: t.measure,
+                group_by: Some(t.group_by),
+                group_by_unit: t.group_by_unit,
+                counterpart_scope: t.counterpart_scope,
+                slot_size: t.slot_size,
+                window_size: t.window_size,
+                utc_offset: 0,
+                src_ip: None,
+                dst_ip: None,
+                sensors: vec![SENSOR_NAME.to_string()],
+                time_series_type: Some(TimeSeriesTypeRef {
+                    id: id.to_string(),
+                    version: 1,
+                }),
+                customer_id: CUSTOMER,
+            };
+            let policy_id = f
+                .table()
+                .insert(policy)
+                .unwrap_or_else(|e| panic!("{id}: {e:#}"));
+            let stored = f.policy(policy_id);
+            assert_eq!(stored.state, PolicyState::Draft, "{id}");
+            assert_eq!(
+                stored.time_series_type,
+                Some(TimeSeriesTypeRef {
+                    id: id.to_string(),
+                    version: 1,
+                }),
+                "{id}"
+            );
+
+            let old: TimeSeriesGenerationPolicyUpdate = stored.into();
+            let mut renamed = old.clone();
+            renamed.name = format!("{id} renamed");
+            f.table()
+                .update(policy_id, &old, &renamed)
+                .unwrap_or_else(|e| panic!("{id}: {e:#}"));
+            assert_eq!(f.policy(policy_id).name, format!("{id} renamed"));
+        }
+    }
+
     #[test]
     // Every field a type fixes is checked in turn; splitting the test would
     // only scatter the order the comparison follows.

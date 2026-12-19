@@ -3,9 +3,11 @@ use std::collections::HashMap;
 use jiff::Timestamp;
 use review_protocol::types::EndpointRole::{Destination, Source};
 use review_protocol::types::{
-    ArpDhcpLease, ArpDhcpMismatchDetail, Detail, DetectionEvent, DetectionModel,
-    LabelDbMatchDetail, PrimarySubject, RawEventBody, RawEventKind, RogueDhcpServerDetail,
-    SlotDeviation, Target, ThreatRole, UnusualDestinationPatternDetail, WindowOutlierDetail,
+    ArpDhcpLease, ArpDhcpMismatchDetail, DayTotal, Detail, DetectionEvent, DetectionModel,
+    DeviatingSlot, DeviationBasis, DeviationHistory, LabelDbMatchDetail, PrimarySubject,
+    RawEventBody, RawEventKind, RogueDhcpServerDetail, SlotDeviation, Target, ThreatRole,
+    TimeOfWeekDeviationDetail, TimeSeriesFirstSeenDetail, UnusualDestinationPatternDetail,
+    WindowClusterNoveltyDetail, WindowClusterShiftDetail, WindowOutlierDetail,
 };
 
 use super::{
@@ -669,6 +671,188 @@ fn window_outlier_negative_zeros_encode_as_zeros() {
     );
 }
 
+// The number of `f64` values `time_series_event` places in each detail.
+const WINDOW_CLUSTER_NOVELTY_FLOATS: usize = 4;
+const WINDOW_CLUSTER_SHIFT_FLOATS: usize = 3;
+const TIME_OF_WEEK_DEVIATION_FLOATS: usize = 11;
+const TIME_SERIES_FIRST_SEEN_FLOATS: usize = 1;
+
+/// Returns an event of `model`, one of the time-series models added with
+/// review-protocol 0.50.0, whose detail holds `values`, in order, as its
+/// `f64` values, those of nested entries and `Option<f64>`s included.
+fn time_series_event(model: DetectionModel, values: &[f64]) -> DetectionEvent {
+    let mut values = values.iter().copied();
+    let mut next = || values.next().expect("a value for every f64 of the detail");
+    let mut event = subject_event(host("192.0.2.9"), Vec::new());
+    event.detection_model = model;
+    event.detail = match model {
+        DetectionModel::WindowClusterNovelty => {
+            if let Target::Subject { primary, .. } = &mut event.target {
+                *primary = PrimarySubject::Cluster {
+                    clustering_model: 3,
+                    cluster_id: 4,
+                };
+            }
+            Detail::WindowClusterNovelty(WindowClusterNoveltyDetail {
+                time_series_id: "7/192.0.2.9".to_owned(),
+                window_start: time(),
+                nearest_cluster_id: 2,
+                distance: next(),
+                eps: next(),
+                windows: 5,
+                hosts: 3,
+                top_slots: vec![SlotDeviation {
+                    slot_start: time(),
+                    value: next(),
+                    centroid_value: next(),
+                }],
+                truncated_related_ips: 0,
+                truncated: 0,
+                pcap_truncated: None,
+            })
+        }
+        DetectionModel::WindowClusterShift => {
+            Detail::WindowClusterShift(WindowClusterShiftDetail {
+                time_series_id: "7/192.0.2.9".to_owned(),
+                window_start: time(),
+                usual_cluster_id: 2,
+                usual_windows: 10,
+                history_windows: 14,
+                current_cluster_id: None,
+                distance: next(),
+                top_slots: vec![SlotDeviation {
+                    slot_start: time(),
+                    value: next(),
+                    centroid_value: next(),
+                }],
+                truncated: 0,
+                pcap_truncated: Some(0),
+            })
+        }
+        DetectionModel::TimeOfWeekDeviation => {
+            Detail::TimeOfWeekDeviation(TimeOfWeekDeviationDetail {
+                time_series_id: "7/192.0.2.9".to_owned(),
+                window_start: time(),
+                basis: DeviationBasis::Slot,
+                history: DeviationHistory::SameWeekday,
+                history_windows: 3,
+                value: next(),
+                usual_max: next(),
+                usual_mean: next(),
+                usual_std_dev: next(),
+                slots: vec![DeviatingSlot {
+                    slot_start: time(),
+                    value: next(),
+                    usual_max: next(),
+                    score: next(),
+                }],
+                slot_count: 1,
+                day_total: Some(DayTotal {
+                    value: next(),
+                    usual_max: next(),
+                    usual_mean: next(),
+                    score: Some(next()),
+                }),
+                co_deviating_hosts: 0,
+                truncated: 0,
+                pcap_truncated: None,
+            })
+        }
+        DetectionModel::TimeSeriesFirstSeen => {
+            Detail::TimeSeriesFirstSeen(TimeSeriesFirstSeenDetail {
+                time_series_id: "7/192.0.2.9".to_owned(),
+                window_start: time(),
+                last_seen: None,
+                idle_days: 14,
+                first_slot: time(),
+                active_slots: 1,
+                value: next(),
+                new_hosts: 1,
+                truncated: 0,
+                pcap_truncated: None,
+            })
+        }
+        other => panic!("{other:?} is not a time-series model with a new detail"),
+    };
+    assert_eq!(values.next(), None, "{model:?} uses every value");
+    event
+}
+
+/// `-0.0` and `0.0` are equal values in the details of `WindowClusterNovelty`,
+/// `WindowClusterShift`, `TimeOfWeekDeviation` and `TimeSeriesFirstSeen`,
+/// nested entries and `Option<f64>`s included, so two events that differ only
+/// in the sign of a zero encode to the same bytes and are the same event.
+#[test]
+fn time_series_detail_negative_zeros_encode_as_zeros() {
+    let encode = |event: &DetectionEvent| super::record::encode_event(event).unwrap();
+    for (model, floats) in [
+        (
+            DetectionModel::WindowClusterNovelty,
+            WINDOW_CLUSTER_NOVELTY_FLOATS,
+        ),
+        (
+            DetectionModel::WindowClusterShift,
+            WINDOW_CLUSTER_SHIFT_FLOATS,
+        ),
+        (
+            DetectionModel::TimeOfWeekDeviation,
+            TIME_OF_WEEK_DEVIATION_FLOATS,
+        ),
+        (
+            DetectionModel::TimeSeriesFirstSeen,
+            TIME_SERIES_FIRST_SEEN_FLOATS,
+        ),
+    ] {
+        let negative = time_series_event(model, &vec![-0.0; floats]);
+        let positive = time_series_event(model, &vec![0.0; floats]);
+        assert_eq!(negative, positive, "{model:?}");
+        assert_eq!(encode(&negative), encode(&positive), "{model:?}");
+
+        // Each value on its own, the others not zero.
+        for index in 0..floats {
+            let mut values = vec![1.0; floats];
+            values[index] = -0.0;
+            let negative = time_series_event(model, &values);
+            values[index] = 0.0;
+            let positive = time_series_event(model, &values);
+            // The value is one the detail holds.
+            assert_ne!(
+                &negative.detail,
+                &time_series_event(model, &vec![1.0; floats]).detail,
+                "{model:?} value {index}"
+            );
+            assert_eq!(
+                encode(&negative),
+                encode(&positive),
+                "{model:?} value {index}"
+            );
+
+            // A value other than a zero is kept as is.
+            values[index] = 0.5;
+            assert_ne!(
+                encode(&time_series_event(model, &values)),
+                encode(&positive),
+                "{model:?} value {index}"
+            );
+        }
+
+        let (_permit, store) = setup_store();
+        let db = store.events();
+        assert!(
+            matches!(
+                db.put_unless_stored(&negative, &stamp()).unwrap(),
+                PutOutcome::Stored(_)
+            ),
+            "{model:?}"
+        );
+        assert_eq!(
+            db.put_unless_stored(&positive, &stamp()).unwrap(),
+            PutOutcome::AlreadyStored,
+            "{model:?}"
+        );
+    }
+}
+
 /// Concurrent calls for one event store it at most once, also when another
 /// event already holds the first key of its time and model.
 #[test]
@@ -951,8 +1135,8 @@ fn iterator_skips_unknown_detection_models() {
     let valid = db.put(&event_at_nanos(2_000_000_000), &stamp()).unwrap();
     let value = db.inner.get(valid.to_be_bytes()).unwrap().unwrap();
 
-    // Model 41 is the first number review-protocol has not assigned.
-    for model in [41_i128, 9999, i128::from(u32::MAX)] {
+    // Model 45 is the first number review-protocol has not assigned.
+    for model in [45_i128, 9999, i128::from(u32::MAX)] {
         let key = (1_000_000_000_i128 << 64) | (model << 32);
         db.put_raw(&key.to_be_bytes(), &value);
     }

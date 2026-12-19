@@ -2111,8 +2111,13 @@ mod tests {
     /// An Unsupervised Engine model of the `server_daily_tls` time-series
     /// type.
     const TLS_MODEL: &str = "tls";
-    const WINDOW_OUTLIER: &str = "[detectors.detection_models.window_outlier]\nenabled = \
-                                 true\npcap_sessions = 100\n";
+    /// The sections completion adds to a [`TLS_MODEL`] detector.
+    const TIME_SERIES_SECTIONS: &str = "[detectors.detection_models.window_outlier]\n\
+                                        enabled = true\npcap_sessions = 100\n\n\
+                                        [detectors.detection_models.window_cluster_novelty]\n\
+                                        enabled = true\npcap_sessions = 100\n\n\
+                                        [detectors.detection_models.window_cluster_shift]\n\
+                                        enabled = true\npcap_sessions = 100\n";
 
     /// Inserts a custom time series generation policy `name` of
     /// [`CUSTOMER`], reading `sensors`, and returns its id.
@@ -2153,7 +2158,7 @@ mod tests {
     /// [`tls_detector`] completed with `source_sensors`, given as TOML.
     fn complete_tls(ids: &[String], source_sensors: &str) -> String {
         format!(
-            "{}source_sensors = {source_sensors}\n\n{WINDOW_OUTLIER}",
+            "{}source_sensors = {source_sensors}\n\n{TIME_SERIES_SECTIONS}",
             tls_detector(ids)
         )
     }
