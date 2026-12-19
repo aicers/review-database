@@ -5,6 +5,21 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.92.0](https://github.com/aicers/review-database/compare/0.91.0...0.92.0) - 2026-12-19
+
+### Added
+
+- [**breaking**] fill time-series policies into Hog documents and keep selected policies from deletion ([#1306](https://github.com/aicers/review-database/pull/1306))
+- [**breaking**] add the WindowClusterNovelty, WindowClusterShift, TimeOfWeekDeviation and TimeSeriesFirstSeen detection models and run WindowOutlier on every trained time-series type ([#1305](https://github.com/aicers/review-database/pull/1305))
+- [**breaking**] bind DAI devices and addresses by ARP sender pairs ([#1295](https://github.com/aicers/review-database/pull/1295))
+- [**breaking**] let operators override device classifications and recompute them after a pack change ([#1299](https://github.com/aicers/review-database/pull/1299))
+- [**breaking**] add DAI accounts with canonical names and logon counts ([#1294](https://github.com/aicers/review-database/pull/1294))
+- [**breaking**] infer device type, OS and vendor from DAI observations ([#1296](https://github.com/aicers/review-database/pull/1296))
+
+### Other
+
+- correct service removal and O4/O5 server IP rustdoc ([#1301](https://github.com/aicers/review-database/pull/1301))
+
 ## [0.91.0](https://github.com/aicers/review-database/compare/0.90.0...0.91.0) - 2026-12-18
 
 ### Added
