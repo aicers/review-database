@@ -239,7 +239,7 @@ impl Dai<'_> {
                         continue;
                     };
                     let keep_from = kept_from.get(&address).copied().flatten();
-                    let order = OrderKey::of(&row.body, row.first_seen, &decoded.hash);
+                    let order = row.order(&decoded.hash);
                     if row.is_replayed() && keep_from.is_some_and(|from| order.time >= from) {
                         continue;
                     }

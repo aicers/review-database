@@ -285,7 +285,9 @@ impl Env<'_> {
     /// if only its last seen time widened and the row is still the latest
     /// binding evidence of the address; recomputed from the row's time
     /// otherwise. The device holding its MAC is touched if it is bound at
-    /// the address at this sighting's first seen time.
+    /// the address at this sighting's first seen time, and, if its own O20
+    /// binding is open then, the address's switch candidate is cleared, as
+    /// any sighting of the bound MAC clears it.
     fn reapply_arp(
         &self,
         addresses: &mut Addresses,
@@ -325,13 +327,18 @@ impl Env<'_> {
         } else if earlier || later {
             self.recompute(&mut address.bindings, site, ip, merged_first, None)?;
         }
-        if let Some(device) = self.arp_owner(&mac, first)?
-            && matches!(
-                address.bindings.arp_target(first, device),
-                ArpTarget::Own(_) | ArpTarget::Strong { same: true }
-            )
-        {
-            self.touch(edits, device, first, last)?;
+        if let Some(device) = self.arp_owner(&mac, first)? {
+            let target = address.bindings.arp_target(first, device);
+            if let ArpTarget::Own(_) = target {
+                // A sighting of the bound MAC clears the switch candidate,
+                // whether or not it merged into an earlier row: the
+                // candidate is state for later decisions, not one of this
+                // O20's own.
+                self.clear_candidate(site, ip)?;
+            }
+            if matches!(target, ArpTarget::Own(_) | ArpTarget::Strong { same: true }) {
+                self.touch(edits, device, first, last)?;
+            }
         }
         Ok(())
     }
@@ -451,7 +458,7 @@ impl Env<'_> {
                     crossing: crossing_key.to_vec(),
                 }),
             };
-            let order = OrderKey::of(&row.body, time, &hash);
+            let order = row.order(&hash);
             Dai::put_row(
                 self.txn,
                 &self.dai.evidence,

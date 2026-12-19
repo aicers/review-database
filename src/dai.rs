@@ -798,7 +798,7 @@ impl Store {
     ///     holds the MAC from a different slot, the open binding is closed
     ///     at the O20's time and an O20 binding of the device opened then,
     ///     and the candidate is cleared; an O20 of the bound device clears
-    ///     it; a candidate written more than 1 hour before an O20's time
+    ///     it, even one merged into an earlier evidence row; a candidate written more than 1 hour before an O20's time
     ///     counts as absent. The device is touched whenever it is bound or
     ///     its binding is extended.
     ///   - *Recorded decisions.* The first application of an O20 records in
@@ -819,7 +819,9 @@ impl Store {
     ///   counting rows or switch candidates, binds with the device holding
     ///   the MAC at the O20's time, and changes no device and no O20 state;
     ///   each "ARP exclusion end" row closes, with an estimated end, the
-    ///   open O20 binding of its MAC.
+    ///   open O20 binding of its MAC, after every observation of its time,
+    ///   so a binding opened at that time is closed as the crossing closed
+    ///   it.
     /// - **Evidence aging.** An ACK whose MAC was last confirmed more than the
     ///   evidence aging time before it moves the MAC to a new device, unless
     ///   its device has an operator asset id or is confirmed.

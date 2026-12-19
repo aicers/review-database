@@ -1287,7 +1287,7 @@ impl<'e> Env<'e> {
             let decoded = decode_evidence_key(&key)?;
             let row: EvidenceRow = super::super::deserialize(&value)?;
             if row.is_replayed() {
-                let order = OrderKey::of(&row.body, row.first_seen, &decoded.hash);
+                let order = row.order(&decoded.hash);
                 events.push((order, decoded.last_seen, row));
             }
         }

@@ -381,6 +381,31 @@ fn a_recomputation_keeps_a_binding_an_exclusion_closed() {
     );
 }
 
+#[test]
+fn an_exclusion_closes_the_bindings_opened_at_its_own_time() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    // O20 bindings of one MAC at 15 addresses, every one opened at the time
+    // of the crossing that follows.
+    let crossing = m(5);
+    for i in 0..15 {
+        f.observed(A, &arp(42, &addr(i)), crossing, crossing);
+    }
+    assert_eq!(bindings_of_mac(&f, 42).len(), 15);
+
+    // The crossing at that same time closes each of them at its start, so
+    // none is left, whichever way the identifier hashes order the rows.
+    f.observed(A, &arp(42, &addr(15)), crossing, crossing);
+    assert_eq!(bindings_of_mac(&f, 42), []);
+    assert_eq!(exclusion_ends(&f).len(), 15);
+
+    // A late observation at an address recomputes it: the exclusion end
+    // replays after the O20 of its time, and the binding stays closed.
+    f.applied(A, &Lease::release(m(2), "10.0.3.0", 9));
+    assert_eq!(bindings_of_mac(&f, 42), []);
+    assert_eq!(f.spans(&addr(0)), []);
+}
+
 // ---- The creation cap ----
 
 #[test]
@@ -564,6 +589,24 @@ fn the_bound_mac_between_two_sightings_prevents_a_switch() {
     assert_eq!(f.spans("10.0.0.1"), [(m(0), None)]);
     f.observed(A, &arp(2, "10.0.0.1"), m(16), m(16));
     assert_eq!(f.spans("10.0.0.1"), [(m(0), Some(m(16))), (m(16), None)]);
+}
+
+#[test]
+fn the_bound_mac_merged_into_its_row_prevents_a_switch() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.observed(A, &arp(1, "10.0.0.1"), m(0), m(0));
+    f.observed(A, &arp(2, "10.0.0.1"), m(1), m(1));
+    assert_eq!(f.count(super::super::super::DAI_ARP_IPS), 1);
+    // The bound device's MAC again in the slot of its first sighting: it
+    // merges into its evidence row, and still clears the candidate.
+    f.observed(A, &arp(1, "10.0.0.1"), m(2), m(2));
+    assert_eq!(decisions(&f, mac_n(1)).len(), 1);
+    assert_eq!(f.count(super::super::super::DAI_ARP_IPS), 0);
+    f.observed(A, &arp(2, "10.0.0.1"), m(6), m(6));
+    assert_eq!(f.spans("10.0.0.1"), [(m(0), None)]);
+    f.observed(A, &arp(2, "10.0.0.1"), m(11), m(11));
+    assert_eq!(f.spans("10.0.0.1"), [(m(0), Some(m(11))), (m(11), None)]);
 }
 
 #[test]

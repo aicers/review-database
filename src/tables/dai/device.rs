@@ -61,6 +61,10 @@ const RANK_INFORM_ACK: u8 = 3;
 /// The rank of an observation of another kind is this plus its kind number,
 /// so it ranks after every O1 message.
 const RANK_OTHER_KINDS: u8 = 4;
+/// The rank of an "ARP exclusion end" row in the replay order: after every
+/// observation of the same time, so the close it replays meets every
+/// binding opened then, as the crossing met it.
+const RANK_EXCLUSION_END: u8 = u8::MAX;
 /// The number of nanoseconds in a second.
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -572,6 +576,21 @@ pub(crate) struct ArpExclusionEnd {
 }
 
 impl EvidenceRow {
+    /// Returns the order key of the row, whose identifier hash is `hash`:
+    /// that of its observation, or, for an "ARP exclusion end" row, its time
+    /// with a rank after every observation's.
+    pub(crate) fn order(&self, hash: &IdHash) -> OrderKey {
+        if self.exclusion_end.is_some() {
+            OrderKey {
+                time: self.first_seen,
+                rank: RANK_EXCLUSION_END,
+                hash: *hash,
+            }
+        } else {
+            OrderKey::of(&self.body, self.first_seen, hash)
+        }
+    }
+
     /// Returns whether the row is binding evidence: an O1 ACK, RELEASE or
     /// DECLINE, an O4 verified when applied, or an O20. An "ARP exclusion
     /// end" row is not.
@@ -2020,5 +2039,40 @@ mod tests {
         assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         // The O1 time, not the first seen time, orders an O1.
         assert_eq!(OrderKey::of(&lease(DaiDhcpMsg::Ack), 0, &hash).time, 5);
+    }
+
+    #[test]
+    fn an_exclusion_end_orders_after_every_observation_of_its_time() {
+        let arp = DaiObservationBody::ArpPair {
+            mac: [0x02, 0, 0, 0, 0, 1],
+            ip: "10.0.0.1".parse().unwrap(),
+            vlan: None,
+            gratuitous: false,
+        };
+        let observation = EvidenceRow {
+            slot_start: 0,
+            sensor: "s".to_string(),
+            body: arp,
+            first_seen: 5,
+            verified: false,
+            logon: None,
+            arp: None,
+            exclusion_end: None,
+        };
+        let end = EvidenceRow {
+            exclusion_end: Some(ArpExclusionEnd {
+                mac: "02:00:00:00:00:01".to_string(),
+                crossing: Vec::new(),
+            }),
+            ..observation.clone()
+        };
+        let later = EvidenceRow {
+            first_seen: 6,
+            ..observation.clone()
+        };
+        let (low, high) = ([0; 16], [0xff; 16]);
+        assert!(observation.order(&high) < end.order(&low));
+        assert_eq!(end.order(&low).time, 5);
+        assert!(end.order(&high) < later.order(&low));
     }
 }
