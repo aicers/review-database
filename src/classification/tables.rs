@@ -8,7 +8,7 @@ use ua_parser::{Extractor, Regexes, device, os, user_agent};
 
 use super::{
     ClassificationPack, ClassificationPackError, DaiOsFamily, PackNormalizeKind, PackNormalizeRow,
-    PackVersion,
+    PackUaField, PackVersion,
     pack::{DHCP, DHCP_VENDOR_CLASS, MDNS, ROLES, SSDP, SSH, UA_REGEXES, invalid},
 };
 
@@ -64,8 +64,6 @@ pub struct ClassificationTables {
     vendors: Vec<String>,
     products: Vec<ClassificationProduct>,
     /// `None` when no pack is applied.
-    // Matching observations against the rules is the reader this waits for.
-    #[allow(dead_code)]
     pub(super) rules: Option<CompiledRules>,
 }
 
@@ -112,7 +110,11 @@ impl ClassificationTables {
                     display: row.display.clone(),
                 })
                 .collect(),
-            rules: Some(CompiledRules { pack, regexes }),
+            rules: Some(CompiledRules {
+                index: RuleIndex::new(&pack),
+                pack,
+                regexes,
+            }),
         })
     }
 
@@ -200,11 +202,62 @@ fn os_names(rows: &[PackNormalizeRow]) -> Vec<ClassificationOsName> {
 }
 
 /// The rules of a pack with their compiled regexes.
-// Matching observations against the rules is the reader this waits for.
-#[allow(dead_code)]
 pub(super) struct CompiledRules {
     pub(super) pack: ClassificationPack,
     pub(super) regexes: PackRegexes,
+    pub(super) index: RuleIndex,
+}
+
+/// The rules a value is looked up in, by that value: the indexes of the rows
+/// in their file, so that matching an input does not read every rule.
+pub(super) struct RuleIndex {
+    /// The rows of `oui.jsonl` by prefix.
+    pub(super) oui: HashMap<String, Vec<usize>>,
+    /// The rows of `dhcp.jsonl` by parameter request list.
+    pub(super) dhcp: HashMap<Vec<u8>, Vec<usize>>,
+    /// The rows of `ua_map.jsonl` that name an OS family, by that family.
+    pub(super) ua_os: HashMap<String, Vec<usize>>,
+    /// The rows of `ua_map.jsonl` that name a device family, by that family.
+    pub(super) ua_device: HashMap<String, Vec<usize>>,
+    /// The OS family of each OS name.
+    pub(super) os_families: HashMap<String, DaiOsFamily>,
+}
+
+impl RuleIndex {
+    fn new(pack: &ClassificationPack) -> Self {
+        fn by<K: Eq + std::hash::Hash>(
+            keys: impl Iterator<Item = Option<K>>,
+        ) -> HashMap<K, Vec<usize>> {
+            let mut index: HashMap<K, Vec<usize>> = HashMap::new();
+            for (row, key) in keys.enumerate() {
+                if let Some(key) = key {
+                    index.entry(key).or_default().push(row);
+                }
+            }
+            index
+        }
+        let ua = |field| {
+            by(pack
+                .ua_map
+                .iter()
+                .map(move |rule| (rule.field == field).then(|| rule.family.clone())))
+        };
+        Self {
+            oui: by(pack.oui.iter().map(|rule| Some(rule.prefix.clone()))),
+            dhcp: by(pack
+                .dhcp
+                .iter()
+                .map(|rule| Some(rule.param_req_list.clone()))),
+            ua_os: ua(PackUaField::Os),
+            ua_device: ua(PackUaField::Device),
+            os_families: pack
+                .normalize
+                .iter()
+                .filter(|row| row.kind == PackNormalizeKind::OsName)
+                .filter_map(|row| Some((row.value.clone(), row.family?)))
+                .collect(),
+        }
+    }
 }
 
 /// The compiled regexes of a pack.
@@ -213,14 +266,14 @@ pub(super) struct CompiledRules {
 /// the regex of the row at that index, `None` if the row has none. Every
 /// regex is compiled alone, with the default settings, so a pack is never
 /// refused for the size its regexes have together.
-// Matching observations against the rules is the reader this waits for.
-#[allow(dead_code)]
 pub(super) struct PackRegexes {
     pub(super) dhcp_class_id: Vec<Option<Regex>>,
     pub(super) dhcp_vendor_class: Vec<Option<Regex>>,
     pub(super) mdns: Vec<Option<Regex>>,
     pub(super) ssh: Vec<Option<Regex>>,
     pub(super) ssdp: Vec<Option<Regex>>,
+    // Inferring the roles is the reader this waits for; the tests read it.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(super) role_dhcp_vendor_class: Vec<Option<Regex>>,
     pub(super) user_agent: Extractor<'static>,
 }

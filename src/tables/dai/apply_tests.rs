@@ -1,7 +1,7 @@
 //! Tests of DAI slot application, the device tables, their retention and
 //! their part of a customer's deletion.
 
-use std::{cell::Cell, collections::BTreeMap, net::IpAddr, rc::Rc};
+use std::{cell::Cell, collections::BTreeMap, net::IpAddr, rc::Rc, sync::LazyLock};
 
 use review_protocol::types::{
     DaiDhcpMsg, DaiDnsNameSource, DaiObservation, DaiObservationBatch, DaiObservationBody,
@@ -49,7 +49,7 @@ const SERVER: &str = "10.0.0.254";
 /// The confirmed Kerberos realm of [`CUSTOMER`].
 const REALM: &str = "CORP.EXAMPLE";
 /// The DAI device column families.
-const DEVICE_FAMILIES: [&str; 15] = [
+const DEVICE_FAMILIES: [&str; 16] = [
     super::super::DAI_RESOLVER_POINTS,
     super::super::DAI_DEVICES,
     super::super::DAI_DEVICE_IDENTIFIERS,
@@ -64,6 +64,7 @@ const DEVICE_FAMILIES: [&str; 15] = [
     super::super::DAI_SOFTWARE_STRINGS,
     super::super::DAI_DHCP_FINGERPRINTS,
     super::super::DAI_DEVICE_ATTRIBUTES,
+    super::super::DAI_DEVICE_CLASSIFICATION,
     super::super::DAI_DEVICE_CHANGES,
 ];
 
@@ -221,8 +222,15 @@ fn node(name: &str, customer_id: u32, hostname: &str) -> Node {
 /// end is estimated, and its device.
 type Bound = (String, IpAddr, i64, Option<i64>, bool, Uuid);
 
+/// Opens the DAI tables of `db` for a hook, with no classification pack.
+fn open_dai(db: &rocksdb::OptimisticTransactionDB) -> Dai<'_> {
+    static NO_PACK: LazyLock<Classification> = LazyLock::new(Classification::default);
+    Dai::open(db).unwrap().with_packs(&NO_PACK)
+}
+
 struct Fixture {
-    store: Store,
+    /// Shared with the hooks that need a whole store.
+    store: Rc<Store>,
     _permit: DbGuard<'static>,
     _dirs: (TempDir, TempDir),
 }
@@ -263,7 +271,7 @@ fn setup() -> Fixture {
         }
     }
     let fixture = Fixture {
-        store,
+        store: Rc::new(store),
         _permit: permit,
         _dirs: (data, backup),
     };
@@ -273,7 +281,7 @@ fn setup() -> Fixture {
 
 impl Fixture {
     fn dai(&self) -> Dai<'_> {
-        self.store.states.dai()
+        self.store.dai()
     }
 
     fn db(&self) -> &rocksdb::OptimisticTransactionDB {
@@ -689,7 +697,7 @@ fn a_store_overwriting_a_taken_row_is_applied_with_its_new_content() {
         ..plain
     };
     set_before_apply_commit_hook(Box::new(move |db| {
-        let dai = Dai::open(db).unwrap();
+        let dai = open_dai(db);
         enqueue_in(&dai, A, NOON, &named.body(), t(10), t(10));
     }));
     f.apply(A, NOON);
@@ -704,7 +712,7 @@ fn a_store_adding_a_row_to_the_slot_is_seen_by_the_retry() {
     let f = setup();
     f.lease(A, &Lease::ack(t(10), "10.0.0.1", 1));
     set_before_apply_commit_hook(Box::new(move |db| {
-        let dai = Dai::open(db).unwrap();
+        let dai = open_dai(db);
         let body = Lease::ack(t(20), "10.0.0.2", 2).body();
         enqueue_in(&dai, A, NOON, &body, t(20), t(20));
     }));
@@ -732,7 +740,7 @@ fn a_store_adding_a_row_between_the_scan_and_its_reads_is_seen_by_the_retry() {
         t(15),
     );
     set_apply_scanned_hook(Box::new(move |db| {
-        let dai = Dai::open(db).unwrap();
+        let dai = open_dai(db);
         let body = Lease::ack(t(10), "10.0.0.1", 1).body();
         enqueue_in(&dai, A, NOON, &body, t(10), t(10));
     }));
@@ -756,7 +764,7 @@ fn a_configuration_write_racing_an_apply_is_read_by_the_retry() {
     let f = setup();
     f.lease(A, &Lease::ack(t(10), "10.0.0.1", 1));
     set_before_apply_commit_hook(Box::new(move |db| {
-        let dai = Dai::open(db).unwrap();
+        let dai = open_dai(db);
         let stored = dai.settings(CUSTOMER).unwrap();
         let update = DaiSettingsUpdate {
             device_account_identification: true,
@@ -778,7 +786,7 @@ fn two_sensors_of_one_site_racing_on_one_ip_end_as_if_sequential() {
     let f = setup();
     f.lease(A, &Lease::ack(t(10), "10.0.0.1", 1));
     set_before_apply_commit_hook(Box::new(move |db| {
-        let dai = Dai::open(db).unwrap();
+        let dai = open_dai(db);
         let body = Lease::ack(t(20), "10.0.0.1", 2).body();
         enqueue_in(&dai, B, NOON, &body, t(20), t(20));
         dai.apply_slot(B, NOON, 500, NOON).unwrap();
@@ -1913,7 +1921,7 @@ fn an_ack_binding_an_earlier_owner_racing_its_expiry_keeps_it() {
     // ended one, and a late ACK before the move binds it before retention
     // commits.
     set_owners_checked_hook(Box::new(move |db| {
-        let dai = Dai::open(db).unwrap();
+        let dai = open_dai(db);
         let time = NOON + DAY;
         let body = Lease {
             secs: Some(u32::MAX),
@@ -2370,7 +2378,7 @@ fn customer_deletion_deletes_what_a_writer_adds_to_an_address_it_read() {
     let hook_ran = Rc::clone(&ran);
     let hook_site = site.clone();
     set_address_read_hook(Box::new(move |db| {
-        let dai = Dai::open(db).unwrap();
+        let dai = open_dai(db);
         dai.write(|txn| {
             let mut lock = dai.lock_ip_state(txn, CUSTOMER, &hook_site, addr)?;
             let stored = dai.bindings_in(txn, CUSTOMER, &hook_site, addr)?;
@@ -2491,6 +2499,7 @@ fn customer_deletion_deletes_an_address_over_several_transactions() {
     assert_eq!(snapshot, again);
 }
 
+mod classify_tests;
 mod kind_tests;
 mod operator_tests;
 mod read_tests;

@@ -22,6 +22,7 @@ use super::{
         reported_end,
     },
 };
+use crate::classification::DaiClassificationSummary;
 
 /// The most items one [`Store::dai_resolve`](crate::Store::dai_resolve)
 /// call takes.
@@ -185,6 +186,9 @@ pub struct DaiResolveAnswer {
     pub site_name: Option<String>,
     /// The representative name when `subject` names a device, if it has one.
     pub device_name: Option<String>,
+    /// The inferred type, OS and vendor the device has now, when `subject`
+    /// names one.
+    pub classification: Option<DaiClassificationSummary>,
     /// The current devices the evidence gives, in id order.
     pub devices: Vec<Uuid>,
     /// The distinct sources of the bindings and fixed IP that decided it,
@@ -360,6 +364,12 @@ impl Dai<'_> {
         } else {
             None
         };
+        let classification = match (kind, devices.first()) {
+            (DaiSubjectKind::Device, Some(device)) => {
+                Some(self.classification_summary(snapshot, customer, *device)?)
+            }
+            _ => None,
+        };
         let site_name = view
             .sites
             .iter()
@@ -411,6 +421,7 @@ impl Dai<'_> {
             site,
             site_name,
             device_name,
+            classification,
             devices: devices.into_iter().collect(),
             evidence_sources: sources,
             explanation,

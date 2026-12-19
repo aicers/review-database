@@ -32,6 +32,7 @@ use uuid::Uuid;
 use super::{
     Clock, Dai, Txn,
     binding::Bindings,
+    classify::Classifier,
     customer_key,
     device::{
         Activity, AliasReason, AliasRow, ChangeKind, ChangeSource, ConflictRow, DeviceEdits,
@@ -630,7 +631,14 @@ impl Dai<'_> {
             )?;
         }
         edit.set_fixed_ips(row.fixed_ips.clone());
-        edits.flush(self, txn, customer, ChangeSource::Import, now)?;
+        edits.flush(
+            self,
+            txn,
+            customer,
+            ChangeSource::Import,
+            now,
+            &Classifier::new(now),
+        )?;
         Ok(Ok(outcome(device)))
     }
 
@@ -894,7 +902,14 @@ impl Dai<'_> {
             }
         }
 
-        edits.flush(self, txn, customer, ChangeSource::Operator, now)?;
+        edits.flush(
+            self,
+            txn,
+            customer,
+            ChangeSource::Operator,
+            now,
+            &Classifier::new(now),
+        )?;
         Ok(survivor)
     }
 
@@ -1071,7 +1086,14 @@ impl Dai<'_> {
         }
         edit.mark(ChangeKind::Split, new);
 
-        edits.flush(self, txn, customer, ChangeSource::Operator, now)?;
+        edits.flush(
+            self,
+            txn,
+            customer,
+            ChangeSource::Operator,
+            now,
+            &Classifier::new(now),
+        )?;
         Ok(new)
     }
 
@@ -1108,13 +1130,20 @@ impl Dai<'_> {
                     edit.set_activity(activity.into());
                 }
             }
-            edits.flush(self, txn, customer, ChangeSource::Operator, now)?;
+            edits.flush(
+                self,
+                txn,
+                customer,
+                ChangeSource::Operator,
+                now,
+                &Classifier::new(now),
+            )?;
             Ok(())
         })
     }
 
     /// Sets the operator-removed flag of the service on `port` of `protocol`
-    /// of `device`, as
+    /// of `device` at the time `clock` gives, as
     /// [`Store::remove_dai_service`](crate::Store::remove_dai_service)
     /// describes.
     pub(crate) fn remove_service(
@@ -1123,8 +1152,10 @@ impl Dai<'_> {
         device: Uuid,
         port: u16,
         protocol: u8,
+        clock: &dyn Clock,
     ) -> Result<()> {
         self.write_operation(|txn| {
+            let now = clock.now()?;
             let current = self
                 .resolve_device(txn, customer, device)?
                 .ok_or(DaiDeviceError::UnknownDevice { device })?;
@@ -1140,6 +1171,18 @@ impl Dai<'_> {
             if !row.removed {
                 row.removed = true;
                 Self::put_row(txn, &self.services, &key, &row)?;
+                let mut edits = DeviceEdits::default();
+                edits
+                    .existing(self, txn, customer, current)?
+                    .mark_inputs_changed();
+                edits.flush(
+                    self,
+                    txn,
+                    customer,
+                    ChangeSource::Operator,
+                    now,
+                    &Classifier::new(now),
+                )?;
             }
             Ok(())
         })

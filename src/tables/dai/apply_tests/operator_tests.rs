@@ -73,7 +73,7 @@ fn service(addr: &str, port: u16, external_client: bool) -> DaiObservationBody {
 /// Queues and applies, in a transaction of its own on `db`, an observation
 /// of sensor [`A`].
 fn apply_in(db: &rocksdb::OptimisticTransactionDB, body: &DaiObservationBody, first: i64) {
-    let dai = Dai::open(db).unwrap();
+    let dai = open_dai(db);
     let slot = slot_floor(first).unwrap();
     enqueue_in(&dai, A, slot, body, first, first);
     dai.apply_slot(A, slot, DAI_APPLY_DEFAULT_MAX_COUNT, NOON)
@@ -120,7 +120,7 @@ impl Fixture {
     }
 
     fn remove_service(&self, device: Uuid, port: u16) -> anyhow::Result<()> {
-        self.dai().remove_service(CUSTOMER, device, port, 6)
+        self.dai().remove_service(CUSTOMER, device, port, 6, &NOW)
     }
 
     /// Returns the fixed IPs of [`CUSTOMER`].
@@ -1516,8 +1516,7 @@ fn an_operation_and_an_apply_racing_on_one_device_keep_both_changes() {
 
     // A state change commits inside an apply adding another name.
     set_before_apply_commit_hook(Box::new(move |db| {
-        Dai::open(db)
-            .unwrap()
+        open_dai(db)
             .set_device_states(CUSTOMER, &[device], Some(DaiVerdict::Confirmed), None, &NOW)
             .unwrap();
     }));
@@ -1548,8 +1547,7 @@ fn an_import_row_reading_across_a_merge_is_retried_not_refused() {
     // The row reads its asset id on the absorbed device and, after the
     // merge commits, its MAC on the survivor: no state names two devices.
     set_import_asset_read_hook(Box::new(move |db| {
-        Dai::open(db)
-            .unwrap()
+        open_dai(db)
             .merge_devices(CUSTOMER, survivor, &[absorbed], &NOW)
             .unwrap();
     }));
@@ -1572,8 +1570,7 @@ fn an_import_row_whose_device_a_merge_deletes_is_retried() {
     // then deletes: with no MAC to read, the row next reads the device row,
     // finds none, and is retried rather than failing the whole import.
     set_import_asset_read_hook(Box::new(move |db| {
-        Dai::open(db)
-            .unwrap()
+        open_dai(db)
             .merge_devices(CUSTOMER, survivor, &[absorbed], &NOW)
             .unwrap();
     }));
@@ -1601,8 +1598,7 @@ fn a_refusal_decided_before_a_concurrent_commit_is_retried() {
     // The row names two devices when it reads them, which a merge then
     // makes one: the refusal is not returned, and the retry attaches.
     set_before_operation_commit_hook(Box::new(move |db| {
-        Dai::open(db)
-            .unwrap()
+        open_dai(db)
             .merge_devices(CUSTOMER, first, &[second], &NOW)
             .unwrap();
     }));
@@ -1621,8 +1617,7 @@ fn a_refusal_decided_before_a_concurrent_commit_is_retried() {
     f.import(row("asset-2", &[2]));
     set_before_operation_commit_hook(Box::new(move |db| {
         let ids = [(&asset("asset-2")).into()];
-        Dai::open(db)
-            .unwrap()
+        open_dai(db)
             .split_device(CUSTOMER, absorbed, &ids, &NOW)
             .unwrap();
     }));
@@ -1729,8 +1724,7 @@ fn two_operations_racing_on_one_device_keep_both_changes() {
     let f = setup();
     let device = device_of(&f.import(row("asset-1", &[1])));
     set_before_operation_commit_hook(Box::new(move |db| {
-        Dai::open(db)
-            .unwrap()
+        open_dai(db)
             .set_device_states(CUSTOMER, &[device], Some(DaiVerdict::Ignored), None, &NOW)
             .unwrap();
     }));
@@ -1775,9 +1769,8 @@ fn a_service_removal_racing_an_o7_keeps_the_flag_and_the_version() {
     assert_eq!(row.last_seen, m(20));
     // ...and a removal inside an O7.
     set_before_apply_commit_hook(Box::new(move |db| {
-        Dai::open(db)
-            .unwrap()
-            .remove_service(CUSTOMER, device, 80, 6)
+        open_dai(db)
+            .remove_service(CUSTOMER, device, 80, 6, &NOW)
             .unwrap();
     }));
     f.observed(A, &service("10.0.0.1", 80, false), m(30), m(30));

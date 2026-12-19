@@ -55,11 +55,12 @@
 //! - `dai range ignores`: the ranges each customer ignores, keyed by
 //!   (customer, range).
 //!
-//! Fifteen more hold the devices that slot application derives from the
+//! Sixteen more hold the devices that slot application derives from the
 //! pending observations and the operator operations change; see `device`
 //! (their rows and the IP state lock), `binding` (the binding rules),
 //! `apply` (slot application), `operator` (import, merge, split, state
-//! change and service removal) and `device_retention`:
+//! change and service removal), `classify` (what is inferred of a device)
+//! and `device_retention`:
 //!
 //! - `dai resolver points`: the resolver point of each sensor;
 //! - `dai devices`, `dai device identifiers` and `dai device aliases`: the
@@ -76,10 +77,13 @@
 //! - `dai conflicts`: the devices that claimed a strong identifier another
 //!   device holds;
 //! - `dai services`, `dai software strings` and `dai device changes`: the
-//!   services, software strings and change history of each device.
+//!   services, software strings and change history of each device;
 //! - `dai dhcp fingerprints`: observed bodies keyed by customer, MAC and hash;
 //! - `dai device attributes`: observed bodies keyed by customer, device, kind
-//!   and hash, with their latest attachment address.
+//!   and hash, with their latest attachment address;
+//! - `dai device classification`: the type, OS and vendor inferred of each
+//!   device with the applied classification pack, keyed by customer and
+//!   device.
 //!
 //! Six more hold active query settings and display-only results; see `active_query`:
 //!
@@ -120,6 +124,7 @@
 mod active_query;
 mod apply;
 mod binding;
+mod classify;
 mod cursor;
 mod device;
 mod device_read;
@@ -185,7 +190,7 @@ pub use self::view::DaiComparedValue;
 use super::senta_endpoint::{KeyReader, KeyWriter};
 use crate::{
     EXCLUSIVE, IndexedTable, Map, NodeTable, TimeSeriesGenerationPolicy,
-    TimeSeriesGenerationPolicyError,
+    TimeSeriesGenerationPolicyError, classification::Classification,
 };
 
 /// The length of a 5-minute period, in nanoseconds; a site change takes
@@ -961,6 +966,9 @@ impl<D: rocksdb::DBAccess> DaiRead for Snapshot<'_, D> {
 /// checks read.
 pub(crate) struct Dai<'d> {
     db: &'d OptimisticTransactionDB,
+    /// The rule tables a computation of a device uses; `None` unless
+    /// [`with_packs`](Self::with_packs) gave them.
+    packs: Option<&'d Classification>,
     settings: Map<'d>,
     sites: Map<'d>,
     relay_sites: Map<'d>,
@@ -996,6 +1004,7 @@ pub(crate) struct Dai<'d> {
     services: Map<'d>,
     fingerprints: Map<'d>,
     attributes: Map<'d>,
+    classifications: Map<'d>,
     software: Map<'d>,
     changes: Map<'d>,
     active_query_settings: Map<'d>,
@@ -1012,6 +1021,7 @@ impl<'d> Dai<'d> {
     pub(crate) fn open(db: &'d OptimisticTransactionDB) -> Option<Self> {
         Some(Self {
             db,
+            packs: None,
             settings: Map::open(db, super::DAI_CUSTOMER_SETTINGS)?,
             sites: Map::open(db, super::DAI_SITES)?,
             relay_sites: Map::open(db, super::DAI_RELAY_SITES)?,
@@ -1047,6 +1057,7 @@ impl<'d> Dai<'d> {
             services: Map::open(db, super::DAI_SERVICES)?,
             fingerprints: Map::open(db, super::DAI_DHCP_FINGERPRINTS)?,
             attributes: Map::open(db, super::DAI_DEVICE_ATTRIBUTES)?,
+            classifications: Map::open(db, super::DAI_DEVICE_CLASSIFICATION)?,
             software: Map::open(db, super::DAI_SOFTWARE_STRINGS)?,
             changes: Map::open(db, super::DAI_DEVICE_CHANGES)?,
             active_query_settings: Map::open(db, super::DAI_ACTIVE_QUERY_SETTINGS)?,
@@ -1056,6 +1067,15 @@ impl<'d> Dai<'d> {
             active_answers: Map::open(db, super::DAI_ACTIVE_ANSWERS)?,
             active_query_daily: Map::open(db, super::DAI_ACTIVE_QUERY_DAILY)?,
         })
+    }
+
+    /// Returns the tables with the classification packs of the store, which
+    /// every operation that may change an input of a device needs.
+    pub(crate) fn with_packs(self, packs: &'d Classification) -> Self {
+        Self {
+            packs: Some(packs),
+            ..self
+        }
     }
 
     fn nodes(&self) -> Result<NodeTable<'d>> {

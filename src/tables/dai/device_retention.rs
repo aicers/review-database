@@ -6,7 +6,9 @@
 //! [`ROWS_PER_TRANSACTION`](super::ROWS_PER_TRANSACTION) rows, each row read
 //! for update and checked again before it is changed. A step that changes
 //! a binding or evidence row first reads the address's `dai ip state` row
-//! for update and writes it back, as every writer of those rows does.
+//! for update and writes it back, as every writer of those rows does. The
+//! rows a device's classification rests on are deleted device by device
+//! instead, each deletion with the computation that does without the row.
 //!
 //! A customer's deletion deletes its bindings with their reverse index
 //! rows, its evidence and its IP states address by address: each of its
@@ -20,17 +22,18 @@ use std::{
     net::IpAddr,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use super::{
     Dai, ROWS_PER_TRANSACTION, Txn,
+    classify::{Classifier, InputOwner, InputTable},
     cursor::DAY,
     customer_key,
     device::{
         Activity, AliasRow, BindingRow, ChangeEntry, ChangeSource, ConflictRow, DeviceEdits,
         DeviceRow, EvidenceRow, Identifier, IdentifierRow, IpStateLock, NameSource, OrderKey,
-        SeenTimes, ServiceRow, address_key, binding_key, decode_address_key, decode_binding_key,
+        address_key, binding_key, decode_address_key, decode_binding_key,
         decode_device_binding_key, decode_device_key, decode_evidence_key, decode_identifier_key,
         device_binding_key, resolver_point_key,
     },
@@ -57,6 +60,22 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn set_owners_checked_hook(hook: super::TestHook) {
     OWNERS_CHECKED.with(|cell| *cell.borrow_mut() = Some(hook));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A hook the tests run once, in the thread that set it, in the next
+    /// transaction of the input expiry, after it deleted its rows and
+    /// computed the devices and before it commits.
+    static INPUTS_DELETED: std::cell::RefCell<Option<super::TestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the hook the next input expiry transaction in this thread runs
+/// before it commits.
+#[cfg(test)]
+pub(super) fn set_inputs_deleted_hook(hook: super::TestHook) {
+    INPUTS_DELETED.with(|cell| *cell.borrow_mut() = Some(hook));
 }
 
 #[cfg(test)]
@@ -122,26 +141,7 @@ impl Dai<'_> {
         self.delete_where(&self.conflicts, |_, value| {
             Ok(super::super::deserialize::<ConflictRow>(value)?.last < long_ago)
         })?;
-        self.delete_where(&self.services, |_, value| {
-            Ok(super::super::deserialize::<ServiceRow>(value)?.last_seen < long_ago)
-        })?;
-        self.delete_where(&self.software, |_, value| {
-            Ok(super::super::deserialize::<SeenTimes>(value)?.last_seen < long_ago)
-        })?;
-        self.delete_where(&self.fingerprints, |_, value| {
-            Ok(
-                super::super::deserialize::<super::observed::ObservedRow>(value)?.last_seen
-                    < long_ago,
-            )
-        })?;
-        self.delete_where(&self.attributes, |_, value| {
-            Ok(
-                super::super::deserialize::<super::observed::AttributeRow>(value)?
-                    .observed
-                    .last_seen
-                    < long_ago,
-            )
-        })?;
+        self.expire_inputs(now, long_ago)?;
         self.delete_where(&self.ip_state, |_, value| {
             Ok(super::super::deserialize::<OrderKey>(value)?.time < long_ago)
         })?;
@@ -281,11 +281,104 @@ impl Dai<'_> {
                         {
                             change(edit);
                         }
-                        edits.flush(self, txn, customer, ChangeSource::Expiry, now)?;
+                        edits.flush(
+                            self,
+                            txn,
+                            customer,
+                            ChangeSource::Expiry,
+                            now,
+                            &Classifier::new(now),
+                        )?;
                     }
                     Ok(())
                 })?;
             }
+        }
+        Ok(())
+    }
+
+    /// Deletes the DHCP fingerprints, observed attributes, services and
+    /// software strings last seen before `long_ago`, device by device, each
+    /// transaction computing the device's classification without the rows it
+    /// deletes, at `now`.
+    ///
+    /// The fingerprints of a MAC go with the device that holds it, or on
+    /// their own if none does.
+    fn expire_inputs(&self, now: i64, long_ago: i64) -> Result<()> {
+        type Keys = Vec<(InputTable, Box<[u8]>)>;
+        let mut expired: BTreeMap<(u32, InputOwner), Keys> = BTreeMap::new();
+        for table in InputTable::ALL {
+            let rows = self.scan_rows(table.map(self), &[], |_, value| {
+                Ok(table.last_seen(value)? < long_ago)
+            })?;
+            for (key, _) in rows {
+                let (customer, mut owner) = table.owner(&key)?;
+                if let InputOwner::Mac(mac) = &owner {
+                    let id = Identifier::mac(mac);
+                    let held = self.read(|txn| self.identifier_in(txn, customer, &id))?;
+                    if let Some(device) = held.and_then(|row| row.device) {
+                        owner = InputOwner::Device(device);
+                    }
+                }
+                expired
+                    .entry((customer, owner))
+                    .or_default()
+                    .push((table, key));
+            }
+        }
+        for ((customer, _), keys) in expired {
+            for chunk in keys.chunks(ROWS_PER_TRANSACTION) {
+                self.write(|txn| self.delete_expired_inputs(txn, customer, chunk, now, long_ago))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes, within `txn`, the rows of `keys` still last seen before
+    /// `long_ago`, and computes each device they are inputs of now.
+    fn delete_expired_inputs(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        keys: &[(InputTable, Box<[u8]>)],
+        now: i64,
+        long_ago: i64,
+    ) -> Result<()> {
+        let mut edits = DeviceEdits::default();
+        for (table, key) in keys {
+            let map = table.map(self);
+            let Some(value) = txn
+                .get_for_update_cf(map.cf, key, crate::EXCLUSIVE)
+                .context("cannot read DAI tables")?
+            else {
+                continue;
+            };
+            if table.last_seen(&value)? >= long_ago {
+                continue;
+            }
+            Self::delete_row(txn, map, key)?;
+            let device = match table.owner(key)?.1 {
+                InputOwner::Device(device) => Some(device),
+                // The MAC may have moved since the scan.
+                InputOwner::Mac(mac) => self.fingerprint_holder(txn, customer, &mac)?,
+            };
+            if let Some(device) = device
+                && let Some(edit) = edits.get(self, txn, customer, device)?
+            {
+                edit.mark_inputs_changed();
+            }
+        }
+        edits.flush(
+            self,
+            txn,
+            customer,
+            ChangeSource::Expiry,
+            now,
+            &Classifier::new(now),
+        )?;
+        #[cfg(test)]
+        if let Some(hook) = INPUTS_DELETED.with(|cell| cell.borrow_mut().take()) {
+            hook(self.db);
         }
         Ok(())
     }
@@ -421,6 +514,7 @@ impl Dai<'_> {
             &self.software,
             &self.fingerprints,
             &self.attributes,
+            &self.classifications,
             &self.changes,
         ] {
             self.delete_prefix(map, &prefix)?;

@@ -25,6 +25,7 @@ use uuid::Uuid;
 use super::{
     Assignment, Dai, DaiSettings, FIVE_MINUTES, KINDS, KeyWriter, Txn,
     binding::{Bindings, NewBinding},
+    classify::Classifier,
     cursor::{decode_pair_key, pair_key},
     customer_key,
     device::{
@@ -179,6 +180,7 @@ struct Env<'e> {
     multi_site: bool,
     sensor_site: Option<String>,
     now: i64,
+    classifier: Classifier,
 }
 
 /// One pending row being applied.
@@ -223,6 +225,7 @@ impl<'e> Env<'e> {
             multi_site,
             sensor_site,
             now,
+            classifier: Classifier::new(now),
         })
     }
 
@@ -243,6 +246,7 @@ impl<'e> Env<'e> {
             multi_site: false,
             sensor_site: None,
             now,
+            classifier: Classifier::new(now),
         })
     }
 
@@ -416,16 +420,7 @@ impl<'e> Env<'e> {
             }
             | DaiObservationBody::AccountString { .. } => {}
             DaiObservationBody::DhcpFingerprint { mac, .. } => {
-                self.dai.write_fingerprint(
-                    self.txn,
-                    self.customer,
-                    *mac,
-                    &super::observed::ObservedRow {
-                        body: row.body.clone(),
-                        first_seen: first,
-                        last_seen: last,
-                    },
-                )?;
+                self.apply_fingerprint(&mut edits, *mac, row)?;
             }
         }
         edits.flush(
@@ -434,7 +429,31 @@ impl<'e> Env<'e> {
             self.customer,
             ChangeSource::Observation(kind_number(pending.kind)),
             pending.order.time,
+            &self.classifier,
         )
+    }
+
+    /// Stores the DHCP fingerprint `row` of `mac`, which needs no binding.
+    fn apply_fingerprint(
+        &self,
+        edits: &mut DeviceEdits,
+        mac: [u8; 6],
+        row: &SeenRow,
+    ) -> Result<()> {
+        let mac = super::observed::mac_text(mac);
+        let observed = super::observed::ObservedRow {
+            body: row.body.clone(),
+            first_seen: row.first_seen,
+            last_seen: row.last_seen,
+        };
+        if self
+            .dai
+            .write_fingerprint(self.txn, self.customer, &mac, &observed)?
+            && let Some(device) = self.dai.fingerprint_holder(self.txn, self.customer, &mac)?
+        {
+            self.inputs_changed(edits, device)?;
+        }
+        Ok(())
     }
 
     /// Applies an address-bound attribute or name through its covering binding.
@@ -465,7 +484,9 @@ impl<'e> Env<'e> {
                 let address = self.address(addresses, site, *server_ip)?;
                 if let Some(device) = covering_device(address, first, last) {
                     self.touch(edits, device, first, last)?;
-                    self.widen_service(device, *port, *proto, *external_client, first, last)?;
+                    if self.widen_service(device, *port, *proto, *external_client, first, last)? {
+                        self.inputs_changed(edits, device)?;
+                    }
                 }
             }
             DaiObservationBody::SoftwareString {
@@ -484,7 +505,9 @@ impl<'e> Env<'e> {
                         software_source_number(*source),
                         text,
                     );
-                    self.widen_times(device, &key, first, last)?;
+                    if self.widen_times(device, &key, first, last)? {
+                        self.inputs_changed(edits, device)?;
+                    }
                 }
             }
             DaiObservationBody::DnsName { ip, .. }
@@ -571,7 +594,7 @@ impl<'e> Env<'e> {
             edit.add_name(name, source, last);
         }
         if attribute {
-            self.dai.write_attribute(
+            let added = self.dai.write_attribute(
                 self.txn,
                 self.customer,
                 device,
@@ -585,6 +608,9 @@ impl<'e> Env<'e> {
                     ip,
                 },
             )?;
+            if added {
+                self.inputs_changed(edits, device)?;
+            }
         }
         Ok(())
     }
@@ -594,6 +620,14 @@ impl<'e> Env<'e> {
     fn touch(&self, edits: &mut DeviceEdits, device: Uuid, first: i64, last: i64) -> Result<()> {
         if let Some(edit) = edits.get(self.dai, self.txn, self.customer, device)? {
             edit.touch(first, last);
+        }
+        Ok(())
+    }
+
+    /// Has `device` computed again when the edits are written.
+    fn inputs_changed(&self, edits: &mut DeviceEdits, device: Uuid) -> Result<()> {
+        if let Some(edit) = edits.get(self.dai, self.txn, self.customer, device)? {
+            edit.mark_inputs_changed();
         }
         Ok(())
     }
@@ -1093,7 +1127,8 @@ impl<'e> Env<'e> {
     }
 
     /// Widens the `dai services` row of (`device`, `port`, `proto`) by an
-    /// observation from `first` to `last`.
+    /// observation from `first` to `last`, and returns whether it added the
+    /// row or changed its removed flag.
     fn widen_service(
         &self,
         device: Uuid,
@@ -1102,7 +1137,7 @@ impl<'e> Env<'e> {
         external_client: bool,
         first: i64,
         last: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let key = service_key(self.customer, device, port, proto);
         let stored: Option<ServiceRow> = Dai::get_row(self.txn, &self.dai.services, &key)?;
         let row = match &stored {
@@ -1125,12 +1160,13 @@ impl<'e> Env<'e> {
         if stored.is_none() {
             self.dai.lock_device(self.txn, self.customer, device)?;
         }
-        Ok(())
+        Ok(stored.is_none_or(|stored| stored.removed != row.removed))
     }
 
     /// Widens the `dai software strings` row of `device` under `key` by an
-    /// observation from `first` to `last`.
-    fn widen_times(&self, device: Uuid, key: &[u8], first: i64, last: i64) -> Result<()> {
+    /// observation from `first` to `last`, and returns whether it added the
+    /// row.
+    fn widen_times(&self, device: Uuid, key: &[u8], first: i64, last: i64) -> Result<bool> {
         let stored: Option<SeenTimes> = Dai::get_row(self.txn, &self.dai.software, key)?;
         let row = stored.map_or(
             SeenTimes {
@@ -1148,7 +1184,7 @@ impl<'e> Env<'e> {
         if stored.is_none() {
             self.dai.lock_device(self.txn, self.customer, device)?;
         }
-        Ok(())
+        Ok(stored.is_none())
     }
 }
 

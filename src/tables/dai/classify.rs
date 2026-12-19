@@ -1,0 +1,227 @@
+//! The stored classifications of devices: when a device is computed, what
+//! from, and what keeps the result that of all its inputs.
+//!
+//! A change of an input marks the device's edit (see
+//! [`DeviceEdit::mark_inputs_changed`]), and
+//! [`DeviceEdits::flush`](super::device::DeviceEdits::flush) computes every
+//! marked device, so the result is part of the write that changed the input.
+//!
+//! # Concurrency
+//!
+//! The inputs are found by untracked scans. Two things make a transaction
+//! that adds or deletes one conflict with a computation missing it:
+//!
+//! - Every computation reads the device's `dai device classification` row
+//!   for update before it scans and writes it back, whatever the result, and
+//!   the addition or deletion of an input computes the device too.
+//! - A DHCP fingerprint whose MAC no device holds has no device to compute.
+//!   A transaction adding or deleting one writes the MAC's identifier row
+//!   back, or deletes its key if there is none; a transaction attaching the
+//!   MAC to a device reads that row for update before it computes.
+
+use std::cell::OnceCell;
+
+use anyhow::{Context, Result};
+use uuid::Uuid;
+
+use super::{
+    Dai, KeyReader, Txn,
+    device::{
+        DeviceRow, Identifier, IdentifierKind, SeenTimes, ServiceRow, decode_software_key,
+        device_key, device_prefix, identifier_key,
+    },
+    device_read::{side_from_number, source_from_number},
+    observed::{AttributeRow, ObservedRow, fingerprint_prefix},
+};
+use crate::{
+    Map,
+    classification::{DaiClassificationSummary, DaiDeviceClassification, Matcher},
+};
+
+/// What the computations of one transaction share: their time and the rule
+/// tables, read once so that all of them use the same.
+pub(crate) struct Classifier {
+    now: i64,
+    matcher: OnceCell<Matcher>,
+}
+
+impl Classifier {
+    /// Creates the classifier of one attempt of a transaction, whose
+    /// computations are made at `now`.
+    pub(crate) fn new(now: i64) -> Self {
+        Self {
+            now,
+            matcher: OnceCell::new(),
+        }
+    }
+
+    fn matcher(&self, dai: &Dai<'_>, txn: &Txn<'_>) -> Result<&Matcher> {
+        if let Some(matcher) = self.matcher.get() {
+            return Ok(matcher);
+        }
+        let packs = dai
+            .packs
+            .context("the DAI tables were opened without the classification packs")?;
+        let tables = packs.tables_for(dai.db, txn)?;
+        Ok(self.matcher.get_or_init(|| Matcher::new(tables)))
+    }
+}
+
+/// A table whose rows are inputs of a device and expire.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum InputTable {
+    Fingerprints,
+    Attributes,
+    Services,
+    Software,
+}
+
+/// Whose inputs the rows of an [`InputTable`] under one key prefix are.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum InputOwner {
+    Device(Uuid),
+    /// The device that holds the MAC, if one does.
+    Mac(String),
+}
+
+impl InputTable {
+    pub(super) const ALL: [Self; 4] = [
+        Self::Fingerprints,
+        Self::Attributes,
+        Self::Services,
+        Self::Software,
+    ];
+
+    pub(super) fn map<'a, 'd>(self, dai: &'a Dai<'d>) -> &'a Map<'d> {
+        match self {
+            Self::Fingerprints => &dai.fingerprints,
+            Self::Attributes => &dai.attributes,
+            Self::Services => &dai.services,
+            Self::Software => &dai.software,
+        }
+    }
+
+    /// Returns the customer and the owner of the row under `key`.
+    pub(super) fn owner(self, key: &[u8]) -> Result<(u32, InputOwner)> {
+        let mut reader = KeyReader::new(key);
+        let customer = reader.u32()?;
+        let owner = match self {
+            Self::Fingerprints => InputOwner::Mac(reader.str()?),
+            Self::Attributes | Self::Services | Self::Software => {
+                InputOwner::Device(reader.uuid()?)
+            }
+        };
+        Ok((customer, owner))
+    }
+
+    /// Returns the last seen time of the row `value`.
+    pub(super) fn last_seen(self, value: &[u8]) -> Result<i64> {
+        use super::super::deserialize;
+        Ok(match self {
+            Self::Fingerprints => deserialize::<ObservedRow>(value)?.last_seen,
+            Self::Attributes => deserialize::<AttributeRow>(value)?.observed.last_seen,
+            Self::Services => deserialize::<ServiceRow>(value)?.last_seen,
+            Self::Software => deserialize::<SeenTimes>(value)?.last_seen,
+        })
+    }
+}
+
+impl Dai<'_> {
+    /// Returns the stored classification of `device`, read for update within
+    /// `txn`, or `None` if it was never computed.
+    pub(super) fn lock_classification(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        device: Uuid,
+    ) -> Result<Option<DaiDeviceClassification>> {
+        Self::get_row(txn, &self.classifications, &device_key(customer, device))
+    }
+
+    /// Computes the classification of `device`, whose row is `row`, from the
+    /// inputs `txn` sees.
+    ///
+    /// The caller has read the stored classification for update and writes
+    /// the result back, even an equal one.
+    pub(super) fn classify(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        device: Uuid,
+        row: &DeviceRow,
+        classifier: &Classifier,
+    ) -> Result<DaiDeviceClassification> {
+        let matcher = classifier.matcher(self, txn)?;
+        let mut inputs = matcher.inputs();
+        if matcher.has_rules() {
+            for id in &row.identifiers {
+                if id.kind != IdentifierKind::Mac {
+                    continue;
+                }
+                inputs.add_mac(&id.value);
+                let prefix = fingerprint_prefix(customer, &id.value);
+                for (_, value) in Self::scan(&self.fingerprints, txn, &prefix)? {
+                    let stored: ObservedRow = super::super::deserialize(&value)?;
+                    inputs.add_body(&stored.body);
+                }
+            }
+            let prefix = device_prefix(customer, device);
+            for (_, value) in Self::scan(&self.attributes, txn, &prefix)? {
+                let stored: AttributeRow = super::super::deserialize(&value)?;
+                inputs.add_body(&stored.observed.body);
+            }
+            for (key, _) in Self::scan(&self.software, txn, &prefix)? {
+                let (_, side, source, text) = decode_software_key(&key)?;
+                inputs.add_software(side_from_number(side)?, source_from_number(source)?, &text);
+            }
+        }
+        Ok(inputs.classify(classifier.now))
+    }
+
+    /// Returns the device a DHCP fingerprint of `mac` that `txn` adds or
+    /// deletes is an input of: the one holding the MAC, read for update.
+    ///
+    /// If none does, it writes the MAC's identifier row, so that a
+    /// transaction attaching the MAC meanwhile conflicts.
+    pub(super) fn fingerprint_holder(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        mac: &str,
+    ) -> Result<Option<Uuid>> {
+        let id = Identifier::mac(mac);
+        if let Some(row) = self.identifier_in(txn, customer, &id)? {
+            if row.device.is_none() {
+                self.put_identifier(txn, customer, &id, &row)?;
+            }
+            Ok(row.device)
+        } else {
+            Self::delete_row(txn, &self.identifiers, &identifier_key(customer, &id))?;
+            Ok(None)
+        }
+    }
+
+    /// Returns the classification of `device` as `reader` holds it, empty if
+    /// it was never computed.
+    pub(super) fn classification_in(
+        &self,
+        reader: &super::Snapshot<'_>,
+        customer: u32,
+        device: Uuid,
+    ) -> Result<DaiDeviceClassification> {
+        Ok(
+            Self::value_in(reader, &self.classifications, &device_key(customer, device))?
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Returns the values of [`classification_in`](Self::classification_in).
+    pub(super) fn classification_summary(
+        &self,
+        reader: &super::Snapshot<'_>,
+        customer: u32,
+        device: Uuid,
+    ) -> Result<DaiClassificationSummary> {
+        Ok(self.classification_in(reader, customer, device)?.into())
+    }
+}

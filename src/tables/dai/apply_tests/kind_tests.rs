@@ -458,9 +458,10 @@ fn backup_online_restore_keeps_observed_rows() {
         super::super::super::DAI_DEVICE_ATTRIBUTES,
     ]
     .map(|family| f.rows(family));
-    f.store.backup(true, 1).unwrap();
+    Rc::get_mut(&mut f.store).unwrap().backup(true, 1).unwrap();
     f.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
-    f.store.restore_from_latest_backup().unwrap();
+    let store = Rc::get_mut(&mut f.store).unwrap();
+    store.restore_from_latest_backup().unwrap();
     let after = [
         super::super::super::DAI_DHCP_FINGERPRINTS,
         super::super::super::DAI_DEVICE_ATTRIBUTES,
