@@ -32,7 +32,7 @@ use crate::{
     Map, ModelInstance,
     collections::KeyIndex,
     complete_engine_document,
-    detection_model::{detector_models, source_policy_ids},
+    detection_model::{detector_models, source_policy_ids, time_series_source_ids},
     timestamp::ts_nanoseconds_saturating,
 };
 
@@ -45,9 +45,16 @@ pub(crate) enum HookPoint {
     /// After the history iterator of a customer history removal is created.
     HistoryScan,
     /// After the model records and the source policies an Unsupervised
-    /// Engine document names are read for its completion, before it is
-    /// completed.
+    /// Engine document names, or the policies a Semi-supervised Engine
+    /// document's `time_series_sources` names, are read for its completion,
+    /// before it is completed.
     ModelLookup,
+    /// After the policies the `time_series_sources` of a Semi-supervised
+    /// Engine agent's added or changed draft names are read.
+    DraftPolicyLookup,
+    /// After the uses of a time series generation policy are read within a
+    /// policy write's transaction, before they are collected.
+    PolicyUses,
 }
 
 /// A test hook, run once on the thread that set it.
@@ -76,7 +83,7 @@ pub(crate) fn set_hook(point: HookPoint, hook: impl FnOnce(&OptimisticTransactio
 }
 
 #[cfg(test)]
-fn run_hook(point: HookPoint, db: &OptimisticTransactionDB) {
+pub(crate) fn run_hook(point: HookPoint, db: &OptimisticTransactionDB) {
     let hook = HOOK.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_some_and(|(at, _)| *at == point) {
@@ -181,8 +188,7 @@ impl Prepared {
 
 /// The two column families of the configuration revisions, the node table a
 /// revision's customer is read from, and the model records and time series
-/// generation policies the completion of an Unsupervised Engine document
-/// reads.
+/// generation policies the completion of an engine document reads.
 pub(crate) struct ConfigRevisions<'d> {
     db: &'d OptimisticTransactionDB,
     states: Map<'d>,
@@ -215,7 +221,11 @@ impl<'d> ConfigRevisions<'d> {
     /// with no record. Then every source policy that a detector of a
     /// time-series type's model names is read the same way, so that a
     /// concurrent change or removal of it conflicts with `txn`; completion is
-    /// given the sensors of each, and `None` for an id no policy has.
+    /// given each policy, and `None` for an id no policy has.
+    ///
+    /// For an [`AgentKind::SemiSupervised`] document, every policy whose id
+    /// an entry of its `time_series_sources` gives is read the same way, and
+    /// completion is given each policy, and `None` for an id no policy has.
     ///
     /// # Errors
     ///
@@ -228,6 +238,18 @@ impl<'d> ConfigRevisions<'d> {
         document: &str,
         mode: CompletionMode,
     ) -> Result<std::result::Result<String, DetectionModelsSectionError>> {
+        if kind == AgentKind::SemiSupervised {
+            let policies = self.read_selected_policies(txn, document)?;
+            #[cfg(test)]
+            run_hook(HookPoint::ModelLookup, self.db);
+            return Ok(complete_engine_document(
+                kind,
+                document,
+                &|_| None,
+                &|id| policies.get(&id).cloned(),
+                mode,
+            ));
+        }
         if kind != AgentKind::Unsupervised {
             return Ok(complete_engine_document(
                 kind,
@@ -254,10 +276,10 @@ impl<'d> ConfigRevisions<'d> {
             }
         }
         let model_type = |name: &str| types.get(name).cloned();
-        let mut sensors: HashMap<u32, Vec<String>> = HashMap::new();
+        let mut policies: HashMap<u32, TimeSeriesGenerationPolicy> = HashMap::new();
         for id in source_policy_ids(document, &model_type) {
-            if let Some(policy) = self.policies.sensors_in_transaction(txn, id)? {
-                sensors.insert(id, policy);
+            if let Some(policy) = self.policies.read_for_update_in_transaction(txn, id)? {
+                policies.insert(id, policy);
             }
         }
         #[cfg(test)]
@@ -266,9 +288,28 @@ impl<'d> ConfigRevisions<'d> {
             kind,
             document,
             &model_type,
-            &|id| sensors.get(&id).cloned(),
+            &|id| policies.get(&id).cloned(),
             mode,
         ))
+    }
+
+    /// Reads, within `txn`, every policy whose id an entry of the
+    /// `time_series_sources` of `document`, a Semi-supervised Engine
+    /// document, gives, for update, writing each back unchanged so that a
+    /// concurrent change or removal of it conflicts with `txn` whichever
+    /// commits first; returns the policies found, by id.
+    fn read_selected_policies(
+        &self,
+        txn: &Transaction<OptimisticTransactionDB>,
+        document: &str,
+    ) -> Result<HashMap<u32, TimeSeriesGenerationPolicy>> {
+        let mut policies = HashMap::new();
+        for id in time_series_source_ids(document) {
+            if let Some(policy) = self.policies.read_for_update_in_transaction(txn, id)? {
+                policies.insert(id, policy);
+            }
+        }
+        Ok(policies)
     }
 
     /// Returns the current revision of `instance`; `None` if the agent is
@@ -320,15 +361,21 @@ impl<'d> ConfigRevisions<'d> {
         }))
     }
 
-    /// Decides, within `txn` and without staging anything, what storing
-    /// `new` at its key does, given `prior`, the row stored at that key
-    /// before the write (`None` if the key is empty or the write moves the
-    /// row there from another key).
+    /// Decides, within `txn` and without staging anything but the unchanged
+    /// policies it writes back, what storing `new` at its key does, given
+    /// `prior`, the row stored at that key before the write (`None` if the
+    /// key is empty or the write moves the row there from another key).
+    ///
+    /// When `new` is a Semi-supervised Engine agent with a `draft`, and
+    /// `prior` is not one with the same `draft` bytes, every policy whose id
+    /// an entry of the draft's `time_series_sources` gives is read for update
+    /// within `txn` and written back unchanged, so that a concurrent delete
+    /// of one, which counts the draft as a use, conflicts with `txn`.
     ///
     /// When `new` gives an engine document, an engine kind with a `config`,
     /// the document is completed in [`CompletionMode::Apply`] by
     /// [`complete_in_transaction`](Self::complete_in_transaction), which
-    /// reads the model records an Unsupervised Engine document names within
+    /// reads the model records and policies the document names within
     /// `txn`, unless `prior` is of the same kind and carries the same
     /// `config` bytes; the completed document is what the write stores, and
     /// a new revision is issued unless `prior` is of the same kind and
@@ -339,7 +386,7 @@ impl<'d> ConfigRevisions<'d> {
     ///
     /// Returns an error that carries the [`DetectionModelsSectionError`]
     /// if completion fails, or an error if the database operation fails,
-    /// including the read of a model record.
+    /// including the read of a model record or a policy.
     pub(crate) fn prepare(
         &self,
         txn: &Transaction<OptimisticTransactionDB>,
@@ -348,6 +395,16 @@ impl<'d> ConfigRevisions<'d> {
         customer: CustomerOf,
     ) -> Result<Prepared> {
         let mut row = new.clone();
+        if let Some(draft) = new.draft.as_ref().filter(|draft| {
+            new.kind == AgentKind::SemiSupervised
+                && !prior.is_some_and(|prior| {
+                    prior.kind == new.kind && prior.draft.as_ref() == Some(*draft)
+                })
+        }) {
+            self.read_selected_policies(txn, draft.as_ref())?;
+            #[cfg(test)]
+            run_hook(HookPoint::DraftPolicyLookup, self.db);
+        }
         let Some(config) = new.config.as_ref().filter(|_| is_engine(new.kind)) else {
             return Ok(Prepared {
                 row,

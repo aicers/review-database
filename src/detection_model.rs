@@ -5,6 +5,7 @@
 //! nothing else about them. What a model means lives in the table
 //! [`properties`] returns. It is code, never stored in the database.
 
+mod time_series;
 mod unsupervised;
 
 use std::collections::BTreeMap;
@@ -15,10 +16,11 @@ use review_protocol::types::{DetectionModel, RawEventKind, ThreatRole};
 use thiserror::Error;
 use toml_edit::{Array, ArrayOfTables, Document, InlineTable, Item, Table, Value};
 
+pub(crate) use self::time_series::time_series_source_ids;
 pub(crate) use self::unsupervised::{detector_models, source_policy_ids};
 use crate::clustering_model_type::raw_event_kinds_of;
 use crate::event::LearningMethod;
-use crate::{AgentKind, ClusteringModelTypeRef, EventCategory};
+use crate::{AgentKind, ClusteringModelTypeRef, EventCategory, TimeSeriesGenerationPolicy};
 
 /// The key of the table holding one section per detection model in an engine
 /// configuration document.
@@ -1381,6 +1383,19 @@ pub enum DetectionModelsSectionError {
     /// reported this way.
     #[error("{0}")]
     Detector(Box<DetectorError>),
+    /// `time_series_sources` is present but not an array. Only a
+    /// Semi-supervised Engine document is rejected for it.
+    #[error("`time_series_sources` is not an array")]
+    TimeSeriesSourcesNotAnArray,
+    /// An entry of `time_series_sources`, at the 0-based position `index`,
+    /// is not a string. Only a Semi-supervised Engine document is rejected
+    /// for it.
+    #[error("`time_series_sources[{index}]` is not a string")]
+    TimeSeriesSourceNotAString { index: usize },
+    /// `time_series_policies` is present but not a table. Only a
+    /// Semi-supervised Engine document is rejected for it.
+    #[error("`time_series_policies` is not a table")]
+    TimeSeriesPoliciesNotATable,
 }
 
 /// The reason a `[[detectors]]` entry of an Unsupervised Engine document was
@@ -1441,7 +1456,12 @@ impl DetectorError {
                 cell.index,
                 key(&cell.cell)
             ),
-            E::InvalidToml(_) | E::DetectorsNotAnArrayOfTables | E::Detector(_) => detector,
+            E::InvalidToml(_)
+            | E::DetectorsNotAnArrayOfTables
+            | E::Detector(_)
+            | E::TimeSeriesSourcesNotAnArray
+            | E::TimeSeriesSourceNotAString { .. }
+            | E::TimeSeriesPoliciesNotATable => detector,
         }
     }
 }
@@ -1539,13 +1559,42 @@ impl std::error::Error for CellError {}
 /// and completes them with the defaults of the property table.
 ///
 /// For [`AgentKind::SemiSupervised`], the `[detection_models]` table is
-/// checked and completed the same way in both modes, and neither `model_type`
-/// nor `policy_sensors` is ever called: every missing section of a model the
-/// Semi-supervised Engine runs is appended at the end of the document, in
-/// model number order, as a standard `[detection_models.<section>]` table,
-/// and every missing operator value is appended at the end of its section.
-/// When `detection_models` is an inline table, missing sections are appended
-/// inside it instead, since TOML cannot extend an inline table with a header.
+/// checked and completed the same way in both modes, and `model_type` is
+/// never called: every missing section of a model the Semi-supervised Engine
+/// runs is appended at the end of the document, in model number order, as a
+/// standard `[detection_models.<section>]` table, and every missing operator
+/// value is appended at the end of its section. When `detection_models` is
+/// an inline table, missing sections are appended inside it instead, since
+/// TOML cannot extend an inline table with a header.
+///
+/// A Semi-supervised Engine document also gets, in both modes, two keys of
+/// its root table that select the time series generation policies the
+/// engine reads. `time_series_sources` is the operator's list of policy ids,
+/// as decimal strings; a present one is kept as written, and a missing one
+/// is added as `time_series_sources = []` after the last value of the root
+/// table or, if it has none, before the first table header and the comment
+/// lines directly above it. `time_series_policies` is written by completion
+/// alone: a table with one entry per used `time_series_sources` entry, keyed
+/// by the entry's string. An entry is used if it is a string that parses as
+/// a `u32`, `policy` finds a policy of that id made from a time-series type
+/// the catalog has (the version is not compared), and no entry with the same
+/// string was used before it; `policy` is called with the id of each entry
+/// that parses, except one repeating a used string. Each entry holds, in
+/// this order, the policy's `type` and `version`, its `raw_event_kind`,
+/// `measure` (`count`, `sum_duration`, `sum_orig_bytes`, `sum_resp_bytes`,
+/// `sum_orig_pkts` or `sum_resp_pkts`) and `group_by` as snake-case names,
+/// its `slot_size` and `window_size` in seconds, its `counterpart_scope`,
+/// the catalog type's `threat_role`, the policy's `utc_offset` in seconds,
+/// its `sensors` in the policy's order, and in `models` the section names of
+/// the Semi-supervised Engine models among the type's detection models, in
+/// model number order. A policy whose raw event kind is not a network kind,
+/// or which has no `group_by`, as no policy made from a type can be stored,
+/// gets no entry. A present `time_series_policies` that holds the same
+/// entries with the same values, whatever its key order and formatting, is
+/// kept as it is; any other is removed, and the new value is written as
+/// `time_series_policies = {}` where a missing `time_series_sources` would
+/// be added if it has no entry, or as one `[time_series_policies.<entry>]`
+/// table per entry at the end of the document.
 ///
 /// For [`AgentKind::Unsupervised`], each `[[detectors]]` entry has a
 /// `detection_models` table with one section per detection model, such as
@@ -1575,11 +1624,12 @@ impl std::error::Error for CellError {}
 /// In both modes, a detector whose model's type is a time-series type gets a
 /// `source_sensors` key: an inline table from each source policy id to the
 /// sensors of that policy, in the policy's order, such as
-/// `source_sensors = { "42" = ["s1", "s2"] }`. `policy_sensors` maps a time
-/// series generation policy id to the policy's sensors, `None` if no policy
-/// has that id. The keys are the detector's `sources` entries in their
-/// order, each written as the entry is written: an entry is used only if it
-/// is a string that parses as a `u32` and `policy_sensors` finds that id,
+/// `source_sensors = { "42" = ["s1", "s2"] }`. `policy` maps a time series
+/// generation policy id to the stored policy, `None` if no policy has that
+/// id; its `sensors` are the ones taken. The keys are the detector's
+/// `sources` entries in their order, each written as the entry is written:
+/// an entry is used only if it is a string that parses as a `u32` and
+/// `policy` finds that id,
 /// and not if its string equals that of an entry already used. With no
 /// entry used, the value is `{}`. A present `source_sensors` is kept as it
 /// is if it holds the same keys, each with the same list in the same order,
@@ -1587,8 +1637,9 @@ impl std::error::Error for CellError {}
 /// follows the detector's last value. The `source_sensors` of any other
 /// detector is left as it is.
 ///
-/// In both kinds, everything outside the detection model sections and
-/// `source_sensors` is kept byte for byte, and a complete document is
+/// In both kinds, everything outside the detection model sections,
+/// `source_sensors`, `time_series_sources` and `time_series_policies` is
+/// kept byte for byte, and a complete document is
 /// returned unchanged, so completing any output again in either mode is a
 /// no-op. Every other kind is returned unchanged without being checked.
 ///
@@ -1602,6 +1653,13 @@ impl std::error::Error for CellError {}
 /// is also rejected if an entry is not a table, or if an entry has a cell its
 /// specification does not name, lacks a cell that has no default, or has a
 /// cell whose type, range or emptiness does not match its specification.
+/// Once the `[detection_models]` table passes, returns
+/// [`DetectionModelsSectionError::TimeSeriesSourcesNotAnArray`] if
+/// `time_series_sources` is present and not an array value,
+/// [`DetectionModelsSectionError::TimeSeriesSourceNotAString`] for its first
+/// entry that is not a string, and
+/// [`DetectionModelsSectionError::TimeSeriesPoliciesNotATable`] if
+/// `time_series_policies` is present and not a table.
 ///
 /// For [`AgentKind::Unsupervised`], returns
 /// [`DetectionModelsSectionError::InvalidToml`] if the document is not valid
@@ -1619,19 +1677,20 @@ pub fn complete_engine_document(
     kind: AgentKind,
     document: &str,
     model_type: &dyn Fn(&str) -> Option<ClusteringModelTypeRef>,
-    policy_sensors: &dyn Fn(u32) -> Option<Vec<String>>,
+    policy: &dyn Fn(u32) -> Option<TimeSeriesGenerationPolicy>,
     mode: CompletionMode,
 ) -> Result<String, DetectionModelsSectionError> {
     match kind {
-        AgentKind::SemiSupervised => complete(
-            document,
-            LearningMethod::SemiSupervised,
-            &ALL_MODELS,
-            properties,
-        ),
-        AgentKind::Unsupervised => {
-            unsupervised::complete(document, model_type, policy_sensors, mode)
+        AgentKind::SemiSupervised => {
+            let models = complete(
+                document,
+                LearningMethod::SemiSupervised,
+                &ALL_MODELS,
+                properties,
+            )?;
+            time_series::complete(&models, policy)
         }
+        AgentKind::Unsupervised => unsupervised::complete(document, model_type, policy, mode),
         AgentKind::Sensor | AgentKind::TimeSeriesGenerator | AgentKind::LogCollector => {
             Ok(document.to_owned())
         }
@@ -2284,32 +2343,74 @@ mod tests {
     }];
 
     /// Completes `document` as a Semi-supervised Engine document in both
-    /// modes, asserting that the two agree and that neither lookup is ever
-    /// called.
+    /// modes with `policy`, asserting that the two agree, that the model
+    /// lookup is never called, and that a completed document is a fixed
+    /// point in both modes.
+    fn hog(
+        document: &str,
+        policy: &dyn Fn(u32) -> Option<TimeSeriesGenerationPolicy>,
+    ) -> Result<String, DetectionModelsSectionError> {
+        let lookup = |name: &str| -> Option<ClusteringModelTypeRef> {
+            panic!("the lookup was called for {name:?}")
+        };
+        let run = |document: &str, mode| {
+            complete_engine_document(AgentKind::SemiSupervised, document, &lookup, policy, mode)
+        };
+        let apply = run(document, CompletionMode::Apply);
+        let recomplete = run(document, CompletionMode::Recomplete);
+        assert_eq!(apply, recomplete, "the modes differ for {document:?}");
+        if let Ok(output) = &apply {
+            assert!(Document::parse(output).is_ok(), "invalid output:\n{output}");
+            for mode in [CompletionMode::Apply, CompletionMode::Recomplete] {
+                assert_eq!(
+                    run(output, mode).as_deref(),
+                    Ok(output.as_str()),
+                    "not a fixed point in {mode:?}:\n{output}"
+                );
+            }
+        }
+        apply
+    }
+
+    /// Completes `document` as a Semi-supervised Engine document in both
+    /// modes with a policy lookup that must never be called, as [`hog`]
+    /// does, and returns it with only its `[detection_models]` sections
+    /// completed, asserting that the rest of the completion is that of
+    /// `time_series_sources` and `time_series_policies`.
     fn semi(document: &str) -> Result<String, DetectionModelsSectionError> {
         let lookup = |name: &str| -> Option<ClusteringModelTypeRef> {
             panic!("the lookup was called for {name:?}")
         };
-        let apply = complete_engine_document(
-            AgentKind::SemiSupervised,
-            document,
-            &lookup,
-            &no_policy,
-            CompletionMode::Apply,
+        let full = |mode| {
+            complete_engine_document(
+                AgentKind::SemiSupervised,
+                document,
+                &lookup,
+                &no_policy,
+                mode,
+            )
+        };
+        let apply = full(CompletionMode::Apply);
+        assert_eq!(
+            apply,
+            full(CompletionMode::Recomplete),
+            "the modes differ for {document:?}"
         );
-        let recomplete = complete_engine_document(
-            AgentKind::SemiSupervised,
+        let models = complete(
             document,
-            &lookup,
-            &no_policy,
-            CompletionMode::Recomplete,
+            LearningMethod::SemiSupervised,
+            &ALL_MODELS,
+            properties,
         );
-        assert_eq!(apply, recomplete, "the modes differ for {document:?}");
-        apply
+        match &models {
+            Ok(models) => assert_eq!(apply, time_series::complete(models, &no_policy)),
+            Err(_) => assert_eq!(apply, models),
+        }
+        models
     }
 
     /// A policy lookup that must never be called.
-    fn no_policy(id: u32) -> Option<Vec<String>> {
+    fn no_policy(id: u32) -> Option<TimeSeriesGenerationPolicy> {
         panic!("the policy lookup was called for {id}")
     }
 
@@ -5074,5 +5175,364 @@ rdp_brute_force.enabled = false
         );
         // An inclusive range still accepts its lower bound.
         assert!(synthetic_check("ratio = 0.25").is_ok());
+    }
+
+    // The completion of `time_series_sources` and `time_series_policies`.
+
+    /// The lines completion adds to a document with neither key.
+    const NO_SOURCES: &str = "time_series_sources = []\ntime_series_policies = {}\n";
+
+    /// The `time_series_policies` entry of policy 42, without its header.
+    const ENTRY_42: &str = "type = \"server_daily_rdp\"\nversion = 1\nraw_event_kind = \
+                            \"rdp\"\nmeasure = \"count\"\ngroup_by = \"destination\"\n\
+                            slot_size = 300\nwindow_size = 86400\ncounterpart_scope = \
+                            \"any\"\nthreat_role = \"target\"\nutc_offset = 32400\nsensors \
+                            = [\"s1\"]\nmodels = [\"time_of_week_deviation\", \
+                            \"time_series_first_seen\"]\n";
+
+    /// The `time_series_policies` entry of policy 43, without its header.
+    const ENTRY_43: &str = "type = \"host_daily_sent_bytes\"\nversion = 1\nraw_event_kind = \
+                            \"conn\"\nmeasure = \"sum_orig_bytes\"\ngroup_by = \"source\"\n\
+                            slot_size = 300\nwindow_size = 86400\ncounterpart_scope = \
+                            \"any\"\nthreat_role = \"actor\"\nutc_offset = 0\nsensors = \
+                            [\"s2\", \"s3\"]\nmodels = [\"time_of_week_deviation\"]\n";
+
+    /// Returns a policy `id` made from the catalog type `type_id`, with the
+    /// type's values, reading `sensors`.
+    fn typed_policy(
+        id: u32,
+        type_id: &str,
+        sensors: &[&str],
+        utc_offset: i32,
+    ) -> TimeSeriesGenerationPolicy {
+        let t = crate::time_series_type::time_series_type(type_id).unwrap();
+        TimeSeriesGenerationPolicy {
+            raw_event_kind: t.raw_event_kind,
+            measure: t.measure,
+            group_by: Some(t.group_by),
+            group_by_unit: t.group_by_unit,
+            counterpart_scope: t.counterpart_scope,
+            slot_size: t.slot_size,
+            window_size: t.window_size,
+            utc_offset,
+            time_series_type: Some(review_protocol::types::TimeSeriesTypeRef {
+                id: type_id.to_owned(),
+                version: t.version,
+            }),
+            ..time_series::test_policy(id, sensors)
+        }
+    }
+
+    /// Policy 42 of `server_daily_rdp`, 43 of `host_daily_sent_bytes`, 44 a
+    /// custom policy and 45 of a type the catalog does not have; no other
+    /// policy exists.
+    fn policies(id: u32) -> Option<TimeSeriesGenerationPolicy> {
+        match id {
+            42 => Some(typed_policy(42, "server_daily_rdp", &["s1"], 32_400)),
+            43 => Some(typed_policy(43, "host_daily_sent_bytes", &["s2", "s3"], 0)),
+            44 => Some(time_series::test_policy(44, &["s1"])),
+            45 => Some(TimeSeriesGenerationPolicy {
+                time_series_type: Some(review_protocol::types::TimeSeriesTypeRef {
+                    id: "no_such_type".to_owned(),
+                    version: 1,
+                }),
+                ..typed_policy(45, "server_daily_rdp", &["s1"], 0)
+            }),
+            _ => None,
+        }
+    }
+
+    /// Returns the `time_series_policies` entry `key` with `body`.
+    fn entry(key: &str, body: &str) -> String {
+        format!("[time_series_policies.{key}]\n{body}")
+    }
+
+    #[test]
+    fn a_hog_document_without_time_series_sources_gets_both_keys() {
+        assert_eq!(
+            hog("", &policies).unwrap(),
+            format!("{NO_SOURCES}\n{}", all_sections())
+        );
+        assert_eq!(
+            hog("data_store_port = 1\n", &policies).unwrap(),
+            format!("data_store_port = 1\n{NO_SOURCES}\n{}", all_sections())
+        );
+        // With no root value, the keys go before the first header and the
+        // comments directly above it.
+        let commented = format!("# Hog\n\n# Models\n{}", all_sections());
+        assert_eq!(
+            hog(&commented, &policies).unwrap(),
+            format!("# Hog\n\n{NO_SOURCES}\n# Models\n{}", all_sections())
+        );
+        // A document with neither a root value nor a header gets them at
+        // its end.
+        assert_eq!(
+            time_series::complete("# Hog", &policies).unwrap(),
+            format!("# Hog\n{NO_SOURCES}")
+        );
+    }
+
+    #[test]
+    fn an_empty_time_series_sources_gets_an_empty_time_series_policies() {
+        let document = format!("time_series_sources = []\n\n{}", all_sections());
+        assert_eq!(
+            hog(&document, &policies).unwrap(),
+            format!("{NO_SOURCES}\n{}", all_sections())
+        );
+    }
+
+    #[test]
+    fn selected_policies_get_entries_beside_default_filled_sections() {
+        let document = "time_series_sources = [\"42\", \"43\"]\n";
+        assert_eq!(
+            hog(document, &policies).unwrap(),
+            format!(
+                "{document}\n{}\n{}\n{}",
+                all_sections(),
+                entry("42", ENTRY_42),
+                entry("43", ENTRY_43)
+            )
+        );
+        // Sections an operator wrote are kept and completed as before.
+        let document = "data_store_port = 1\ntime_series_sources = [\"42\"]\n\n\
+                        [detection_models.port_scan]\n";
+        assert_eq!(
+            hog(document, &policies).unwrap(),
+            format!(
+                "data_store_port = 1\ntime_series_sources = [\"42\"]\n\n\
+                 [detection_models.port_scan]\nenabled = true\n\n{}\n{}",
+                sections_without(&["port_scan"]),
+                entry("42", ENTRY_42)
+            )
+        );
+    }
+
+    #[test]
+    fn a_completed_hog_document_is_kept_whatever_its_formatting() {
+        let completed = hog("time_series_sources = [\"42\", \"43\"]\n", &policies).unwrap();
+        assert_eq!(hog(&completed, &policies).unwrap(), completed);
+
+        // The same entries, in another key order and inline.
+        let reversed = |body: &str| {
+            let mut pairs: Vec<_> = body.lines().collect();
+            pairs.reverse();
+            format!("{{ {} }}", pairs.join(", "))
+        };
+        let document = format!(
+            "time_series_sources = ['42', \"43\"]\ntime_series_policies = {{ \"43\" = {}, 42 = \
+             {} }}\n\n{}",
+            reversed(ENTRY_43),
+            reversed(ENTRY_42),
+            all_sections()
+        );
+        assert_eq!(hog(&document, &policies).unwrap(), document);
+    }
+
+    #[test]
+    fn a_changed_policy_value_rewrites_its_entry() {
+        let document = "time_series_sources = [\"42\", \"43\"]\n";
+        let completed = hog(document, &policies).unwrap();
+        let changed = |id| match id {
+            42 => Some(typed_policy(42, "server_daily_rdp", &["s1", "s4"], 32_400)),
+            id => policies(id),
+        };
+        assert_eq!(
+            hog(&completed, &changed).unwrap(),
+            format!(
+                "{document}\n{}\n{}\n{}",
+                all_sections(),
+                entry("42", &ENTRY_42.replace("[\"s1\"]", "[\"s1\", \"s4\"]")),
+                entry("43", ENTRY_43)
+            )
+        );
+        // A policy deleted since leaves no entry.
+        let deleted = |id| if id == 42 { None } else { policies(id) };
+        assert_eq!(
+            hog(&completed, &deleted).unwrap(),
+            format!("{document}\n{}\n{}", all_sections(), entry("43", ENTRY_43))
+        );
+    }
+
+    #[test]
+    fn unusable_sources_get_no_entry() {
+        let document = format!(
+            "time_series_sources = [\"999\", \"44\", \"45\", \"abc\", \"-1\", \"42\", \"42\"]\n\n{}",
+            all_sections()
+        );
+        assert_eq!(
+            hog(&document, &policies).unwrap(),
+            format!("{document}\n{}", entry("42", ENTRY_42))
+        );
+        let document = format!(
+            "time_series_sources = [\"999\", \"44\"]\n\n{}",
+            all_sections()
+        );
+        assert_eq!(
+            hog(&document, &policies).unwrap(),
+            format!(
+                "time_series_sources = [\"999\", \"44\"]\ntime_series_policies = {{}}\n\n{}",
+                all_sections()
+            )
+        );
+        // An entry is keyed by its string, so another spelling of a used id
+        // gets an entry of its own.
+        let document = format!(
+            "time_series_sources = [\"42\", \"042\"]\n\n{}",
+            all_sections()
+        );
+        assert_eq!(
+            hog(&document, &policies).unwrap(),
+            format!(
+                "{document}\n{}\n{}",
+                entry("42", ENTRY_42),
+                entry("042", ENTRY_42)
+            )
+        );
+    }
+
+    #[test]
+    fn an_operator_written_time_series_policies_is_replaced() {
+        let inline = format!(
+            "time_series_sources = [\"42\"]\ntime_series_policies = {{ 42 = {{ type = \"x\" }} \
+             }}\n\n{}",
+            all_sections()
+        );
+        let expected = format!(
+            "time_series_sources = [\"42\"]\n\n{}\n{}",
+            all_sections(),
+            entry("42", ENTRY_42)
+        );
+        assert_eq!(hog(&inline, &policies).unwrap(), expected);
+
+        let headers = format!(
+            "time_series_sources = [\"42\"]\n\n{}\n[time_series_policies.43]\ntype = \"y\"\n",
+            all_sections()
+        );
+        assert_eq!(hog(&headers, &policies).unwrap(), expected);
+
+        // An entry with a key of its own is not the completed one.
+        let extra = format!("{expected}extra = 1\n");
+        assert_eq!(hog(&extra, &policies).unwrap(), expected);
+
+        let unused = format!(
+            "time_series_sources = [\"999\"]\n\n{}\n{}",
+            all_sections(),
+            entry("42", ENTRY_42)
+        );
+        assert_eq!(
+            hog(&unused, &policies).unwrap(),
+            format!(
+                "time_series_sources = [\"999\"]\ntime_series_policies = {{}}\n\n{}",
+                all_sections()
+            )
+        );
+    }
+
+    #[test]
+    fn malformed_time_series_keys_are_refused() {
+        use DetectionModelsSectionError as E;
+
+        for (document, error) in [
+            (
+                "time_series_sources = \"42\"",
+                E::TimeSeriesSourcesNotAnArray,
+            ),
+            (
+                "time_series_sources = { a = 1 }",
+                E::TimeSeriesSourcesNotAnArray,
+            ),
+            ("[[time_series_sources]]", E::TimeSeriesSourcesNotAnArray),
+            (
+                "time_series_sources = [\"42\", 43]",
+                E::TimeSeriesSourceNotAString { index: 1 },
+            ),
+            (
+                "time_series_sources = [[\"42\"]]",
+                E::TimeSeriesSourceNotAString { index: 0 },
+            ),
+            (
+                "time_series_policies = 1\ntime_series_sources = []",
+                E::TimeSeriesPoliciesNotATable,
+            ),
+            ("time_series_policies = []", E::TimeSeriesPoliciesNotATable),
+            ("[[time_series_policies]]", E::TimeSeriesPoliciesNotATable),
+        ] {
+            assert_eq!(hog(document, &policies), Err(error), "{document}");
+        }
+        // A rejected `[detection_models]` table is reported first.
+        assert_eq!(
+            hog(
+                "time_series_sources = 1\n[detection_models.port_scan]\nenabled = 1",
+                &policies
+            ),
+            Err(E::TypeMismatch {
+                section: "port_scan".to_owned(),
+                key: "enabled".to_owned(),
+                expected: OperatorValueType::Bool,
+            })
+        );
+        assert_eq!(
+            E::TimeSeriesSourceNotAString { index: 2 }.to_string(),
+            "`time_series_sources[2]` is not a string"
+        );
+    }
+
+    #[test]
+    fn measure_names_and_models_follow_the_policy_and_its_type() {
+        use review_protocol::types::{ConnField, Measure};
+
+        let measure_of = |measure| {
+            let policy = TimeSeriesGenerationPolicy {
+                measure,
+                ..typed_policy(42, "server_daily_rdp", &["s1"], 0)
+            };
+            let output = time_series::complete("time_series_sources = [\"42\"]\n", &|_| {
+                Some(policy.clone())
+            })
+            .unwrap();
+            let parsed: toml::Table = output.parse().unwrap();
+            parsed["time_series_policies"]["42"]["measure"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        for (measure, name) in [
+            (Measure::Count, "count"),
+            (Measure::Sum(ConnField::Duration), "sum_duration"),
+            (Measure::Sum(ConnField::OrigBytes), "sum_orig_bytes"),
+            (Measure::Sum(ConnField::RespBytes), "sum_resp_bytes"),
+            (Measure::Sum(ConnField::OrigPkts), "sum_orig_pkts"),
+            (Measure::Sum(ConnField::RespPkts), "sum_resp_pkts"),
+        ] {
+            assert_eq!(measure_of(measure), name);
+        }
+
+        // Every catalog type gives its Semi-supervised Engine models.
+        for t in crate::time_series_type::time_series_types() {
+            let policy = typed_policy(1, t.id, &["s1"], 0);
+            let output =
+                time_series::complete("time_series_sources = [\"1\"]\n", &|_| Some(policy.clone()))
+                    .unwrap();
+            let parsed: toml::Table = output.parse().unwrap();
+            let models: Vec<_> = parsed["time_series_policies"]["1"]["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m.as_str().unwrap().to_owned())
+                .collect();
+            let expected: Vec<_> = semi_models()
+                .filter(|m| t.detection_models.contains(m))
+                .map(|m| section_name(m).to_owned())
+                .collect();
+            assert_eq!(models, expected, "{}", t.id);
+            assert!(!models.is_empty(), "{}", t.id);
+        }
+    }
+
+    #[test]
+    fn hog_completion_follows_the_document_line_ending() {
+        let document = "data_store_port = 1\r\ntime_series_sources = [\"43\"]\r\n";
+        let output = hog(document, &policies).unwrap();
+        assert!(output.ends_with(&entry("43", ENTRY_43).replace('\n', "\r\n")));
     }
 }

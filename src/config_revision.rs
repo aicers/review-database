@@ -11,8 +11,7 @@ use anyhow::{Context, Result};
 use tracing::warn;
 
 use crate::{
-    Agent, AgentConfig, AgentKind, CompletionMode, ConfigRevisionRecord, ModelInstance, Store,
-    Table, complete_engine_document,
+    Agent, AgentConfig, CompletionMode, ConfigRevisionRecord, ModelInstance, Store, Table,
     tables::{CustomerOf, is_engine},
 };
 
@@ -123,15 +122,20 @@ impl Store {
     }
 
     /// Completes the stored applied document, `config`, of every engine
-    /// instance that has one with [`complete_engine_document`] in
+    /// instance that has one with
+    /// [`complete_engine_document`](crate::complete_engine_document) in
     /// [`CompletionMode::Recomplete`], and returns an entry for each instance
     /// it changed.
     ///
-    /// A Hog document is completed as it was read. An Unsupervised Engine
-    /// document is completed within the transaction that reads its row again
-    /// and stores it, with the clustering model type of each model its
-    /// detectors name read within that transaction: sections the type no
-    /// longer allows are removed, and allowed sections are filled.
+    /// Each document is completed within the transaction that reads its row
+    /// again and stores it. For an Unsupervised Engine document, the
+    /// clustering model type of each model its detectors name, and the
+    /// source policies of its time-series detectors, are read for update
+    /// within that transaction: sections the type no longer allows are
+    /// removed, allowed sections are filled, and `source_sensors` follows the
+    /// policies. For a Hog document, the policies its `time_series_sources`
+    /// names are read for update within that transaction, and
+    /// `time_series_policies` follows them.
     ///
     /// A document that fails completion is logged as a warning, naming the
     /// node id, agent key and error, and left unchanged with its history; the
@@ -147,9 +151,9 @@ impl Store {
     /// Returns a [`RecompletionError`], ending the call, on any error other
     /// than a failure of completion:
     ///
-    /// * the agents, the stored row of an instance being changed, or the
-    ///   record of a model an Unsupervised Engine document names, cannot be
-    ///   read;
+    /// * the agents, the stored row of an instance, the record of a model an
+    ///   Unsupervised Engine document names, or a policy a document names,
+    ///   cannot be read;
     /// * the completed document cannot be converted into an [`AgentConfig`];
     /// * the agent update fails, whatever its error. This includes `old value
     ///   mismatch` after a successful completion, for a stored row whose
@@ -169,28 +173,7 @@ impl Store {
             Err(error) => return Err(RecompletionError { committed, error }),
         };
         for read in candidates {
-            let Some(config) = read.config.as_ref() else {
-                continue;
-            };
-            let completed = if read.kind == AgentKind::Unsupervised {
-                None
-            } else {
-                match complete_engine_document(
-                    read.kind,
-                    config.as_ref(),
-                    &|_| None,
-                    &|_| None,
-                    CompletionMode::Recomplete,
-                ) {
-                    Ok(completed) if completed == config.as_ref() => continue,
-                    Ok(completed) => Some(completed),
-                    Err(error) => {
-                        warn_left_unchanged(&read, &error);
-                        continue;
-                    }
-                }
-            };
-            match self.store_recompleted(&agents, &read, completed.as_deref()) {
+            match self.store_recompleted(&agents, &read) {
                 Ok(Some(entry)) => committed.push(entry),
                 Ok(None) => {}
                 Err(error) => return Err(RecompletionError { committed, error }),
@@ -200,16 +183,13 @@ impl Store {
     }
 
     /// Stores the completion of the `config` of the agent `read` was read as,
+    /// made within the transaction by [`Store::recomplete_in_transaction`],
     /// with a new revision, unless the stored row no longer has the kind and
     /// `config` of `read`; returns the change, or `None` if it made none.
-    ///
-    /// The completion is `completed`, or, when it is `None`, made within the
-    /// transaction by [`Store::recomplete_in_transaction`].
     fn store_recompleted(
         &self,
         agents: &Table<'_, Agent>,
         read: &Agent,
-        completed: Option<&str>,
     ) -> Result<Option<RecompletedDocument>> {
         let key = read.unique_key_bytes();
         crate::util::retry_on_contention(|| {
@@ -220,11 +200,7 @@ impl Store {
             if stored.kind != read.kind || stored.config != read.config {
                 return Ok(None);
             }
-            let staged = match completed {
-                Some(completed) => stage_recompleted(&txn, agents, &stored, completed.to_owned())?,
-                None => self.recomplete_in_transaction(&txn, agents, &stored)?,
-            };
-            let Some(entry) = staged else {
+            let Some(entry) = self.recomplete_in_transaction(&txn, agents, &stored)? else {
                 return Ok(None);
             };
             #[cfg(test)]
@@ -250,8 +226,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if a model record cannot be read, or if staging the
-    /// change fails.
+    /// Returns an error if a model record or a policy cannot be read, or if
+    /// staging the change fails.
     pub(crate) fn recomplete_in_transaction(
         &self,
         txn: &rocksdb::Transaction<'_, rocksdb::OptimisticTransactionDB>,
@@ -368,6 +344,7 @@ mod tests {
         EngineDocumentError, EngineDocumentRefs, EngineDocumentWrite, Iterable, ModelOwner, Node,
         NodeProfile, NodeTable, TrainedWith, UniqueKey,
         collections::{Indexed, IndexedMap},
+        complete_engine_document,
         tables::{
             ConfigRevisions, HookPoint, InnerNode, NODES, Value as _, fail_model_reads, set_hook,
         },
