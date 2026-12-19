@@ -279,8 +279,14 @@ impl Env<'_> {
     /// same O20 re-sent or from another sensor of the site, merged into its
     /// row: it decides nothing again and creates no device.
     ///
-    /// An excluded or capped one does nothing. For one that is evidence,
-    /// the bindings become those of replaying the merged row by its record:
+    /// Every one whose MAC was not excluded as virtual or not unicast was
+    /// counted at its first application, so if the merge widened the row's
+    /// last seen time, that time goes to its `dai arp macs` row, which
+    /// keeps the later of it and the time stored there for the IP address.
+    /// The count this gives decides nothing again.
+    ///
+    /// Beyond that, an excluded or capped one does nothing. For one that is
+    /// evidence, the bindings become those of replaying the merged row by its record:
     /// unchanged unless the merge widened the row's times; applied at once
     /// if only its last seen time widened and the row is still the latest
     /// binding evidence of the address; recomputed from the row's time
@@ -300,10 +306,7 @@ impl Env<'_> {
         indexed: &Indexed,
         decision: ArpDecision,
     ) -> Result<()> {
-        let ArpDecision::Evidence { switched } = decision else {
-            return Ok(());
-        };
-        let (DaiObservationBody::ArpPair { mac, ip, .. }, Some((stored_last, stored))) =
+        let (DaiObservationBody::ArpPair { mac, ip, vlan, .. }, Some((stored_last, stored))) =
             (&pending.row.body, &indexed.stored)
         else {
             return Ok(());
@@ -314,6 +317,12 @@ impl Env<'_> {
         let merged_last = (*stored_last).max(last);
         let earlier = merged_first < stored.first_seen;
         let later = merged_last > *stored_last;
+        if later && decision != ArpDecision::VirtualMac {
+            self.count_arp(site, &mac, *vlan, ip, merged_last)?;
+        }
+        let ArpDecision::Evidence { switched } = decision else {
+            return Ok(());
+        };
         let address = self.address(addresses, site, ip)?;
         let stored_order = OrderKey::of(&stored.body, stored.first_seen, pending.hash);
         if !earlier && later && address.lock.current == Some(stored_order) {

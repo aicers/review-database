@@ -813,6 +813,102 @@ fn a_late_o20_decides_against_the_bindings_of_its_time() {
     );
 }
 
+#[test]
+fn a_merged_o20_moves_its_counted_last_seen_and_decides_nothing_again() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    let counting = |f: &Fixture, mac: &str| -> Option<ArpMacRow> {
+        f.rows(super::super::super::DAI_ARP_MACS)
+            .into_iter()
+            .find(|(key, _)| **key == *arp_mac_key(CUSTOMER, &site, mac, None))
+            .map(|(_, value)| super::super::super::deserialize(&value).unwrap())
+    };
+    // `n` other IP addresses of the MAC, counted at the slot's start.
+    let others =
+        |n: usize| -> ArpMacRow { (0..n).map(|i| (ip(&format!("10.9.0.{i}")), m(0))).collect() };
+
+    // Evidence: a re-send whose last seen time is later moves the IP
+    // address's counted time to it, while 16 other addresses in the
+    // counting row, which would exclude it if it decided again, change
+    // nothing: it extends its binding, closes nothing and is still
+    // evidence.
+    let mac = "02:00:00:00:00:3c";
+    f.observed(A, &arp(60, "10.0.0.1"), m(0), m(0));
+    let mut seen = others(16);
+    seen.insert(ip("10.0.0.1"), m(0));
+    f.put(
+        super::super::super::DAI_ARP_MACS,
+        &arp_mac_key(CUSTOMER, &site, mac, None),
+        &seen,
+    );
+    f.observed(A, &arp(60, "10.0.0.1"), m(0), m(3));
+    assert_eq!(counting(&f, mac).unwrap().get(&ip("10.0.0.1")), Some(&m(3)));
+    assert_eq!(f.spans("10.0.0.1"), [(m(0), None)]);
+    assert_eq!(f.binding("10.0.0.1", m(0)).last_strong, m(3));
+    assert_eq!(exclusion_ends(&f), []);
+    assert_eq!(
+        decisions(&f, mac_n(60)),
+        [(
+            ip("10.0.0.1"),
+            NOON,
+            Some(ArpDecision::Evidence { switched: false })
+        )]
+    );
+    // A re-send whose last seen time is not later leaves the counted time.
+    f.observed(A, &arp(60, "10.0.0.1"), m(1), m(2));
+    assert_eq!(counting(&f, mac).unwrap().get(&ip("10.0.0.1")), Some(&m(3)));
+
+    // Excluded by the threshold: the re-send moves the counted time too,
+    // and with the counting row emptied, where deciding again would bind
+    // it, it still binds nothing.
+    let mac = "02:00:00:00:00:3d";
+    f.put(
+        super::super::super::DAI_ARP_MACS,
+        &arp_mac_key(CUSTOMER, &site, mac, None),
+        &others(15),
+    );
+    f.observed(A, &arp(61, "10.0.0.2"), m(0), m(0));
+    assert_eq!(
+        decisions(&f, mac_n(61)),
+        [(ip("10.0.0.2"), NOON, Some(ArpDecision::Threshold))]
+    );
+    f.put(
+        super::super::super::DAI_ARP_MACS,
+        &arp_mac_key(CUSTOMER, &site, mac, None),
+        &ArpMacRow::new(),
+    );
+    f.observed(A, &arp(61, "10.0.0.2"), m(0), m(4));
+    assert_eq!(
+        counting(&f, mac),
+        Some(ArpMacRow::from([(ip("10.0.0.2"), m(4))]))
+    );
+    assert_eq!(f.spans("10.0.0.2"), []);
+    assert_eq!(
+        decisions(&f, mac_n(61)),
+        [(ip("10.0.0.2"), NOON, Some(ArpDecision::Threshold))]
+    );
+
+    // A virtual MAC was never counted, and its re-send counts nothing.
+    let vrrp = [0x00, 0x00, 0x5e, 0x00, 0x01, 0x07];
+    f.observed(A, &arp_body(vrrp, "10.0.0.3", None), m(0), m(0));
+    f.observed(A, &arp_body(vrrp, "10.0.0.3", None), m(0), m(4));
+    assert_eq!(counting(&f, "00:00:5e:00:01:07"), None);
+    assert_eq!(
+        decisions(&f, vrrp),
+        [(ip("10.0.0.3"), NOON, Some(ArpDecision::VirtualMac))]
+    );
+
+    // Retention keeps the IP address for 24 hours from its merged time.
+    f.retention(m(0) + DAY + 1);
+    assert!(
+        counting(&f, "02:00:00:00:00:3c")
+            .unwrap()
+            .contains_key(&ip("10.0.0.1"))
+    );
+    f.retention(m(3) + DAY + 1);
+    assert_eq!(counting(&f, "02:00:00:00:00:3c"), None);
+}
+
 // ---- Retention, deletion and backup ----
 
 #[test]

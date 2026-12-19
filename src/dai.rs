@@ -776,9 +776,9 @@ impl Store {
     ///     still ends it, and writes an "ARP exclusion end" evidence row,
     ///     holding the MAC and the evidence key that O20 had when the row was
     ///     written (a record only: a later merge into that O20's row moves it
-    ///     to another key), at each address where it closed one. Once the count is below 16 again, later O20
-    ///     of the MAC are evidence again; a binding an exclusion closed is
-    ///     never reopened. An excluded O20 keeps its evidence row and creates,
+    ///     to another key), at each address where it closed one. Once the
+    ///     count is below 16 again, later O20 of the MAC are evidence again;
+    ///     a binding an exclusion closed is never reopened. An excluded O20 keeps its evidence row and creates,
     ///     opens, extends or switches nothing, and changes no switch
     ///     candidate.
     ///   - *Device.* An O20 that is not excluded applies to the device
@@ -802,16 +802,19 @@ impl Store {
     ///     seen at or after the candidate was written clears it, even one
     ///     merged into an earlier evidence row, while one the candidate is
     ///     newer than, such as an unchanged re-send, leaves it; a candidate
-    ///     written more than 1 hour before an O20's time counts as absent. The device is touched whenever it is bound or
-    ///     its binding is extended.
+    ///     written more than 1 hour before an O20's time counts as absent.
+    ///     The device is touched whenever it is bound or its binding is
+    ///     extended.
     ///   - *Recorded decisions.* The first application of an O20 records in
     ///     its evidence row whether it was excluded (virtual MAC or
     ///     threshold), not bound because of the cap, and whether it switched
     ///     a binding. The same O20 applied again (re-sent, or from another
     ///     sensor of the site) keeps that record and acts by it, deciding
-    ///     nothing again and creating no device. The 16 addresses, 24 hours,
-    ///     200 devices per hour, two slots and 1 hour are fixed, not
-    ///     settings.
+    ///     nothing again and creating no device; if the merge makes its last
+    ///     seen time later and its MAC was counted, that later time goes to
+    ///     its counting row, without deciding anything from the count. The
+    ///     16 addresses, 24 hours, 200 devices per hour, two slots and 1 hour
+    ///     are fixed, not settings.
     /// - **Late evidence.** Binding evidence earlier in order than the latest
     ///   applied at its address recomputes that address's bindings from the
     ///   binding in effect at its time, replaying the stored evidence and
