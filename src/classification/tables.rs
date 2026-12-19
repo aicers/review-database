@@ -272,8 +272,6 @@ pub(super) struct PackRegexes {
     pub(super) mdns: Vec<Option<Regex>>,
     pub(super) ssh: Vec<Option<Regex>>,
     pub(super) ssdp: Vec<Option<Regex>>,
-    // Inferring the roles is the reader this waits for; the tests read it.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(super) role_dhcp_vendor_class: Vec<Option<Regex>>,
     pub(super) user_agent: Extractor<'static>,
 }

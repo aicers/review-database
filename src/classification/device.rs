@@ -48,7 +48,8 @@ use super::{
 ///
 /// The *raised TTL* is the smallest of 64, 128 and 255 that is not below the
 /// observed TTL. A regex matches anywhere in the text unless it is anchored,
-/// and an empty text matches no rule. The remaining kinds yield nothing yet.
+/// and an empty text matches no rule. `Service`, `DhcpServer` and `Role`
+/// participate as described below.
 ///
 /// # Choosing a value
 ///
@@ -70,6 +71,38 @@ use super::{
 /// chosen family and versions of rules that yielded the chosen name count,
 /// the others being left out before the steps above. Without a chosen family
 /// there is no name, and without a chosen name no version.
+///
+/// # Roles and type fallback
+///
+/// Each applied `roles.jsonl` rule yields its role only when every condition
+/// holds across the whole device. `all_services` requires every listed port
+/// and protocol, `any_service` at least one; only services without the removed
+/// flag count (TCP is 6, UDP is 17). `any_mdns_service` requires an exact whole
+/// advertised service name, without stripping `.local`. `dhcp_server` equals
+/// the device flag. `dhcp_vendor_class` matches any nonempty option 60, read
+/// as UTF-8 or lowercase hex. An empty condition list never holds. Conditions
+/// may be met by different rows, without a time window.
+///
+/// Roles appear once in vocabulary order, with origin `Pack`, their highest
+/// matching rule grade (never raised for multiple input kinds), and evidence
+/// from all matching rules. Equal evidence is kept once, at most 16 entries,
+/// ordered by rule grade descending, input kind, rule id, then observed value,
+/// cut at 1,024 bytes. Service evidence is `port/proto`, mDNS evidence the
+/// advertised name, DHCP server evidence `true` or `false`, and vendor class evidence the
+/// matching text. Operator-added roles replace these with origin
+/// `DeviceOperator`, no grade and no evidence; removed roles never appear.
+/// Without an applied pack only added roles appear.
+///
+/// Only a type with no operator value and no pack candidate is filled from
+/// roles. Domain controller, DNS server and DHCP server yield `Server`;
+/// printer yields `Printer`; `iot_candidate` and shared IP owner yield no type.
+/// Each yielding rule contributes a candidate capped at `Medium`; an added
+/// role contributes one at `Medium` without a rule id. Evidence has kind
+/// `Role` and the role name. One resulting type takes the highest grade and
+/// origin `Pack`, including for an added role. Both types cause conflict
+/// regardless of grade. The same order and limit of 16 apply, with absent
+/// rule ids first. Any existing pack candidate, including a low-grade one
+/// or a conflict, prevents fallback.
 ///
 /// # What an operator set
 ///
@@ -105,7 +138,7 @@ use super::{
 /// turn comes, or one of its inputs changes, a device keeps the
 /// classification of the earlier pack. A result of a pack that is no longer
 /// applied is never written after the apply that replaced the pack. With no
-/// pack applied a computation leaves every field no operator set empty.
+/// pack applied only operator values and types filled from added roles remain.
 ///
 /// # Version and change history
 ///
@@ -117,7 +150,11 @@ use super::{
 /// `{ value, grade, origin }` as JSON, the grade being `null` for a value an
 /// operator set, or `null` for no value, before and after. A change of only
 /// the evidence, the conflict candidates, the pack version or the computation
-/// time is stored without a version step.
+/// time is stored without a version step. Role value, grade or origin
+/// changes are recorded under `classification.roles` as arrays of
+/// `{ value, grade, origin }` in vocabulary order, or `null` for no roles,
+/// in the same version step and entry. Role evidence alone changes no version.
+/// Preview counts role value, grade and origin changes too.
 ///
 /// So applying a pack can raise the versions of devices: the recompute gives
 /// each device whose classification it changes one version step, and a write
@@ -134,7 +171,7 @@ pub struct DaiDeviceClassification {
     pub os_version: DaiInferredField<String>,
     /// The vendor.
     pub vendor: DaiInferredField<String>,
-    /// The roles of the device. No role is inferred yet, so it is empty.
+    /// The roles of the device, in vocabulary order.
     pub roles: Vec<DaiInferredRole>,
     /// The version of the pack the result was computed with; `None` if no
     /// pack was applied.
@@ -179,9 +216,7 @@ pub struct DaiOperatorClassification {
     pub os_version: Option<String>,
     /// The vendor.
     pub vendor: Option<String>,
-    /// The roles to add to those of the device. No role is inferred yet and
-    /// the two sets have no effect on the device's classification, whose
-    /// roles stay empty.
+    /// The roles to add, replacing pack evidence and grade for these roles.
     pub add_roles: BTreeSet<DaiDeviceRole>,
     /// The roles to remove from those of the device.
     pub remove_roles: BTreeSet<DaiDeviceRole>,
@@ -226,7 +261,8 @@ pub struct DaiInferredField<T> {
     pub evidence: Vec<DaiInferenceEvidence>,
     /// The candidates of the values that share the highest grade, if the
     /// field is in conflict; otherwise empty. A value whose candidates are
-    /// all past the limit is not listed.
+    /// all past the limit is not listed. For a type filled from roles,
+    /// candidates of both types are kept regardless of grade.
     pub conflict: Vec<DaiConflictCandidate<T>>,
 }
 
@@ -272,6 +308,8 @@ pub struct DaiClassificationSummary {
     pub os_version: DaiInferredSummary<String>,
     /// The vendor.
     pub vendor: DaiInferredSummary<String>,
+    /// The roles with grade and origin, in vocabulary order.
+    pub roles: Vec<DaiInferredValue<DaiDeviceRole>>,
 }
 
 /// One field of a [`DaiClassificationSummary`].
@@ -279,7 +317,8 @@ pub struct DaiClassificationSummary {
 pub struct DaiInferredSummary<T> {
     /// The value; `None` if the field is empty or in conflict.
     pub inferred: Option<DaiInferredValue<T>>,
-    /// Whether two or more values share the highest grade.
+    /// Whether the field has conflicting candidates, including different-grade
+    /// candidates for a type filled from roles.
     pub in_conflict: bool,
 }
 
@@ -305,6 +344,17 @@ impl<T> Default for DaiInferredSummary<T> {
 }
 
 impl DaiDeviceClassification {
+    pub(crate) fn role_values(&self) -> Vec<DaiInferredValue<DaiDeviceRole>> {
+        self.roles
+            .iter()
+            .map(|role| DaiInferredValue {
+                value: role.role,
+                grade: role.grade,
+                origin: role.origin,
+            })
+            .collect()
+    }
+
     /// Returns whether the value, grade and origin of every field are those
     /// of `other`.
     pub(crate) fn has_values_of(&self, other: &Self) -> bool {
@@ -313,6 +363,11 @@ impl DaiDeviceClassification {
             && self.os_name.inferred == other.os_name.inferred
             && self.os_version.inferred == other.os_version.inferred
             && self.vendor.inferred == other.vendor.inferred
+            && self
+                .roles
+                .iter()
+                .map(|r| (r.role, r.grade, r.origin))
+                .eq(other.roles.iter().map(|r| (r.role, r.grade, r.origin)))
     }
 }
 
@@ -362,7 +417,9 @@ impl<T> From<DaiInferredField<T>> for DaiInferredSummary<T> {
 
 impl From<DaiDeviceClassification> for DaiClassificationSummary {
     fn from(classification: DaiDeviceClassification) -> Self {
+        let roles = classification.role_values();
         Self {
+            roles,
             device_type: classification.device_type.into(),
             os_family: classification.os_family.into(),
             os_name: classification.os_name.into(),

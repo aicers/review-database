@@ -1347,7 +1347,14 @@ impl DeviceEdit {
         self.change_inferred("os_family", &before.os_family, &after.os_family)?;
         self.change_inferred("os_name", &before.os_name, &after.os_name)?;
         self.change_inferred("os_version", &before.os_version, &after.os_version)?;
-        self.change_inferred("vendor", &before.vendor, &after.vendor)
+        self.change_inferred("vendor", &before.vendor, &after.vendor)?;
+        let before = before.role_values();
+        let after = after.role_values();
+        self.change_value(
+            "classification.roles",
+            Some(&before).filter(|roles| !roles.is_empty()),
+            Some(&after).filter(|roles| !roles.is_empty()),
+        )
     }
 
     fn change_inferred<T: PartialEq + Serialize>(

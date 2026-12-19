@@ -28,8 +28,8 @@ use uuid::Uuid;
 use super::{
     Dai, DaiRead, KeyReader, Txn,
     device::{
-        DeviceRow, Identifier, IdentifierKind, SeenTimes, ServiceRow, decode_software_key,
-        device_key, device_prefix, identifier_key,
+        DeviceRow, Identifier, IdentifierKind, SeenTimes, ServiceRow, decode_service_key,
+        decode_software_key, device_key, device_prefix, identifier_key,
     },
     device_read::{side_from_number, source_from_number},
     observed::{AttributeRow, ObservedRow, fingerprint_prefix},
@@ -176,6 +176,7 @@ impl Dai<'_> {
         now: i64,
     ) -> Result<DaiDeviceClassification> {
         let mut inputs = matcher.inputs();
+        inputs.set_dhcp_server(row.was_dhcp_server);
         if matcher.has_rules() {
             for id in &row.identifiers {
                 if id.kind != IdentifierKind::Mac {
@@ -192,6 +193,13 @@ impl Dai<'_> {
             for (_, value) in Self::scan(&self.attributes, reader, &prefix)? {
                 let stored: AttributeRow = super::super::deserialize(&value)?;
                 inputs.add_body(&stored.observed.body);
+            }
+            for (key, value) in Self::scan(&self.services, reader, &prefix)? {
+                let stored: ServiceRow = super::super::deserialize(&value)?;
+                if !stored.removed {
+                    let (_, port, proto) = decode_service_key(&key)?;
+                    inputs.add_service(port, proto);
+                }
             }
             for (key, _) in Self::scan(&self.software, reader, &prefix)? {
                 let (_, side, source, text) = decode_software_key(&key)?;
