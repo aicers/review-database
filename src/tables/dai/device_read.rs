@@ -459,17 +459,36 @@ pub struct DaiSoftware {
 }
 
 /// A canonical software product inferred from the device's current strings.
+///
+/// Storage holds one row per device and canonical product, with each distinct
+/// version (including no version) occurring once. Equal product/version results
+/// from multiple software strings coalesce. Each stored product row records the
+/// pack version used for the device computation, matching that computation's
+/// classification pack version; this type does not expose it as a field.
+///
+/// Product rows do not store seen times. Version times are derived from source
+/// strings in the same snapshot as the rest of the device detail, so sightings
+/// that only widen times are reflected without rebuilding products. See
+/// [`Store::dai_device`](crate::Store::dai_device) for extraction and rebuild rules.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiSoftwareProduct {
     /// The canonical name yielded by the pack.
     pub name: String,
     /// The applied pack's display name, falling back to the canonical name.
     pub display: String,
-    /// Newest last seen first, then version text with absent text last.
+    /// Distinct versions, newest last seen first, then version text with absent
+    /// text last. An absent version is represented by `None` and occurs at most
+    /// once.
     pub versions: Vec<DaiSoftwareProductVersion>,
 }
 
 /// A product version and the combined seen times of its source strings.
+///
+/// Each stored version retains every distinct source identity
+/// `(side, source, text)` of the software string rows that yielded it; this type
+/// does not expose those identities as fields. Its earliest first and latest
+/// last seen times are derived from those source strings in the same snapshot
+/// as the rest of the device detail, rather than stored in the product row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiSoftwareProductVersion {
     /// Absent when the matching rule yielded no version.
@@ -544,6 +563,9 @@ pub struct DaiDeviceDetail {
     pub services: Vec<DaiService>,
     pub software: Vec<DaiSoftware>,
     /// Canonical products in name order; versions newest last sighting first.
+    ///
+    /// See [`DaiSoftwareProduct`] for the stored product contract and
+    /// [`Store::dai_device`](crate::Store::dai_device) for extraction rules.
     pub software_products: Vec<DaiSoftwareProduct>,
     /// DHCP fingerprints of every held MAC, newest last sighting first.
     pub dhcp_fingerprints: Vec<super::DaiDhcpFingerprint>,

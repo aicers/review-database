@@ -1794,12 +1794,25 @@ impl Store {
     /// UA version parts are joined up to the first missing or empty part;
     /// SSH versions use the rule's optional capture group. Missing versions
     /// are represented by `None`. No other software source yields products.
-    /// All current strings count, without an age window. Products are ordered
-    /// by canonical name, with the applied pack's display name or the canonical
-    /// name as fallback. Versions are ordered by last seen descending, then
-    /// text ascending with absent text last. Their earliest first and latest
-    /// last seen times come from source strings in this same snapshot, so
-    /// sightings that only widen times are reflected without recomputation.
+    /// All current strings count, without an age window.
+    ///
+    /// Storage holds one row per device and canonical product. Each distinct
+    /// version, including no version, occurs once; equal product/version
+    /// results from multiple software strings coalesce. Each version retains
+    /// every distinct source identity `(side, source, text)` of the software
+    /// string rows that yielded it. Each product row stores the pack version
+    /// used for the device computation, matching that computation's
+    /// classification pack version. Source identities and pack version are
+    /// stored information, not fields exposed by [`crate::DaiSoftwareProduct`]
+    /// or [`crate::DaiSoftwareProductVersion`].
+    ///
+    /// Products are ordered by canonical name, with the applied pack's display
+    /// name or the canonical name as fallback. Versions are ordered by last
+    /// seen descending, then text ascending with absent text last. Product rows
+    /// do not store seen times. Each version's earliest first and latest last
+    /// seen times come from source strings in the same snapshot as the rest of
+    /// the detail. Sightings that only widen times are reflected without
+    /// rebuilding products.
     ///
     /// Products rebuild transactionally with device classification, including
     /// retention, merges and pack recomputation. Splits retain the original
