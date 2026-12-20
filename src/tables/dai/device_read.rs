@@ -743,7 +743,7 @@ impl Dai<'_> {
 
     /// Returns every binding of `device` as `snapshot` holds it, ordered by
     /// site, IP and start.
-    fn device_bindings_in(
+    pub(super) fn device_bindings_in(
         &self,
         snapshot: &Snapshot<'_>,
         customer: u32,

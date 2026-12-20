@@ -31,7 +31,10 @@ impl Fixture {
                     ip: ip(address),
                     when,
                 }],
-                true,
+                crate::DaiResolveOptions {
+                    with_explanation: true,
+                    ..Default::default()
+                },
                 now,
             )
             .unwrap()
@@ -706,7 +709,10 @@ fn resolve_only_enriches_ip_and_gap_explanations() {
                 ip: ip("10.0.0.1"),
                 when: DaiResolveWhen::At(NOW),
             }],
-            false,
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
             NOW,
         )
         .unwrap()
@@ -1128,12 +1134,30 @@ fn active_answer_reads_propagate_corrupt_stored_rows() {
     };
     assert!(
         f.store
-            .dai_resolve(CUSTOMER, std::slice::from_ref(&item), true, NOW)
+            .dai_resolve(
+                CUSTOMER,
+                std::slice::from_ref(&item),
+                crate::DaiResolveOptions {
+                    with_explanation: true,
+                    ..Default::default()
+                },
+                NOW
+            )
             .is_err()
     );
     // Resolution without an explanation does not need the damaged answer.
     assert_eq!(
-        f.store.dai_resolve(CUSTOMER, &[item], false, NOW).unwrap()[0]
+        f.store
+            .dai_resolve(
+                CUSTOMER,
+                &[item],
+                crate::DaiResolveOptions {
+                    with_explanation: false,
+                    ..Default::default()
+                },
+                NOW
+            )
+            .unwrap()[0]
             .as_ref()
             .unwrap()
             .kind,

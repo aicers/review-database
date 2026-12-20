@@ -159,8 +159,8 @@ use crate::{
     DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
     DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest,
     DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
-    DaiResolveItem, DaiResolveItemError, DaiSearchResult, DaiSettings, DaiSettingsUpdate,
-    DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome, DaiVerdict, Store,
+    DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult, DaiSettings,
+    DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -1907,8 +1907,8 @@ impl Store {
     /// cause of an evidence gap. IP and evidence gap explanations also
     /// carry active query values valid at `t` (a window's `to`), in kind
     /// order. These values are display-only and do not affect the subject
-    /// or evidence sources. No observation body, user name, account name or
-    /// realm is part of an answer.
+    /// or evidence sources. No observation body is part of an answer. Account names appear only
+    /// in the account list, only with `with_accounts`.
     ///
     /// Certainty is always computed. A device has high certainty only with
     /// continuous DHCP, `DHCPv6` or RADIUS bindings, before every lease expiry,
@@ -1926,6 +1926,39 @@ impl Store {
     /// deciding bindings, fixed-IP contribution or certainty. The existing gap
     /// rule still applies, and explanations retain active answers and gap causes.
     /// After undeclaration, resolution follows bindings again.
+    ///
+    /// `options` applies to every item. `with_explanation` includes the
+    /// explanation above. With `with_accounts`, `accounts` is present and
+    /// contains at most 16 current accounts, with canonical names, kinds,
+    /// privilege flags and distinct sources in enum order. Without it the
+    /// field is absent and no account data is read. Accounts come from RADIUS
+    /// bindings at the address, RADIUS sessions of the answered device, and
+    /// accepted Kerberos or successful NTLM account evidence at the address.
+    /// RADIUS rows must overlap the time or closed window, using their
+    /// exclusive effective end. Their evidence time is that end clipped to
+    /// the item's end. The index is read backwards inclusively from `t` to
+    /// `t - 10 hours`, or `to` to `from - 10 hours`, stopping at 16 distinct
+    /// listable accounts after aliases. Device answers accept index rows only
+    /// inside that device's bindings; fixed IPs do not count as bindings.
+    /// IP subjects accept only times with no device binding. Every binding at
+    /// the address participates in this check. Declared shared addresses use
+    /// account bindings alone. Missing accounts are skipped, aliases are
+    /// followed, and sources are combined. Accounts sort by latest evidence
+    /// time descending, then current id ascending, before the 16-account cut.
+    /// Repeated address/time ranges read the index once per call.
+    ///
+    /// With `with_past_ips`, `past_ips` is present and lists at most 64 other
+    /// bindings of the answered device, across all sites, overlapping
+    /// `[t - 14 days, t)` or `[from - 14 days, from)`. Each entry is clipped
+    /// using the binding's effective end, including inactivity for open rows.
+    /// The asked (site, IP) and addresses declared shared at `now` are omitted.
+    /// Entries sort by end and start descending, then site and IP ascending.
+    /// Without the flag the field is absent and no history is read.
+    /// Ambiguous answers have empty requested lists; IP subjects have empty
+    /// past IP lists and no device account sessions. Evidence gap answers use
+    /// their underlying subject's rules. Neither flag changes other fields.
+    /// `multi_site` always reports the customer's multi-site determination used
+    /// by the IP subject id, regardless of options.
     ///
     /// # Errors
     ///
@@ -1946,11 +1979,10 @@ impl Store {
         &self,
         customer_id: u32,
         items: &[DaiResolveItem],
-        with_explanation: bool,
+        options: DaiResolveOptions,
         now: i64,
     ) -> Result<Vec<Result<DaiResolveAnswer, DaiResolveItemError>>> {
-        self.dai()
-            .resolve(customer_id, items, with_explanation, now)
+        self.dai().resolve(customer_id, items, options, now)
     }
 
     /// Returns the page `page` selects of the customer's devices that match

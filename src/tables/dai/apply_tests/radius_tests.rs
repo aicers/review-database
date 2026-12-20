@@ -1881,7 +1881,15 @@ fn radius_certainty_is_high_only_before_its_estimated_tail() {
         for (now, expected) in [(m(2), DaiCertainty::High), (expiry + 1, DaiCertainty::Low)] {
             let result = f
                 .store
-                .dai_resolve(CUSTOMER, std::slice::from_ref(&item), false, now)
+                .dai_resolve(
+                    CUSTOMER,
+                    std::slice::from_ref(&item),
+                    crate::DaiResolveOptions {
+                        with_explanation: false,
+                        ..Default::default()
+                    },
+                    now,
+                )
                 .unwrap()
                 .remove(0)
                 .unwrap();

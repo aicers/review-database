@@ -49,7 +49,15 @@ fn window(site: Option<&str>, addr: &str, from: i64, to: i64) -> DaiResolveItem 
 /// answer.
 fn answer(f: &Fixture, item: DaiResolveItem) -> DaiResolveAnswer {
     f.store
-        .dai_resolve(CUSTOMER, &[item], true, NOW)
+        .dai_resolve(
+            CUSTOMER,
+            &[item],
+            crate::DaiResolveOptions {
+                with_explanation: true,
+                ..Default::default()
+            },
+            NOW,
+        )
         .unwrap()
         .remove(0)
         .expect("the item is answered")
@@ -451,7 +459,19 @@ fn verdicts_activities_and_conflicts_change_no_answer() {
         at(None, "10.0.0.1", m(5)),
         window(None, "10.0.0.1", m(1), m(20)),
     ];
-    let resolve = || f.store.dai_resolve(CUSTOMER, &items, true, NOW).unwrap();
+    let resolve = || {
+        f.store
+            .dai_resolve(
+                CUSTOMER,
+                &items,
+                crate::DaiResolveOptions {
+                    with_explanation: true,
+                    ..Default::default()
+                },
+                NOW,
+            )
+            .unwrap()
+    };
     let before = resolve();
 
     // Not seen, by retention 100 days later.
@@ -483,6 +503,7 @@ fn verdicts_activities_and_conflicts_change_no_answer() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn each_item_fails_alone_and_too_many_items_refuse_the_call() {
     let f = setup();
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
@@ -491,7 +512,15 @@ fn each_item_fails_alone_and_too_many_items_refuse_the_call() {
     let too_many = vec![at(None, "10.0.0.1", m(5)); DAI_RESOLVE_MAX_ITEMS + 1];
     let error = f
         .store
-        .dai_resolve(CUSTOMER, &too_many, false, NOW)
+        .dai_resolve(
+            CUSTOMER,
+            &too_many,
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
+            NOW,
+        )
         .unwrap_err();
     assert_eq!(
         error.downcast_ref::<DaiResolveError>(),
@@ -501,7 +530,15 @@ fn each_item_fails_alone_and_too_many_items_refuse_the_call() {
     );
     let most = f
         .store
-        .dai_resolve(CUSTOMER, &too_many[1..], false, NOW)
+        .dai_resolve(
+            CUSTOMER,
+            &too_many[1..],
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
+            NOW,
+        )
         .unwrap();
     assert_eq!(most.len(), DAI_RESOLVE_MAX_ITEMS);
     assert!(
@@ -519,7 +556,10 @@ fn each_item_fails_alone_and_too_many_items_refuse_the_call() {
                 at(None, "10.0.0.1", m(5)),
                 at(Some(&default), "10.0.0.1", m(5)),
             ],
-            false,
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
             NOW,
         )
         .unwrap();
@@ -555,7 +595,10 @@ fn each_item_fails_alone_and_too_many_items_refuse_the_call() {
                 at(Some(&default), "10.0.0.1", m(5)),
                 at(Some(&east), "10.0.0.1", m(5)),
             ],
-            false,
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
             NOW,
         )
         .unwrap();
@@ -566,7 +609,15 @@ fn each_item_fails_alone_and_too_many_items_refuse_the_call() {
     // A customer with no site at all.
     let answers = f
         .store
-        .dai_resolve(OTHER, &[at(None, "10.0.0.1", m(5))], false, NOW)
+        .dai_resolve(
+            OTHER,
+            &[at(None, "10.0.0.1", m(5))],
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
+            NOW,
+        )
         .unwrap();
     assert_eq!(answers[0], Err(DaiResolveItemError::NoSite));
 }
@@ -654,7 +705,15 @@ fn the_compared_time_is_the_earliest_of_the_sensors_values() {
     // A query without explanation sees the gap too.
     let plain = f
         .store
-        .dai_resolve(CUSTOMER, &[at(None, "10.0.0.1", m(11))], false, NOW)
+        .dai_resolve(
+            CUSTOMER,
+            &[at(None, "10.0.0.1", m(11))],
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
+            NOW,
+        )
         .unwrap()
         .remove(0)
         .unwrap();
@@ -2065,7 +2124,10 @@ fn sensor_sites_choose_from_history_over_a_closed_window() {
                 with_sensors(at(Some(&east), "10.0.0.1", m(2)), &[A]),
                 with_sensors(window(None, "10.0.0.1", m(6), m(2)), &[A]),
             ],
-            false,
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
             NOW,
         )
         .unwrap();
@@ -2124,7 +2186,17 @@ fn sensors_without_history_use_the_default_or_fail_without_one() {
             &[D],
         );
         assert_eq!(
-            f.store.dai_resolve(OTHER, &[item], false, NOW).unwrap(),
+            f.store
+                .dai_resolve(
+                    OTHER,
+                    &[item],
+                    crate::DaiResolveOptions {
+                        with_explanation: false,
+                        ..Default::default()
+                    },
+                    NOW
+                )
+                .unwrap(),
             [Err(DaiResolveItemError::NoSite)]
         );
     }
@@ -2396,7 +2468,18 @@ fn a_later_sensor_assignment_cannot_fill_a_missing_site_at_the_window_start() {
         with_sensors(at(None, "10.0.0.1", m(2)), &["unknown.example", D]),
         with_sensors(at(None, "10.0.0.1", m(2)), &[D]),
     ];
-    let answers = f.store.dai_resolve(OTHER, &items, false, NOW).unwrap();
+    let answers = f
+        .store
+        .dai_resolve(
+            OTHER,
+            &items,
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
     for answer in answers.iter().take(4) {
         assert_eq!(*answer, Err(DaiResolveItemError::NoSite));
     }
@@ -2739,7 +2822,10 @@ fn lease_certainty_and_expiry_are_always_computed() {
             .dai_resolve(
                 CUSTOMER,
                 &[at(Some(&site), "10.0.0.9", t(10))],
-                false,
+                crate::DaiResolveOptions {
+                    with_explanation: false,
+                    ..Default::default()
+                },
                 t(20)
             )
             .unwrap()
@@ -2765,7 +2851,10 @@ fn lease_certainty_and_expiry_are_always_computed() {
             .dai_resolve(
                 CUSTOMER,
                 &[window(Some(&site), "10.0.0.9", from, to)],
-                true,
+                crate::DaiResolveOptions {
+                    with_explanation: true,
+                    ..Default::default()
+                },
                 t(301),
             )
             .unwrap()
@@ -2813,7 +2902,15 @@ fn verified_o4_extension_resolves_after_original_inactivity_and_lease_expiry() {
         // Resolve before the extended inactivity end to exclude an estimated tail.
         let result = f
             .store
-            .dai_resolve(CUSTOMER, &[item], true, t(700))
+            .dai_resolve(
+                CUSTOMER,
+                &[item],
+                crate::DaiResolveOptions {
+                    with_explanation: true,
+                    ..Default::default()
+                },
+                t(700),
+            )
             .unwrap()
             .remove(0)
             .unwrap();
@@ -2834,7 +2931,15 @@ fn certainty_reads_actual_evidence_conflicts_and_fixed_ips() {
         for item in [at(None, addr, t(5)), window(None, addr, t(2), t(10))] {
             let result = f
                 .store
-                .dai_resolve(CUSTOMER, &[item], false, t(20))
+                .dai_resolve(
+                    CUSTOMER,
+                    &[item],
+                    crate::DaiResolveOptions {
+                        with_explanation: false,
+                        ..Default::default()
+                    },
+                    t(20),
+                )
                 .unwrap()
                 .remove(0)
                 .unwrap();
@@ -2861,7 +2966,15 @@ fn certainty_reads_actual_evidence_conflicts_and_fixed_ips() {
     ] {
         let result = f
             .store
-            .dai_resolve(CUSTOMER, &[item], false, t(40))
+            .dai_resolve(
+                CUSTOMER,
+                &[item],
+                crate::DaiResolveOptions {
+                    with_explanation: false,
+                    ..Default::default()
+                },
+                t(40),
+            )
             .unwrap()
             .remove(0)
             .unwrap();
@@ -2878,3 +2991,5 @@ fn certainty_reads_actual_evidence_conflicts_and_fixed_ips() {
         Some(DaiCertainty::Low)
     );
 }
+
+mod enrichment_tests;

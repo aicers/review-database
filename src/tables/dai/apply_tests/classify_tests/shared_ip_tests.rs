@@ -281,7 +281,10 @@ fn resolve_evidence_gap_retains_named_owner_and_ip_subject() {
                 ip: ip(ADDR),
                 when: DaiResolveWhen::At(NOON + 2 * NS),
             }],
-            true,
+            crate::DaiResolveOptions {
+                with_explanation: true,
+                ..Default::default()
+            },
             NOW,
         )
         .unwrap()
@@ -509,7 +512,10 @@ fn resolve_exposes_only_the_owner_metadata_and_undeclaration_removes_the_role() 
                 ip: ip(ADDR),
                 when: DaiResolveWhen::At(NOON),
             }],
-            false,
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
             NOW,
         )
         .unwrap()
@@ -539,7 +545,10 @@ fn resolve_exposes_only_the_owner_metadata_and_undeclaration_removes_the_role() 
                 ip: ip(ADDR),
                 when: DaiResolveWhen::At(NOON),
             }],
-            false,
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
             NOW + NS,
         )
         .unwrap()
@@ -774,7 +783,10 @@ fn merge_racing_a_second_owned_address_transfers_both_stored_owners() {
                     ip: entry.ip,
                     when: DaiResolveWhen::At(NOON),
                 }],
-                false,
+                crate::DaiResolveOptions {
+                    with_explanation: false,
+                    ..Default::default()
+                },
                 NOW + 2 * NS,
             )
             .unwrap()
@@ -957,7 +969,10 @@ fn owner_changes_update_both_devices_and_resolve_name_and_clear_missing_owners()
                 ip: ip(ADDR),
                 when: DaiResolveWhen::At(NOON),
             }],
-            false,
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
             NOW + NS,
         )
         .unwrap()
@@ -1013,7 +1028,10 @@ fn owner_changes_update_both_devices_and_resolve_name_and_clear_missing_owners()
                 ip: ip(ADDR),
                 when: DaiResolveWhen::At(NOON),
             }],
-            false,
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
             NOW + NS,
         )
         .unwrap()

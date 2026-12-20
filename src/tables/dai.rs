@@ -230,9 +230,10 @@ pub(super) use self::range::{evidence_from_number, evidence_number};
 pub use self::recompute::DaiRecomputeState;
 pub(crate) use self::recompute::{RECOMPUTE_KEY, RecomputeRow};
 pub use self::resolve::{
-    DAI_EXPLANATION_EVIDENCE_ROWS, DAI_RESOLVE_MAX_ITEMS, DaiCertainty, DaiDecidingBinding,
-    DaiEvidenceRef, DaiEvidenceSource, DaiExplanation, DaiGapCause, DaiResolveAnswer,
-    DaiResolveError, DaiResolveItem, DaiResolveItemError, DaiResolveWhen, DaiSubjectKind,
+    DAI_EXPLANATION_EVIDENCE_ROWS, DAI_RESOLVE_MAX_ITEMS, DaiAccountEvidenceSource, DaiCertainty,
+    DaiDecidingBinding, DaiEvidenceRef, DaiEvidenceSource, DaiExplanation, DaiGapCause, DaiPastIp,
+    DaiResolveAnswer, DaiResolveError, DaiResolveItem, DaiResolveItemError, DaiResolveOptions,
+    DaiResolveWhen, DaiResolvedAccount, DaiSubjectKind,
 };
 pub use self::shared_candidate::{
     DaiSharedIpCandidate, DaiSharedIpCandidateError, DaiSharedIpCandidateState,

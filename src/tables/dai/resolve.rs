@@ -2,6 +2,7 @@
 //! window, with the evidence gap and its explanation.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
 };
@@ -23,6 +24,11 @@ use super::{
     },
 };
 use crate::classification::DaiClassificationSummary;
+
+mod enrichment;
+
+#[cfg(test)]
+pub(super) use enrichment::set_index_read_hook;
 
 /// The most items one [`Store::dai_resolve`](crate::Store::dai_resolve)
 /// call takes.
@@ -179,9 +185,56 @@ pub enum DaiCertainty {
     Low,
 }
 
+/// Request-wide optional resolve details.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DaiResolveOptions {
+    /// Includes the deciding evidence explanation.
+    pub with_explanation: bool,
+    /// Includes up to 16 current accounts and their sources.
+    pub with_accounts: bool,
+    /// Includes up to 64 other device bindings in the preceding 14 days.
+    pub with_past_ips: bool,
+}
+
+/// A source of account evidence, in display order.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum DaiAccountEvidenceSource {
+    /// A RADIUS account binding or device session.
+    RadiusSession,
+    /// An accepted Kerberos logon.
+    Kerberos,
+    /// A successful NTLM logon.
+    Ntlm,
+}
+
+/// A current account seen for the resolved subject.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiResolvedAccount {
+    pub account: Uuid,
+    pub name: String,
+    pub kind: super::account_read::DaiAccountKind,
+    pub privileged: bool,
+    pub evidence_sources: Vec<DaiAccountEvidenceSource>,
+}
+
+/// A device binding clipped to the past IP range.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiPastIp {
+    pub site: String,
+    pub ip: IpAddr,
+    pub start: i64,
+    pub end: i64,
+}
+
 /// The answer to one resolve item.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiResolveAnswer {
+    /// Current accounts; present exactly when requested.
+    pub accounts: Option<Vec<DaiResolvedAccount>>,
+    /// Other past device addresses; present exactly when requested.
+    pub past_ips: Option<Vec<DaiPastIp>>,
+    /// Whether the customer uses multiple sites.
+    pub multi_site: bool,
     /// The device certainty; absent for IP and ambiguous subjects.
     pub certainty: Option<DaiCertainty>,
     pub kind: DaiSubjectKind,
@@ -221,7 +274,8 @@ struct ResolveContext<'a> {
     collections: BTreeMap<String, SensorCollection>,
     /// The catch-up gaps of the customer's sensors' pairs of the gap kinds.
     gaps: Vec<Gap>,
-    with_explanation: bool,
+    options: DaiResolveOptions,
+    accounts: RefCell<enrichment::AccountCache>,
     now: i64,
 }
 
@@ -232,7 +286,7 @@ impl Dai<'_> {
         &self,
         customer: u32,
         items: &[DaiResolveItem],
-        with_explanation: bool,
+        options: DaiResolveOptions,
         now: i64,
     ) -> Result<Vec<Result<DaiResolveAnswer, DaiResolveItemError>>> {
         if items.len() > DAI_RESOLVE_MAX_ITEMS {
@@ -255,7 +309,8 @@ impl Dai<'_> {
             view,
             collections,
             gaps,
-            with_explanation,
+            options,
+            accounts: RefCell::default(),
             now,
         };
         items
@@ -423,12 +478,32 @@ impl Dai<'_> {
             _ => ip_subject(view, &site, item.ip),
         };
 
+        let device = (kind == DaiSubjectKind::Device)
+            .then(|| devices.first().copied())
+            .flatten();
+        let accounts = if context.options.with_accounts {
+            Some(if kind == DaiSubjectKind::Ambiguous {
+                Vec::new()
+            } else {
+                self.resolve_accounts(context, &site, item.ip, (from, to), device, shared)?
+            })
+        } else {
+            None
+        };
+        let past_ips = if context.options.with_past_ips {
+            Some(match device {
+                Some(device) => self.resolve_past_ips(context, &site, item.ip, from, device)?,
+                None => Vec::new(),
+            })
+        } else {
+            None
+        };
         let gap_causes = gap_causes(context, &site, from, to);
         if !gap_causes.is_empty() {
             kind = DaiSubjectKind::EvidenceGap;
         }
 
-        let explanation = if context.with_explanation {
+        let explanation = if context.options.with_explanation {
             // A time lists the evidence up to it, a window the evidence in
             // it.
             let since = match when {
@@ -485,6 +560,9 @@ impl Dai<'_> {
             &[],
         );
         Ok(Ok(DaiResolveAnswer {
+            accounts,
+            past_ips,
+            multi_site: view.multi_site,
             certainty,
             kind,
             subject,

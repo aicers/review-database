@@ -1376,7 +1376,17 @@ fn active_answers_leave_devices_names_and_resolution_unchanged() {
     });
     let read = || {
         (
-            f.store.dai_resolve(CUSTOMER, &items, true, NOW).unwrap(),
+            f.store
+                .dai_resolve(
+                    CUSTOMER,
+                    &items,
+                    crate::DaiResolveOptions {
+                        with_explanation: true,
+                        ..Default::default()
+                    },
+                    NOW,
+                )
+                .unwrap(),
             f.store
                 .dai_ip_only_devices(
                     CUSTOMER,
