@@ -397,7 +397,10 @@ fn a_recomputation_keeps_a_binding_an_exclusion_closed() {
                 ip: ip(&a),
                 when: DaiResolveWhen::At(crossing + MINUTE),
             }],
-            true,
+            crate::DaiResolveOptions {
+                with_explanation: true,
+                ..Default::default()
+            },
             m(10),
         )
         .unwrap()

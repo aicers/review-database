@@ -1059,7 +1059,10 @@ fn the_reads_return_values_conflicts_and_devices_never_computed() {
                 ip: ip(addr),
                 when: DaiResolveWhen::At(m(2)),
             }),
-            false,
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
             NOW,
         )
         .unwrap();
@@ -1232,7 +1235,10 @@ fn service_roles_are_read_filtered_and_removed_in_one_history_step() {
                 ip: ip(ADDR),
                 when: DaiResolveWhen::At(m(1)),
             }],
-            false,
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
             NOW,
         )
         .unwrap()
@@ -1478,7 +1484,10 @@ fn mdns_role_changes_are_recorded_and_reads_preserve_all_role_metadata() {
                 ip: ip(ADDR),
                 when: DaiResolveWhen::At(m(3)),
             }],
-            false,
+            crate::DaiResolveOptions {
+                with_explanation: false,
+                ..Default::default()
+            },
             NOW,
         )
         .unwrap()
