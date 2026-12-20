@@ -1188,6 +1188,145 @@ fn assert_field<T: std::fmt::Debug + PartialEq>(
     }
 }
 
+/// Returns a device with conflicting pack type and vendor candidates and an
+/// unlabelled DHCP fingerprint.
+fn type_vendor_conflicts() -> (Fixture, Uuid, String) {
+    let f = classified();
+    apply_pack(&f.store, "20261218.2", |pack| {
+        pack.oui.clear();
+        for (id, device_type, vendor) in [
+            ("printer", "printer", "Acme"),
+            ("server", "server", "Globex"),
+        ] {
+            pack.ssdp.push(crate::PackPatternRule {
+                id: format!("ssdp-{id}"),
+                pattern: "conflicting device".into(),
+                result: serde_json::from_value(serde_json::json!({
+                    "device_type": device_type, "vendor": vendor,
+                }))
+                .unwrap(),
+                grade: DaiConfidence::High,
+            });
+        }
+    });
+    observe(&f.store, &ack(m(0), acme(1)), m(0), 1);
+    observe(&f.store, &unknown(acme(1)), m(1), 2);
+    observe(
+        &f.store,
+        &super::override_tests::ssdp_at(ADDR, "conflicting device"),
+        m(2),
+        3,
+    );
+    let device = f.holder(acme(1));
+    let result = f.stored(device).unwrap();
+    assert!(result.device_type.inferred.is_none());
+    assert!(result.device_type.in_conflict());
+    assert_eq!(
+        result
+            .device_type
+            .conflict
+            .iter()
+            .map(|c| c.value)
+            .collect::<Vec<_>>(),
+        [DaiDeviceType::Printer, DaiDeviceType::Server],
+    );
+    assert!(result.vendor.inferred.is_none());
+    assert!(result.vendor.in_conflict());
+    assert_eq!(
+        result
+            .vendor
+            .conflict
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect::<Vec<_>>(),
+        ["Acme", "Globex"],
+    );
+    let hash = listed(&f).first().unwrap().fingerprint_hash.clone();
+    (f, device, hash)
+}
+
+#[test]
+fn type_label_resolves_pack_conflict_and_yields_to_device_override() {
+    let (f, device, hash) = type_vendor_conflicts();
+    f.store
+        .set_dai_fingerprint_label(
+            CUSTOMER,
+            Kind::Dhcp,
+            &hash,
+            &Fields {
+                device_type: Some(DaiDeviceType::Media),
+                ..Default::default()
+            },
+            "",
+        )
+        .unwrap();
+    let labelled = f.stored(device).unwrap();
+    assert_field(
+        &labelled.device_type,
+        &DaiDeviceType::Media,
+        DaiInferenceOrigin::FingerprintOperator,
+        None,
+    );
+    assert!(labelled.vendor.in_conflict());
+    f.set(
+        device,
+        &crate::DaiOperatorClassification {
+            device_type: Some(DaiDeviceType::Network),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let overridden = f.stored(device).unwrap();
+    assert_field(
+        &overridden.device_type,
+        &DaiDeviceType::Network,
+        DaiInferenceOrigin::DeviceOperator,
+        None,
+    );
+    assert_eq!(overridden.vendor, labelled.vendor);
+}
+
+#[test]
+fn vendor_label_resolves_pack_conflict_and_yields_to_device_override() {
+    let (f, device, hash) = type_vendor_conflicts();
+    f.store
+        .set_dai_fingerprint_label(
+            CUSTOMER,
+            Kind::Dhcp,
+            &hash,
+            &Fields {
+                vendor: Some("Globex".into()),
+                ..Default::default()
+            },
+            "",
+        )
+        .unwrap();
+    let labelled = f.stored(device).unwrap();
+    assert_field(
+        &labelled.vendor,
+        &"Globex".to_string(),
+        DaiInferenceOrigin::FingerprintOperator,
+        None,
+    );
+    assert!(labelled.device_type.in_conflict());
+    f.set(
+        device,
+        &crate::DaiOperatorClassification {
+            vendor: Some("Acme".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let overridden = f.stored(device).unwrap();
+    assert_field(
+        &overridden.vendor,
+        &"Acme".to_string(),
+        DaiInferenceOrigin::DeviceOperator,
+        None,
+    );
+    assert_eq!(overridden.device_type, labelled.device_type);
+}
+
 #[test]
 fn family_override_ignores_label_name_with_only_debian_candidates() {
     use super::override_tests::{linux_names, ssdp_at};
