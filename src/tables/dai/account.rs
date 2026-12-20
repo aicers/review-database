@@ -571,15 +571,29 @@ impl Dai<'_> {
         Self::put_row(txn, &self.accounts, &key, &row)
     }
 
-    /// Writes, within `txn`, the row of the account `account` as it is, if
-    /// there is one, so a merge of the account that read it conflicts with
-    /// the transaction.
+    /// Writes the account row, failing if the referenced account is absent.
     pub(super) fn touch_account(&self, txn: &Txn<'_>, customer: u32, account: Uuid) -> Result<()> {
-        let key = account_key(customer, account);
-        if let Some(row) = Self::get_row::<AccountRow>(txn, &self.accounts, &key)? {
-            Self::put_row(txn, &self.accounts, &key, &row)?;
-        }
+        anyhow::ensure!(
+            self.touch_existing_account(txn, customer, account)?,
+            "a DAI account reference of customer {customer} has no account"
+        );
         Ok(())
+    }
+
+    /// Writes an existing account row to conflict with retention and merges.
+    /// Returns false when retention has already removed the account.
+    pub(super) fn touch_existing_account(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        account: Uuid,
+    ) -> Result<bool> {
+        let key = account_key(customer, account);
+        let Some(row) = Self::get_row::<AccountRow>(txn, &self.accounts, &key)? else {
+            return Ok(false);
+        };
+        Self::put_row(txn, &self.accounts, &key, &row)?;
+        Ok(true)
     }
 
     /// Adds, within `txn`, one logon of `outcome` seen from `first` to

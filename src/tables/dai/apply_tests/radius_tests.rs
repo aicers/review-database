@@ -421,6 +421,7 @@ fn later_ack_replaces_radius_and_stop_leaves_ack_open() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // Keep the cap, next-day creation and both replays in one timeline.
 fn account_cap_is_shared_by_day_and_a_refused_record_stays_without_an_account() {
     let f = setup();
     let now = NOON + 8 * super::super::cursor::DAY;
@@ -485,12 +486,68 @@ fn account_cap_is_shared_by_day_and_a_refused_record_stays_without_an_account() 
         .into_iter()
         .map(|(_, v)| super::super::super::deserialize(&v).unwrap())
         .collect();
+    let still_refused = sessions
+        .iter()
+        .filter(|s| s.records.iter().all(|r| r.account.is_none()))
+        .count();
+    assert_eq!(still_refused, 1);
     let created_later = sessions.iter().find(|s| s.records.len() == 2).unwrap();
     assert_eq!(created_later.records[0].account, None);
     assert!(created_later.records[1].account.is_some());
     let site = f.store.ensure_default_site(CUSTOMER).unwrap();
     let key = binding_key(CUSTOMER, &site, ip(Y), m(205));
     assert!(f.rows(ACCOUNT_CF).iter().any(|(k, _)| k.as_ref() == key));
+    let before = f.rows(ACCOUNT_CF);
+    // A late confirming record forces session derivation after address replay.
+    if let DaiObservationBody::RadiusSession { time, .. } = &mut interim {
+        *time = m(207);
+    }
+    f.enqueue(A, &interim, m(210), m(210));
+    f.store
+        .apply_dai_slot(
+            A,
+            slot_floor(m(210)).unwrap(),
+            DAI_APPLY_DEFAULT_MAX_COUNT,
+            now + super::super::cursor::DAY,
+        )
+        .unwrap();
+    assert_eq!(f.count("dai accounts"), 201);
+    let session: RadiusSession = f
+        .rows(SESSION_CF)
+        .iter()
+        .find_map(|(_, v)| {
+            let row: RadiusSession = super::super::super::deserialize(v).unwrap();
+            (row.records.len() == 3).then_some(row)
+        })
+        .unwrap();
+    assert_eq!(session.records[0].account, None);
+    assert_eq!(session.records[1].account, session.records[2].account);
+    assert!(session.records[1].account.is_some());
+    assert_eq!(
+        f.rows(ACCOUNT_CF)
+            .iter()
+            .map(|(k, _)| k)
+            .collect::<Vec<_>>(),
+        before.iter().map(|(k, _)| k).collect::<Vec<_>>()
+    );
+    let rows = f.rows(ACCOUNT_CF);
+    let (_, value) = rows.iter().find(|(k, _)| k.as_ref() == key).unwrap();
+    let row: RadiusAccountRow = super::super::super::deserialize(value).unwrap();
+    assert_eq!(row.account, session.records[1].account.unwrap());
+    assert_eq!(row.end, None);
+    assert!(!row.end_estimated);
+    assert_eq!(row.last, m(207));
+    assert_eq!(f.count("dai devices"), 0);
+    assert_eq!(
+        f.store
+            .dai_collection_status(CUSTOMER, now + super::super::cursor::DAY)
+            .unwrap()
+            .account_cap_exceeded
+            .iter()
+            .map(|row| row.count)
+            .sum::<u64>(),
+        2
+    );
 }
 
 #[test]
@@ -1072,6 +1129,53 @@ fn closing_one_session_preserves_a_colliding_open_device_account() {
 }
 
 #[test]
+fn touching_a_missing_account_fails_without_recreating_it() {
+    let f = setup();
+    let dai = f.dai();
+    let account = uuid::Uuid::nil();
+    dai.write(|txn| {
+        assert!(!dai.touch_existing_account(txn, CUSTOMER, account)?);
+        assert!(dai.touch_account(txn, CUSTOMER, account).is_err());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(f.count("dai accounts"), 0);
+}
+
+#[test]
+fn radius_replay_retries_when_its_account_is_concurrently_rewritten() {
+    let f = setup();
+    apply(&f, 0, DaiAcctStatus::Start, Some(Y));
+    let accounts = f.rows("dai accounts");
+    let (account_key, account_value) = accounts.first().unwrap();
+    let decisions = f.rows(SESSION_CF);
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    let dai = f.dai();
+    let attempts = std::cell::Cell::new(0);
+    dai.write(|txn| {
+        attempts.set(attempts.get() + 1);
+        let lock = dai.lock_ip_state(txn, CUSTOMER, &site, ip(Y))?;
+        let stored = dai.bindings_in(txn, CUSTOMER, &site, ip(Y))?;
+        let mut current = super::super::binding::Bindings(stored.clone());
+        dai.replay_bindings(txn, CUSTOMER, (&site, ip(Y)), &mut current, m(-10), NOON)?;
+        dai.write_bindings(txn, CUSTOMER, &site, ip(Y), &stored, &current.0)?;
+        dai.write_ip_state(txn, &lock)?;
+        if attempts.get() == 1 {
+            // Retention and account merges write this same account key.
+            dai.db.put_cf(dai.accounts.cf, account_key, account_value)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(f.rows("dai accounts"), accounts);
+    assert_eq!(f.rows(SESSION_CF), decisions);
+    for cf in [ACCOUNT_CF, DEVICE_CF] {
+        assert_eq!(product_spans(&f, cf), [(m(0), None, false)]);
+    }
+}
+
+#[test]
 fn replay_after_account_merge_keeps_the_later_colliding_end() {
     let f = setup();
     let mut domain = radius(m(0), DaiAcctStatus::Start, Some(Y));
@@ -1548,4 +1652,150 @@ fn radius_grace_has_no_count_and_cap_begins_at_the_seven_day_boundary() {
         .account_cap_exceeded;
     assert_eq!(counts.len(), 1);
     assert_eq!(counts[0].count, 1);
+}
+
+#[test]
+fn ipless_interim_discovers_an_owner_from_the_session_start() {
+    let f = setup();
+    let mut body = radius(m(0), DaiAcctStatus::Start, None);
+    if let DaiObservationBody::RadiusSession { calling_mac, .. } = &mut body {
+        *calling_mac = Some([2, 0, 0, 0, 0, 9]);
+    }
+    f.observed(A, &body, m(0), m(0));
+    assert!(f.devices().is_empty());
+    assert!(products(&f, DEVICE_CF).is_empty());
+    f.applied(A, &Lease::ack(m(5), Z, 9));
+    let bindings = f.rows("dai bindings");
+    let device = f.owner(9);
+    let id = Identifier::mac("02:00:00:00:00:09");
+    f.dai()
+        .write(|txn| {
+            assert_eq!(
+                f.dai()
+                    .identifier_in(txn, CUSTOMER, &id)?
+                    .unwrap()
+                    .earlier_owners,
+                []
+            );
+            Ok(())
+        })
+        .unwrap();
+    if let DaiObservationBody::RadiusSession { time, status, .. } = &mut body {
+        *time = m(10);
+        *status = DaiAcctStatus::Interim;
+    }
+    f.observed(A, &body, m(10), m(10));
+    assert_eq!(product_spans(&f, DEVICE_CF), [(m(0), None, false)]);
+    assert_eq!(products(&f, DEVICE_CF)[0].device, Some(device));
+    assert_eq!(f.device(device).last_seen, Some(m(10)));
+    assert_eq!(f.rows("dai bindings"), bindings);
+    assert!(products(&f, ACCOUNT_CF).is_empty());
+    let session: RadiusSession =
+        super::super::super::deserialize(&f.rows(SESSION_CF)[0].1).unwrap();
+    assert!(session.records[0].account.is_some());
+    assert_eq!(session.records[0].account, session.records[1].account);
+}
+
+#[test]
+fn dhcp_first_same_device_radius_stop_preserves_the_original_binding() {
+    let f = setup();
+    f.applied(A, &Lease::ack(m(-1), Y, 9));
+    let original = f.rows("dai bindings");
+    let mut body = radius(m(0), DaiAcctStatus::Start, Some(Y));
+    if let DaiObservationBody::RadiusSession { calling_mac, .. } = &mut body {
+        *calling_mac = Some([2, 0, 0, 0, 0, 9]);
+    }
+    f.observed(A, &body, m(0), m(0));
+    if let DaiObservationBody::RadiusSession { time, status, .. } = &mut body {
+        *time = m(10);
+        *status = DaiAcctStatus::Stop;
+    }
+    f.observed(A, &body, m(10), m(10));
+    for recompute in [false, true] {
+        if recompute {
+            replay(&f, Y);
+        }
+        // Byte equality includes start, last_strong, server_id and inactivity.
+        assert_eq!(f.rows("dai bindings"), original);
+        assert_eq!(f.spans(Y), [(m(-1), None)]);
+        for cf in [ACCOUNT_CF, DEVICE_CF] {
+            assert_eq!(product_spans(&f, cf), [(m(0), Some(m(10)), false)]);
+        }
+        let session: RadiusSession =
+            super::super::super::deserialize(&f.rows(SESSION_CF)[0].1).unwrap();
+        assert!(session.records[0].account.is_some());
+        assert_eq!(session.records[0].account, session.records[1].account);
+    }
+}
+
+#[test]
+fn retention_before_ipless_discovery_never_restores_a_deleted_account() {
+    use super::super::account::account_key;
+    use super::super::radius::RADIUS_AGE;
+
+    for late_user in ["bob@example.test", "carol@example.test"] {
+        let f = setup();
+        let mut body = radius(m(0), DaiAcctStatus::Start, None);
+        if let DaiObservationBody::RadiusSession { calling_mac, .. } = &mut body {
+            *calling_mac = Some([2, 0, 0, 0, 0, 9]);
+        }
+        f.observed(A, &body, m(0), m(0));
+        if let DaiObservationBody::RadiusSession {
+            time, status, user, ..
+        } = &mut body
+        {
+            *time = m(5);
+            *status = DaiAcctStatus::Interim;
+            *user = "bob@example.test".into();
+        }
+        f.observed(A, &body, m(5), m(5));
+        let session: RadiusSession =
+            super::super::super::deserialize(&f.rows(SESSION_CF)[0].1).unwrap();
+        let deleted = session.records[0].account.unwrap();
+        let retained = session.records[1].account.unwrap();
+        assert!(f.devices().is_empty());
+        assert_eq!(f.bindings(), []);
+        for cf in [ACCOUNT_CF, DEVICE_CF] {
+            assert!(products(&f, cf).is_empty());
+        }
+        let exists = |account| {
+            f.rows("dai accounts")
+                .iter()
+                .any(|(key, _)| key.as_ref() == account_key(CUSTOMER, account))
+        };
+        let now = m(2) + RADIUS_AGE;
+        f.store.apply_dai_retention(now).unwrap();
+        assert!(!exists(deleted));
+        assert!(exists(retained));
+        assert_eq!(f.count(SESSION_CF), 1);
+        f.applied(A, &Lease::ack(now, Z, 9));
+        if let DaiObservationBody::RadiusSession { time, user, .. } = &mut body {
+            *time = m(3) + RADIUS_AGE;
+            *user = late_user.into();
+        }
+        radius_at(&f, &body, m(3) + RADIUS_AGE);
+        assert!(!exists(deleted));
+        assert!(!products(&f, DEVICE_CF).is_empty());
+        for cf in [ACCOUNT_CF, DEVICE_CF] {
+            assert!(products(&f, cf).iter().all(|row| exists(row.account)));
+        }
+        let session: RadiusSession =
+            super::super::super::deserialize(&f.rows(SESSION_CF)[0].1).unwrap();
+        assert_eq!(session.records[0].account, Some(deleted));
+        assert_eq!(session.records[1].account, Some(retained));
+        assert!(
+            products(&f, DEVICE_CF).iter().any(|row| {
+                row.account == retained && row.end == Some(m(65)) && row.end_estimated
+            })
+        );
+        // When the late record changes user, B is stale by last_seen but its
+        // original unexpired product still protects it from retention.
+        f.store.apply_dai_retention(m(6) + RADIUS_AGE).unwrap();
+        assert!(exists(retained));
+        assert!(
+            products(&f, DEVICE_CF)
+                .iter()
+                .all(|row| exists(row.account))
+        );
+    }
 }
