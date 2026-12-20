@@ -5,6 +5,16 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.95.0](https://github.com/aicers/review-database/compare/0.94.0...0.95.0) - 2026-12-20
+
+### Added
+
+- [**breaking**] add accounts and past IPs to DAI resolve answers ([#1333](https://github.com/aicers/review-database/pull/1333))
+
+### Other
+
+- cover shared-IP ownership with pack roles and evidence gaps ([#1331](https://github.com/aicers/review-database/pull/1331))
+
 ## [0.94.0](https://github.com/aicers/review-database/compare/0.93.0...0.94.0) - 2026-12-20
 
 ### Added
