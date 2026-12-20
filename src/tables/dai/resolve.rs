@@ -731,6 +731,22 @@ mod certainty_tests {
     }
 
     #[test]
+    fn certainty_for_gap_and_ambiguous_windows_depends_on_the_subject() {
+        let rows = [(0, binding(DaiObservationKind::DhcpLease))];
+        for (kind, device_subject, expected) in [
+            (DaiSubjectKind::EvidenceGap, true, Some(DaiCertainty::Low)),
+            (DaiSubjectKind::EvidenceGap, false, None),
+            (DaiSubjectKind::Ambiguous, false, None),
+        ] {
+            assert_eq!(
+                certainty(kind, device_subject, &rows, (0, 20), 20, false, &[]),
+                expected,
+                "{kind:?}, device_subject={device_subject}"
+            );
+        }
+    }
+
+    #[test]
     fn certainty_rejects_expired_leases_and_weak_bindings() {
         for kind in [
             DaiObservationKind::DhcpLease,
@@ -760,6 +776,18 @@ mod certainty_tests {
                 true,
                 &[(0, arp.clone())],
                 (0, 0),
+                20,
+                false,
+                &[]
+            ),
+            Some(DaiCertainty::Low)
+        );
+        assert_eq!(
+            certainty(
+                DaiSubjectKind::Device,
+                true,
+                &[(0, arp.clone())],
+                (0, 20),
                 20,
                 false,
                 &[]

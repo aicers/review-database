@@ -2755,11 +2755,71 @@ fn lease_certainty_and_expiry_are_always_computed() {
         answer(&f, window(Some(&site), "10.0.0.9", t(-1), t(10))).certainty,
         Some(DaiCertainty::Low)
     );
+    let binding = f.binding("10.0.0.9", t(0));
+    assert!(t(301) < binding.effective_end());
+    for (from, to) in [(t(299), t(301)), (t(300), t(301))] {
+        // Resolve before inactivity expires so only lease expiry lowers certainty.
+        let result = f
+            .store
+            .dai_resolve(
+                CUSTOMER,
+                &[window(Some(&site), "10.0.0.9", from, to)],
+                true,
+                t(301),
+            )
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert_eq!(result.kind, DaiSubjectKind::Device);
+        assert_eq!(result.subject, format!("dev:{}", binding.device));
+        assert_eq!(result.certainty, Some(DaiCertainty::Low));
+        assert_none(&result.explanation.unwrap().gap_causes);
+    }
     for (secs, expected) in [(Some(0), Some(t(60))), (None, None)] {
         let mut lease = Lease::ack(t(60), "10.0.0.9", 9);
         lease.secs = secs;
         f.applied(A, &lease);
         assert_eq!(f.binding("10.0.0.9", t(0)).lease_end, expected);
+    }
+}
+
+#[test]
+fn verified_o4_extension_resolves_after_original_inactivity_and_lease_expiry() {
+    let f = setup();
+    collecting(&f, A, NOW);
+    f.applied(A, &Lease::ack(t(0), "10.0.0.9", 9));
+    let original = f.binding("10.0.0.9", t(0));
+    assert_eq!(original.lease_end, Some(t(300)));
+    assert_eq!(original.effective_end(), t(600));
+
+    f.observed(A, &verified("10.0.0.9", "HOST$"), t(500), t(550));
+    let extended = f.binding("10.0.0.9", t(0));
+    assert_eq!(f.spans("10.0.0.9"), [(t(0), None)]);
+    assert_eq!(extended.device, original.device);
+    assert_eq!(extended.last_strong, t(550));
+    assert_eq!(extended.inactivity, original.inactivity);
+    assert_eq!(extended.lease_end, original.lease_end);
+    assert_eq!(extended.effective_end(), t(1150));
+    assert!(original.effective_end() < t(650));
+    assert!(t(650) < t(700));
+    assert!(t(700) < extended.effective_end());
+    assert_none(&f.rows_of(super::super::super::DAI_CONFLICTS, CUSTOMER));
+
+    for item in [
+        at(None, "10.0.0.9", t(650)),
+        window(None, "10.0.0.9", t(650), t(700)),
+    ] {
+        // Resolve before the extended inactivity end to exclude an estimated tail.
+        let result = f
+            .store
+            .dai_resolve(CUSTOMER, &[item], true, t(700))
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert_eq!(result.kind, DaiSubjectKind::Device);
+        assert_eq!(result.subject, format!("dev:{}", original.device));
+        assert_eq!(result.certainty, Some(DaiCertainty::Low));
+        assert_none(&result.explanation.unwrap().gap_causes);
     }
 }
 
