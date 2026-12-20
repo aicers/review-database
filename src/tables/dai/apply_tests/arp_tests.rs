@@ -107,6 +107,7 @@ fn an_o20_creates_its_device_and_opens_a_binding_it_extends() {
     assert_eq!(row.evidence_kind, kind_number(Kind::ArpPair));
     assert_eq!(row.evidence_identifier, mac_id(20));
     assert_eq!(row.server_id, None);
+    assert_eq!(row.lease_end, None);
     // Last strong at its last seen time, with the no-lease inactivity time.
     assert_eq!(
         (row.last_strong, row.inactivity, row.end),
