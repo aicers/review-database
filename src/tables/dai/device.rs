@@ -468,6 +468,8 @@ pub(crate) struct BindingRow {
     /// Whether `end` is the estimated close of an ARP exclusion, which,
     /// unlike an estimate retention wrote, ends the binding.
     pub(crate) exclusion_close: bool,
+    /// The latest ACK or Reply lease expiry, in nanoseconds.
+    pub(crate) lease_end: Option<i64>,
     /// The DUID and IAID of the latest O31 Reply, only on O31 bindings.
     pub(crate) dhcpv6_client: Option<(Vec<u8>, u32)>,
 }

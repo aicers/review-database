@@ -42,6 +42,9 @@ impl Env<'_> {
                         device,
                         mac: &mac,
                         server_id: None,
+                        lease_end: Some(time.saturating_add(
+                            i64::from(*valid_lifetime).saturating_mul(1_000_000_000),
+                        )),
                     },
                     (duid, *iaid),
                     || kept(device).unwrap_or_else(|| self.inactivity(Some(*valid_lifetime))),

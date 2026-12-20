@@ -356,7 +356,11 @@ impl<'e> Env<'e> {
                     lock.raise(order);
                 }
             }
-            let bindings = Bindings(stored.clone());
+            let bindings = Bindings(
+                stored.clone(),
+                self.dai
+                    .shared_intervals(self.txn, self.customer, site, ip)?,
+            );
             addresses.0.insert(
                 key.clone(),
                 Address {
@@ -868,6 +872,9 @@ impl<'e> Env<'e> {
                             device,
                             mac,
                             server_id: *server_id,
+                            lease_end: lease_secs.map(|secs| {
+                                time.saturating_add(i64::from(secs).saturating_mul(1_000_000_000))
+                            }),
                         },
                         || self.inactivity(*lease_secs),
                     ),
@@ -1067,7 +1074,41 @@ impl<'e> Env<'e> {
         last: i64,
         mode: O4Mode,
     ) -> Result<()> {
-        let Some(start) = bindings.covering(first, last) else {
+        // A declaration truncates the binding, not the observation. Require
+        // coverage up to that boundary, then keep the end capped there.
+        let covering = bindings.covering(first, last).or_else(|| {
+            bindings
+                .1
+                .iter()
+                .find(|(start, _)| first < *start && *start <= last)
+                .and_then(|(start, _)| bindings.covering(first, start.saturating_sub(1)))
+        });
+        let Some(start) = covering else {
+            // Shared addresses suppress bindings, not confirmation of an
+            // already-owned machine account. Never attach an unowned one
+            // without a binding identifying its device.
+            if mode != O4Mode::Replay
+                && bindings
+                    .1
+                    .iter()
+                    .any(|(start, end)| *start <= last && end.is_none_or(|end| first < end))
+                && let Some(account) = machine_account(body)
+            {
+                let id = Identifier {
+                    kind: IdentifierKind::MachineAccount,
+                    value: account,
+                };
+                if let Some(mut row) = self.dai.identifier_in(self.txn, self.customer, &id)?
+                    && let Some(device) = row.device
+                {
+                    if last > row.last_confirmed {
+                        row.last_confirmed = last;
+                        self.dai
+                            .put_identifier(self.txn, self.customer, &id, &row)?;
+                    }
+                    self.touch(edits, device, first, last)?;
+                }
+            }
             return Ok(());
         };
         let Some(binding) = bindings.get(start) else {
@@ -1136,7 +1177,7 @@ impl<'e> Env<'e> {
                 }
             };
             if owned && mode != (O4Mode::Live { extend: false }) {
-                bindings.extend(start, last);
+                bindings.extend_seen(start, first, last);
             }
         }
         if live {
@@ -1168,6 +1209,9 @@ impl<'e> Env<'e> {
         time: i64,
         mut live: Option<LiveStep<'_>>,
     ) -> Result<()> {
+        bindings.1 = self
+            .dai
+            .shared_intervals(self.txn, self.customer, site, ip)?;
         let mut events = self.binding_evidence(site, ip)?;
         let mut radius = self.radius_replay(site, ip, &mut events)?;
         let from = if events
@@ -1203,10 +1247,12 @@ impl<'e> Env<'e> {
                     bindings.0.insert(start, row);
                 }
             }
+            bindings.enforce_shared();
             if let Some((live_order, step)) = &mut live
                 && order == *live_order
             {
                 step(bindings)?;
+                bindings.enforce_shared();
                 Self::radius_displaced(&mut radius, bindings, order.time);
                 live = None;
                 continue;
@@ -1252,6 +1298,11 @@ impl<'e> Env<'e> {
                                     device,
                                     mac,
                                     server_id: *server_id,
+                                    lease_end: lease_secs.map(|secs| {
+                                        time.saturating_add(
+                                            i64::from(secs).saturating_mul(1_000_000_000),
+                                        )
+                                    }),
                                 },
                                 || kept.unwrap_or_else(|| self.inactivity(*lease_secs)),
                             );
@@ -1311,6 +1362,7 @@ impl<'e> Env<'e> {
                 }
                 _ => {}
             }
+            bindings.enforce_shared();
             Self::radius_displaced(&mut radius, bindings, order.time);
         }
         for (start, row) in archived {
@@ -1319,6 +1371,7 @@ impl<'e> Env<'e> {
             }
             bindings.0.insert(start, row);
         }
+        bindings.enforce_shared();
         self.derive_replayed_radius_devices(&mut edits, &radius)?;
         edits.flush(
             self.dai,
@@ -1669,9 +1722,10 @@ mod tests {
                 inactivity: 100,
                 end_estimated: false,
                 exclusion_close: false,
+                lease_end: None,
                 dhcpv6_client: None,
             };
-            let mut bindings = Bindings(BTreeMap::from([(0, row)]));
+            let mut bindings = Bindings(BTreeMap::from([(0, row)]), Vec::new());
             dai.read(|txn| {
                 Env::for_replay(&dai, txn, 1, 0)?.verified_o4(
                     &mut bindings,

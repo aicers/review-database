@@ -38,18 +38,45 @@ pub(crate) enum ArpTarget {
     Other(i64),
 }
 
-/// The bindings of one address, keyed by start.
+/// The bindings of one address, keyed by start, and its declared shared
+/// intervals. History is retained permanently so every evidence replay sees it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct Bindings(pub(crate) BTreeMap<i64, BindingRow>);
+pub(crate) struct Bindings(
+    pub(crate) BTreeMap<i64, BindingRow>,
+    pub(crate) Vec<(i64, Option<i64>)>,
+);
 
 /// A binding a rule starts.
 pub(crate) struct NewBinding<'a> {
     pub(crate) device: Uuid,
     pub(crate) mac: &'a str,
     pub(crate) server_id: Option<IpAddr>,
+    pub(crate) lease_end: Option<i64>,
 }
 
 impl Bindings {
+    pub(crate) fn suppressed(&self, time: i64) -> bool {
+        self.1
+            .iter()
+            .any(|(start, end)| *start <= time && end.is_none_or(|end| time < end))
+    }
+
+    pub(crate) fn enforce_shared(&mut self) {
+        for &(declaration, end) in &self.1 {
+            self.0.retain(|start, row| {
+                if *start >= declaration && end.is_none_or(|end| *start < end) {
+                    return false;
+                }
+                if *start < declaration && row.effective_end() > declaration {
+                    row.end = Some(declaration);
+                    row.end_estimated = false;
+                    row.exclusion_close = false;
+                }
+                true
+            });
+        }
+    }
+
     /// Returns the start of the binding open at `time`, if any.
     pub(crate) fn open_at(&self, time: i64) -> Option<i64> {
         self.0
@@ -104,13 +131,27 @@ impl Bindings {
     /// estimated end retention wrote, which it writes again once the new one
     /// passes.
     pub(crate) fn extend(&mut self, start: i64, time: i64) {
+        self.extend_seen(start, time, time);
+    }
+
+    /// Extends a binding for evidence whose application time is `first`
+    /// and whose latest sighting is `last`. O20 uses its first seen time
+    /// for suppression even when its last sighting crosses a declaration;
+    /// the declaration still caps the binding's end.
+    pub(crate) fn extend_seen(&mut self, start: i64, first: i64, last: i64) {
+        if self.suppressed(first) {
+            return;
+        }
         if let Some(row) = self.0.get_mut(&start) {
-            row.last_strong = row.last_strong.max(time);
+            row.last_strong = row.last_strong.max(last);
             if row.end_estimated && !row.exclusion_close {
                 row.end = None;
                 row.end_estimated = false;
             }
         }
+        // Evidence arriving before a declaration can revive a binding that
+        // was inactive when the declaration was written.
+        self.enforce_shared();
     }
 
     /// Returns the binding open at `time` as an O20 of `device` sees it.
@@ -142,6 +183,9 @@ impl Bindings {
         mac: &str,
         inactivity: i64,
     ) {
+        if self.suppressed(time) {
+            return;
+        }
         self.0.insert(
             time,
             BindingRow {
@@ -154,9 +198,11 @@ impl Bindings {
                 inactivity,
                 end_estimated: false,
                 exclusion_close: false,
+                lease_end: None,
                 dhcpv6_client: None,
             },
         );
+        self.enforce_shared();
     }
 
     /// Applies an ACK with a valid MAC at `time` that binds `new.device`:
@@ -169,6 +215,9 @@ impl Bindings {
         new: &NewBinding<'_>,
         inactivity: impl FnOnce() -> i64,
     ) {
+        if self.suppressed(time) {
+            return;
+        }
         if let Some(start) = self.open_at(time) {
             if self.0.get(&start).is_some_and(|row| {
                 row.device == new.device
@@ -178,6 +227,7 @@ impl Bindings {
                 self.extend(start, time);
                 if let Some(row) = self.0.get_mut(&start) {
                     row.server_id = new.server_id;
+                    row.lease_end = new.lease_end;
                 }
                 return;
             }
@@ -195,9 +245,11 @@ impl Bindings {
                 inactivity: inactivity(),
                 end_estimated: false,
                 exclusion_close: false,
+                lease_end: new.lease_end,
                 dhcpv6_client: None,
             },
         );
+        self.enforce_shared();
     }
 
     /// Applies a positive O31 Reply, replacing any binding except the
@@ -210,6 +262,9 @@ impl Bindings {
         inactivity: impl FnOnce() -> i64,
     ) {
         let kind = kind_number(DaiObservationKind::Dhcpv6Lease);
+        if self.suppressed(time) {
+            return;
+        }
         if let Some(start) = self.open_at(time) {
             if self
                 .0
@@ -218,6 +273,7 @@ impl Bindings {
             {
                 self.extend(start, time);
                 if let Some(row) = self.0.get_mut(&start) {
+                    row.lease_end = new.lease_end;
                     row.dhcpv6_client = Some((client.0.to_vec(), client.1));
                 }
                 return;
@@ -236,9 +292,11 @@ impl Bindings {
                 inactivity: inactivity(),
                 end_estimated: false,
                 exclusion_close: false,
+                lease_end: new.lease_end,
                 dhcpv6_client: Some((client.0.to_vec(), client.1)),
             },
         );
+        self.enforce_shared();
     }
 
     /// Closes only an O31 binding whose latest Reply has this DUID and IAID.
@@ -323,6 +381,7 @@ mod tests {
             device: device(n),
             mac,
             server_id: None,
+            lease_end: None,
         }
     }
 
@@ -362,6 +421,7 @@ mod tests {
                 device: device(1),
                 mac: MAC_A,
                 server_id: Some(server),
+                lease_end: None,
             },
             || 100,
         );

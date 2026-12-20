@@ -24,6 +24,7 @@ fn replies_bind_extend_and_close_only_the_latest_client() {
         assert_eq!(row.evidence_identifier, mac_id(9));
         assert_eq!(row.inactivity, 7200 * NS);
         assert_eq!(row.server_id, None);
+        assert_eq!(row.lease_end, Some(m(1) + 3600 * NS));
         let mut renewal = dhcpv6(m(2), ADDR, None);
         if let DaiObservationBody::Dhcpv6Lease { duid, iaid, .. } = &mut renewal {
             *duid = vec![7];

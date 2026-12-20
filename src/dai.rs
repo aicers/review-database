@@ -159,8 +159,8 @@ use crate::{
     DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
     DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest,
     DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
-    DaiResolveItem, DaiResolveItemError, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSite,
-    DaiStoreOutcome, DaiVerdict, Store,
+    DaiResolveItem, DaiResolveItemError, DaiSearchResult, DaiSettings, DaiSettingsUpdate,
+    DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -358,11 +358,54 @@ impl Store {
     /// changing nothing: `SiteNotFound` if the customer has no such site;
     /// `DefaultSiteFixed` if it is the default site; `SiteHasSensors` while
     /// it lists sensors; `SiteInRelayTable` while the relay site table names
-    /// it; `SiteStillAssigned` while the assignment in effect, or one
+    /// it; `SiteHasSharedIps` while a shared IP declaration names it;
+    /// `SiteStillAssigned` while the assignment in effect, or one
     /// scheduled, still puts a sensor in it. Returns an error if the
     /// database operation fails.
     pub fn remove_dai_site(&self, customer_id: u32, token: &str) -> Result<()> {
         self.dai().remove_site(customer_id, token, &now_nanos)
+    }
+
+    /// Returns operator-declared shared IPs in site-token then IP order.
+    ///
+    /// Entries have no retention and survive backups and online restores.
+    /// Customer deletion removes entries and declaration history.
+    ///
+    /// # Errors
+    /// Returns an error if reading the database fails.
+    pub fn dai_shared_ips(&self, customer_id: u32) -> Result<DaiSharedIps> {
+        self.dai().shared_ips(customer_id)
+    }
+
+    /// Replaces the customer's declared shared IP set atomically with binding changes.
+    ///
+    /// Retained addresses keep their declaration time and take the new memo.
+    /// Newly declared addresses close bindings non-estimated at `now`, removing
+    /// bindings starting at or after it. Declaring does not close account products.
+    /// During declared intervals strong evidence opens or extends no device binding;
+    /// earlier evidence ends at the declaration. Undeclaration replays retained
+    /// evidence in the same transaction, restoring bindings from evidence at or
+    /// after `now`, including evidence already applied while declared. Permanent
+    /// interval history keeps evidence within past declarations suppressed.
+    /// While declared at resolve's `now`, all requested times answer an IP
+    /// subject, ignoring fixed IPs, with no device details or certainty.
+    /// Site removal returns `DaiConfigError::SiteHasSharedIps` while a
+    /// declaration names that site.
+    /// Only `shared_ip_revision` increments; other revisions and epochs stay put.
+    ///
+    /// # Errors
+    /// Returns `DaiConfigError::StaleRevision`, `UnknownSharedIpSite`,
+    /// `UnspecifiedSharedIp`, or `DuplicateSharedIp` for invalid replacements,
+    /// writing nothing. Returns an error for database failures.
+    pub fn replace_dai_shared_ips(
+        &self,
+        customer_id: u32,
+        expected_revision: u64,
+        entries: &[DaiSharedIpEntry],
+        now: i64,
+    ) -> Result<u64> {
+        self.dai()
+            .replace_shared_ips(customer_id, expected_revision, entries, now)
     }
 
     /// Returns the token of the site `sensor` was in, in the customer's
@@ -1007,7 +1050,13 @@ impl Store {
     ///     nothing again and creating no device; if the merge makes its last
     ///     seen time later and its MAC was counted, that later time goes to
     ///     its counting row, without deciding anything from the count. The
-    ///     16 addresses, 24 hours, 200 devices per hour, two slots and 1 hour
+    ///     MAC owner is still touched when a shared-IP declaration suppresses
+    ///     its binding, including on repeated evidence. Shared-IP suppression
+    ///     uses the O20's first seen time: if that precedes a declaration,
+    ///     its merged last seen time still supplies `last_strong`, even across
+    ///     the declaration, but the binding ends at the declaration time.
+    ///     Repeated application and replay follow the same rule.
+    ///     The 16 addresses, 24 hours, 200 devices per hour, two slots and 1 hour
     ///     are fixed, not settings.
     /// - **Late evidence.** Binding evidence earlier in order than the latest
     ///   applied at its address recomputes that address's bindings from the
@@ -1036,6 +1085,12 @@ impl Store {
     ///   the DHCP server flag, O7 widens a
     ///   service, O8 a software string and O22 adds a DNS name. None of them
     ///   creates a device or a binding.
+    ///   A verified O4 spanning a shared-IP declaration uses binding coverage
+    ///   up to the declaration and keeps the binding end capped there.
+    ///   If its interval overlaps a declared interval without a covering
+    ///   binding, it still confirms an already-owned machine-account identifier
+    ///   and touches its device; it attaches no unowned identifier and extends
+    ///   no binding.
     /// - **RADIUS sessions (O27).** The session key includes customer, site,
     ///   NAS IP, NAS id (including empty), session id and generation. Records
     ///   are ordered by body time. A Start after a Stop begins a generation;
@@ -1728,14 +1783,21 @@ impl Store {
     ///   effect, the device fixed there. None is the IP, one a device, two
     ///   or more [`DaiSubjectKind::Ambiguous`].
     ///
-    /// Verdicts, activities and recorded identifier conflicts change no
-    /// answer. A device's subject id is `dev:<device id>`; any other is
+    /// Verdicts and activities change no answer. Identifier conflicts lower
+    /// certainty without changing the subject. A device's subject id is `dev:<device id>`; any other is
     /// `ip:<site token>/<IP>` for a multi-site customer with device
     /// identification on and the IP in one of its Intranet or Gateway
     /// networks, else `ip:<IP>`, the IP in canonical text form. The evidence
     /// sources are the distinct evidence kinds of the deciding bindings,
     /// with [`DaiEvidenceSource::OperatorFixedIp`] when a fixed IP's device
     /// counted.
+    ///
+    /// **Lease expiry.** A binding stores `lease_end` from the latest O1 ACK
+    /// or positive O31 Reply: time plus lease seconds converted to nanoseconds
+    /// with saturation. A zero O1 lease expires at its ACK time, and an absent
+    /// lease gives no expiry. O4, O20, O21, INFORM ACKs, O27 and fixed IPs
+    /// leave it unchanged; O20 and O27 bindings start without it. Replay
+    /// reproduces the same expiry.
     ///
     /// **Evidence gap.** An item is a [`DaiSubjectKind::EvidenceGap`], with
     /// the subject id the evidence so far gives, when either holds:
@@ -1774,6 +1836,21 @@ impl Store {
     /// order. These values are display-only and do not affect the subject
     /// or evidence sources. No observation body, user name, account name or
     /// realm is part of an answer.
+    ///
+    /// Certainty is always computed. A device has high certainty only with
+    /// continuous DHCP, `DHCPv6` or RADIUS bindings, before every lease expiry,
+    /// outside estimated tails after last strong evidence, and without conflicts
+    /// on any held identifier. All other device answers (including fixed IPs
+    /// and device evidence gaps) have low certainty. IP and ambiguous answers
+    /// and IP evidence gaps have no certainty. Static-IP evidence is currently
+    /// supplied as an empty list to the central certainty calculation.
+    ///
+    /// While the address is currently declared shared at `now`, all requested
+    /// times and windows answer the IP subject, even before its declaration.
+    /// Such answers have no devices, names, classification, evidence sources,
+    /// deciding bindings, fixed-IP contribution or certainty. The existing gap
+    /// rule still applies, and explanations retain active answers and gap causes.
+    /// After undeclaration, resolution follows bindings again.
     ///
     /// # Errors
     ///
