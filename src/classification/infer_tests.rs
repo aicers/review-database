@@ -1278,3 +1278,29 @@ fn software_product_extraction() {
         Vec::<(String, Option<String>)>::new()
     );
 }
+
+#[test]
+fn software_product_versions_stop_at_empty_or_absent_parts() {
+    let mut pack = test_pack();
+    pack.products.push(PackProductRow {
+        source: "uap-core".into(),
+        name: "Firefox".into(),
+        product: "openssh".into(),
+    });
+    // Later captures must not fill a hole in an earlier version part.
+    pack.ua_regexes["user_agent_parsers"] = serde_json::json!([
+        {"regex": "(Firefox)/(\\d*)\\.(\\d*)\\.(\\d+)\\.(\\d+)"},
+        {"regex": "(Firefox)/(\\d+)(?:-(\\d+))?\\.(\\d+)\\.(\\d+)"}
+    ]);
+    let matcher = Matcher::new(Arc::new(ClassificationTables::compile(pack).unwrap()));
+    for (text, version) in [
+        ("Firefox/.2.3.4", None),
+        ("Firefox/1..3.4", Some("1")),
+        ("Firefox/1.3.4", Some("1")),
+    ] {
+        assert_eq!(
+            matcher.software_products(DaiSide::Client, DaiSoftwareSource::HttpUserAgent, text),
+            vec![("openssh".into(), version.map(str::to_owned))]
+        );
+    }
+}

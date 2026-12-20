@@ -1,5 +1,7 @@
 //! Products share classification transactions but do not create history.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::*;
 use crate::{DaiSoftwareProduct, PackProductRow};
 
@@ -32,6 +34,10 @@ fn map_ua(pack: &mut ClassificationPack) {
 
 #[test]
 fn versions_sources_times_retention_and_order() {
+    type StoredProduct = (
+        Option<PackVersion>,
+        BTreeMap<Option<String>, BTreeSet<(u8, u8, String)>>,
+    );
     let f = classified();
     apply_pack(&f.store, "20261218.2", map_ua);
     observe(&f.store, &ack(m(0), acme(1)), m(0), 10);
@@ -47,6 +53,26 @@ fn versions_sources_times_retention_and_order() {
         observe(&f.store, &body, m(minute), minute);
     }
     let rows = f.rows(PRODUCTS);
+    let stored: Vec<StoredProduct> = rows
+        .iter()
+        .map(|(_, value)| crate::tables::deserialize(value).unwrap())
+        .collect();
+    assert!(
+        stored
+            .iter()
+            .all(|(version, _)| { *version == Some("20261218.2".parse().unwrap()) })
+    );
+    let sources = stored
+        .iter()
+        .find_map(|(_, versions)| versions.get(&Some("120.0".into())))
+        .unwrap();
+    assert_eq!(
+        sources
+            .iter()
+            .map(|(_, _, text)| text.as_str())
+            .collect::<Vec<_>>(),
+        ["Firefox/120.0 a", "Firefox/120.0 b"]
+    );
     let result = products(&f, device);
     assert_eq!(
         result
