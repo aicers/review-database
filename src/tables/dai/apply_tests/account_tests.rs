@@ -869,6 +869,7 @@ fn seed_binding(f: &Fixture, site: &str, addr: &str, device: Uuid, kind: Kind) {
         inactivity: HOUR,
         end_estimated: false,
         exclusion_close: false,
+        dhcpv6_client: (kind == Kind::Dhcpv6Lease).then(|| (vec![1, 2, 3], 42)),
     };
     f.put(
         super::super::super::DAI_BINDINGS,
@@ -902,6 +903,10 @@ fn machine_accounts_attach_to_dhcp_radius_and_dhcpv6_bindings_only() {
             value: format!("HOST{n}$@CORP.EXAMPLE"),
         };
         let binding = f.binding(addr, NOON);
+        assert_eq!(
+            binding.dhcpv6_client,
+            (kind == Kind::Dhcpv6Lease).then(|| (vec![1, 2, 3], 42))
+        );
         if attaches {
             assert_eq!(f.identifier(&id).unwrap().device, Some(device), "{kind:?}");
             assert_eq!(binding.last_strong, m(6), "{kind:?}");

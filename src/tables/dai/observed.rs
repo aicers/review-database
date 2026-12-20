@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Dai, KeyWriter, Txn, device::device_prefix, hash::identifier_hash, observation::body_kind,
+    Dai, KeyWriter, Txn,
+    device::device_prefix,
+    hash::{identifier_hash, prefix_hash},
+    observation::body_kind,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -34,7 +37,19 @@ pub(super) struct AttributeRow {
 
 impl AttributeRow {
     pub(super) fn widen(&mut self, other: &Self) {
-        if other.observed.last_seen > self.observed.last_seen {
+        let later = match (&self.observed.body, &other.observed.body) {
+            (
+                DaiObservationBody::Dhcpv6Lease { time, .. },
+                DaiObservationBody::Dhcpv6Lease {
+                    time: other_time, ..
+                },
+            ) => other_time > time,
+            _ => other.observed.last_seen > self.observed.last_seen,
+        };
+        if later {
+            if matches!(other.observed.body, DaiObservationBody::Dhcpv6Lease { .. }) {
+                self.observed.body.clone_from(&other.observed.body);
+            }
             self.site.clone_from(&other.site);
             self.ip = other.ip;
         }
@@ -62,7 +77,7 @@ pub(super) fn attribute_key(
         .u32(customer)
         .uuid(device)
         .dai_kind(body_kind(body))
-        .hash(&identifier_hash(body)?)
+        .hash(&prefix_hash(body)?)
         .finish())
 }
 
@@ -136,7 +151,10 @@ pub struct DaiDhcpFingerprint {
     pub last_seen: i64,
 }
 
-/// An observed device attribute attached through a covering address binding.
+/// An observed device attribute attached through an address.
+///
+/// `DHCPv6` prefixes attach through their DUID MAC owner; other attributes
+/// attach through a covering address binding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiObservedAttribute {
     /// The observation kind.

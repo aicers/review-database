@@ -323,3 +323,23 @@ fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
         bincode2::config::standard(),
     )?)
 }
+
+/// Hashes a delegated prefix identity independently of renewal metadata.
+pub(super) fn prefix_hash(body: &DaiObservationBody) -> Result<[u8; IDENTIFIER_HASH_LEN]> {
+    let DaiObservationBody::Dhcpv6Lease {
+        duid,
+        iaid,
+        ip,
+        prefix_len,
+        ..
+    } = body
+    else {
+        return identifier_hash(body);
+    };
+    let encoded = encode(&(duid, iaid, ip, prefix_len))?;
+    digest::digest(&digest::SHA256, &encoded)
+        .as_ref()
+        .first_chunk::<IDENTIFIER_HASH_LEN>()
+        .copied()
+        .context("a SHA-256 digest is shorter than an attribute hash")
+}

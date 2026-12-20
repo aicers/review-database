@@ -579,6 +579,7 @@ fn resolve_only_enriches_ip_and_gap_explanations() {
             inactivity: DAY,
             end_estimated: false,
             exclusion_close: false,
+            dhcpv6_client: None,
         },
     );
     let cases = [

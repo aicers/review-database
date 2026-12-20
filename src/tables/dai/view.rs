@@ -704,6 +704,7 @@ mod tests {
             inactivity,
             end_estimated: estimated,
             exclusion_close: false,
+            dhcpv6_client: None,
         }
     }
 

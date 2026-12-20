@@ -154,6 +154,7 @@ impl Bindings {
                 inactivity,
                 end_estimated: false,
                 exclusion_close: false,
+                dhcpv6_client: None,
             },
         );
     }
@@ -193,8 +194,65 @@ impl Bindings {
                 inactivity: inactivity(),
                 end_estimated: false,
                 exclusion_close: false,
+                dhcpv6_client: None,
             },
         );
+    }
+
+    /// Applies a positive O31 Reply, replacing any binding except the
+    /// same device's O31 binding. The latest Reply supplies the close key.
+    pub(crate) fn reply_v6(
+        &mut self,
+        time: i64,
+        new: &NewBinding<'_>,
+        client: (&[u8], u32),
+        inactivity: impl FnOnce() -> i64,
+    ) {
+        let kind = kind_number(DaiObservationKind::Dhcpv6Lease);
+        if let Some(start) = self.open_at(time) {
+            if self
+                .0
+                .get(&start)
+                .is_some_and(|row| row.device == new.device && row.evidence_kind == kind)
+            {
+                self.extend(start, time);
+                if let Some(row) = self.0.get_mut(&start) {
+                    row.dhcpv6_client = Some((client.0.to_vec(), client.1));
+                }
+                return;
+            }
+            self.close(start, time);
+        }
+        self.0.insert(
+            time,
+            BindingRow {
+                end: None,
+                device: new.device,
+                evidence_kind: kind,
+                evidence_identifier: Identifier::mac(new.mac),
+                server_id: None,
+                last_strong: time,
+                inactivity: inactivity(),
+                end_estimated: false,
+                exclusion_close: false,
+                dhcpv6_client: Some((client.0.to_vec(), client.1)),
+            },
+        );
+    }
+
+    /// Closes only an O31 binding whose latest Reply has this DUID and IAID.
+    pub(crate) fn release_v6(&mut self, time: i64, duid: &[u8], iaid: u32) {
+        if let Some(start) = self.open_at(time)
+            && self.0.get(&start).is_some_and(|row| {
+                row.evidence_kind == kind_number(DaiObservationKind::Dhcpv6Lease)
+                    && row
+                        .dhcpv6_client
+                        .as_ref()
+                        .is_some_and(|(d, i)| d == duid && *i == iaid)
+            })
+        {
+            self.close(start, time);
+        }
     }
 
     /// Applies an ACK with an invalid `chaddr` at `time`: closes the binding
