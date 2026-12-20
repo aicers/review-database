@@ -170,9 +170,20 @@ pub struct DaiExplanation {
     pub gap_causes: Vec<DaiGapCause>,
 }
 
+/// The trust level of a device resolve answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DaiCertainty {
+    /// Continuous, unexpired lease or open RADIUS evidence without conflicts.
+    High,
+    /// All other device answers, including device evidence gaps.
+    Low,
+}
+
 /// The answer to one resolve item.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiResolveAnswer {
+    /// The device certainty; absent for IP and ambiguous subjects.
+    pub certainty: Option<DaiCertainty>,
     pub kind: DaiSubjectKind,
     /// `dev:<device id>` for a device; otherwise `ip:<site token>/<IP>` for
     /// a multi-site customer with device identification on and the IP in
@@ -307,13 +318,24 @@ impl Dai<'_> {
         let snapshot = context.snapshot;
         let customer = view.customer;
 
+        let shared = Self::value_in::<super::shared_ip::SharedIpRow>(
+            snapshot,
+            &self.shared_ips,
+            &address_key(customer, &site, item.ip),
+        )?
+        .is_some_and(|entry| entry.declared_at <= context.now);
         // The bindings in effect at the time or anywhere in the window.
         let bindings: Vec<(i64, BindingRow)> = self
             .address_bindings(snapshot, customer, &site, item.ip)?
             .into_iter()
-            .filter(|(start, row)| match when {
-                DaiResolveWhen::At(time) => in_effect_at(*start, row, time),
-                DaiResolveWhen::Window { from, to } => *start <= to && row.effective_end() > from,
+            .filter(|(start, row)| {
+                !shared
+                    && match when {
+                        DaiResolveWhen::At(time) => in_effect_at(*start, row, time),
+                        DaiResolveWhen::Window { from, to } => {
+                            *start <= to && row.effective_end() > from
+                        }
+                    }
             })
             .collect();
         let deciding: Vec<(i64, BindingRow)> = match when {
@@ -334,7 +356,8 @@ impl Dai<'_> {
             .filter_map(kind_from_number)
             .map(DaiEvidenceSource::Observation)
             .collect();
-        if uncovered
+        if !shared
+            && uncovered
             && let Some(fixed) = Self::value_in::<super::device::FixedIpRow>(
                 snapshot,
                 &self.fixed_ips,
@@ -415,7 +438,38 @@ impl Dai<'_> {
             None
         };
 
+        let mut disputed = false;
+        if let Some(device) = devices.first()
+            && let Some(row) = Self::value_in::<DeviceRow>(
+                snapshot,
+                &self.devices,
+                &device_key(customer, *device),
+            )?
+        {
+            for id in &row.identifiers {
+                if Self::value_in::<super::device::ConflictRow>(
+                    snapshot,
+                    &self.conflicts,
+                    &super::device::identifier_key(customer, id),
+                )?
+                .is_some()
+                {
+                    disputed = true;
+                    break;
+                }
+            }
+        }
+        let certainty = certainty(
+            kind,
+            subject.starts_with("dev:"),
+            &deciding,
+            (from, to),
+            context.now,
+            disputed,
+            &[],
+        );
         Ok(Ok(DaiResolveAnswer {
+            certainty,
             kind,
             subject,
             site,
@@ -483,6 +537,41 @@ impl Dai<'_> {
             evidence,
         })
     }
+}
+
+/// Computes device certainty centrally. Static-IP evidence is reserved for a
+/// future policy; callers currently supply an empty list.
+fn certainty(
+    kind: DaiSubjectKind,
+    device_subject: bool,
+    bindings: &[(i64, BindingRow)],
+    (from, to): (i64, i64),
+    now: i64,
+    disputed: bool,
+    _static_ip_evidence: &[DaiEvidenceRef],
+) -> Option<DaiCertainty> {
+    if !device_subject || kind == DaiSubjectKind::Ambiguous {
+        return None;
+    }
+    if kind != DaiSubjectKind::Device || disputed || !covers(bindings, from, to) {
+        return Some(DaiCertainty::Low);
+    }
+    let high = bindings.iter().all(|(_, row)| {
+        let last = to.min(row.effective_end().saturating_sub(1));
+        let supported = match kind_from_number(row.evidence_kind) {
+            Some(DaiObservationKind::DhcpLease | DaiObservationKind::Dhcpv6Lease) => {
+                row.lease_end.is_some_and(|end| last < end)
+            }
+            Some(DaiObservationKind::RadiusSession) => true,
+            _ => false,
+        };
+        supported && (!reported_end(row, now).1 || last <= row.last_strong)
+    });
+    Some(if high {
+        DaiCertainty::High
+    } else {
+        DaiCertainty::Low
+    })
 }
 
 /// Returns the causes of an evidence gap of an item at `site` over
@@ -555,5 +644,145 @@ pub(super) fn site_ip_subject(scoped: bool, site: &str, ip: IpAddr) -> String {
         format!("ip:{site}/{ip}")
     } else {
         format!("ip:{ip}")
+    }
+}
+
+#[cfg(test)]
+mod certainty_tests {
+    use super::super::device::Identifier;
+    use super::*;
+
+    fn binding(kind: DaiObservationKind) -> BindingRow {
+        BindingRow {
+            end: None,
+            device: Uuid::nil(),
+            evidence_kind: super::super::kind_number(kind),
+            evidence_identifier: Identifier::mac("02:00:00:00:00:09"),
+            server_id: None,
+            last_strong: 10,
+            inactivity: 100,
+            end_estimated: false,
+            exclusion_close: false,
+            lease_end: Some(50),
+            dhcpv6_client: None,
+        }
+    }
+
+    #[test]
+    fn certainty_checks_leases_coverage_tails_conflicts_and_subjects() {
+        for kind in [
+            DaiObservationKind::DhcpLease,
+            DaiObservationKind::Dhcpv6Lease,
+            DaiObservationKind::RadiusSession,
+        ] {
+            let rows = [(0, binding(kind))];
+            assert_eq!(
+                certainty(DaiSubjectKind::Device, true, &rows, (0, 49), 20, false, &[]),
+                Some(DaiCertainty::High)
+            );
+            assert_eq!(
+                certainty(DaiSubjectKind::Device, true, &rows, (0, 49), 20, true, &[]),
+                Some(DaiCertainty::Low)
+            );
+            assert_eq!(
+                certainty(
+                    DaiSubjectKind::Device,
+                    true,
+                    &rows,
+                    (-1, 49),
+                    20,
+                    false,
+                    &[]
+                ),
+                Some(DaiCertainty::Low)
+            );
+            assert_eq!(
+                certainty(
+                    DaiSubjectKind::Device,
+                    true,
+                    &rows,
+                    (11, 11),
+                    200,
+                    false,
+                    &[]
+                ),
+                Some(DaiCertainty::Low)
+            );
+            assert_eq!(
+                certainty(
+                    DaiSubjectKind::EvidenceGap,
+                    true,
+                    &rows,
+                    (0, 0),
+                    20,
+                    false,
+                    &[]
+                ),
+                Some(DaiCertainty::Low)
+            );
+            for kind in [
+                DaiSubjectKind::Ip,
+                DaiSubjectKind::EvidenceGap,
+                DaiSubjectKind::Ambiguous,
+            ] {
+                assert_eq!(certainty(kind, false, &rows, (0, 0), 20, false, &[]), None);
+            }
+        }
+    }
+
+    #[test]
+    fn certainty_rejects_expired_leases_and_weak_bindings() {
+        for kind in [
+            DaiObservationKind::DhcpLease,
+            DaiObservationKind::Dhcpv6Lease,
+        ] {
+            let mut row = binding(kind);
+            for expiry in [None, Some(0), Some(49)] {
+                row.lease_end = expiry;
+                assert_eq!(
+                    certainty(
+                        DaiSubjectKind::Device,
+                        true,
+                        &[(0, row.clone())],
+                        (49, 49),
+                        50,
+                        false,
+                        &[]
+                    ),
+                    Some(DaiCertainty::Low)
+                );
+            }
+        }
+        let arp = binding(DaiObservationKind::ArpPair);
+        assert_eq!(
+            certainty(
+                DaiSubjectKind::Device,
+                true,
+                &[(0, arp.clone())],
+                (0, 0),
+                20,
+                false,
+                &[]
+            ),
+            Some(DaiCertainty::Low)
+        );
+        let mut dhcp = binding(DaiObservationKind::DhcpLease);
+        dhcp.end = Some(10);
+        assert_eq!(
+            certainty(
+                DaiSubjectKind::Device,
+                true,
+                &[(0, dhcp), (10, arp)],
+                (0, 20),
+                20,
+                false,
+                &[]
+            ),
+            Some(DaiCertainty::Low)
+        );
+        assert_eq!(
+            certainty(DaiSubjectKind::Device, true, &[], (0, 20), 20, false, &[]),
+            Some(DaiCertainty::Low)
+        );
     }
 }

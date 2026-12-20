@@ -291,7 +291,8 @@ impl Env<'_> {
     /// if only its last seen time widened and the row is still the latest
     /// binding evidence of the address; recomputed from the row's time
     /// otherwise. The device holding its MAC is touched if it is bound at
-    /// the address at this sighting's first seen time, and, if its own O20
+    /// the address at this sighting's first seen time or binding is suppressed
+    /// there by a shared-IP declaration, and, if its own O20
     /// binding is open then, the address's switch candidate is cleared when
     /// this sighting was last seen at or after the candidate was written,
     /// as any sighting of the bound MAC between two sightings of the
@@ -349,7 +350,9 @@ impl Env<'_> {
                 // falls between the candidate's sightings.
                 self.clear_candidate(site, ip, last)?;
             }
-            if matches!(target, ArpTarget::Own(_) | ArpTarget::Strong { same: true }) {
+            if matches!(target, ArpTarget::Own(_) | ArpTarget::Strong { same: true })
+                || address.bindings.suppressed(first)
+            {
                 self.touch(edits, device, first, last)?;
             }
         }
@@ -606,7 +609,7 @@ impl Env<'_> {
                 }
             }
             ArpTarget::Own(start) => {
-                bindings.extend(start, last);
+                bindings.extend_seen(start, first, last);
                 if let ArpSwitch::Decide { site, ip, .. } = switch {
                     self.clear_candidate(site, ip, last)?;
                 }

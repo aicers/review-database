@@ -175,6 +175,7 @@ mod range;
 mod recompute;
 mod resolve;
 mod retention;
+mod shared_ip;
 mod software_products;
 mod unknown_fingerprints;
 pub use unknown_fingerprints::{
@@ -228,10 +229,11 @@ pub(super) use self::range::{evidence_from_number, evidence_number};
 pub use self::recompute::DaiRecomputeState;
 pub(crate) use self::recompute::{RECOMPUTE_KEY, RecomputeRow};
 pub use self::resolve::{
-    DAI_EXPLANATION_EVIDENCE_ROWS, DAI_RESOLVE_MAX_ITEMS, DaiDecidingBinding, DaiEvidenceRef,
-    DaiEvidenceSource, DaiExplanation, DaiGapCause, DaiResolveAnswer, DaiResolveError,
-    DaiResolveItem, DaiResolveItemError, DaiResolveWhen, DaiSubjectKind,
+    DAI_EXPLANATION_EVIDENCE_ROWS, DAI_RESOLVE_MAX_ITEMS, DaiCertainty, DaiDecidingBinding,
+    DaiEvidenceRef, DaiEvidenceSource, DaiExplanation, DaiGapCause, DaiResolveAnswer,
+    DaiResolveError, DaiResolveItem, DaiResolveItemError, DaiResolveWhen, DaiSubjectKind,
 };
+pub use self::shared_ip::{DaiSharedIp, DaiSharedIpEntry, DaiSharedIps};
 pub use self::status::{
     DaiCatchupGap, DaiCollectionStatus, DaiCursorLag, DaiDailyCount, DaiKindReceipt,
     DaiSensorCollection, DaiServerDailyCount, DaiSiteCollection,
@@ -346,6 +348,8 @@ pub struct DaiSettings {
     /// The relay site table revision, incremented by every replacement of
     /// the table.
     pub relay_revision: u64,
+    /// The revision of the operator-declared shared IP set.
+    pub shared_ip_revision: u64,
     /// The `NetBIOS` realm table revision, incremented by every replacement of
     /// the table with
     /// [`Store::replace_dai_netbios_realms`](crate::Store::replace_dai_netbios_realms).
@@ -372,6 +376,7 @@ impl Default for DaiSettings {
             kerberos_preauth_realms: Vec::new(),
             revision: 0,
             relay_revision: 0,
+            shared_ip_revision: 0,
             netbios_revision: 0,
         }
     }
@@ -502,6 +507,18 @@ pub struct DaiRelaySites {
 /// caller can `downcast_ref` it. A refused write commits nothing.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum DaiConfigError {
+    /// A shared IP names an unknown site.
+    #[error("shared IP site {site:?} is unknown")]
+    UnknownSharedIpSite { site: String },
+    /// A shared IP is unspecified.
+    #[error("shared IP at site {site:?} is unspecified")]
+    UnspecifiedSharedIp { site: String },
+    /// A shared IP is listed twice.
+    #[error("shared IP {ip} at site {site:?} is repeated")]
+    DuplicateSharedIp { site: String, ip: IpAddr },
+    /// A declared shared IP still names the site.
+    #[error("site {token:?} has shared IPs")]
+    SiteHasSharedIps { token: String },
     /// The expected revision is not the stored one.
     #[error("the expected revision is not the stored revision {stored}")]
     StaleRevision { stored: u64 },
@@ -1048,6 +1065,8 @@ pub(crate) struct Dai<'d> {
     packs: Option<&'d Classification>,
     settings: Map<'d>,
     sites: Map<'d>,
+    shared_ips: Map<'d>,
+    shared_ip_history: Map<'d>,
     relay_sites: Map<'d>,
     sensor_sites: Map<'d>,
     guard: Map<'d>,
@@ -1120,6 +1139,8 @@ impl<'d> Dai<'d> {
             packs: None,
             settings: Map::open(db, super::DAI_CUSTOMER_SETTINGS)?,
             sites: Map::open(db, super::DAI_SITES)?,
+            shared_ips: Map::open(db, super::DAI_SHARED_IPS)?,
+            shared_ip_history: Map::open(db, super::DAI_SHARED_IP_HISTORY)?,
             relay_sites: Map::open(db, super::DAI_RELAY_SITES)?,
             sensor_sites: Map::open(db, super::DAI_SENSOR_SITES)?,
             guard: Map::open(db, super::DAI_SITE_POLICY_GUARD)?,
@@ -1421,6 +1442,7 @@ impl<'d> Dai<'d> {
                 kerberos_preauth_realms: update.kerberos_preauth_realms.clone(),
                 revision: stored.revision.wrapping_add(1),
                 relay_revision: stored.relay_revision,
+                shared_ip_revision: stored.shared_ip_revision,
                 netbios_revision: stored.netbios_revision,
             };
             let mut sites = self.sites_in(txn, customer_id)?;
@@ -1688,6 +1710,16 @@ impl<'d> Dai<'d> {
                 .any(|entry| entry.site == token)
             {
                 return Err(DaiConfigError::SiteInRelayTable {
+                    token: token.to_string(),
+                }
+                .into());
+            }
+            if self
+                .shared_entries(txn, customer_id)?
+                .iter()
+                .any(|entry| entry.site == token)
+            {
+                return Err(DaiConfigError::SiteHasSharedIps {
                     token: token.to_string(),
                 }
                 .into());
@@ -2167,7 +2199,12 @@ impl<'d> Dai<'d> {
             let key = customer_key(customer_id);
             txn.get_for_update_cf(self.guard.cf, &key, EXCLUSIVE)
                 .context("cannot read the DAI site policy guard")?;
-            for map in [&self.sites, &self.relay_sites] {
+            for map in [
+                &self.sites,
+                &self.relay_sites,
+                &self.shared_ips,
+                &self.shared_ip_history,
+            ] {
                 for (key, _) in Self::scan(map, txn, &key)? {
                     txn.delete_cf(map.cf, key)
                         .context("cannot delete DAI configuration")?;

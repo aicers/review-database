@@ -138,7 +138,7 @@ fn set_last_record(f: &Fixture, sensor: &str, time: i64) {
 
 /// Gives `sensor` cursors of O1, O4 and O5 at `time`, each with a finished
 /// send, and a last received record time of `time`.
-fn collecting(f: &Fixture, sensor: &str, time: i64) {
+pub(super) fn collecting(f: &Fixture, sensor: &str, time: i64) {
     for kind in [Kind::DhcpLease, Kind::Kerberos, Kind::Ntlm] {
         set_cursor(f, sensor, kind, time, true);
     }
@@ -433,6 +433,7 @@ fn an_old_device_id_in_a_row_is_answered_as_the_current_one() {
             inactivity: 10 * MINUTE,
             end_estimated: false,
             exclusion_close: false,
+            lease_end: None,
             dhcpv6_client: None,
         },
     );
@@ -1799,6 +1800,7 @@ fn search_by_ip_finds_rows_under_tokens_no_site_holds() {
             inactivity: 10 * MINUTE,
             end_estimated: false,
             exclusion_close: false,
+            lease_end: None,
             dhcpv6_client: None,
         },
     );
@@ -2665,5 +2667,153 @@ fn a_disabled_kind_pending_slot_holds_back_no_resolver_point() {
     assert_eq!(
         cause(&f),
         Some((A.to_string(), DaiComparedValue::ResolverPoint, m(3)))
+    );
+}
+
+#[test]
+fn shared_ip_intervals_survive_late_evidence_and_override_fixed_ips() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    let entry = DaiSharedIpEntry {
+        site: site.clone(),
+        ip: ip("10.0.0.9"),
+        memo: "gateway".into(),
+    };
+    f.applied(A, &long_ack(t(0), "10.0.0.9", 9));
+    let device = f.owner(9);
+    import(
+        &f,
+        CUSTOMER,
+        import_row("asset", &[9], &[(&site, "10.0.0.9")]),
+    );
+    assert_eq!(
+        f.store
+            .replace_dai_shared_ips(CUSTOMER, 0, std::slice::from_ref(&entry), t(30))
+            .unwrap(),
+        1
+    );
+    assert_eq!(f.binding("10.0.0.9", t(0)).end, Some(t(30)));
+    assert!(!f.binding("10.0.0.9", t(0)).end_estimated);
+    f.applied(A, &long_ack(t(60), "10.0.0.9", 9));
+    for item in [
+        at(Some(&site), "10.0.0.9", t(10)),
+        at(Some(&site), "10.0.0.9", t(90)),
+        window(Some(&site), "10.0.0.9", t(10), t(90)),
+    ] {
+        let result = answer(&f, item);
+        assert!(!result.subject.starts_with("dev:"));
+        assert_eq!(result.certainty, None);
+        assert_none(&result.devices);
+        assert_none(&result.evidence_sources);
+        assert!(result.device_name.is_none());
+        assert!(result.classification.is_none());
+        assert_none(&result.explanation.unwrap().bindings);
+    }
+    f.store
+        .replace_dai_shared_ips(CUSTOMER, 1, &[], t(100))
+        .unwrap();
+    f.applied(A, &long_ack(t(120), "10.0.0.9", 9));
+    f.applied(A, &long_ack(t(80), "10.0.0.9", 9));
+    f.applied(A, &long_ack(t(20), "10.0.0.9", 9));
+    assert_eq!(
+        f.spans("10.0.0.9"),
+        vec![(t(0), Some(t(30))), (t(120), None)]
+    );
+    assert_eq!(f.binding("10.0.0.9", t(120)).device, device);
+    assert_eq!(
+        f.binding("10.0.0.9", t(0)).lease_end,
+        Some(t(20) + 86_400 * NS)
+    );
+}
+
+#[test]
+fn lease_certainty_and_expiry_are_always_computed() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    collecting(&f, A, NOW);
+    f.applied(A, &Lease::ack(t(0), "10.0.0.9", 9));
+    assert_eq!(f.binding("10.0.0.9", t(0)).lease_end, Some(t(300)));
+    assert_eq!(
+        f.store
+            .dai_resolve(
+                CUSTOMER,
+                &[at(Some(&site), "10.0.0.9", t(10))],
+                false,
+                t(20)
+            )
+            .unwrap()
+            .remove(0)
+            .unwrap()
+            .certainty,
+        Some(DaiCertainty::High)
+    );
+    assert_eq!(
+        answer(&f, at(Some(&site), "10.0.0.9", t(301))).certainty,
+        Some(DaiCertainty::Low)
+    );
+    assert_eq!(
+        answer(&f, window(Some(&site), "10.0.0.9", t(-1), t(10))).certainty,
+        Some(DaiCertainty::Low)
+    );
+    for (secs, expected) in [(Some(0), Some(t(60))), (None, None)] {
+        let mut lease = Lease::ack(t(60), "10.0.0.9", 9);
+        lease.secs = secs;
+        f.applied(A, &lease);
+        assert_eq!(f.binding("10.0.0.9", t(0)).lease_end, expected);
+    }
+}
+
+#[test]
+fn certainty_reads_actual_evidence_conflicts_and_fixed_ips() {
+    let f = setup();
+    collecting(&f, A, NOW);
+    f.applied(A, &long_ack(t(0), "10.0.0.9", 9));
+    f.observed(A, &kind_tests::dhcpv6(t(1), "fd00::9", None), t(1), t(1));
+    for addr in ["10.0.0.9", "fd00::9"] {
+        for item in [at(None, addr, t(5)), window(None, addr, t(2), t(10))] {
+            let result = f
+                .store
+                .dai_resolve(CUSTOMER, &[item], false, t(20))
+                .unwrap()
+                .remove(0)
+                .unwrap();
+            assert_eq!(result.kind, DaiSubjectKind::Device);
+            assert_eq!(result.certainty, Some(DaiCertainty::High));
+        }
+    }
+    let expiry = f.binding("10.0.0.9", t(0)).lease_end;
+    f.observed(A, &verified("10.0.0.9", "HOST$"), t(30), t(30));
+    assert_eq!(f.binding("10.0.0.9", t(0)).lease_end, expiry);
+    let owner = f.owner(9);
+    f.put(
+        super::super::super::DAI_CONFLICTS,
+        &identifier_key(CUSTOMER, &mac_id(9)),
+        &ConflictRow {
+            devices: [owner, Uuid::from_u128(5)].into_iter().collect(),
+            first: t(0),
+            last: t(1),
+        },
+    );
+    for item in [
+        at(None, "10.0.0.9", t(5)),
+        window(None, "fd00::9", t(2), t(10)),
+    ] {
+        let result = f
+            .store
+            .dai_resolve(CUSTOMER, &[item], false, t(40))
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert_eq!(result.certainty, Some(DaiCertainty::Low));
+    }
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    import(
+        &f,
+        CUSTOMER,
+        import_row("asset", &[9], &[(&site, "10.0.0.8")]),
+    );
+    assert_eq!(
+        answer(&f, at(None, "10.0.0.8", t(5))).certainty,
+        Some(DaiCertainty::Low)
     );
 }

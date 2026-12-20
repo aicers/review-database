@@ -582,6 +582,9 @@ impl Env<'_> {
             let same = bindings.get(start).is_some_and(|r| {
                 r.evidence_kind == kind_number(DaiObservationKind::RadiusSession)
                     && Some(r.device) == held_device
+                    // A declaration's observed close must survive later
+                    // session records, including Stop and inactivity caps.
+                    && r.end.is_none_or(|end| r.end_estimated || order.time < end)
             });
             if !same {
                 state.held.remove(&replay.session);
@@ -637,7 +640,7 @@ impl Env<'_> {
         if closing {
             return Ok(());
         }
-        if let Some(device) = device {
+        if let Some(device) = device.filter(|_| !bindings.suppressed(order.time)) {
             let current = bindings.open_at(order.time);
             let strong_same = current.and_then(|s| bindings.get(s)).is_some_and(|r| {
                 r.device == device
@@ -661,7 +664,10 @@ impl Env<'_> {
                                 && row.device == device
                                 && row.evidence_kind
                                     == kind_number(DaiObservationKind::RadiusSession)
-                                && row.end.is_none()
+                                && row.end.is_none_or(|end| {
+                                    order.time < end
+                                        && bindings.1.iter().any(|(start, _)| *start == end)
+                                })
                                 && order.time <= row.effective_end())
                             .then_some(*start)
                         })
@@ -692,6 +698,7 @@ impl Env<'_> {
                             inactivity: self.inactivity(None),
                             end_estimated: false,
                             exclusion_close: false,
+                            lease_end: None,
                             dhcpv6_client: None,
                         },
                     );
@@ -701,6 +708,7 @@ impl Env<'_> {
                 }
             }
         }
+        bindings.enforce_shared();
         if !state.active.contains_key(&replay.session)
             && let Some(row) = self.radius_row(&replay, device)
         {

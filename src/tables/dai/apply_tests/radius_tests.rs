@@ -11,7 +11,7 @@ const SESSION_CF: &str = "dai radius sessions";
 const ACCOUNT_CF: &str = "dai account bindings";
 const DEVICE_CF: &str = "dai device accounts";
 
-fn radius(time: i64, status: DaiAcctStatus, addr: Option<&str>) -> DaiObservationBody {
+pub(super) fn radius(time: i64, status: DaiAcctStatus, addr: Option<&str>) -> DaiObservationBody {
     DaiObservationBody::RadiusSession {
         time,
         status,
@@ -51,7 +51,7 @@ fn replay_at(f: &Fixture, addr: &str, now: i64) {
     dai.write(|txn| {
         let lock = dai.lock_ip_state(txn, CUSTOMER, &site, ip(addr))?;
         let stored = dai.bindings_in(txn, CUSTOMER, &site, ip(addr))?;
-        let mut current = super::super::binding::Bindings(stored.clone());
+        let mut current = super::super::binding::Bindings(stored.clone(), Vec::new());
         dai.replay_bindings(txn, CUSTOMER, (&site, ip(addr)), &mut current, m(-10), now)?;
         dai.write_bindings(txn, CUSTOMER, &site, ip(addr), &stored, &current.0)?;
         dai.write_ip_state(txn, &lock)
@@ -1087,7 +1087,7 @@ fn address_replay_does_not_conflict_with_an_unrelated_radius_session() {
             attempts.set(attempts.get() + 1);
             let lock = dai.lock_ip_state(txn, CUSTOMER, &site, ip(addr))?;
             let stored = dai.bindings_in(txn, CUSTOMER, &site, ip(addr))?;
-            let mut current = super::super::binding::Bindings(stored.clone());
+            let mut current = super::super::binding::Bindings(stored.clone(), Vec::new());
             dai.replay_bindings(txn, CUSTOMER, (&site, ip(addr)), &mut current, m(-10), NOON)?;
             dai.write_bindings(txn, CUSTOMER, &site, ip(addr), &stored, &current.0)?;
             dai.write_ip_state(txn, &lock)?;
@@ -1156,7 +1156,7 @@ fn radius_replay_retries_when_its_account_is_concurrently_rewritten() {
         attempts.set(attempts.get() + 1);
         let lock = dai.lock_ip_state(txn, CUSTOMER, &site, ip(Y))?;
         let stored = dai.bindings_in(txn, CUSTOMER, &site, ip(Y))?;
-        let mut current = super::super::binding::Bindings(stored.clone());
+        let mut current = super::super::binding::Bindings(stored.clone(), Vec::new());
         dai.replay_bindings(txn, CUSTOMER, (&site, ip(Y)), &mut current, m(-10), NOON)?;
         dai.write_bindings(txn, CUSTOMER, &site, ip(Y), &stored, &current.0)?;
         dai.write_ip_state(txn, &lock)?;
@@ -1798,4 +1798,145 @@ fn retention_before_ipless_discovery_never_restores_a_deleted_account() {
                 .all(|row| exists(row.account))
         );
     }
+}
+
+#[test]
+fn declared_radius_address_keeps_accounts_without_device_bindings_on_replay() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    apply(&f, 0, DaiAcctStatus::Start, Some(Y));
+    f.store
+        .replace_dai_shared_ips(
+            CUSTOMER,
+            0,
+            &[DaiSharedIpEntry {
+                site,
+                ip: ip(Y),
+                memo: String::new(),
+            }],
+            m(1),
+        )
+        .unwrap();
+    apply(&f, 2, DaiAcctStatus::Interim, Some(Y));
+    replay(&f, Y);
+    assert_eq!(f.spans(Y), vec![(m(0), Some(m(1)))]);
+    assert_eq!(products(&f, ACCOUNT_CF).len(), 1);
+    assert_eq!(products(&f, DEVICE_CF).len(), 1);
+    assert_eq!(products(&f, ACCOUNT_CF)[0].end, None);
+    assert_eq!(products(&f, ACCOUNT_CF)[0].last, m(2));
+}
+
+#[test]
+fn shared_declaration_remains_non_estimated_after_radius_stop() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    apply(&f, 0, DaiAcctStatus::Start, Some(Y));
+    f.store
+        .replace_dai_shared_ips(
+            CUSTOMER,
+            0,
+            &[DaiSharedIpEntry {
+                site,
+                ip: ip(Y),
+                memo: String::new(),
+            }],
+            m(1),
+        )
+        .unwrap();
+    apply(&f, 2, DaiAcctStatus::Stop, Some(Y));
+    for recompute in [false, true] {
+        if recompute {
+            replay(&f, Y);
+        }
+        let row = f.binding(Y, m(0));
+        assert_eq!(row.end, Some(m(1)));
+        assert!(!row.end_estimated);
+        assert!(!row.exclusion_close);
+        assert_eq!(products(&f, ACCOUNT_CF)[0].end, Some(m(2)));
+    }
+}
+
+#[test]
+fn radius_certainty_is_high_only_before_its_estimated_tail() {
+    let f = setup();
+    apply(&f, 0, DaiAcctStatus::Start, Some(Y));
+    read_tests::collecting(&f, A, NOON + DAY);
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    let expiry = f.binding(Y, m(0)).effective_end();
+    for when in [
+        crate::DaiResolveWhen::At(m(1)),
+        crate::DaiResolveWhen::Window {
+            from: m(0),
+            to: m(1),
+        },
+    ] {
+        let item = crate::DaiResolveItem {
+            sensors: Vec::new(),
+            site: Some(site.clone()),
+            ip: ip(Y),
+            when,
+        };
+        for (now, expected) in [(m(2), DaiCertainty::High), (expiry + 1, DaiCertainty::Low)] {
+            let result = f
+                .store
+                .dai_resolve(CUSTOMER, std::slice::from_ref(&item), false, now)
+                .unwrap()
+                .remove(0)
+                .unwrap();
+            assert_eq!(result.kind, DaiSubjectKind::Device);
+            assert_eq!(result.certainty, Some(expected));
+        }
+    }
+    assert_eq!(f.binding(Y, m(0)).lease_end, None);
+}
+
+#[test]
+fn shared_radius_sessions_do_not_displace_accounts_and_resume_after_undeclaration() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.store
+        .replace_dai_shared_ips(
+            CUSTOMER,
+            0,
+            &[DaiSharedIpEntry {
+                site,
+                ip: ip(Y),
+                memo: String::new(),
+            }],
+            m(0),
+        )
+        .unwrap();
+    apply(&f, 1, DaiAcctStatus::Start, Some(Y));
+    let mut other = radius(m(2), DaiAcctStatus::Start, Some(Y));
+    if let DaiObservationBody::RadiusSession {
+        session_id,
+        user,
+        calling_mac,
+        ..
+    } = &mut other
+    {
+        *session_id = "other-session".into();
+        *user = "bob@example.test".into();
+        *calling_mac = Some([0, 0, 0, 0, 0, 8]);
+    }
+    f.observed(A, &other, m(2), m(2));
+    for cf in [ACCOUNT_CF, DEVICE_CF] {
+        let rows = products(&f, cf);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.end.is_none()));
+    }
+    assert_eq!(f.spans(Y), Vec::new());
+    f.store
+        .replace_dai_shared_ips(CUSTOMER, 1, &[], m(3))
+        .unwrap();
+    apply(&f, 4, DaiAcctStatus::Interim, Some(Y));
+    // A late record within the past declaration must not reopen a binding.
+    apply(&f, 2, DaiAcctStatus::Interim, Some(Y));
+    assert_eq!(f.spans(Y), [(m(4), None)]);
+    let accounts = f.rows(ACCOUNT_CF);
+    let devices = f.rows(DEVICE_CF);
+    replay(&f, Y);
+    assert_eq!(f.spans(Y), [(m(4), None)]);
+    assert_eq!(f.rows(ACCOUNT_CF), accounts);
+    assert_eq!(f.rows(DEVICE_CF), devices);
 }

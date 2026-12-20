@@ -960,7 +960,7 @@ impl Dai<'_> {
             else {
                 continue;
             };
-            let mut current = Bindings(stored.clone());
+            let mut current = Bindings(stored.clone(), Vec::new());
             for row in current.0.values_mut() {
                 if absorbed_set.contains(&row.device) {
                     row.device = survivor;
@@ -1183,7 +1183,7 @@ impl Dai<'_> {
             else {
                 continue;
             };
-            let mut current = Bindings(stored.clone());
+            let mut current = Bindings(stored.clone(), Vec::new());
             for row in current.0.values_mut() {
                 if row.device == original && chosen.contains(&row.evidence_identifier) {
                     row.device = new;
@@ -1206,7 +1206,10 @@ impl Dai<'_> {
             else {
                 continue;
             };
-            let bindings = Bindings(self.bindings_in(txn, customer, &row.site, row.ip)?);
+            let bindings = Bindings(
+                self.bindings_in(txn, customer, &row.site, row.ip)?,
+                Vec::new(),
+            );
             let time = row.observed.last_seen;
             if bindings
                 .covering(time, time)

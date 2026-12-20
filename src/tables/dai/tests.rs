@@ -333,6 +333,7 @@ fn a_customer_without_settings_reads_the_defaults() {
             kerberos_preauth_realms: Vec::new(),
             revision: 0,
             relay_revision: 0,
+            shared_ip_revision: 0,
             netbios_revision: 0,
         }
     );
@@ -1961,4 +1962,33 @@ fn keys_order_by_their_components() {
     // A prefix read by sensor name covers that sensor's rows only.
     assert!(!sensor_site_key("ab", 0).starts_with(&sensor_key("a")));
     assert!(sensor_site_key("a", 0).starts_with(&sensor_key("a")));
+}
+
+#[test]
+fn shared_ip_prevents_site_removal() {
+    let f = setup();
+    let site = f.create("Shared", &[], at(0, 0)).unwrap();
+    f.store
+        .replace_dai_shared_ips(
+            CUSTOMER,
+            0,
+            &[DaiSharedIpEntry {
+                site: site.clone(),
+                ip: "10.0.0.9".parse().unwrap(),
+                memo: String::new(),
+            }],
+            at(1, 0),
+        )
+        .unwrap();
+    let error = f.dai().remove_site(CUSTOMER, &site, &at(2, 0)).unwrap_err();
+    assert_eq!(
+        dai_error(&error),
+        &DaiConfigError::SiteHasSharedIps {
+            token: site.clone()
+        }
+    );
+    f.store
+        .replace_dai_shared_ips(CUSTOMER, 1, &[], at(3, 0))
+        .unwrap();
+    f.dai().remove_site(CUSTOMER, &site, &at(4, 0)).unwrap();
 }

@@ -2566,3 +2566,627 @@ mod operator_tests;
 mod read_tests;
 
 mod radius_tests;
+
+#[test]
+fn shared_ip_replacements_validate_atomically_and_keep_declaration_times() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    let before = f.store.dai_settings(CUSTOMER).unwrap();
+    let entry = DaiSharedIpEntry {
+        site: site.clone(),
+        ip: ip("10.0.0.9"),
+        memo: "private memo".into(),
+    };
+    for (revision, entries) in [
+        (1, vec![entry.clone()]),
+        (
+            0,
+            vec![DaiSharedIpEntry {
+                site: "missing".into(),
+                ..entry.clone()
+            }],
+        ),
+        (
+            0,
+            vec![DaiSharedIpEntry {
+                ip: ip("0.0.0.0"),
+                ..entry.clone()
+            }],
+        ),
+        (
+            0,
+            vec![DaiSharedIpEntry {
+                ip: ip("::"),
+                ..entry.clone()
+            }],
+        ),
+        (0, vec![entry.clone(), entry.clone()]),
+    ] {
+        let error = f
+            .store
+            .replace_dai_shared_ips(CUSTOMER, revision, &entries, t(10))
+            .unwrap_err();
+        assert!(error.downcast_ref::<DaiConfigError>().is_some());
+        assert!(!error.to_string().contains("private memo"));
+        assert_eq!(f.store.dai_settings(CUSTOMER).unwrap(), before);
+        assert_eq!(
+            f.store.dai_shared_ips(CUSTOMER).unwrap().entries,
+            Vec::new()
+        );
+    }
+    f.store
+        .replace_dai_shared_ips(CUSTOMER, 0, std::slice::from_ref(&entry), t(10))
+        .unwrap();
+    let mut after = f.store.dai_settings(CUSTOMER).unwrap();
+    assert_eq!(after.shared_ip_revision, 1);
+    after.shared_ip_revision = before.shared_ip_revision;
+    assert_eq!(after, before);
+    let updated = DaiSharedIpEntry {
+        memo: "updated".into(),
+        ..entry
+    };
+    f.store
+        .replace_dai_shared_ips(CUSTOMER, 1, &[updated], t(20))
+        .unwrap();
+    let entries = f.store.dai_shared_ips(CUSTOMER).unwrap();
+    assert_eq!(entries.revision, 2);
+    assert_eq!(entries.entries[0].declared_at, t(10));
+    assert_eq!(entries.entries[0].memo, "updated");
+}
+
+#[test]
+fn shared_ips_and_history_survive_online_restore_and_customer_deletion() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.store
+        .replace_dai_shared_ips(
+            CUSTOMER,
+            0,
+            &[DaiSharedIpEntry {
+                site,
+                ip: ip("10.0.0.9"),
+                memo: "gateway".into(),
+            }],
+            t(10),
+        )
+        .unwrap();
+    let expected = f.store.dai_shared_ips(CUSTOMER).unwrap();
+    let history = f.rows(super::super::DAI_SHARED_IP_HISTORY);
+    assert_eq!(history.len(), 1);
+    let Fixture {
+        store,
+        _permit,
+        dirs: _dirs,
+    } = f;
+    let store = std::sync::Arc::new(std::sync::RwLock::new(Rc::try_unwrap(store).ok().unwrap()));
+    crate::backup::create(&store, true, 2).unwrap();
+    store
+        .read()
+        .unwrap()
+        .delete_dai_customer(CUSTOMER, &[])
+        .unwrap();
+    assert_eq!(
+        store
+            .read()
+            .unwrap()
+            .dai_shared_ips(CUSTOMER)
+            .unwrap()
+            .entries,
+        Vec::new()
+    );
+    let history_rows = || {
+        let guard = store.read().unwrap();
+        let dai = guard.dai();
+        dai.read(|txn| Dai::scan(&dai.shared_ip_history, txn, &customer_key(CUSTOMER)))
+            .unwrap()
+    };
+    assert_eq!(history_rows(), Vec::new());
+    store.write().unwrap().restore_from_backup(1).unwrap();
+    assert_eq!(
+        store.read().unwrap().dai_shared_ips(CUSTOMER).unwrap(),
+        expected
+    );
+    assert_eq!(history_rows(), history);
+}
+
+#[test]
+fn shared_ip_suppresses_dhcp_arp_kerberos_and_dhcpv6_bindings() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(t(0), "10.0.0.8", 9));
+    let entries: Vec<_> = ["10.0.0.9", "fd00::9"]
+        .into_iter()
+        .map(|addr| DaiSharedIpEntry {
+            site: site.clone(),
+            ip: ip(addr),
+            memo: String::new(),
+        })
+        .collect();
+    f.store
+        .replace_dai_shared_ips(CUSTOMER, 0, &entries, t(10))
+        .unwrap();
+    f.applied(A, &Lease::ack(t(20), "10.0.0.9", 9));
+    f.observed(A, &verified("10.0.0.9", "HOST$"), t(30), t(30));
+    f.observed(A, &arp_tests::arp(9, "10.0.0.9"), t(40), t(40));
+    f.observed(A, &kind_tests::dhcpv6(t(50), "fd00::9", None), t(50), t(50));
+    assert_eq!(f.spans("10.0.0.9"), Vec::new());
+    assert_eq!(f.spans("fd00::9"), Vec::new());
+    f.applied(A, &Lease::ack(t(15), "10.0.0.9", 9));
+    assert_eq!(f.spans("10.0.0.9"), Vec::new());
+    assert_ne!(f.rows(super::super::DAI_EVIDENCE), Vec::new());
+}
+
+#[test]
+fn shared_ip_repeated_arp_touches_its_mac_owner_without_binding() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.store
+        .replace_dai_shared_ips(
+            CUSTOMER,
+            0,
+            &[DaiSharedIpEntry {
+                site,
+                ip: ip("10.0.0.9"),
+                memo: String::new(),
+            }],
+            t(10),
+        )
+        .unwrap();
+    let body = arp_tests::arp(9, "10.0.0.9");
+    f.observed(A, &body, t(20), t(20));
+    let device = f.owner(9);
+    assert_eq!(f.device(device).last_seen, Some(t(20)));
+    let identifier = f.identifier(&mac_id(9)).unwrap();
+    f.observed(A, &body, t(20), t(40));
+    assert_eq!(f.device(device).last_seen, Some(t(40)));
+    assert_eq!(f.identifier(&mac_id(9)).unwrap(), identifier);
+    assert_eq!(f.devices().len(), 1);
+    assert_eq!(f.spans("10.0.0.9"), Vec::new());
+}
+
+#[test]
+fn shared_ip_repeated_arp_across_declaration_matches_full_replay() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    let addr = ip("10.0.0.9");
+    let body = arp_tests::arp(9, "10.0.0.9");
+    f.observed(A, &body, t(0), t(0));
+    f.store
+        .replace_dai_shared_ips(
+            CUSTOMER,
+            0,
+            &[DaiSharedIpEntry {
+                site: site.clone(),
+                ip: addr,
+                memo: String::new(),
+            }],
+            t(10),
+        )
+        .unwrap();
+    f.observed(A, &body, t(0), t(20));
+    let row = f.binding("10.0.0.9", t(0));
+    assert_eq!(row.last_strong, t(20));
+    assert_eq!(row.end, Some(t(10)));
+    assert!(!row.end_estimated);
+    assert!(!row.exclusion_close);
+    let immediate = f.binding_rows(CUSTOMER);
+    // Compare every field after full replay, both while declared and after
+    // undeclaration has made the interval historical.
+    for undeclare in [false, true] {
+        if undeclare {
+            f.store
+                .replace_dai_shared_ips(CUSTOMER, 1, &[], t(30))
+                .unwrap();
+        }
+        let dai = f.store.dai();
+        dai.write(|txn| {
+            let lock = dai.lock_ip_state(txn, CUSTOMER, &site, addr)?;
+            let stored = dai.bindings_in(txn, CUSTOMER, &site, addr)?;
+            let mut current = binding::Bindings(stored.clone(), Vec::new());
+            dai.replay_bindings(txn, CUSTOMER, (&site, addr), &mut current, i64::MIN, t(40))?;
+            dai.write_bindings(txn, CUSTOMER, &site, addr, &stored, &current.0)?;
+            dai.write_ip_state(txn, &lock)
+        })
+        .unwrap();
+        assert_eq!(f.binding_rows(CUSTOMER), immediate);
+    }
+}
+
+#[test]
+fn shared_ip_verified_o4_confirms_owned_identifier_and_touches_without_binding() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(t(0), "10.0.0.8", 9));
+    f.observed(A, &verified("10.0.0.8", "HOST$"), t(5), t(5));
+    let device = f.owner(9);
+    let id = Identifier {
+        kind: IdentifierKind::MachineAccount,
+        value: "HOST$@CORP.EXAMPLE".into(),
+    };
+    let binding = f.binding("10.0.0.8", t(0));
+    f.store
+        .replace_dai_shared_ips(
+            CUSTOMER,
+            0,
+            &[DaiSharedIpEntry {
+                site,
+                ip: ip("10.0.0.9"),
+                memo: String::new(),
+            }],
+            t(10),
+        )
+        .unwrap();
+    // An unowned account cannot identify a device at the shared address.
+    f.observed(A, &verified("10.0.0.9", "OTHER$"), t(20), t(20));
+    assert!(
+        f.identifier(&Identifier {
+            kind: IdentifierKind::MachineAccount,
+            value: "OTHER$@CORP.EXAMPLE".into(),
+        })
+        .is_none()
+    );
+    assert_eq!(f.device(device).last_seen, Some(t(5)));
+    // Even without a binding before the boundary, the owned account is
+    // confirmed when its observation interval overlaps the declaration.
+    f.observed(A, &verified("10.0.0.9", "HOST$"), t(5), t(20));
+    assert_eq!(f.identifier(&id).unwrap().last_confirmed, t(20));
+    assert_eq!(f.device(device).last_seen, Some(t(20)));
+    f.observed(A, &verified("10.0.0.9", "HOST$"), t(30), t(40));
+    let row = f.identifier(&id).unwrap();
+    assert_eq!(row.device, Some(device));
+    assert_eq!(row.last_confirmed, t(40));
+    assert_eq!(f.device(device).last_seen, Some(t(40)));
+    // Verification remains mandatory even when the account already has an owner.
+    f.update_settings(|update| update.kerberos_preauth_realms.clear());
+    f.observed(A, &verified("10.0.0.9", "HOST$"), t(50), t(50));
+    assert_eq!(f.identifier(&id).unwrap(), row);
+    assert_eq!(f.device(device).last_seen, Some(t(40)));
+    assert_eq!(f.binding("10.0.0.8", t(0)), binding);
+    assert_eq!(f.spans("10.0.0.9"), Vec::new());
+    assert_eq!(f.devices().len(), 1);
+}
+
+#[test]
+fn shared_ips_sort_across_sites_and_leave_sensor_epochs_unchanged() {
+    let f = setup();
+    let sites = [
+        f.store.ensure_default_site(CUSTOMER).unwrap(),
+        f.store.create_dai_site(CUSTOMER, "Shared", &[]).unwrap(),
+    ];
+    let epochs = [
+        f.store.dai_sensor_config_epoch(A).unwrap(),
+        f.store.dai_sensor_config_epoch(B).unwrap(),
+    ];
+    let entries: Vec<_> = sites
+        .iter()
+        .rev()
+        .flat_map(|site| {
+            ["::1", "10.0.0.10", "10.0.0.2"]
+                .into_iter()
+                .map(|addr| DaiSharedIpEntry {
+                    site: site.clone(),
+                    ip: ip(addr),
+                    memo: addr.into(),
+                })
+        })
+        .collect();
+    f.store
+        .replace_dai_shared_ips(CUSTOMER, 0, &entries, t(10))
+        .unwrap();
+    let actual = f.store.dai_shared_ips(CUSTOMER).unwrap();
+    let mut expected = entries;
+    expected.sort_unstable_by(|a, b| (&a.site, a.ip).cmp(&(&b.site, b.ip)));
+    assert_eq!(
+        actual
+            .entries
+            .iter()
+            .map(|e| (&e.site, e.ip, &e.memo, e.declared_at))
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|e| (&e.site, e.ip, &e.memo, t(10)))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        [
+            f.store.dai_sensor_config_epoch(A).unwrap(),
+            f.store.dai_sensor_config_epoch(B).unwrap()
+        ],
+        epochs
+    );
+    f.update_settings(|update| update.inactivity_multiplier = 7);
+    assert_eq!(f.store.dai_shared_ips(CUSTOMER).unwrap(), actual);
+}
+
+#[test]
+fn pre_declaration_renewal_cannot_extend_an_inactive_binding_past_declaration() {
+    for undeclare in [false, true] {
+        let f = setup();
+        let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+        let mut lease = Lease::ack(t(0), "10.0.0.9", 9);
+        lease.secs = Some(100);
+        f.applied(A, &lease);
+        assert_eq!(f.binding("10.0.0.9", t(0)).effective_end(), t(200));
+        f.store
+            .replace_dai_shared_ips(
+                CUSTOMER,
+                0,
+                &[DaiSharedIpEntry {
+                    site,
+                    ip: ip("10.0.0.9"),
+                    memo: String::new(),
+                }],
+                t(300),
+            )
+            .unwrap();
+        if undeclare {
+            f.store
+                .replace_dai_shared_ips(CUSTOMER, 1, &[], t(400))
+                .unwrap();
+        }
+        lease.time = t(150);
+        f.applied(A, &lease);
+        let row = f.binding("10.0.0.9", t(0));
+        assert_eq!(row.end, Some(t(300)));
+        assert!(!row.end_estimated);
+        // An earlier ACK forces replay of the renewal through the same interval.
+        lease.time = t(50);
+        f.applied(A, &lease);
+        assert_eq!(f.binding("10.0.0.9", t(0)), row);
+    }
+}
+
+#[test]
+fn declaration_replays_earlier_leases_and_removes_already_applied_future_bindings() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &Lease::ack(t(0), "10.0.0.9", 9));
+    let original = f.binding("10.0.0.9", t(0));
+    let mut renewal = Lease::ack(t(20), "10.0.0.9", 9);
+    renewal.secs = Some(600);
+    f.applied(A, &renewal);
+    f.applied(A, &Lease::ack(t(30), "10.0.0.9", 8));
+    assert_eq!(f.spans("10.0.0.9").len(), 2);
+    f.store
+        .replace_dai_shared_ips(
+            CUSTOMER,
+            0,
+            &[DaiSharedIpEntry {
+                site,
+                ip: ip("10.0.0.9"),
+                memo: String::new(),
+            }],
+            t(10),
+        )
+        .unwrap();
+    assert_eq!(f.spans("10.0.0.9"), [(t(0), Some(t(10)))]);
+    let closed = f.binding("10.0.0.9", t(0));
+    assert_eq!(closed.last_strong, original.last_strong);
+    assert_eq!(closed.lease_end, original.lease_end);
+    assert!(!closed.end_estimated);
+}
+
+#[test]
+fn undeclaration_restores_already_applied_future_evidence_before_recomputation() {
+    for prior_binding in [false, true] {
+        for ack_time in [20, 30] {
+            let f = setup();
+            let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+            if prior_binding {
+                f.applied(A, &Lease::ack(t(0), "10.0.0.9", 9));
+            }
+            f.store
+                .replace_dai_shared_ips(
+                    CUSTOMER,
+                    0,
+                    &[DaiSharedIpEntry {
+                        site: site.clone(),
+                        ip: ip("10.0.0.9"),
+                        memo: String::new(),
+                    }],
+                    t(10),
+                )
+                .unwrap();
+            f.applied(A, &Lease::ack(t(15), "10.0.0.9", 8));
+            let mut future = Lease::ack(t(ack_time), "10.0.0.9", 9);
+            future.secs = Some(600);
+            f.applied(A, &future);
+            let closed = if prior_binding {
+                vec![(t(0), Some(t(10)))]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(f.spans("10.0.0.9"), closed);
+
+            f.store
+                .replace_dai_shared_ips(CUSTOMER, 1, &[], t(20))
+                .unwrap();
+            let mut expected = closed;
+            expected.push((t(ack_time), None));
+            assert_eq!(f.spans("10.0.0.9"), expected);
+            let restored = f.binding("10.0.0.9", t(ack_time));
+            assert_eq!(restored.last_strong, t(ack_time));
+            assert_eq!(restored.lease_end, Some(t(ack_time + 600)));
+            let immediate = f.binding_rows(CUSTOMER);
+
+            let dai = f.dai();
+            dai.write(|txn| {
+                let addr = ip("10.0.0.9");
+                let lock = dai.lock_ip_state(txn, CUSTOMER, &site, addr)?;
+                let stored = dai.bindings_in(txn, CUSTOMER, &site, addr)?;
+                let mut current = binding::Bindings(stored.clone(), Vec::new());
+                dai.replay_bindings(txn, CUSTOMER, (&site, addr), &mut current, i64::MIN, t(40))?;
+                dai.write_bindings(txn, CUSTOMER, &site, addr, &stored, &current.0)?;
+                dai.write_ip_state(txn, &lock)
+            })
+            .unwrap();
+            assert_eq!(f.binding_rows(CUSTOMER), immediate);
+        }
+    }
+}
+
+/// Compares complete binding rows across arrival orders, normalizing only the
+/// randomly assigned site token and device UUID. Replay must preserve both.
+#[test]
+#[allow(clippy::too_many_lines)] // Exercise the same arrival/replay matrix for all binding evidence.
+fn shared_declaration_boundaries_match_live_late_and_full_replay() {
+    use review_protocol::types::DaiAcctStatus;
+
+    for kind in [
+        Kind::DhcpLease,
+        Kind::Kerberos,
+        Kind::ArpPair,
+        Kind::RadiusSession,
+        Kind::Dhcpv6Lease,
+    ] {
+        let mut expected = None;
+        for late in [false, true] {
+            let f = setup();
+            let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+            let addr = if kind == Kind::Dhcpv6Lease {
+                "fd00::9"
+            } else {
+                "10.0.0.9"
+            };
+            let body = |at| match kind {
+                Kind::DhcpLease => Lease::ack(t(at), addr, 9).body(),
+                Kind::Kerberos => verified(addr, "HOST$"),
+                Kind::ArpPair => arp_tests::arp(9, addr),
+                Kind::RadiusSession => {
+                    radius_tests::radius(t(at), DaiAcctStatus::Interim, Some(addr))
+                }
+                Kind::Dhcpv6Lease => kind_tests::dhcpv6(t(at), addr, None),
+                _ => unreachable!(),
+            };
+            if kind == Kind::Dhcpv6Lease {
+                // O31 links to an existing MAC owner and never creates one.
+                f.applied(A, &Lease::ack(t(-1), "10.0.0.8", 9));
+            }
+            if kind == Kind::Kerberos {
+                f.applied(A, &Lease::ack(t(0), addr, 9));
+                // A distinct wire realm spelling seeds the same normalized
+                // account without merging this evidence's seen interval.
+                f.observed(A, &krb(addr, REALM, "HOST$", 11, 2), t(1), t(1));
+            } else {
+                f.observed(A, &body(0), t(0), t(0));
+            }
+            let first = if kind == Kind::ArpPair { 0 } else { 5 };
+            if !late {
+                f.observed(A, &body(5), t(first), t(5));
+            }
+            f.store
+                .replace_dai_shared_ips(
+                    CUSTOMER,
+                    0,
+                    &[DaiSharedIpEntry {
+                        site: site.clone(),
+                        ip: ip(addr),
+                        memo: String::new(),
+                    }],
+                    t(10),
+                )
+                .unwrap();
+            // A later verified but unowned account advances the address order
+            // without adding a binding or identifier. The older record below
+            // must take the late-application/recomputation path.
+            if late {
+                f.observed(A, &verified(addr, "UNOWNED$"), t(25), t(25));
+            }
+            if matches!(kind, Kind::Kerberos | Kind::ArpPair) {
+                f.observed(A, &body(5), t(first), t(20));
+            } else {
+                f.observed(A, &body(20), t(20), t(20));
+                if late {
+                    f.observed(A, &body(5), t(5), t(5));
+                }
+            }
+            let snapshot = || {
+                f.binding_rows(CUSTOMER)
+                    .into_iter()
+                    .filter(|(_, address, _, _)| *address == ip(addr))
+                    .collect::<Vec<_>>()
+            };
+            let immediate = snapshot();
+            assert_eq!(immediate.len(), 1, "{kind:?}, late={late}");
+            let row = &immediate.first().unwrap().3;
+            assert_eq!(row.end, Some(t(10)), "{kind:?}, late={late}");
+            assert!(!row.end_estimated);
+            assert!(!row.exclusion_close);
+            let device = row.device;
+            assert_eq!(f.device(device).last_seen, Some(t(20)));
+            if kind == Kind::Kerberos {
+                assert_eq!(
+                    f.identifier(&Identifier {
+                        kind: IdentifierKind::MachineAccount,
+                        value: "HOST$@CORP.EXAMPLE".into(),
+                    })
+                    .unwrap()
+                    .last_confirmed,
+                    t(20)
+                );
+            }
+            let mut normalized = immediate.clone();
+            for (site, _, _, row) in &mut normalized {
+                site.clear();
+                row.device = Uuid::nil();
+            }
+            if let Some(expected) = &expected {
+                assert_eq!(&normalized, expected, "{kind:?}, late={late}");
+            } else {
+                expected = Some(normalized);
+            }
+            // Retest replay while declared and after the interval becomes
+            // historical. Account products must survive both operations.
+            for undeclare in [false, true] {
+                if undeclare {
+                    f.store
+                        .replace_dai_shared_ips(CUSTOMER, 1, &[], t(30))
+                        .unwrap();
+                }
+                let products: Vec<_> = ["dai account bindings", "dai device accounts"]
+                    .into_iter()
+                    .map(|cf| f.rows(cf))
+                    .collect();
+                let dai = f.store.dai();
+                dai.write(|txn| {
+                    let lock = dai.lock_ip_state(txn, CUSTOMER, &site, ip(addr))?;
+                    let stored = dai.bindings_in(txn, CUSTOMER, &site, ip(addr))?;
+                    let mut current = binding::Bindings(stored.clone(), Vec::new());
+                    dai.replay_bindings(
+                        txn,
+                        CUSTOMER,
+                        (&site, ip(addr)),
+                        &mut current,
+                        i64::MIN,
+                        t(40),
+                    )?;
+                    dai.write_bindings(txn, CUSTOMER, &site, ip(addr), &stored, &current.0)?;
+                    dai.write_ip_state(txn, &lock)
+                })
+                .unwrap();
+                assert_eq!(
+                    snapshot(),
+                    immediate,
+                    "{kind:?}, late={late}, undeclare={undeclare}"
+                );
+                assert_eq!(
+                    products,
+                    ["dai account bindings", "dai device accounts"]
+                        .into_iter()
+                        .map(|cf| f.rows(cf))
+                        .collect::<Vec<_>>()
+                );
+                if kind == Kind::RadiusSession {
+                    assert!(products.iter().all(|rows| rows.len() == 1));
+                    for rows in &products {
+                        let row: super::radius::RadiusAccountRow =
+                            super::super::deserialize(&rows.first().unwrap().1).unwrap();
+                        assert_eq!(row.last, t(20));
+                        assert_eq!(row.end, None);
+                        assert!(!row.end_estimated);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -93,23 +93,24 @@ pub use self::dai::{
     DaiActiveQueryResult, DaiActiveQueryRound, DaiActiveQuerySettings, DaiActiveQuerySite,
     DaiActiveQuerySiteState, DaiActiveQuerySsdp, DaiActiveQueryStatus, DaiActiveQueryValue,
     DaiActivity, DaiActivityChange, DaiAliasReason, DaiBatchError, DaiBindingSpan, DaiCatchupGap,
-    DaiChangeKind, DaiChangeOp, DaiChangeSource, DaiCollectionStatus, DaiComparedValue,
-    DaiConfigError, DaiCurrentIp, DaiCursorLag, DaiDailyCount, DaiDecidingBinding, DaiDeviceAlias,
-    DaiDeviceBinding, DaiDeviceChange, DaiDeviceDetail, DaiDeviceError, DaiDeviceFilter,
-    DaiDeviceIdentifier, DaiDeviceListRow, DaiDeviceName, DaiDevicesByIdError, DaiDhcpFingerprint,
-    DaiEvidenceRef, DaiEvidenceSource, DaiExplanation, DaiFieldChange, DaiFingerprintExport,
-    DaiFingerprintExportRow, DaiFingerprintKind, DaiFingerprintLabel, DaiFingerprintLabelError,
-    DaiFingerprintLabelFields, DaiFingerprintPageKey, DaiGapCause, DaiIdentifier,
-    DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome, DaiImportRow, DaiImportRowError,
-    DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter, DaiIpDeviceRow, DaiKindReceipt, DaiLogon,
-    DaiLogonKey, DaiNameSource, DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworks,
-    DaiObservationKindSetting, DaiObservedAttribute, DaiOrigin, DaiPage, DaiPageDirection,
-    DaiPageRequest, DaiPendingHead, DaiRangeCandidate, DaiRangeError, DaiRecomputeState,
-    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveError, DaiResolveItem,
-    DaiResolveItemError, DaiResolveWhen, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult,
-    DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount, DaiService, DaiSettings,
-    DaiSettingsUpdate, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware,
-    DaiSoftwareProduct, DaiSoftwareProductVersion, DaiStoreOutcome, DaiSubjectKind, DaiTimeRange,
+    DaiCertainty, DaiChangeKind, DaiChangeOp, DaiChangeSource, DaiCollectionStatus,
+    DaiComparedValue, DaiConfigError, DaiCurrentIp, DaiCursorLag, DaiDailyCount,
+    DaiDecidingBinding, DaiDeviceAlias, DaiDeviceBinding, DaiDeviceChange, DaiDeviceDetail,
+    DaiDeviceError, DaiDeviceFilter, DaiDeviceIdentifier, DaiDeviceListRow, DaiDeviceName,
+    DaiDevicesByIdError, DaiDhcpFingerprint, DaiEvidenceRef, DaiEvidenceSource, DaiExplanation,
+    DaiFieldChange, DaiFingerprintExport, DaiFingerprintExportRow, DaiFingerprintKind,
+    DaiFingerprintLabel, DaiFingerprintLabelError, DaiFingerprintLabelFields,
+    DaiFingerprintPageKey, DaiGapCause, DaiIdentifier, DaiIdentifierKind, DaiIgnoredRange,
+    DaiImportOutcome, DaiImportRow, DaiImportRowError, DaiIpActiveKind, DaiIpActiveQuery,
+    DaiIpDeviceFilter, DaiIpDeviceRow, DaiKindReceipt, DaiLogon, DaiLogonKey, DaiNameSource,
+    DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworks, DaiObservationKindSetting,
+    DaiObservedAttribute, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiPendingHead,
+    DaiRangeCandidate, DaiRangeError, DaiRecomputeState, DaiRelaySite, DaiRelaySites,
+    DaiResolveAnswer, DaiResolveError, DaiResolveItem, DaiResolveItemError, DaiResolveWhen,
+    DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiSensorCollection,
+    DaiServerDailyCount, DaiService, DaiSettings, DaiSettingsUpdate, DaiSharedIp, DaiSharedIpEntry,
+    DaiSharedIps, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware, DaiSoftwareProduct,
+    DaiSoftwareProductVersion, DaiStoreOutcome, DaiSubjectKind, DaiTimeRange,
     DaiUnknownFingerprint, DaiVerdict, dai_network_digest,
 };
 pub(crate) use self::engine_instance::{
@@ -239,6 +240,10 @@ pub(super) const CUSTOMER_NETWORKS: &str = "customer networks";
 // each; see `dai`.
 /// The DAI settings of each customer.
 pub(super) const DAI_CUSTOMER_SETTINGS: &str = "dai customer settings";
+/// The operator-declared shared addresses of each customer.
+pub(super) const DAI_SHARED_IPS: &str = "dai shared ips";
+/// The shared declaration intervals retained for binding replay.
+pub(super) const DAI_SHARED_IP_HISTORY: &str = "dai shared ip history";
 /// The site of each DHCP relay of each customer.
 pub(super) const DAI_RELAY_SITES: &str = "dai relay sites";
 /// The history of the site of each sensor.
@@ -520,7 +525,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 158] = [
+pub(crate) const MAP_NAMES: [&str; 160] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -596,6 +601,8 @@ pub(crate) const MAP_NAMES: [&str; 158] = [
     SENTA_ENDPOINTS,
     DAI_CUSTOMER_SETTINGS,
     DAI_RELAY_SITES,
+    DAI_SHARED_IPS,
+    DAI_SHARED_IP_HISTORY,
     DAI_SENSOR_SITES,
     DAI_SENSOR_STATE,
     DAI_SITE_POLICY_GUARD,
