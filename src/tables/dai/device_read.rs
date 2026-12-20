@@ -274,7 +274,7 @@ pub struct DaiPage<T> {
 }
 
 /// Returns the page `request` selects of `rows`, which are in key order.
-fn page<K: Ord, T>(rows: Vec<(K, T)>, request: &DaiPageRequest<K>) -> DaiPage<T> {
+pub(super) fn page<K: Ord, T>(rows: Vec<(K, T)>, request: &DaiPageRequest<K>) -> DaiPage<T> {
     let total = rows.len();
     let limit = request.limit;
     match request.direction {
@@ -312,6 +312,8 @@ fn page<K: Ord, T>(rows: Vec<(K, T)>, request: &DaiPageRequest<K>) -> DaiPage<T>
 /// The filter of the device list; each field absent matches every device.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DaiDeviceFilter {
+    /// Matches membership in the unknown fingerprint device index.
+    pub fingerprint: Option<(super::DaiFingerprintKind, String)>,
     /// The site tokens; matched against the device's current IPs, or its
     /// latest binding when it has none.
     pub sites: Option<Vec<String>>,
@@ -770,6 +772,8 @@ impl Dai<'_> {
         now: i64,
     ) -> Result<DaiPage<DaiDeviceListRow>> {
         let snapshot = self.db.snapshot();
+        #[cfg(test)]
+        super::unknown_fingerprints::run_after_read_snapshot_hook(self.db);
         // A starting id is followed through its alias like any other device
         // id, so a page from an old id starts where the current device is.
         let request = DaiPageRequest {
@@ -785,6 +789,11 @@ impl Dai<'_> {
         let network = filter.network.as_ref();
         let mut rows = Vec::new();
         for (device, row) in self.devices_in(&snapshot, customer)? {
+            if let Some((kind, hash)) = &filter.fingerprint
+                && !self.fingerprint_has_device(&snapshot, customer, *kind, hash, device)?
+            {
+                continue;
+            }
             let verdict = DaiVerdict::from(row.verdict);
             let activity = DaiActivity::from(row.activity);
             if filter

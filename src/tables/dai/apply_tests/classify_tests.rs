@@ -1,6 +1,7 @@
 //! Tests of the stored device classifications: what computes a device, the
 //! history it leaves, the races it survives and the reads that show it.
 
+mod fingerprint_tests;
 mod override_tests;
 mod product_tests;
 mod recompute_tests;
@@ -241,6 +242,12 @@ impl Fixture {
             .read(|txn| {
                 let row = dai.device_in(txn, CUSTOMER, device)?.unwrap();
                 let classifier = super::super::classify::Classifier::new(0);
+                dai.rebuild_unknown_fingerprints(
+                    txn,
+                    CUSTOMER,
+                    &BTreeMap::from([(device, Some(&row))]),
+                    classifier.matcher(&dai, txn)?,
+                )?;
                 let computed = dai.classify(txn, CUSTOMER, device, &row, &classifier)?;
                 let prefix = device_prefix(CUSTOMER, device);
                 let rebuilt = Dai::scan(&dai.software_products, txn, &prefix)?;

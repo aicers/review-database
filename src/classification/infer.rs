@@ -105,6 +105,73 @@ impl Matcher {
         &self.tables
     }
 
+    /// Tests only the fields that identify a DHCP or SYN fingerprint.
+    pub(crate) fn fingerprint_matches(&self, body: &DaiObservationBody) -> bool {
+        let Some(rules) = self.tables.rules.as_ref() else {
+            return false;
+        };
+        match body {
+            DaiObservationBody::DhcpFingerprint {
+                param_req_list,
+                class_id,
+                ..
+            } => {
+                let text = class_id_text(class_id);
+                rules
+                    .pack
+                    .dhcp
+                    .iter()
+                    .zip(&rules.regexes.dhcp_class_id)
+                    .any(|(rule, regex)| {
+                        rule.param_req_list == *param_req_list
+                            && regex
+                                .as_ref()
+                                .is_none_or(|r| !text.is_empty() && r.is_match(&text))
+                    })
+            }
+            DaiObservationBody::SynFingerprint { .. } => {
+                rules.pack.syn.iter().any(|rule| syn_matches(rule, body))
+            }
+            _ => false,
+        }
+    }
+
+    /// Tests a normalized fingerprint value without retaining other observation columns.
+    pub(crate) fn fingerprint_value_matches(&self, value: &serde_json::Value) -> bool {
+        let Some(rules) = self.tables.rules.as_ref() else {
+            return false;
+        };
+        if let Some(options) = value.get("param_req_list") {
+            rules
+                .pack
+                .dhcp
+                .iter()
+                .zip(&rules.regexes.dhcp_class_id)
+                .any(|(rule, regex)| {
+                    serde_json::json!(rule.param_req_list) == *options
+                        && regex.as_ref().is_none_or(|regex| {
+                            value
+                                .get("class_id")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|text| !text.is_empty() && regex.is_match(text))
+                        })
+                })
+        } else {
+            rules.pack.syn.iter().any(|rule| {
+                value.get("ttl") == Some(&serde_json::json!(rule.ttl))
+                    && value.get("df") == Some(&serde_json::json!(rule.df))
+                    && value.get("window") == Some(&serde_json::json!(rule.window))
+                    && value.get("options") == Some(&serde_json::json!(rule.options))
+                    && rule.window_scale.is_none_or(|scale| {
+                        value.get("window_scale") == Some(&serde_json::json!(scale))
+                    })
+                    && rule
+                        .mss
+                        .is_none_or(|mss| value.get("mss") == Some(&serde_json::json!(mss)))
+            })
+        }
+    }
+
     /// Returns whether a pack is applied; without one no input matches.
     pub(crate) fn has_rules(&self) -> bool {
         self.tables.rules.is_some()
@@ -760,7 +827,7 @@ fn matching(regexes: &[Option<Regex>], text: &str) -> Rc<[usize]> {
 }
 
 /// Returns the text option 60 is matched as, empty if it is absent.
-fn class_id_text(class_id: &[u8]) -> String {
+pub(crate) fn class_id_text(class_id: &[u8]) -> String {
     std::str::from_utf8(class_id).map_or_else(
         |_| data_encoding::HEXLOWER.encode(class_id),
         ToOwned::to_owned,
@@ -795,7 +862,7 @@ fn dhcp_conditions_hold(
 }
 
 /// Returns the initial TTL a packet seen with `ttl` is taken to have had.
-fn raised_ttl(ttl: u8) -> u8 {
+pub(crate) fn raised_ttl(ttl: u8) -> u8 {
     INITIAL_TTLS
         .into_iter()
         .find(|initial| ttl <= *initial)

@@ -167,6 +167,12 @@ mod recompute;
 mod resolve;
 mod retention;
 mod software_products;
+mod unknown_fingerprints;
+pub use unknown_fingerprints::{
+    DaiFingerprintExport, DaiFingerprintExportRow, DaiFingerprintKind, DaiFingerprintLabel,
+    DaiFingerprintLabelError, DaiFingerprintLabelFields, DaiFingerprintPageKey,
+    DaiUnknownFingerprint,
+};
 mod status;
 mod view;
 
@@ -360,6 +366,12 @@ impl Default for DaiSettings {
             netbios_revision: 0,
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Enabled only while a test measures customer-wide scans on its thread.
+    static CUSTOMER_SCAN_COUNT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 impl DaiSettings {
@@ -1062,6 +1074,9 @@ pub(crate) struct Dai<'d> {
     attributes: Map<'d>,
     classifications: Map<'d>,
     software_products: Map<'d>,
+    unknown_fingerprints: Map<'d>,
+    unknown_fingerprint_devices: Map<'d>,
+    fingerprint_labels: Map<'d>,
     software: Map<'d>,
     changes: Map<'d>,
     accounts: Map<'d>,
@@ -1127,6 +1142,9 @@ impl<'d> Dai<'d> {
             fingerprints: Map::open(db, super::DAI_DHCP_FINGERPRINTS)?,
             attributes: Map::open(db, super::DAI_DEVICE_ATTRIBUTES)?,
             classifications: Map::open(db, super::DAI_DEVICE_CLASSIFICATION)?,
+            unknown_fingerprints: Map::open(db, super::DAI_UNKNOWN_FINGERPRINTS)?,
+            unknown_fingerprint_devices: Map::open(db, super::DAI_UNKNOWN_FINGERPRINT_DEVICES)?,
+            fingerprint_labels: Map::open(db, super::DAI_FINGERPRINT_LABELS)?,
             software_products: Map::open(db, super::DAI_SOFTWARE_PRODUCTS)?,
             software: Map::open(db, super::DAI_SOFTWARE_STRINGS)?,
             changes: Map::open(db, super::DAI_DEVICE_CHANGES)?,
@@ -1199,6 +1217,10 @@ impl<'d> Dai<'d> {
     /// Returns the rows of `map` whose key starts with `prefix`, as `txn`
     /// sees them, in key order. A transaction's scan is not tracked.
     fn scan(map: &Map<'_>, txn: &(impl DaiRead + ?Sized), prefix: &[u8]) -> Result<Vec<RawRow>> {
+        #[cfg(test)]
+        if prefix.len() == std::mem::size_of::<u32>() {
+            CUSTOMER_SCAN_COUNT.with(|count| count.set(count.get().map(|value| value + 1)));
+        }
         let mut opts = rocksdb::ReadOptions::default();
         if !prefix.is_empty() {
             opts.set_iterate_range(rocksdb::PrefixRange(prefix));
