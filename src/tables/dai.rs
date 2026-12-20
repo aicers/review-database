@@ -94,8 +94,9 @@
 //! bringing the devices of every customer to the applied classification pack
 //! has come; see `recompute`.
 //!
-//! Five more hold the accounts that slot application derives from O4, O5
-//! and O6; see `account`:
+//! Eight more hold the accounts that slot application derives from O4, O5
+//! and O6, and the `NetBIOS` domains and realms it learns; see `account` and
+//! `netbios`:
 //!
 //! - `dai accounts`: each account, keyed by (customer, account id);
 //! - `dai account names` and `dai account bare names`: the account of each
@@ -103,7 +104,13 @@
 //! - `dai account evidence`: the authenticated logons of non-machine
 //!   accounts, keyed by (customer, site, IP, time, account id);
 //! - `dai logons`: the logon counts of each account, keyed by (customer,
-//!   account id, date, source subject, target subject, protocol).
+//!   account id, date, source subject, target subject, protocol);
+//! - `dai netbios pending`: the authenticated NTLM and Kerberos logons
+//!   awaiting a partner, keyed by (customer, site, IP, slot start, kind);
+//! - `dai netbios realms`: the operator's realm and the learned realms of
+//!   each `NetBIOS` domain, keyed by (customer, domain);
+//! - `dai account aliases`: the current account of each account id merged
+//!   away, keyed by (customer, old account id).
 //!
 //! Six more hold active query settings and display-only results; see `active_query`:
 //!
@@ -151,6 +158,7 @@ mod device;
 mod device_read;
 mod device_retention;
 mod hash;
+mod netbios;
 mod observation;
 mod observed;
 mod operator;
@@ -190,6 +198,7 @@ pub use self::device_read::{
     DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware, DaiTimeRange,
 };
 pub use self::hash::{DaiNetworks, dai_network_digest};
+pub use self::netbios::{DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms};
 pub use self::observation::{DaiBatchError, DaiStoreOutcome};
 pub use self::observed::{DaiDhcpFingerprint, DaiObservedAttribute};
 pub use self::operator::{
@@ -281,9 +290,9 @@ type RawRow = (Box<[u8]>, Box<[u8]>);
 /// The device identification (DAI) settings of a customer.
 ///
 /// A customer with no stored settings has the [`Default`] ones: disabled,
-/// never enabled, the default durations, no realm, both revisions 0, and
-/// every settable observation kind on except `SynFingerprint`, none with an
-/// enable time.
+/// never enabled, the default durations, no realm, all three revisions 0,
+/// and every settable observation kind on except `SynFingerprint`, none with
+/// an enable time.
 ///
 /// The observation kinds O1, O3, O4, O5, O7, O8, O22 and O34 are always on.
 /// The nine others (`DhcpFingerprint`, `AccountString`, `MdnsAdvert`,
@@ -320,6 +329,10 @@ pub struct DaiSettings {
     /// The relay site table revision, incremented by every replacement of
     /// the table.
     pub relay_revision: u64,
+    /// The `NetBIOS` realm table revision, incremented by every replacement of
+    /// the table with
+    /// [`Store::replace_dai_netbios_realms`](crate::Store::replace_dai_netbios_realms).
+    pub netbios_revision: u64,
 }
 
 impl Default for DaiSettings {
@@ -342,6 +355,7 @@ impl Default for DaiSettings {
             kerberos_preauth_realms: Vec::new(),
             revision: 0,
             relay_revision: 0,
+            netbios_revision: 0,
         }
     }
 }
@@ -458,8 +472,8 @@ pub struct DaiRelaySites {
     pub revision: u64,
 }
 
-/// A refusal of a write of a customer's DAI settings, sites or relay site
-/// table.
+/// A refusal of a write of a customer's DAI settings, sites, relay site
+/// table or `NetBIOS` realm table.
 ///
 /// It is returned inside the `anyhow::Error` of the refusing method, so a
 /// caller can `downcast_ref` it. A refused write commits nothing.
@@ -519,6 +533,22 @@ pub enum DaiConfigError {
     /// A relay entry names a token that is not one of the customer's sites.
     #[error("no site has token {site:?}")]
     UnknownRelaySite { site: String },
+    /// A `NetBIOS` realm table entry's domain or realm is empty after
+    /// trimming, or contains one of `\`, `@` and `=`.
+    #[error("the NetBIOS realm entry {domain:?} -> {realm:?} has an empty or invalid name")]
+    InvalidNetbiosRealm {
+        /// The entry's domain, as given.
+        domain: String,
+        /// The entry's realm, as given.
+        realm: String,
+    },
+    /// Two `NetBIOS` realm table entries have the same domain once trimmed and
+    /// uppercased.
+    #[error("NetBIOS domain {domain:?} is listed twice")]
+    DuplicateNetbiosDomain {
+        /// The domain, trimmed and uppercased.
+        domain: String,
+    },
     /// The site write would make time series generation policies of the
     /// customer read sensors of two sites.
     #[error(
@@ -1036,6 +1066,9 @@ pub(crate) struct Dai<'d> {
     account_bare_names: Map<'d>,
     account_evidence: Map<'d>,
     logons: Map<'d>,
+    netbios_pending: Map<'d>,
+    netbios_realms: Map<'d>,
+    account_aliases: Map<'d>,
     arp_macs: Map<'d>,
     arp_ips: Map<'d>,
     arp_creations: Map<'d>,
@@ -1098,6 +1131,9 @@ impl<'d> Dai<'d> {
             account_bare_names: Map::open(db, super::DAI_ACCOUNT_BARE_NAMES)?,
             account_evidence: Map::open(db, super::DAI_ACCOUNT_EVIDENCE)?,
             logons: Map::open(db, super::DAI_LOGONS)?,
+            netbios_pending: Map::open(db, super::DAI_NETBIOS_PENDING)?,
+            netbios_realms: Map::open(db, super::DAI_NETBIOS_REALMS)?,
+            account_aliases: Map::open(db, super::DAI_ACCOUNT_ALIASES)?,
             arp_macs: Map::open(db, super::DAI_ARP_MACS)?,
             arp_ips: Map::open(db, super::DAI_ARP_IPS)?,
             arp_creations: Map::open(db, super::DAI_ARP_CREATIONS)?,
@@ -1344,6 +1380,7 @@ impl<'d> Dai<'d> {
                 kerberos_preauth_realms: update.kerberos_preauth_realms.clone(),
                 revision: stored.revision.wrapping_add(1),
                 relay_revision: stored.relay_revision,
+                netbios_revision: stored.netbios_revision,
             };
             let mut sites = self.sites_in(txn, customer_id)?;
             self.ensure_default_site_in(txn, customer_id, &mut sites)?;

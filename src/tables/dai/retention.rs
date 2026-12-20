@@ -63,6 +63,7 @@ impl Dai<'_> {
         self.expire_range_rows(now)?;
         self.apply_active_query_retention(now)?;
         self.apply_device_retention(now)?;
+        self.apply_netbios_retention(now)?;
         self.apply_account_retention(now)
     }
 
