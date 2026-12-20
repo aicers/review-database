@@ -5,6 +5,19 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.93.0](https://github.com/aicers/review-database/compare/0.92.0...0.93.0) - 2026-12-20
+
+### Added
+
+- [**breaking**] bind DAI devices by DHCPv6 leases ([#1308](https://github.com/aicers/review-database/pull/1308))
+- *(dai)* [**breaking**] track device software products and versions ([#1309](https://github.com/aicers/review-database/pull/1309))
+- [**breaking**] learn NetBIOS domain realms and merge DAI accounts on confirmed mappings ([#1310](https://github.com/aicers/review-database/pull/1310))
+- *(dai)* [**breaking**] infer device roles and fill empty device types from them ([#1307](https://github.com/aicers/review-database/pull/1307))
+
+### Other
+
+- clarify role-derived type conflicts regardless of grade ([#1313](https://github.com/aicers/review-database/pull/1313))
+
 ## [0.92.0](https://github.com/aicers/review-database/compare/0.91.0...0.92.0) - 2026-12-19
 
 ### Added
