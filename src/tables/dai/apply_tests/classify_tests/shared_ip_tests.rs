@@ -1,6 +1,9 @@
 //! Shared-address diversity, ownership and role regression tests.
 use super::*;
-use crate::{DaiDeviceRole, DaiSharedIpCandidateError, DaiSharedIpCandidateState, PackSynRule};
+use crate::{
+    DaiDeviceRole, DaiInferenceEvidence, DaiSharedIpCandidateError, DaiSharedIpCandidateState,
+    DaiSubjectKind, PackSynRule,
+};
 
 const DAY_NS: i64 = 86_400 * NS;
 
@@ -207,6 +210,94 @@ fn dismissal_uses_operation_time_and_declaration_allows_a_fresh_candidate() {
         .unwrap();
     observe(&f.store, &syn(1), NOON, NOW + NS);
     assert_eq!(candidates(&f).len(), 1);
+}
+
+#[test]
+fn ownership_preserves_pack_roles_after_assignment_and_recompute() {
+    let f = classified();
+    observe(&f.store, &ack(NOON, acme(1)), NOON, NOW);
+    observe(&f.store, &service(53), NOON + NS, NOW);
+    let owner = f.holder(acme(1));
+    let roles = f.stored(owner).unwrap().roles;
+    assert_eq!(roles.len(), 1);
+    let dns = roles.first().unwrap();
+    assert_eq!(dns.role, DaiDeviceRole::DnsServer);
+    assert_eq!(dns.origin, DaiInferenceOrigin::Pack);
+    assert_eq!(dns.grade, Some(DaiConfidence::Medium));
+    assert_eq!(
+        dns.evidence,
+        [DaiInferenceEvidence {
+            input: DaiInputKind::Service,
+            rule_id: Some("role-2".into()),
+            observed: "53/tcp".into(),
+        }]
+    );
+
+    let assert_roles = || {
+        let roles = f.stored(owner).unwrap().roles;
+        assert_eq!(roles.len(), 2);
+        assert_eq!(
+            roles
+                .iter()
+                .find(|role| role.role == DaiDeviceRole::DnsServer),
+            Some(dns)
+        );
+        let owners: Vec<_> = roles
+            .iter()
+            .filter(|role| role.role == DaiDeviceRole::SharedIpOwner)
+            .collect();
+        assert_eq!(owners.len(), 1);
+        let role = owners.first().unwrap();
+        assert_eq!(role.origin, DaiInferenceOrigin::DeviceOperator);
+        assert_eq!(role.grade, None);
+        assert_eq!(role.evidence, Vec::new());
+    };
+    declare(&f, Some(owner), NOW);
+    assert_roles();
+    apply_pack(&f.store, "20261219.1", |_| {});
+    f.finish_recompute();
+    assert_roles();
+    f.assert_current(owner);
+}
+
+#[test]
+fn resolve_evidence_gap_retains_named_owner_and_ip_subject() {
+    let f = classified();
+    let owner = f.import_rows(&[DaiImportRow {
+        name: Some("gateway".into()),
+        ..row("gateway", &[acme(1)])
+    }])[0];
+    observe(&f.store, &ack(NOON, acme(1)), NOON, NOW);
+    observe(&f.store, &service(53), NOON + NS, NOW);
+    declare(&f, Some(owner), NOW);
+    super::super::read_tests::collecting(&f, A, NOON + NS);
+    let answer = f
+        .store
+        .dai_resolve(
+            CUSTOMER,
+            &[DaiResolveItem {
+                site: None,
+                sensors: vec![],
+                ip: ip(ADDR),
+                when: DaiResolveWhen::At(NOON + 2 * NS),
+            }],
+            true,
+            NOW,
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer.kind, DaiSubjectKind::EvidenceGap);
+    assert_ne!(answer.explanation.unwrap().gap_causes, Vec::new());
+    assert_eq!(answer.owner_device, Some(owner));
+    assert_eq!(answer.owner_device_name.as_deref(), Some("gateway"));
+    assert_eq!(answer.subject, format!("ip:{ADDR}"));
+    assert_eq!(answer.devices, Vec::<Uuid>::new());
+    assert!(answer.device_name.is_none());
+    assert!(answer.classification.is_none());
+    assert_eq!(answer.evidence_sources, Vec::new());
+    assert!(answer.certainty.is_none());
 }
 
 #[test]
