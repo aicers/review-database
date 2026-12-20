@@ -279,7 +279,13 @@ fn inactivity_confirmations_are_preserved_for_rederivation() {
                     f.observed(A, &late_stop, m(140), m(140));
                 }
                 let end = stopped.then_some(m(160));
-                let expected = if continuous && phase < 2 {
+                let expected = if addr.is_none() && phase == 2 {
+                    vec![(
+                        m(0),
+                        Some(m(if continuous { 140 } else { 60 })),
+                        !continuous,
+                    )]
+                } else if continuous && phase < 2 {
                     vec![(m(0), end, false)]
                 } else {
                     vec![
@@ -1335,12 +1341,7 @@ fn ipless_records_after_stop_preserve_the_completed_device_interval() {
             if recompute {
                 replay(&f, Y);
             }
-            let spans = product_spans(&f, DEVICE_CF);
-            let mut expected = vec![(m(0), Some(m(10)), false)];
-            if status == DaiAcctStatus::Interim {
-                expected.push((m(20), None, false));
-            }
-            assert_eq!(spans, expected);
+            assert_eq!(product_spans(&f, DEVICE_CF), [(m(0), Some(m(10)), false)]);
         }
     }
 }

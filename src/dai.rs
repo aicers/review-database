@@ -1061,8 +1061,9 @@ impl Store {
     ///     an owner it makes only an account binding. Without Framed-IP, only
     ///     a device account session is made, once a device holds the MAC; later
     ///     Interims and Stops check again, starting it at the session start.
-    ///     Later IP-less records never extend or reopen an already completed
-    ///     device account interval; a new interval starts at the later record.
+    ///     After an explicit Stop, later IP-less Stops and Interims preserve
+    ///     the completed device account interval without opening another.
+    ///     A new Start opens a new generation.
     ///     Every application uses identifier owner history at record time,
     ///     including replay. Applied devices are touched at record time; O27
     ///     never attaches a machine account identifier.

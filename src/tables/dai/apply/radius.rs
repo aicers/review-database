@@ -844,6 +844,7 @@ impl Env<'_> {
         let mut completed = Vec::new();
         // Discovery can backdate only the first product, never reuse a closed interval's key.
         let mut produced = BTreeSet::new();
+        let mut stopped = BTreeSet::new();
         for replay in records {
             let time = order(&replay.record).time;
             let (mac, _, account) = fields(&replay.record);
@@ -856,6 +857,16 @@ impl Env<'_> {
             };
             if let Some(device) = device {
                 self.touch(edits, device, time, time)?;
+            }
+            // IP-less records cannot reopen a generation after its explicit Stop.
+            if fields(&replay.record).1.is_none()
+                && stopped.contains(&replay.session)
+                && !active.contains_key(&replay.session)
+            {
+                continue;
+            }
+            if status(&replay.record) == DaiAcctStatus::Stop {
+                stopped.insert(replay.session.clone());
             }
             let closes =
                 replay.capped || status(&replay.record) == DaiAcctStatus::Stop || replay.stop_only;
