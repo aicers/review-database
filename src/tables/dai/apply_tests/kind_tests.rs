@@ -122,6 +122,8 @@ fn device_rows(f: &Fixture) -> Vec<Vec<RawRow>> {
             **family != super::super::super::DAI_EVIDENCE
                 && **family != super::super::super::DAI_IP_STATE
                 && **family != super::super::super::DAI_RESOLVER_POINTS
+                && !family.starts_with("dai account")
+                && **family != super::super::super::DAI_LOGONS
         })
         .map(|family| f.rows(family))
         .collect()
@@ -139,7 +141,7 @@ fn evidence_at(f: &Fixture) -> Vec<(String, IpAddr, Kind)> {
 }
 
 #[test]
-fn unheld_dhcpv6_and_radius_only_index_evidence() {
+fn unheld_dhcpv6_and_vpn_radius_leave_devices_unchanged() {
     let f = setup();
     let site = f.store.ensure_default_site(CUSTOMER).unwrap();
     f.applied(A, &Lease::ack(m(0), "10.0.0.1", 1));
@@ -174,10 +176,11 @@ fn unheld_dhcpv6_and_radius_only_index_evidence() {
         [
             (site.clone(), ip("10.0.0.1"), Kind::ArpPair),
             (site.clone(), ip("10.0.0.2"), Kind::RadiusSession),
+            (site.clone(), ip("10.0.0.2"), Kind::RadiusSession),
             (site, ip("fd00::5"), Kind::Dhcpv6Lease),
         ]
     );
-    // O20 and O31 addresses are binding evidence; O27 is not yet.
+    // O20 and O31 addresses are binding evidence; these VPN O27 rows are not.
     for (_, kind, row) in f.evidence() {
         if kind != Kind::DhcpLease {
             assert_eq!(
@@ -189,6 +192,7 @@ fn unheld_dhcpv6_and_radius_only_index_evidence() {
         }
     }
     assert_eq!(device_rows(&f), before);
+    assert_eq!(f.count(super::super::super::DAI_ACCOUNTS), 1);
     assert_eq!(f.bindings(), bindings);
     assert_eq!(f.counter(CUSTOMER, DaiCounterKind::NotApplied), 0);
 }

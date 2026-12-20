@@ -786,6 +786,11 @@ impl Dai<'_> {
             return Err(DaiDeviceError::NoDevicesToMerge.into());
         };
         let absorbed_set: BTreeSet<Uuid> = absorbed.iter().copied().collect();
+        self.move_radius_devices(txn, customer, |row| {
+            row.device
+                .filter(|id| absorbed_set.contains(id))
+                .map(|_| survivor)
+        })?;
 
         let mut edits = DeviceEdits::default();
         let mut rows = Vec::with_capacity(absorbed.len());
@@ -1094,6 +1099,16 @@ impl Dai<'_> {
                 self.set_machine_account_device(txn, customer, &id.value, new)?;
             }
         }
+
+        self.move_radius_devices(txn, customer, |row| {
+            if row.device != Some(original) {
+                return None;
+            }
+            row.mac
+                .as_ref()
+                .filter(|mac| chosen.contains(&Identifier::mac(mac)))
+                .map(|_| new)
+        })?;
 
         // The bindings whose evidence identifier moves, address by address.
         // A binding one identifier started may have been extended by

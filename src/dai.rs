@@ -488,7 +488,7 @@ impl Store {
     ///
     /// A mapping of a domain D to a realm R is the last step of naming an
     /// account: a canonical name of the form `D\NAME` is `NAME@R`, of the
-    /// realm form, for every account an O4, O5 or O6 names, so no account of
+    /// realm form, for every account an O4, O5, O6 or O27 names, so no account of
     /// the form `D\NAME` is created or matched while it lasts. Learning
     /// still reads the canonical name without the mapping. In the same
     /// transaction, every account named `D\NAME` of a mapped D:
@@ -887,7 +887,7 @@ impl Store {
     /// identification being off does not stop it.
     ///
     /// - **Order.** Observations apply by order key (time, rank, identifier
-    ///   hash): the time is the body `time` for O1 and O31 and the first seen
+    ///   hash): the time is the body `time` for O1, O27 and O31 and the first seen
     ///   time otherwise; O1 messages rank DECLINE, RELEASE, ACK, INFORM ACK, and
     ///   the other kinds after them by kind number.
     /// - **Site.** An observation's site is the sensor's site at the slot
@@ -903,8 +903,8 @@ impl Store {
     ///   An unrelayed O31 uses the sensor's site; an address record writes
     ///   evidence at the determined site, and a prefix writes no evidence.
     /// - **Evidence.** Every O1, O4 and O5 applied is indexed at its site and
-    ///   IP, and so is every O20 at its `ip`, every O27 with a `framed_ip` at
-    ///   it, every O31 of an address (with no `prefix_len`) at its `ip` and
+    ///   IP, and so is every O20 at its `ip`, every O27 at every IP its generation has bound and at its
+    ///   `framed_ip` when set, every O31 of an address (with no `prefix_len`) at its `ip` and
     ///   every O6 that matches an account (see **Accounts**) at its
     ///   `client_ip`;
     ///   the same observation applied again (stored again with a filled
@@ -912,7 +912,7 @@ impl Store {
     ///   into the evidence of its slot, kind and identifier hash and changes
     ///   no binding, except that an O20 whose merged times widen extends
     ///   what it bound as a replay of the merged row would.
-    /// - **Bindings.** O1 ACK, RELEASE and DECLINE, a verified O4, O20 and
+    /// - **Bindings.** O1 ACK, RELEASE and DECLINE, a verified O4, O20, non-VPN O27 and
     ///   O31 address records are binding evidence, the only observations that start, extend or
     ///   close bindings. A binding's evidence kind is that of the strongest
     ///   evidence holding it: an O1 (DHCP) binding is *strong* (as are the
@@ -1034,9 +1034,93 @@ impl Store {
     ///   alike when applied and when a recomputation replays it; O3 sets
     ///   the DHCP server flag, O7 widens a
     ///   service, O8 a software string and O22 adds a DNS name. None of them
-    ///   creates a device or a binding. O27 is not binding evidence and
-    ///   changes no device or binding. An O27 without a `framed_ip` does
-    ///   nothing when applied.
+    ///   creates a device or a binding.
+    /// - **RADIUS sessions (O27).** The session key includes customer, site,
+    ///   NAS IP, NAS id (including empty), session id and generation. Records
+    ///   are ordered by body time. A Start after a Stop begins a generation;
+    ///   a late earlier Start belongs with that Stop. Late records repartition
+    ///   affected generations by time, including earlier generations. At most
+    ///   64 MAC, IP or account transitions belong to a generation: the next
+    ///   transition closes it with estimated ends and the following record
+    ///   begins another. A missed Start opens at the first Interim. A Stop-only
+    ///   generation creates its account but makes none of the three products.
+    ///   A Stop closes all products regardless of its Framed-IP. Without a
+    ///   Stop, inactivity ends each product at the last record plus the
+    ///   customer's no-lease inactivity time, estimated; a later record opens
+    ///   another interval. Gaps between records follow the same rule, and
+    ///   session state retains the intervening confirmations needed to
+    ///   reproduce continuous intervals and gaps during re-derivation.
+    ///   - *Classification.* A MAC-shaped user, or a user equal to the calling
+    ///     station after trimming, ASCII case folding and removing MAC
+    ///     separators, is MAB and makes no account products. Port type 5
+    ///     (Virtual) or an absent calling MAC is VPN: with Framed-IP it makes
+    ///     only an account binding. Other records are 802.1X: with Framed-IP
+    ///     they bind the calling MAC's device, using the ACK identifier steps,
+    ///     and open account bindings and device account sessions. A locally
+    ///     administered MAC never creates a device, including by aging; without
+    ///     an owner it makes only an account binding. Without Framed-IP, only
+    ///     a device account session is made, once a device holds the MAC; later
+    ///     Interims and Stops check again, starting it at the session start.
+    ///     Later IP-less records never extend or reopen an already completed
+    ///     device account interval; a new interval starts at the later record.
+    ///     Every application uses identifier owner history at record time,
+    ///     including replay. Applied devices are touched at record time; O27
+    ///     never attaches a machine account identifier.
+    ///   - *Transitions.* Device bindings follow (IP, device), account bindings
+    ///     (IP, account), and device account sessions (device, account). A
+    ///     changed key closes the old interval at record time. Another or
+    ///     absent Framed-IP releases the previous address without reopening it.
+    ///     An ACK replaces even its own device's O27 binding with O1, carrying
+    ///     its server id and inactivity. O27 over its own device's O1 or O31
+    ///     binding touches only the device, leaving that binding's last strong
+    ///     time unchanged, while still making account products. O27 replaces
+    ///     O20. Between different devices the later strong evidence wins;
+    ///     displacement also closes the session's account binding there, and
+    ///     the next session record may reopen both. A Stop never closes O1.
+    ///     If sessions produce the same address/start key for a device binding
+    ///     or account binding, the later replayed record owns the row; the
+    ///     displaced session cannot extend or close it.
+    ///   - *Evidence and replay.* Every record is indexed at every IP the
+    ///     generation has bound, with earlier kept records copied to a newly
+    ///     bound address. IP-less records and Stop-only records participate.
+    ///     Non-VPN O27 is binding evidence by its own fields, even without a
+    ///     device or address at first application. VPN records are replayed for
+    ///     their account bindings. Late session or address evidence, and device
+    ///     splits, replay all indexed evidence in time order, retaining O1
+    ///     evidence and reconstructing the account products too. IP-less
+    ///     device account sessions are derived from session state. Replays
+    ///     create no device or account and consume no creation cap. The account
+    ///     is the immutable first-application decision (including no account),
+    ///     resolved through later account merges. Device ownership is evaluated
+    ///     anew from MAC owner history; arrival-order independence is not promised.
+    ///   - *Accounts.* Every non-MAB canonical user finds or creates its account
+    ///     under the shared 200-per-server-per-UTC-application-day cap, with the
+    ///     seven-day first-enable grace period and refused-attempt counter.
+    ///     Existing accounts remain usable past the cap. A later record can
+    ///     create an account a previous record was refused; its products start
+    ///     with that later record. O27 widens account times by body time and
+    ///     records up to 16 user forms, but adds no logon or account evidence.
+    ///     `NetBIOS` mapping is the final canonicalization step; O27 teaches no
+    ///     realms and records no pending logon. Account-product writes touch
+    ///     their account row to serialize with mapping replacement and expiry.
+    ///     Account products alone add no device version or change entry.
+    ///   - *Merges, splits and retention.* Account merge rewrites session
+    ///     decisions and both account products to the survivor; rename keeps
+    ///     the id. Device merge moves device account sessions to its survivor;
+    ///     split moves them with their calling MAC. On a device-account key
+    ///     collision the later end wins, with open latest; re-derivation also
+    ///     considers the other sessions sharing that key. Account products
+    ///     expire 180 days after their end; session state expires 180 days
+    ///     after its latest record, after which nothing from it is re-derived.
+    ///     While a session is retained, its records also restore unexpired
+    ///     account intervals whose indexed evidence has already expired.
+    ///     Replay never restores account products past their own 180-day end
+    ///     retention, even while their session records remain available.
+    ///     Reusing an expired session's NAS and session id leaves its retained
+    ///     account products intact until their own ends reach that limit.
+    ///     Account products protect their account from expiry. O27 evidence,
+    ///     including VPN, follows binding-evidence retention. Customer deletion
+    ///     removes all three families and online backup/restore preserves them.
     /// - **Observed bodies.** O2 stores a DHCP fingerprint by customer, MAC
     ///   and body identifier hash, even without a device holding that MAC.
     ///   It touches no device or binding. O19 with services or TXT, every
@@ -1084,8 +1168,7 @@ impl Store {
     ///   a UPN suffix included (`NAME` if it is empty); (6) otherwise the
     ///   source's own domain: `NAME@realm` for O4, `domain\NAME` for O5
     ///   (each `NAME` if the `realm` or `domain` is empty; separators inside
-    ///   the O5 `user` win over its `domain`), `NAME` for O6. No O27 is read
-    ///   for accounts yet. An account whose name part ends in `$` is a
+    ///   the O5 `user` win over its `domain`), `NAME` for O6 and O27. O27 also strips the RADIUS `host/` prefix. An account whose name part ends in `$` is a
     ///   machine account, any other a user account, whatever the form
     ///   (`CORP\PC01$` and `PC01$` are machine accounts); its kind source
     ///   is the name, and it is not privileged. It keeps the first 16
@@ -1098,7 +1181,7 @@ impl Store {
     ///   (7) Last, a `DOMAIN\NAME` whose DOMAIN the customer's `NetBIOS` realm
     ///   table maps to a realm R is `NAME@R`, of the realm form; see
     ///   [`replace_dai_netbios_realms`](Self::replace_dai_netbios_realms).
-    ///   Rule 7 applies to every account an O4, O5 or O6 names, so no
+    ///   Rule 7 applies to every account an O4, O5, O6 or O27 names, so no
     ///   `DOMAIN\NAME` account of a mapped domain is created or matched.
     ///   - *`NetBIOS` learning.* A successful O5 and an accepted O4 also teach
     ///     which `NetBIOS` domain is which realm, by their canonical names

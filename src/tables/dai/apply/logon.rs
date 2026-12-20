@@ -225,7 +225,7 @@ impl Env<'_> {
     /// Returns `unmapped`, a canonical name computed without any operator
     /// mapping, as the accounts know it: `NAME@R` for a `DOMAIN\NAME` whose
     /// DOMAIN the customer's `NetBIOS` realm table maps to R, else as it is.
-    fn mapped_name(&self, unmapped: CanonicalName) -> Result<CanonicalName> {
+    pub(super) fn mapped_name(&self, unmapped: CanonicalName) -> Result<CanonicalName> {
         let Some((domain, _)) = unmapped.domain_parts() else {
             return Ok(unmapped);
         };
@@ -319,7 +319,7 @@ impl Env<'_> {
     /// Takes one account creation of the responding server `server` under
     /// the per-server daily cap, which does not apply, and counts nothing,
     /// from the customer's first enable time until 7 days after it.
-    fn take_creation(&self, server: IpAddr) -> Result<bool> {
+    pub(super) fn take_creation(&self, server: IpAddr) -> Result<bool> {
         if let Some(enabled) = self.settings.first_enabled_time
             && self.now >= enabled
             && self.now < enabled.saturating_add(ACCOUNT_CAP_GRACE)

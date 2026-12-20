@@ -161,7 +161,7 @@ impl Bindings {
 
     /// Applies an ACK with a valid MAC at `time` that binds `new.device`:
     /// extends the device's open binding, or closes another device's open
-    /// binding or the device's own O20 binding and starts a new one, or
+    /// binding or the device's own O20 or O27 binding and starts a new one, or
     /// starts a new one. `inactivity` gives a new binding's inactivity time.
     pub(crate) fn ack(
         &mut self,
@@ -173,6 +173,7 @@ impl Bindings {
             if self.0.get(&start).is_some_and(|row| {
                 row.device == new.device
                     && row.evidence_kind != kind_number(DaiObservationKind::ArpPair)
+                    && row.evidence_kind != kind_number(DaiObservationKind::RadiusSession)
             }) {
                 self.extend(start, time);
                 if let Some(row) = self.0.get_mut(&start) {

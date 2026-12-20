@@ -512,7 +512,14 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 155] = [
+pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
+pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
+pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
+
+pub(crate) const MAP_NAMES: [&str; 158] = [
+    DAI_RADIUS_SESSIONS,
+    DAI_ACCOUNT_BINDINGS,
+    DAI_DEVICE_ACCOUNTS,
     AGENTS,
     BATCH_INFO,
     CATEGORY,
