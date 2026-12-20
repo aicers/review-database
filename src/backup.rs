@@ -1362,7 +1362,7 @@ mod tests {
                                       \"dai device classification\", \
                                       \"dai device identifiers\", \"dai devices\", \"dai dhcp fingerprints\", \
                                       \"dai earliest pending\", \"dai evidence\", \
-                                      \"dai fingerprint labels\", \"dai fixed ips\", \"dai ip activity\", \"dai ip state\", \
+                                      \"dai fingerprint labels\", \"dai fixed ips\", \"dai ip activity\", \"dai ip os families\", \"dai ip state\", \
                                       \"dai logons\", \"dai meta\", \"dai netbios pending\", \
                                       \"dai netbios realms\", \"dai observation summaries\", \
                                       \"dai observations\", \"dai pending\", \"dai radius sessions\", \
@@ -1372,7 +1372,7 @@ mod tests {
                                       \"dai send parts\", \
                                       \"dai sensor kind state\", \"dai sensor sites\", \
                                       \"dai sensor state\", \"dai services\", \
-                                      \"dai shared ip history\", \"dai shared ips\", \
+                                      \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \
                                       \"dai site policy guard\", \"dai sites\", \
                                       \"dai slot sends\", \"dai software products\", \"dai software strings\", \
                                       \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"detection event arrival\", \
@@ -1457,6 +1457,8 @@ mod tests {
         names.extend(RADIUS_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(NETBIOS_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend([
+            "\"dai ip os families\"".to_string(),
+            "\"dai shared ip candidates\"".to_string(),
             "\"dai shared ip history\"".to_string(),
             "\"dai shared ips\"".to_string(),
         ]);
@@ -1986,7 +1988,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 160);
+        assert_eq!(MAP_NAMES.len(), 162);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -1995,7 +1997,14 @@ mod tests {
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                if ["dai shared ips", "dai shared ip history"].contains(name) {
+                if [
+                    "dai shared ips",
+                    "dai shared ip history",
+                    "dai ip os families",
+                    "dai shared ip candidates",
+                ]
+                .contains(name)
+                {
                     return false;
                 }
                 !ENDPOINT_PACK_FAMILIES.contains(name)
@@ -2031,7 +2040,12 @@ mod tests {
                 SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS,
             ])
             .collect();
-        missing.extend(["dai shared ip history", "dai shared ips"]);
+        missing.extend([
+            "dai shared ip history",
+            "dai shared ips",
+            "dai ip os families",
+            "dai shared ip candidates",
+        ]);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2081,7 +2095,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 160);
+        assert_eq!(MAP_NAMES.len(), 162);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2090,7 +2104,14 @@ mod tests {
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                if ["dai shared ips", "dai shared ip history"].contains(name) {
+                if [
+                    "dai shared ips",
+                    "dai shared ip history",
+                    "dai ip os families",
+                    "dai shared ip candidates",
+                ]
+                .contains(name)
+                {
                     return false;
                 }
                 !ENDPOINT_PACK_FAMILIES.contains(name)
@@ -2124,7 +2145,12 @@ mod tests {
                 SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS,
             ])
             .collect();
-        missing.extend(["dai shared ip history", "dai shared ips"]);
+        missing.extend([
+            "dai shared ip history",
+            "dai shared ips",
+            "dai ip os families",
+            "dai shared ip candidates",
+        ]);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2174,11 +2200,18 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 160);
+        assert_eq!(MAP_NAMES.len(), 162);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                if ["dai shared ips", "dai shared ip history"].contains(name) {
+                if [
+                    "dai shared ips",
+                    "dai shared ip history",
+                    "dai ip os families",
+                    "dai shared ip candidates",
+                ]
+                .contains(name)
+                {
                     return false;
                 }
                 !ENDPOINT_PACK_FAMILIES.contains(name)
@@ -2244,11 +2277,18 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 160);
+        assert_eq!(MAP_NAMES.len(), 162);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                if ["dai shared ips", "dai shared ip history"].contains(name) {
+                if [
+                    "dai shared ips",
+                    "dai shared ip history",
+                    "dai ip os families",
+                    "dai shared ip candidates",
+                ]
+                .contains(name)
+                {
                     return false;
                 }
                 !ENDPOINT_PACK_FAMILIES.contains(name)
@@ -2316,7 +2356,14 @@ mod tests {
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                if ["dai shared ips", "dai shared ip history"].contains(name) {
+                if [
+                    "dai shared ips",
+                    "dai shared ip history",
+                    "dai ip os families",
+                    "dai shared ip candidates",
+                ]
+                .contains(name)
+                {
                     return false;
                 }
                 !CLASSIFICATION_FAMILIES.contains(name)
@@ -2343,7 +2390,7 @@ mod tests {
              \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
              \"dai classification pack archives\", \"dai classification packs\", \
              \"dai classification recompute\", \"dai device accounts\", \"dai device classification\", \
-             \"dai fingerprint labels\", \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing \
+             \"dai fingerprint labels\", \"dai ip os families\", \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2367,7 +2414,14 @@ mod tests {
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                if ["dai shared ips", "dai shared ip history"].contains(name) {
+                if [
+                    "dai shared ips",
+                    "dai shared ip history",
+                    "dai ip os families",
+                    "dai shared ip candidates",
+                ]
+                .contains(name)
+                {
                     return false;
                 }
                 !RADIUS_FAMILIES.contains(name)
@@ -2394,7 +2448,7 @@ mod tests {
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
              families [], missing column families [\"dai account aliases\", \
              \"dai account bindings\", \"dai device accounts\", \
-             \"dai fingerprint labels\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing was restored"
+             \"dai fingerprint labels\", \"dai ip os families\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);
@@ -2449,6 +2503,28 @@ mod tests {
         for family in missing {
             assert!(error.to_string().contains(family));
         }
+    }
+
+    #[test]
+    fn online_restore_refuses_a_backup_before_shared_ip_candidates() {
+        let _permit = acquire_db_permit();
+        let missing = ["dai ip os families", "dai shared ip candidates"];
+        let families: Vec<_> = MAP_NAMES
+            .into_iter()
+            .filter(|name| !missing.contains(name))
+            .collect();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        put_event(&store);
+        add_backup_with_families(backup.path(), &families);
+        let before = RestoreState::read(&store, data.path(), backup.path());
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        for family in missing {
+            assert!(error.to_string().contains(family));
+        }
+        assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data.path(), backup.path(), &before);
     }
 
     /// A backup that has every family of the current format and the

@@ -434,6 +434,14 @@ impl<'e> Env<'e> {
         };
         let mut edits = DeviceEdits::default();
         let row = pending.row;
+        self.dai.count_ip_os(
+            self.txn,
+            self.customer,
+            &site,
+            &row.body,
+            row.first_seen,
+            &self.classifier,
+        )?;
         match &row.body {
             DaiObservationBody::DhcpLease { .. } => {
                 self.apply_lease(addresses, &mut edits, &site, pending)?;

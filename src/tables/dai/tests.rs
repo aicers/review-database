@@ -1973,6 +1973,7 @@ fn shared_ip_prevents_site_removal() {
             CUSTOMER,
             0,
             &[DaiSharedIpEntry {
+                owner_device: None,
                 site: site.clone(),
                 ip: "10.0.0.9".parse().unwrap(),
                 memo: String::new(),

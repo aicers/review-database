@@ -1656,6 +1656,36 @@ pub(crate) struct DeviceEdits {
 }
 
 impl DeviceEdits {
+    /// Updates only the shared-IP owner role, leaving pending pack changes for
+    /// the next full computation. The classification lock serializes this with
+    /// recomputations and the equal result is written back to detect races.
+    pub(super) fn update_shared_ip_owner(
+        &mut self,
+        dai: &Dai<'_>,
+        txn: &Txn<'_>,
+        customer: u32,
+        device: Uuid,
+    ) -> Result<()> {
+        let Some(edit) = self.get(dai, txn, customer, device)? else {
+            return Ok(());
+        };
+        let before = dai
+            .lock_classification(txn, customer, device)?
+            .unwrap_or_default();
+        let mut after = before.clone();
+        super::classify::set_shared_ip_owner(
+            &mut after,
+            dai.owns_shared_ip(txn, customer, device)?,
+        );
+        edit.change_classification(&before, &after)?;
+        Dai::put_row(
+            txn,
+            &dai.classifications,
+            &device_key(customer, device),
+            &after,
+        )
+    }
+
     /// Returns the edit of `device`, reading the device for update within
     /// `txn` the first time, or `None` if the customer has no such device.
     pub(crate) fn get(

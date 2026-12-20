@@ -377,6 +377,55 @@ impl Store {
         self.dai().shared_ips(customer_id)
     }
 
+    /// Returns shared-IP candidates, newest last UTC date first, then site and IP.
+    ///
+    /// Includes dismissed candidates only when requested and omits removed sites.
+    /// Three medium or high OS families from applied client HTTP user agents or
+    /// SYN fingerprints on one UTC first-seen date raise a candidate, with or
+    /// without a device binding. Matching follows the applied pack's `ua_map`
+    /// and `syn` rules, including OS-name family normalization and the user-agent
+    /// grade cap at medium. Disabled kinds are dropped on receipt; observations
+    /// stored while enabled still count when applied after disabling the kind.
+    /// Counting and raising commit atomically with observation application.
+    /// No applied pack or a declared shared address yields no counted family.
+    /// Families expire after seven days;
+    /// open candidates after thirty days, dismissed ones 365 days after dismissal.
+    /// Stored daily sets are never re-evaluated after a pack change. An open
+    /// candidate widens its first and last dates on any qualifying application,
+    /// even if the daily set does not grow; its families belong to its last
+    /// date. A dismissed candidate remains unchanged. Both families are removed
+    /// by customer deletion and preserved by backups and online restore.
+    ///
+    /// # Errors
+    /// Returns an error if reading the database fails.
+    pub fn dai_shared_ip_candidates(
+        &self,
+        customer_id: u32,
+        include_dismissed: bool,
+    ) -> Result<Vec<crate::DaiSharedIpCandidate>> {
+        self.dai().shared_candidates(customer_id, include_dismissed)
+    }
+
+    /// Dismisses a candidate atomically, preserving its first dismissal time.
+    ///
+    /// A dismissed candidate cannot be raised until retention removes it more
+    /// than 365 days after dismissal. Declaration deletes either candidate state.
+    /// Nothing declares an address automatically.
+    ///
+    /// # Errors
+    /// Returns `DaiSharedIpCandidateError::NotFound` if no candidate exists, or a
+    /// database error. Refusal writes nothing.
+    pub fn dismiss_dai_shared_ip_candidate(
+        &self,
+        customer_id: u32,
+        site: &str,
+        ip: std::net::IpAddr,
+        now: i64,
+    ) -> Result<()> {
+        self.dai()
+            .dismiss_shared_candidate(customer_id, site, ip, now)
+    }
+
     /// Replaces the customer's declared shared IP set atomically with binding changes.
     ///
     /// Retained addresses keep their declaration time and take the new memo.
@@ -391,11 +440,23 @@ impl Store {
     /// subject, ignoring fixed IPs, with no device details or certainty.
     /// Site removal returns `DaiConfigError::SiteHasSharedIps` while a
     /// declaration names that site.
+    /// Owner ids follow merge aliases and must name a device of this customer.
+    /// Owners gain `shared_ip_owner` with device-operator origin, without a grade,
+    /// evidence or device type, even without an applied pack. Changing owners or
+    /// undeclaring addresses updates only this role in the stored classifications
+    /// in this transaction; pending pack changes wait for a full computation.
+    /// A changed role list produces one version step and one operator change
+    /// entry under `classification.roles`; an unchanged list produces neither.
+    /// A merge transfers ownership; a split keeps it on the original device.
+    /// Missing owners read as absent. Resolve still returns an IP subject with
+    /// only the owner's current id and representative name added.
+    ///
     /// Only `shared_ip_revision` increments; other revisions and epochs stay put.
     ///
     /// # Errors
     /// Returns `DaiConfigError::StaleRevision`, `UnknownSharedIpSite`,
-    /// `UnspecifiedSharedIp`, or `DuplicateSharedIp` for invalid replacements,
+    /// `UnspecifiedSharedIp`, `DuplicateSharedIp`, or `UnknownSharedIpOwner`
+    /// for invalid replacements,
     /// writing nothing. Returns an error for database failures.
     pub fn replace_dai_shared_ips(
         &self,
@@ -868,6 +929,13 @@ impl Store {
     /// device's version: a change of an inferred value is one version step
     /// and one change entry of source expiry. The classifications themselves
     /// never expire.
+    ///
+    /// Daily IP OS-family sets expire when their UTC date is more than seven
+    /// days before the UTC date of `now`. Open shared-IP candidates expire when
+    /// their last date is more than thirty days before that date. Dismissed
+    /// candidates expire only when their first dismissal time is more than
+    /// 365 days before `now`, regardless of their observation dates. Each row is
+    /// checked again within its deletion transaction against concurrent writes.
     ///
     /// Devices, identifiers (including the ownership history of a MAC an
     /// import removed from its device) and fixed IPs are never removed by
@@ -1460,6 +1528,11 @@ impl Store {
     /// inputs it has then, a change of an inferred value being part of its
     /// entry, and those of the absorbed devices are deleted.
     ///
+    /// Shared addresses owned by absorbed devices name the survivor in the same
+    /// transaction, without changing the shared-IP revision. Concurrent shared-IP
+    /// replacements and merges have the result of a serial order, including when
+    /// a replacement adds another address for an existing owner.
+    ///
     /// Each account whose canonical name equals a machine account identifier
     /// of an absorbed device gets the survivor as its machine account
     /// device. Logons naming an absorbed device are not rewritten.
@@ -1847,7 +1920,9 @@ impl Store {
     ///
     /// While the address is currently declared shared at `now`, all requested
     /// times and windows answer the IP subject, even before its declaration.
-    /// Such answers have no devices, names, classification, evidence sources,
+    /// Such answers carry the current owner id and representative name when
+    /// an existing owner is assigned. They have no devices, device name,
+    /// classification, evidence sources,
     /// deciding bindings, fixed-IP contribution or certainty. The existing gap
     /// rule still applies, and explanations retain active answers and gap causes.
     /// After undeclaration, resolution follows bindings again.

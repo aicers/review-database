@@ -2675,6 +2675,7 @@ fn shared_ip_intervals_survive_late_evidence_and_override_fixed_ips() {
     let f = setup();
     let site = f.store.ensure_default_site(CUSTOMER).unwrap();
     let entry = DaiSharedIpEntry {
+        owner_device: None,
         site: site.clone(),
         ip: ip("10.0.0.9"),
         memo: "gateway".into(),
