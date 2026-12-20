@@ -1146,3 +1146,149 @@ fn backup_online_restore_keeps_the_netbios_rows() {
     store.restore_from_latest_backup().unwrap();
     assert_eq!(NETBIOS_FAMILIES.map(|family| f.rows(family)), before);
 }
+
+/// Captures every family an account edit could affect, as well as the merge's
+/// indexes and references, to check refusals and device history stay unchanged.
+fn account_edit_state(db: &rocksdb::OptimisticTransactionDB) -> Vec<Vec<RawRow>> {
+    ACCOUNT_FAMILIES
+        .iter()
+        .chain(NETBIOS_FAMILIES.iter())
+        .chain(DEVICE_FAMILIES.iter())
+        .map(|family| {
+            let cf = db.cf_handle(family).unwrap();
+            db.iterator_cf(cf, rocksdb::IteratorMode::Start)
+                .map(Result::unwrap)
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn account_edit_retries_a_merge_between_alias_and_account_reads() {
+    use std::{cell::RefCell, rc::Rc};
+
+    use super::super::super::account_read::set_update_alias_read_hook;
+    use crate::{DaiAccountError, DaiAccountKind, DaiAccountKindSource};
+
+    for expected in [1, 0] {
+        let f = setup();
+        f.store.ensure_default_site(CUSTOMER).unwrap();
+        f.observed(A, &ntlm_corp("alice"), NOON, NOON);
+        f.observed(A, &krb_local("alice"), NOON, NOON);
+        let (old, old_row) = f.account("CORP\\ALICE");
+        let (survivor, survivor_row) = f.account("ALICE@CORP.LOCAL");
+        assert_eq!(old_row.revision, 0);
+        assert_eq!(survivor_row.revision, 0);
+        let after_merge = Rc::new(RefCell::new(None));
+        let captured = Rc::clone(&after_merge);
+        // The alias is absent when the edit reads it. Commit the real merge
+        // before the edit checks whether the old account still exists.
+        set_update_alias_read_hook(Box::new(move |db| {
+            open_dai(db)
+                .replace_netbios_realms(CUSTOMER, 0, &[mapping("CORP", LOCAL)], NOON)
+                .unwrap();
+            *captured.borrow_mut() = Some(account_edit_state(db));
+        }));
+        let result = f.store.update_dai_account(
+            CUSTOMER,
+            old,
+            expected,
+            Some(DaiAccountKind::Service),
+            Some(true),
+        );
+        let merged_state = after_merge.borrow_mut().take().expect("merge hook ran");
+        assert_eq!(f.account_aliases()[0].1.current, survivor);
+        if expected == 1 {
+            let edited = result.unwrap();
+            assert_eq!(edited.account, survivor);
+            assert_eq!(edited.revision, 2);
+            assert_eq!(edited.kind, DaiAccountKind::Service);
+            assert_eq!(edited.kind_source, DaiAccountKindSource::Operator);
+            assert!(edited.privileged);
+            assert!(edited.alias_ids.contains(&old));
+            for ((family, before), after) in ACCOUNT_FAMILIES
+                .iter()
+                .chain(NETBIOS_FAMILIES.iter())
+                .chain(DEVICE_FAMILIES.iter())
+                .zip(&merged_state)
+                .zip(account_edit_state(f.db()))
+            {
+                if *family != super::super::super::super::DAI_ACCOUNTS {
+                    assert_eq!(*before, after, "{family}");
+                }
+            }
+        } else {
+            assert_eq!(
+                result.unwrap_err().downcast::<DaiAccountError>().unwrap(),
+                DaiAccountError::StaleRevision { stored: 1 }
+            );
+            assert_eq!(account_edit_state(f.db()), merged_state);
+        }
+        let before_unknown = account_edit_state(f.db());
+        assert_eq!(
+            f.store
+                .update_dai_account(CUSTOMER, Uuid::nil(), 0, None, Some(true))
+                .unwrap_err()
+                .downcast::<DaiAccountError>()
+                .unwrap(),
+            DaiAccountError::UnknownAccount {
+                account: Uuid::nil()
+            }
+        );
+        assert_eq!(account_edit_state(f.db()), before_unknown);
+    }
+}
+
+#[test]
+fn account_edit_revalidates_an_existing_alias_when_a_merge_commits() {
+    use std::{cell::RefCell, rc::Rc};
+
+    use super::super::super::{account::account_key, operator::set_before_operation_commit_hook};
+    use crate::DaiAccountError;
+
+    for expected in [0, 1] {
+        let f = setup();
+        f.store.ensure_default_site(CUSTOMER).unwrap();
+        f.observed(A, &ntlm_corp("alice"), NOON, NOON);
+        f.observed(A, &krb_local("alice"), NOON, NOON);
+        let (old, _) = f.account("CORP\\ALICE");
+        let (survivor, _) = f.account("ALICE@CORP.LOCAL");
+        let alias = Uuid::from_u128(7);
+        f.put(
+            super::super::super::super::DAI_ACCOUNT_ALIASES,
+            &account_key(CUSTOMER, alias),
+            &AccountAliasRow {
+                current: old,
+                changed: NOON,
+            },
+        );
+        let after_merge = Rc::new(RefCell::new(None));
+        let captured = Rc::clone(&after_merge);
+        // Both the alias and terminal row have been read. The merge must
+        // invalidate either a pending edit or a stale-revision refusal.
+        set_before_operation_commit_hook(Box::new(move |db| {
+            open_dai(db)
+                .replace_netbios_realms(CUSTOMER, 0, &[mapping("CORP", LOCAL)], NOON)
+                .unwrap();
+            *captured.borrow_mut() = Some(account_edit_state(db));
+        }));
+        let result = f
+            .store
+            .update_dai_account(CUSTOMER, alias, expected, None, Some(true));
+        let merged_state = after_merge.borrow_mut().take().expect("merge hook ran");
+        if expected == 0 {
+            assert_eq!(
+                result.unwrap_err().downcast::<DaiAccountError>().unwrap(),
+                DaiAccountError::StaleRevision { stored: 1 }
+            );
+            assert_eq!(account_edit_state(f.db()), merged_state);
+        } else {
+            let edited = result.unwrap();
+            assert_eq!(edited.account, survivor);
+            assert_eq!(edited.revision, 2);
+            assert!(edited.privileged);
+            assert!(edited.alias_ids.contains(&alias));
+            assert!(edited.alias_ids.contains(&old));
+        }
+    }
+}
