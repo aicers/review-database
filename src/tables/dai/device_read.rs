@@ -406,6 +406,8 @@ pub struct DaiIpDeviceRow {
 /// A strong identifier a device holds, with when it was last confirmed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiDeviceIdentifier {
+    /// The account with this canonical machine account name, from the same snapshot; otherwise none.
+    pub account: Option<Uuid>,
     pub identifier: DaiIdentifier,
     /// `None` if the identifier has no ownership row.
     pub last_confirmed: Option<i64>,
@@ -588,6 +590,8 @@ pub struct DaiDeviceDetail {
 /// What a search text matched.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DaiSearchMatchKind {
+    /// An account canonical name or stored form.
+    Account,
     Ip,
     Mac,
     AssetId,
@@ -601,6 +605,8 @@ pub enum DaiSearchMatchKind {
 /// What a search match names.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DaiSearchTarget {
+    /// A current account id.
+    Account(Uuid),
     /// A current device id.
     Device(Uuid),
     /// An address active with no binding in effect at its last seen time.
@@ -1042,6 +1048,15 @@ impl Dai<'_> {
             let held: Option<IdentifierRow> =
                 Self::value_in(&snapshot, &self.identifiers, &identifier_key(customer, id))?;
             identifiers.push(DaiDeviceIdentifier {
+                account: if id.kind == IdentifierKind::MachineAccount {
+                    Self::value_in(
+                        &snapshot,
+                        &self.account_names,
+                        &super::account::name_key(customer, &id.value),
+                    )?
+                } else {
+                    None
+                },
                 identifier: DaiIdentifier::from(id),
                 last_confirmed: held.map(|held| held.last_confirmed),
             });
@@ -1258,7 +1273,13 @@ impl Dai<'_> {
 
     /// Searches the customer's devices and IP device rows for `text`, as
     /// [`Store::dai_search`](crate::Store::dai_search) describes.
-    pub(crate) fn search(&self, customer: u32, text: &str, now: i64) -> Result<DaiSearchResult> {
+    pub(crate) fn search(
+        &self,
+        customer: u32,
+        text: &str,
+        include_accounts: bool,
+        now: i64,
+    ) -> Result<DaiSearchResult> {
         if text.is_empty() {
             return Ok(DaiSearchResult::default());
         }
@@ -1352,7 +1373,49 @@ impl Dai<'_> {
                 );
             }
         }
-        Ok(found.finish())
+        let mut result = found.finish();
+        if include_accounts
+            && text.chars().count() >= super::account_read::DAI_ACCOUNT_SEARCH_MIN_CHARS
+        {
+            self.append_account_matches(&snapshot, customer, &needle, &mut result)?;
+        }
+        Ok(result)
+    }
+
+    fn append_account_matches(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        needle: &str,
+        result: &mut DaiSearchResult,
+    ) -> Result<()> {
+        let mut accounts = Vec::new();
+        for (id, row) in self.accounts_in(snapshot, customer)? {
+            let names = std::iter::once(&row.name).chain(row.forms.iter());
+            let mut matched = false;
+            let mut exact = false;
+            for name in names {
+                let name = name.to_lowercase();
+                matched |= name.contains(needle);
+                exact |= name == needle;
+            }
+            if matched {
+                accounts.push((!exact, row.name, id));
+            }
+        }
+        accounts.sort_unstable();
+        result.truncated |= accounts.len() > super::account_read::DAI_SEARCH_MAX_ACCOUNTS;
+        accounts.truncate(super::account_read::DAI_SEARCH_MAX_ACCOUNTS);
+        let capacity = DAI_SEARCH_MAX_MATCHES - accounts.len();
+        result.truncated |= result.matches.len() > capacity;
+        result.matches.truncate(capacity);
+        result
+            .matches
+            .extend(accounts.into_iter().map(|(_, _, id)| DaiSearchMatch {
+                matched: DaiSearchMatchKind::Account,
+                target: DaiSearchTarget::Account(id),
+            }));
+        Ok(())
     }
 
     /// Adds the matches of the IP `ip` to `found`: the devices with a

@@ -105,7 +105,7 @@ impl CanonicalName {
         self.name == self.bare
     }
 
-    /// Returns whether a machine account identifier can equal it: a machine
+    /// Returns whether observation-derived linking applies: a machine
     /// account of the form `NAME$@REALM`.
     pub(super) fn is_linkable(&self) -> bool {
         self.realm_form && self.is_machine()
@@ -264,6 +264,8 @@ pub(super) fn body_canonical_name(body: &DaiObservationBody) -> Option<Canonical
 pub(super) enum AccountKind {
     /// A user account.
     User,
+    /// An operator-classified service account.
+    Service,
     /// A machine account: its name part ends in `$`.
     Machine,
 }
@@ -273,6 +275,8 @@ pub(super) enum AccountKind {
 pub(super) enum KindSource {
     /// The account's name: a trailing `$` makes it a machine account.
     Name,
+    /// An operator selected the kind.
+    Operator,
 }
 
 /// A `dai accounts` row.
@@ -683,8 +687,7 @@ impl Dai<'_> {
 
     /// Sets, within `txn`, the machine account device of the account whose
     /// canonical name is the machine account identifier `value` to `device`,
-    /// if there is such an account and a machine account identifier can
-    /// equal its name.
+    /// if there is such an account, regardless of its kind or name form.
     pub(super) fn set_machine_account_device(
         &self,
         txn: &Txn<'_>,
@@ -699,8 +702,7 @@ impl Dai<'_> {
         let Some(mut row) = Self::get_row::<AccountRow>(txn, &self.accounts, &key)? else {
             return Ok(());
         };
-        let linkable = row.realm_form && row.kind == AccountKind::Machine;
-        if linkable && row.machine_device != Some(device) {
+        if row.machine_device != Some(device) {
             row.machine_device = Some(device);
             Self::put_row(txn, &self.accounts, &key, &row)?;
         }

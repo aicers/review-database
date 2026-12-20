@@ -1111,10 +1111,15 @@ fn an_explanation_lists_the_newest_evidence_rows_and_no_names() {
         }));
     let search = f
         .store
-        .dai_search(CUSTOMER, "HOST1$@CORP.EXAMPLE", NOW)
+        .dai_search(CUSTOMER, "HOST1$@CORP.EXAMPLE", false, NOW)
         .unwrap();
     assert_none(&search.matches);
-    assert_none(&f.store.dai_search(CUSTOMER, "alice", NOW).unwrap().matches);
+    assert_none(
+        &f.store
+            .dai_search(CUSTOMER, "alice", false, NOW)
+            .unwrap()
+            .matches,
+    );
 }
 
 // ---- The device list and the IP device rows ----
@@ -1483,7 +1488,12 @@ fn ip_device_rows_and_search_leave_out_activity_after_now() {
     assert_eq!(addrs, [ip("10.0.0.1"), ip("10.0.0.2")]);
     assert_eq!(list.total, 2);
 
-    let search = |text: &str| f.store.dai_search(CUSTOMER, text, NOW).unwrap().matches;
+    let search = |text: &str| {
+        f.store
+            .dai_search(CUSTOMER, text, false, NOW)
+            .unwrap()
+            .matches
+    };
     assert_eq!(
         search("10.0.0.1"),
         [DaiSearchMatch {
@@ -1678,7 +1688,7 @@ fn search_finds_by_each_kind() {
     );
     set_activity(&f, &default, "10.0.0.50", m(1), m(20));
     let search = |text: &str| -> Vec<(DaiSearchMatchKind, DaiSearchTarget)> {
-        let result = f.store.dai_search(CUSTOMER, text, NOW).unwrap();
+        let result = f.store.dai_search(CUSTOMER, text, false, NOW).unwrap();
         assert!(!result.truncated);
         result
             .matches
@@ -1773,7 +1783,7 @@ fn search_by_ip_finds_rows_under_tokens_no_site_holds() {
     f.store.ensure_default_site(CUSTOMER).unwrap();
     f.applied(A, &Lease::ack(m(0), "10.0.0.1", 1));
     let one = f.owner(1);
-    let search = |text: &str| f.store.dai_search(CUSTOMER, text, NOW).unwrap();
+    let search = |text: &str| f.store.dai_search(CUSTOMER, text, false, NOW).unwrap();
     // Rows stored under tokens the site table does not hold, as a removed
     // site leaves them, one token a prefix of the other.
     f.put(
@@ -1822,12 +1832,12 @@ fn search_returns_at_most_the_limit() {
         })
         .collect();
     f.store.import_dai_devices(CUSTOMER, &rows).unwrap();
-    let all = f.store.dai_search(CUSTOMER, "Bulk", NOW).unwrap();
+    let all = f.store.dai_search(CUSTOMER, "Bulk", false, NOW).unwrap();
     assert_eq!(all.matches.len(), DAI_SEARCH_MAX_MATCHES);
     assert!(all.truncated);
     let one = f
         .store
-        .dai_search(CUSTOMER, "bulk device 007", NOW)
+        .dai_search(CUSTOMER, "bulk device 007", false, NOW)
         .unwrap();
     assert_eq!(one.matches.len(), 1);
     assert!(!one.truncated);
