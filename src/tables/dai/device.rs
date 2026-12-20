@@ -468,6 +468,8 @@ pub(crate) struct BindingRow {
     /// Whether `end` is the estimated close of an ARP exclusion, which,
     /// unlike an estimate retention wrote, ends the binding.
     pub(crate) exclusion_close: bool,
+    /// The DUID and IAID of the latest O31 Reply, only on O31 bindings.
+    pub(crate) dhcpv6_client: Option<(Vec<u8>, u32)>,
 }
 
 impl BindingRow {
@@ -487,7 +489,7 @@ impl BindingRow {
 /// observations in, and the `dai ip state` value.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct OrderKey {
-    /// `DhcpLease.time` for O1, `first_seen` otherwise.
+    /// The body time for O1 and O31, `first_seen` otherwise.
     pub(crate) time: i64,
     /// DECLINE, RELEASE, ACK and INFORM ACK among O1 messages, then the
     /// other kinds by kind number.
@@ -509,6 +511,10 @@ impl OrderKey {
                     DaiDhcpMsg::Ack => RANK_ACK,
                     DaiDhcpMsg::InformAck => RANK_INFORM_ACK,
                 },
+            ),
+            DaiObservationBody::Dhcpv6Lease { time, .. } => (
+                *time,
+                RANK_OTHER_KINDS.saturating_add(kind_number(DaiObservationKind::Dhcpv6Lease)),
             ),
             other => (
                 first_seen,
@@ -598,8 +604,8 @@ impl EvidenceRow {
     }
 
     /// Returns whether the row is binding evidence: an O1 ACK, RELEASE or
-    /// DECLINE, an O4 verified when applied, or an O20. An "ARP exclusion
-    /// end" row is not.
+    /// DECLINE, an O4 verified when applied, an O20 or an O31 address.
+    /// An "ARP exclusion end" row is not.
     pub(crate) fn is_binding_evidence(&self) -> bool {
         self.exclusion_end.is_none() && is_binding_evidence(&self.body, self.verified)
     }
@@ -619,7 +625,10 @@ pub(crate) fn is_binding_evidence(body: &DaiObservationBody, verified: bool) -> 
             !matches!(msg, review_protocol::types::DaiDhcpMsg::InformAck)
         }
         DaiObservationBody::Kerberos { .. } => verified,
-        DaiObservationBody::ArpPair { .. } => true,
+        DaiObservationBody::ArpPair { .. }
+        | DaiObservationBody::Dhcpv6Lease {
+            prefix_len: None, ..
+        } => true,
         _ => false,
     }
 }

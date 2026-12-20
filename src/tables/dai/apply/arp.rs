@@ -326,7 +326,7 @@ impl Env<'_> {
         let address = self.address(addresses, site, ip)?;
         let stored_order = OrderKey::of(&stored.body, stored.first_seen, pending.hash);
         if !earlier && later && address.lock.current == Some(stored_order) {
-            if let Some(device) = self.arp_owner(&mac, merged_first)? {
+            if let Some(device) = self.mac_owner(&mac, merged_first)? {
                 self.bind_arp(
                     &mut address.bindings,
                     device,
@@ -339,7 +339,7 @@ impl Env<'_> {
         } else if earlier || later {
             self.recompute(&mut address.bindings, site, ip, merged_first, None)?;
         }
-        if let Some(device) = self.arp_owner(&mac, first)? {
+        if let Some(device) = self.mac_owner(&mac, first)? {
             let target = address.bindings.arp_target(first, device);
             if let ArpTarget::Own(_) = target {
                 // A sighting of the bound MAC clears the switch candidate,
@@ -565,9 +565,9 @@ impl Env<'_> {
     }
 
     /// Returns the device holding `mac` at `time`, if any, as a replay or a
-    /// repeated application of an O20 binds, writing back, unchanged, the
+    /// repeated application of an O20 or O31 binds, writing back, unchanged, the
     /// identifier row of an earlier owner it returns.
-    pub(super) fn arp_owner(&self, mac: &str, time: i64) -> Result<Option<Uuid>> {
+    pub(super) fn mac_owner(&self, mac: &str, time: i64) -> Result<Option<Uuid>> {
         let id = Identifier::mac(mac);
         let Some(row) = self.dai.identifier_in(self.txn, self.customer, &id)? else {
             return Ok(None);

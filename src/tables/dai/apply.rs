@@ -11,6 +11,7 @@
 //! The rules read only the pending row (body, first seen, last seen), never
 //! `dai observations` or the summaries.
 
+mod dhcpv6;
 mod logon;
 
 use std::{
@@ -146,7 +147,7 @@ fn verified_machine_account(body: &DaiObservationBody, settings: &DaiSettings) -
 /// The site an observation is applied at.
 enum SiteOf {
     Site(String),
-    /// A relayed O1 of a multi-site customer whose relay site table has no
+    /// A relayed O1 or O31 of a multi-site customer whose relay site table has no
     /// entry for it.
     RelayUnknown,
     /// The customer has no default site.
@@ -292,12 +293,21 @@ impl<'e> Env<'e> {
 
     /// Returns the site an observation of `body` is applied at.
     fn site_of(&self, body: &DaiObservationBody) -> SiteOf {
-        if let DaiObservationBody::DhcpLease {
-            server_ip, giaddr, ..
-        } = body
-            && !giaddr.is_unspecified()
-        {
-            if let Some(site) = self.relays.get(&(*server_ip, *giaddr)) {
+        let relay = match body {
+            DaiObservationBody::DhcpLease {
+                server_ip, giaddr, ..
+            } if !giaddr.is_unspecified() => Some((*server_ip, *giaddr)),
+            DaiObservationBody::Dhcpv6Lease {
+                server_ip,
+                link_addr: Some(link),
+                ..
+            } if !link.is_unspecified() => Some((*server_ip, *link)),
+            _ => None,
+        };
+        if let Some((server, link)) = relay {
+            if (!matches!(body, DaiObservationBody::Dhcpv6Lease { .. }) || !server.is_multicast())
+                && let Some(site) = self.relays.get(&(server, link))
+            {
                 return SiteOf::Site(site.clone());
             }
             if self.multi_site {
@@ -444,22 +454,16 @@ impl<'e> Env<'e> {
             DaiObservationBody::RadiusSession {
                 framed_ip: Some(ip),
                 ..
-            }
-            | DaiObservationBody::Dhcpv6Lease {
-                ip,
-                prefix_len: None,
-                ..
             } => {
                 let address = self.address(addresses, &site, *ip)?;
                 self.index_evidence(address, &site, *ip, pending, false)?;
             }
+            DaiObservationBody::Dhcpv6Lease { .. } => {
+                self.apply_dhcpv6(addresses, &mut edits, &site, pending)?;
+            }
             DaiObservationBody::IpActivity { .. }
             | DaiObservationBody::RadiusSession {
                 framed_ip: None, ..
-            }
-            | DaiObservationBody::Dhcpv6Lease {
-                prefix_len: Some(_),
-                ..
             } => {}
             DaiObservationBody::DhcpFingerprint { mac, .. } => {
                 self.apply_fingerprint(&mut edits, *mac, row)?;
@@ -1154,6 +1158,7 @@ impl<'e> Env<'e> {
     /// `live`, if given, is the order key of the late observation and the
     /// step that applies it, which runs in its place in the order, against
     /// the bindings the replay derived up to it, instead of its replay.
+    #[allow(clippy::too_many_lines)] // Replay each binding evidence kind in one ordered pass.
     fn recompute(
         &self,
         bindings: &mut Bindings,
@@ -1232,6 +1237,11 @@ impl<'e> Env<'e> {
                         (DaiDhcpMsg::InformAck, _) => {}
                     }
                 }
+                DaiObservationBody::Dhcpv6Lease { time, .. } => {
+                    self.bind_dhcpv6(bindings, &row.body, |device| {
+                        kept(*time, device, DaiObservationKind::Dhcpv6Lease)
+                    })?;
+                }
                 DaiObservationBody::Kerberos { .. } => {
                     self.verified_o4(
                         bindings,
@@ -1247,7 +1257,7 @@ impl<'e> Env<'e> {
                         continue;
                     };
                     let mac = mac_text(*mac);
-                    let Some(device) = self.arp_owner(&mac, row.first_seen)? else {
+                    let Some(device) = self.mac_owner(&mac, row.first_seen)? else {
                         continue;
                     };
                     let kept = kept(row.first_seen, device, DaiObservationKind::ArpPair);
@@ -1603,6 +1613,7 @@ mod tests {
                 inactivity: 100,
                 end_estimated: false,
                 exclusion_close: false,
+                dhcpv6_client: None,
             };
             let mut bindings = Bindings(BTreeMap::from([(0, row)]));
             dai.read(|txn| {

@@ -433,6 +433,7 @@ fn an_old_device_id_in_a_row_is_answered_as_the_current_one() {
             inactivity: 10 * MINUTE,
             end_estimated: false,
             exclusion_close: false,
+            dhcpv6_client: None,
         },
     );
     let found = answer(&f, at(None, "10.0.0.7", m(5)));
@@ -1788,6 +1789,7 @@ fn search_by_ip_finds_rows_under_tokens_no_site_holds() {
             inactivity: 10 * MINUTE,
             end_estimated: false,
             exclusion_close: false,
+            dhcpv6_client: None,
         },
     );
     set_activity(&f, "gone2", "10.0.0.60", m(1), m(20));

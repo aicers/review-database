@@ -1557,6 +1557,44 @@ fn relayed_dhcp_uses_the_relay_table_or_the_sensor_site() {
 }
 
 #[test]
+fn relayed_dhcpv4_multicast_server_still_uses_the_relay_table() {
+    let f = setup();
+    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+    let east = f
+        .dai()
+        .create_site(CUSTOMER, "east", &[B.to_string()], &NOON)
+        .unwrap();
+    let server = ip("239.1.2.3");
+    let link = ip("10.9.0.1");
+    let entry = DaiRelaySite {
+        dhcp_server: server,
+        giaddr: link,
+        site: east.clone(),
+    };
+    let revision = f.store.dai_relay_sites(CUSTOMER).unwrap().revision;
+    f.store
+        .replace_dai_relay_sites(CUSTOMER, revision, &[entry])
+        .unwrap();
+    let mut body = Lease::ack(t(10), "10.1.0.1", 1).body();
+    if let DaiObservationBody::DhcpLease {
+        server_ip, giaddr, ..
+    } = &mut body
+    {
+        *server_ip = server;
+        *giaddr = link;
+    }
+    f.observed(A, &body, t(10), t(10));
+    assert_ne!(east, default);
+    let bindings = f.bindings();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].0, east);
+    let evidence = f.rows(super::super::DAI_EVIDENCE);
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(decode_evidence_key(&evidence[0].0).unwrap().site, east);
+    assert_eq!(f.counter(CUSTOMER, DaiCounterKind::RelaySiteUnknown), 0);
+}
+
+#[test]
 fn a_moved_sensor_applies_by_slot_and_sites_stay_apart() {
     let f = setup();
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
@@ -2522,6 +2560,7 @@ fn customer_deletion_deletes_an_address_over_several_transactions() {
 mod account_tests;
 mod arp_tests;
 mod classify_tests;
+mod dhcpv6_tests;
 mod kind_tests;
 mod operator_tests;
 mod read_tests;

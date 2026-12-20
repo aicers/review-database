@@ -36,7 +36,7 @@ fn radius(time: i64, framed_ip: Option<&str>) -> DaiObservationBody {
     }
 }
 
-fn dhcpv6(time: i64, addr: &str, prefix_len: Option<u8>) -> DaiObservationBody {
+pub(super) fn dhcpv6(time: i64, addr: &str, prefix_len: Option<u8>) -> DaiObservationBody {
     DaiObservationBody::Dhcpv6Lease {
         time,
         msg: DaiDhcpv6Msg::Reply,
@@ -139,7 +139,7 @@ fn evidence_at(f: &Fixture) -> Vec<(String, IpAddr, Kind)> {
 }
 
 #[test]
-fn arp_radius_and_dhcpv6_addresses_index_evidence_and_only_arp_binds() {
+fn unheld_dhcpv6_and_radius_only_index_evidence() {
     let f = setup();
     let site = f.store.ensure_default_site(CUSTOMER).unwrap();
     f.applied(A, &Lease::ack(m(0), "10.0.0.1", 1));
@@ -155,10 +155,17 @@ fn arp_radius_and_dhcpv6_addresses_index_evidence_and_only_arp_binds() {
     assert_eq!(f.device(arp_device).identifiers, [mac_id(9)]);
 
     let before = device_rows(&f);
+    let unheld = |time, addr, prefix| {
+        let mut body = dhcpv6(time, addr, prefix);
+        if let DaiObservationBody::Dhcpv6Lease { duid_mac, .. } = &mut body {
+            *duid_mac = Some([2, 0, 0, 0, 0, 99]);
+        }
+        body
+    };
     f.observed(A, &radius(m(3), Some("10.0.0.2")), m(3), m(3));
     f.observed(A, &radius(m(4), None), m(4), m(4));
-    f.observed(A, &dhcpv6(m(5), "fd00::5", None), m(5), m(5));
-    f.observed(A, &dhcpv6(m(6), "fd00:1::", Some(64)), m(6), m(6));
+    f.observed(A, &unheld(m(5), "fd00::5", None), m(5), m(5));
+    f.observed(A, &unheld(m(6), "fd00:1::", Some(64)), m(6), m(6));
 
     let mut indexed = evidence_at(&f);
     indexed.retain(|(_, _, kind)| *kind != Kind::DhcpLease);
@@ -170,10 +177,14 @@ fn arp_radius_and_dhcpv6_addresses_index_evidence_and_only_arp_binds() {
             (site, ip("fd00::5"), Kind::Dhcpv6Lease),
         ]
     );
-    // O20 is binding evidence; O27 and O31 are not yet.
+    // O20 and O31 addresses are binding evidence; O27 is not yet.
     for (_, kind, row) in f.evidence() {
         if kind != Kind::DhcpLease {
-            assert_eq!(row.is_binding_evidence(), kind == Kind::ArpPair, "{kind:?}");
+            assert_eq!(
+                row.is_binding_evidence(),
+                matches!(kind, Kind::ArpPair | Kind::Dhcpv6Lease),
+                "{kind:?}"
+            );
             assert!(!row.verified);
         }
     }

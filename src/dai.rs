@@ -863,8 +863,8 @@ impl Store {
     /// identification being off does not stop it.
     ///
     /// - **Order.** Observations apply by order key (time, rank, identifier
-    ///   hash): the time is `DhcpLease.time` for O1 and the first seen time
-    ///   otherwise; O1 messages rank DECLINE, RELEASE, ACK, INFORM ACK, and
+    ///   hash): the time is the body `time` for O1 and O31 and the first seen
+    ///   time otherwise; O1 messages rank DECLINE, RELEASE, ACK, INFORM ACK, and
     ///   the other kinds after them by kind number.
     /// - **Site.** An observation's site is the sensor's site at the slot
     ///   start. A relayed O1 (a `giaddr` that is not unspecified) takes the
@@ -873,6 +873,11 @@ impl Store {
     ///   multi-site customer without an entry does not apply it and counts it
     ///   as relay DHCP whose site could not be determined. A customer without
     ///   a default site does not apply it and counts it as not applied.
+    ///   A relayed O31 (`link_addr` set and not unspecified) uses the same
+    ///   lookup with (`server_ip`, `link_addr`) and the same missing-entry
+    ///   rule. A multicast O31 `server_ip` never matches a relay entry.
+    ///   An unrelayed O31 uses the sensor's site; an address record writes
+    ///   evidence at the determined site, and a prefix writes no evidence.
     /// - **Evidence.** Every O1, O4 and O5 applied is indexed at its site and
     ///   IP, and so is every O20 at its `ip`, every O27 with a `framed_ip` at
     ///   it, every O31 of an address (with no `prefix_len`) at its `ip` and
@@ -883,8 +888,8 @@ impl Store {
     ///   into the evidence of its slot, kind and identifier hash and changes
     ///   no binding, except that an O20 whose merged times widen extends
     ///   what it bound as a replay of the merged row would.
-    /// - **Bindings.** O1 ACK, RELEASE and DECLINE, a verified O4 and O20
-    ///   are binding evidence, the only observations that start, extend or
+    /// - **Bindings.** O1 ACK, RELEASE and DECLINE, a verified O4, O20 and
+    ///   O31 address records are binding evidence, the only observations that start, extend or
     ///   close bindings. A binding's evidence kind is that of the strongest
     ///   evidence holding it: an O1 (DHCP) binding is *strong* (as are the
     ///   RADIUS and `DHCPv6` kinds), an O20 (ARP) binding is weak. An ACK whose
@@ -897,6 +902,30 @@ impl Store {
     ///   `chaddr` closes the open binding. RELEASE and DECLINE close the open
     ///   binding with their MAC and `server_id`. Past its last strong
     ///   evidence time plus inactivity time a binding counts as ended.
+    /// - **O31 (`DHCPv6`).** The device is the existing holder of `duid_mac`
+    ///   at body `time`; absent or unheld MACs create no device or identifier.
+    ///   A positive-lifetime Reply address record extends the device's open
+    ///   O31 binding, otherwise closes any open binding and opens an O31
+    ///   binding by the MAC, with no `server_id` and inactivity computed as
+    ///   for an O1 ACK with lease length `valid_lifetime`. Each Reply stores
+    ///   its DUID and IAID on that binding. A zero-lifetime Reply, Release or
+    ///   Decline closes only an open O31 binding matching that latest DUID
+    ///   and IAID, with an observed end, even without a device. Positive
+    ///   Replies touch the device at body `time`, without confirming the MAC
+    ///   or aging identifiers. Without a device they leave bindings alone.
+    ///   A prefix Reply instead attaches an observed `Dhcpv6Lease` attribute
+    ///   through (site, prefix IP) and touches the device, opening no binding.
+    ///   Its key hashes (DUID, IAID, prefix IP, prefix length), keeping one row
+    ///   per device and prefix across renewals and merges, widening seen
+    ///   times and keeping the body and attachment of the latest body `time`.
+    ///   Prefix records never change bindings. Attributes retain the existing
+    ///   180-day retention, erase and split rules and do not classify devices.
+    ///   Late address records replay all binding evidence at their site and
+    ///   IP in time order, as late O1 records do; every other recomputation
+    ///   replays O31 too. Replay resolves MAC ownership at body `time`, creates
+    ///   and touches no device, and keeps stored inactivity for a binding
+    ///   with the same start, device and evidence kind, otherwise computing it
+    ///   from `valid_lifetime`.
     /// - **O20 (ARP).** An O20's time is its first seen time, which decides
     ///   the device holding its MAC, the binding open at its site and `ip`,
     ///   where a binding it opens starts and when one it closes ends; a
@@ -981,9 +1010,9 @@ impl Store {
     ///   alike when applied and when a recomputation replays it; O3 sets
     ///   the DHCP server flag, O7 widens a
     ///   service, O8 a software string and O22 adds a DNS name. None of them
-    ///   creates a device or a binding. O27 and O31 are not binding evidence
-    ///   and change no device or binding. An O27 without a `framed_ip` and
-    ///   an O31 of a delegated prefix do nothing when applied.
+    ///   creates a device or a binding. O27 is not binding evidence and
+    ///   changes no device or binding. An O27 without a `framed_ip` does
+    ///   nothing when applied.
     /// - **Observed bodies.** O2 stores a DHCP fingerprint by customer, MAC
     ///   and body identifier hash, even without a device holding that MAC.
     ///   It touches no device or binding. O19 with services or TXT, every

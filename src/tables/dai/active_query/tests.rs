@@ -187,6 +187,7 @@ impl Fixture {
                 inactivity: end - start,
                 end_estimated: false,
                 exclusion_close: false,
+                dhcpv6_client: None,
             },
         );
     }
