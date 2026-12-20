@@ -6,7 +6,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
-    Dai, DaiRead, KeyReader, Snapshot,
+    Dai, DaiRead, KeyReader, Snapshot, Txn,
     account::{
         AccountKind, AccountRow, KindSource, LogonRow, account_key, decode_account_key,
         decode_logon_key,
@@ -182,6 +182,19 @@ pub enum DaiAccountsByIdError {
     #[error("a by-id account read takes at most {DAI_ACCOUNTS_BY_ID_MAX_IDS} ids, not {count}")]
     TooManyIds { count: usize },
 }
+#[cfg(test)]
+thread_local! {
+    static UPDATE_ALIAS_READ: std::cell::RefCell<Option<super::TestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets a one-shot hook after an edit reads a missing alias, before it reads
+/// the account row.
+#[cfg(test)]
+pub(super) fn set_update_alias_read_hook(hook: super::TestHook) {
+    UPDATE_ALIAS_READ.with(|cell| *cell.borrow_mut() = Some(hook));
+}
+
 impl Dai<'_> {
     pub(super) fn current_account_in(
         &self,
@@ -447,6 +460,31 @@ impl Dai<'_> {
         request.limit = request.limit.min(DAI_ACCOUNT_LOGON_MAX_ROWS);
         Ok(Some(page(rows, &request)))
     }
+    /// Tracks every alias hop and the terminal account, including missing rows,
+    /// so `write_operation` validates refusals as well as successful edits.
+    fn account_for_update(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        mut id: Uuid,
+    ) -> Result<Option<(Uuid, AccountRow)>> {
+        let mut visited = BTreeSet::new();
+        while visited.insert(id) {
+            let key = account_key(customer, id);
+            if let Some(alias) = Self::get_row::<AccountAliasRow>(txn, &self.account_aliases, &key)?
+            {
+                id = alias.current;
+            } else {
+                #[cfg(test)]
+                if let Some(hook) = UPDATE_ALIAS_READ.with(|cell| cell.borrow_mut().take()) {
+                    hook(self.db);
+                }
+                return Ok(Self::get_row(txn, &self.accounts, &key)?.map(|row| (id, row)));
+            }
+        }
+        anyhow::bail!("cycle in DAI account aliases")
+    }
+
     pub(crate) fn update_account(
         &self,
         customer: u32,
@@ -456,12 +494,10 @@ impl Dai<'_> {
         privileged: Option<bool>,
     ) -> Result<DaiAccountListRow> {
         self.write_operation(|txn| {
-            let account = self
-                .current_account_in(txn, customer, id)?
+            let (account, mut row) = self
+                .account_for_update(txn, customer, id)?
                 .ok_or(DaiAccountError::UnknownAccount { account: id })?;
             let key = account_key(customer, account);
-            let mut row = Self::get_row::<AccountRow>(txn, &self.accounts, &key)?
-                .ok_or(DaiAccountError::UnknownAccount { account: id })?;
             if row.revision != expected {
                 return Err(DaiAccountError::StaleRevision {
                     stored: row.revision,
