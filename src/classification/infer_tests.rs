@@ -1191,3 +1191,116 @@ fn role_evidence_is_bounded_and_input_order_does_not_raise_the_grade() {
         Some(1024)
     );
 }
+
+#[test]
+fn software_product_extraction() {
+    let mut pack = test_pack();
+    pack.products.push(PackProductRow {
+        source: "other".into(),
+        name: "Firefox".into(),
+        product: "dropbear".into(),
+    });
+    let unmapped = Matcher::new(Arc::new(
+        ClassificationTables::compile(pack.clone()).unwrap(),
+    ));
+    assert_eq!(
+        unmapped.software_products(
+            DaiSide::Client,
+            DaiSoftwareSource::HttpUserAgent,
+            "Firefox/120.0"
+        ),
+        Vec::<(String, Option<String>)>::new()
+    );
+    assert_eq!(
+        unmapped.software_products(
+            DaiSide::Client,
+            DaiSoftwareSource::TlsCertSubject,
+            "Firefox/120.0"
+        ),
+        Vec::<(String, Option<String>)>::new()
+    );
+    pack.products.push(PackProductRow {
+        source: "uap-core".into(),
+        name: "Firefox".into(),
+        product: "openssh".into(),
+    });
+    pack.ua_regexes["user_agent_parsers"] = serde_json::json!([
+        {"regex": "(Firefox)(?:/(\\d+)\\.(\\d+)(?:\\.(\\d+)\\.(\\d+))?)?"}
+    ]);
+    pack.ssh.push(serde_json::from_value(serde_json::json!({
+        "id": "optional", "pattern": "^Optional(?:_(.*))?$", "product": "dropbear", "version_group": 1, "grade": "medium"
+    })).unwrap());
+    let matcher = Matcher::new(Arc::new(ClassificationTables::compile(pack).unwrap()));
+    for (text, version) in [
+        ("Firefox/120.0.6099.2", Some("120.0.6099.2")),
+        ("Firefox/120.0", Some("120.0")),
+        ("Firefox", None),
+    ] {
+        assert_eq!(
+            matcher.software_products(DaiSide::Client, DaiSoftwareSource::HttpUserAgent, text),
+            vec![("openssh".into(), version.map(str::to_owned))]
+        );
+        assert_eq!(
+            matcher.software_products(DaiSide::Server, DaiSoftwareSource::HttpUserAgent, text),
+            Vec::<(String, Option<String>)>::new()
+        );
+    }
+    assert_eq!(
+        matcher.software_products(
+            DaiSide::Client,
+            DaiSoftwareSource::HttpUserAgent,
+            "Chrome/1"
+        ),
+        Vec::<(String, Option<String>)>::new()
+    );
+    for side in [DaiSide::Client, DaiSide::Server] {
+        for (text, product, version) in [
+            ("SSH-2.0-OpenSSH_9.6p1 Ubuntu", "openssh", Some("9.6p1")),
+            ("SSH-2.0-dropbear", "dropbear", None),
+            ("SSH-2.0-Optional", "dropbear", None),
+            ("SSH-2.0-Optional_", "dropbear", None),
+        ] {
+            assert_eq!(
+                matcher.software_products(side, DaiSoftwareSource::Ssh, text),
+                vec![(product.into(), version.map(str::to_owned))]
+            );
+        }
+        for text in ["SSH-2.0-AcmeSwitch", "SSH-2.0-unknown"] {
+            assert_eq!(
+                matcher.software_products(side, DaiSoftwareSource::Ssh, text),
+                Vec::<(String, Option<String>)>::new()
+            );
+        }
+    }
+    let matcher = Matcher::new(Arc::new(ClassificationTables::default()));
+    assert_eq!(
+        matcher.software_products(DaiSide::Server, DaiSoftwareSource::Ssh, "SSH-2.0-dropbear"),
+        Vec::<(String, Option<String>)>::new()
+    );
+}
+
+#[test]
+fn software_product_versions_stop_at_empty_or_absent_parts() {
+    let mut pack = test_pack();
+    pack.products.push(PackProductRow {
+        source: "uap-core".into(),
+        name: "Firefox".into(),
+        product: "openssh".into(),
+    });
+    // Later captures must not fill a hole in an earlier version part.
+    pack.ua_regexes["user_agent_parsers"] = serde_json::json!([
+        {"regex": "(Firefox)/(\\d*)\\.(\\d*)\\.(\\d+)\\.(\\d+)"},
+        {"regex": "(Firefox)/(\\d+)(?:-(\\d+))?\\.(\\d+)\\.(\\d+)"}
+    ]);
+    let matcher = Matcher::new(Arc::new(ClassificationTables::compile(pack).unwrap()));
+    for (text, version) in [
+        ("Firefox/.2.3.4", None),
+        ("Firefox/1..3.4", Some("1")),
+        ("Firefox/1.3.4", Some("1")),
+    ] {
+        assert_eq!(
+            matcher.software_products(DaiSide::Client, DaiSoftwareSource::HttpUserAgent, text),
+            vec![("openssh".into(), version.map(str::to_owned))]
+        );
+    }
+}

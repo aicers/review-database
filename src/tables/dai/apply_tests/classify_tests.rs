@@ -2,6 +2,7 @@
 //! history it leaves, the races it survives and the reads that show it.
 
 mod override_tests;
+mod product_tests;
 mod recompute_tests;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use review_protocol::types::{DaiDhcpClientMsg, DaiObservationBody as Body};
 
 use super::super::{
-    device_retention::set_inputs_deleted_hook, operator::set_before_operation_commit_hook,
+    device::device_prefix, device_retention::set_inputs_deleted_hook,
+    operator::set_before_operation_commit_hook,
 };
 use super::*;
 use crate::{
@@ -113,7 +115,7 @@ fn row(asset: &str, macs: &[[u8; 6]]) -> DaiImportRow {
 }
 
 /// Stages and applies the test pack as `version`, changed by `edit`.
-fn apply_pack(store: &Store, version: &str, edit: impl FnOnce(&mut ClassificationPack)) {
+pub(super) fn apply_pack(store: &Store, version: &str, edit: impl FnOnce(&mut ClassificationPack)) {
     let mut pack = test_pack();
     pack.manifest.version = version.parse().unwrap();
     edit(&mut pack);
@@ -234,11 +236,21 @@ impl Fixture {
     fn assert_current(&self, device: Uuid) {
         let stored = self.stored(device).unwrap();
         let dai = self.dai();
+        let products = self.rows_of(super::super::super::DAI_SOFTWARE_PRODUCTS, CUSTOMER);
         let computed = dai
             .read(|txn| {
                 let row = dai.device_in(txn, CUSTOMER, device)?.unwrap();
                 let classifier = super::super::classify::Classifier::new(0);
-                dai.classify(txn, CUSTOMER, device, &row, &classifier)
+                let computed = dai.classify(txn, CUSTOMER, device, &row, &classifier)?;
+                let prefix = device_prefix(CUSTOMER, device);
+                let rebuilt = Dai::scan(&dai.software_products, txn, &prefix)?;
+                let previous: Vec<_> = products
+                    .iter()
+                    .filter(|(key, _)| key.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                assert_eq!(previous, rebuilt);
+                Ok(computed)
             })
             .unwrap();
         assert_eq!(
@@ -951,18 +963,25 @@ fn a_customer_deletion_deletes_its_rows_and_a_restore_brings_them_back() {
     enqueue_in(&f.dai(), D, NOON, &ack(m(0), acme(1)), m(0), m(0));
     f.apply(D, NOON);
     let device = f.holder(acme(1));
+    observe(&f.store, &software(ADDR, UBUNTU), m(1), 11);
+    let products = f.rows(super::super::super::DAI_SOFTWARE_PRODUCTS);
+    assert_eq!(products.len(), 1);
     let rows = f.rows(FAMILY);
     assert_eq!(rows.len(), 2);
 
     let backup = |f: &mut Fixture| Rc::get_mut(&mut f.store).unwrap().backup(true, 1).unwrap();
     backup(&mut f);
     f.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
+    assert_eq!(
+        f.rows_of(super::super::super::DAI_SOFTWARE_PRODUCTS, CUSTOMER),
+        Vec::<RawRow>::new()
+    );
     assert_eq!(f.rows(FAMILY).len(), 1);
     assert_eq!(f.rows_of(FAMILY, OTHER).len(), 1);
     let store = Rc::get_mut(&mut f.store).unwrap();
     store.restore_from_latest_backup().unwrap();
     assert_eq!(f.rows(FAMILY), rows);
-    assert_eq!(f.values(device), "- - - - Acme:low");
+    assert_eq!(f.rows(super::super::super::DAI_SOFTWARE_PRODUCTS), products);
     // The restored store computes on.
     observe(&f.store, &software(ADDR, UBUNTU), m(1), 11);
     assert_eq!(f.values(device), "- linux:high Ubuntu:high - Acme:low");

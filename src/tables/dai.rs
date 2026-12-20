@@ -166,6 +166,7 @@ mod range;
 mod recompute;
 mod resolve;
 mod retention;
+mod software_products;
 mod status;
 mod view;
 
@@ -195,7 +196,8 @@ pub use self::device_read::{
     DaiDeviceChange, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceIdentifier, DaiDeviceListRow,
     DaiDeviceName, DaiDevicesByIdError, DaiFieldChange, DaiIpDeviceFilter, DaiIpDeviceRow,
     DaiNameSource, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiSearchMatch,
-    DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware, DaiTimeRange,
+    DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware,
+    DaiSoftwareProduct, DaiSoftwareProductVersion, DaiTimeRange,
 };
 pub use self::hash::{DaiNetworks, dai_network_digest};
 pub use self::netbios::{DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms};
@@ -1059,6 +1061,7 @@ pub(crate) struct Dai<'d> {
     fingerprints: Map<'d>,
     attributes: Map<'d>,
     classifications: Map<'d>,
+    software_products: Map<'d>,
     software: Map<'d>,
     changes: Map<'d>,
     accounts: Map<'d>,
@@ -1124,6 +1127,7 @@ impl<'d> Dai<'d> {
             fingerprints: Map::open(db, super::DAI_DHCP_FINGERPRINTS)?,
             attributes: Map::open(db, super::DAI_DEVICE_ATTRIBUTES)?,
             classifications: Map::open(db, super::DAI_DEVICE_CLASSIFICATION)?,
+            software_products: Map::open(db, super::DAI_SOFTWARE_PRODUCTS)?,
             software: Map::open(db, super::DAI_SOFTWARE_STRINGS)?,
             changes: Map::open(db, super::DAI_DEVICE_CHANGES)?,
             accounts: Map::open(db, super::DAI_ACCOUNTS)?,

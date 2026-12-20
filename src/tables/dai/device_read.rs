@@ -458,6 +458,26 @@ pub struct DaiSoftware {
     pub last_seen: i64,
 }
 
+/// A canonical software product inferred from the device's current strings.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiSoftwareProduct {
+    /// The canonical name yielded by the pack.
+    pub name: String,
+    /// The applied pack's display name, falling back to the canonical name.
+    pub display: String,
+    /// Newest last seen first, then version text with absent text last.
+    pub versions: Vec<DaiSoftwareProductVersion>,
+}
+
+/// A product version and the combined seen times of its source strings.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiSoftwareProductVersion {
+    /// Absent when the matching rule yielded no version.
+    pub version: Option<String>,
+    pub first_seen: i64,
+    pub last_seen: i64,
+}
+
 /// A field a device change changed, its values as JSON text, `null` for
 /// none.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -523,6 +543,8 @@ pub struct DaiDeviceDetail {
     /// Ordered by port and protocol.
     pub services: Vec<DaiService>,
     pub software: Vec<DaiSoftware>,
+    /// Canonical products in name order; versions newest last sighting first.
+    pub software_products: Vec<DaiSoftwareProduct>,
     /// DHCP fingerprints of every held MAC, newest last sighting first.
     pub dhcp_fingerprints: Vec<super::DaiDhcpFingerprint>,
     /// Observed attributes, by kind number then newest last sighting first.
@@ -971,7 +993,10 @@ impl Dai<'_> {
         device: Uuid,
         now: i64,
     ) -> Result<Option<DaiDeviceDetail>> {
-        let snapshot = self.db.snapshot();
+        let (snapshot, tables) = self
+            .packs
+            .context("the DAI tables were opened without the classification packs")?
+            .snapshot_with_tables(self.db);
         let Some(current) = self.current_device_in(&snapshot, customer, device)? else {
             return Ok(None);
         };
@@ -1047,6 +1072,7 @@ impl Dai<'_> {
             fixed_ips: row.fixed_ips.iter().cloned().collect(),
             ip_history,
             services,
+            software_products: self.device_software_products(&snapshot, &prefix, &tables)?,
             software,
             dhcp_fingerprints,
             observed_attributes,

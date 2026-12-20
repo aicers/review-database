@@ -29,6 +29,8 @@ const MAX_OBSERVED_LEN: usize = 1024;
 const MAC_LOCAL_BIT: u8 = 0x02;
 /// What an SSH banner starts with, before the protocol version.
 const SSH_PREFIX: &str = "SSH-";
+/// The pack product source of ua-parser browser and client families.
+const UA_PRODUCT_SOURCE: &str = "uap-core";
 
 /// The indexes of the rules a text matches, by text.
 type TextMatches = HashMap<String, Rc<[usize]>>;
@@ -117,6 +119,63 @@ impl Matcher {
             mdns: BTreeSet::new(),
             vendor_classes: BTreeSet::new(),
             dhcp_server: false,
+        }
+    }
+
+    /// Extracts canonical products and optional versions from one software row.
+    pub(crate) fn software_products(
+        &self,
+        side: DaiSide,
+        source: DaiSoftwareSource,
+        text: &str,
+    ) -> Vec<(String, Option<String>)> {
+        let Some(rules) = self.tables.rules.as_ref() else {
+            return Vec::new();
+        };
+        match source {
+            DaiSoftwareSource::HttpUserAgent if side == DaiSide::Client => {
+                let Some(ua) = rules.regexes.user_agent.ua.extract(text) else {
+                    return Vec::new();
+                };
+                let parts: Vec<&str> = [ua.major, ua.minor, ua.patch, ua.patch_minor]
+                    .into_iter()
+                    .take_while(|part| part.is_some_and(|part| !part.is_empty()))
+                    .flatten()
+                    .collect();
+                let version = (!parts.is_empty()).then(|| parts.join("."));
+                rules
+                    .pack
+                    .products
+                    .iter()
+                    .filter(|row| row.source == UA_PRODUCT_SOURCE && row.name == ua.family)
+                    .map(|row| (row.product.clone(), version.clone()))
+                    .collect()
+            }
+            DaiSoftwareSource::Ssh => {
+                let text = ssh_software(text);
+                self.text_matches(rules, DaiInputKind::SshBanner, text)
+                    .iter()
+                    .filter_map(|index| {
+                        let rule = rules.pack.ssh.get(*index)?;
+                        let product = rule.product.as_ref()?;
+                        let version = rule
+                            .version_group
+                            .and_then(|group| {
+                                rules
+                                    .regexes
+                                    .ssh
+                                    .get(*index)?
+                                    .as_ref()?
+                                    .captures(text)?
+                                    .get(usize::try_from(group).ok()?)
+                                    .map(|value| value.as_str().to_owned())
+                            })
+                            .filter(|value| !value.is_empty());
+                        Some((product.clone(), version))
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
         }
     }
 

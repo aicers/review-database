@@ -1759,6 +1759,27 @@ impl Store {
     /// empty if none was computed, and the [`DaiOperatorClassification`] as
     /// it is stored, with the family of a set OS name.
     ///
+    /// Software products come only from the applied pack: client HTTP user
+    /// agent families mapped by `uap-core` product rows, and matching SSH
+    /// rules with a product on either side (after removing `SSH-<version>-`).
+    /// UA version parts are joined up to the first missing or empty part;
+    /// SSH versions use the rule's optional capture group. Missing versions
+    /// are represented by `None`. No other software source yields products.
+    /// All current strings count, without an age window. Products are ordered
+    /// by canonical name, with the applied pack's display name or the canonical
+    /// name as fallback. Versions are ordered by last seen descending, then
+    /// text ascending with absent text last. Their earliest first and latest
+    /// last seen times come from source strings in this same snapshot, so
+    /// sightings that only widen times are reflected without recomputation.
+    ///
+    /// Products rebuild transactionally with device classification, including
+    /// retention, merges and pack recomputation. Splits retain the original
+    /// device's strings and products. Without an applied pack there are none.
+    /// Product changes alone do not change device versions, history or preview
+    /// counts; previews write nothing. Existing devices receive products at
+    /// their next computation. Customer deletion removes products; backups
+    /// and online restores preserve them.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database operation fails.

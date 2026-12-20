@@ -161,6 +161,7 @@ impl Dai<'_> {
         classifier: &Classifier,
     ) -> Result<DaiDeviceClassification> {
         let matcher = classifier.matcher(self, txn)?;
+        self.rebuild_software_products(txn, customer, device, matcher)?;
         self.classify_with(matcher, txn, customer, device, row, classifier.now)
     }
 
