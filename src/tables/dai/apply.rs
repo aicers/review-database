@@ -13,6 +13,7 @@
 
 mod dhcpv6;
 mod logon;
+mod radius;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -375,7 +376,14 @@ impl<'e> Env<'e> {
     /// Writes the bindings and IP states of every address the application
     /// changed.
     fn flush(&self, addresses: Addresses) -> Result<()> {
-        for ((site, ip), address) in addresses.0 {
+        for ((site, ip), mut address) in addresses.0 {
+            if self
+                .binding_evidence(&site, ip)?
+                .iter()
+                .any(|(_, _, r)| matches!(r.body, DaiObservationBody::RadiusSession { .. }))
+            {
+                self.recompute(&mut address.bindings, &site, ip, i64::MIN, None)?;
+            }
             let changed = self.dai.write_bindings(
                 self.txn,
                 self.customer,
@@ -451,20 +459,13 @@ impl<'e> Env<'e> {
             DaiObservationBody::ArpPair { .. } => {
                 self.apply_arp(addresses, &mut edits, &site, pending)?;
             }
-            DaiObservationBody::RadiusSession {
-                framed_ip: Some(ip),
-                ..
-            } => {
-                let address = self.address(addresses, &site, *ip)?;
-                self.index_evidence(address, &site, *ip, pending, false)?;
+            DaiObservationBody::RadiusSession { .. } => {
+                self.apply_radius(addresses, &mut edits, &site, pending)?;
             }
             DaiObservationBody::Dhcpv6Lease { .. } => {
                 self.apply_dhcpv6(addresses, &mut edits, &site, pending)?;
             }
-            DaiObservationBody::IpActivity { .. }
-            | DaiObservationBody::RadiusSession {
-                framed_ip: None, ..
-            } => {}
+            DaiObservationBody::IpActivity { .. } => {}
             DaiObservationBody::DhcpFingerprint { mac, .. } => {
                 self.apply_fingerprint(&mut edits, *mac, row)?;
             }
@@ -1148,10 +1149,10 @@ impl<'e> Env<'e> {
     /// observation at `time`: deletes the bindings starting at or after the
     /// replay start and derives them again by replaying the binding evidence
     /// and the "ARP exclusion end" rows of the address from it, in order-key
-    /// order. The replay moves bindings only: it changes no device,
-    /// identifier, conflict, change history or O20 decision state, not even
-    /// for the late observation itself, whose remaining effects the caller
-    /// applies against the result. It writes back, unchanged, the
+    /// order. RADIUS replay also reconstructs account products and touches
+    /// the devices its records apply to. It creates no device or account and
+    /// changes no O20 decision state. The caller applies the late record's
+    /// remaining identifier effects against the result. It writes back the
     /// identifier row of each replayed ACK or O20 that binds an earlier
     /// owner, so retention removing that owner conflicts with it.
     ///
@@ -1167,21 +1168,46 @@ impl<'e> Env<'e> {
         time: i64,
         mut live: Option<LiveStep<'_>>,
     ) -> Result<()> {
-        let from = bindings.replay_start(time);
+        let mut events = self.binding_evidence(site, ip)?;
+        let mut radius = self.radius_replay(site, ip, &mut events)?;
+        let from = if events
+            .iter()
+            .any(|(_, _, row)| matches!(row.body, DaiObservationBody::RadiusSession { .. }))
+        {
+            i64::MIN
+        } else {
+            bindings.replay_start(time)
+        };
+        let mut archived = self
+            .archived_radius_bindings(bindings, site, ip, &radius)
+            .into_iter()
+            .filter(|(start, _)| *start >= from)
+            .peekable();
         let removed = bindings.split_off(from);
         let kept = |start: i64, device: Uuid, kind: DaiObservationKind| {
             removed.get(&(start, device, kind_number(kind))).copied()
         };
-        let mut events = self.binding_evidence(site, ip)?;
         events.retain(|(order, _, _)| order.time >= from);
         events.sort_unstable_by_key(|(order, _, _)| *order);
-        // A replayed O4 reads and writes no device; it is never flushed.
+        // Only RADIUS replay touches devices; O4 replay contributes no device edits.
         let mut edits = DeviceEdits::default();
         for (order, last_seen, row) in events {
+            while archived
+                .peek()
+                .is_some_and(|(start, _)| *start < order.time)
+            {
+                if let Some((start, row)) = archived.next() {
+                    if let Some(open) = bindings.open_at(start) {
+                        bindings.close(open, start);
+                    }
+                    bindings.0.insert(start, row);
+                }
+            }
             if let Some((live_order, step)) = &mut live
                 && order == *live_order
             {
                 step(bindings)?;
+                Self::radius_displaced(&mut radius, bindings, order.time);
                 live = None;
                 continue;
             }
@@ -1237,6 +1263,19 @@ impl<'e> Env<'e> {
                         (DaiDhcpMsg::InformAck, _) => {}
                     }
                 }
+                DaiObservationBody::RadiusSession { .. } => {
+                    self.replay_radius(&mut radius, bindings, ip, order)?;
+                    if let DaiObservationBody::RadiusSession {
+                        calling_mac: Some(mac),
+                        nas_port_type,
+                        ..
+                    } = &row.body
+                        && *nas_port_type != 5
+                        && let Some(device) = self.mac_owner(&mac_text(*mac), order.time)?
+                    {
+                        self.touch(&mut edits, device, order.time, order.time)?;
+                    }
+                }
                 DaiObservationBody::Dhcpv6Lease { time, .. } => {
                     self.bind_dhcpv6(bindings, &row.body, |device| {
                         kept(*time, device, DaiObservationKind::Dhcpv6Lease)
@@ -1272,7 +1311,24 @@ impl<'e> Env<'e> {
                 }
                 _ => {}
             }
+            Self::radius_displaced(&mut radius, bindings, order.time);
         }
+        for (start, row) in archived {
+            if let Some(open) = bindings.open_at(start) {
+                bindings.close(open, start);
+            }
+            bindings.0.insert(start, row);
+        }
+        self.derive_replayed_radius_devices(&mut edits, &radius)?;
+        edits.flush(
+            self.dai,
+            self.txn,
+            self.customer,
+            ChangeSource::Observation(kind_number(DaiObservationKind::RadiusSession)),
+            self.now,
+            &self.classifier,
+        )?;
+        self.finish_radius_replay(radius, bindings, site, ip)?;
         // The late observation is always among the evidence replayed; should
         // it not be, it applies after everything else.
         if let Some((_, step)) = live {

@@ -787,6 +787,7 @@ impl Dai<'_> {
                 for (customer, account, row) in expired {
                     if aliased.contains(&(customer, account))
                         || self.has_logons(txn, customer, account)?
+                        || self.radius_account_referenced(txn, customer, account)?
                     {
                         continue;
                     }
@@ -846,6 +847,9 @@ impl Dai<'_> {
     pub(super) fn delete_customer_account_rows(&self, customer_id: u32) -> Result<()> {
         let prefix = customer_key(customer_id);
         for map in [
+            &self.radius_sessions,
+            &self.account_bindings,
+            &self.device_accounts,
             &self.netbios_pending,
             &self.netbios_realms,
             &self.account_aliases,

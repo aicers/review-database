@@ -1346,7 +1346,7 @@ mod tests {
     /// in the order the refusal lists them.
     const MISSING_FROM_OLDER: &str = "\"config revision history\", \"config revisions\", \
                                       \"dai account aliases\", \
-                                      \"dai account bare names\", \"dai account evidence\", \
+                                      \"dai account bare names\", \"dai account bindings\", \"dai account evidence\", \
                                       \"dai account names\", \"dai accounts\", \
                                       \"dai active answers\", \"dai active query daily\", \
                                       \"dai active query ips\", \"dai active query range guard\", \
@@ -1357,7 +1357,7 @@ mod tests {
                                       \"dai classification packs\", \
                                       \"dai classification recompute\", \"dai conflicts\", \
                                       \"dai counters\", \"dai cursors\", \
-                                      \"dai customer settings\", \"dai device aliases\", \
+                                      \"dai customer settings\", \"dai device accounts\", \"dai device aliases\", \
                                       \"dai device attributes\", \"dai device bindings\", \"dai device changes\", \
                                       \"dai device classification\", \
                                       \"dai device identifiers\", \"dai devices\", \"dai dhcp fingerprints\", \
@@ -1365,7 +1365,7 @@ mod tests {
                                       \"dai fingerprint labels\", \"dai fixed ips\", \"dai ip activity\", \"dai ip state\", \
                                       \"dai logons\", \"dai meta\", \"dai netbios pending\", \
                                       \"dai netbios realms\", \"dai observation summaries\", \
-                                      \"dai observations\", \"dai pending\", \
+                                      \"dai observations\", \"dai pending\", \"dai radius sessions\", \
                                       \"dai range blocks\", \"dai range days\", \
                                       \"dai range ignores\", \"dai range subnets\", \
                                       \"dai relay sites\", \"dai resolver points\", \
@@ -1429,6 +1429,13 @@ mod tests {
         DAI_LOGONS,
     ];
 
+    /// The RADIUS session and account-product families absent from earlier backups.
+    const RADIUS_FAMILIES: [&str; 3] = [
+        "dai radius sessions",
+        "dai account bindings",
+        "dai device accounts",
+    ];
+
     /// The families of `NetBIOS` learning, the `NetBIOS` realm table and the
     /// account aliases, which every backup of the `0.92.0` release and
     /// earlier lacks.
@@ -1446,6 +1453,7 @@ mod tests {
         names.extend(OBSERVED_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(CLASSIFICATION_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(ACCOUNT_FAMILIES.map(|name| format!("\"{name}\"")));
+        names.extend(RADIUS_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(NETBIOS_FAMILIES.map(|name| format!("\"{name}\"")));
         names.sort_unstable();
         names.join(", ")
@@ -1973,7 +1981,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 155);
+        assert_eq!(MAP_NAMES.len(), 158);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -1986,6 +1994,7 @@ mod tests {
                     && !OBSERVED_FAMILIES.contains(name)
                     && !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !RADIUS_FAMILIES.contains(name)
                     && !NETBIOS_FAMILIES.contains(name)
                     && !ARP_FAMILIES.contains(name)
                     && !SIGNATURE_FAMILIES.contains(name)
@@ -2006,6 +2015,7 @@ mod tests {
             .chain(CLASSIFICATION_FAMILIES)
             .chain(ACCOUNT_FAMILIES)
             .chain(NETBIOS_FAMILIES)
+            .chain(RADIUS_FAMILIES)
             .chain(ARP_FAMILIES)
             .chain([
                 "training filter reports",
@@ -2062,7 +2072,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 155);
+        assert_eq!(MAP_NAMES.len(), 158);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2075,6 +2085,7 @@ mod tests {
                     && !OBSERVED_FAMILIES.contains(name)
                     && !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !RADIUS_FAMILIES.contains(name)
                     && !NETBIOS_FAMILIES.contains(name)
                     && !ARP_FAMILIES.contains(name)
                     && !ACTIVE_QUERY_FAMILIES.contains(name)
@@ -2093,6 +2104,7 @@ mod tests {
             .chain(CLASSIFICATION_FAMILIES)
             .chain(ACCOUNT_FAMILIES)
             .chain(NETBIOS_FAMILIES)
+            .chain(RADIUS_FAMILIES)
             .chain(ARP_FAMILIES)
             .chain([
                 "training filter reports",
@@ -2149,7 +2161,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 155);
+        assert_eq!(MAP_NAMES.len(), 158);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2157,6 +2169,7 @@ mod tests {
                     && !OBSERVED_FAMILIES.contains(name)
                     && !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !RADIUS_FAMILIES.contains(name)
                     && !NETBIOS_FAMILIES.contains(name)
                     && !ARP_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
@@ -2215,7 +2228,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 155);
+        assert_eq!(MAP_NAMES.len(), 158);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2223,6 +2236,7 @@ mod tests {
                     && !OBSERVED_FAMILIES.contains(name)
                     && !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !RADIUS_FAMILIES.contains(name)
                     && !NETBIOS_FAMILIES.contains(name)
                     && !ARP_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
@@ -2285,6 +2299,7 @@ mod tests {
             .filter(|name| {
                 !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !RADIUS_FAMILIES.contains(name)
                     && !NETBIOS_FAMILIES.contains(name)
                     && !ARP_FAMILIES.contains(name)
             })
@@ -2301,12 +2316,12 @@ mod tests {
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
              families [], missing column families [\"dai account aliases\", \
-             \"dai account bare names\", \
+             \"dai account bare names\", \"dai account bindings\", \
              \"dai account evidence\", \"dai account names\", \"dai accounts\", \
              \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
              \"dai classification pack archives\", \"dai classification packs\", \
-             \"dai classification recompute\", \"dai device classification\", \
-             \"dai fingerprint labels\", \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing \
+             \"dai classification recompute\", \"dai device accounts\", \"dai device classification\", \
+             \"dai fingerprint labels\", \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2322,15 +2337,16 @@ mod tests {
     }
 
     /// A backup of the `0.92.0` release lacks the three `NetBIOS` families and
-    /// the software product family, and is refused by id and as the latest,
-    /// without restoring anything.
+    /// the software product, fingerprint and RADIUS families, and is refused
+    /// by id and as the latest, without restoring anything.
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_92_0_families() {
         let _permit = acquire_db_permit();
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                !NETBIOS_FAMILIES.contains(name)
+                !RADIUS_FAMILIES.contains(name)
+                    && !NETBIOS_FAMILIES.contains(name)
                     && ![
                         "dai software products",
                         "dai fingerprint labels",
@@ -2352,7 +2368,8 @@ mod tests {
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
              families [], missing column families [\"dai account aliases\", \
-             \"dai fingerprint labels\", \"dai netbios pending\", \"dai netbios realms\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing was restored"
+             \"dai account bindings\", \"dai device accounts\", \
+             \"dai fingerprint labels\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);
@@ -2363,6 +2380,27 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.to_string(), expected);
         assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
+    }
+
+    #[test]
+    fn online_restore_refuses_a_backup_without_radius_families() {
+        let _permit = acquire_db_permit();
+        let families: Vec<_> = MAP_NAMES
+            .into_iter()
+            .filter(|name| !RADIUS_FAMILIES.contains(name))
+            .collect();
+        assert_eq!(families.len(), 155);
+        let data_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = open_current_store(data_dir.path(), backup_dir.path());
+        put_event(&store);
+        add_backup_with_families(backup_dir.path(), &families);
+        let before = RestoreState::read(&store, data_dir.path(), backup_dir.path());
+        let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        for name in RADIUS_FAMILIES {
+            assert!(err.to_string().contains(name));
+        }
         assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
     }
 

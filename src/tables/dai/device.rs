@@ -489,7 +489,7 @@ impl BindingRow {
 /// observations in, and the `dai ip state` value.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct OrderKey {
-    /// The body time for O1 and O31, `first_seen` otherwise.
+    /// The body time for O1, O27 and O31, `first_seen` otherwise.
     pub(crate) time: i64,
     /// DECLINE, RELEASE, ACK and INFORM ACK among O1 messages, then the
     /// other kinds by kind number.
@@ -515,6 +515,10 @@ impl OrderKey {
             DaiObservationBody::Dhcpv6Lease { time, .. } => (
                 *time,
                 RANK_OTHER_KINDS.saturating_add(kind_number(DaiObservationKind::Dhcpv6Lease)),
+            ),
+            DaiObservationBody::RadiusSession { time, .. } => (
+                *time,
+                RANK_OTHER_KINDS.saturating_add(kind_number(DaiObservationKind::RadiusSession)),
             ),
             other => (
                 first_seen,
@@ -604,16 +608,18 @@ impl EvidenceRow {
     }
 
     /// Returns whether the row is binding evidence: an O1 ACK, RELEASE or
-    /// DECLINE, an O4 verified when applied, an O20 or an O31 address.
+    /// DECLINE, an O4 verified when applied, an O20, a non-VPN O27 or an O31 address.
     /// An "ARP exclusion end" row is not.
     pub(crate) fn is_binding_evidence(&self) -> bool {
         self.exclusion_end.is_none() && is_binding_evidence(&self.body, self.verified)
     }
 
     /// Returns whether a recomputation replays the row: binding evidence or
-    /// an "ARP exclusion end" row.
+    /// an "ARP exclusion end" row, or a VPN O27 for its account products.
     pub(crate) fn is_replayed(&self) -> bool {
-        self.exclusion_end.is_some() || self.is_binding_evidence()
+        self.exclusion_end.is_some()
+            || self.is_binding_evidence()
+            || matches!(self.body, DaiObservationBody::RadiusSession { .. })
     }
 }
 
@@ -625,6 +631,11 @@ pub(crate) fn is_binding_evidence(body: &DaiObservationBody, verified: bool) -> 
             !matches!(msg, review_protocol::types::DaiDhcpMsg::InformAck)
         }
         DaiObservationBody::Kerberos { .. } => verified,
+        DaiObservationBody::RadiusSession {
+            calling_mac,
+            nas_port_type,
+            ..
+        } => calling_mac.is_some() && *nas_port_type != 5,
         DaiObservationBody::ArpPair { .. }
         | DaiObservationBody::Dhcpv6Lease {
             prefix_len: None, ..

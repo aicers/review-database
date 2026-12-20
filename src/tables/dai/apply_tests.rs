@@ -2564,3 +2564,5 @@ mod dhcpv6_tests;
 mod kind_tests;
 mod operator_tests;
 mod read_tests;
+
+mod radius_tests;

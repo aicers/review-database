@@ -162,6 +162,7 @@ mod netbios;
 mod observation;
 mod observed;
 mod operator;
+mod radius;
 mod range;
 mod recompute;
 mod resolve;
@@ -1086,6 +1087,9 @@ pub(crate) struct Dai<'d> {
     logons: Map<'d>,
     netbios_pending: Map<'d>,
     netbios_realms: Map<'d>,
+    radius_sessions: Map<'d>,
+    account_bindings: Map<'d>,
+    device_accounts: Map<'d>,
     account_aliases: Map<'d>,
     arp_macs: Map<'d>,
     arp_ips: Map<'d>,
@@ -1155,6 +1159,9 @@ impl<'d> Dai<'d> {
             logons: Map::open(db, super::DAI_LOGONS)?,
             netbios_pending: Map::open(db, super::DAI_NETBIOS_PENDING)?,
             netbios_realms: Map::open(db, super::DAI_NETBIOS_REALMS)?,
+            radius_sessions: Map::open(db, super::DAI_RADIUS_SESSIONS)?,
+            account_bindings: Map::open(db, super::DAI_ACCOUNT_BINDINGS)?,
+            device_accounts: Map::open(db, super::DAI_DEVICE_ACCOUNTS)?,
             account_aliases: Map::open(db, super::DAI_ACCOUNT_ALIASES)?,
             arp_macs: Map::open(db, super::DAI_ARP_MACS)?,
             arp_ips: Map::open(db, super::DAI_ARP_IPS)?,

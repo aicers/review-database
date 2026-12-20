@@ -670,6 +670,7 @@ impl Dai<'_> {
         customer: u32,
         merged: &HashMap<Uuid, Uuid>,
     ) -> Result<()> {
+        self.repoint_radius_accounts(txn, customer, merged)?;
         let prefix = customer_key(customer);
         for (key, _) in Self::scan(&self.account_evidence, txn, &prefix)? {
             let (_, site, ip, time, account) = decode_account_evidence_key(&key)?;

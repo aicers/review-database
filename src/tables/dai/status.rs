@@ -90,7 +90,7 @@ pub struct DaiDailyCount {
 pub struct DaiServerDailyCount {
     /// The date, days since the UNIX epoch in UTC.
     pub date: i32,
-    /// The responding server: the `server_ip` of an O4 or O5.
+    /// The responding server: the `server_ip` of an O4, O5 or O27.
     pub server_ip: IpAddr,
     pub count: u64,
 }
