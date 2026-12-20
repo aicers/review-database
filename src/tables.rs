@@ -96,12 +96,13 @@ pub use self::dai::{
     DaiEvidenceRef, DaiEvidenceSource, DaiExplanation, DaiFieldChange, DaiGapCause, DaiIdentifier,
     DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome, DaiImportRow, DaiImportRowError,
     DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter, DaiIpDeviceRow, DaiKindReceipt,
-    DaiNameSource, DaiNetworks, DaiObservationKindSetting, DaiObservedAttribute, DaiOrigin,
-    DaiPage, DaiPageDirection, DaiPageRequest, DaiPendingHead, DaiRangeCandidate, DaiRangeError,
-    DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveError,
-    DaiResolveItem, DaiResolveItemError, DaiResolveWhen, DaiSearchMatch, DaiSearchMatchKind,
-    DaiSearchResult, DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount, DaiService,
-    DaiSettings, DaiSettingsUpdate, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware,
+    DaiNameSource, DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworks,
+    DaiObservationKindSetting, DaiObservedAttribute, DaiOrigin, DaiPage, DaiPageDirection,
+    DaiPageRequest, DaiPendingHead, DaiRangeCandidate, DaiRangeError, DaiRecomputeState,
+    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveError, DaiResolveItem,
+    DaiResolveItemError, DaiResolveWhen, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult,
+    DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount, DaiService, DaiSettings,
+    DaiSettingsUpdate, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware,
     DaiStoreOutcome, DaiSubjectKind, DaiTimeRange, DaiVerdict, dai_network_digest,
 };
 pub(crate) use self::engine_instance::{
@@ -342,6 +343,13 @@ pub(super) const DAI_ACCOUNT_BARE_NAMES: &str = "dai account bare names";
 pub(super) const DAI_ACCOUNT_EVIDENCE: &str = "dai account evidence";
 /// The logon counts of each account.
 pub(super) const DAI_LOGONS: &str = "dai logons";
+/// The authenticated NTLM and Kerberos logons of each address awaiting a
+/// partner, for learning which `NetBIOS` domain names which realm.
+pub(super) const DAI_NETBIOS_PENDING: &str = "dai netbios pending";
+/// The operator's realm and the learned realms of each `NetBIOS` domain.
+pub(super) const DAI_NETBIOS_REALMS: &str = "dai netbios realms";
+/// The current account of each account id merged away.
+pub(super) const DAI_ACCOUNT_ALIASES: &str = "dai account aliases";
 /// Active query enablement and excluded ranges, keyed by customer.
 pub(super) const DAI_ACTIVE_QUERY_SETTINGS: &str = "dai active query settings";
 /// Active query ranges, DNS servers and rates, keyed by customer and site.
@@ -496,7 +504,7 @@ pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
-pub(crate) const MAP_NAMES: [&str; 148] = [
+pub(crate) const MAP_NAMES: [&str; 151] = [
     AGENTS,
     BATCH_INFO,
     CATEGORY,
@@ -610,6 +618,9 @@ pub(crate) const MAP_NAMES: [&str; 148] = [
     DAI_ACCOUNT_BARE_NAMES,
     DAI_ACCOUNT_EVIDENCE,
     DAI_LOGONS,
+    DAI_NETBIOS_PENDING,
+    DAI_NETBIOS_REALMS,
+    DAI_ACCOUNT_ALIASES,
     DAI_ARP_MACS,
     DAI_ARP_IPS,
     DAI_ARP_CREATIONS,

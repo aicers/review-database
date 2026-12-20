@@ -132,9 +132,10 @@ use uuid::Uuid;
 use crate::{
     DaiActivityChange, DaiCollectionStatus, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceListRow,
     DaiIdentifier, DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow,
-    DaiOperatorClassification, DaiPage, DaiPageRequest, DaiPendingHead, DaiRecomputeState,
-    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
-    DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSite, DaiStoreOutcome, DaiVerdict, Store,
+    DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest,
+    DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
+    DaiResolveItem, DaiResolveItemError, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSite,
+    DaiStoreOutcome, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -148,9 +149,10 @@ impl Store {
     /// A customer with no stored settings reads as [`DaiSettings::default`]:
     /// disabled, never enabled (no last-enabled and no first-enabled time),
     /// an inactivity multiplier of 2, 24 hours without a lease, 180 days of
-    /// evidence aging, no Kerberos realm, both revisions 0, and every
-    /// settable observation kind on except `SynFingerprint`, none with an
-    /// enable time.
+    /// evidence aging, no Kerberos realm, all three revisions (settings,
+    /// relay site table and `NetBIOS` realm table) 0, and every settable
+    /// observation kind on except `SynFingerprint`, none with an enable
+    /// time.
     ///
     /// The observation kinds O1, O3, O4, O5, O7, O8, O22 and O34 are always
     /// on. The nine others (`DhcpFingerprint` 2, `AccountString` 6,
@@ -175,16 +177,16 @@ impl Store {
     /// Writes the settable DAI settings of the customer, given the expected
     /// settings revision, and returns the stored settings.
     ///
-    /// The settings revision is incremented and the relay site table
-    /// revision is left as it is. Turning `device_account_identification` on
-    /// sets the last-enabled time to the time of the write; turning it off,
-    /// or a write that leaves it on, keeps it. The first write that turns it
-    /// on while the first-enabled time is `None` sets that to the time of
-    /// the write; no later write changes it. A write that changes
-    /// `device_account_identification`, or the set of settable observation
-    /// kinds that are on, increments the configuration epoch of every sensor
-    /// of the customer. The customer's default site is created, in the same
-    /// transaction, if it has none.
+    /// The settings revision is incremented and the relay site table and
+    /// `NetBIOS` realm table revisions are left as they are. Turning
+    /// `device_account_identification` on sets the last-enabled time to the
+    /// time of the write; turning it off, or a write that leaves it on,
+    /// keeps it. The first write that turns it on while the first-enabled
+    /// time is `None` sets that to the time of the write; no later write
+    /// changes it. A write that changes `device_account_identification`, or
+    /// the set of settable observation kinds that are on, increments the
+    /// configuration epoch of every sensor of the customer. The customer's
+    /// default site is created, in the same transaction, if it has none.
     ///
     /// `update.observation_kinds` lists the settable kinds to have on; the
     /// others are turned off. A kind the write turns on gets the time of the
@@ -369,8 +371,9 @@ impl Store {
     /// Replaces the customer's relay site table with `entries`, given the
     /// expected relay site table revision, and returns the new revision.
     ///
-    /// The relay revision is incremented and the settings revision is left
-    /// as it is; a customer with no stored settings gets the default ones.
+    /// The relay revision is incremented and the settings and `NetBIOS` realm
+    /// table revisions are left as they are; a customer with no stored
+    /// settings gets the default ones.
     /// The configuration epoch of every sensor of the customer is
     /// incremented.
     ///
@@ -391,6 +394,130 @@ impl Store {
     ) -> Result<u64> {
         self.dai()
             .replace_relay_sites(customer_id, expected_revision, entries)
+    }
+
+    /// Returns the customer's `NetBIOS` realm table, every `NetBIOS` domain and
+    /// Kerberos realm pair learned for it, and the table's revision, from
+    /// one snapshot.
+    ///
+    /// `entries` are the operator mappings, ordered by domain; `learned`
+    /// lists every learned (domain, realm), ordered by domain and then
+    /// realm, with its number of distinct users, whether it is proposed and
+    /// the slot starts of its earliest and latest pair; `revision` is
+    /// [`DaiSettings::netbios_revision`].
+    ///
+    /// Slot application learns pairs as it applies O4 and O5 (never in a
+    /// recomputation of bindings), deciding each from the canonical name
+    /// computed without any mapping:
+    ///
+    /// - **Pending logons.** A successful O5 whose canonical name is
+    ///   `DOMAIN\NAME` (DOMAIN from its `domain` or from a `\` in its
+    ///   `user`) records the logon (DOMAIN, NAME), and an accepted O4 whose
+    ///   canonical name is `NAME@REALM` (REALM from its `realm` or from an
+    ///   `@` in its `cname`) records (REALM, NAME), each trimmed and
+    ///   ASCII-uppercased, at (the sensor's site, the client IP, the
+    ///   observation's slot start) with the device of the binding covering
+    ///   the observation, as for logon subjects, and that binding's start.
+    ///   Any other observation, or canonical form (`NAME`, an LDAP DN, an
+    ///   O5 whose canonical name is `NAME@REALM`, an O4 whose canonical name
+    ///   is `DOMAIN\NAME`), and an observation no binding covers, records
+    ///   none. An O5 `user` `CORP\alice@corp.local` is a `DOMAIN\NAME`, so it
+    ///   records (CORP, `ALICE@CORP.LOCAL`).
+    /// - **Pairing.** An NTLM logon (D, U) and a Kerberos logon (R, U) pair
+    ///   when they are at the same site and IP, under the same device and
+    ///   binding start, of the same U, and their slot starts are at most 10
+    ///   minutes apart. Each pair adds a hash of U to the users of (D, R),
+    ///   which counts at most 64 distinct users and adds none past them,
+    ///   and widens its first and last seen times by the two slot starts.
+    ///   User names are stored only as hashes there. An address keeps at
+    ///   most 64 pending logons of each kind per slot; a further logon still
+    ///   pairs with those recorded but is not recorded itself.
+    /// - **Late evidence.** An observation applied (by the `now` of
+    ///   [`apply_dai_slot`](Self::apply_dai_slot)) more than 1 hour after
+    ///   its slot start records no logon and pairs with nothing.
+    /// - **Proposal.** For a domain D, a realm R is proposed when (D, R) has
+    ///   at least 2 distinct users and more than every other realm learned
+    ///   for D. A proposal changes no account; only an operator mapping
+    ///   written with
+    ///   [`replace_dai_netbios_realms`](Self::replace_dai_netbios_realms)
+    ///   does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_netbios_realms(&self, customer_id: u32) -> Result<DaiNetbiosRealms> {
+        self.dai().netbios_realms(customer_id)
+    }
+
+    /// Replaces the customer's `NetBIOS` realm table with `entries`, given the
+    /// expected `NetBIOS` realm table revision, applies the mappings to the
+    /// customer's accounts at the time `now`, all in one transaction, and
+    /// returns the new revision.
+    ///
+    /// Each entry's domain and realm are stored trimmed and
+    /// ASCII-uppercased. Every listed domain gets the entry's realm as its
+    /// operator mapping, and every other domain of the customer loses its
+    /// mapping; what was learned stays. The `NetBIOS` revision is incremented,
+    /// and the settings revision, the relay site table revision and the
+    /// sensors' configuration epochs are left as they are; a customer with
+    /// no stored settings gets the default ones.
+    ///
+    /// A mapping of a domain D to a realm R is the last step of naming an
+    /// account: a canonical name of the form `D\NAME` is `NAME@R`, of the
+    /// realm form, for every account an O4, O5 or O6 names, so no account of
+    /// the form `D\NAME` is created or matched while it lasts. Learning
+    /// still reads the canonical name without the mapping. In the same
+    /// transaction, every account named `D\NAME` of a mapped D:
+    ///
+    /// - is **renamed** to `NAME@R` when no account has that name: it keeps
+    ///   its id and its bare-name index entry, its canonical name index
+    ///   entry moves to `NAME@R`, and its revision is incremented;
+    /// - is **merged** into the `NAME@R` account otherwise: its logon rows
+    ///   move to that survivor (where the survivor has a row of the same
+    ///   key, the counts are added, with the earlier first and the later
+    ///   last seen time), its account evidence rows move to the survivor
+    ///   (keeping one row of a key both have), every evidence row that
+    ///   recorded counting on it records the survivor's row instead, so a
+    ///   repeat of an observation counted before the merge widens the
+    ///   survivor's logon row; its name index and bare-name index entries
+    ///   are removed; the survivor keeps its own forms first and adds the
+    ///   merged account's, up to 16, widens its first and last seen times,
+    ///   is privileged if either was, keeps its kind and kind source and
+    ///   has its revision incremented; the merged account is deleted and
+    ///   its id becomes an *alias* of the survivor, changed at `now`, and
+    ///   every alias that pointed at it points at the survivor.
+    ///
+    /// Either way the account's machine account device becomes the device
+    /// holding a machine account identifier equal to its new canonical
+    /// name, or none. A merge is never undone: changing a mapping to
+    /// another realm or removing it leaves every account as it is, and
+    /// later observations are named by the new mapping, or as `D\NAME`
+    /// again. No device version or change entry is written.
+    ///
+    /// The transaction reads and increments the customer's `dai site policy
+    /// guard`, and writes the settings every slot application reads for
+    /// update, so an application racing it either commits first and is
+    /// renamed or merged, or is applied again under the new mappings: no
+    /// `D\NAME` account of a mapped domain is left once both commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DaiConfigError`](crate::DaiConfigError) inside the error,
+    /// changing nothing: `StaleRevision` if `expected_revision` is not the
+    /// stored `NetBIOS` revision; `InvalidNetbiosRealm` if an entry's domain
+    /// or realm is empty after trimming or contains one of `\`, `@` and
+    /// `=`; `DuplicateNetbiosDomain` if two entries have the same domain
+    /// once trimmed and uppercased. Returns an error if the database
+    /// operation fails.
+    pub fn replace_dai_netbios_realms(
+        &self,
+        customer_id: u32,
+        expected_revision: u64,
+        entries: &[DaiNetbiosRealm],
+        now: i64,
+    ) -> Result<u64> {
+        self.dai()
+            .replace_netbios_realms(customer_id, expected_revision, entries, now)
     }
 
     /// Returns the configuration epoch of `sensor`, 0 if none was recorded.
@@ -441,14 +568,15 @@ impl Store {
     /// for update before its bindings and evidence and write it, so a writer
     /// of the address racing the deletion conflicts; its fixed IPs,
     /// conflicts, services, software strings, DHCP fingerprints, observed
-    /// attributes, device classifications and device changes; its logons,
-    /// account evidence, account bare-name and name index entries and
-    /// accounts; its O20 (ARP) counting rows, switch candidates and device
-    /// creation counts (its "ARP exclusion end" rows go with its evidence,
-    /// and its counts of devices not created with its counters); then the
-    /// customer's active query settings, site settings, IP state, answers and
-    /// daily counts; then its settings, sites, relay site table, site policy
-    /// guard and recompute progress.
+    /// attributes, device classifications and device changes; its pending
+    /// `NetBIOS` logons, `NetBIOS` realm table with its learned realms,
+    /// account aliases, logons, account evidence, account bare-name and name
+    /// index entries and accounts; its O20 (ARP) counting rows, switch
+    /// candidates and device creation counts (its "ARP exclusion end" rows
+    /// go with its evidence, and its counts of devices not created with its
+    /// counters); then the customer's active query settings, site settings,
+    /// IP state, answers and daily counts; then its settings, sites, relay
+    /// site table, site policy guard and recompute progress.
     /// Every customer-keyed row is deleted after every sensor-keyed one, so
     /// an application racing the deletion conflicts on the pending
     /// observations it reads. The restore generation, the global active query
@@ -677,12 +805,24 @@ impl Store {
     /// import removed from its device) and fixed IPs are never removed by
     /// retention.
     ///
+    /// Then it deletes the pending `NetBIOS` logons whose slot started more
+    /// than 1 hour 10 minutes ago, and the learned (`NetBIOS` domain, realm)
+    /// pairs last seen more than 180 days ago, with the realms row of a
+    /// domain left with neither an operator mapping nor a learned realm;
+    /// operator mappings are never deleted by retention (see
+    /// [`dai_netbios_realms`](Self::dai_netbios_realms)).
+    ///
     /// Then, for the account tables, it deletes the logons dated more than
     /// 180 days before the date of `now`, the account evidence whose time is
-    /// more than 180 days ago, and then each account last seen more than 180
-    /// days ago that no logon or account evidence row refers to, with its
-    /// canonical name and bare-name index entries; an account a row still
-    /// refers to stays.
+    /// more than 180 days ago, each account alias that both was changed more
+    /// than 180 days ago and points at an account last seen more than 180
+    /// days ago (or at none), so an alias lasts at least 180 days after the
+    /// merge that made it and as long as later evidence keeps its account
+    /// seen, and then each account last seen more than 180 days ago that no
+    /// logon, account evidence row or alias refers to, with its canonical
+    /// name and bare-name index entries; an account a row still refers to
+    /// stays, and one whose alias this run deleted goes in the same run when
+    /// nothing else refers to it.
     /// A step that changes a binding or evidence row reads the address's IP
     /// state for update first and writes it back.
     ///
@@ -902,6 +1042,16 @@ impl Store {
     ///   is not added to it), and its first and last seen times widen with
     ///   every observation that counts for it. A non-machine
     ///   account is listed under its name part in a bare-name index.
+    ///   (7) Last, a `DOMAIN\NAME` whose DOMAIN the customer's `NetBIOS` realm
+    ///   table maps to a realm R is `NAME@R`, of the realm form; see
+    ///   [`replace_dai_netbios_realms`](Self::replace_dai_netbios_realms).
+    ///   Rule 7 applies to every account an O4, O5 or O6 names, so no
+    ///   `DOMAIN\NAME` account of a mapped domain is created or matched.
+    ///   - *`NetBIOS` learning.* A successful O5 and an accepted O4 also teach
+    ///     which `NetBIOS` domain is which realm, by their canonical names
+    ///     without rule 7, as
+    ///     [`dai_netbios_realms`](Self::dai_netbios_realms) describes;
+    ///     learning alone changes no account.
     ///   - *Creation.* An accepted O4 (`accepted`: AS-REP or TGS-REP) and an
     ///     O5 with `success` create the account of their canonical name
     ///     when there is none, then count on it. Any other O4, an O5 that
@@ -947,7 +1097,9 @@ impl Store {
     ///     bare NAME lists several accounts): it creates no account, counts
     ///     on no other row and adds no refused creation, even when its first
     ///     application created nothing. An O6 that matches no account, and
-    ///     is not such a repeat, writes no evidence.
+    ///     is not such a repeat, writes no evidence. Once the account it
+    ///     counted on is merged into another, the recorded row is the
+    ///     survivor's.
     ///   - *Account evidence.* An accepted O4 and a successful O5 that count
     ///     on a non-machine account write one account evidence row at
     ///     (sensor's site, client IP, the observation's last seen time, the
@@ -958,11 +1110,12 @@ impl Store {
     ///     `NAME$@REALM` can have one. It is set when the account is created
     ///     and when a verified O4 attaches that identifier, and kept by
     ///     [`merge_dai_devices`](Self::merge_dai_devices) and
-    ///     [`split_dai_device`](Self::split_dai_device).
+    ///     [`split_dai_device`](Self::split_dai_device), and set again when
+    ///     a `NetBIOS` realm mapping renames or merges the account.
     ///
-    ///   Accounts are changed only when an observation is applied, never by
-    ///   a recomputation of bindings, and change no device version or change
-    ///   history.
+    ///   Accounts are changed only when an observation is applied or a
+    ///   `NetBIOS` realm table is replaced, never by a recomputation of
+    ///   bindings, and change no device version or change history.
     /// - **History.** Each substantive device change increments its version
     ///   and writes one change entry. A change of an inferred value is one,
     ///   in the same entry as the observation's other changes of the device,
@@ -977,7 +1130,8 @@ impl Store {
     /// which end and expire by the rules above and retention. New tables
     /// receive only newly applied observations, without migration or
     /// backfill. Backups and online restores preserve the fingerprint,
-    /// attribute, account and O20 tables.
+    /// attribute, account, `NetBIOS` learning, `NetBIOS` realm, account alias
+    /// and O20 tables.
     ///
     /// The transaction reads the customer's `dai site policy guard` row for
     /// update, without incrementing it, before the configuration, so a

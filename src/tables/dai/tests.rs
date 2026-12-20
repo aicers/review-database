@@ -333,6 +333,7 @@ fn a_customer_without_settings_reads_the_defaults() {
             kerberos_preauth_realms: Vec::new(),
             revision: 0,
             relay_revision: 0,
+            netbios_revision: 0,
         }
     );
     assert_eq!(f.store.dai_sites(CUSTOMER).unwrap(), Vec::new());

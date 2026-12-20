@@ -1,4 +1,5 @@
-//! Accounts and logons of applied O4, O5 and O6.
+//! Accounts and logons of applied O4, O5 and O6, and the `NetBIOS` domain
+//! and realm pairs applied O4 and O5 teach.
 
 use std::net::IpAddr;
 
@@ -14,6 +15,7 @@ use super::{
             LogonProtocol, body_canonical_name,
         },
         cursor::date_of,
+        netbios::{LATE_LIMIT, PendingKind, PendingLogon},
         resolve::site_ip_subject,
     },
     Addresses, Env, Indexed, Pending, covering_device,
@@ -39,10 +41,9 @@ struct AccountObservation {
 }
 
 impl AccountObservation {
-    /// Returns what `body` says of an account, if it is an O4, O5 or O6
-    /// with a canonical name.
-    fn of(body: &DaiObservationBody) -> Option<Self> {
-        let canonical = body_canonical_name(body)?;
+    /// Returns what `body`, whose canonical name is `canonical`, says of an
+    /// account, if it is an O4, O5 or O6.
+    fn of(body: &DaiObservationBody, canonical: CanonicalName) -> Option<Self> {
         let observation = match body {
             DaiObservationBody::Kerberos {
                 client_ip,
@@ -134,7 +135,12 @@ impl Env<'_> {
         indexed: Option<Indexed>,
     ) -> Result<()> {
         let row = pending.row;
-        let Some(observation) = AccountObservation::of(&row.body) else {
+        let Some(unmapped) = body_canonical_name(&row.body) else {
+            return Ok(());
+        };
+        self.learn_netbios(addresses, site, pending, &unmapped)?;
+        let canonical = self.mapped_name(unmapped)?;
+        let Some(observation) = AccountObservation::of(&row.body, canonical) else {
             return Ok(());
         };
         let (first, last) = (row.first_seen, row.last_seen);
@@ -161,6 +167,9 @@ impl Env<'_> {
             if let Some(key) = &indexed.row.logon {
                 self.dai
                     .put_logon(self.txn, self.customer, key, None, first, last)?;
+                // The evidence row naming the account was written again.
+                self.dai
+                    .touch_account(self.txn, self.customer, key.account)?;
             }
             return Ok(());
         }
@@ -178,6 +187,11 @@ impl Env<'_> {
         } else {
             if observation.authenticated.is_none() || !self.take_creation(observation.server)? {
                 return Ok(());
+            }
+            if let Some((domain, _)) = canonical.domain_parts() {
+                // A replacement mapping the domain read its realms row.
+                self.dai
+                    .touch_netbios_domain(self.txn, self.customer, &domain)?;
             }
             self.dai
                 .create_account(self.txn, self.customer, canonical, first, last)?
@@ -206,6 +220,77 @@ impl Env<'_> {
             )?;
         }
         Ok(())
+    }
+
+    /// Returns `unmapped`, a canonical name computed without any operator
+    /// mapping, as the accounts know it: `NAME@R` for a `DOMAIN\NAME` whose
+    /// DOMAIN the customer's `NetBIOS` realm table maps to R, else as it is.
+    fn mapped_name(&self, unmapped: CanonicalName) -> Result<CanonicalName> {
+        let Some((domain, _)) = unmapped.domain_parts() else {
+            return Ok(unmapped);
+        };
+        Ok(
+            match self.dai.netbios_mapping(self.txn, self.customer, &domain)? {
+                Some(realm) => unmapped.in_realm(&realm),
+                None => unmapped,
+            },
+        )
+    }
+
+    /// Records the logon of a successful O5 whose canonical name `unmapped`,
+    /// computed without any mapping, is a `DOMAIN\NAME`, or of an accepted
+    /// O4 whose canonical name is a `NAME@REALM`, at (`site`, client IP) in
+    /// its slot, and pairs it with the logons of the other kind there, as
+    /// [`Dai::learn_netbios_logon`] describes. Nothing is recorded for an
+    /// observation applied more than [`LATE_LIMIT`] after its slot start,
+    /// nor for one no binding covers.
+    fn learn_netbios(
+        &self,
+        addresses: &mut Addresses,
+        site: &str,
+        pending: &Pending<'_>,
+        unmapped: &CanonicalName,
+    ) -> Result<()> {
+        if self.now.saturating_sub(pending.slot_start) > LATE_LIMIT {
+            return Ok(());
+        }
+        let row = pending.row;
+        let (kind, client, parts) = match &row.body {
+            DaiObservationBody::Ntlm {
+                ip, success: true, ..
+            } => (PendingKind::Ntlm, *ip, unmapped.domain_parts()),
+            DaiObservationBody::Kerberos {
+                client_ip,
+                accepted: true,
+                ..
+            } => (PendingKind::Kerberos, *client_ip, unmapped.realm_parts()),
+            _ => return Ok(()),
+        };
+        let Some((name, user)) = parts else {
+            return Ok(());
+        };
+        let address = self.address(addresses, site, client)?;
+        let Some((binding_start, binding)) = address
+            .bindings
+            .covering(row.first_seen, row.last_seen)
+            .and_then(|start| address.bindings.get(start).map(|binding| (start, binding)))
+        else {
+            return Ok(());
+        };
+        let logon = PendingLogon {
+            name,
+            user,
+            device: binding.device,
+            binding_start,
+        };
+        self.dai.learn_netbios_logon(
+            self.txn,
+            self.customer,
+            (site, client),
+            pending.slot_start,
+            kind,
+            &logon,
+        )
     }
 
     /// Returns the account `observation` counts on when first applied: the

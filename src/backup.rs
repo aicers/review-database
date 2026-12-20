@@ -650,9 +650,10 @@ mod tests {
         DEFAULT_STATES, DetectionEventStamp, ModelInstance, Store,
         migration::DATABASE_FORMAT_VERSION,
         tables::{
-            CONFIG_REVISIONS, DAI_ACCOUNT_BARE_NAMES, DAI_ACCOUNT_EVIDENCE, DAI_ACCOUNT_NAMES,
-            DAI_ACCOUNTS, DAI_CLASSIFICATION_PACK_ARCHIVES, DAI_CLASSIFICATION_PACKS,
-            DAI_CLASSIFICATION_RECOMPUTE, DAI_LOGONS, ENGINE_EXCLUSION_COUNTS,
+            CONFIG_REVISIONS, DAI_ACCOUNT_ALIASES, DAI_ACCOUNT_BARE_NAMES, DAI_ACCOUNT_EVIDENCE,
+            DAI_ACCOUNT_NAMES, DAI_ACCOUNTS, DAI_CLASSIFICATION_PACK_ARCHIVES,
+            DAI_CLASSIFICATION_PACKS, DAI_CLASSIFICATION_RECOMPUTE, DAI_LOGONS,
+            DAI_NETBIOS_PENDING, DAI_NETBIOS_REALMS, ENGINE_EXCLUSION_COUNTS,
             INDICATOR_LIST_ARCHIVES, INDICATOR_LIST_DEFINITIONS, INDICATOR_LIST_SETS,
             INDICATOR_LIST_VERSIONS, INDICATOR_LISTS, INDICATOR_PUSH_REVISION, MAP_NAMES,
             SENTA_ENDPOINT_IP_HISTORY, SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS, SENTA_ENDPOINTS,
@@ -1344,6 +1345,7 @@ mod tests {
     /// The column families every backup of an older format lacks, quoted and
     /// in the order the refusal lists them.
     const MISSING_FROM_OLDER: &str = "\"config revision history\", \"config revisions\", \
+                                      \"dai account aliases\", \
                                       \"dai account bare names\", \"dai account evidence\", \
                                       \"dai account names\", \"dai accounts\", \
                                       \"dai active answers\", \"dai active query daily\", \
@@ -1361,7 +1363,8 @@ mod tests {
                                       \"dai device identifiers\", \"dai devices\", \"dai dhcp fingerprints\", \
                                       \"dai earliest pending\", \"dai evidence\", \
                                       \"dai fixed ips\", \"dai ip activity\", \"dai ip state\", \
-                                      \"dai logons\", \"dai meta\", \"dai observation summaries\", \
+                                      \"dai logons\", \"dai meta\", \"dai netbios pending\", \
+                                      \"dai netbios realms\", \"dai observation summaries\", \
                                       \"dai observations\", \"dai pending\", \
                                       \"dai range blocks\", \"dai range days\", \
                                       \"dai range ignores\", \"dai range subnets\", \
@@ -1422,6 +1425,12 @@ mod tests {
         DAI_LOGONS,
     ];
 
+    /// The families of `NetBIOS` learning, the `NetBIOS` realm table and the
+    /// account aliases, which every backup of the `0.92.0` release and
+    /// earlier lacks.
+    const NETBIOS_FAMILIES: [&str; 3] =
+        [DAI_ACCOUNT_ALIASES, DAI_NETBIOS_PENDING, DAI_NETBIOS_REALMS];
+
     /// The families of the O20 (ARP) binding state, which every backup of
     /// the `0.90.0` release and earlier lacks.
     const ARP_FAMILIES: [&str; 3] = ["dai arp creations", "dai arp ips", "dai arp macs"];
@@ -1433,6 +1442,7 @@ mod tests {
         names.extend(OBSERVED_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(CLASSIFICATION_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(ACCOUNT_FAMILIES.map(|name| format!("\"{name}\"")));
+        names.extend(NETBIOS_FAMILIES.map(|name| format!("\"{name}\"")));
         names.sort_unstable();
         names.join(", ")
     }
@@ -1955,7 +1965,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 148);
+        assert_eq!(MAP_NAMES.len(), 151);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -1968,6 +1978,7 @@ mod tests {
                     && !OBSERVED_FAMILIES.contains(name)
                     && !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !NETBIOS_FAMILIES.contains(name)
                     && !ARP_FAMILIES.contains(name)
                     && !SIGNATURE_FAMILIES.contains(name)
                     && !ACTIVE_QUERY_FAMILIES.contains(name)
@@ -1986,6 +1997,7 @@ mod tests {
             .chain(OBSERVED_FAMILIES)
             .chain(CLASSIFICATION_FAMILIES)
             .chain(ACCOUNT_FAMILIES)
+            .chain(NETBIOS_FAMILIES)
             .chain(ARP_FAMILIES)
             .chain([
                 "training filter reports",
@@ -2042,7 +2054,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 148);
+        assert_eq!(MAP_NAMES.len(), 151);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2055,6 +2067,7 @@ mod tests {
                     && !OBSERVED_FAMILIES.contains(name)
                     && !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !NETBIOS_FAMILIES.contains(name)
                     && !ARP_FAMILIES.contains(name)
                     && !ACTIVE_QUERY_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
@@ -2071,6 +2084,7 @@ mod tests {
             .chain(OBSERVED_FAMILIES)
             .chain(CLASSIFICATION_FAMILIES)
             .chain(ACCOUNT_FAMILIES)
+            .chain(NETBIOS_FAMILIES)
             .chain(ARP_FAMILIES)
             .chain([
                 "training filter reports",
@@ -2127,7 +2141,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 148);
+        assert_eq!(MAP_NAMES.len(), 151);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2135,6 +2149,7 @@ mod tests {
                     && !OBSERVED_FAMILIES.contains(name)
                     && !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !NETBIOS_FAMILIES.contains(name)
                     && !ARP_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != "training filter reports"
@@ -2192,7 +2207,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 148);
+        assert_eq!(MAP_NAMES.len(), 151);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2200,6 +2215,7 @@ mod tests {
                     && !OBSERVED_FAMILIES.contains(name)
                     && !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !NETBIOS_FAMILIES.contains(name)
                     && !ARP_FAMILIES.contains(name)
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
@@ -2250,9 +2266,9 @@ mod tests {
     }
 
     /// A backup of the `0.90.0` release lacks the four classification
-    /// families, the five account families and the three O20 (ARP) state
-    /// families, and is refused by id and as the latest, without restoring
-    /// anything.
+    /// families, the five account families, the three O20 (ARP) state
+    /// families and the three `NetBIOS` families, and is refused by id and as
+    /// the latest, without restoring anything.
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_90_0_families() {
         let _permit = acquire_db_permit();
@@ -2261,6 +2277,7 @@ mod tests {
             .filter(|name| {
                 !CLASSIFICATION_FAMILIES.contains(name)
                     && !ACCOUNT_FAMILIES.contains(name)
+                    && !NETBIOS_FAMILIES.contains(name)
                     && !ARP_FAMILIES.contains(name)
             })
             .collect();
@@ -2275,12 +2292,49 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [], missing column families [\"dai account bare names\", \
+             families [], missing column families [\"dai account aliases\", \
+             \"dai account bare names\", \
              \"dai account evidence\", \"dai account names\", \"dai accounts\", \
              \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
              \"dai classification pack archives\", \"dai classification packs\", \
              \"dai classification recompute\", \"dai device classification\", \
-             \"dai logons\"]; nothing was restored"
+             \"dai logons\", \"dai netbios pending\", \"dai netbios realms\"]; nothing \
+             was restored"
+        );
+        let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        let err = store
+            .write()
+            .unwrap()
+            .restore_from_latest_backup()
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
+    }
+
+    /// A backup of the `0.92.0` release lacks the three `NetBIOS` families and
+    /// is refused by id and as the latest, without restoring anything.
+    #[test]
+    fn online_restore_refuses_a_backup_of_the_0_92_0_families() {
+        let _permit = acquire_db_permit();
+        let families: Vec<&str> = MAP_NAMES
+            .into_iter()
+            .filter(|name| !NETBIOS_FAMILIES.contains(name))
+            .collect();
+        assert_eq!(families.len(), 148);
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = open_current_store(data_dir.path(), backup_dir.path());
+        put_event(&store);
+        add_backup_with_families(backup_dir.path(), &families);
+        let before = RestoreState::read(&store, data_dir.path(), backup_dir.path());
+
+        let expected = format!(
+            "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
+             families [], missing column families [\"dai account aliases\", \
+             \"dai netbios pending\", \"dai netbios realms\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);

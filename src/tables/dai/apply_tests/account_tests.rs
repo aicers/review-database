@@ -1151,3 +1151,5 @@ fn logon_keys_order_by_account_then_date() {
 fn account_key_prefix(account: Uuid) -> Vec<u8> {
     super::super::account::account_key(CUSTOMER, account)
 }
+
+mod netbios_tests;

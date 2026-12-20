@@ -22,10 +22,16 @@
 //! account's logons.
 //!
 //! An account row is written whenever a logon or an account evidence row of
-//! it is added, so retention deleting the account conflicts with that
-//! write.
+//! it is added, or an evidence row naming one of its logon rows is written
+//! again, so retention deleting the account, or a `NetBIOS` realm mapping
+//! merging it, conflicts with that write. The `NetBIOS` realm table, the
+//! renaming and merging of accounts it causes and the account aliases a
+//! merge leaves are in `netbios`.
 
-use std::{collections::HashSet, net::IpAddr};
+use std::{
+    collections::{BTreeSet, HashSet},
+    net::IpAddr,
+};
 
 use anyhow::Result;
 use review_protocol::types::{DaiAccountSource, DaiObservationBody};
@@ -103,6 +109,34 @@ impl CanonicalName {
     /// account of the form `NAME$@REALM`.
     pub(super) fn is_linkable(&self) -> bool {
         self.realm_form && self.is_machine()
+    }
+
+    /// Returns the DOMAIN and the NAME, each trimmed, of a `DOMAIN\NAME`.
+    pub(super) fn domain_parts(&self) -> Option<(String, String)> {
+        if self.realm_form || self.is_bare() {
+            return None;
+        }
+        let (domain, _) = self.name.split_once('\\')?;
+        Some((domain.trim().to_string(), self.bare.trim().to_string()))
+    }
+
+    /// Returns the REALM and the NAME, each trimmed, of a `NAME@REALM`.
+    pub(super) fn realm_parts(&self) -> Option<(String, String)> {
+        if !self.realm_form {
+            return None;
+        }
+        let (_, realm) = self.name.rsplit_once('@')?;
+        Some((realm.trim().to_string(), self.bare.trim().to_string()))
+    }
+
+    /// Returns the name `NAME@realm` of the same name part and form, for a
+    /// `DOMAIN\NAME` whose DOMAIN an operator mapped to `realm`.
+    pub(super) fn in_realm(self, realm: &str) -> Self {
+        Self {
+            name: format!("{}@{realm}", self.bare),
+            realm_form: true,
+            ..self
+        }
     }
 
     fn bare(name: &str, form: &str) -> Option<Self> {
@@ -203,6 +237,10 @@ pub(super) fn canonical_name(text: &str, source: TextSource<'_>) -> Option<Canon
 /// Returns the canonical name of the account `body` names, if it is an O4
 /// (its `cname` components joined with `/`), an O5 (its `user`), an O6 (its
 /// `account`) or an O27 (its `user`) with one.
+///
+/// This is the name without any operator mapping, which `NetBIOS` learning
+/// reads; slot application maps a `DOMAIN\NAME` of a mapped DOMAIN to the
+/// realm form as its last step before finding or creating the account.
 pub(super) fn body_canonical_name(body: &DaiObservationBody) -> Option<CanonicalName> {
     match body {
         DaiObservationBody::Kerberos { realm, cname, .. } => {
@@ -533,6 +571,17 @@ impl Dai<'_> {
         Self::put_row(txn, &self.accounts, &key, &row)
     }
 
+    /// Writes, within `txn`, the row of the account `account` as it is, if
+    /// there is one, so a merge of the account that read it conflicts with
+    /// the transaction.
+    pub(super) fn touch_account(&self, txn: &Txn<'_>, customer: u32, account: Uuid) -> Result<()> {
+        let key = account_key(customer, account);
+        if let Some(row) = Self::get_row::<AccountRow>(txn, &self.accounts, &key)? {
+            Self::put_row(txn, &self.accounts, &key, &row)?;
+        }
+        Ok(())
+    }
+
     /// Adds, within `txn`, one logon of `outcome` seen from `first` to
     /// `last` to the logon row of `key`, creating it if need be; with no
     /// outcome, only widens the times of the row if there is one.
@@ -617,7 +666,7 @@ impl Dai<'_> {
 
     /// Returns the device holding the machine account identifier `value`,
     /// as `txn` sees it.
-    fn machine_account_holder(
+    pub(super) fn machine_account_holder(
         &self,
         txn: &Txn<'_>,
         customer: u32,
@@ -663,10 +712,11 @@ impl Dai<'_> {
     /// Applies the retention rules of the account tables at the time `now`:
     /// deletes the logons whose date is more than 180 days before the date
     /// of `now`, the account evidence whose time is more than 180 days
-    /// before `now`, and then each account last seen more than 180 days
-    /// before `now` that no logon or account evidence row refers to, with
-    /// its name index entries. The per-day creation tallies go with the
-    /// counters.
+    /// before `now`, each alias changed more than 180 days before `now`
+    /// whose account was last seen more than 180 days before `now`, and then
+    /// each account last seen more than 180 days before `now` that no
+    /// logon, account evidence row or alias refers to, with its name index
+    /// entries. The per-day creation tallies go with the counters.
     pub(super) fn apply_account_retention(&self, now: i64) -> Result<()> {
         let oldest_date = i64::from(date_of(now)?) - i64::from(ACCOUNT_DAYS);
         let long_ago = now.saturating_sub(i64::from(ACCOUNT_DAYS) * DAY);
@@ -676,19 +726,24 @@ impl Dai<'_> {
         self.delete_where(&self.account_evidence, |key, _| {
             Ok(decode_account_evidence_key(key)?.3 < long_ago)
         })?;
+        self.expire_account_aliases(long_ago)?;
         self.expire_accounts(long_ago)
     }
 
-    /// Deletes each account last seen before `long_ago` that no logon or
-    /// account evidence row refers to, with its name index entries.
+    /// Deletes each account last seen before `long_ago` that no logon,
+    /// account evidence row or alias refers to, with its name index entries.
     ///
     /// An account evidence row is written with the account, which is last
-    /// seen no earlier than the row's time, so one written after the scan
-    /// below refers to an account this keeps or is itself expired. A logon
-    /// may be of a date later than its account's last seen time, so each
-    /// account's logons are read again in the transaction that deletes it,
-    /// after the account row read for update, which every logon added
-    /// rewrites.
+    /// seen no earlier than the row's time, and a merge moving one to its
+    /// survivor widens the survivor to that time, so one written after the
+    /// scan below refers to an account this keeps or is itself expired. A
+    /// logon may be of a date later than its account's last seen time, and
+    /// a merge writes an alias to a survivor it may leave last seen before
+    /// `long_ago`, so in the transaction that deletes them the accounts of a
+    /// chunk are read for update first, and every logon added and every
+    /// merge into one of them rewrites its row; their logons and the aliases
+    /// of their customers are read after that, so a write committed before
+    /// those reads is seen by them and one committed after conflicts.
     fn expire_accounts(&self, long_ago: i64) -> Result<()> {
         let old = |value: &[u8]| -> Result<bool> {
             Ok(super::super::deserialize::<AccountRow>(value)?.last_seen < long_ago)
@@ -697,20 +752,40 @@ impl Dai<'_> {
         if rows.is_empty() {
             return Ok(());
         }
-        let mut referenced = HashSet::new();
+        let mut referenced: HashSet<(u32, Uuid)> = HashSet::new();
         for key in self.scan_keys(&self.account_evidence, &[])? {
             let (customer, _, _, _, account) = decode_account_evidence_key(&key)?;
             referenced.insert((customer, account));
         }
+        #[cfg(test)]
+        run_accounts_scanned_hook(self.db);
         for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
+                let mut expired = Vec::new();
                 for (key, _) in chunk {
                     let (customer, account) = decode_account_key(key)?;
                     let Some(row) = Self::get_row::<AccountRow>(txn, &self.accounts, key)? else {
                         continue;
                     };
-                    if row.last_seen >= long_ago
-                        || referenced.contains(&(customer, account))
+                    if row.last_seen >= long_ago || referenced.contains(&(customer, account)) {
+                        continue;
+                    }
+                    expired.push((customer, account, row));
+                }
+                let mut aliased = HashSet::new();
+                for customer in expired
+                    .iter()
+                    .map(|(customer, _, _)| *customer)
+                    .collect::<BTreeSet<_>>()
+                {
+                    aliased.extend(
+                        self.alias_targets_in(txn, customer)?
+                            .into_iter()
+                            .map(|account| (customer, account)),
+                    );
+                }
+                for (customer, account, row) in expired {
+                    if aliased.contains(&(customer, account))
                         || self.has_logons(txn, customer, account)?
                     {
                         continue;
@@ -736,7 +811,7 @@ impl Dai<'_> {
 
     /// Deletes, within `txn`, the account `account` of the row `row` with
     /// its name index entries.
-    fn delete_account(
+    pub(super) fn delete_account(
         &self,
         txn: &Txn<'_>,
         customer: u32,
@@ -765,11 +840,15 @@ impl Dai<'_> {
 
     // ---- Customer deletion ----
 
-    /// Deletes the customer's rows of every account table. Its per-server
-    /// counts go with its counters.
+    /// Deletes the customer's rows of every account table, its pending
+    /// `NetBIOS` logons, its `NetBIOS` realm table and learned realms, and its
+    /// account aliases. Its per-server counts go with its counters.
     pub(super) fn delete_customer_account_rows(&self, customer_id: u32) -> Result<()> {
         let prefix = customer_key(customer_id);
         for map in [
+            &self.netbios_pending,
+            &self.netbios_realms,
+            &self.account_aliases,
             &self.logons,
             &self.account_evidence,
             &self.account_bare_names,
@@ -779,6 +858,31 @@ impl Dai<'_> {
             self.delete_prefix(map, &prefix)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A hook the tests run once, in the thread that set it, in the next
+    /// account expiry in that thread, right after its scan of the accounts
+    /// and their account evidence and before the transactions that delete
+    /// accounts.
+    static ACCOUNTS_SCANNED: std::cell::RefCell<Option<super::TestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the hook the next account expiry in this thread runs after its
+/// scans.
+#[cfg(test)]
+pub(super) fn set_accounts_scanned_hook(hook: super::TestHook) {
+    ACCOUNTS_SCANNED.with(|cell| *cell.borrow_mut() = Some(hook));
+}
+
+/// Runs, and clears, the accounts-scanned hook set in this thread, if any.
+#[cfg(test)]
+fn run_accounts_scanned_hook(db: &rocksdb::OptimisticTransactionDB) {
+    if let Some(hook) = ACCOUNTS_SCANNED.with(|cell| cell.borrow_mut().take()) {
+        hook(db);
     }
 }
 
