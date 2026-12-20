@@ -115,7 +115,16 @@ use super::{
 /// under a set name only the versions of rules that yielded that name. With
 /// no candidate left such a field is empty.
 ///
-/// The same inputs, pack and operator's classification always give the same
+/// Fingerprint labels form another operator layer after the device override
+/// and before the pack. Type and vendor each use the first label setting the
+/// field; OS uses one label only, when the override sets neither family nor
+/// name. Labels are ordered DHCP before SYN, later set time, then smaller
+/// hash. Their values have origin `FingerprintOperator`, without grade,
+/// evidence or conflict candidates. Open OS fields use pack candidates of
+/// the selected family and name as above; operator layers never mix OS values.
+/// A labelled type also takes precedence over a type inferred from roles.
+///
+/// The same inputs, pack, labels and operator's classification always give the same
 /// classification, apart from [`computed_at`](Self::computed_at).
 ///
 /// # When it is computed
@@ -125,7 +134,8 @@ use super::{
 /// observed attribute, a software string or a service is added to the device
 /// or deleted by retention, when a service's removed flag or the device's
 /// DHCP server flag changes, when a MAC identifier is attached to the device
-/// or leaves it, when the operator's classification of the device changes, and
+/// or leaves it, when the operator's classification of the device changes,
+/// when a fingerprint label's classification fields change, and
 /// when the device survives a merge or is either side of a split. An
 /// observation that only widens the seen times of rows computes nothing. A
 /// DHCP fingerprint of a MAC no device holds counts once one does.

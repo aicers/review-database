@@ -29,6 +29,7 @@
 
 mod device;
 mod infer;
+pub(crate) use infer::{class_id_text, raised_ttl};
 #[cfg(test)]
 mod infer_tests;
 mod pack;

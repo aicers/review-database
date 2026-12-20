@@ -98,6 +98,12 @@ impl Dai<'_> {
         let mut merged = stored.unwrap_or_else(|| row.clone());
         merged.widen(row);
         Self::put_row(txn, &self.fingerprints, &key, &merged)?;
+        if let Some(device) = self
+            .identifier_in(txn, customer, &super::device::Identifier::mac(mac))?
+            .and_then(|row| row.device)
+        {
+            self.widen_unknown_fingerprint(txn, customer, device, &merged)?;
+        }
         Ok(added)
     }
 
@@ -118,6 +124,7 @@ impl Dai<'_> {
         let mut merged = stored.unwrap_or_else(|| row.clone());
         merged.widen(row);
         Self::put_row(txn, &self.attributes, &key, &merged)?;
+        self.widen_unknown_fingerprint(txn, customer, device, &merged.observed)?;
         Ok(added)
     }
 

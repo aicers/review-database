@@ -1362,7 +1362,7 @@ mod tests {
                                       \"dai device classification\", \
                                       \"dai device identifiers\", \"dai devices\", \"dai dhcp fingerprints\", \
                                       \"dai earliest pending\", \"dai evidence\", \
-                                      \"dai fixed ips\", \"dai ip activity\", \"dai ip state\", \
+                                      \"dai fingerprint labels\", \"dai fixed ips\", \"dai ip activity\", \"dai ip state\", \
                                       \"dai logons\", \"dai meta\", \"dai netbios pending\", \
                                       \"dai netbios realms\", \"dai observation summaries\", \
                                       \"dai observations\", \"dai pending\", \
@@ -1374,7 +1374,7 @@ mod tests {
                                       \"dai sensor state\", \"dai services\", \
                                       \"dai site policy guard\", \"dai sites\", \
                                       \"dai slot sends\", \"dai software products\", \"dai software strings\", \
-                                      \"detection event arrival\", \
+                                      \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"detection event arrival\", \
                                       \"endpoint pack bytes\", \"endpoint pack guard\", \"endpoint pack markers\", \"endpoint packs\", \"endpoint target revision\", \"engine exclusion counts\", \
                                       \"format 0.63\", \"indicator list archives\", \
                                       \"indicator list definitions\", \
@@ -1408,12 +1408,15 @@ mod tests {
     /// The families of the device classification packs and of the devices
     /// classified with them, which every backup of the `0.90.0` release and
     /// earlier lacks.
-    const CLASSIFICATION_FAMILIES: [&str; 5] = [
+    const CLASSIFICATION_FAMILIES: [&str; 8] = [
         DAI_CLASSIFICATION_PACK_ARCHIVES,
         DAI_CLASSIFICATION_PACKS,
         DAI_CLASSIFICATION_RECOMPUTE,
         "dai device classification",
         "dai software products",
+        "dai fingerprint labels",
+        "dai unknown fingerprints",
+        "dai unknown fingerprint devices",
     ];
 
     /// The families of the DAI accounts, which every backup of the `0.90.0`
@@ -1919,6 +1922,9 @@ mod tests {
             DAI_ACCOUNTS,
             DAI_LOGONS,
             "dai software products",
+            "dai fingerprint labels",
+            "dai unknown fingerprints",
+            "dai unknown fingerprint devices",
             last,
         ] {
             let data_dir = tempfile::tempdir().unwrap();
@@ -1967,7 +1973,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 152);
+        assert_eq!(MAP_NAMES.len(), 155);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2056,7 +2062,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 152);
+        assert_eq!(MAP_NAMES.len(), 155);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2143,7 +2149,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 152);
+        assert_eq!(MAP_NAMES.len(), 155);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2209,7 +2215,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 152);
+        assert_eq!(MAP_NAMES.len(), 155);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2300,7 +2306,7 @@ mod tests {
              \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
              \"dai classification pack archives\", \"dai classification packs\", \
              \"dai classification recompute\", \"dai device classification\", \
-             \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai software products\"]; nothing \
+             \"dai fingerprint labels\", \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2323,7 +2329,16 @@ mod tests {
         let _permit = acquire_db_permit();
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
-            .filter(|name| !NETBIOS_FAMILIES.contains(name) && *name != "dai software products")
+            .filter(|name| {
+                !NETBIOS_FAMILIES.contains(name)
+                    && ![
+                        "dai software products",
+                        "dai fingerprint labels",
+                        "dai unknown fingerprint devices",
+                        "dai unknown fingerprints",
+                    ]
+                    .contains(name)
+            })
             .collect();
         assert_eq!(families.len(), 148);
 
@@ -2337,7 +2352,7 @@ mod tests {
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
              families [], missing column families [\"dai account aliases\", \
-             \"dai netbios pending\", \"dai netbios realms\", \"dai software products\"]; nothing was restored"
+             \"dai fingerprint labels\", \"dai netbios pending\", \"dai netbios realms\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);
@@ -2349,6 +2364,28 @@ mod tests {
         assert_eq!(err.to_string(), expected);
         assert_eq!(live_event_count(&store), 1);
         assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
+    }
+
+    #[test]
+    fn online_restore_refuses_a_backup_before_fingerprint_labels() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        let missing = [
+            "dai fingerprint labels",
+            "dai unknown fingerprints",
+            "dai unknown fingerprint devices",
+        ];
+        let families: Vec<_> = MAP_NAMES
+            .into_iter()
+            .filter(|name| !missing.contains(name))
+            .collect();
+        add_backup_with_families(backup.path(), &families);
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        for family in missing {
+            assert!(error.to_string().contains(family));
+        }
     }
 
     /// A backup that has every family of the current format and the

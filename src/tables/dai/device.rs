@@ -1768,6 +1768,20 @@ impl DeviceEdits {
                 stored_results.insert(*device, stored.unwrap_or_default());
             }
         }
+        let fingerprints = self
+            .edits
+            .iter()
+            .filter(|(device, _)| stored_results.contains_key(device))
+            .map(|(&device, edit)| (device, (!edit.deleted).then_some(&edit.row)))
+            .collect();
+        if !stored_results.is_empty() {
+            dai.rebuild_unknown_fingerprints(
+                txn,
+                customer,
+                &fingerprints,
+                classifier.matcher(dai, txn)?,
+            )?;
+        }
         for (device, mut edit) in self.edits {
             if let Some(before) = stored_results.get(&device) {
                 let key = device_key(customer, device);

@@ -58,7 +58,7 @@ impl Classifier {
         }
     }
 
-    fn matcher(&self, dai: &Dai<'_>, txn: &Txn<'_>) -> Result<&Matcher> {
+    pub(super) fn matcher(&self, dai: &Dai<'_>, txn: &Txn<'_>) -> Result<&Matcher> {
         if let Some(matcher) = self.matcher.get() {
             return Ok(matcher);
         }
@@ -151,7 +151,8 @@ impl Dai<'_> {
     /// inputs `txn` sees and what an operator set on it.
     ///
     /// The caller has read the stored classification for update and writes
-    /// the result back, even an equal one.
+    /// the result back, even an equal one. It has rebuilt fingerprint memberships
+    /// for every device computed or deleted by the transaction.
     pub(super) fn classify(
         &self,
         txn: &Txn<'_>,
@@ -207,7 +208,36 @@ impl Dai<'_> {
                 inputs.add_software(side_from_number(side)?, source_from_number(source)?, &text);
             }
         }
-        Ok(inputs.classify(&row.operator_classification, now))
+        let (set, origins) = self.fingerprint_operator_layers(reader, customer, device, row)?;
+        let mut result = inputs.classify(&set, now);
+        if origins.0
+            && let Some(value) = &mut result.device_type.inferred
+        {
+            value.origin = crate::classification::DaiInferenceOrigin::FingerprintOperator;
+        }
+        if origins.1
+            && let Some(value) = &mut result.vendor.inferred
+        {
+            value.origin = crate::classification::DaiInferenceOrigin::FingerprintOperator;
+        }
+        if origins.2 {
+            if set.os_family.is_some()
+                && let Some(value) = &mut result.os_family.inferred
+            {
+                value.origin = crate::classification::DaiInferenceOrigin::FingerprintOperator;
+            }
+            if set.os_name.is_some()
+                && let Some(value) = &mut result.os_name.inferred
+            {
+                value.origin = crate::classification::DaiInferenceOrigin::FingerprintOperator;
+            }
+            if set.os_version.is_some()
+                && let Some(value) = &mut result.os_version.inferred
+            {
+                value.origin = crate::classification::DaiInferenceOrigin::FingerprintOperator;
+            }
+        }
+        Ok(result)
     }
 
     /// Returns the device a DHCP fingerprint of `mac` that `txn` adds or

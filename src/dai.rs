@@ -74,6 +74,30 @@
 //! one change entry, and only when a value actually changes. Their refusals
 //! are a [`DaiDeviceError`](crate::DaiDeviceError) inside the error.
 //!
+//! # Unknown fingerprints and labels
+//!
+//! [`Store::dai_unknown_fingerprints`] lists DHCP and SYN fingerprints the
+//! applied pack does not cover, and labelled ones even when it covers them.
+//! Each device computation rebuilds its distinct fingerprint memberships in
+//! the same transaction; index changes alone change no device version or
+//! history. A merged-away device keeps no memberships. There is no backfill:
+//! previously computed devices gain memberships at their next computation.
+//! Unlabelled rows disappear with their last member; labelled rows survive
+//! without members. Source rows expire 180 days after last seen, without a
+//! separate fingerprint age limit. Seen dates are the earliest and latest
+//! surviving source rows of indexed devices, as UTC dates; sightings from a
+//! MAC no device holds do not contribute. A label without sources retains
+//! its previous dates.
+//! A sighting that only widens dates computes no device.
+//!
+//! [`Store::set_dai_fingerprint_label`] documents operator precedence and
+//! validation. Recompute and preview use these labels, including for inputs
+//! the pack covers; preview writes no index rows and counts no index changes.
+//! Applying a pack never rewrites or revalidates labels. Customer deletion
+//! removes fingerprints, memberships and labels. Backups and online restores
+//! preserve all three families; an online restore refuses an older backup
+//! lacking them, without a format-version change or migration.
+//!
 //! # Classification
 //!
 //! A change of an input of a device's [`DaiDeviceClassification`], which
@@ -2050,5 +2074,114 @@ impl Store {
     ) -> Result<()> {
         self.dai()
             .store_active_query_round(customer, token, query_time, results)
+    }
+}
+
+impl Store {
+    /// Replaces a customer's fingerprint label using the vocabulary applied at commit.
+    ///
+    /// At least one classification field is required. A name fixes its family;
+    /// versions require that name. Stored labels survive later vocabulary changes.
+    /// Equal labels do nothing; memo-only edits keep the time and compute nothing.
+    /// Unchanged classification fields retain their original vocabulary validation
+    /// and name's family, including when only the memo changes after a pack update.
+    /// Other changes compute every indexed device atomically, with source operator.
+    /// Interruption commits either all results or none. Labels survive loss of all
+    /// devices. Override fields win; labels precede pack candidates, ordered DHCP,
+    /// SYN, later set time, then smaller hash. Type and vendor decide independently;
+    /// exactly one operator layer decides OS, with open fields filled only from
+    /// matching family/name pack candidates. Label values have `fingerprint_operator`
+    /// origin, without grade, evidence or conflict candidates.
+    ///
+    /// # Errors
+    /// Returns a typed unknown-fingerprint or empty-label refusal, the same typed
+    /// vocabulary errors as device overrides, or a database error. Refusals write nothing.
+    pub fn set_dai_fingerprint_label(
+        &self,
+        customer: u32,
+        kind: crate::DaiFingerprintKind,
+        hash: &str,
+        fields: &crate::DaiFingerprintLabelFields,
+        memo: &str,
+    ) -> Result<()> {
+        self.dai().change_fingerprint_label(
+            customer,
+            kind,
+            hash,
+            Some((fields, memo)),
+            now_nanos()?,
+        )
+    }
+
+    /// Removes a label and atomically computes all indexed devices with source operator.
+    /// Removing an absent label changes nothing. An unlabelled fingerprint matched
+    /// by the pack leaves the index and list during that computation.
+    ///
+    /// # Errors
+    /// Returns a typed unknown-fingerprint refusal or a database error.
+    pub fn remove_dai_fingerprint_label(
+        &self,
+        customer: u32,
+        kind: crate::DaiFingerprintKind,
+        hash: &str,
+    ) -> Result<()> {
+        self.dai()
+            .change_fingerprint_label(customer, kind, hash, None, now_nanos()?)
+    }
+
+    /// Returns a snapshot page ordered by device count descending, kind and hash.
+    /// Filters optionally select one kind and labelled or unlabelled rows. Rows
+    /// exist while indexed or labelled; matched fingerprints stay only if labelled.
+    /// First and last seen are UTC dates of source rows held by indexed devices;
+    /// orphan MAC sightings contribute only after a device acquires that MAC.
+    /// Sightings update these dates without computing devices. There is no additional
+    /// age limit beyond source input retention.
+    ///
+    /// # Errors
+    /// Returns an error if stored rows cannot be read or decoded.
+    pub fn dai_unknown_fingerprints(
+        &self,
+        customer: u32,
+        kind: Option<crate::DaiFingerprintKind>,
+        labelled: Option<bool>,
+        request: &DaiPageRequest<crate::DaiFingerprintPageKey>,
+    ) -> Result<DaiPage<crate::DaiUnknownFingerprint>> {
+        Ok(self
+            .dai()
+            .unknown_fingerprint_list(customer, kind, labelled, request)?
+            .1)
+    }
+
+    /// Returns all fingerprint export rows and the applied pack version in one snapshot.
+    /// Rows use list order and serialize only kind, fingerprint, `fingerprint_hash`,
+    /// devices, `first_seen`, `last_seen` and, when present, the set label fields.
+    /// No installation identifiers, addresses, memo or label time leave the store.
+    /// Fingerprint hashes are lowercase SHA-256 of RFC 8785 JSON: DHCP option 55
+    /// in order and option 60 as UTF-8 or lowercase hex (empty is null); SYN TTL
+    /// raised to 64/128/255, DF, window, scale, MSS and ordered options. Missing
+    /// optional values are null, empty lists are arrays, and other inputs are ignored.
+    /// DHCP pack coverage ignores client id type, architecture and IP TTL.
+    ///
+    /// # Errors
+    /// Returns an error if stored rows cannot be read or decoded.
+    pub fn export_dai_unknown_fingerprints(
+        &self,
+        customer: u32,
+    ) -> Result<crate::DaiFingerprintExport> {
+        let request = DaiPageRequest {
+            from: None,
+            direction: crate::DaiPageDirection::Forward,
+            limit: usize::MAX,
+        };
+        let (pack_version, page) = self
+            .dai()
+            .unknown_fingerprint_list(customer, None, None, &request)?;
+        let rows = page.rows.into_iter().map(|row| crate::DaiFingerprintExportRow { kind: row.kind, fingerprint: row.fingerprint, fingerprint_hash: row.fingerprint_hash, devices: row.devices, first_seen: row.first_seen, last_seen: row.last_seen, label: row.label.map(|label| {
+            let fields = label.fields;
+            let mut value = serde_json::json!({"device_type": fields.device_type, "os_family": fields.os_family, "os_name": fields.os_name, "os_version": fields.os_version, "vendor": fields.vendor});
+            if let Some(object) = value.as_object_mut() { object.retain(|_, value| !value.is_null()); }
+            value
+        }) }).collect();
+        Ok(crate::DaiFingerprintExport { pack_version, rows })
     }
 }

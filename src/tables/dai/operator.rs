@@ -426,7 +426,7 @@ fn names_any(row: &IdentifierRow, devices: &BTreeSet<Uuid>) -> bool {
 
 /// Returns `given`, checked against `tables`, as it is stored: with a set OS
 /// name, the family is the name's.
-fn checked_classification(
+pub(super) fn checked_classification(
     given: &DaiOperatorClassification,
     tables: &ClassificationTables,
 ) -> Result<DaiOperatorClassification, DaiDeviceError> {

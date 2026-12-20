@@ -241,7 +241,7 @@ struct Fixture {
     /// Shared with the hooks that need a whole store.
     store: Rc<Store>,
     _permit: DbGuard<'static>,
-    _dirs: (TempDir, TempDir),
+    dirs: (TempDir, TempDir),
 }
 
 /// A store whose nodes give [`CUSTOMER`] the sensors [`A`] and [`B`],
@@ -282,7 +282,7 @@ fn setup() -> Fixture {
     let fixture = Fixture {
         store: Rc::new(store),
         _permit: permit,
-        _dirs: (data, backup),
+        dirs: (data, backup),
     };
     fixture.update_settings(|_| {});
     fixture

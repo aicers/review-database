@@ -73,14 +73,14 @@ fn reopened(f: Fixture) -> Fixture {
     let Fixture {
         store,
         _permit: permit,
-        _dirs: dirs,
+        dirs,
     } = f;
     drop(Rc::into_inner(store).expect("no hook holds the store"));
     let store = Store::new(dirs.0.path(), dirs.1.path(), None).unwrap();
     Fixture {
         store: Rc::new(store),
         _permit: permit,
-        _dirs: dirs,
+        dirs,
     }
 }
 
