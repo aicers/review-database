@@ -391,7 +391,10 @@ impl<T> DaiInferredField<T> {
         self.inferred.as_ref().map(|inferred| &inferred.value)
     }
 
-    /// Returns whether two or more values share the highest grade.
+    /// Returns whether the field has conflicting candidates.
+    ///
+    /// Role-derived `server` and `printer` type candidates conflict regardless
+    /// of their relative grades.
     #[must_use]
     pub fn in_conflict(&self) -> bool {
         !self.conflict.is_empty()
