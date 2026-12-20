@@ -5,6 +5,27 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.94.0](https://github.com/aicers/review-database/compare/0.93.0...0.94.0) - 2026-12-20
+
+### Added
+
+- [**breaking**] add shared-IP candidates and device ownership ([#1328](https://github.com/aicers/review-database/pull/1328))
+- [**breaking**] add shared IP declarations and DAI answer certainty ([#1324](https://github.com/aicers/review-database/pull/1324))
+- *(dai)* [**breaking**] expose accounts and mark device machine accounts ([#1321](https://github.com/aicers/review-database/pull/1321))
+- *(dai)* [**breaking**] bind devices and accounts by RADIUS sessions ([#1317](https://github.com/aicers/review-database/pull/1317))
+- *(dai)* [**breaking**] list and label unknown device fingerprints ([#1316](https://github.com/aicers/review-database/pull/1316))
+
+### Fixed
+
+- *(dai)* follow account aliases during concurrent NetBIOS merges ([#1326](https://github.com/aicers/review-database/pull/1326))
+- *(dai)* prevent RADIUS references to deleted accounts ([#1323](https://github.com/aicers/review-database/pull/1323))
+
+### Other
+
+- complete DAI certainty and lease expiry coverage ([#1329](https://github.com/aicers/review-database/pull/1329))
+- cover fingerprint type and vendor label precedence against overrides and pack conflicts ([#1320](https://github.com/aicers/review-database/pull/1320))
+- document the software-product storage contract in the public API ([#1315](https://github.com/aicers/review-database/pull/1315))
+
 ## [0.93.0](https://github.com/aicers/review-database/compare/0.92.0...0.93.0) - 2026-12-20
 
 ### Added
