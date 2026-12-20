@@ -1238,3 +1238,57 @@ fn account_edit_retries_a_merge_between_alias_and_account_reads() {
         assert_eq!(account_edit_state(f.db()), before_unknown);
     }
 }
+
+#[test]
+fn account_edit_revalidates_an_existing_alias_when_a_merge_commits() {
+    use std::{cell::RefCell, rc::Rc};
+
+    use super::super::super::{account::account_key, operator::set_before_operation_commit_hook};
+    use crate::DaiAccountError;
+
+    for expected in [0, 1] {
+        let f = setup();
+        f.store.ensure_default_site(CUSTOMER).unwrap();
+        f.observed(A, &ntlm_corp("alice"), NOON, NOON);
+        f.observed(A, &krb_local("alice"), NOON, NOON);
+        let (old, _) = f.account("CORP\\ALICE");
+        let (survivor, _) = f.account("ALICE@CORP.LOCAL");
+        let alias = Uuid::from_u128(7);
+        f.put(
+            super::super::super::super::DAI_ACCOUNT_ALIASES,
+            &account_key(CUSTOMER, alias),
+            &AccountAliasRow {
+                current: old,
+                changed: NOON,
+            },
+        );
+        let after_merge = Rc::new(RefCell::new(None));
+        let captured = Rc::clone(&after_merge);
+        // Both the alias and terminal row have been read. The merge must
+        // invalidate either a pending edit or a stale-revision refusal.
+        set_before_operation_commit_hook(Box::new(move |db| {
+            open_dai(db)
+                .replace_netbios_realms(CUSTOMER, 0, &[mapping("CORP", LOCAL)], NOON)
+                .unwrap();
+            *captured.borrow_mut() = Some(account_edit_state(db));
+        }));
+        let result = f
+            .store
+            .update_dai_account(CUSTOMER, alias, expected, None, Some(true));
+        let merged_state = after_merge.borrow_mut().take().expect("merge hook ran");
+        if expected == 0 {
+            assert_eq!(
+                result.unwrap_err().downcast::<DaiAccountError>().unwrap(),
+                DaiAccountError::StaleRevision { stored: 1 }
+            );
+            assert_eq!(account_edit_state(f.db()), merged_state);
+        } else {
+            let edited = result.unwrap();
+            assert_eq!(edited.account, survivor);
+            assert_eq!(edited.revision, 2);
+            assert!(edited.privileged);
+            assert!(edited.alias_ids.contains(&alias));
+            assert!(edited.alias_ids.contains(&old));
+        }
+    }
+}
