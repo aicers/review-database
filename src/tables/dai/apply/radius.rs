@@ -337,7 +337,10 @@ impl Env<'_> {
                 .finish();
             for record in row.all_records() {
                 if let Some(account) = record.account {
-                    self.dai.touch_account(self.txn, self.customer, account)?;
+                    // Retained decisions can outlive their accounts. Preserve the
+                    // decision without resurrecting the expired account.
+                    self.dai
+                        .touch_existing_account(self.txn, self.customer, account)?;
                 }
             }
             Dai::put_row(self.txn, &self.dai.radius_sessions, &key, row)?;
@@ -783,8 +786,12 @@ impl Env<'_> {
                 .ip(ip)
                 .i64(start)
                 .finish();
-            self.dai
-                .touch_account(self.txn, self.customer, row.account)?;
+            if !self
+                .dai
+                .touch_existing_account(self.txn, self.customer, row.account)?
+            {
+                continue;
+            }
             Dai::put_row(self.txn, &self.dai.account_bindings, &key, &row)?;
             references
                 .entry(row.session.clone())
@@ -916,8 +923,12 @@ impl Env<'_> {
             }
             let device = row.device.expect("device account rows name a device");
             let key = device_account_key(self.customer, device, start, row.account);
-            self.dai
-                .touch_account(self.txn, self.customer, row.account)?;
+            if !self
+                .dai
+                .touch_existing_account(self.txn, self.customer, row.account)?
+            {
+                continue;
+            }
             self.dai
                 .put_radius_account(self.txn, &self.dai.device_accounts, &key, &row)?;
             references.entry(row.session.clone()).or_default().push(key);
