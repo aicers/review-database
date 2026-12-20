@@ -154,8 +154,9 @@ use review_protocol::types::{DaiCursors, DaiObservationBatch};
 use uuid::Uuid;
 
 use crate::{
-    DaiActivityChange, DaiCollectionStatus, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceListRow,
-    DaiIdentifier, DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow,
+    DaiAccountDetail, DaiAccountFilter, DaiAccountKind, DaiAccountListRow, DaiActivityChange,
+    DaiCollectionStatus, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceListRow, DaiIdentifier,
+    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
     DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest,
     DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
     DaiResolveItem, DaiResolveItemError, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSite,
@@ -1243,16 +1244,19 @@ impl Store {
     ///     account), of source Kerberos or NTLM.
     ///   - *Machine account device.* An account's machine account device is
     ///     the device holding a machine account identifier exactly equal to
-    ///     its canonical name, or none; only a machine account of the form
-    ///     `NAME$@REALM` can have one. It is set when the account is created
+    ///     its canonical name, or none. Observation-derived links require a
+    ///     machine account of the form `NAME$@REALM`; operator marks and imports
+    ///     link any existing account with an equal canonical name, regardless
+    ///     of kind or name form. It is set when the account is created
     ///     and when a verified O4 attaches that identifier, and kept by
     ///     [`merge_dai_devices`](Self::merge_dai_devices) and
     ///     [`split_dai_device`](Self::split_dai_device), and set again when
     ///     a `NetBIOS` realm mapping renames or merges the account.
     ///
-    ///   Accounts are changed only when an observation is applied or a
-    ///   `NetBIOS` realm table is replaced, never by a recomputation of
-    ///   bindings, and change no device version or change history.
+    ///   Accounts also change through operator account edits and machine
+    ///   account marks or imports, never by a recomputation of bindings.
+    ///   Account edits change no device version or change history; machine
+    ///   account marks and imports follow the device version rules below.
     /// - **History.** Each substantive device change increments its version
     ///   and writes one change entry. A change of an inferred value is one,
     ///   in the same entry as the observation's other changes of the device,
@@ -1324,7 +1328,14 @@ impl Store {
     /// or memo removes it, a MAC the row does not list leaves the device
     /// (its bindings stay, and the MAC belongs to no device from the import
     /// time until a device next takes it), and a fixed IP it does not list
-    /// is deleted. Its machine accounts and observed names stay. A MAC or
+    /// is deleted. Its observed names stay. A nonempty `machine_account`
+    /// replaces all machine account identifiers with the normalized NAME$@REALM
+    /// value in the same version and import change entry; absent or empty
+    /// leaves them alone. Invalid form, another holder (device id only), or a
+    /// duplicate normalized value in an earlier request row refuses only that row.
+    /// Form validation follows `set_dai_device_machine_account`; an existing
+    /// account with an equal canonical name is linked regardless of kind or
+    /// name form, without creating one. A MAC or
     /// asset id the row adds is last confirmed at the import time. A MAC the
     /// row adds or removes computes the device's [`DaiDeviceClassification`]
     /// again, in the row's transaction and change entry. A row that
@@ -1963,7 +1974,11 @@ impl Store {
     /// - a case-insensitive substring of a PTR name, NBNS computer name or mDNS
     ///   host name valid at `now` for an IP device row, once per row.
     ///
-    /// Machine accounts and user names are not searched. At most
+    /// With `include_accounts`, trimmed text of at least two characters also
+    /// matches canonical account names and forms, ignoring case. Exact matches
+    /// precede substrings ordered by canonical name. Up to 20 accounts follow
+    /// device matches, displacing devices to preserve the total limit.
+    /// With false the device-only behavior is preserved. At most
     /// [`DAI_SEARCH_MAX_MATCHES`] matches are returned, with `truncated` set
     /// if there were more. An empty text, or one of whitespace alone that
     /// no asset id equals, matches nothing.
@@ -1973,8 +1988,14 @@ impl Store {
     /// Returns an error if the database operation fails.
     ///
     /// [`DAI_SEARCH_MAX_MATCHES`]: crate::DAI_SEARCH_MAX_MATCHES
-    pub fn dai_search(&self, customer_id: u32, text: &str, now: i64) -> Result<DaiSearchResult> {
-        self.dai().search(customer_id, text, now)
+    pub fn dai_search(
+        &self,
+        customer_id: u32,
+        text: &str,
+        include_accounts: bool,
+        now: i64,
+    ) -> Result<DaiSearchResult> {
+        self.dai().search(customer_id, text, include_accounts, now)
     }
 
     /// Returns the customer's collection status at `now`, as one database
@@ -2267,5 +2288,120 @@ impl Store {
             value
         }) }).collect();
         Ok(crate::DaiFingerprintExport { pack_version, rows })
+    }
+}
+
+impl Store {
+    /// Returns accounts ordered by id from one snapshot at `now`, with a matching total.
+    /// Filters are combined; name substrings match trimmed NAME only, ignoring case.
+    /// Starting ids follow aliases, and alias ids are ordered by change time then id.
+    /// # Errors
+    /// Returns an error if reading the database fails.
+    pub fn dai_accounts(
+        &self,
+        customer_id: u32,
+        filter: &DaiAccountFilter,
+        page: &DaiPageRequest<Uuid>,
+        now: i64,
+    ) -> Result<DaiPage<DaiAccountListRow>> {
+        self.dai().account_list(customer_id, filter, page, now)
+    }
+    /// Returns account detail from one snapshot, following aliases, or none for an unknown id.
+    /// Includes stored forms and the latest 50 bindings and device sessions, newest first.
+    /// Stored ends keep their flag; an unstored inactivity end at or before `now` is estimated,
+    /// and an inactivity end after `now` is open. Rows are found by scanning the customer's families.
+    /// # Errors
+    /// Returns an error if reading the database fails.
+    pub fn dai_account(
+        &self,
+        customer_id: u32,
+        account: Uuid,
+        now: i64,
+    ) -> Result<Option<DaiAccountDetail>> {
+        self.dai().account_detail(customer_id, account, now)
+    }
+    /// Returns logons for the 30 UTC days ending today from one snapshot, following aliases.
+    /// Returns none for an unknown account. Pages hold at most 100 rows, newest date first,
+    /// then source, target and protocol ascending; the cursor is exclusive.
+    /// # Errors
+    /// Returns an error if the timestamp or database read fails.
+    pub fn dai_account_logons(
+        &self,
+        customer_id: u32,
+        account: Uuid,
+        page: &DaiPageRequest<DaiLogonKey>,
+        now: i64,
+    ) -> Result<Option<DaiPage<DaiLogon>>> {
+        self.dai().account_logons(customer_id, account, page, now)
+    }
+    /// Returns accounts from one snapshot, preserving input order and duplicates and following aliases.
+    /// Unknown ids return none; at most 1,000 ids are accepted.
+    /// # Errors
+    /// Returns `DaiAccountsByIdError::TooManyIds` inside the error above the limit, or a database error.
+    pub fn dai_accounts_by_id(
+        &self,
+        customer_id: u32,
+        ids: &[Uuid],
+        now: i64,
+    ) -> Result<Vec<(Uuid, Option<DaiAccountListRow>)>> {
+        self.dai().accounts_by_id(customer_id, ids, now)
+    }
+    /// Edits kind and privilege atomically, following aliases, without changing any device version.
+    /// Giving a kind sets its source to Operator. Only a change to kind, source or privilege
+    /// increments revision; equal edits write nothing. Privilege-only edits preserve kind source.
+    /// # Errors
+    /// Returns `DaiAccountError` for unknown ids, stale revisions (including stored revision),
+    /// assigning Machine or editing a machine kind. Machine privilege remains editable.
+    /// Database failures also return errors; refusals write nothing.
+    pub fn update_dai_account(
+        &self,
+        customer_id: u32,
+        account: Uuid,
+        expected_revision: u64,
+        kind: Option<DaiAccountKind>,
+        privileged: Option<bool>,
+    ) -> Result<DaiAccountListRow> {
+        self.dai()
+            .update_account(customer_id, account, expected_revision, kind, privileged)
+    }
+    /// Sets the device's only machine account, following device aliases.
+    /// Trims and ASCII-uppercases NAME$@REALM: exactly one @, a nonempty realm,
+    /// and a single NAME component of at least two characters without slash or backslash.
+    /// A changed mark records confirmation time, one operator version and change entry,
+    /// and links an existing account with an equal canonical name regardless of kind or
+    /// name form, without creating one. An identical sole mark
+    /// writes nothing, including confirmation time. No bindings or recomputation change.
+    /// # Errors
+    /// Returns `DaiDeviceError` for unknown device, stale version, invalid form or another
+    /// holder (device id only), or a database error. Refusals write nothing.
+    pub fn set_dai_device_machine_account(
+        &self,
+        customer_id: u32,
+        device: Uuid,
+        expected_version: u64,
+        account: &str,
+    ) -> Result<()> {
+        self.dai().change_machine_account(
+            customer_id,
+            device,
+            expected_version,
+            Some(account),
+            &now_nanos,
+        )
+    }
+    /// Removes all device machine accounts, following aliases, retaining their earlier owner.
+    /// Clears existing matching accounts' machine device. A change writes one operator version
+    /// and change entry; no marks means no write. No bindings or recomputation change.
+    /// # Errors
+    /// Returns `DaiDeviceError` for unknown devices or stale versions, or a database error.
+    /// Refusals write nothing.
+    pub fn remove_dai_device_machine_account(
+        &self,
+        customer_id: u32,
+        device: Uuid,
+        expected_version: u64,
+    ) -> Result<()> {
+        self.dai()
+            .change_machine_account(customer_id, device, expected_version, None, &now_nanos)
     }
 }

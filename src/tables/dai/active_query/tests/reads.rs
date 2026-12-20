@@ -154,7 +154,7 @@ fn validity_shared_by_resolve_ip_rows_and_search() {
                 .map(ptr_name),
             expected
         );
-        let found = f.store.dai_search(CUSTOMER, " a ", time).unwrap();
+        let found = f.store.dai_search(CUSTOMER, " a ", false, time).unwrap();
         assert_eq!(found.matches.iter().any(|m| matches!(&m.target, DaiSearchTarget::IpDevice {ip: target, ..} if *target == ip(address))), expected == Some("A"));
     }
     let history = f.history("10.0.0.5");
@@ -364,7 +364,7 @@ fn search_only_valid_names_of_ip_device_rows_and_applies_cap() {
     f.activity("10.0.0.1", NOW - DAY, NOW);
     f.round(NOW, &[value]);
     for text in ["pTr-", "NBns-", "mDnS-", " SHARED "] {
-        let found = f.store.dai_search(CUSTOMER, text, NOW).unwrap();
+        let found = f.store.dai_search(CUSTOMER, text, false, NOW).unwrap();
         assert_eq!(found.matches.len(), 1);
         assert_eq!(
             found.matches[0].matched,
@@ -372,28 +372,46 @@ fn search_only_valid_names_of_ip_device_rows_and_applies_cap() {
         );
     }
     for text in ["workgroup-only", "service-only", "ssdp-only", "", "  "] {
-        assert_empty(&f.store.dai_search(CUSTOMER, text, NOW).unwrap().matches);
+        assert_empty(
+            &f.store
+                .dai_search(CUSTOMER, text, false, NOW)
+                .unwrap()
+                .matches,
+        );
     }
     assert_empty(
         &f.store
-            .dai_search(CUSTOMER, "shared", NOW + 2 * DAY + 1)
+            .dai_search(CUSTOMER, "shared", false, NOW + 2 * DAY + 1)
             .unwrap()
             .matches,
     );
     f.binding("10.0.0.1", NOW - DAY, NOW + DAY);
-    assert_empty(&f.store.dai_search(CUSTOMER, "shared", NOW).unwrap().matches);
+    assert_empty(
+        &f.store
+            .dai_search(CUSTOMER, "shared", false, NOW)
+            .unwrap()
+            .matches,
+    );
     // Activity too old and future activity are also absent from IP device reads.
     for (address, time) in [("10.0.0.2", NOW - 31 * DAY), ("10.0.0.3", NOW + 1)] {
         f.activity(address, time, time);
         f.round(NOW, &[named(address, "shared")]);
     }
-    assert_empty(&f.store.dai_search(CUSTOMER, "shared", NOW).unwrap().matches);
+    assert_empty(
+        &f.store
+            .dai_search(CUSTOMER, "shared", false, NOW)
+            .unwrap()
+            .matches,
+    );
     for n in 10..111 {
         let address = format!("10.0.0.{n}");
         f.activity(&address, NOW - DAY, NOW);
         f.round(NOW, &[named(&address, "cap-name")]);
     }
-    let found = f.store.dai_search(CUSTOMER, "cap-name", NOW).unwrap();
+    let found = f
+        .store
+        .dai_search(CUSTOMER, "cap-name", false, NOW)
+        .unwrap();
     assert_eq!(found.matches.len(), crate::DAI_SEARCH_MAX_MATCHES);
     assert!(found.truncated);
 }
@@ -816,11 +834,16 @@ fn latest_round_results_do_not_replace_valid_answers_of_other_kinds() {
             .filter_map(|k| k.answer)
             .collect::<Vec<_>>()
     );
-    assert_empty(&f.store.dai_search(CUSTOMER, "nbns", time).unwrap().matches);
+    assert_empty(
+        &f.store
+            .dai_search(CUSTOMER, "nbns", false, time)
+            .unwrap()
+            .matches,
+    );
     for text in ["ptr", "mdns"] {
         assert_eq!(
             f.store
-                .dai_search(CUSTOMER, text, time)
+                .dai_search(CUSTOMER, text, false, time)
                 .unwrap()
                 .matches
                 .len(),
@@ -945,7 +968,7 @@ fn timeouts_do_not_extend_positive_answer_validity() {
         }
         assert_eq!(
             f.store
-                .dai_search(CUSTOMER, "original", time)
+                .dai_search(CUSTOMER, "original", false, time)
                 .unwrap()
                 .matches
                 .len(),
@@ -1012,7 +1035,7 @@ fn active_reads_isolate_customers_sites_and_addresses() {
             .unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(ptr_name(&history[0]), name);
-        let found = f.store.dai_search(customer, name, NOW + 2).unwrap();
+        let found = f.store.dai_search(customer, name, false, NOW + 2).unwrap();
         assert_eq!(found.matches.len(), 1);
         assert_eq!(
             found.matches[0].target,
@@ -1025,7 +1048,7 @@ fn active_reads_isolate_customers_sites_and_addresses() {
     }
     assert_empty(
         &f.store
-            .dai_search(CUSTOMER, "other", NOW + 2)
+            .dai_search(CUSTOMER, "other", false, NOW + 2)
             .unwrap()
             .matches,
     );
@@ -1095,7 +1118,7 @@ fn active_answer_reads_propagate_corrupt_stored_rows() {
             )
             .is_err()
     );
-    assert!(f.store.dai_search(CUSTOMER, "stored", NOW).is_err());
+    assert!(f.store.dai_search(CUSTOMER, "stored", false, NOW).is_err());
     let item = DaiResolveItem {
         sensors: Vec::new(),
         site: Some(f.site.clone()),

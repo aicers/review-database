@@ -149,6 +149,14 @@
 //! range guard, so concurrent range writes recheck all sites after a conflict.
 
 mod account;
+mod account_read;
+pub use account_read::{
+    DAI_ACCOUNT_HISTORY_MAX_ROWS, DAI_ACCOUNT_LOGON_DAYS, DAI_ACCOUNT_LOGON_MAX_ROWS,
+    DAI_ACCOUNT_SEARCH_MIN_CHARS, DAI_ACCOUNTS_BY_ID_MAX_IDS, DAI_SEARCH_MAX_ACCOUNTS,
+    DaiAccountBinding, DaiAccountDetail, DaiAccountDeviceSession, DaiAccountError,
+    DaiAccountFilter, DaiAccountKind, DaiAccountKindSource, DaiAccountListRow,
+    DaiAccountsByIdError, DaiLogon, DaiLogonKey,
+};
 mod active_query;
 mod apply;
 mod binding;

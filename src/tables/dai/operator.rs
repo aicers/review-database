@@ -67,6 +67,8 @@ pub struct DaiImportRow {
     pub fixed_ips: Vec<(String, IpAddr)>,
     /// The memo; `None` or empty for none.
     pub memo: Option<String>,
+    /// A machine account to set; absent or empty leaves existing marks alone.
+    pub machine_account: Option<String>,
 }
 
 /// The result of one row of an import.
@@ -87,6 +89,15 @@ pub enum DaiImportOutcome {
 /// Why a row of an import was refused.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum DaiImportRowError {
+    /// An earlier row used the same normalized machine account.
+    #[error("machine account is used by an earlier row")]
+    DuplicateMachineAccount,
+    /// The machine account does not have the required NAME$@REALM form.
+    #[error("invalid machine account form")]
+    InvalidMachineAccount,
+    /// Another device currently holds the machine account.
+    #[error("machine account is held by device {device}")]
+    MachineAccountHeld { device: Uuid },
     /// The operator asset id is empty.
     #[error("the operator asset id is empty")]
     EmptyAssetId,
@@ -173,6 +184,12 @@ pub enum DaiActivityChange {
 /// caller can `downcast_ref` it. A refused operation writes nothing.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum DaiDeviceError {
+    /// The machine account does not have the required NAME$@REALM form.
+    #[error("invalid machine account form")]
+    InvalidMachineAccount,
+    /// Another device currently holds the machine account.
+    #[error("machine account is held by device {device}")]
+    MachineAccountHeld { device: Uuid },
     /// An import has more than [`DAI_IMPORT_MAX_ROWS`] rows.
     #[error("an import takes at most {DAI_IMPORT_MAX_ROWS} rows, not {count}")]
     TooManyImportRows { count: usize },
@@ -378,6 +395,7 @@ struct CheckedRow<'r> {
     macs: Vec<String>,
     fixed_ips: BTreeSet<(String, IpAddr)>,
     memo: &'r str,
+    machine_account: Option<String>,
 }
 
 /// Checks what of `row` reads nothing, given the asset ids of the earlier
@@ -406,6 +424,13 @@ fn check_row<'r>(
         }
     }
     Ok(CheckedRow {
+        machine_account: row
+            .machine_account
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(normalize_machine_account)
+            .transpose()
+            .map_err(|()| DaiImportRowError::InvalidMachineAccount)?,
         asset_id: &row.asset_id,
         name: row.name.as_deref().filter(|name| !name.is_empty()),
         macs,
@@ -533,9 +558,19 @@ impl Dai<'_> {
             return Err(DaiDeviceError::TooManyImportRows { count: rows.len() }.into());
         }
         let mut earlier: HashSet<&str> = HashSet::new();
+        let mut earlier_accounts = HashSet::new();
         let mut outcomes = Vec::with_capacity(rows.len());
         for row in rows {
-            let checked = check_row(row, &earlier);
+            let mut checked = check_row(row, &earlier);
+            if let Some(value) = row
+                .machine_account
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|s| normalize_machine_account(s).ok())
+                && !earlier_accounts.insert(value)
+            {
+                checked = Err(DaiImportRowError::DuplicateMachineAccount);
+            }
             if !row.asset_id.is_empty() {
                 earlier.insert(&row.asset_id);
             }
@@ -641,6 +676,15 @@ impl Dai<'_> {
                 (device, |device| DaiImportOutcome::Created { device })
             };
 
+        if let Some(value) = &row.machine_account
+            && let Some(holder) = self.machine_account_holder(txn, customer, value)?
+            && holder != device
+        {
+            return Ok(Err(DaiImportRowError::MachineAccountHeld {
+                device: holder,
+            }));
+        }
+
         // The device's fixed IPs, and the row's, none fixed to another one.
         let held_fixed = edits
             .existing(self, txn, customer, device)?
@@ -726,6 +770,9 @@ impl Dai<'_> {
             )?;
         }
         edit.set_fixed_ips(row.fixed_ips.clone());
+        if let Some(value) = &row.machine_account {
+            self.replace_machine_account(txn, customer, device, Some(value), now, &mut edits)?;
+        }
         edits.flush(
             self,
             txn,
@@ -1355,5 +1402,121 @@ impl Dai<'_> {
             }
             Ok(())
         })
+    }
+}
+
+/// Normalizes an operator machine account without including its text in errors.
+fn normalize_machine_account(value: &str) -> Result<String, ()> {
+    let value = value.trim().to_ascii_uppercase();
+    let Some((name, realm)) = value.split_once('@') else {
+        return Err(());
+    };
+    if name.chars().count() < 2
+        || !name.ends_with('$')
+        || name.contains(['/', '\\'])
+        || realm.is_empty()
+        || realm.contains('@')
+    {
+        return Err(());
+    }
+    Ok(value)
+}
+impl Dai<'_> {
+    pub(crate) fn change_machine_account(
+        &self,
+        customer: u32,
+        given: Uuid,
+        expected: u64,
+        value: Option<&str>,
+        clock: &dyn Clock,
+    ) -> Result<()> {
+        self.write_operation(|txn| {
+            let now = clock.now()?;
+            let device = self
+                .resolve_device(txn, customer, given)?
+                .ok_or(DaiDeviceError::UnknownDevice { device: given })?;
+            let mut edits = DeviceEdits::default();
+            let version = edits.existing(self, txn, customer, device)?.row.version;
+            if expected != version {
+                return Err(DaiDeviceError::StaleDeviceVersion { stored: version }.into());
+            }
+            let value = value
+                .map(normalize_machine_account)
+                .transpose()
+                .map_err(|()| DaiDeviceError::InvalidMachineAccount)?;
+            if let Some(value) = &value
+                && let Some(holder) = self.machine_account_holder(txn, customer, value)?
+                && holder != device
+            {
+                return Err(DaiDeviceError::MachineAccountHeld { device: holder }.into());
+            }
+            self.replace_machine_account(txn, customer, device, value.as_deref(), now, &mut edits)?;
+            edits.flush(
+                self,
+                txn,
+                customer,
+                ChangeSource::Operator,
+                now,
+                &Classifier::new(now),
+            )
+        })
+    }
+    fn replace_machine_account(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        device: Uuid,
+        value: Option<&str>,
+        now: i64,
+        edits: &mut DeviceEdits,
+    ) -> Result<()> {
+        let edit = edits.existing(self, txn, customer, device)?;
+        let held: Vec<_> = edit
+            .row
+            .identifiers
+            .iter()
+            .filter(|id| id.kind == IdentifierKind::MachineAccount)
+            .cloned()
+            .collect();
+        if held.len() == usize::from(value.is_some())
+            && held.first().map(|id| id.value.as_str()) == value
+        {
+            return Ok(());
+        }
+        for id in held {
+            edit.remove_identifier(&id);
+            if let Some(mut stored) = self.identifier_in(txn, customer, &id)? {
+                stored.release(now);
+                self.put_identifier(txn, customer, &id, &stored)?;
+            }
+            if let Some(account) = self.account_named(txn, customer, &id.value)? {
+                let key = super::account::account_key(customer, account);
+                if let Some(mut row) =
+                    Self::get_row::<super::account::AccountRow>(txn, &self.accounts, &key)?
+                {
+                    row.machine_device = None;
+                    Self::put_row(txn, &self.accounts, &key, &row)?;
+                }
+            }
+        }
+        if let Some(value) = value {
+            let id = Identifier {
+                kind: IdentifierKind::MachineAccount,
+                value: value.to_string(),
+            };
+            let mut stored = self
+                .identifier_in(txn, customer, &id)?
+                .unwrap_or(IdentifierRow {
+                    device: None,
+                    last_confirmed: now,
+                    earlier_owners: Vec::new(),
+                });
+            stored.device = Some(device);
+            stored.last_confirmed = now;
+            self.put_identifier(txn, customer, &id, &stored)?;
+            edit.add_identifier(&id);
+            self.set_machine_account_device(txn, customer, value, device)?;
+        }
+        Ok(())
     }
 }

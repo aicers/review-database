@@ -683,6 +683,14 @@ fn a_mapping_merges_an_account_into_the_realm_one() {
     assert_eq!((row.first_seen, row.last_seen), (m(2), m(6)));
     assert_eq!(row.revision, survivor_row.revision + 1);
     assert_eq!(row.kind, AccountKind::User);
+    let detail = f
+        .store
+        .dai_account(CUSTOMER, merged, m(30))
+        .unwrap()
+        .unwrap();
+    assert!(detail.alias_followed);
+    assert_eq!(detail.account, survivor);
+    assert_eq!(detail.row.alias_ids, [earlier, merged]);
 
     let server = "ip:10.0.0.250";
     let mut logons = f.logons();
