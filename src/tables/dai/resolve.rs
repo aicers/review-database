@@ -197,6 +197,10 @@ pub struct DaiResolveAnswer {
     pub site_name: Option<String>,
     /// The representative name when `subject` names a device, if it has one.
     pub device_name: Option<String>,
+    /// The current owner of a currently declared shared address, if it exists.
+    pub owner_device: Option<Uuid>,
+    /// The owner's representative name, absent when unnamed or unowned.
+    pub owner_device_name: Option<String>,
     /// The type, OS, vendor and roles, inferred or set by an operator, the device
     /// has now, when `subject` names one.
     pub classification: Option<DaiClassificationSummary>,
@@ -318,12 +322,24 @@ impl Dai<'_> {
         let snapshot = context.snapshot;
         let customer = view.customer;
 
-        let shared = Self::value_in::<super::shared_ip::SharedIpRow>(
+        let shared_row = Self::value_in::<super::shared_ip::SharedIpRow>(
             snapshot,
             &self.shared_ips,
             &address_key(customer, &site, item.ip),
         )?
-        .is_some_and(|entry| entry.declared_at <= context.now);
+        .filter(|entry| entry.declared_at <= context.now);
+        let shared = shared_row.is_some();
+        let owner = match shared_row.and_then(|row| row.owner_device) {
+            Some(id) => {
+                Self::value_in::<DeviceRow>(snapshot, &self.devices, &device_key(customer, id))?
+                    .map(|row| (id, row))
+            }
+            None => None,
+        };
+        let owner_device = owner.as_ref().map(|(id, _)| *id);
+        let owner_device_name = owner
+            .as_ref()
+            .and_then(|(_, row)| row.representative_name().map(str::to_string));
         // The bindings in effect at the time or anywhere in the window.
         let bindings: Vec<(i64, BindingRow)> = self
             .address_bindings(snapshot, customer, &site, item.ip)?
@@ -475,6 +491,8 @@ impl Dai<'_> {
             site,
             site_name,
             device_name,
+            owner_device,
+            owner_device_name,
             classification,
             devices: devices.into_iter().collect(),
             evidence_sources: sources,

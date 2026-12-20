@@ -175,6 +175,7 @@ mod range;
 mod recompute;
 mod resolve;
 mod retention;
+mod shared_candidate;
 mod shared_ip;
 mod software_products;
 mod unknown_fingerprints;
@@ -232,6 +233,9 @@ pub use self::resolve::{
     DAI_EXPLANATION_EVIDENCE_ROWS, DAI_RESOLVE_MAX_ITEMS, DaiCertainty, DaiDecidingBinding,
     DaiEvidenceRef, DaiEvidenceSource, DaiExplanation, DaiGapCause, DaiResolveAnswer,
     DaiResolveError, DaiResolveItem, DaiResolveItemError, DaiResolveWhen, DaiSubjectKind,
+};
+pub use self::shared_candidate::{
+    DaiSharedIpCandidate, DaiSharedIpCandidateError, DaiSharedIpCandidateState,
 };
 pub use self::shared_ip::{DaiSharedIp, DaiSharedIpEntry, DaiSharedIps};
 pub use self::status::{
@@ -507,6 +511,9 @@ pub struct DaiRelaySites {
 /// caller can `downcast_ref` it. A refused write commits nothing.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum DaiConfigError {
+    /// The owner names no current device of the customer.
+    #[error("shared IP owner names no device of the customer")]
+    UnknownSharedIpOwner { device: uuid::Uuid },
     /// A shared IP names an unknown site.
     #[error("shared IP site {site:?} is unknown")]
     UnknownSharedIpSite { site: String },
@@ -1065,6 +1072,8 @@ pub(crate) struct Dai<'d> {
     packs: Option<&'d Classification>,
     settings: Map<'d>,
     sites: Map<'d>,
+    ip_os_families: Map<'d>,
+    shared_ip_candidates: Map<'d>,
     shared_ips: Map<'d>,
     shared_ip_history: Map<'d>,
     relay_sites: Map<'d>,
@@ -1139,6 +1148,8 @@ impl<'d> Dai<'d> {
             packs: None,
             settings: Map::open(db, super::DAI_CUSTOMER_SETTINGS)?,
             sites: Map::open(db, super::DAI_SITES)?,
+            ip_os_families: Map::open(db, super::DAI_IP_OS_FAMILIES)?,
+            shared_ip_candidates: Map::open(db, super::DAI_SHARED_IP_CANDIDATES)?,
             shared_ips: Map::open(db, super::DAI_SHARED_IPS)?,
             shared_ip_history: Map::open(db, super::DAI_SHARED_IP_HISTORY)?,
             relay_sites: Map::open(db, super::DAI_RELAY_SITES)?,
@@ -1351,6 +1362,9 @@ impl<'d> Dai<'d> {
     /// save that checks the site condition, calls this before it reads any
     /// site, sensor site, relay entry or policy its checks use, so two of
     /// them for one customer conflict whichever commits first.
+    /// Device merges also take this guard before scanning shared declarations,
+    /// so a concurrent replacement cannot add an absorbed owner's address
+    /// without forcing the merge to retry.
     pub(crate) fn lock_customer(&self, txn: &Txn<'_>, customer_id: u32) -> Result<()> {
         let key = customer_key(customer_id);
         let revision: u64 = txn
@@ -2202,6 +2216,8 @@ impl<'d> Dai<'d> {
             for map in [
                 &self.sites,
                 &self.relay_sites,
+                &self.ip_os_families,
+                &self.shared_ip_candidates,
                 &self.shared_ips,
                 &self.shared_ip_history,
             ] {

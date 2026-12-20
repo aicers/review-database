@@ -237,6 +237,7 @@ impl Dai<'_> {
                 value.origin = crate::classification::DaiInferenceOrigin::FingerprintOperator;
             }
         }
+        set_shared_ip_owner(&mut result, self.owns_shared_ip(reader, customer, device)?);
         Ok(result)
     }
 
@@ -285,5 +286,23 @@ impl Dai<'_> {
         device: Uuid,
     ) -> Result<DaiClassificationSummary> {
         Ok(self.classification_in(reader, customer, device)?.into())
+    }
+}
+
+/// Updates only the operator-owned shared-IP role, preserving all pack results.
+pub(super) fn set_shared_ip_owner(result: &mut DaiDeviceClassification, owns: bool) {
+    use crate::classification::{DaiDeviceRole, DaiInferenceOrigin, DaiInferredRole};
+
+    result
+        .roles
+        .retain(|entry| entry.role != DaiDeviceRole::SharedIpOwner);
+    if owns {
+        result.roles.push(DaiInferredRole {
+            role: DaiDeviceRole::SharedIpOwner,
+            grade: None,
+            origin: DaiInferenceOrigin::DeviceOperator,
+            evidence: Vec::new(),
+        });
+        result.roles.sort_unstable_by_key(|entry| entry.role);
     }
 }

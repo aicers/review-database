@@ -108,7 +108,8 @@ pub use self::dai::{
     DaiRangeCandidate, DaiRangeError, DaiRecomputeState, DaiRelaySite, DaiRelaySites,
     DaiResolveAnswer, DaiResolveError, DaiResolveItem, DaiResolveItemError, DaiResolveWhen,
     DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiSensorCollection,
-    DaiServerDailyCount, DaiService, DaiSettings, DaiSettingsUpdate, DaiSharedIp, DaiSharedIpEntry,
+    DaiServerDailyCount, DaiService, DaiSettings, DaiSettingsUpdate, DaiSharedIp,
+    DaiSharedIpCandidate, DaiSharedIpCandidateError, DaiSharedIpCandidateState, DaiSharedIpEntry,
     DaiSharedIps, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware, DaiSoftwareProduct,
     DaiSoftwareProductVersion, DaiStoreOutcome, DaiSubjectKind, DaiTimeRange,
     DaiUnknownFingerprint, DaiVerdict, dai_network_digest,
@@ -240,6 +241,10 @@ pub(super) const CUSTOMER_NETWORKS: &str = "customer networks";
 // each; see `dai`.
 /// The DAI settings of each customer.
 pub(super) const DAI_CUSTOMER_SETTINGS: &str = "dai customer settings";
+/// The OS families observed per address and UTC day.
+pub(super) const DAI_IP_OS_FAMILIES: &str = "dai ip os families";
+/// The operator-reviewed shared-address candidates.
+pub(super) const DAI_SHARED_IP_CANDIDATES: &str = "dai shared ip candidates";
 /// The operator-declared shared addresses of each customer.
 pub(super) const DAI_SHARED_IPS: &str = "dai shared ips";
 /// The shared declaration intervals retained for binding replay.
@@ -525,7 +530,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 160] = [
+pub(crate) const MAP_NAMES: [&str; 162] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -602,6 +607,8 @@ pub(crate) const MAP_NAMES: [&str; 160] = [
     DAI_CUSTOMER_SETTINGS,
     DAI_RELAY_SITES,
     DAI_SHARED_IPS,
+    DAI_IP_OS_FAMILIES,
+    DAI_SHARED_IP_CANDIDATES,
     DAI_SHARED_IP_HISTORY,
     DAI_SENSOR_SITES,
     DAI_SENSOR_STATE,

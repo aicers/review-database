@@ -1810,6 +1810,7 @@ fn declared_radius_address_keeps_accounts_without_device_bindings_on_replay() {
             CUSTOMER,
             0,
             &[DaiSharedIpEntry {
+                owner_device: None,
                 site,
                 ip: ip(Y),
                 memo: String::new(),
@@ -1836,6 +1837,7 @@ fn shared_declaration_remains_non_estimated_after_radius_stop() {
             CUSTOMER,
             0,
             &[DaiSharedIpEntry {
+                owner_device: None,
                 site,
                 ip: ip(Y),
                 memo: String::new(),
@@ -1899,6 +1901,7 @@ fn shared_radius_sessions_do_not_displace_accounts_and_resume_after_undeclaratio
             CUSTOMER,
             0,
             &[DaiSharedIpEntry {
+                owner_device: None,
                 site,
                 ip: ip(Y),
                 memo: String::new(),

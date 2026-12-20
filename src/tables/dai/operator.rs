@@ -355,11 +355,20 @@ thread_local! {
     /// whether it refuses or not.
     static BEFORE_OPERATION_COMMIT: std::cell::RefCell<Option<super::TestHook>> =
         const { std::cell::RefCell::new(None) };
+    /// A hook run after a merge scans shared addresses, before it rechecks rows.
+    static MERGE_SHARED_IPS_SCANNED: std::cell::RefCell<Option<super::TestHook>> =
+        const { std::cell::RefCell::new(None) };
     /// A hook the tests run once, in the thread that set it, in the next
     /// import row in that thread, right after it reads the identifier row of
     /// its operator asset id and before it reads those of its MACs.
     static IMPORT_ASSET_READ: std::cell::RefCell<Option<super::TestHook>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the hook run after the next merge scans shared addresses in this thread.
+#[cfg(test)]
+pub(super) fn set_merge_shared_ips_scanned_hook(hook: super::TestHook) {
+    MERGE_SHARED_IPS_SCANNED.with(|cell| *cell.borrow_mut() = Some(hook));
 }
 
 /// Sets the hook the next import row in this thread runs between its reads
@@ -865,6 +874,11 @@ impl Dai<'_> {
             return Err(DaiDeviceError::AssetIdConflict { devices: assets }.into());
         }
 
+        // Serialize the shared-address scan with replacements, including additions
+        // that leave an existing owner's role and device row unchanged. Refusal
+        // checks above must stay read-only for write_operation's validation.
+        self.lock_customer(txn, customer)?;
+
         // The device rows.
         let edit = edits.existing(self, txn, customer, survivor)?;
         let mut classification = edit.row.operator_classification.clone();
@@ -1026,6 +1040,37 @@ impl Dai<'_> {
                 Self::put_row(txn, &self.fixed_ips, &key, &survivor)?;
             }
         }
+        let shared_ips = Self::scan(&self.shared_ips, txn, &customer_key(customer))?;
+        #[cfg(test)]
+        if let Some(hook) = MERGE_SHARED_IPS_SCANNED.with(|cell| cell.borrow_mut().take()) {
+            hook(self.db);
+        }
+        for (key, value) in shared_ips {
+            if super::shared_ip::is_owner_key(&key) {
+                continue;
+            }
+            let row: super::shared_ip::SharedIpRow = super::super::deserialize(&value)?;
+            if row
+                .owner_device
+                .is_some_and(|id| absorbed_set.contains(&id))
+                && let Some(mut row) =
+                    Self::get_row::<super::shared_ip::SharedIpRow>(txn, &self.shared_ips, &key)?
+                && row
+                    .owner_device
+                    .is_some_and(|id| absorbed_set.contains(&id))
+            {
+                row.owner_device = Some(survivor);
+                Self::put_row(txn, &self.shared_ips, &key, &row)?;
+                edits
+                    .existing(self, txn, customer, survivor)?
+                    .mark_inputs_changed();
+            }
+        }
+        self.rebuild_shared_owners(
+            txn,
+            customer,
+            &absorbed_set.iter().copied().chain([survivor]).collect(),
+        )?;
         for (key, value) in Self::scan(&self.aliases, txn, &prefix)? {
             if !absorbed_set.contains(&super::super::deserialize::<AliasRow>(&value)?.current) {
                 continue;

@@ -5,6 +5,7 @@ mod fingerprint_tests;
 mod override_tests;
 mod product_tests;
 mod recompute_tests;
+mod shared_ip_tests;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

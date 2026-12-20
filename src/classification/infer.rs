@@ -439,6 +439,15 @@ impl<'m> DeviceInputs<'m> {
         }
     }
 
+    /// Returns all OS families from medium or high rule candidates.
+    pub(crate) fn os_families(&self) -> BTreeSet<DaiOsFamily> {
+        self.matches
+            .iter()
+            .filter(|m| m.grade >= DaiConfidence::Medium)
+            .filter_map(|m| m.os_family)
+            .collect()
+    }
+
     /// Adds a service that has not been removed, without an age window.
     pub(crate) fn add_service(&mut self, port: u16, proto: u8) {
         self.services.insert((port, proto));

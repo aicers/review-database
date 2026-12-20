@@ -2573,6 +2573,7 @@ fn shared_ip_replacements_validate_atomically_and_keep_declaration_times() {
     let site = f.store.ensure_default_site(CUSTOMER).unwrap();
     let before = f.store.dai_settings(CUSTOMER).unwrap();
     let entry = DaiSharedIpEntry {
+        owner_device: None,
         site: site.clone(),
         ip: ip("10.0.0.9"),
         memo: "private memo".into(),
@@ -2582,6 +2583,7 @@ fn shared_ip_replacements_validate_atomically_and_keep_declaration_times() {
         (
             0,
             vec![DaiSharedIpEntry {
+                owner_device: None,
                 site: "missing".into(),
                 ..entry.clone()
             }],
@@ -2589,6 +2591,7 @@ fn shared_ip_replacements_validate_atomically_and_keep_declaration_times() {
         (
             0,
             vec![DaiSharedIpEntry {
+                owner_device: None,
                 ip: ip("0.0.0.0"),
                 ..entry.clone()
             }],
@@ -2596,6 +2599,7 @@ fn shared_ip_replacements_validate_atomically_and_keep_declaration_times() {
         (
             0,
             vec![DaiSharedIpEntry {
+                owner_device: None,
                 ip: ip("::"),
                 ..entry.clone()
             }],
@@ -2622,6 +2626,7 @@ fn shared_ip_replacements_validate_atomically_and_keep_declaration_times() {
     after.shared_ip_revision = before.shared_ip_revision;
     assert_eq!(after, before);
     let updated = DaiSharedIpEntry {
+        owner_device: None,
         memo: "updated".into(),
         ..entry
     };
@@ -2643,6 +2648,7 @@ fn shared_ips_and_history_survive_online_restore_and_customer_deletion() {
             CUSTOMER,
             0,
             &[DaiSharedIpEntry {
+                owner_device: None,
                 site,
                 ip: ip("10.0.0.9"),
                 memo: "gateway".into(),
@@ -2697,6 +2703,7 @@ fn shared_ip_suppresses_dhcp_arp_kerberos_and_dhcpv6_bindings() {
     let entries: Vec<_> = ["10.0.0.9", "fd00::9"]
         .into_iter()
         .map(|addr| DaiSharedIpEntry {
+            owner_device: None,
             site: site.clone(),
             ip: ip(addr),
             memo: String::new(),
@@ -2725,6 +2732,7 @@ fn shared_ip_repeated_arp_touches_its_mac_owner_without_binding() {
             CUSTOMER,
             0,
             &[DaiSharedIpEntry {
+                owner_device: None,
                 site,
                 ip: ip("10.0.0.9"),
                 memo: String::new(),
@@ -2756,6 +2764,7 @@ fn shared_ip_repeated_arp_across_declaration_matches_full_replay() {
             CUSTOMER,
             0,
             &[DaiSharedIpEntry {
+                owner_device: None,
                 site: site.clone(),
                 ip: addr,
                 memo: String::new(),
@@ -2809,6 +2818,7 @@ fn shared_ip_verified_o4_confirms_owned_identifier_and_touches_without_binding()
             CUSTOMER,
             0,
             &[DaiSharedIpEntry {
+                owner_device: None,
                 site,
                 ip: ip("10.0.0.9"),
                 memo: String::new(),
@@ -2864,6 +2874,7 @@ fn shared_ips_sort_across_sites_and_leave_sensor_epochs_unchanged() {
             ["::1", "10.0.0.10", "10.0.0.2"]
                 .into_iter()
                 .map(|addr| DaiSharedIpEntry {
+                    owner_device: None,
                     site: site.clone(),
                     ip: ip(addr),
                     memo: addr.into(),
@@ -2912,6 +2923,7 @@ fn pre_declaration_renewal_cannot_extend_an_inactive_binding_past_declaration() 
                 CUSTOMER,
                 0,
                 &[DaiSharedIpEntry {
+                    owner_device: None,
                     site,
                     ip: ip("10.0.0.9"),
                     memo: String::new(),
@@ -2952,6 +2964,7 @@ fn declaration_replays_earlier_leases_and_removes_already_applied_future_binding
             CUSTOMER,
             0,
             &[DaiSharedIpEntry {
+                owner_device: None,
                 site,
                 ip: ip("10.0.0.9"),
                 memo: String::new(),
@@ -2980,6 +2993,7 @@ fn undeclaration_restores_already_applied_future_evidence_before_recomputation()
                     CUSTOMER,
                     0,
                     &[DaiSharedIpEntry {
+                        owner_device: None,
                         site: site.clone(),
                         ip: ip("10.0.0.9"),
                         memo: String::new(),
@@ -3079,6 +3093,7 @@ fn shared_declaration_boundaries_match_live_late_and_full_replay() {
                     CUSTOMER,
                     0,
                     &[DaiSharedIpEntry {
+                        owner_device: None,
                         site: site.clone(),
                         ip: ip(addr),
                         memo: String::new(),
