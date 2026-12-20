@@ -28,7 +28,10 @@
 //! renaming and merging of accounts it causes and the account aliases a
 //! merge leaves are in `netbios`.
 
-use std::{collections::HashSet, net::IpAddr};
+use std::{
+    collections::{BTreeSet, HashSet},
+    net::IpAddr,
+};
 
 use anyhow::Result;
 use review_protocol::types::{DaiAccountSource, DaiObservationBody};
@@ -731,13 +734,16 @@ impl Dai<'_> {
     /// account evidence row or alias refers to, with its name index entries.
     ///
     /// An account evidence row is written with the account, which is last
-    /// seen no earlier than the row's time, so one written after the scan
-    /// below refers to an account this keeps or is itself expired; an alias
-    /// is written by a merge that writes the account it points at. A logon
-    /// may be of a date later than its account's last seen time, so each
-    /// account's logons are read again in the transaction that deletes it,
-    /// after the account row read for update, which every logon added
-    /// rewrites.
+    /// seen no earlier than the row's time, and a merge moving one to its
+    /// survivor widens the survivor to that time, so one written after the
+    /// scan below refers to an account this keeps or is itself expired. A
+    /// logon may be of a date later than its account's last seen time, and
+    /// a merge writes an alias to a survivor it may leave last seen before
+    /// `long_ago`, so in the transaction that deletes them the accounts of a
+    /// chunk are read for update first, and every logon added and every
+    /// merge into one of them rewrites its row; their logons and the aliases
+    /// of their customers are read after that, so a write committed before
+    /// those reads is seen by them and one committed after conflicts.
     fn expire_accounts(&self, long_ago: i64) -> Result<()> {
         let old = |value: &[u8]| -> Result<bool> {
             Ok(super::super::deserialize::<AccountRow>(value)?.last_seen < long_ago)
@@ -746,20 +752,40 @@ impl Dai<'_> {
         if rows.is_empty() {
             return Ok(());
         }
-        let mut referenced: HashSet<(u32, Uuid)> = self.alias_targets()?.into_iter().collect();
+        let mut referenced: HashSet<(u32, Uuid)> = HashSet::new();
         for key in self.scan_keys(&self.account_evidence, &[])? {
             let (customer, _, _, _, account) = decode_account_evidence_key(&key)?;
             referenced.insert((customer, account));
         }
+        #[cfg(test)]
+        run_accounts_scanned_hook(self.db);
         for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
+                let mut expired = Vec::new();
                 for (key, _) in chunk {
                     let (customer, account) = decode_account_key(key)?;
                     let Some(row) = Self::get_row::<AccountRow>(txn, &self.accounts, key)? else {
                         continue;
                     };
-                    if row.last_seen >= long_ago
-                        || referenced.contains(&(customer, account))
+                    if row.last_seen >= long_ago || referenced.contains(&(customer, account)) {
+                        continue;
+                    }
+                    expired.push((customer, account, row));
+                }
+                let mut aliased = HashSet::new();
+                for customer in expired
+                    .iter()
+                    .map(|(customer, _, _)| *customer)
+                    .collect::<BTreeSet<_>>()
+                {
+                    aliased.extend(
+                        self.alias_targets_in(txn, customer)?
+                            .into_iter()
+                            .map(|account| (customer, account)),
+                    );
+                }
+                for (customer, account, row) in expired {
+                    if aliased.contains(&(customer, account))
                         || self.has_logons(txn, customer, account)?
                     {
                         continue;
@@ -832,6 +858,31 @@ impl Dai<'_> {
             self.delete_prefix(map, &prefix)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A hook the tests run once, in the thread that set it, in the next
+    /// account expiry in that thread, right after its scan of the accounts
+    /// and their account evidence and before the transactions that delete
+    /// accounts.
+    static ACCOUNTS_SCANNED: std::cell::RefCell<Option<super::TestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the hook the next account expiry in this thread runs after its
+/// scans.
+#[cfg(test)]
+pub(super) fn set_accounts_scanned_hook(hook: super::TestHook) {
+    ACCOUNTS_SCANNED.with(|cell| *cell.borrow_mut() = Some(hook));
+}
+
+/// Runs, and clears, the accounts-scanned hook set in this thread, if any.
+#[cfg(test)]
+fn run_accounts_scanned_hook(db: &rocksdb::OptimisticTransactionDB) {
+    if let Some(hook) = ACCOUNTS_SCANNED.with(|cell| cell.borrow_mut().take()) {
+        hook(db);
     }
 }
 

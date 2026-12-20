@@ -2,6 +2,7 @@
 //! and merges of accounts a mapping makes, account aliases, and their
 //! retention, deletion and restore.
 
+use super::super::super::account::set_accounts_scanned_hook;
 use super::super::super::netbios::{
     AccountAliasRow, PendingKind, PendingLogon, decode_pending_key, set_netbios_replaced_hook,
 };
@@ -393,6 +394,46 @@ fn a_learned_realm_counts_at_most_64_users() {
     assert_eq!(
         f.learned(),
         [("CORP".to_string(), LOCAL.to_string(), 64, true)]
+    );
+}
+
+#[test]
+fn a_logon_past_the_pending_limit_pairs_but_is_not_recorded() {
+    let f = bound();
+    // A Kerberos logon of the 65th user, recorded before the NTLM slot fills.
+    f.observed(A, &krb_local("u64"), m(5), m(5));
+    // 64 NTLM logons fill their slot's row; the 65th and the 66th are past
+    // the limit, applied one at a time so the order is fixed.
+    for n in 0..66_i64 {
+        f.observed(A, &ntlm_corp(&format!("u{n}")), t(n), t(n));
+    }
+    let ntlm: Vec<Pended> = f
+        .pending_logons()
+        .into_iter()
+        .filter(|(_, kind, _)| *kind == PendingKind::Ntlm)
+        .collect();
+    let users: Vec<String> = (0..64).map(|n| format!("U{n}")).collect();
+    assert_eq!(ntlm.len(), 1);
+    assert_eq!(
+        ntlm[0].2.iter().map(|(_, user)| user).collect::<Vec<_>>(),
+        users.iter().collect::<Vec<_>>()
+    );
+    // The 65th paired with the Kerberos logon recorded before it.
+    assert_eq!(
+        f.learned(),
+        [("CORP".to_string(), LOCAL.to_string(), 1, false)]
+    );
+    // A later Kerberos logon of the 66th finds no NTLM logon to pair with;
+    // one of a recorded user does.
+    f.observed(A, &krb_local("u65"), m(6), m(6));
+    assert_eq!(
+        f.learned(),
+        [("CORP".to_string(), LOCAL.to_string(), 1, false)]
+    );
+    f.observed(A, &krb_local("u0"), m(6), m(6));
+    assert_eq!(
+        f.learned(),
+        [("CORP".to_string(), LOCAL.to_string(), 2, true)]
     );
 }
 
@@ -1005,6 +1046,43 @@ fn a_recent_alias_keeps_its_account_until_both_expire() {
     assert_eq!(f.accounts(), BTreeMap::new());
     assert_eq!(f.names(), []);
     assert_eq!(f.bare_names(), []);
+}
+
+#[test]
+fn a_merge_after_the_account_scan_keeps_its_survivor() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.observed(A, &o5("10.0.0.9", "CORP", "alice", true, KDC), NOON, NOON);
+    f.observed(
+        A,
+        &krb_in("10.0.0.9", "corp.local", "alice", true),
+        NOON,
+        NOON,
+    );
+    let (old, _) = f.account("CORP\\ALICE");
+    let (survivor, _) = f.account("ALICE@CORP.LOCAL");
+    let now = NOON + 182 * DAY;
+    // Both accounts are old and unreferenced when retention scans them; the
+    // merge commits before the transaction that would delete them.
+    set_accounts_scanned_hook(Box::new(move |db| {
+        open_dai(db)
+            .replace_netbios_realms(CUSTOMER, 0, &[mapping("CORP", LOCAL)], now)
+            .unwrap();
+    }));
+    f.retention(now);
+    assert_eq!(f.account("ALICE@CORP.LOCAL").0, survivor);
+    assert_eq!(f.accounts().len(), 1);
+    let aliases = f.account_aliases();
+    assert_eq!(aliases.len(), 1);
+    assert_eq!(aliases[0].0, old);
+    assert_eq!(aliases[0].1.current, survivor);
+    assert_eq!(f.names(), [("ALICE@CORP.LOCAL".to_string(), survivor)]);
+    // The alias, changed at `now`, keeps it until both expire.
+    f.retention(now + 180 * DAY);
+    assert_eq!(f.accounts().len(), 1);
+    f.retention(now + 180 * DAY + 1);
+    assert_eq!(f.accounts(), BTreeMap::new());
+    assert_eq!(f.account_aliases(), []);
 }
 
 #[test]

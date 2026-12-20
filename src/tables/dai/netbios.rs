@@ -841,14 +841,13 @@ impl Dai<'_> {
         Ok(())
     }
 
-    /// Returns the (customer, account) every alias points at, read outside
-    /// any transaction.
-    pub(super) fn alias_targets(&self) -> Result<BTreeSet<(u32, Uuid)>> {
+    /// Returns the account every alias of `customer` points at, as `txn`
+    /// sees them.
+    pub(super) fn alias_targets_in(&self, txn: &Txn<'_>, customer: u32) -> Result<BTreeSet<Uuid>> {
         let mut targets = BTreeSet::new();
-        for (key, value) in self.scan_rows(&self.account_aliases, &[], |_, _| Ok(true))? {
-            let (customer, _) = decode_account_key(&key)?;
+        for (_, value) in Self::scan(&self.account_aliases, txn, &customer_key(customer))? {
             let alias: AccountAliasRow = super::super::deserialize(&value)?;
-            targets.insert((customer, alias.current));
+            targets.insert(alias.current);
         }
         Ok(targets)
     }
