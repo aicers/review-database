@@ -5,6 +5,13 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.96.0](https://github.com/aicers/review-database/compare/0.95.1...0.96.0) - 2026-12-22
+
+### Added
+
+- [**breaking**] read classification pack format 2 with OS version matching and end-of-support dates ([#1351](https://github.com/aicers/review-database/pull/1351))
+- add a per-customer feed of DAI device changes ([#1349](https://github.com/aicers/review-database/pull/1349))
+
 ## [0.95.1](https://github.com/aicers/review-database/compare/0.95.0...0.95.1) - 2026-12-22
 
 ### Added
