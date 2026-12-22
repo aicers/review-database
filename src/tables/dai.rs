@@ -75,7 +75,8 @@
 //! - `dai fixed ips`: the device an operator fixed at a (customer, site,
 //!   IP);
 //! - `dai conflicts`: the devices that claimed a strong identifier another
-//!   device holds;
+//!   device holds, with the state operators gave the conflict (see
+//!   `conflict`);
 //! - `dai services`, `dai software strings` and `dai device changes`: the
 //!   services, software strings and change history of each device;
 //! - `dai dhcp fingerprints`: observed bodies keyed by customer, MAC and hash;
@@ -169,6 +170,7 @@ mod apply;
 mod binding;
 mod change_feed;
 mod classify;
+mod conflict;
 mod cursor;
 mod device;
 mod device_read;
@@ -219,14 +221,15 @@ pub use self::change_feed::{
     DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage,
     DaiFeedRequest,
 };
+pub use self::conflict::{DaiConflict, DaiConflictKey, DaiConflictState};
 pub(crate) use self::cursor::{is_marked_restored, mark_restored};
 pub use self::device_read::{
     DAI_DEVICES_BY_ID_MAX_IDS, DAI_SEARCH_MAX_MATCHES, DaiActivity, DaiAliasReason, DaiBindingSpan,
     DaiChangeKind, DaiChangeOp, DaiChangeSource, DaiCurrentIp, DaiDeviceAlias, DaiDeviceBinding,
-    DaiDeviceChange, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceIdentifier, DaiDeviceListRow,
-    DaiDeviceName, DaiDevicesByIdError, DaiFieldChange, DaiIpDeviceFilter, DaiIpDeviceRow,
-    DaiNameSource, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiSearchMatch,
-    DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware,
+    DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceIdentifier,
+    DaiDeviceListRow, DaiDeviceName, DaiDevicesByIdError, DaiFieldChange, DaiIpDeviceFilter,
+    DaiIpDeviceRow, DaiNameSource, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest,
+    DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware,
     DaiSoftwareProduct, DaiSoftwareProductVersion, DaiTimeRange,
 };
 pub use self::hash::{DaiNetworks, dai_network_digest};

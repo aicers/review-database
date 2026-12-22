@@ -213,9 +213,8 @@ fn an_apply_and_a_rollback_bring_every_device_to_their_version() {
             (observed, Some(v("20261219.1")), v("20261218.1")),
         ]
     );
-    let detail = s.dai_device(CUSTOMER, observed, NOW).unwrap().unwrap();
     assert_eq!(
-        detail.changes.last().unwrap().source,
+        f.history(observed)[0].source,
         DaiChangeSource::RuleRecompute {
             from: Some(v("20261219.1")),
             to: v("20261218.1"),

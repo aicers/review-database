@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::{
     Dai, DaiActiveAnswer, Snapshot,
+    conflict::ConflictRow,
     device::{
         BindingRow, DeviceRow, address_key, decode_evidence_key, device_key, evidence_key_prefix,
     },
@@ -179,7 +180,8 @@ pub struct DaiExplanation {
 /// The trust level of a device resolve answer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DaiCertainty {
-    /// Continuous, unexpired lease or open RADIUS evidence without conflicts.
+    /// Continuous, unexpired lease or open RADIUS evidence without conflicts,
+    /// dismissed ones aside.
     High,
     /// All other device answers, including device evidence gaps.
     Low,
@@ -538,12 +540,12 @@ impl Dai<'_> {
             )?
         {
             for id in &row.identifiers {
-                if Self::value_in::<super::device::ConflictRow>(
+                if Self::value_in::<ConflictRow>(
                     snapshot,
                     &self.conflicts,
                     &super::device::identifier_key(customer, id),
                 )?
-                .is_some()
+                .is_some_and(|conflict| conflict.lowers_certainty())
                 {
                     disputed = true;
                     break;
