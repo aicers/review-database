@@ -148,7 +148,8 @@ impl Dai<'_> {
             Ok(super::super::deserialize::<OrderKey>(value)?.time < long_ago)
         })?;
         self.expire_earlier_owners(long_ago)?;
-        self.expire_names(now, long_ago)
+        self.expire_names(now, long_ago)?;
+        self.expire_change_feed(now)
     }
 
     /// Changes, in transactions of at most [`ROWS_PER_TRANSACTION`] rows,
@@ -521,6 +522,8 @@ impl Dai<'_> {
             &self.attributes,
             &self.classifications,
             &self.changes,
+            &self.change_feed,
+            &self.change_feed_heads,
             &self.arp_macs,
             &self.arp_ips,
             &self.arp_creations,

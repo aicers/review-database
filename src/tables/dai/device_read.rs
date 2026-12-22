@@ -634,7 +634,20 @@ pub struct DaiSearchResult {
 }
 
 /// A binding of a device as the reads hold it: (site, IP, start, row).
-type DeviceBinding = (String, IpAddr, i64, BindingRow);
+pub(super) type DeviceBinding = (String, IpAddr, i64, BindingRow);
+
+/// Returns the bindings of `bindings` in effect at `now`, in their order.
+pub(super) fn current_ips(bindings: &[DeviceBinding], now: i64) -> Vec<DaiCurrentIp> {
+    bindings
+        .iter()
+        .filter(|(_, _, start, row)| in_effect_at(*start, row, now))
+        .map(|(site, ip, start, _)| DaiCurrentIp {
+            site: site.clone(),
+            ip: *ip,
+            start: *start,
+        })
+        .collect()
+}
 
 /// Returns whether a location (site, IP) matches the site and network
 /// filters.
@@ -882,15 +895,7 @@ impl Dai<'_> {
         now: i64,
     ) -> Result<DaiDeviceListRow> {
         let bindings = self.device_bindings_in(snapshot, customer, device)?;
-        let current_ips: Vec<DaiCurrentIp> = bindings
-            .iter()
-            .filter(|(_, _, start, row)| in_effect_at(*start, row, now))
-            .map(|(site, ip, start, _)| DaiCurrentIp {
-                site: site.clone(),
-                ip: *ip,
-                start: *start,
-            })
-            .collect();
+        let current_ips = current_ips(&bindings, now);
         let latest_binding = if current_ips.is_empty() {
             bindings
                 .iter()

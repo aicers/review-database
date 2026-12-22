@@ -84,35 +84,37 @@ pub(crate) use self::dai::{
 pub use self::dai::{
     DAI_ACCOUNT_HISTORY_MAX_ROWS, DAI_ACCOUNT_LOGON_DAYS, DAI_ACCOUNT_LOGON_MAX_ROWS,
     DAI_ACCOUNT_SEARCH_MIN_CHARS, DAI_ACCOUNTS_BY_ID_MAX_IDS, DAI_APPLY_DEFAULT_MAX_COUNT,
-    DAI_DEVICES_BY_ID_MAX_IDS, DAI_EXPLANATION_EVIDENCE_ROWS, DAI_IMPORT_MAX_ROWS,
-    DAI_RESOLVE_MAX_ITEMS, DAI_SEARCH_MAX_ACCOUNTS, DAI_SEARCH_MAX_MATCHES,
-    DAI_STATE_CHANGE_MAX_DEVICES, DaiAccountBinding, DaiAccountDetail, DaiAccountDeviceSession,
-    DaiAccountError, DaiAccountEvidenceSource, DaiAccountFilter, DaiAccountKind,
-    DaiAccountKindSource, DaiAccountListRow, DaiAccountsByIdError, DaiActiveAnswer,
-    DaiActiveQueryEnabledSite, DaiActiveQueryError, DaiActiveQueryKind, DaiActiveQueryKindCounts,
-    DaiActiveQueryMdns, DaiActiveQueryNbns, DaiActiveQueryResult, DaiActiveQueryRound,
-    DaiActiveQuerySettings, DaiActiveQuerySite, DaiActiveQuerySiteState, DaiActiveQuerySsdp,
-    DaiActiveQueryStatus, DaiActiveQueryValue, DaiActivity, DaiActivityChange, DaiAliasReason,
-    DaiBatchError, DaiBindingSpan, DaiCatchupGap, DaiCertainty, DaiChangeKind, DaiChangeOp,
-    DaiChangeSource, DaiCollectionStatus, DaiComparedValue, DaiConfigError, DaiCurrentIp,
-    DaiCursorLag, DaiDailyCount, DaiDecidingBinding, DaiDeviceAlias, DaiDeviceBinding,
-    DaiDeviceChange, DaiDeviceDetail, DaiDeviceError, DaiDeviceFilter, DaiDeviceIdentifier,
+    DAI_CHANGE_FEED_MAX_EXAMINED, DAI_CHANGE_FEED_MAX_LIMIT, DAI_DEVICES_BY_ID_MAX_IDS,
+    DAI_EXPLANATION_EVIDENCE_ROWS, DAI_IMPORT_MAX_ROWS, DAI_RESOLVE_MAX_ITEMS,
+    DAI_SEARCH_MAX_ACCOUNTS, DAI_SEARCH_MAX_MATCHES, DAI_STATE_CHANGE_MAX_DEVICES,
+    DaiAccountBinding, DaiAccountDetail, DaiAccountDeviceSession, DaiAccountError,
+    DaiAccountEvidenceSource, DaiAccountFilter, DaiAccountKind, DaiAccountKindSource,
+    DaiAccountListRow, DaiAccountsByIdError, DaiActiveAnswer, DaiActiveQueryEnabledSite,
+    DaiActiveQueryError, DaiActiveQueryKind, DaiActiveQueryKindCounts, DaiActiveQueryMdns,
+    DaiActiveQueryNbns, DaiActiveQueryResult, DaiActiveQueryRound, DaiActiveQuerySettings,
+    DaiActiveQuerySite, DaiActiveQuerySiteState, DaiActiveQuerySsdp, DaiActiveQueryStatus,
+    DaiActiveQueryValue, DaiActivity, DaiActivityChange, DaiAliasReason, DaiBatchError,
+    DaiBindingSpan, DaiCatchupGap, DaiCertainty, DaiChangeKind, DaiChangeOp, DaiChangeSource,
+    DaiCollectionStatus, DaiComparedValue, DaiConfigError, DaiCurrentIp, DaiCursorLag,
+    DaiDailyCount, DaiDecidingBinding, DaiDeviceAlias, DaiDeviceBinding, DaiDeviceChange,
+    DaiDeviceCheck, DaiDeviceDetail, DaiDeviceError, DaiDeviceFilter, DaiDeviceIdentifier,
     DaiDeviceListRow, DaiDeviceName, DaiDevicesByIdError, DaiDhcpFingerprint, DaiEvidenceRef,
-    DaiEvidenceSource, DaiExplanation, DaiFieldChange, DaiFingerprintExport,
-    DaiFingerprintExportRow, DaiFingerprintKind, DaiFingerprintLabel, DaiFingerprintLabelError,
-    DaiFingerprintLabelFields, DaiFingerprintPageKey, DaiGapCause, DaiIdentifier,
-    DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome, DaiImportRow, DaiImportRowError,
-    DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter, DaiIpDeviceRow, DaiKindReceipt, DaiLogon,
-    DaiLogonKey, DaiNameSource, DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworks,
-    DaiObservationKindSetting, DaiObservedAttribute, DaiOrigin, DaiPage, DaiPageDirection,
-    DaiPageRequest, DaiPastIp, DaiPendingHead, DaiRangeCandidate, DaiRangeError, DaiRecomputeState,
-    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveError, DaiResolveItem,
-    DaiResolveItemError, DaiResolveOptions, DaiResolveWhen, DaiResolvedAccount, DaiSearchMatch,
-    DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount,
-    DaiService, DaiSettings, DaiSettingsUpdate, DaiSharedIp, DaiSharedIpCandidate,
-    DaiSharedIpCandidateError, DaiSharedIpCandidateState, DaiSharedIpEntry, DaiSharedIps, DaiSite,
-    DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware, DaiSoftwareProduct,
-    DaiSoftwareProductVersion, DaiStoreOutcome, DaiSubjectKind, DaiTimeRange,
+    DaiEvidenceSource, DaiExplanation, DaiFeedChange, DaiFeedChangeKind, DaiFeedDevice,
+    DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage, DaiFeedRequest, DaiFieldChange,
+    DaiFingerprintExport, DaiFingerprintExportRow, DaiFingerprintKind, DaiFingerprintLabel,
+    DaiFingerprintLabelError, DaiFingerprintLabelFields, DaiFingerprintPageKey, DaiGapCause,
+    DaiIdentifier, DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome, DaiImportRow,
+    DaiImportRowError, DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter, DaiIpDeviceRow,
+    DaiKindReceipt, DaiLogon, DaiLogonKey, DaiNameSource, DaiNetbiosLearned, DaiNetbiosRealm,
+    DaiNetbiosRealms, DaiNetworks, DaiObservationKindSetting, DaiObservedAttribute, DaiOrigin,
+    DaiPage, DaiPageDirection, DaiPageRequest, DaiPastIp, DaiPendingHead, DaiRangeCandidate,
+    DaiRangeError, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
+    DaiResolveError, DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiResolveWhen,
+    DaiResolvedAccount, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget,
+    DaiSensorCollection, DaiServerDailyCount, DaiService, DaiSettings, DaiSettingsUpdate,
+    DaiSharedIp, DaiSharedIpCandidate, DaiSharedIpCandidateError, DaiSharedIpCandidateState,
+    DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware,
+    DaiSoftwareProduct, DaiSoftwareProductVersion, DaiStoreOutcome, DaiSubjectKind, DaiTimeRange,
     DaiUnknownFingerprint, DaiVerdict, dai_network_digest,
 };
 pub(crate) use self::engine_instance::{
@@ -356,6 +358,11 @@ pub(super) const DAI_SOFTWARE_PRODUCTS: &str = "dai software products";
 pub(super) const DAI_SOFTWARE_STRINGS: &str = "dai software strings";
 /// The change history of each device.
 pub(super) const DAI_DEVICE_CHANGES: &str = "dai device changes";
+/// The changes observations made across each customer; see
+/// `dai::change_feed`.
+pub(super) const DAI_CHANGE_FEED: &str = "dai change feed";
+/// The last sequence number of each customer's change feed.
+pub(super) const DAI_CHANGE_FEED_HEADS: &str = "dai change feed heads";
 /// The accounts of each customer; see `dai::account`.
 pub(super) const DAI_ACCOUNTS: &str = "dai accounts";
 /// The account of each canonical account name.
@@ -531,7 +538,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 162] = [
+pub(crate) const MAP_NAMES: [&str; 164] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -651,6 +658,8 @@ pub(crate) const MAP_NAMES: [&str; 162] = [
     DAI_DEVICE_ATTRIBUTES,
     DAI_DEVICE_CLASSIFICATION,
     DAI_DEVICE_CHANGES,
+    DAI_CHANGE_FEED,
+    DAI_CHANGE_FEED_HEADS,
     DAI_ACCOUNTS,
     DAI_ACCOUNT_NAMES,
     DAI_ACCOUNT_BARE_NAMES,

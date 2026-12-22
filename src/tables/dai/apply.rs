@@ -32,6 +32,7 @@ use self::arp::{ArpSwitch, LiveStep};
 use super::{
     Assignment, Dai, DaiSettings, FIVE_MINUTES, KINDS, KeyWriter, Txn,
     binding::{Bindings, NewBinding},
+    change_feed::is_learning,
     classify::Classifier,
     cursor::{decode_pair_key, pair_key},
     customer_key,
@@ -403,7 +404,11 @@ impl<'e> Env<'e> {
         Ok(())
     }
 
-    /// Applies one pending row.
+    /// Applies one pending row, and appends what it changed to the
+    /// customer's change feed unless the observation falls in the customer's
+    /// learning period.
+    ///
+    /// The device changes of a replay it causes are not among them.
     fn apply(&self, addresses: &mut Addresses, pending: &Pending<'_>) -> Result<()> {
         let site = match self.site_of(&pending.row.body) {
             SiteOf::Site(site) => site,
@@ -482,14 +487,20 @@ impl<'e> Env<'e> {
                 self.apply_fingerprint(&mut edits, *mac, row)?;
             }
         }
-        edits.flush(
+        let observed_at = pending.order.time;
+        let changes = edits.flush_collecting(
             self.dai,
             self.txn,
             self.customer,
             ChangeSource::Observation(kind_number(pending.kind)),
-            pending.order.time,
+            observed_at,
             &self.classifier,
-        )
+        )?;
+        if is_learning(&self.settings, observed_at) {
+            return Ok(());
+        }
+        self.dai
+            .append_changes(self.txn, self.customer, self.now, observed_at, changes)
     }
 
     /// Stores the DHCP fingerprint `row` of `mac`, which needs no binding.
