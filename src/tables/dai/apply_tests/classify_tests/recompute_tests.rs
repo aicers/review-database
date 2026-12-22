@@ -592,7 +592,12 @@ fn a_device_merged_away_before_its_turn_gets_no_row() {
     let store = Rc::clone(&f.store);
     set_before_operation_commit_hook(Box::new(move |_| {
         store
-            .merge_dai_devices(CUSTOMER, survivor, &[last])
+            .merge_dai_devices(
+                CUSTOMER,
+                survivor,
+                &[last],
+                &crate::DaiDeviceContextEdit::default(),
+            )
             .unwrap();
     }));
     assert!(f.step());

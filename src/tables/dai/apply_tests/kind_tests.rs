@@ -445,7 +445,14 @@ fn attribute_merge_and_split_follow_attachment_address() {
     for addr in ["10.0.0.1", "10.0.0.2"] {
         f.observed(A, &observed_bodies(addr)[5], m(1), m(2));
     }
-    f.store.merge_dai_devices(CUSTOMER, one, &[two]).unwrap();
+    f.store
+        .merge_dai_devices(
+            CUSTOMER,
+            one,
+            &[two],
+            &crate::DaiDeviceContextEdit::default(),
+        )
+        .unwrap();
     assert_eq!(
         f.store
             .dai_device(CUSTOMER, one, m(3))
@@ -517,7 +524,14 @@ fn same_body_merge_widens_times_and_keeps_the_latest_attachment() {
     f.applied(B, &Lease::ack(m(3), "10.0.0.1", 8));
     let two = f.owner(8);
     f.observed(B, &body, m(4), m(5));
-    f.store.merge_dai_devices(CUSTOMER, one, &[two]).unwrap();
+    f.store
+        .merge_dai_devices(
+            CUSTOMER,
+            one,
+            &[two],
+            &crate::DaiDeviceContextEdit::default(),
+        )
+        .unwrap();
     let detail = f.store.dai_device(CUSTOMER, one, m(6)).unwrap().unwrap();
     assert_eq!(detail.observed_attributes.len(), 1);
     assert_eq!(detail.observed_attributes[0].site, east);
@@ -668,7 +682,14 @@ fn split_uses_the_last_sighting_after_the_address_changes_owner() {
     f.applied(A, &Lease::ack(m(3), "10.0.0.1", 8));
     let two = f.owner(8);
     f.observed(A, &body, m(4), m(5));
-    f.store.merge_dai_devices(CUSTOMER, one, &[two]).unwrap();
+    f.store
+        .merge_dai_devices(
+            CUSTOMER,
+            one,
+            &[two],
+            &crate::DaiDeviceContextEdit::default(),
+        )
+        .unwrap();
     let new = f
         .store
         .split_dai_device(CUSTOMER, one, &[DaiIdentifier::from(&mac_id(8))])

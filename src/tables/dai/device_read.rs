@@ -15,6 +15,7 @@ use uuid::Uuid;
 use super::{
     Dai, DaiIdentifier, DaiIpActiveQuery, DaiRead, DaiVerdict, KeyReader, Snapshot,
     apply::{side_number, software_source_number},
+    context::{ContextFilter, DaiCriticality},
     cursor::DAY,
     customer_key,
     device::{
@@ -338,6 +339,16 @@ pub struct DaiDeviceFilter {
     /// `true` matches the devices whose type is empty or in conflict,
     /// `false` the others.
     pub type_unknown: Option<bool>,
+    /// Matches a device with at least one of the tags, ignoring case and
+    /// surrounding whitespace.
+    pub tags: Option<Vec<String>>,
+    /// The criticalities; [`DaiCriticality::Normal`] also matches a device
+    /// without one.
+    pub criticalities: Option<Vec<DaiCriticality>>,
+    /// A part of the owner, matched like `vendor`.
+    pub owner: Option<String>,
+    /// `true` matches the devices without an owner, `false` the others.
+    pub without_owner: Option<bool>,
 }
 
 /// An IP address a device holds now.
@@ -380,6 +391,12 @@ pub struct DaiDeviceListRow {
     pub latest_binding: Option<DaiBindingSpan>,
     /// The type, OS, vendor and roles.
     pub classification: DaiClassificationSummary,
+    /// The tags an operator set, ordered ignoring case.
+    pub tags: Vec<String>,
+    /// The person in charge an operator set.
+    pub owner: Option<String>,
+    /// The criticality an operator set; `None` if it is not set.
+    pub criticality: Option<DaiCriticality>,
 }
 
 /// The filter of the IP device rows; each field absent matches every row.
@@ -554,6 +571,12 @@ pub struct DaiDeviceDetail {
     pub activity: DaiActivity,
     pub origin: DaiOrigin,
     pub operator_asset_id: Option<String>,
+    /// The tags an operator set, ordered ignoring case.
+    pub tags: Vec<String>,
+    /// The person in charge an operator set.
+    pub owner: Option<String>,
+    /// The criticality an operator set; `None` if it is not set.
+    pub criticality: Option<DaiCriticality>,
     /// Empty for none.
     pub memo: String,
     pub version: u64,
@@ -744,7 +767,11 @@ pub(super) fn source_from_number(number: u8) -> Result<DaiSoftwareSource> {
 impl Dai<'_> {
     /// Returns the customer's devices as `snapshot` holds them, in id
     /// order.
-    fn devices_in(&self, snapshot: &Snapshot<'_>, customer: u32) -> Result<Vec<(Uuid, DeviceRow)>> {
+    pub(super) fn devices_in(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+    ) -> Result<Vec<(Uuid, DeviceRow)>> {
         Self::scan(&self.devices, snapshot, &customer_key(customer))?
             .into_iter()
             .map(|(key, value)| {
@@ -806,6 +833,7 @@ impl Dai<'_> {
         let aliases = self.alias_ids_in(&snapshot, customer)?;
         let sites = filter.sites.as_deref();
         let network = filter.network.as_ref();
+        let context = ContextFilter::new(filter);
         let mut rows = Vec::new();
         for (device, row) in self.devices_in(&snapshot, customer)? {
             if let Some((kind, hash)) = &filter.fingerprint
@@ -824,6 +852,9 @@ impl Dai<'_> {
                     .as_ref()
                     .is_some_and(|activities| !activities.contains(&activity))
             {
+                continue;
+            }
+            if !context.matches(&row) {
                 continue;
             }
             if let Some(range) = filter.seen {
@@ -924,6 +955,9 @@ impl Dai<'_> {
             current_ips,
             latest_binding,
             classification: self.classification_summary(snapshot, customer, device)?,
+            tags: row.tags.clone(),
+            owner: row.owner.clone(),
+            criticality: row.criticality,
         })
     }
 
@@ -1116,6 +1150,9 @@ impl Dai<'_> {
             activity: row.activity.into(),
             origin: row.origin.into(),
             operator_asset_id: row.operator_asset_id.clone(),
+            tags: row.tags.clone(),
+            owner: row.owner.clone(),
+            criticality: row.criticality,
             memo: row.memo.clone(),
             version: row.version,
             first_seen: row.first_seen,
