@@ -85,24 +85,25 @@ pub use self::dai::{
     DAI_ACCOUNT_HISTORY_MAX_ROWS, DAI_ACCOUNT_LOGON_DAYS, DAI_ACCOUNT_LOGON_MAX_ROWS,
     DAI_ACCOUNT_SEARCH_MIN_CHARS, DAI_ACCOUNTS_BY_ID_MAX_IDS, DAI_APPLY_DEFAULT_MAX_COUNT,
     DAI_CHANGE_FEED_MAX_EXAMINED, DAI_CHANGE_FEED_MAX_LIMIT, DAI_CONTEXT_EDIT_MAX_DEVICES,
-    DAI_DEVICE_MAX_TAGS, DAI_DEVICES_BY_ID_MAX_IDS, DAI_EXPLANATION_EVIDENCE_ROWS,
-    DAI_IMPORT_MAX_ROWS, DAI_OWNER_MAX_CHARS, DAI_RESOLVE_MAX_ITEMS, DAI_SEARCH_MAX_ACCOUNTS,
-    DAI_SEARCH_MAX_MATCHES, DAI_STATE_CHANGE_MAX_DEVICES, DAI_TAG_MAX_CHARS, DaiAccountBinding,
-    DaiAccountDetail, DaiAccountDeviceSession, DaiAccountError, DaiAccountEvidenceSource,
-    DaiAccountFilter, DaiAccountKind, DaiAccountKindSource, DaiAccountListRow,
-    DaiAccountsByIdError, DaiActiveAnswer, DaiActiveQueryEnabledSite, DaiActiveQueryError,
-    DaiActiveQueryKind, DaiActiveQueryKindCounts, DaiActiveQueryMdns, DaiActiveQueryNbns,
-    DaiActiveQueryResult, DaiActiveQueryRound, DaiActiveQuerySettings, DaiActiveQuerySite,
-    DaiActiveQuerySiteState, DaiActiveQuerySsdp, DaiActiveQueryStatus, DaiActiveQueryValue,
-    DaiActivity, DaiActivityChange, DaiAliasReason, DaiBatchError, DaiBindingSpan,
-    DaiBulkContextEdit, DaiCatchupGap, DaiCertainty, DaiChangeKind, DaiChangeOp, DaiChangeSource,
-    DaiCollectionStatus, DaiComparedValue, DaiConfigError, DaiCriticality, DaiCurrentIp,
-    DaiCursorLag, DaiDailyCount, DaiDecidingBinding, DaiDeviceAlias, DaiDeviceBinding,
-    DaiDeviceChange, DaiDeviceCheck, DaiDeviceContextEdit, DaiDeviceDetail, DaiDeviceError,
-    DaiDeviceFilter, DaiDeviceIdentifier, DaiDeviceListRow, DaiDeviceName, DaiDeviceTag,
-    DaiDevicesByIdError, DaiDhcpFingerprint, DaiEvidenceRef, DaiEvidenceSource, DaiExplanation,
-    DaiFeedChange, DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder,
-    DaiFeedPage, DaiFeedRequest, DaiFieldChange, DaiFingerprintExport, DaiFingerprintExportRow,
+    DAI_COVERAGE_MAX_SUBNETS, DAI_DEVICE_MAX_TAGS, DAI_DEVICES_BY_ID_MAX_IDS,
+    DAI_EXPLANATION_EVIDENCE_ROWS, DAI_IMPORT_MAX_ROWS, DAI_OWNER_MAX_CHARS, DAI_RESOLVE_MAX_ITEMS,
+    DAI_SEARCH_MAX_ACCOUNTS, DAI_SEARCH_MAX_MATCHES, DAI_STATE_CHANGE_MAX_DEVICES,
+    DAI_TAG_MAX_CHARS, DaiAccountBinding, DaiAccountDetail, DaiAccountDeviceSession,
+    DaiAccountError, DaiAccountEvidenceSource, DaiAccountFilter, DaiAccountKind,
+    DaiAccountKindSource, DaiAccountListRow, DaiAccountsByIdError, DaiActiveAnswer,
+    DaiActiveQueryEnabledSite, DaiActiveQueryError, DaiActiveQueryKind, DaiActiveQueryKindCounts,
+    DaiActiveQueryMdns, DaiActiveQueryNbns, DaiActiveQueryResult, DaiActiveQueryRound,
+    DaiActiveQuerySettings, DaiActiveQuerySite, DaiActiveQuerySiteState, DaiActiveQuerySsdp,
+    DaiActiveQueryStatus, DaiActiveQueryValue, DaiActivity, DaiActivityChange, DaiAliasReason,
+    DaiBatchError, DaiBindingSpan, DaiBulkContextEdit, DaiCatchupGap, DaiCertainty, DaiChangeKind,
+    DaiChangeOp, DaiChangeSource, DaiCollectionStatus, DaiComparedValue, DaiConfigError,
+    DaiCoverage, DaiCoverageCounts, DaiCoverageDay, DaiCriticality, DaiCurrentIp, DaiCursorLag,
+    DaiDailyCount, DaiDecidingBinding, DaiDeviceAlias, DaiDeviceBinding, DaiDeviceChange,
+    DaiDeviceCheck, DaiDeviceContextEdit, DaiDeviceDetail, DaiDeviceError, DaiDeviceFilter,
+    DaiDeviceIdentifier, DaiDeviceListRow, DaiDeviceName, DaiDeviceTag, DaiDevicesByIdError,
+    DaiDhcpFingerprint, DaiEvidenceRef, DaiEvidenceSource, DaiExplanation, DaiFeedChange,
+    DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage,
+    DaiFeedRequest, DaiFieldChange, DaiFingerprintExport, DaiFingerprintExportRow,
     DaiFingerprintKind, DaiFingerprintLabel, DaiFingerprintLabelError, DaiFingerprintLabelFields,
     DaiFingerprintPageKey, DaiGapCause, DaiIdentifier, DaiIdentifierKind, DaiIgnoredRange,
     DaiImportOutcome, DaiImportRow, DaiImportRowError, DaiIpActiveKind, DaiIpActiveQuery,
@@ -115,8 +116,8 @@ pub use self::dai::{
     DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount,
     DaiService, DaiSettings, DaiSettingsUpdate, DaiSharedIp, DaiSharedIpCandidate,
     DaiSharedIpCandidateError, DaiSharedIpCandidateState, DaiSharedIpEntry, DaiSharedIps, DaiSite,
-    DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware, DaiSoftwareProduct,
-    DaiSoftwareProductVersion, DaiStoreOutcome, DaiSubjectKind, DaiTimeRange,
+    DaiSiteActiveQuery, DaiSiteCollection, DaiSiteCoverage, DaiSoftware, DaiSoftwareProduct,
+    DaiSoftwareProductVersion, DaiStoreOutcome, DaiSubjectKind, DaiSubnetCoverage, DaiTimeRange,
     DaiUnknownFingerprint, DaiValueChange, DaiVerdict, dai_network_digest,
 };
 pub(crate) use self::engine_instance::{
@@ -360,11 +361,14 @@ pub(super) const DAI_SOFTWARE_PRODUCTS: &str = "dai software products";
 pub(super) const DAI_SOFTWARE_STRINGS: &str = "dai software strings";
 /// The change history of each device.
 pub(super) const DAI_DEVICE_CHANGES: &str = "dai device changes";
-/// The changes observations made across each customer; see
-/// `dai::change_feed`.
+/// The changes across each customer; see `dai::change_feed`.
 pub(super) const DAI_CHANGE_FEED: &str = "dai change feed";
 /// The last sequence number of each customer's change feed.
 pub(super) const DAI_CHANGE_FEED_HEADS: &str = "dai change feed heads";
+/// The coverage counts of each site per UTC date; see `dai::coverage`.
+pub(super) const DAI_COVERAGE_DAILY: &str = "dai coverage daily";
+/// The coverage alert of each site; see `dai::coverage`.
+pub(super) const DAI_COVERAGE_STATE: &str = "dai coverage state";
 /// The accounts of each customer; see `dai::account`.
 pub(super) const DAI_ACCOUNTS: &str = "dai accounts";
 /// The account of each canonical account name.
@@ -540,7 +544,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 164] = [
+pub(crate) const MAP_NAMES: [&str; 166] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -662,6 +666,8 @@ pub(crate) const MAP_NAMES: [&str; 164] = [
     DAI_DEVICE_CHANGES,
     DAI_CHANGE_FEED,
     DAI_CHANGE_FEED_HEADS,
+    DAI_COVERAGE_DAILY,
+    DAI_COVERAGE_STATE,
     DAI_ACCOUNTS,
     DAI_ACCOUNT_NAMES,
     DAI_ACCOUNT_BARE_NAMES,

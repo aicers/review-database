@@ -90,12 +90,20 @@
 //!   (customer, site, IP), and the devices O20 created per (customer, site,
 //!   UTC hour).
 //!
-//! Two more hold what observations changed across a customer, for a reader
-//! that follows it; see `change_feed`:
+//! Two more hold what changed across a customer, for a reader that follows
+//! it; see `change_feed`:
 //!
 //! - `dai change feed`: each change with the times it was recorded and
 //!   observed, keyed by (customer, sequence number);
 //! - `dai change feed heads`: the last sequence number of each customer.
+//!
+//! Two more hold the coverage of each site, the share of its active IP
+//! addresses that resolve to a device; see `coverage`:
+//!
+//! - `dai coverage daily`: the number of active IPs in each group, keyed by
+//!   (customer, UTC date, site);
+//! - `dai coverage state`: the alert of each site, keyed by (customer,
+//!   site).
 //!
 //! One more, `dai classification recompute`, holds a single row: how far
 //! bringing the devices of every customer to the applied classification pack
@@ -148,10 +156,14 @@
 //! again against the new state, at the time it reads after that guard in
 //! each attempt rather than at the time of the first.
 //!
+//! A coverage evaluation takes the guard the same way, so that the alert
+//! states it writes and the ones a settings save, a site removal or a
+//! customer's deletion removes never cross; see `coverage`.
+//!
 //! The reads that answer operators and lookups (`resolve`, `device_read`
-//! and `status`, on the state `view` loads) read through one database
-//! [`Snapshot`] each instead of a transaction, so each answers from one
-//! consistent state. Active query operations instead use optimistic transaction
+//! and `status`, on the state `view` loads, and `coverage`) read through one
+//! database [`Snapshot`] each instead of a transaction, so each answers from
+//! one consistent state. Active query operations instead use optimistic transaction
 //! snapshots. Their site writes also take the customer policy guard and a global
 //! range guard, so concurrent range writes recheck all sites after a conflict.
 
@@ -170,6 +182,7 @@ mod binding;
 mod change_feed;
 mod classify;
 mod context;
+mod coverage;
 mod cursor;
 mod device;
 mod device_read;
@@ -224,6 +237,10 @@ pub use self::context::{
     DAI_CONTEXT_EDIT_MAX_DEVICES, DAI_DEVICE_MAX_TAGS, DAI_OWNER_MAX_CHARS, DAI_TAG_MAX_CHARS,
     DaiBulkContextEdit, DaiCriticality, DaiDeviceContextEdit, DaiDeviceTag, DaiMergeValue,
     DaiValueChange,
+};
+pub use self::coverage::{
+    DAI_COVERAGE_MAX_SUBNETS, DaiCoverage, DaiCoverageCounts, DaiCoverageDay, DaiSiteCoverage,
+    DaiSubnetCoverage,
 };
 pub(crate) use self::cursor::{is_marked_restored, mark_restored};
 pub use self::device_read::{
@@ -333,9 +350,9 @@ type RawRow = (Box<[u8]>, Box<[u8]>);
 /// The device identification (DAI) settings of a customer.
 ///
 /// A customer with no stored settings has the [`Default`] ones: disabled,
-/// never enabled, the default durations, no realm, all three revisions 0,
-/// and every settable observation kind on except `SynFingerprint`, none with
-/// an enable time.
+/// never enabled, the default durations, no realm, a coverage alert below
+/// 50 percent, all revisions 0, and every settable observation kind on
+/// except `SynFingerprint`, none with an enable time.
 ///
 /// The observation kinds O1, O3, O4, O5, O7, O8, O22 and O34 are always on.
 /// The nine others (`DhcpFingerprint`, `AccountString`, `MdnsAdvert`,
@@ -367,6 +384,11 @@ pub struct DaiSettings {
     /// The Kerberos realms confirmed to enforce pre-authentication, in the
     /// order given.
     pub kerberos_preauth_realms: Vec<String>,
+    /// The threshold of the coverage alert: the whole percent of a site's
+    /// active IPs resolving to a device below which the alert opens, 50 by
+    /// default. 0 turns the alert off. See
+    /// [`Store::evaluate_dai_coverage`](crate::Store::evaluate_dai_coverage).
+    pub coverage_alert_percent: u8,
     /// The settings revision, incremented by every settings write.
     pub revision: u64,
     /// The relay site table revision, incremented by every replacement of
@@ -398,6 +420,7 @@ impl Default for DaiSettings {
             no_lease_inactivity_secs: DEFAULT_NO_LEASE_INACTIVITY_SECS,
             evidence_aging_secs: DEFAULT_EVIDENCE_AGING_SECS,
             kerberos_preauth_realms: Vec::new(),
+            coverage_alert_percent: coverage::DEFAULT_ALERT_PERCENT,
             revision: 0,
             relay_revision: 0,
             shared_ip_revision: 0,
@@ -486,6 +509,9 @@ pub struct DaiSettingsUpdate {
     pub evidence_aging_secs: u64,
     /// Non-empty names.
     pub kerberos_preauth_realms: Vec<String>,
+    /// The threshold of the coverage alert, 0 to 100, where 0 turns the
+    /// alert off; `None` keeps the stored one.
+    pub coverage_alert_percent: Option<u8>,
 }
 
 /// A site of a customer.
@@ -821,8 +847,9 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     /// A hook the tests run once, in the thread that set it, right before
     /// the next cursor read that creates rows, the next store of a part
-    /// that stages or finishes it, or the next range day send that stores
-    /// its counts, commits.
+    /// that stages or finishes it, the next range day send that stores its
+    /// counts, the next coverage evaluation that writes, or the last
+    /// transaction of the next customer deletion, commits.
     static BEFORE_COMMIT: std::cell::RefCell<Option<TestHook>> =
         const { std::cell::RefCell::new(None) };
     /// A hook the tests run once, in the thread that set it, in the next
@@ -867,8 +894,8 @@ fn run_gaps_scanned_hook(db: &OptimisticTransactionDB) {
     }
 }
 
-/// Sets the hook the next DAI cursor creation or store in this thread runs
-/// before it commits.
+/// Sets the hook the next of the writes [`BEFORE_COMMIT`] names in this
+/// thread runs before it commits.
 #[cfg(test)]
 fn set_before_commit_hook(hook: TestHook) {
     BEFORE_COMMIT.with(|cell| *cell.borrow_mut() = Some(hook));
@@ -1138,6 +1165,8 @@ pub(crate) struct Dai<'d> {
     changes: Map<'d>,
     change_feed: Map<'d>,
     change_feed_heads: Map<'d>,
+    coverage_daily: Map<'d>,
+    coverage_state: Map<'d>,
     accounts: Map<'d>,
     account_names: Map<'d>,
     account_bare_names: Map<'d>,
@@ -1216,6 +1245,8 @@ impl<'d> Dai<'d> {
             changes: Map::open(db, super::DAI_DEVICE_CHANGES)?,
             change_feed: Map::open(db, super::DAI_CHANGE_FEED)?,
             change_feed_heads: Map::open(db, super::DAI_CHANGE_FEED_HEADS)?,
+            coverage_daily: Map::open(db, super::DAI_COVERAGE_DAILY)?,
+            coverage_state: Map::open(db, super::DAI_COVERAGE_STATE)?,
             accounts: Map::open(db, super::DAI_ACCOUNTS)?,
             account_names: Map::open(db, super::DAI_ACCOUNT_NAMES)?,
             account_bare_names: Map::open(db, super::DAI_ACCOUNT_BARE_NAMES)?,
@@ -1388,7 +1419,8 @@ impl<'d> Dai<'d> {
     /// them for one customer conflict whichever commits first.
     /// Device merges also take this guard before scanning shared declarations,
     /// so a concurrent replacement cannot add an absorbed owner's address
-    /// without forcing the merge to retry.
+    /// without forcing the merge to retry. A coverage evaluation takes it so
+    /// that a write that removes alert states never leaves one behind.
     pub(crate) fn lock_customer(&self, txn: &Txn<'_>, customer_id: u32) -> Result<()> {
         let key = customer_key(customer_id);
         let revision: u64 = txn
@@ -1469,6 +1501,9 @@ impl<'d> Dai<'d> {
             let kinds_changed = observation_kinds
                 .iter()
                 .any(|setting| setting.enabled != stored.is_kind_enabled(setting.kind));
+            let coverage_alert_percent = update
+                .coverage_alert_percent
+                .unwrap_or(stored.coverage_alert_percent);
             let settings = DaiSettings {
                 device_account_identification: update.device_account_identification,
                 last_enabled_time,
@@ -1478,6 +1513,7 @@ impl<'d> Dai<'d> {
                 no_lease_inactivity_secs: update.no_lease_inactivity_secs,
                 evidence_aging_secs: update.evidence_aging_secs,
                 kerberos_preauth_realms: update.kerberos_preauth_realms.clone(),
+                coverage_alert_percent,
                 revision: stored.revision.wrapping_add(1),
                 relay_revision: stored.relay_revision,
                 shared_ip_revision: stored.shared_ip_revision,
@@ -1510,6 +1546,9 @@ impl<'d> Dai<'d> {
             }
             if turned_on {
                 self.restart_recompute(txn, customer_id)?;
+            }
+            if turned_on || coverage_alert_percent != stored.coverage_alert_percent {
+                self.reset_coverage_alerts(txn, customer_id)?;
             }
             self.put_settings(txn, customer_id, &settings)?;
             Ok(settings)
@@ -1776,6 +1815,7 @@ impl<'d> Dai<'d> {
             let sensors = self.customer_sensors(txn, customer_id, &before, &after)?;
             self.bump_epochs(txn, &sensors)?;
             Self::delete_row(txn, &self.active_query_sites, &site_key(customer_id, token))?;
+            Self::delete_row(txn, &self.coverage_state, &site_key(customer_id, token))?;
             txn.delete_cf(self.sites.cf, site_key(customer_id, token))
                 .context("cannot delete DAI site")
         })
@@ -2182,6 +2222,8 @@ impl<'d> Dai<'d> {
         self.delete_customer_device_rows(customer_id)?;
         self.delete_customer_account_rows(customer_id)?;
         self.delete_active_query_customer(customer_id)?;
+        self.delete_prefix(&self.coverage_daily, &customer_key(customer_id))?;
+        self.delete_prefix(&self.coverage_state, &customer_key(customer_id))?;
         self.delete_customer_rows(customer_id)
     }
 
@@ -2231,7 +2273,13 @@ impl<'d> Dai<'d> {
     }
 
     /// Deletes, in one transaction, the customer's settings, sites, relay
-    /// site table, site policy guard and recompute progress.
+    /// site table, site policy guard and recompute progress, and the coverage
+    /// and change feed rows a coverage evaluation wrote since the earlier
+    /// transactions of the deletion removed them.
+    ///
+    /// An evaluation increments the guard this reads for update, so one that
+    /// commits during this transaction makes it conflict, and one that would
+    /// commit after it finds the guard changed and then no settings.
     fn delete_customer_rows(&self, customer_id: u32) -> Result<()> {
         self.write(|txn| {
             let key = customer_key(customer_id);
@@ -2244,6 +2292,10 @@ impl<'d> Dai<'d> {
                 &self.shared_ip_candidates,
                 &self.shared_ips,
                 &self.shared_ip_history,
+                &self.coverage_daily,
+                &self.coverage_state,
+                &self.change_feed,
+                &self.change_feed_heads,
             ] {
                 for (key, _) in Self::scan(map, txn, &key)? {
                     txn.delete_cf(map.cf, key)
@@ -2254,7 +2306,10 @@ impl<'d> Dai<'d> {
                 .context("cannot delete DAI customer settings")?;
             self.remove_recompute(txn, customer_id)?;
             txn.delete_cf(self.guard.cf, &key)
-                .context("cannot delete the DAI site policy guard")
+                .context("cannot delete the DAI site policy guard")?;
+            #[cfg(test)]
+            run_before_commit_hook(self.db);
+            Ok(())
         })
     }
 }
@@ -2278,6 +2333,11 @@ fn check_settings(update: &DaiSettingsUpdate) -> Result<(), DaiConfigError> {
         Some("evidence_aging_secs")
     } else if update.kerberos_preauth_realms.iter().any(String::is_empty) {
         Some("kerberos_preauth_realms")
+    } else if update
+        .coverage_alert_percent
+        .is_some_and(|percent| percent > coverage::MAX_PERCENT)
+    {
+        Some("coverage_alert_percent")
     } else if !valid_kind_list(&update.observation_kinds) {
         Some("observation_kinds")
     } else {

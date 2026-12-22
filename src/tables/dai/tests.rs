@@ -224,6 +224,7 @@ fn settings_update(enabled: bool) -> DaiSettingsUpdate {
         no_lease_inactivity_secs: 3600,
         evidence_aging_secs: 86_400,
         kerberos_preauth_realms: names(&["EXAMPLE.COM", "CORP.EXAMPLE"]),
+        coverage_alert_percent: None,
     }
 }
 
@@ -331,6 +332,7 @@ fn a_customer_without_settings_reads_the_defaults() {
             no_lease_inactivity_secs: 24 * 60 * 60,
             evidence_aging_secs: 180 * 24 * 60 * 60,
             kerberos_preauth_realms: Vec::new(),
+            coverage_alert_percent: 50,
             revision: 0,
             relay_revision: 0,
             shared_ip_revision: 0,
@@ -423,7 +425,7 @@ type Change = fn(&mut DaiSettingsUpdate);
 fn out_of_range_settings_are_refused() {
     let f = setup();
     let before = f.dump();
-    let cases: [(Change, &str); 5] = [
+    let cases: [(Change, &str); 6] = [
         (|u| u.inactivity_multiplier = 0, "inactivity_multiplier"),
         (
             |u| u.no_lease_inactivity_secs = 0,
@@ -438,6 +440,10 @@ fn out_of_range_settings_are_refused() {
             |u| u.kerberos_preauth_realms = vec![String::new()],
             "kerberos_preauth_realms",
         ),
+        (
+            |u| u.coverage_alert_percent = Some(101),
+            "coverage_alert_percent",
+        ),
     ];
     for (change, field) in cases {
         let mut update = settings_update(true);
@@ -451,6 +457,7 @@ fn out_of_range_settings_are_refused() {
     update.no_lease_inactivity_secs = 1;
     update.evidence_aging_secs = 1;
     update.kerberos_preauth_realms.clear();
+    update.coverage_alert_percent = Some(100);
     f.store.set_dai_settings(CUSTOMER, 0, &update).unwrap();
 }
 

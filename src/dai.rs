@@ -125,13 +125,48 @@
 //! from a backup continues above the numbers it gave before.
 //!
 //! [`DaiFeedChange`](crate::DaiFeedChange) defines twelve kinds. Four are
-//! written, by [`Store::apply_dai_slot`] only, which says when; nothing
-//! writes the other eight yet. A change made by an operator, an import, a
-//! merge, a split, retention or the recompute after a pack change is not in
+//! written by [`Store::apply_dai_slot`] and two, `CoverageLow` and
+//! `CoverageRecovered`, by [`Store::evaluate_dai_coverage`], which say when;
+//! nothing writes the other six yet. A change made by an operator, an import,
+//! a merge, a split, retention or the recompute after a pack change is not in
 //! the feed, nor is one of the customer's first 7 days after device
 //! identification was last turned on. The feed starts empty and is not
 //! filled from the change histories. It keeps a change for 180 days after it
 //! was recorded, and the last number for as long as the customer exists.
+//!
+//! # Coverage
+//!
+//! The *coverage* of a site is the share of its active IP addresses that
+//! resolve to a device. It shows how much of a network neither DHCP,
+//! `DHCPv6`, ARP nor RADIUS evidence reaches, where addresses stay plain IPs.
+//!
+//! The active IPs of a site at a time are those last seen within the 24
+//! hours up to it. Each is in exactly one group, by the first line that
+//! applies:
+//!
+//! - *shared*: declared as a shared IP now;
+//! - *resolved* by DHCP, `DHCPv6`, ARP or RADIUS: with a device binding in
+//!   effect at its last seen time, by the kind of evidence that opened the
+//!   binding;
+//! - *resolved* by a fixed IP: fixed to a device by an operator now;
+//! - *account only*: with an account binding in effect at its last seen time,
+//!   such as an address of a VPN pool;
+//! - *unresolved*: any other.
+//!
+//! Shared and account-only IPs are not expected to resolve to a device, so
+//! they are left out of the coverage, but still counted. The *base* is the
+//! resolved and unresolved IPs, and the coverage is the resolved divided by
+//! the base, a whole percent rounded down; with a base of 0 there is none.
+//!
+//! A caller runs [`Store::evaluate_dai_coverage`] about once an hour. It
+//! keeps the counts of each site per UTC date, for 30 dates, and writes to
+//! the change feed when the coverage of a site falls below the customer's
+//! threshold, [`DaiSettings::coverage_alert_percent`], and when it recovers.
+//! [`Store::dai_coverage`] reads the counts now, the stored dates and the
+//! alerts, and [`Store::dai_coverage_subnets`] the subnets of a site. Dates
+//! before the first evaluation are not filled in. Backups and online restores
+//! preserve the stored counts and alerts; an online restore refuses an older
+//! backup lacking their tables, without a format-version change or migration.
 //!
 //! # Unknown fingerprints and labels
 //!
@@ -191,9 +226,10 @@
 //!
 //! [`Store::dai_resolve`], [`Store::dai_devices`],
 //! [`Store::dai_devices_by_id`], [`Store::dai_ip_only_devices`], [`Store::dai_device`],
-//! [`Store::dai_search`] and [`Store::dai_collection_status`] read one
-//! customer's devices, bindings and collection state, each from one database
-//! snapshot taken as it starts, and write nothing. A device id given to one,
+//! [`Store::dai_search`], [`Store::dai_coverage`],
+//! [`Store::dai_coverage_subnets`] and [`Store::dai_collection_status`] read
+//! one customer's devices, bindings and collection state, each from one
+//! database snapshot taken as it starts, and write nothing. A device id given to one,
 //! or held by a row it reads, is followed through the aliases a merge or an
 //! import left to the current device.
 //!
@@ -216,13 +252,14 @@ use uuid::Uuid;
 
 use crate::{
     DaiAccountDetail, DaiAccountFilter, DaiAccountKind, DaiAccountListRow, DaiActivityChange,
-    DaiBulkContextEdit, DaiCollectionStatus, DaiDeviceContextEdit, DaiDeviceDetail,
+    DaiBulkContextEdit, DaiCollectionStatus, DaiCoverage, DaiDeviceContextEdit, DaiDeviceDetail,
     DaiDeviceFilter, DaiDeviceListRow, DaiDeviceTag, DaiFeedPage, DaiFeedRequest, DaiIdentifier,
     DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
     DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest,
     DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
     DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult, DaiSettings,
-    DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome, DaiVerdict, Store,
+    DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome, DaiSubnetCoverage,
+    DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -236,10 +273,10 @@ impl Store {
     /// A customer with no stored settings reads as [`DaiSettings::default`]:
     /// disabled, never enabled (no last-enabled and no first-enabled time),
     /// an inactivity multiplier of 2, 24 hours without a lease, 180 days of
-    /// evidence aging, no Kerberos realm, all three revisions (settings,
-    /// relay site table and `NetBIOS` realm table) 0, and every settable
-    /// observation kind on except `SynFingerprint`, none with an enable
-    /// time.
+    /// evidence aging, no Kerberos realm, a coverage alert below 50 percent,
+    /// all revisions (settings, relay site table, shared IPs and `NetBIOS`
+    /// realm table) 0, and every settable observation kind on except
+    /// `SynFingerprint`, none with an enable time.
     ///
     /// The observation kinds O1, O3, O4, O5, O7, O8, O22 and O34 are always
     /// on. The nine others (`DhcpFingerprint` 2, `AccountString` 6,
@@ -300,16 +337,24 @@ impl Store {
     ///
     /// Turning `device_account_identification` on starts a learning period
     /// of 7 days, in which observations write nothing to the customer's
-    /// change feed (see [`apply_dai_slot`](Self::apply_dai_slot)). Turning an
-    /// observation kind on starts none.
+    /// change feed (see [`apply_dai_slot`](Self::apply_dai_slot)) and no
+    /// coverage alert moves. Turning an observation kind on starts none.
+    ///
+    /// `update.coverage_alert_percent` sets the threshold of the coverage
+    /// alert (see [`evaluate_dai_coverage`](Self::evaluate_dai_coverage)), and
+    /// `None` keeps the stored one. A write that changes the threshold, or
+    /// turns `device_account_identification` on, deletes the alert of every
+    /// site of the customer in the same transaction, open or not, and writes
+    /// nothing to the change feed for it. Any other write keeps the alerts.
     ///
     /// # Errors
     ///
     /// Returns, inside the error and changing nothing,
     /// [`DaiConfigError::InvalidSettings`](crate::DaiConfigError::InvalidSettings)
-    /// if the multiplier or a duration is 0, a realm name is empty, or
-    /// `observation_kinds` lists a kind that is always on or a kind twice
-    /// (with the field `observation_kinds`), and
+    /// if the multiplier or a duration is 0, a realm name is empty,
+    /// `coverage_alert_percent` is above 100, or `observation_kinds` lists a
+    /// kind that is always on or a kind twice (with the field
+    /// `observation_kinds`), and
     /// [`DaiConfigError::StaleRevision`](crate::DaiConfigError::StaleRevision)
     /// if `expected_revision` is not the stored settings revision. Returns an
     /// error if the database operation fails.
@@ -418,6 +463,10 @@ impl Store {
 
     /// Removes the customer's site `token`, incrementing the configuration
     /// epoch of every sensor of the customer.
+    ///
+    /// The site's coverage alert is deleted in the same transaction, without
+    /// a change in the change feed. Its daily coverage counts stay until
+    /// [`apply_dai_retention`](Self::apply_dai_retention) deletes them.
     ///
     /// # Errors
     ///
@@ -772,8 +821,13 @@ impl Store {
     /// candidates and device creation counts (its "ARP exclusion end" rows
     /// go with its evidence, and its counts of devices not created with its
     /// counters); then the customer's active query settings, site settings,
-    /// IP state, answers and daily counts; then its settings, sites, relay
-    /// site table, site policy guard and recompute progress.
+    /// IP state, answers and daily counts; its daily coverage counts and
+    /// coverage alerts; then its settings, sites, relay site table, site
+    /// policy guard and recompute progress, with any coverage or change feed
+    /// row a coverage evaluation
+    /// ([`evaluate_dai_coverage`](Self::evaluate_dai_coverage)) wrote
+    /// meanwhile. An evaluation racing that last transaction conflicts with
+    /// it, and then finds device identification off.
     /// Every customer-keyed row is deleted after every sensor-keyed one, so
     /// an application racing the deletion conflicts on the pending
     /// observations it reads. The restore generation, the global active query
@@ -951,7 +1005,9 @@ impl Store {
     /// Active query answers last seen and IP states last queried more than 180
     /// days ago, and active query daily counts dated more than 30 days before
     /// `now`'s UTC date, are deleted, including those of removed sites and
-    /// disabled customers.
+    /// disabled customers. Daily coverage counts dated 30 days or more before
+    /// that date are deleted likewise, which keeps the 30 dates
+    /// [`dai_coverage`](Self::dai_coverage) reads.
     ///
     /// Then, for the device tables, it:
     ///
@@ -2297,7 +2353,8 @@ impl Store {
     }
 
     /// Returns one page of the customer's change feed: the changes
-    /// observations made across its devices, by sequence number.
+    /// observations made across its devices and the coverage alerts of its
+    /// sites, by sequence number.
     ///
     /// The page has up to `request.limit` changes in `request.order`, of the
     /// kinds and recorded times asked for. It starts after `request.from`,
@@ -2333,6 +2390,101 @@ impl Store {
         now: i64,
     ) -> Result<DaiFeedPage> {
         self.dai().read_change_feed(customer_id, request, now)
+    }
+
+    /// Counts the coverage of each of the customer's sites at `now`, stores
+    /// it for the UTC date of `now` and moves the sites' coverage alerts.
+    ///
+    /// The store starts no timer: a caller runs this about once an hour for
+    /// each customer. For a customer with device identification off it does
+    /// nothing.
+    ///
+    /// Each active IP of a site, one last seen within the 24 hours up to
+    /// `now`, counts in one group of
+    /// [`DaiCoverageCounts`](crate::DaiCoverageCounts), the first that applies
+    /// of: declared shared; with a device binding in effect at its last seen
+    /// time, by the kind of evidence that opened it (DHCP, `DHCPv6`, ARP or
+    /// RADIUS); fixed to a device; with an account binding in effect at its
+    /// last seen time; and unresolved. The coverage is the share of the base,
+    /// the resolved and unresolved IPs, that is resolved, a whole percent
+    /// rounded down. Shared and account-only IPs are left out of it.
+    ///
+    /// The counts replace those stored for the date, so the last evaluation
+    /// of a date is the one kept. A site without active IPs gets zeros.
+    ///
+    /// The alert of a site then moves with the threshold,
+    /// [`DaiSettings::coverage_alert_percent`]:
+    ///
+    /// - closed, it opens at the third evaluation in a row that finds the
+    ///   coverage below the threshold, and `CoverageLow` is written to the
+    ///   change feed (see [`dai_change_feed`](Self::dai_change_feed)). A
+    ///   coverage at or above the threshold starts the three over;
+    /// - open, it closes when the coverage is at least the threshold plus 5,
+    ///   or 100 if that is more, and `CoverageRecovered` is written. Until
+    ///   then nothing is written;
+    /// - an evaluation that finds a base below 20 leaves it as it is, the
+    ///   number of evaluations in a row included.
+    ///
+    /// No alert moves while the threshold is 0 or `now` is earlier than 7
+    /// days after the customer's last-enabled time. A change has the site,
+    /// its coverage and the threshold, with `now` as its recorded and its
+    /// observed time.
+    ///
+    /// Everything is one transaction, retried from the start on a commit
+    /// conflict. It increments the customer's `dai site policy guard` row, so
+    /// it and a settings save, a site removal or a customer deletion at the
+    /// same time leave the result of one before the other.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn evaluate_dai_coverage(&self, customer_id: u32, now: i64) -> Result<()> {
+        self.dai().evaluate_coverage(customer_id, now)
+    }
+
+    /// Returns the coverage of the customer's sites at `now`: its threshold
+    /// and, for each site it has, in token order, the counts at `now`, since
+    /// when its alert is open, and the stored counts of the last 30 UTC
+    /// dates.
+    ///
+    /// The counts at `now` are counted by this call, as
+    /// [`evaluate_dai_coverage`](Self::evaluate_dai_coverage) counts them,
+    /// whether or not device identification is on.
+    /// [`DaiCoverageCounts::percent`](crate::DaiCoverageCounts::percent) gives
+    /// the coverage, without the shared and account-only IPs, or `None` with
+    /// no other active IP. The dates run up to that of `now`, oldest first,
+    /// and one without an evaluation is left out. All of it comes from one
+    /// database snapshot, and nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_coverage(&self, customer_id: u32, now: i64) -> Result<DaiCoverage> {
+        self.dai().coverage(customer_id, now)
+    }
+
+    /// Returns the coverage of the /24 `IPv4` and /64 `IPv6` subnets of the
+    /// customer's site `site` at `now`.
+    ///
+    /// It counts the site's active IPs per subnet, as
+    /// [`evaluate_dai_coverage`](Self::evaluate_dai_coverage) counts them for
+    /// the site, in one database snapshot, and stores nothing. A subnet whose
+    /// active IPs are all shared or account only has a base of 0 and is left
+    /// out. The lowest coverage, in whole percent, comes first, then the
+    /// larger base, then the network, `IPv4` before `IPv6`; at most
+    /// [`DAI_COVERAGE_MAX_SUBNETS`](crate::DAI_COVERAGE_MAX_SUBNETS) are
+    /// returned. A site the customer does not have gives an empty list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_coverage_subnets(
+        &self,
+        customer_id: u32,
+        site: &str,
+        now: i64,
+    ) -> Result<Vec<DaiSubnetCoverage>> {
+        self.dai().coverage_subnets(customer_id, site, now)
     }
 
     /// Returns the page `page` selects of the customer's IP device rows that
