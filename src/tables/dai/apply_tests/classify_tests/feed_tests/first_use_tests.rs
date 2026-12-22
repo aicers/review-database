@@ -877,17 +877,19 @@ fn two_applications_at_once_report_what_both_add_once() {
             first_use(alice, device),
         ),
     ] {
-        set_before_apply_commit_hook(Box::new(move |db| {
-            // The packs of the store are not those of the hook, so the
-            // banner's change is asserted by the one that has them.
-            observe_in(db, &two, END + 1);
+        // The other application is the store's, so that it has its packs too.
+        let store = Rc::clone(&f.store);
+        set_before_apply_commit_hook(Box::new(move |_| {
+            let (time, slot) = (END + 1, slot_floor(END + 1).unwrap());
+            enqueue_in(&store.dai(), B, slot, &two, time, time);
+            store
+                .apply_dai_slot(B, slot, DAI_APPLY_DEFAULT_MAX_COUNT, NOON)
+                .unwrap();
         }));
-        let written = f.writes(&one, END);
-        if matches!(change, FeedChange::SoftwareVersionNew { .. }) {
-            assert_eq!(written, EMPTY_FEED);
-        } else {
-            assert_eq!(written, [change]);
-        }
+        assert_eq!(f.writes(&one, END), [change]);
+        // The other one committed first, and wrote it.
+        let (_, row) = f.feed_of(CUSTOMER).remove(0);
+        assert_eq!(row.observed_at, END + 1);
     }
 }
 
