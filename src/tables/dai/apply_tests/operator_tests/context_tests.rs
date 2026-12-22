@@ -223,6 +223,65 @@ fn whitespace_blank_values_and_case_are_treated_as_one_rule() {
 }
 
 #[test]
+fn tags_are_compared_by_unicode_case_folding_everywhere() {
+    let f = setup();
+    let seen = f.seen_devices(3);
+    let (first, second, third) = (seen[0], seen[1], seen[2]);
+    let bulk = |add: &[&str], remove: &[&str]| DaiBulkContextEdit {
+        add_tags: texts(add),
+        remove_tags: texts(remove),
+        ..DaiBulkContextEdit::default()
+    };
+    let selected = |tag: &str| {
+        f.listed(&DaiDeviceFilter {
+            tags: Some(texts(&[tag])),
+            ..DaiDeviceFilter::default()
+        })
+    };
+
+    // Within one set: the forms of sigma, alone and at the end of a word, and
+    // the sharp s. The dotless i is a letter of its own.
+    f.edit_now(
+        first,
+        &tags(&[
+            "Σ", "ς", "σ", "ΟΔΟΣ", "οδος", "οδοσ", "Straße", "STRASSE", "STRAẞE", "ı", "I", "i",
+        ]),
+    )
+    .unwrap();
+    assert_eq!(f.device(first).tags, ["I", "Straße", "ı", "ΟΔΟΣ", "Σ"]);
+
+    // Both added and removed.
+    for (add, remove) in [("Σ", "ς"), ("ς", "Σ"), ("ς", "σ"), ("ß", "SS")] {
+        assert_eq!(
+            f.unchanged(|| f.bulk(&[first], &bulk(&[add], &[remove]))),
+            DaiDeviceError::TagAddedAndRemoved,
+            "{add} {remove}"
+        );
+    }
+    // Added to and removed from the stored ones.
+    let version = f.device(first).version;
+    f.bulk(&[first], &bulk(&["ς", "strasse"], &[])).unwrap();
+    assert_eq!(f.device(first).version, version);
+    f.bulk(&[first], &bulk(&[], &["οδοσ", "strasse", "i"]))
+        .unwrap();
+    assert_eq!(f.device(first).tags, ["ı", "Σ"]);
+
+    // The filter and the tag list.
+    f.edit_now(second, &tags(&["ς"])).unwrap();
+    f.edit_now(third, &tags(&["ς", "i"])).unwrap();
+    for tag in ["Σ", "ς", "σ"] {
+        assert_eq!(selected(tag), BTreeSet::from([first, second, third]));
+    }
+    assert_eq!(selected("I"), BTreeSet::from([third]));
+    let expected = [("i", 1), ("ı", 1), ("ς", 3)].map(|(tag, count)| (tag.to_string(), count));
+    assert_eq!(f.tag_list(), expected);
+
+    // The union of a merge.
+    f.merge(first, &[second, third]).unwrap();
+    assert_eq!(f.device(first).tags, ["i", "ı", "Σ"]);
+}
+
+#[test]
 fn an_edit_takes_each_limit_and_refuses_one_above() {
     let f = setup();
     let device = f.imported("asset-1", 1);

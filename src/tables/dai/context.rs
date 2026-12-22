@@ -75,7 +75,7 @@ pub enum DaiValueChange<T> {
 ///
 /// Whitespace around a tag and the owner is removed first; a tag that is
 /// then empty is ignored, and such an owner is none. Tags that differ only
-/// in case are one, spelled as the first of them.
+/// in case, by Unicode case folding, are one, spelled as the first of them.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DaiDeviceContextEdit {
     /// The whole new set of tags: up to [`DAI_DEVICE_MAX_TAGS`] of up to
@@ -158,13 +158,41 @@ impl From<OverLimit> for DaiImportRowError {
     }
 }
 
-/// Tags by their text ignoring case, each with its spelling.
+/// Returns the key `tag` is compared and ordered by: tags that differ only
+/// in case, and no others, have the same key.
+///
+/// It tells the same tags apart as Unicode default case folding, which
+/// lowercase alone does not: `Σ`, `σ` and the final `ς` are one letter, and
+/// `ß` is `SS`. Going through uppercase brings the forms of a letter
+/// together, and going character by character keeps a letter's place in the
+/// word out of it.
+fn tag_key(tag: &str) -> String {
+    // Unicode case folding keeps it apart from `i`, although both have the
+    // uppercase `I`.
+    const DOTLESS_I: char = '\u{131}';
+
+    let mut key = String::with_capacity(tag.len());
+    for c in tag.chars() {
+        if c == DOTLESS_I {
+            key.push(c);
+        } else {
+            // Lowercase first, as `ẞ` is its own uppercase, unlike `ß`.
+            key.extend(
+                c.to_lowercase()
+                    .flat_map(char::to_uppercase)
+                    .flat_map(char::to_lowercase),
+            );
+        }
+    }
+    key
+}
+
+/// Tags by their [`tag_key`], each with its spelling.
 type TagSet = BTreeMap<String, String>;
 
 /// Adds `tag` to `set`, unless that has it in some spelling.
 fn add_tag(set: &mut TagSet, tag: &str) {
-    set.entry(tag.to_lowercase())
-        .or_insert_with(|| tag.to_string());
+    set.entry(tag_key(tag)).or_insert_with(|| tag.to_string());
 }
 
 /// Returns `given`, each trimmed, without the empty ones.
@@ -474,7 +502,7 @@ impl Dai<'_> {
         for (_, row) in self.devices_in(&snapshot, customer)? {
             for tag in row.tags {
                 *tags
-                    .entry(tag.to_lowercase())
+                    .entry(tag_key(&tag))
                     .or_default()
                     .entry(tag)
                     .or_default() += 1;
@@ -510,7 +538,7 @@ impl<'f> ContextFilter<'f> {
             tags: filter
                 .tags
                 .as_ref()
-                .map(|tags| trimmed_tags(tags).map(str::to_lowercase).collect()),
+                .map(|tags| trimmed_tags(tags).map(tag_key).collect()),
             criticalities: filter.criticalities.as_deref(),
             owner: filter
                 .owner
@@ -525,14 +553,14 @@ impl<'f> ContextFilter<'f> {
     /// Returns whether the device of `row` matches.
     pub(super) fn matches(&self, row: &DeviceRow) -> bool {
         let owner = row.owner.as_deref();
-        self.tags.as_ref().is_none_or(|tags| {
-            row.tags
-                .iter()
-                .any(|tag| tags.contains(tag.to_lowercase().as_str()))
-        }) && self.criticalities.is_none_or(|criticalities| {
-            criticalities.contains(&row.criticality.unwrap_or(DaiCriticality::Normal))
-        }) && (self.owner.is_empty()
-            || owner.is_some_and(|owner| owner.to_lowercase().contains(&self.owner)))
+        self.tags
+            .as_ref()
+            .is_none_or(|tags| row.tags.iter().any(|tag| tags.contains(&tag_key(tag))))
+            && self.criticalities.is_none_or(|criticalities| {
+                criticalities.contains(&row.criticality.unwrap_or(DaiCriticality::Normal))
+            })
+            && (self.owner.is_empty()
+                || owner.is_some_and(|owner| owner.to_lowercase().contains(&self.owner)))
             && self
                 .without_owner
                 .is_none_or(|without| without == owner.is_none())

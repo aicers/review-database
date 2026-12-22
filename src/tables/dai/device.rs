@@ -268,7 +268,7 @@ pub(crate) struct DeviceRow {
     /// asset id.
     pub(crate) operator_asset_id: Option<String>,
     /// The tags an operator set, trimmed and none empty, each once ignoring
-    /// case, ordered by their lowercase form.
+    /// case, ordered by their case-folded form.
     pub(crate) tags: Vec<String>,
     /// The person in charge an operator set, trimmed and never empty.
     pub(crate) owner: Option<String>,

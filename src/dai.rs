@@ -86,7 +86,8 @@
 //! - **tags**: a set of up to [`DAI_DEVICE_MAX_TAGS`](crate::DAI_DEVICE_MAX_TAGS)
 //!   texts of up to [`DAI_TAG_MAX_CHARS`](crate::DAI_TAG_MAX_CHARS)
 //!   characters. Tags that differ only in case are one tag, which keeps the
-//!   spelling it was set in;
+//!   spelling it was set in. Wherever tags are compared, this is by Unicode
+//!   case folding: `Σ` and `ς` are the same, and so are `ß` and `SS`;
 //! - **owner**: the person in charge, of up to
 //!   [`DAI_OWNER_MAX_CHARS`](crate::DAI_OWNER_MAX_CHARS) characters, or none;
 //! - **criticality**: a [`DaiCriticality`](crate::DaiCriticality), or not
