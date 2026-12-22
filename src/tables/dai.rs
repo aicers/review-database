@@ -90,6 +90,13 @@
 //!   (customer, site, IP), and the devices O20 created per (customer, site,
 //!   UTC hour).
 //!
+//! Two more hold what observations changed across a customer, for a reader
+//! that follows it; see `change_feed`:
+//!
+//! - `dai change feed`: each change with the times it was recorded and
+//!   observed, keyed by (customer, sequence number);
+//! - `dai change feed heads`: the last sequence number of each customer.
+//!
 //! One more, `dai classification recompute`, holds a single row: how far
 //! bringing the devices of every customer to the applied classification pack
 //! has come; see `recompute`.
@@ -160,6 +167,7 @@ pub use account_read::{
 mod active_query;
 mod apply;
 mod binding;
+mod change_feed;
 mod classify;
 mod cursor;
 mod device;
@@ -206,6 +214,11 @@ pub use self::active_query::{
     DaiIpActiveQuery, DaiSiteActiveQuery,
 };
 pub use self::apply::{DAI_APPLY_DEFAULT_MAX_COUNT, DaiPendingHead};
+pub use self::change_feed::{
+    DAI_CHANGE_FEED_MAX_EXAMINED, DAI_CHANGE_FEED_MAX_LIMIT, DaiDeviceCheck, DaiFeedChange,
+    DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage,
+    DaiFeedRequest,
+};
 pub(crate) use self::cursor::{is_marked_restored, mark_restored};
 pub use self::device_read::{
     DAI_DEVICES_BY_ID_MAX_IDS, DAI_SEARCH_MAX_MATCHES, DaiActivity, DaiAliasReason, DaiBindingSpan,
@@ -1117,6 +1130,8 @@ pub(crate) struct Dai<'d> {
     fingerprint_labels: Map<'d>,
     software: Map<'d>,
     changes: Map<'d>,
+    change_feed: Map<'d>,
+    change_feed_heads: Map<'d>,
     accounts: Map<'d>,
     account_names: Map<'d>,
     account_bare_names: Map<'d>,
@@ -1193,6 +1208,8 @@ impl<'d> Dai<'d> {
             software_products: Map::open(db, super::DAI_SOFTWARE_PRODUCTS)?,
             software: Map::open(db, super::DAI_SOFTWARE_STRINGS)?,
             changes: Map::open(db, super::DAI_DEVICE_CHANGES)?,
+            change_feed: Map::open(db, super::DAI_CHANGE_FEED)?,
+            change_feed_heads: Map::open(db, super::DAI_CHANGE_FEED_HEADS)?,
             accounts: Map::open(db, super::DAI_ACCOUNTS)?,
             account_names: Map::open(db, super::DAI_ACCOUNT_NAMES)?,
             account_bare_names: Map::open(db, super::DAI_ACCOUNT_BARE_NAMES)?,

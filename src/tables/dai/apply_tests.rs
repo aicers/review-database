@@ -11,6 +11,7 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use super::apply::{set_apply_scanned_hook, set_before_apply_commit_hook};
+use super::change_feed::FeedChange;
 use super::cursor::{DAY, date_of, pair_key, slot_floor};
 use super::device::{
     Activity, AliasReason, AliasRow, BindingRow, ChangeEntry, ChangeKind, ChangeOp, ChangeSource,
@@ -49,7 +50,7 @@ const SERVER: &str = "10.0.0.254";
 /// The confirmed Kerberos realm of [`CUSTOMER`].
 const REALM: &str = "CORP.EXAMPLE";
 /// The DAI device column families.
-const DEVICE_FAMILIES: [&str; 25] = [
+const DEVICE_FAMILIES: [&str; 27] = [
     super::super::DAI_RESOLVER_POINTS,
     super::super::DAI_DEVICES,
     super::super::DAI_DEVICE_IDENTIFIERS,
@@ -67,6 +68,8 @@ const DEVICE_FAMILIES: [&str; 25] = [
     super::super::DAI_DEVICE_ATTRIBUTES,
     super::super::DAI_DEVICE_CLASSIFICATION,
     super::super::DAI_DEVICE_CHANGES,
+    super::super::DAI_CHANGE_FEED,
+    super::super::DAI_CHANGE_FEED_HEADS,
     super::super::DAI_ACCOUNTS,
     super::super::DAI_ACCOUNT_NAMES,
     super::super::DAI_ACCOUNT_BARE_NAMES,
@@ -2281,6 +2284,16 @@ fn customer_deletion_removes_the_device_rows_of_the_customer_only() {
                 last: NOON,
             },
         );
+        // The applications above fall in the learning period.
+        let created = FeedChange::NewDevice {
+            device: Uuid::nil(),
+        };
+        f.dai()
+            .write(|txn| {
+                f.dai()
+                    .append_changes(txn, customer, NOON, NOON, vec![created.clone()])
+            })
+            .unwrap();
     }
     f.lease(A, &Lease::ack(m(10), "10.0.0.1", 1));
     // The rows of the other customer, keys and values, in every device

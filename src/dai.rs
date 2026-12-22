@@ -74,6 +74,25 @@
 //! one change entry, and only when a value actually changes. Their refusals
 //! are a [`DaiDeviceError`](crate::DaiDeviceError) inside the error.
 //!
+//! # The change feed
+//!
+//! [`Store::dai_change_feed`] lists what changed across a customer, in the
+//! order it was written, where a device's change history is per device and
+//! timed by observation. Each change has a *sequence number*, the larger of
+//! the customer's last number plus 1 and "now" in microseconds, assigned in
+//! the transaction that makes the change. A reader that saw number *n*
+//! therefore never finds a smaller one appear later, and a store restored
+//! from a backup continues above the numbers it gave before.
+//!
+//! [`DaiFeedChange`](crate::DaiFeedChange) defines twelve kinds. Four are
+//! written, by [`Store::apply_dai_slot`] only, which says when; nothing
+//! writes the other eight yet. A change made by an operator, an import, a
+//! merge, a split, retention or the recompute after a pack change is not in
+//! the feed, nor is one of the customer's first 7 days after device
+//! identification was last turned on. The feed starts empty and is not
+//! filled from the change histories. It keeps a change for 180 days after it
+//! was recorded, and the last number for as long as the customer exists.
+//!
 //! # Unknown fingerprints and labels
 //!
 //! [`Store::dai_unknown_fingerprints`] lists DHCP and SYN fingerprints the
@@ -157,12 +176,13 @@ use uuid::Uuid;
 
 use crate::{
     DaiAccountDetail, DaiAccountFilter, DaiAccountKind, DaiAccountListRow, DaiActivityChange,
-    DaiCollectionStatus, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceListRow, DaiIdentifier,
-    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
-    DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest,
-    DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
-    DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult, DaiSettings,
-    DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome, DaiVerdict, Store,
+    DaiCollectionStatus, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceListRow, DaiFeedPage,
+    DaiFeedRequest, DaiIdentifier, DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter,
+    DaiIpDeviceRow, DaiLogon, DaiLogonKey, DaiNetbiosRealm, DaiNetbiosRealms,
+    DaiOperatorClassification, DaiPage, DaiPageRequest, DaiPendingHead, DaiRecomputeState,
+    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
+    DaiResolveOptions, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry,
+    DaiSharedIps, DaiSite, DaiStoreOutcome, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -237,6 +257,11 @@ impl Store {
     /// transaction, the customer's recompute progress, so that
     /// [`recompute_dai_customer`](Self::recompute_dai_customer) brings its
     /// devices to a classification pack applied while it was off.
+    ///
+    /// Turning `device_account_identification` on starts a learning period
+    /// of 7 days, in which observations write nothing to the customer's
+    /// change feed (see [`apply_dai_slot`](Self::apply_dai_slot)). Turning an
+    /// observation kind on starts none.
     ///
     /// # Errors
     ///
@@ -699,7 +724,8 @@ impl Store {
     /// for update before its bindings and evidence and write it, so a writer
     /// of the address racing the deletion conflicts; its fixed IPs,
     /// conflicts, services, software strings, DHCP fingerprints, observed
-    /// attributes, device classifications and device changes; its pending
+    /// attributes, device classifications and device changes; its change
+    /// feed with the feed's last number; its pending
     /// `NetBIOS` logons, `NetBIOS` realm table with its learned realms,
     /// account aliases, logons, account evidence, account bare-name and name
     /// index entries and accounts; its O20 (ARP) counting rows, switch
@@ -920,7 +946,10 @@ impl Store {
     ///    binding with that identifier as its evidence identifier;
     /// 5. removes the names of every source except operator last seen more
     ///    than 180 days ago, with one change entry of source expiry per device; a name
-    ///    an operator set never expires.
+    ///    an operator set never expires;
+    /// 6. deletes the changes of the change feeds recorded more than 180 days
+    ///    ago, whenever they were observed; the last number of each customer
+    ///    stays (see [`dai_change_feed`](Self::dai_change_feed)).
     ///
     /// The services, software strings, DHCP fingerprints and observed
     /// attributes are deleted device by device, the fingerprints of a MAC
@@ -1386,6 +1415,28 @@ impl Store {
     ///   and writes one change entry. A change of an inferred value is one,
     ///   in the same entry as the observation's other changes of the device,
     ///   with the observation's kind as its source.
+    /// - **Change feed.** An observation also appends what it changed to the
+    ///   customer's change feed (see
+    ///   [`dai_change_feed`](Self::dai_change_feed)), recorded at `now` and
+    ///   observed at the time of the device's change entry:
+    ///   - `NewDevice`, if it creates the device, also by evidence aging;
+    ///   - `DeviceTypeChanged` and `OsChanged`, if the type, or the OS
+    ///     family, has a value of grade medium or higher both before and
+    ///     after and the two differ. An empty or conflicting field has no
+    ///     value, and a change of only the OS name or version is none;
+    ///   - `RolesChanged`, if the set of the roles of grade medium or higher
+    ///     differs, with everything it adds and removes, a role whose grade
+    ///     crosses medium included.
+    ///
+    ///   A value or role an operator set has no grade and counts as medium
+    ///   or higher. The last three are not written if the device's stored
+    ///   classification was computed with another pack version than the new
+    ///   one, or with none or never while a pack is applied, because the
+    ///   change may come from the pack; a device the observation creates has
+    ///   none, and its roles are written as added. A recomputation of
+    ///   bindings writes nothing, and nor does an observation whose time is
+    ///   before the end of the customer's learning period, 7 days after its
+    ///   last-enabled time, or of a customer that has none.
     ///
     /// Applying reads no per-kind enablement: receipt drops disabled kinds
     /// when a send finishes. Turning one off leaves already queued rows
@@ -1397,7 +1448,7 @@ impl Store {
     /// receive only newly applied observations, without migration or
     /// backfill. Backups and online restores preserve the fingerprint,
     /// attribute, account, `NetBIOS` learning, `NetBIOS` realm, account alias
-    /// and O20 tables.
+    /// and O20 tables, and the change feeds.
     ///
     /// The transaction reads the customer's `dai site policy guard` row for
     /// update, without incrementing it, before the configuration, so a
@@ -1407,7 +1458,9 @@ impl Store {
     /// pending observation it applies for update, so a store overwriting it
     /// conflicts; and reads each address's `dai ip state` row for update
     /// before its bindings or evidence, writing it whenever it changes them,
-    /// so two applications at one address conflict. It conflicts likewise
+    /// so two applications at one address conflict. One that appends to the
+    /// change feed reads the feed's last number for update and writes it, so
+    /// two of one customer conflict too. It conflicts likewise
     /// with any other write that computes one of the same devices, and with
     /// an apply of a classification pack if it computes any.
     ///
@@ -2082,6 +2135,45 @@ impl Store {
         now: i64,
     ) -> Result<Vec<(Uuid, Option<DaiDeviceListRow>)>> {
         self.dai().devices_by_id(customer_id, ids, now)
+    }
+
+    /// Returns one page of the customer's change feed: the changes
+    /// observations made across its devices, by sequence number.
+    ///
+    /// The page has up to `request.limit` changes in `request.order`, of the
+    /// kinds and recorded times asked for. It starts after `request.from`,
+    /// which is excluded and need not be the number of a stored change, or,
+    /// without it, at the end the order names.
+    ///
+    /// To read on, pass
+    /// [`next_number`](crate::DaiFeedPage::next_number) as `from`; the
+    /// reading has ended when it is `None`. One call examines at most
+    /// [`DAI_CHANGE_FEED_MAX_EXAMINED`](crate::DAI_CHANGE_FEED_MAX_EXAMINED)
+    /// rows, so a page may hold fewer changes than the limit, or none, and
+    /// still have a next number. To follow the feed, read oldest first from
+    /// the last number seen: every later change has a larger number.
+    ///
+    /// Each device of a change is given as it is at `now`: its current id,
+    /// following the alias of an id merged away, its representative name and
+    /// the addresses [`dai_devices`](Self::dai_devices) gives as its current
+    /// IPs, or only the id if no row is left of it. Account ids are given as
+    /// stored. The whole page, the last number included, comes from one
+    /// database snapshot. A customer with no change has an empty page and
+    /// the last number 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaiFeedError::InvalidLimit`](crate::DaiFeedError::InvalidLimit)
+    /// inside the error if the limit is not 1 to
+    /// [`DAI_CHANGE_FEED_MAX_LIMIT`](crate::DAI_CHANGE_FEED_MAX_LIMIT), or an
+    /// error if the database operation fails.
+    pub fn dai_change_feed(
+        &self,
+        customer_id: u32,
+        request: &DaiFeedRequest,
+        now: i64,
+    ) -> Result<DaiFeedPage> {
+        self.dai().read_change_feed(customer_id, request, now)
     }
 
     /// Returns the page `page` selects of the customer's IP device rows that

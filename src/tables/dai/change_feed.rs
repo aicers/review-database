@@ -1,0 +1,762 @@
+//! The change feed of device identification (DAI): one list per customer of
+//! the changes observations make, numbered in the order they are written.
+//!
+//! Two column families hold it:
+//!
+//! - `dai change feed`, keyed by (customer, sequence number): a change with
+//!   the time it was recorded and the time it was observed;
+//! - `dai change feed heads`, keyed by customer: the customer's last
+//!   sequence number, which outlives the changes retention deletes.
+//!
+//! The history of a device (`dai device changes`) is keyed by device and
+//! timed by observation, so a late observation writes an entry in the past.
+//! The feed instead numbers what it gets in commit order, so that a reader
+//! continues from the last number it saw.
+//!
+//! # Sequence numbers
+//!
+//! A change gets the larger of the customer's last number plus 1 and "now"
+//! in microseconds, in the transaction that makes the change, which reads
+//! the customer's head row for update and writes it back. Two transactions
+//! writing changes of one customer therefore conflict, and the one that
+//! commits later numbers above the other. The part of "now" keeps a store
+//! restored from a backup above the numbers it gave after that backup.
+//!
+//! # Stored rows
+//!
+//! Rows are stored with `bincode`, which writes the position of a variant
+//! and no field names. Adding, removing, reordering or changing a variant or
+//! a field of [`FeedChange`] or of an enum it holds can make stored rows
+//! unreadable, so all twelve kinds are defined although only the four of
+//! [`push_created`] and [`push_classification`] are written yet. No device
+//! name, account name or identifier value is stored.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result};
+use rocksdb::IteratorMode;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+use super::{
+    Dai, DaiCurrentIp, DaiIdentifierKind, DaiRead, DaiSettings, DaiTimeRange, KeyReader, KeyWriter,
+    Snapshot, Txn,
+    cursor::DAY,
+    customer_key,
+    device::{DeviceRow, IdentifierKind, device_key},
+    device_read::current_ips,
+};
+use crate::classification::{
+    DaiConfidence, DaiDeviceClassification, DaiDeviceRole, DaiDeviceType, DaiInferredField,
+    DaiOsFamily,
+};
+
+/// The most changes one
+/// [`Store::dai_change_feed`](crate::Store::dai_change_feed) call returns.
+pub const DAI_CHANGE_FEED_MAX_LIMIT: usize = 500;
+/// The most rows one
+/// [`Store::dai_change_feed`](crate::Store::dai_change_feed) call examines,
+/// matching or not.
+pub const DAI_CHANGE_FEED_MAX_EXAMINED: usize = 10_000;
+/// How long after the customer's last-enabled time an observation writes no
+/// change: 7 days.
+const LEARNING_PERIOD: i64 = 7 * DAY;
+/// The age after which a change is deleted, by its recorded time: 180 days.
+const FEED_AGE: i64 = 180 * DAY;
+/// The number of nanoseconds in a microsecond.
+const NANOS_PER_MICRO: i64 = 1_000;
+
+/// A refusal of a read of the change feed, returned inside `anyhow::Error`
+/// so callers can use `downcast_ref`.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum DaiFeedError {
+    /// The limit is not between 1 and [`DAI_CHANGE_FEED_MAX_LIMIT`].
+    #[error("a change feed read returns 1 to {DAI_CHANGE_FEED_MAX_LIMIT} changes, not {limit}")]
+    InvalidLimit { limit: usize },
+}
+
+/// The order a change feed is read in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DaiFeedOrder {
+    /// By increasing sequence number.
+    OldestFirst,
+    /// By decreasing sequence number.
+    NewestFirst,
+}
+
+/// The changes one [`Store::dai_change_feed`](crate::Store::dai_change_feed)
+/// call reads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiFeedRequest {
+    pub order: DaiFeedOrder,
+    /// The sequence number to continue from in `order`, itself excluded;
+    /// `None` starts at the end `order` names.
+    pub from: Option<u64>,
+    /// The most changes to return, 1 to [`DAI_CHANGE_FEED_MAX_LIMIT`].
+    pub limit: usize,
+    /// The kinds to return; `None` returns every kind.
+    pub kinds: Option<Vec<DaiFeedChangeKind>>,
+    /// The recorded times to return, both ends included; `None` returns
+    /// every time.
+    pub recorded: Option<DaiTimeRange>,
+}
+
+/// A page of a customer's change feed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiFeedPage {
+    /// The matching changes, in the order asked for.
+    pub changes: Vec<DaiFeedEntry>,
+    /// The number to continue from: that of the last row examined if any
+    /// row, matching or not, lies beyond it, else `None`.
+    pub next_number: Option<u64>,
+    /// The customer's last sequence number, 0 if it never had a change. It
+    /// stays when retention deletes the changes.
+    pub last_number: u64,
+}
+
+/// A change of a customer's change feed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiFeedEntry {
+    /// The sequence number, which increases in the order the customer's
+    /// changes are written. Numbers are not consecutive.
+    pub number: u64,
+    /// When the operation that made the change ran, in nanoseconds since the
+    /// UNIX epoch.
+    pub recorded_at: i64,
+    /// The time of the observation that made the change, in nanoseconds
+    /// since the UNIX epoch; a late observation has an old one.
+    pub observed_at: i64,
+    pub change: DaiFeedChange,
+}
+
+/// A device of a change, as it is when the feed is read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiFeedDevice {
+    /// The current device id: a stored id that was merged away is followed
+    /// to the device it now names.
+    pub device: Uuid,
+    /// `None` if the device has no name or no row is left of it.
+    pub representative_name: Option<String>,
+    /// The bindings in effect at the time of the read, as
+    /// [`DaiDeviceListRow::current_ips`](crate::DaiDeviceListRow::current_ips)
+    /// gives them; empty if no row is left of the device.
+    pub current_ips: Vec<DaiCurrentIp>,
+}
+
+/// What changed, with its devices as they are now.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DaiFeedChange {
+    /// An observation created a device, also when it did because the
+    /// identifier's evidence aged out on another device.
+    NewDevice { device: DaiFeedDevice },
+    /// The type of a device changed from one value to another.
+    DeviceTypeChanged {
+        device: DaiFeedDevice,
+        before: DaiDeviceType,
+        after: DaiDeviceType,
+    },
+    /// The OS family of a device changed from one value to another.
+    OsChanged {
+        device: DaiFeedDevice,
+        before: DaiOsFamily,
+        after: DaiOsFamily,
+    },
+    /// The roles of a device changed.
+    RolesChanged {
+        device: DaiFeedDevice,
+        added: BTreeSet<DaiDeviceRole>,
+        removed: BTreeSet<DaiDeviceRole>,
+    },
+    /// A device offers a service it did not.
+    ServiceNew {
+        device: DaiFeedDevice,
+        port: u16,
+        /// The IP protocol number.
+        protocol: u8,
+    },
+    /// A device runs a version of a product it did not.
+    SoftwareVersionNew {
+        device: DaiFeedDevice,
+        product: String,
+        version: String,
+    },
+    /// An account was used on a device for the first time.
+    AccountFirstDevice {
+        /// The account id as stored; an alias is not followed.
+        account: Uuid,
+        device: DaiFeedDevice,
+    },
+    /// A privileged account was used on a device for the first time.
+    PrivilegedAccountFirstDevice {
+        /// The account id as stored; an alias is not followed.
+        account: Uuid,
+        device: DaiFeedDevice,
+    },
+    /// Several devices claimed one identifier.
+    ConflictOpened {
+        conflict: Uuid,
+        identifier_kind: DaiIdentifierKind,
+        /// The current devices of the conflict, each once, ordered by the
+        /// ids stored; devices merged since are one.
+        devices: Vec<DaiFeedDevice>,
+    },
+    /// A device came to match a check.
+    CheckMatched {
+        check: DaiDeviceCheck,
+        device: DaiFeedDevice,
+    },
+    /// The coverage of a site fell below its threshold.
+    CoverageLow {
+        /// The site token.
+        site: String,
+        /// The coverage, a whole percent from 0 to 100.
+        percent: u8,
+        /// The threshold, a whole percent from 0 to 100.
+        threshold: u8,
+    },
+    /// The coverage of a site is no longer below its threshold.
+    CoverageRecovered {
+        /// The site token.
+        site: String,
+        /// The coverage, a whole percent from 0 to 100.
+        percent: u8,
+        /// The threshold, a whole percent from 0 to 100.
+        threshold: u8,
+    },
+}
+
+/// The kind of a change of the change feed.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum DaiFeedChangeKind {
+    NewDevice,
+    DeviceTypeChanged,
+    OsChanged,
+    RolesChanged,
+    ServiceNew,
+    SoftwareVersionNew,
+    AccountFirstDevice,
+    PrivilegedAccountFirstDevice,
+    ConflictOpened,
+    CheckMatched,
+    CoverageLow,
+    CoverageRecovered,
+}
+
+/// A check a device can match.
+///
+/// It is stored in the change feed by position: see the module's note on
+/// stored rows.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum DaiDeviceCheck {
+    /// The operating system is past its end of life.
+    EolOs,
+    /// The device has no endpoint agent.
+    EndpointMissing,
+    /// The device is critical and has no owner.
+    CriticalWithoutOwner,
+    /// The device is a mobile one in a server range.
+    MobileInServerRange,
+}
+
+/// The stored value of a `dai change feed` row, keyed by (customer, sequence
+/// number).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct FeedRow {
+    /// The "now" of the operation that wrote the change.
+    pub(super) recorded_at: i64,
+    /// The time the device's change entry gets: the observation's order-key
+    /// time.
+    pub(super) observed_at: i64,
+    pub(super) change: FeedChange,
+}
+
+/// A change as stored: [`DaiFeedChange`] with device ids for the devices.
+///
+/// The variants and their fields are fixed: see the module's note on stored
+/// rows.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) enum FeedChange {
+    NewDevice {
+        device: Uuid,
+    },
+    DeviceTypeChanged {
+        device: Uuid,
+        before: DaiDeviceType,
+        after: DaiDeviceType,
+    },
+    OsChanged {
+        device: Uuid,
+        before: DaiOsFamily,
+        after: DaiOsFamily,
+    },
+    RolesChanged {
+        device: Uuid,
+        added: BTreeSet<DaiDeviceRole>,
+        removed: BTreeSet<DaiDeviceRole>,
+    },
+    ServiceNew {
+        device: Uuid,
+        port: u16,
+        protocol: u8,
+    },
+    SoftwareVersionNew {
+        device: Uuid,
+        product: String,
+        version: String,
+    },
+    AccountFirstDevice {
+        account: Uuid,
+        device: Uuid,
+    },
+    PrivilegedAccountFirstDevice {
+        account: Uuid,
+        device: Uuid,
+    },
+    ConflictOpened {
+        conflict: Uuid,
+        identifier_kind: IdentifierKind,
+        devices: BTreeSet<Uuid>,
+    },
+    CheckMatched {
+        check: DaiDeviceCheck,
+        device: Uuid,
+    },
+    CoverageLow {
+        site: String,
+        percent: u8,
+        threshold: u8,
+    },
+    CoverageRecovered {
+        site: String,
+        percent: u8,
+        threshold: u8,
+    },
+}
+
+impl FeedChange {
+    fn kind(&self) -> DaiFeedChangeKind {
+        match self {
+            Self::NewDevice { .. } => DaiFeedChangeKind::NewDevice,
+            Self::DeviceTypeChanged { .. } => DaiFeedChangeKind::DeviceTypeChanged,
+            Self::OsChanged { .. } => DaiFeedChangeKind::OsChanged,
+            Self::RolesChanged { .. } => DaiFeedChangeKind::RolesChanged,
+            Self::ServiceNew { .. } => DaiFeedChangeKind::ServiceNew,
+            Self::SoftwareVersionNew { .. } => DaiFeedChangeKind::SoftwareVersionNew,
+            Self::AccountFirstDevice { .. } => DaiFeedChangeKind::AccountFirstDevice,
+            Self::PrivilegedAccountFirstDevice { .. } => {
+                DaiFeedChangeKind::PrivilegedAccountFirstDevice
+            }
+            Self::ConflictOpened { .. } => DaiFeedChangeKind::ConflictOpened,
+            Self::CheckMatched { .. } => DaiFeedChangeKind::CheckMatched,
+            Self::CoverageLow { .. } => DaiFeedChangeKind::CoverageLow,
+            Self::CoverageRecovered { .. } => DaiFeedChangeKind::CoverageRecovered,
+        }
+    }
+}
+
+/// Rows of a feed with their sequence numbers.
+type NumberedRows = Vec<(u64, FeedRow)>;
+
+pub(super) fn feed_key(customer: u32, number: u64) -> Vec<u8> {
+    KeyWriter::default().u32(customer).u64(number).finish()
+}
+
+/// Decodes the key of a `dai change feed` row into its sequence number.
+fn decode_feed_key(key: &[u8]) -> Result<u64> {
+    let mut reader = KeyReader::new(key);
+    reader.u32()?;
+    let number = reader.u64()?;
+    reader.finish()?;
+    Ok(number)
+}
+
+/// Returns whether an observation at `observed_at` falls before the end of
+/// the learning period of a customer with `settings`: 7 days from its
+/// last-enabled time. That of a customer never enabled has not ended.
+pub(super) fn is_learning(settings: &DaiSettings, observed_at: i64) -> bool {
+    settings
+        .last_enabled_time
+        .is_none_or(|enabled| observed_at < enabled.saturating_add(LEARNING_PERIOD))
+}
+
+/// Returns whether `grade` is medium or higher, as that of a value an
+/// operator set, which has none, counts.
+fn is_sure(grade: Option<DaiConfidence>) -> bool {
+    grade.is_none_or(|grade| grade >= DaiConfidence::Medium)
+}
+
+/// Returns the values of `before` and `after` if both have one of grade
+/// medium or higher and the two differ. A field in conflict has no value.
+fn changed_value<T: Copy + PartialEq>(
+    before: &DaiInferredField<T>,
+    after: &DaiInferredField<T>,
+) -> Option<(T, T)> {
+    let sure = |field: &DaiInferredField<T>| {
+        field
+            .inferred
+            .as_ref()
+            .filter(|inferred| is_sure(inferred.grade))
+            .map(|inferred| inferred.value)
+    };
+    let (before, after) = (sure(before)?, sure(after)?);
+    (before != after).then_some((before, after))
+}
+
+/// Adds to `changes` that an observation created `device`.
+pub(super) fn push_created(changes: &mut Vec<FeedChange>, device: Uuid) {
+    changes.push(FeedChange::NewDevice { device });
+}
+
+/// Adds to `changes` what an observation changed of the type, the OS family
+/// and the roles of `device`, whose stored classification `before` it
+/// replaces by `after`.
+///
+/// It adds nothing if `before` was computed with another pack version, or
+/// with none or never while a pack is applied now, since the difference may
+/// come from the pack. That does not hold for a device the observation
+/// `created`, which had no classification a pack could have changed.
+pub(super) fn push_classification(
+    changes: &mut Vec<FeedChange>,
+    device: Uuid,
+    created: bool,
+    before: &DaiDeviceClassification,
+    after: &DaiDeviceClassification,
+) {
+    if !created && before.pack_version != after.pack_version {
+        return;
+    }
+    if let Some((before, after)) = changed_value(&before.device_type, &after.device_type) {
+        changes.push(FeedChange::DeviceTypeChanged {
+            device,
+            before,
+            after,
+        });
+    }
+    if let Some((before, after)) = changed_value(&before.os_family, &after.os_family) {
+        changes.push(FeedChange::OsChanged {
+            device,
+            before,
+            after,
+        });
+    }
+    let sure_roles = |classification: &DaiDeviceClassification| -> BTreeSet<DaiDeviceRole> {
+        classification
+            .roles
+            .iter()
+            .filter(|entry| is_sure(entry.grade))
+            .map(|entry| entry.role)
+            .collect()
+    };
+    let (before, after) = (sure_roles(before), sure_roles(after));
+    if before != after {
+        changes.push(FeedChange::RolesChanged {
+            device,
+            added: after.difference(&before).copied().collect(),
+            removed: before.difference(&after).copied().collect(),
+        });
+    }
+}
+
+impl Dai<'_> {
+    /// Appends `changes`, observed at `observed_at`, to the customer's
+    /// change feed within `txn`, the transaction that makes them, at `now`.
+    ///
+    /// It reads the customer's head row for update and writes it back, so
+    /// two transactions appending to one feed conflict.
+    pub(super) fn append_changes(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        now: i64,
+        observed_at: i64,
+        changes: Vec<FeedChange>,
+    ) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let head = customer_key(customer);
+        let mut last: u64 = Self::get_row(txn, &self.change_feed_heads, &head)?.unwrap_or_default();
+        // A "now" before the epoch has no number of its own.
+        let floor = u64::try_from(now.div_euclid(NANOS_PER_MICRO)).unwrap_or_default();
+        for change in changes {
+            last = last
+                .checked_add(1)
+                .context("the DAI change feed has no sequence number left")?
+                .max(floor);
+            Self::put_row(
+                txn,
+                &self.change_feed,
+                &feed_key(customer, last),
+                &FeedRow {
+                    recorded_at: now,
+                    observed_at,
+                    change,
+                },
+            )?;
+        }
+        Self::put_row(txn, &self.change_feed_heads, &head, &last)
+    }
+
+    /// Returns the page `request` selects of the customer's change feed, at
+    /// `now`, as [`Store::dai_change_feed`](crate::Store::dai_change_feed)
+    /// describes.
+    pub(crate) fn read_change_feed(
+        &self,
+        customer: u32,
+        request: &DaiFeedRequest,
+        now: i64,
+    ) -> Result<DaiFeedPage> {
+        if !(1..=DAI_CHANGE_FEED_MAX_LIMIT).contains(&request.limit) {
+            return Err(DaiFeedError::InvalidLimit {
+                limit: request.limit,
+            }
+            .into());
+        }
+        let snapshot = self.db.snapshot();
+        #[cfg(test)]
+        super::unknown_fingerprints::run_after_read_snapshot_hook(self.db);
+        let last_number =
+            Self::value_in(&snapshot, &self.change_feed_heads, &customer_key(customer))?
+                .unwrap_or_default();
+        let (rows, next_number) = self.feed_rows(&snapshot, customer, request)?;
+        let mut devices = FeedDevices {
+            dai: self,
+            snapshot: &snapshot,
+            customer,
+            now,
+            found: BTreeMap::new(),
+        };
+        let changes = rows
+            .into_iter()
+            .map(|(number, row)| {
+                Ok(DaiFeedEntry {
+                    number,
+                    recorded_at: row.recorded_at,
+                    observed_at: row.observed_at,
+                    change: devices.public_change(row.change)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(DaiFeedPage {
+            changes,
+            next_number,
+            last_number,
+        })
+    }
+
+    /// Returns the matching rows `request` selects, with their numbers, and
+    /// the number to continue from, if rows lie beyond the last one examined.
+    fn feed_rows(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        request: &DaiFeedRequest,
+    ) -> Result<(NumberedRows, Option<u64>)> {
+        let mut opts = rocksdb::ReadOptions::default();
+        opts.set_iterate_range(rocksdb::PrefixRange(customer_key(customer)));
+        let mode = match request.order {
+            DaiFeedOrder::OldestFirst => {
+                if let Some(from) = request.from {
+                    let Some(first) = from.checked_add(1) else {
+                        return Ok((Vec::new(), None));
+                    };
+                    opts.set_iterate_lower_bound(feed_key(customer, first));
+                }
+                IteratorMode::Start
+            }
+            DaiFeedOrder::NewestFirst => {
+                if let Some(from) = request.from {
+                    // The upper bound is exclusive.
+                    opts.set_iterate_upper_bound(feed_key(customer, from));
+                }
+                IteratorMode::End
+            }
+        };
+        let mut rows = Vec::new();
+        let mut last_examined = None;
+        for (examined, entry) in snapshot
+            .iter_rows(&self.change_feed, opts, mode)
+            .enumerate()
+        {
+            let (key, value) = entry.context("cannot read the DAI change feed")?;
+            if rows.len() == request.limit || examined == DAI_CHANGE_FEED_MAX_EXAMINED {
+                return Ok((rows, last_examined));
+            }
+            let number = decode_feed_key(&key)?;
+            last_examined = Some(number);
+            let row: FeedRow = super::super::deserialize(&value)?;
+            if request
+                .recorded
+                .is_none_or(|range| (range.from..=range.to).contains(&row.recorded_at))
+                && request
+                    .kinds
+                    .as_ref()
+                    .is_none_or(|kinds| kinds.contains(&row.change.kind()))
+            {
+                rows.push((number, row));
+            }
+        }
+        Ok((rows, None))
+    }
+
+    /// Deletes the changes recorded more than 180 days before `now`. The
+    /// head rows stay, so numbers never start over.
+    pub(super) fn expire_change_feed(&self, now: i64) -> Result<()> {
+        let oldest = now.saturating_sub(FEED_AGE);
+        self.delete_where(&self.change_feed, |_, value| {
+            Ok(super::super::deserialize::<FeedRow>(value)?.recorded_at < oldest)
+        })
+    }
+}
+
+/// The devices of one read of a change feed, each read once.
+struct FeedDevices<'r, 'd> {
+    dai: &'r Dai<'d>,
+    snapshot: &'r Snapshot<'d>,
+    customer: u32,
+    now: i64,
+    /// The devices read so far, by stored id.
+    found: BTreeMap<Uuid, DaiFeedDevice>,
+}
+
+impl FeedDevices<'_, '_> {
+    /// Returns the current device the stored id `device` names, only its id
+    /// if no row is left of it.
+    fn get(&mut self, device: Uuid) -> Result<DaiFeedDevice> {
+        if let Some(found) = self.found.get(&device) {
+            return Ok(found.clone());
+        }
+        let (dai, snapshot, customer) = (self.dai, self.snapshot, self.customer);
+        let current = dai.current_or_same(snapshot, customer, device)?;
+        let row: Option<DeviceRow> =
+            Dai::value_in(snapshot, &dai.devices, &device_key(customer, current))?;
+        let found = match row {
+            Some(row) => DaiFeedDevice {
+                device: current,
+                representative_name: row.representative_name().map(str::to_string),
+                current_ips: current_ips(
+                    &dai.device_bindings_in(snapshot, customer, current)?,
+                    self.now,
+                ),
+            },
+            None => DaiFeedDevice {
+                device: current,
+                representative_name: None,
+                current_ips: Vec::new(),
+            },
+        };
+        self.found.insert(device, found.clone());
+        Ok(found)
+    }
+
+    /// Returns the current devices the stored ids `devices` name, in the
+    /// order of the ids, a device several of them name once.
+    fn get_each_once(&mut self, devices: BTreeSet<Uuid>) -> Result<Vec<DaiFeedDevice>> {
+        let mut current: Vec<DaiFeedDevice> = Vec::with_capacity(devices.len());
+        for device in devices {
+            let found = self.get(device)?;
+            if current.iter().all(|held| held.device != found.device) {
+                current.push(found);
+            }
+        }
+        Ok(current)
+    }
+
+    /// Returns `change` with its devices as they are now.
+    fn public_change(&mut self, change: FeedChange) -> Result<DaiFeedChange> {
+        Ok(match change {
+            FeedChange::NewDevice { device } => DaiFeedChange::NewDevice {
+                device: self.get(device)?,
+            },
+            FeedChange::DeviceTypeChanged {
+                device,
+                before,
+                after,
+            } => DaiFeedChange::DeviceTypeChanged {
+                device: self.get(device)?,
+                before,
+                after,
+            },
+            FeedChange::OsChanged {
+                device,
+                before,
+                after,
+            } => DaiFeedChange::OsChanged {
+                device: self.get(device)?,
+                before,
+                after,
+            },
+            FeedChange::RolesChanged {
+                device,
+                added,
+                removed,
+            } => DaiFeedChange::RolesChanged {
+                device: self.get(device)?,
+                added,
+                removed,
+            },
+            FeedChange::ServiceNew {
+                device,
+                port,
+                protocol,
+            } => DaiFeedChange::ServiceNew {
+                device: self.get(device)?,
+                port,
+                protocol,
+            },
+            FeedChange::SoftwareVersionNew {
+                device,
+                product,
+                version,
+            } => DaiFeedChange::SoftwareVersionNew {
+                device: self.get(device)?,
+                product,
+                version,
+            },
+            FeedChange::AccountFirstDevice { account, device } => {
+                DaiFeedChange::AccountFirstDevice {
+                    account,
+                    device: self.get(device)?,
+                }
+            }
+            FeedChange::PrivilegedAccountFirstDevice { account, device } => {
+                DaiFeedChange::PrivilegedAccountFirstDevice {
+                    account,
+                    device: self.get(device)?,
+                }
+            }
+            FeedChange::ConflictOpened {
+                conflict,
+                identifier_kind,
+                devices,
+            } => DaiFeedChange::ConflictOpened {
+                conflict,
+                identifier_kind: identifier_kind.into(),
+                devices: self.get_each_once(devices)?,
+            },
+            FeedChange::CheckMatched { check, device } => DaiFeedChange::CheckMatched {
+                check,
+                device: self.get(device)?,
+            },
+            FeedChange::CoverageLow {
+                site,
+                percent,
+                threshold,
+            } => DaiFeedChange::CoverageLow {
+                site,
+                percent,
+                threshold,
+            },
+            FeedChange::CoverageRecovered {
+                site,
+                percent,
+                threshold,
+            } => DaiFeedChange::CoverageRecovered {
+                site,
+                percent,
+                threshold,
+            },
+        })
+    }
+}

@@ -35,8 +35,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Dai, KeyReader, KeyWriter, RawRow, Txn, account::LogonKey, classify::Classifier, kind_number,
-    observation::IdHash, sensor_key,
+    Dai, KeyReader, KeyWriter, RawRow, Txn,
+    account::LogonKey,
+    change_feed::{FeedChange, push_classification, push_created},
+    classify::Classifier,
+    kind_number,
+    observation::IdHash,
+    sensor_key,
 };
 use crate::{
     Map,
@@ -1801,6 +1806,27 @@ impl DeviceEdits {
         time: i64,
         classifier: &Classifier,
     ) -> Result<()> {
+        self.flush_collecting(dai, txn, customer, source, time, classifier)
+            .map(|_| ())
+    }
+
+    /// Writes the edits as [`flush`](Self::flush) does, and returns what
+    /// they are to the customer's change feed: the devices created, and the
+    /// changes of a device's type, OS family and roles.
+    ///
+    /// Only the application of an observation puts them there. Every other
+    /// writer, the replay of an address's evidence included, calls
+    /// [`flush`](Self::flush).
+    pub(super) fn flush_collecting(
+        self,
+        dai: &Dai<'_>,
+        txn: &Txn<'_>,
+        customer: u32,
+        source: ChangeSource,
+        time: i64,
+        classifier: &Classifier,
+    ) -> Result<Vec<FeedChange>> {
+        let mut feed = Vec::new();
         // Every one is read for update before any input is: a fingerprint of
         // a MAC that moves between two of the devices may be missed by the
         // scan for one and conflict only on the row of the other.
@@ -1826,6 +1852,10 @@ impl DeviceEdits {
             )?;
         }
         for (device, mut edit) in self.edits {
+            let created = edit.kind == Some(ChangeKind::Created);
+            if created {
+                push_created(&mut feed, device);
+            }
             if let Some(before) = stored_results.get(&device) {
                 let key = device_key(customer, device);
                 if edit.deleted {
@@ -1834,6 +1864,7 @@ impl DeviceEdits {
                 } else {
                     let after = dai.classify(txn, customer, device, &edit.row, classifier)?;
                     edit.change_classification(before, &after)?;
+                    push_classification(&mut feed, device, created, before, &after);
                     Dai::put_row(txn, &dai.classifications, &key, &after)?;
                 }
             }
@@ -1860,7 +1891,7 @@ impl DeviceEdits {
                 Dai::put_row(txn, &dai.devices, &key, &edit.row)?;
             }
         }
-        Ok(())
+        Ok(feed)
     }
 }
 
