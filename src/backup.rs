@@ -1357,7 +1357,8 @@ mod tests {
                                       \"dai classification pack archives\", \
                                       \"dai classification packs\", \
                                       \"dai classification recompute\", \"dai conflicts\", \
-                                      \"dai counters\", \"dai cursors\", \
+                                      \"dai counters\", \"dai coverage daily\", \
+                                      \"dai coverage state\", \"dai cursors\", \
                                       \"dai customer settings\", \"dai device accounts\", \"dai device aliases\", \
                                       \"dai device attributes\", \"dai device bindings\", \"dai device changes\", \
                                       \"dai device classification\", \
@@ -1454,6 +1455,7 @@ mod tests {
         "dai shared ips",
     ];
     const CHANGE_FEED_FAMILIES: [&str; 2] = ["dai change feed", "dai change feed heads"];
+    const COVERAGE_FAMILIES: [&str; 2] = ["dai coverage daily", "dai coverage state"];
 
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
@@ -1466,6 +1468,7 @@ mod tests {
         names.extend(NETBIOS_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(SHARED_IP_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(CHANGE_FEED_FAMILIES.map(|name| format!("\"{name}\"")));
+        names.extend(COVERAGE_FAMILIES.map(|name| format!("\"{name}\"")));
         // As the names sort, not the quoted ones: one can start another.
         names.sort_unstable_by(|a, b| a.trim_matches('"').cmp(b.trim_matches('"')));
         names.join(", ")
@@ -1993,7 +1996,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 164);
+        assert_eq!(MAP_NAMES.len(), 166);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2002,7 +2005,10 @@ mod tests {
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                if SHARED_IP_FAMILIES.contains(name) || CHANGE_FEED_FAMILIES.contains(name) {
+                if SHARED_IP_FAMILIES.contains(name)
+                    || CHANGE_FEED_FAMILIES.contains(name)
+                    || COVERAGE_FAMILIES.contains(name)
+                {
                     return false;
                 }
                 !ENDPOINT_PACK_FAMILIES.contains(name)
@@ -2040,6 +2046,7 @@ mod tests {
             .collect();
         missing.extend(SHARED_IP_FAMILIES);
         missing.extend(CHANGE_FEED_FAMILIES);
+        missing.extend(COVERAGE_FAMILIES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2089,7 +2096,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 164);
+        assert_eq!(MAP_NAMES.len(), 166);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2098,7 +2105,10 @@ mod tests {
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                if SHARED_IP_FAMILIES.contains(name) || CHANGE_FEED_FAMILIES.contains(name) {
+                if SHARED_IP_FAMILIES.contains(name)
+                    || CHANGE_FEED_FAMILIES.contains(name)
+                    || COVERAGE_FAMILIES.contains(name)
+                {
                     return false;
                 }
                 !ENDPOINT_PACK_FAMILIES.contains(name)
@@ -2134,6 +2144,7 @@ mod tests {
             .collect();
         missing.extend(SHARED_IP_FAMILIES);
         missing.extend(CHANGE_FEED_FAMILIES);
+        missing.extend(COVERAGE_FAMILIES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2183,11 +2194,14 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 164);
+        assert_eq!(MAP_NAMES.len(), 166);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                if SHARED_IP_FAMILIES.contains(name) || CHANGE_FEED_FAMILIES.contains(name) {
+                if SHARED_IP_FAMILIES.contains(name)
+                    || CHANGE_FEED_FAMILIES.contains(name)
+                    || COVERAGE_FAMILIES.contains(name)
+                {
                     return false;
                 }
                 !ENDPOINT_PACK_FAMILIES.contains(name)
@@ -2253,11 +2267,14 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 164);
+        assert_eq!(MAP_NAMES.len(), 166);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                if SHARED_IP_FAMILIES.contains(name) || CHANGE_FEED_FAMILIES.contains(name) {
+                if SHARED_IP_FAMILIES.contains(name)
+                    || CHANGE_FEED_FAMILIES.contains(name)
+                    || COVERAGE_FAMILIES.contains(name)
+                {
                     return false;
                 }
                 !ENDPOINT_PACK_FAMILIES.contains(name)
@@ -2325,7 +2342,10 @@ mod tests {
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                if SHARED_IP_FAMILIES.contains(name) || CHANGE_FEED_FAMILIES.contains(name) {
+                if SHARED_IP_FAMILIES.contains(name)
+                    || CHANGE_FEED_FAMILIES.contains(name)
+                    || COVERAGE_FAMILIES.contains(name)
+                {
                     return false;
                 }
                 !CLASSIFICATION_FAMILIES.contains(name)
@@ -2352,7 +2372,8 @@ mod tests {
              \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
              \"dai change feed\", \"dai change feed heads\", \
              \"dai classification pack archives\", \"dai classification packs\", \
-             \"dai classification recompute\", \"dai device accounts\", \"dai device classification\", \
+             \"dai classification recompute\", \"dai coverage daily\", \
+             \"dai coverage state\", \"dai device accounts\", \"dai device classification\", \
              \"dai fingerprint labels\", \"dai ip os families\", \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing \
              was restored"
         );
@@ -2377,7 +2398,10 @@ mod tests {
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
-                if SHARED_IP_FAMILIES.contains(name) || CHANGE_FEED_FAMILIES.contains(name) {
+                if SHARED_IP_FAMILIES.contains(name)
+                    || CHANGE_FEED_FAMILIES.contains(name)
+                    || COVERAGE_FAMILIES.contains(name)
+                {
                     return false;
                 }
                 !RADIUS_FAMILIES.contains(name)
@@ -2404,7 +2428,7 @@ mod tests {
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
              families [], missing column families [\"dai account aliases\", \
              \"dai account bindings\", \"dai change feed\", \"dai change feed heads\", \
-             \"dai device accounts\", \
+             \"dai coverage daily\", \"dai coverage state\", \"dai device accounts\", \
              \"dai fingerprint labels\", \"dai ip os families\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2506,6 +2530,34 @@ mod tests {
                 "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
                  column families [], missing column families [\"dai change feed\", \
                  \"dai change feed heads\"]; nothing was restored"
+            )
+        );
+        assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    #[test]
+    fn online_restore_refuses_a_backup_before_the_coverage() {
+        let _permit = acquire_db_permit();
+        let missing = COVERAGE_FAMILIES;
+        let families: Vec<_> = MAP_NAMES
+            .into_iter()
+            .filter(|name| !missing.contains(name))
+            .collect();
+        assert_eq!(families.len(), MAP_NAMES.len() - missing.len());
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        put_event(&store);
+        add_backup_with_families(backup.path(), &families);
+        let before = RestoreState::read(&store, data.path(), backup.path());
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
+                 column families [], missing column families [\"dai coverage daily\", \
+                 \"dai coverage state\"]; nothing was restored"
             )
         );
         assert_eq!(live_event_count(&store), 1);

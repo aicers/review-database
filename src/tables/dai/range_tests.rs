@@ -1215,6 +1215,7 @@ fn late_day_marks_and_slot_marks_share_one_counter() {
                 no_lease_inactivity_secs: 3600,
                 evidence_aging_secs: 86_400,
                 kerberos_preauth_realms: Vec::new(),
+                coverage_alert_percent: None,
             },
             &(NOW - 2 * HOUR),
         )
