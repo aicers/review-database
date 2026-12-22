@@ -2,8 +2,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 
-use jiff::Timestamp;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use jiff::{Timestamp, civil::Date};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, Error as _},
+};
 
 use super::{
     ClassificationPackError, DaiConfidence, DaiDeviceRole, DaiDeviceType, DaiOsFamily, PackVersion,
@@ -11,7 +14,7 @@ use super::{
 };
 
 /// The only pack format this crate takes.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 pub(super) const MANIFEST: &str = "manifest.json";
 pub(super) const CHANGES: &str = "changes.json";
@@ -28,14 +31,14 @@ pub(super) const UA_MAP: &str = "ua_map.jsonl";
 pub(super) const ROLES: &str = "roles.jsonl";
 pub(super) const NORMALIZE: &str = "normalize.jsonl";
 pub(super) const PRODUCTS: &str = "products.jsonl";
+pub(super) const EOL: &str = "eol.jsonl";
 
 /// The prefix lengths an OUI rule may have, in bits, shortest first.
 pub(super) const OUI_BITS: [u8; 3] = [24, 28, 36];
 /// The initial TTLs a rule may name, lowest first.
 pub(super) const INITIAL_TTLS: [u8; 3] = [64, 128, 255];
 
-/// The content of a classification pack: every file of it but `eol.jsonl`,
-/// which this crate does not read.
+/// The content of a classification pack of format 2: every file of it.
 ///
 /// [`from_files`](Self::from_files) builds it from the unpacked files. Each
 /// field can also be deserialized on its own from the pack's JSON, a
@@ -76,12 +79,14 @@ pub struct ClassificationPack {
     pub normalize: Vec<PackNormalizeRow>,
     /// `products.jsonl`.
     pub products: Vec<PackProductRow>,
+    /// `eol.jsonl`.
+    pub eol: Vec<PackEolRow>,
 }
 
 /// The `manifest.json` of a classification pack.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PackManifest {
-    /// The format of the pack; only 1 is supported.
+    /// The format of the pack; only 2 is supported.
     pub format: u32,
     pub version: PackVersion,
     pub built_at: Timestamp,
@@ -265,14 +270,26 @@ pub enum PackUaField {
     Device,
 }
 
-/// A row of `ua_map.jsonl`: what a family a user agent parses to stands
-/// for.
+/// A row of `ua_map.jsonl`: what a family a user agent parses to, or one OS
+/// version of it, stands for.
+///
+/// The row matches a user agent when `family` and each of `os_major` and
+/// `os_minor` that is there match. Several rows may match one user agent,
+/// each contributing its result.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackUaMapRule {
     pub id: String,
     pub field: PackUaField,
     pub family: String,
+    /// The major version of the operating system the same user agent parses
+    /// to, compared as text; not empty, and only with [`PackUaField::Os`].
+    /// `None` is not compared.
+    pub os_major: Option<String>,
+    /// The minor version of that operating system, compared as text; only
+    /// with `os_major`. An empty one matches only an operating system
+    /// without a minor version, while `None` is not compared.
+    pub os_minor: Option<String>,
     pub result: PackResult,
     pub grade: DaiConfidence,
 }
@@ -359,24 +376,42 @@ pub struct PackProductRow {
     pub product: String,
 }
 
+/// A row of `eol.jsonl`: the date an operating system, or one version of it,
+/// stops getting security updates.
+///
+/// [`ClassificationTables::os_eol`](super::ClassificationTables::os_eol)
+/// finds the row of an operating system.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackEolRow {
+    /// The id of the row, which no rule of the pack has either.
+    pub id: String,
+    pub os_name: String,
+    /// The version of the OS, or `None` if the row covers every version.
+    pub os_version: Option<String>,
+    /// The end-of-support date, written as `YYYY-MM-DD`.
+    #[serde(deserialize_with = "deserialize_date")]
+    pub eol: Date,
+}
+
 impl ClassificationPack {
     /// Builds a pack from its unpacked files, `file` returning the bytes of
     /// the file at a path in the pack, or `None` if the pack has none.
     ///
-    /// Every file this type holds must be there; a rule file may be empty.
-    /// `eol.jsonl` is not asked for. The format is read before anything
-    /// else, so a pack of another format is told apart however its files
-    /// look. The checks on values and between rows are
-    /// [`check`](Self::check)'s.
+    /// Every file this type holds must be there; a rule file and `eol.jsonl`
+    /// may be empty. The format is read before anything else, so a pack of
+    /// another format is told apart however its files look. The checks on
+    /// values and between rows are [`check`](Self::check)'s.
     ///
     /// # Errors
     ///
     /// Returns [`ClassificationPackError::UnsupportedFormat`] if the
-    /// manifest names a format other than 1, and
+    /// manifest names a format other than 2, and
     /// [`ClassificationPackError::InvalidPack`] if a file is missing or does
-    /// not parse, including a rule row of a `.jsonl` file with an unknown
-    /// column. The rows of `ua/regexes.json` are left to
-    /// [`check`](Self::check).
+    /// not parse, including a rule row of a `.jsonl` file or a row of
+    /// `eol.jsonl` with an unknown column, and an `eol` that is not a
+    /// calendar date written as `YYYY-MM-DD`. The rows of `ua/regexes.json`
+    /// are left to [`check`](Self::check).
     pub fn from_files<'a>(
         mut file: impl FnMut(&str) -> Option<&'a [u8]>,
     ) -> Result<Self, ClassificationPackError> {
@@ -408,6 +443,7 @@ impl ClassificationPack {
             roles: parse_rows(ROLES, read(ROLES)?)?,
             normalize: parse_rows(NORMALIZE, read(NORMALIZE)?)?,
             products: parse_rows(PRODUCTS, read(PRODUCTS)?)?,
+            eol: parse_rows(EOL, read(EOL)?)?,
         })
     }
 
@@ -415,8 +451,9 @@ impl ClassificationPack {
     ///
     /// A valid pack
     ///
-    /// - has format 1;
-    /// - has a distinct id for every rule, across its files;
+    /// - has format 2;
+    /// - has a distinct id for every rule and every row of `eol.jsonl`, across
+    ///   its files;
     /// - has every number in its range: the prefix of an OUI rule is
     ///   `bits / 4` lowercase hexadecimal digits with `bits` 24, 28 or 36,
     ///   an initial TTL is 64, 128 or 255, and `version_group` is the number
@@ -428,6 +465,9 @@ impl ClassificationPack {
     /// - has a condition in every rule of `roles.jsonl`, an empty list being
     ///   none, and no such rule for the role `shared_ip_owner`;
     /// - has a `version_group` only beside a product;
+    /// - has an `os_major` that is not empty, and an `os_minor` only beside
+    ///   an `os_major`, in the rules of `ua_map.jsonl`, and either only with
+    ///   the field `os`;
     /// - has exactly one row per OS family in `normalize.jsonl`, with its
     ///   display name, the family of every OS name there, the same one if
     ///   the name is repeated, and the OS name of every OS version;
@@ -435,6 +475,10 @@ impl ClassificationPack {
     ///   product a rule or a row of `products.jsonl` yields; an OS family
     ///   beside an OS name is that name's, and an OS version comes with an
     ///   OS name and has a row under it;
+    /// - has a row in `normalize.jsonl` for the OS name of every row of
+    ///   `eol.jsonl`, and for its OS version, if any, under that name; no two
+    ///   rows of `eol.jsonl` have the same name and version, or the same name
+    ///   and no version;
     /// - has regexes that each compile with the default settings of the
     ///   `regex` crate, and a `ua/regexes.json` that has no unknown column in
     ///   a row and that a `ua-parser` extractor is built from.
@@ -442,8 +486,8 @@ impl ClassificationPack {
     /// # Errors
     ///
     /// Returns [`ClassificationPackError::UnsupportedFormat`] if the format
-    /// is not 1, and [`ClassificationPackError::InvalidPack`], naming the
-    /// file and the rule id or the value, if any other check fails.
+    /// is not 2, and [`ClassificationPackError::InvalidPack`], naming the
+    /// file and the id of the row or the value, if any other check fails.
     pub fn check(&self) -> Result<(), ClassificationPackError> {
         check_format(self.manifest.format)?;
         self.check_ids()?;
@@ -452,6 +496,7 @@ impl ClassificationPack {
         for row in &self.products {
             vocabulary.check_product(PRODUCTS, &row.name, &row.product)?;
         }
+        self.check_eol(&vocabulary)?;
         PackRegexes::compile(self).map(drop)
     }
 
@@ -474,12 +519,13 @@ impl ClassificationPack {
             .chain(ids(SSDP, &self.ssdp, |r| &r.id))
             .chain(ids(UA_MAP, &self.ua_map, |r| &r.id))
             .chain(ids(ROLES, &self.roles, |r| &r.id))
+            .chain(ids(EOL, &self.eol, |r| &r.id))
         {
             if let Some(other) = seen.insert(id, file) {
                 return Err(invalid(
                     file,
                     Some(id),
-                    format!("the rule id is already used in {other}"),
+                    format!("the id is already used in {other}"),
                 ));
             }
         }
@@ -533,6 +579,17 @@ impl ClassificationPack {
             vocabulary.check_result(SSDP, &rule.id, &rule.result)?;
         }
         for rule in &self.ua_map {
+            let fail = |reason| Err(invalid(UA_MAP, Some(&rule.id), reason));
+            if rule.field != PackUaField::Os && (rule.os_major.is_some() || rule.os_minor.is_some())
+            {
+                return fail("the rule has os_major or os_minor with a field other than os");
+            }
+            if rule.os_major.as_deref() == Some("") {
+                return fail("os_major is empty");
+            }
+            if rule.os_minor.is_some() && rule.os_major.is_none() {
+                return fail("the rule has os_minor without os_major");
+            }
             vocabulary.check_result(UA_MAP, &rule.id, &rule.result)?;
         }
         for rule in &self.roles {
@@ -542,6 +599,26 @@ impl ClassificationPack {
             }
             if !rule.has_condition() {
                 return fail("the rule has no condition");
+            }
+        }
+        Ok(())
+    }
+
+    fn check_eol(&self, vocabulary: &KnownValues<'_>) -> Result<(), ClassificationPackError> {
+        let mut seen = HashSet::new();
+        for row in &self.eol {
+            let fail = |reason| Err(invalid(EOL, Some(&row.id), reason));
+            // Not in a parsed row, but one built in memory with such a date
+            // would be stored as a text that does not parse.
+            if row.eol.year() < 0 {
+                return fail("eol is not a date that is written as YYYY-MM-DD");
+            }
+            vocabulary.os_family(EOL, &row.id, &row.os_name)?;
+            if let Some(version) = &row.os_version {
+                vocabulary.check_os_version(EOL, &row.id, &row.os_name, version)?;
+            }
+            if !seen.insert((&row.os_name, &row.os_version)) {
+                return fail("another row has the same os_name and os_version");
             }
         }
         Ok(())
@@ -692,11 +769,9 @@ impl<'p> KnownValues<'p> {
             return fail("the result has no value".to_owned());
         }
         if let Some(name) = &result.os_name {
-            let Some(family) = self.os_names.get(name.as_str()) else {
-                return fail(format!("OS name \"{name}\" has no row in {NORMALIZE}"));
-            };
+            let family = self.os_family(file, id, name)?;
             if let Some(yielded) = result.os_family
-                && yielded != *family
+                && yielded != family
             {
                 return fail(format!(
                     "OS family {yielded} is beside OS name \"{name}\", whose family is {family}"
@@ -707,19 +782,51 @@ impl<'p> KnownValues<'p> {
             let Some(name) = &result.os_name else {
                 return fail(format!("OS version \"{version}\" has no OS name beside it"));
             };
-            if !self
-                .os_versions
-                .contains(&(name.as_str(), version.as_str()))
-            {
-                return fail(format!(
-                    "OS version \"{version}\" has no row under OS name \"{name}\" in {NORMALIZE}"
-                ));
-            }
+            self.check_os_version(file, id, name, version)?;
         }
         result
             .vendor
             .as_deref()
             .map_or(Ok(()), |vendor| self.check_vendor(file, id, vendor))
+    }
+
+    /// Returns the family of the OS name the row `id` of `file` has,
+    /// refusing a name that is not defined.
+    fn os_family(
+        &self,
+        file: &'static str,
+        id: &str,
+        name: &str,
+    ) -> Result<DaiOsFamily, ClassificationPackError> {
+        self.os_names.get(name).copied().ok_or_else(|| {
+            invalid(
+                file,
+                Some(id),
+                format!("OS name \"{name}\" has no row in {NORMALIZE}"),
+            )
+        })
+    }
+
+    /// Checks that the OS version the row `id` of `file` has is defined
+    /// under the OS name beside it.
+    fn check_os_version(
+        &self,
+        file: &'static str,
+        id: &str,
+        name: &str,
+        version: &str,
+    ) -> Result<(), ClassificationPackError> {
+        if self.os_versions.contains(&(name, version)) {
+            Ok(())
+        } else {
+            Err(invalid(
+                file,
+                Some(id),
+                format!(
+                    "OS version \"{version}\" has no row under OS name \"{name}\" in {NORMALIZE}"
+                ),
+            ))
+        }
     }
 
     fn check_vendor(
@@ -759,6 +866,20 @@ fn check_defined(
             format!("{what} \"{value}\" has no row in {NORMALIZE}"),
         ))
     }
+}
+
+/// Deserializes a calendar date written as `YYYY-MM-DD`, and in no other
+/// form a [`Date`] can be parsed from.
+fn deserialize_date<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Date, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    text.parse::<Date>()
+        .ok()
+        .filter(|date| date.year() >= 0 && date.to_string() == text)
+        .ok_or_else(|| {
+            D::Error::custom(format!(
+                "\"{text}\" is not a calendar date written as YYYY-MM-DD"
+            ))
+        })
 }
 
 fn parse_json<T: DeserializeOwned>(

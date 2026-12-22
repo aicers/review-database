@@ -7,8 +7,8 @@ use serde::Deserialize;
 use ua_parser::{Extractor, Regexes, device, os, user_agent};
 
 use super::{
-    ClassificationPack, ClassificationPackError, DaiOsFamily, PackNormalizeKind, PackNormalizeRow,
-    PackUaField, PackVersion,
+    ClassificationPack, ClassificationPackError, DaiOsFamily, PackEolRow, PackNormalizeKind,
+    PackNormalizeRow, PackUaField, PackVersion,
     pack::{DHCP, DHCP_VENDOR_CLASS, MDNS, ROLES, SSDP, SSH, UA_REGEXES, invalid},
 };
 
@@ -49,8 +49,8 @@ const UA_LISTS: [(&str, &[&str]); 3] = [
     ),
 ];
 
-/// The rules and the vocabulary of the applied classification pack, compiled
-/// and held in memory.
+/// The rules, the vocabulary and the end-of-support dates of the applied
+/// classification pack, compiled and held in memory.
 ///
 /// [`Store::classification_tables`](crate::Store::classification_tables)
 /// returns them. One value is one pack throughout: it never changes, and a
@@ -151,6 +151,28 @@ impl ClassificationTables {
     pub fn products(&self) -> &[ClassificationProduct] {
         &self.products
     }
+
+    /// Returns the row of `eol.jsonl` with the end-of-support date of the OS
+    /// `os_name` in `os_version`, or `None` if no row applies or no pack is
+    /// applied.
+    ///
+    /// The row of that name and version is preferred. If there is none, or
+    /// no version is given, it is the row of the name that covers every
+    /// version, whose `os_version` is `None`. Both texts are compared
+    /// exactly.
+    #[must_use]
+    pub fn os_eol(&self, os_name: &str, os_version: Option<&str>) -> Option<&PackEolRow> {
+        let rules = self.rules.as_ref()?;
+        let rows = rules.index.eol.get(os_name)?;
+        let row_of = |version: Option<&str>| {
+            rows.iter()
+                .filter_map(|index| rules.pack.eol.get(*index))
+                .find(|row| row.os_version.as_deref() == version)
+        };
+        os_version
+            .and_then(|version| row_of(Some(version)))
+            .or_else(|| row_of(None))
+    }
 }
 
 /// Returns the rows of `kind`, the first one of each value.
@@ -221,6 +243,8 @@ pub(super) struct RuleIndex {
     pub(super) ua_device: HashMap<String, Vec<usize>>,
     /// The OS family of each OS name.
     pub(super) os_families: HashMap<String, DaiOsFamily>,
+    /// The rows of `eol.jsonl` by OS name.
+    eol: HashMap<String, Vec<usize>>,
 }
 
 impl RuleIndex {
@@ -256,6 +280,7 @@ impl RuleIndex {
                 .filter(|row| row.kind == PackNormalizeKind::OsName)
                 .filter_map(|row| Some((row.value.clone(), row.family?)))
                 .collect(),
+            eol: by(pack.eol.iter().map(|row| Some(row.os_name.clone()))),
         }
     }
 }

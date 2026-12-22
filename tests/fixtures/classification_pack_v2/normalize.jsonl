@@ -9,7 +9,10 @@
 {"kind":"os_version","value":"14","os_name":"Android"}
 {"kind":"os_version","value":"15","os_name":"Android"}
 {"kind":"os_version","value":"24.04","os_name":"Ubuntu"}
+{"kind":"os_version","value":"6.3","os_name":"Windows 8.1"}
 {"kind":"os_name","value":"Windows","family":"windows"}
+{"kind":"os_name","value":"Windows 8","family":"windows"}
+{"kind":"os_name","value":"Windows 8.1","family":"windows"}
 {"kind":"os_name","value":"Android","family":"android"}
 {"kind":"os_name","value":"Ubuntu","family":"linux"}
 {"kind":"vendor","value":"Acme"}

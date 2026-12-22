@@ -1,2 +1,0 @@
-{"id":"ua-1","field":"os","family":"Windows","result":{"os_family":"windows","os_name":"Windows"},"grade":"medium"}
-{"id":"ua-2","field":"device","family":"AcmePhone","result":{"device_type":"mobile","vendor":"Acme"},"grade":"medium"}

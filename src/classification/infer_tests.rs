@@ -519,6 +519,151 @@ fn client_user_agents_match_by_family_at_medium_at_most() {
     assert_eq!(summary(&raised), "mobile:medium - - - Acme:high");
 }
 
+/// Returns the test pack with `rows` as its `ua_map.jsonl` and with OS
+/// parsers as those of uap-core, which give every Windows one family and
+/// tell its versions apart by major and minor.
+fn os_version_pack(rows: serde_json::Value) -> ClassificationPack {
+    let mut pack = test_pack();
+    let windows = |regex: &str, major: &str, minor: &str| {
+        serde_json::json!({
+            "regex": regex,
+            "os_replacement": "Windows",
+            "os_v1_replacement": major,
+            "os_v2_replacement": minor,
+        })
+    };
+    pack.ua_regexes["os_parsers"] = serde_json::json!([
+        windows(r"Windows NT 6\.1", "7", ""),
+        windows(r"Windows NT 6\.2", "8", ""),
+        windows(r"Windows NT 6\.3", "8", "1"),
+        windows(r"Windows NT 6\.8", "8", "10"),
+        windows("Windows CE", "", ""),
+        { "regex": r"(Ubuntu)(?:/(\d+)(?:\.(\d+))?)?" },
+    ]);
+    pack.ua_map = serde_json::from_value(rows).unwrap();
+    pack
+}
+
+/// Returns the classification of a device whose client sent `agent`.
+fn classify_agent(pack: &ClassificationPack, agent: &str) -> DaiDeviceClassification {
+    classify(pack, |inputs| {
+        inputs.add_software(DaiSide::Client, DaiSoftwareSource::HttpUserAgent, agent);
+    })
+}
+
+#[test]
+fn ua_map_rows_compare_the_os_version_columns_they_have() {
+    let rows = [
+        // The columns of a row and the user agents it matches.
+        (serde_json::json!({}), [true, true, true, true, true]),
+        (
+            serde_json::json!({"os_major": "8"}),
+            [false, true, true, true, false],
+        ),
+        (
+            serde_json::json!({"os_major": "8", "os_minor": ""}),
+            [false, true, false, false, false],
+        ),
+        (
+            serde_json::json!({"os_major": "8", "os_minor": "1"}),
+            [false, false, true, false, false],
+        ),
+        (
+            serde_json::json!({"os_major": "7", "os_minor": "1"}),
+            [false; 5],
+        ),
+        (serde_json::json!({"os_major": "08"}), [false; 5]),
+    ];
+    // Windows 7, 8, 8.1, "8.10" and one without a version.
+    let agents = [
+        "Mozilla/5.0 (Windows NT 6.1)",
+        "Mozilla/5.0 (Windows NT 6.2)",
+        "Mozilla/5.0 (Windows NT 6.3)",
+        "Mozilla/5.0 (Windows NT 6.8)",
+        "Mozilla/5.0 (Windows CE)",
+    ];
+    for (columns, matches) in rows {
+        let mut row = serde_json::json!({
+            "id": "ua-v",
+            "field": "os",
+            "family": "Windows",
+            "result": {"os_name": "Windows 8"},
+            "grade": "medium",
+        });
+        row.as_object_mut()
+            .unwrap()
+            .extend(columns.as_object().unwrap().clone());
+        let pack = os_version_pack(serde_json::json!([row]));
+        for (agent, matches) in agents.into_iter().zip(matches) {
+            assert_eq!(
+                summary(&classify_agent(&pack, agent)) != EMPTY,
+                matches,
+                "{columns} {agent}"
+            );
+        }
+        // The version of another family is not that of this one.
+        assert_eq!(summary(&classify_agent(&pack, "x (Ubuntu/8.1)")), EMPTY);
+    }
+}
+
+#[test]
+fn a_family_row_and_a_version_row_both_contribute() {
+    let pack = os_version_pack(serde_json::json!([
+        {
+            "id": "ua-family", "field": "os", "family": "Windows",
+            "result": {"os_family": "windows"}, "grade": "medium",
+        },
+        {
+            "id": "ua-8", "field": "os", "family": "Windows",
+            "os_major": "8", "os_minor": "",
+            "result": {"os_name": "Windows 8"}, "grade": "medium",
+        },
+        {
+            "id": "ua-8.1", "field": "os", "family": "Windows",
+            "os_major": "8", "os_minor": "1",
+            "result": {"os_name": "Windows 8.1"}, "grade": "medium",
+        },
+    ]));
+    let rules = |agent| {
+        let classification = classify_agent(&pack, agent);
+        let ids = |entries: Vec<(DaiInputKind, &str, &str)>| -> Vec<String> {
+            entries.into_iter().map(|e| e.1.to_owned()).collect()
+        };
+        (
+            summary(&classification),
+            ids(evidence(&classification.os_family)),
+            ids(evidence(&classification.os_name)),
+        )
+    };
+    let expected = |summary: &str, family: &[&str], name: &[&str]| {
+        let owned = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        (summary.to_owned(), owned(family), owned(name))
+    };
+    assert_eq!(
+        rules("Mozilla/5.0 (Windows NT 6.2)"),
+        expected(
+            "- windows:medium Windows 8:medium - -",
+            &["ua-8", "ua-family"],
+            &["ua-8"]
+        )
+    );
+    assert_eq!(
+        rules("Mozilla/5.0 (Windows NT 6.3)"),
+        expected(
+            "- windows:medium Windows 8.1:medium - -",
+            &["ua-8.1", "ua-family"],
+            &["ua-8.1"]
+        )
+    );
+    // Another major, and no version at all, match the family row alone.
+    for agent in ["Mozilla/5.0 (Windows NT 6.1)", "Mozilla/5.0 (Windows CE)"] {
+        assert_eq!(
+            rules(agent),
+            expected("- windows:medium - - -", &["ua-family"], &[])
+        );
+    }
+}
+
 #[test]
 fn ssdp_rules_match_the_server_and_other_bodies_match_nothing() {
     let pack = test_pack();
