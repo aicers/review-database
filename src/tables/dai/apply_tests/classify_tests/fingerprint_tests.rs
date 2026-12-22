@@ -308,7 +308,15 @@ fn merges_splits_retention_orphans_and_label_reappearance() {
                 .unwrap();
         }
         let (one, two) = (f.holder(acme(1)), f.holder(acme(2)));
-        f.dai().merge_devices(CUSTOMER, one, &[two], &NOW).unwrap();
+        f.dai()
+            .merge_devices(
+                CUSTOMER,
+                one,
+                &[two],
+                &crate::DaiDeviceContextEdit::default(),
+                &NOW,
+            )
+            .unwrap();
         assert_eq!(listed(&f)[0].devices, 1);
         let ids = [DaiIdentifier::from(&id(acme(2)))];
         f.dai()

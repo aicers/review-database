@@ -495,7 +495,13 @@ fn check_merge(
         .collect();
     let before = f.device(devices[0]);
     f.dai()
-        .merge_devices(CUSTOMER, devices[0], &devices[1..], &NOW)
+        .merge_devices(
+            CUSTOMER,
+            devices[0],
+            &devices[1..],
+            &crate::DaiDeviceContextEdit::default(),
+            &NOW,
+        )
         .unwrap();
     let after = f.device(devices[0]);
     assert_eq!(after.operator_classification, *expected);

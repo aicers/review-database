@@ -144,7 +144,14 @@ fn prefixes_renew_by_body_time_and_merge_by_prefix_identity() {
         *duid_mac = Some([2, 0, 0, 0, 0, 8]);
     }
     f.observed(A, &next, m(6), m(6));
-    f.store.merge_dai_devices(CUSTOMER, one, &[two]).unwrap();
+    f.store
+        .merge_dai_devices(
+            CUSTOMER,
+            one,
+            &[two],
+            &crate::DaiDeviceContextEdit::default(),
+        )
+        .unwrap();
     let detail = f.store.dai_device(CUSTOMER, one, m(7)).unwrap().unwrap();
     assert_eq!(detail.observed_attributes.len(), 1);
     assert_eq!(detail.observed_attributes[0].body, next);
@@ -303,7 +310,14 @@ fn prefix_renewals_split_retention_and_erase_follow_attribute_rules() {
     f.observed(A, &dhcpv6(m(1), "fd00:1::", Some(64)), m(1), m(1));
     let latest = dhcpv6(m(3), "fd00:1::", Some(64));
     f.observed(A, &latest, m(3), m(3));
-    f.store.merge_dai_devices(CUSTOMER, one, &[two]).unwrap();
+    f.store
+        .merge_dai_devices(
+            CUSTOMER,
+            one,
+            &[two],
+            &crate::DaiDeviceContextEdit::default(),
+        )
+        .unwrap();
     let split = f
         .store
         .split_dai_device(CUSTOMER, one, &[DaiIdentifier::from(&mac_id(9))])

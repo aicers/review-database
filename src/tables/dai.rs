@@ -169,6 +169,7 @@ mod apply;
 mod binding;
 mod change_feed;
 mod classify;
+mod context;
 mod cursor;
 mod device;
 mod device_read;
@@ -218,6 +219,11 @@ pub use self::change_feed::{
     DAI_CHANGE_FEED_MAX_EXAMINED, DAI_CHANGE_FEED_MAX_LIMIT, DaiDeviceCheck, DaiFeedChange,
     DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage,
     DaiFeedRequest,
+};
+pub use self::context::{
+    DAI_CONTEXT_EDIT_MAX_DEVICES, DAI_DEVICE_MAX_TAGS, DAI_OWNER_MAX_CHARS, DAI_TAG_MAX_CHARS,
+    DaiBulkContextEdit, DaiCriticality, DaiDeviceContextEdit, DaiDeviceTag, DaiMergeValue,
+    DaiValueChange,
 };
 pub(crate) use self::cursor::{is_marked_restored, mark_restored};
 pub use self::device_read::{

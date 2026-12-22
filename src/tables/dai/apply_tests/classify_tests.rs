@@ -792,7 +792,13 @@ fn a_fingerprint_racing_the_merge_of_its_device_is_counted() {
         observe(&store, &fingerprint(acme(2)), m(1), 11);
     }));
     f.dai()
-        .merge_devices(CUSTOMER, survivor, &[absorbed], &NOW)
+        .merge_devices(
+            CUSTOMER,
+            survivor,
+            &[absorbed],
+            &crate::DaiDeviceContextEdit::default(),
+            &NOW,
+        )
         .unwrap();
     assert_eq!(f.values(survivor), "- linux:low - - Acme:low");
     f.assert_current(survivor);
@@ -898,7 +904,15 @@ fn a_merge_leaves_the_survivor_a_row_and_a_split_both_devices() {
     assert_eq!(f.values(two), "media:medium linux:low - - Globex:high");
     let version = f.device(one).version;
 
-    f.dai().merge_devices(CUSTOMER, one, &[two], &NOW).unwrap();
+    f.dai()
+        .merge_devices(
+            CUSTOMER,
+            one,
+            &[two],
+            &crate::DaiDeviceContextEdit::default(),
+            &NOW,
+        )
+        .unwrap();
     assert_eq!(f.count(FAMILY), 1);
     assert_eq!(
         f.values(one),
@@ -957,7 +971,13 @@ fn a_split_and_a_merge_that_move_no_mac_compute_the_devices() {
     }
 
     f.dai()
-        .merge_devices(CUSTOMER, old, &[new], &(NOW + 2))
+        .merge_devices(
+            CUSTOMER,
+            old,
+            &[new],
+            &crate::DaiDeviceContextEdit::default(),
+            &(NOW + 2),
+        )
         .unwrap();
     assert_eq!(f.computed_at(old), NOW + 2);
     f.assert_current(old);
@@ -1373,7 +1393,15 @@ fn merge_and_split_recompute_pack_roles_from_moved_fingerprints() {
     assert_eq!(f.stored(two).unwrap().roles[0].role, DaiDeviceRole::Printer);
     let version = f.device(one).version;
     let entries = f.changes(one).len();
-    f.dai().merge_devices(CUSTOMER, one, &[two], &NOW).unwrap();
+    f.dai()
+        .merge_devices(
+            CUSTOMER,
+            one,
+            &[two],
+            &crate::DaiDeviceContextEdit::default(),
+            &NOW,
+        )
+        .unwrap();
     let merged = f.stored(one).unwrap();
     assert_eq!(
         merged.roles.iter().map(|r| r.role).collect::<Vec<_>>(),

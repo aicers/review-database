@@ -13,6 +13,8 @@ use crate::{
     DaiImportOutcome, DaiImportRow, DaiImportRowError, DaiVerdict,
 };
 
+mod context_tests;
+
 /// The time of an operation, an hour after [`NOON`].
 const NOW: i64 = NOON + HOUR;
 
@@ -101,7 +103,13 @@ impl Fixture {
     }
 
     fn merge(&self, survivor: Uuid, others: &[Uuid]) -> anyhow::Result<Uuid> {
-        self.dai().merge_devices(CUSTOMER, survivor, others, &NOW)
+        self.dai().merge_devices(
+            CUSTOMER,
+            survivor,
+            others,
+            &crate::DaiDeviceContextEdit::default(),
+            &NOW,
+        )
     }
 
     fn split(&self, device: Uuid, ids: &[Identifier]) -> anyhow::Result<Uuid> {
@@ -256,7 +264,8 @@ fn import_creates_attaches_and_updates() {
         Some(observed)
     );
 
-    // Re-importing the asset id replaces the name, MACs, fixed IPs and memo.
+    // Re-importing the asset id replaces the name, MACs and fixed IPs, and
+    // keeps the memo it does not have.
     assert_eq!(
         f.import(DaiImportRow {
             name: Some("printer-2".to_string()),
@@ -275,7 +284,7 @@ fn import_creates_attaches_and_updates() {
             .collect::<Vec<_>>(),
         [("printer-2", NameSource::Operator)]
     );
-    assert_eq!(stored.memo, "");
+    assert_eq!(stored.memo, "3F");
     assert_eq!(stored.origin, Origin::Import);
     assert_eq!(stored.version, 2);
     assert_eq!(f.changes(device).len(), 2);
@@ -842,7 +851,13 @@ fn merges_re_point_aliases_and_conflicts_and_accept_old_ids() {
     let later = NOW + MINUTE;
     assert_eq!(
         f.dai()
-            .merge_devices(CUSTOMER, third, &[first, first], &later)
+            .merge_devices(
+                CUSTOMER,
+                third,
+                &[first, first],
+                &crate::DaiDeviceContextEdit::default(),
+                &later
+            )
             .unwrap(),
         third
     );
@@ -1361,7 +1376,14 @@ fn the_store_methods_run_each_operation_at_the_current_time() {
         .unwrap();
     assert_eq!(outcomes, [DaiImportOutcome::Attached { device: first }]);
     assert_eq!(
-        store.merge_dai_devices(CUSTOMER, first, &[second]).unwrap(),
+        store
+            .merge_dai_devices(
+                CUSTOMER,
+                first,
+                &[second],
+                &crate::DaiDeviceContextEdit::default()
+            )
+            .unwrap(),
         first
     );
     store.remove_dai_service(CUSTOMER, second, 80, 6).unwrap();
@@ -1548,7 +1570,13 @@ fn an_import_row_reading_across_a_merge_is_retried_not_refused() {
     // merge commits, its MAC on the survivor: no state names two devices.
     set_import_asset_read_hook(Box::new(move |db| {
         open_dai(db)
-            .merge_devices(CUSTOMER, survivor, &[absorbed], &NOW)
+            .merge_devices(
+                CUSTOMER,
+                survivor,
+                &[absorbed],
+                &crate::DaiDeviceContextEdit::default(),
+                &NOW,
+            )
             .unwrap();
     }));
     assert_eq!(
@@ -1571,7 +1599,13 @@ fn an_import_row_whose_device_a_merge_deletes_is_retried() {
     // finds none, and is retried rather than failing the whole import.
     set_import_asset_read_hook(Box::new(move |db| {
         open_dai(db)
-            .merge_devices(CUSTOMER, survivor, &[absorbed], &NOW)
+            .merge_devices(
+                CUSTOMER,
+                survivor,
+                &[absorbed],
+                &crate::DaiDeviceContextEdit::default(),
+                &NOW,
+            )
             .unwrap();
     }));
     assert_eq!(
@@ -1599,7 +1633,13 @@ fn a_refusal_decided_before_a_concurrent_commit_is_retried() {
     // makes one: the refusal is not returned, and the retry attaches.
     set_before_operation_commit_hook(Box::new(move |db| {
         open_dai(db)
-            .merge_devices(CUSTOMER, first, &[second], &NOW)
+            .merge_devices(
+                CUSTOMER,
+                first,
+                &[second],
+                &crate::DaiDeviceContextEdit::default(),
+                &NOW,
+            )
             .unwrap();
     }));
     assert_eq!(

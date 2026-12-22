@@ -39,6 +39,7 @@ use super::{
     account::LogonKey,
     change_feed::{FeedChange, push_classification, push_created},
     classify::Classifier,
+    context::DaiCriticality,
     kind_number,
     observation::IdHash,
     sensor_key,
@@ -266,6 +267,13 @@ pub(crate) struct DeviceRow {
     /// The operator asset id, also held as an identifier of kind operator
     /// asset id.
     pub(crate) operator_asset_id: Option<String>,
+    /// The tags an operator set, trimmed and none empty, each once ignoring
+    /// case, ordered by their case-folded form.
+    pub(crate) tags: Vec<String>,
+    /// The person in charge an operator set, trimmed and never empty.
+    pub(crate) owner: Option<String>,
+    /// The criticality an operator set; `None` is not the same as normal.
+    pub(crate) criticality: Option<DaiCriticality>,
     /// The operator's memo; empty for none.
     pub(crate) memo: String,
     /// The addresses `dai fixed ips` fixes to the device, each a (site
@@ -1512,6 +1520,45 @@ impl DeviceEdit {
         );
     }
 
+    /// Sets the tags, which are in the form the row holds them.
+    pub(crate) fn set_tags(&mut self, tags: Vec<String>) -> Result<()> {
+        fn some(tags: &Vec<String>) -> Option<&Vec<String>> {
+            Some(tags).filter(|tags| !tags.is_empty())
+        }
+        if self.row.tags == tags {
+            return Ok(());
+        }
+        let after = tags.clone();
+        let before = std::mem::replace(&mut self.row.tags, tags);
+        self.change_value("tags", some(&before), some(&after))
+    }
+
+    /// Sets the owner, trimmed and not empty, `None` removing it.
+    pub(crate) fn set_owner(&mut self, owner: Option<&str>) {
+        if self.row.owner.as_deref() == owner {
+            return;
+        }
+        let before = json_text(self.row.owner.as_deref().unwrap_or_default());
+        self.row.owner = owner.map(str::to_string);
+        self.change(
+            "owner",
+            ChangeOp::Set,
+            before,
+            json_text(owner.unwrap_or_default()),
+        );
+    }
+
+    /// Sets the criticality, `None` removing it.
+    pub(crate) fn set_criticality(&mut self, criticality: Option<DaiCriticality>) -> Result<()> {
+        let before = std::mem::replace(&mut self.row.criticality, criticality);
+        self.change_value("criticality", before.as_ref(), criticality.as_ref())
+    }
+
+    /// Returns whether a field changed, which writes a version and an entry.
+    pub(crate) fn has_field_changes(&self) -> bool {
+        !self.fields.is_empty()
+    }
+
     /// Sets the memo, an empty one removing it.
     pub(crate) fn set_memo(&mut self, memo: &str) {
         if self.row.memo == memo {
@@ -1776,6 +1823,9 @@ impl DeviceEdits {
                 activity: Activity::Active,
                 origin: Origin::Observation,
                 operator_asset_id: None,
+                tags: Vec::new(),
+                owner: None,
+                criticality: None,
                 memo: String::new(),
                 fixed_ips: BTreeSet::new(),
                 operator_classification: DaiOperatorClassification::default(),
@@ -2073,6 +2123,9 @@ mod tests {
             activity: Activity::Active,
             origin: Origin::Observation,
             operator_asset_id: None,
+            tags: Vec::new(),
+            owner: None,
+            criticality: None,
             memo: String::new(),
             fixed_ips: BTreeSet::new(),
             operator_classification: DaiOperatorClassification::default(),
