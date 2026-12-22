@@ -504,6 +504,75 @@ fn each_customer_has_its_own_progress() {
 }
 
 #[test]
+fn no_customer_is_listed_in_a_new_store() {
+    let _permit = acquire_db_permit();
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let store = Store::new(dirs.0.path(), dirs.1.path(), None).unwrap();
+    assert_eq!(store.dai_identification_customers().unwrap(), NO_CUSTOMER);
+}
+
+#[test]
+fn the_customers_with_identification_on_are_listed_with_or_without_a_pack() {
+    // Customers with no node, whose ids sort otherwise as little-endian
+    // bytes or as text.
+    const NODELESS: [u32; 3] = [256, 10, 3];
+    let f = setup();
+    let s = &f.store;
+    let listed = || s.dai_identification_customers().unwrap();
+    let counted = || {
+        s.dai_recompute_state()
+            .unwrap()
+            .map(|state| state.customers)
+    };
+    assert_eq!(listed(), [CUSTOMER]);
+    for customer in NODELESS {
+        switch_of(s, customer, true);
+    }
+    // One with settings stored that were never on.
+    switch_of(s, OTHER, false);
+    assert_eq!(listed(), [CUSTOMER, 3, 10, 256]);
+    switch_of(s, 10, false);
+    assert_eq!(listed(), [CUSTOMER, 3, 256]);
+
+    // Neither staging nor applying a pack changes the list.
+    stage_pack(s, "20261218.1", |_| {});
+    assert_eq!(listed(), [CUSTOMER, 3, 256]);
+    assert_eq!(counted(), None);
+    assert_eq!(s.dai_recompute_customers().unwrap(), NO_CUSTOMER);
+    apply_stored(s, "20261218.1");
+    assert_eq!(listed(), [CUSTOMER, 3, 256]);
+    assert_eq!(counted(), Some(3));
+    assert_eq!(s.dai_recompute_customers().unwrap(), listed());
+
+    // A finished customer stays listed.
+    assert!(f.step());
+    assert_eq!(s.dai_recompute_customers().unwrap(), [3, 256]);
+    assert_eq!(listed(), [CUSTOMER, 3, 256]);
+
+    switch_of(s, 10, true);
+    switch_of(s, 3, false);
+    assert_eq!(listed(), [CUSTOMER, 10, 256]);
+    assert_eq!(counted(), Some(3));
+    s.delete_dai_customer(256, &[]).unwrap();
+    assert_eq!(listed(), [CUSTOMER, 10]);
+    assert_eq!(counted(), Some(2));
+
+    // After another apply and a rollback.
+    stage_pack(s, "20261219.1", revendor);
+    for version in ["20261219.1", "20261218.1"] {
+        apply_stored(s, version);
+        assert_eq!(listed(), [CUSTOMER, 10]);
+        assert_eq!(counted(), Some(2));
+    }
+
+    for customer in [CUSTOMER, 10] {
+        s.delete_dai_customer(customer, &[]).unwrap();
+    }
+    assert_eq!(listed(), NO_CUSTOMER);
+    assert_eq!(counted(), Some(0));
+}
+
+#[test]
 fn a_device_merged_away_before_its_turn_gets_no_row() {
     let f = classified();
     f.import_many(3);
