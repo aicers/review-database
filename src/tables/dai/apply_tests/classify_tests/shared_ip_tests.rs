@@ -322,7 +322,13 @@ fn owners_compute_roles_without_a_pack_and_transfer_on_merge() {
     declare(&f, Some(a), NOW + NS);
     assert_eq!(f.device(a).version, before + 1);
     f.dai()
-        .merge_devices(CUSTOMER, b, &[a], &(NOW + 2 * NS))
+        .merge_devices(
+            CUSTOMER,
+            b,
+            &[a],
+            &crate::DaiDeviceContextEdit::default(),
+            &(NOW + 2 * NS),
+        )
         .unwrap();
     assert_eq!(
         f.store.dai_shared_ips(CUSTOMER).unwrap().entries[0].owner_device,
@@ -700,7 +706,13 @@ fn merge_racing_a_replacement_resolves_the_absorbed_owner() {
             .unwrap();
     }));
     f.dai()
-        .merge_devices(CUSTOMER, survivor, &[absorbed], &NOW)
+        .merge_devices(
+            CUSTOMER,
+            survivor,
+            &[absorbed],
+            &crate::DaiDeviceContextEdit::default(),
+            &NOW,
+        )
         .unwrap();
     assert_eq!(
         f.store.dai_shared_ips(CUSTOMER).unwrap().entries[0].owner_device,
@@ -760,7 +772,13 @@ fn merge_racing_a_second_owned_address_transfers_both_stored_owners() {
         );
     }));
     f.dai()
-        .merge_devices(CUSTOMER, survivor, &[absorbed], &(NOW + 2 * NS))
+        .merge_devices(
+            CUSTOMER,
+            survivor,
+            &[absorbed],
+            &crate::DaiDeviceContextEdit::default(),
+            &(NOW + 2 * NS),
+        )
         .unwrap();
     let shared = f.store.dai_shared_ips(CUSTOMER).unwrap();
     assert_eq!(shared.revision, 2);
@@ -1205,7 +1223,13 @@ fn merging_two_owners_keeps_one_role_on_the_survivor() {
         .replace_dai_shared_ips(CUSTOMER, 0, &entries, NOW)
         .unwrap();
     f.dai()
-        .merge_devices(CUSTOMER, survivor, &[absorbed], &(NOW + NS))
+        .merge_devices(
+            CUSTOMER,
+            survivor,
+            &[absorbed],
+            &crate::DaiDeviceContextEdit::default(),
+            &(NOW + NS),
+        )
         .unwrap();
     let shared = f.store.dai_shared_ips(CUSTOMER).unwrap();
     assert_eq!(shared.revision, 1);

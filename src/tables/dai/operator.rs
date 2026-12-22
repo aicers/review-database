@@ -1,5 +1,6 @@
 //! The operator operations on the DAI device tables: import, merge, split,
-//! state change, service removal and the operator's classification.
+//! state change, service removal and the operator's classification. The edits
+//! of the operator context are in `context`, by the same rules.
 //!
 //! Each is one optimistic transaction per unit (a whole call, or one import
 //! row), retried from the start on a commit conflict, that reads every row
@@ -33,6 +34,11 @@ use super::{
     Clock, Dai, Txn,
     binding::Bindings,
     classify::Classifier,
+    context::{
+        DAI_CONTEXT_EDIT_MAX_DEVICES, DAI_DEVICE_MAX_TAGS, DAI_OWNER_MAX_CHARS, DAI_TAG_MAX_CHARS,
+        DaiCriticality, DaiDeviceContextEdit, DaiMergeValue, DaiValueChange, checked_context,
+        merged_context,
+    },
     customer_key,
     device::{
         Activity, AliasReason, AliasRow, ChangeKind, ChangeSource, ConflictRow, DeviceEdits,
@@ -65,7 +71,15 @@ pub struct DaiImportRow {
     pub macs: Vec<Vec<u8>>,
     /// The fixed IPs, each a (site token, IP).
     pub fixed_ips: Vec<(String, IpAddr)>,
-    /// The memo; `None` or empty for none.
+    /// The whole set of tags; `None` keeps the stored ones, and an empty set
+    /// removes them. See [`DaiDeviceContextEdit`] for how they are read.
+    pub tags: Option<Vec<String>>,
+    /// The owner; `None` keeps the stored one, and an empty one removes it.
+    pub owner: Option<String>,
+    /// The criticality; [`DaiValueChange::Keep`] for an absent value, and
+    /// [`DaiValueChange::Clear`] for one that is given but empty.
+    pub criticality: DaiValueChange<DaiCriticality>,
+    /// The memo; `None` keeps the stored one, and an empty one removes it.
     pub memo: Option<String>,
     /// A machine account to set; absent or empty leaves existing marks alone.
     pub machine_account: Option<String>,
@@ -129,6 +143,15 @@ pub enum DaiImportRowError {
     /// that has another operator asset id.
     #[error("device {device} holding the row's MACs has operator asset id {asset_id:?}")]
     AssetIdMismatch { device: Uuid, asset_id: String },
+    /// The row has more than [`DAI_DEVICE_MAX_TAGS`] different tags.
+    #[error("a device has at most {DAI_DEVICE_MAX_TAGS} tags, not {count}")]
+    TooManyTags { count: usize },
+    /// A tag has more than [`DAI_TAG_MAX_CHARS`] characters.
+    #[error("a tag has at most {DAI_TAG_MAX_CHARS} characters, not {length}")]
+    TagTooLong { length: usize },
+    /// The owner has more than [`DAI_OWNER_MAX_CHARS`] characters.
+    #[error("an owner has at most {DAI_OWNER_MAX_CHARS} characters, not {length}")]
+    OwnerTooLong { length: usize },
 }
 
 /// The kind of a strong identifier of a device.
@@ -262,6 +285,71 @@ pub enum DaiDeviceError {
     /// A role is among both the added and the removed roles.
     #[error("role {role} is both added and removed")]
     RoleAddedAndRemoved { role: DaiDeviceRole },
+    /// The device would have more than [`DAI_DEVICE_MAX_TAGS`] tags: those
+    /// given, or in a merge with no choice of them, those of all devices.
+    #[error("a device has at most {DAI_DEVICE_MAX_TAGS} tags, not {count}")]
+    TooManyTags { count: usize },
+    /// A tag has more than [`DAI_TAG_MAX_CHARS`] characters.
+    #[error("a tag has at most {DAI_TAG_MAX_CHARS} characters, not {length}")]
+    TagTooLong { length: usize },
+    /// The owner has more than [`DAI_OWNER_MAX_CHARS`] characters.
+    #[error("an owner has at most {DAI_OWNER_MAX_CHARS} characters, not {length}")]
+    OwnerTooLong { length: usize },
+    /// An edit of several devices names more than
+    /// [`DAI_CONTEXT_EDIT_MAX_DEVICES`] devices.
+    #[error("an edit takes at most {DAI_CONTEXT_EDIT_MAX_DEVICES} devices, not {count}")]
+    TooManyContextDevices { count: usize },
+    /// An edit of several devices both adds and removes a tag, ignoring case.
+    #[error("a tag is both added and removed")]
+    TagAddedAndRemoved,
+    /// Ids of an edit of several devices name no device of the customer.
+    #[error("no device has id {}{}", list(.devices), also_over_tag_limit(.over_tag_limit))]
+    UnknownDevices {
+        /// Every such id, once each, in the order given.
+        devices: Vec<Uuid>,
+        /// The ids given whose devices the same edit would leave with too
+        /// many tags, as [`DevicesOverTagLimit`](Self::DevicesOverTagLimit)
+        /// lists them; empty if there are none.
+        over_tag_limit: Vec<Uuid>,
+    },
+    /// An edit of several devices would leave devices with more than
+    /// [`DAI_DEVICE_MAX_TAGS`] tags each.
+    #[error("devices {} would have more than {DAI_DEVICE_MAX_TAGS} tags", list(.devices))]
+    DevicesOverTagLimit {
+        /// Every id given that names such a device, once each, in the order
+        /// given.
+        devices: Vec<Uuid>,
+    },
+    /// The devices of a merge have different values, and the merge chooses
+    /// none.
+    #[error("the devices to merge differ in {}; choose the value to keep", list_values(.values))]
+    MergeChoiceNeeded {
+        /// Every value that needs a choice, in the order of
+        /// [`DaiMergeValue`].
+        values: Vec<DaiMergeValue>,
+    },
+}
+
+/// Names the devices `devices` over the tag limit, if any, for an error
+/// message.
+fn also_over_tag_limit(devices: &[Uuid]) -> String {
+    if devices.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", and devices {} would have more than {DAI_DEVICE_MAX_TAGS} tags",
+            list(devices)
+        )
+    }
+}
+
+/// Lists `values` for an error message.
+fn list_values(values: &[DaiMergeValue]) -> String {
+    values
+        .iter()
+        .map(DaiMergeValue::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Lists `devices` for an error message.
@@ -403,8 +491,16 @@ struct CheckedRow<'r> {
     /// The MACs, in row order.
     macs: Vec<String>,
     fixed_ips: BTreeSet<(String, IpAddr)>,
-    memo: &'r str,
+    /// The change to the tags, owner, criticality and memo.
+    context: DaiDeviceContextEdit,
     machine_account: Option<String>,
+}
+
+/// Returns the change a value of an import row makes: an absent one none.
+fn given<T: Clone>(value: Option<&T>) -> DaiValueChange<T> {
+    value.map_or(DaiValueChange::Keep, |value| {
+        DaiValueChange::Set(value.clone())
+    })
 }
 
 /// Checks what of `row` reads nothing, given the asset ids of the earlier
@@ -432,6 +528,12 @@ fn check_row<'r>(
             macs.push(mac);
         }
     }
+    let context = checked_context(&DaiDeviceContextEdit {
+        tags: given(row.tags.as_ref()),
+        owner: given(row.owner.as_ref()),
+        criticality: row.criticality,
+        memo: given(row.memo.as_ref()),
+    })?;
     Ok(CheckedRow {
         machine_account: row
             .machine_account
@@ -444,7 +546,7 @@ fn check_row<'r>(
         name: row.name.as_deref().filter(|name| !name.is_empty()),
         macs,
         fixed_ips: row.fixed_ips.iter().cloned().collect(),
-        memo: row.memo.as_deref().unwrap_or_default(),
+        context,
     })
 }
 
@@ -675,6 +777,9 @@ impl Dai<'_> {
                         activity: Activity::Active,
                         origin: Origin::Import,
                         operator_asset_id: None,
+                        tags: Vec::new(),
+                        owner: None,
+                        criticality: None,
                         memo: String::new(),
                         fixed_ips: BTreeSet::new(),
                         operator_classification: DaiOperatorClassification::default(),
@@ -765,7 +870,7 @@ impl Dai<'_> {
             }
         }
         edit.set_operator_name(row.name, now);
-        edit.set_memo(row.memo);
+        edit.change_context(&row.context)?;
 
         for (site, ip) in held_fixed.difference(&row.fixed_ips) {
             Self::delete_row(txn, &self.fixed_ips, &address_key(customer, site, *ip))?;
@@ -793,7 +898,8 @@ impl Dai<'_> {
         Ok(Ok(outcome(device)))
     }
 
-    /// Merges `others` into `survivor` at the time `clock` gives, as
+    /// Merges `others` into `survivor`, with `choices` for its operator
+    /// context, at the time `clock` gives, as
     /// [`Store::merge_dai_devices`](crate::Store::merge_dai_devices)
     /// describes, and returns the survivor's current id.
     pub(crate) fn merge_devices(
@@ -801,19 +907,21 @@ impl Dai<'_> {
         customer: u32,
         survivor: Uuid,
         others: &[Uuid],
+        choices: &DaiDeviceContextEdit,
         clock: &dyn Clock,
     ) -> Result<Uuid> {
         if others.is_empty() {
             return Err(DaiDeviceError::NoDevicesToMerge.into());
         }
+        let choices = checked_context(choices).map_err(DaiDeviceError::from)?;
         self.write_operation(|txn| {
             let now = clock.now()?;
-            self.merge_attempt(txn, customer, survivor, others, now)
+            self.merge_attempt(txn, customer, survivor, others, &choices, now)
         })
     }
 
-    /// Runs one attempt of [`merge_devices`](Self::merge_devices) within
-    /// `txn` at `now`.
+    /// Runs one attempt of [`merge_devices`](Self::merge_devices), with the
+    /// checked `choices`, within `txn` at `now`.
     #[allow(clippy::too_many_lines)] // Every table a merge moves, in turn.
     fn merge_attempt(
         &self,
@@ -821,6 +929,7 @@ impl Dai<'_> {
         customer: u32,
         survivor: Uuid,
         others: &[Uuid],
+        choices: &DaiDeviceContextEdit,
         now: i64,
     ) -> Result<Uuid> {
         let survivor = self
@@ -842,11 +951,6 @@ impl Dai<'_> {
             return Err(DaiDeviceError::NoDevicesToMerge.into());
         };
         let absorbed_set: BTreeSet<Uuid> = absorbed.iter().copied().collect();
-        self.move_radius_devices(txn, customer, |row| {
-            row.device
-                .filter(|id| absorbed_set.contains(id))
-                .map(|_| survivor)
-        })?;
 
         let mut edits = DeviceEdits::default();
         let mut rows = Vec::with_capacity(absorbed.len());
@@ -874,10 +978,19 @@ impl Dai<'_> {
             return Err(DaiDeviceError::AssetIdConflict { devices: assets }.into());
         }
 
+        let survivor_row = &edits.existing(self, txn, customer, survivor)?.row;
+        let merged: Vec<&DeviceRow> = std::iter::once(survivor_row).chain(&rows).collect();
+        let context = merged_context(&merged, choices)?;
+
         // Serialize the shared-address scan with replacements, including additions
         // that leave an existing owner's role and device row unchanged. Refusal
         // checks above must stay read-only for write_operation's validation.
         self.lock_customer(txn, customer)?;
+        self.move_radius_devices(txn, customer, |row| {
+            row.device
+                .filter(|id| absorbed_set.contains(id))
+                .map(|_| survivor)
+        })?;
 
         // The device rows.
         let edit = edits.existing(self, txn, customer, survivor)?;
@@ -899,16 +1012,17 @@ impl Dai<'_> {
             {
                 edit.set_asset_id(Some(asset));
             }
-            if edit.row.memo.is_empty() && !row.memo.is_empty() {
-                edit.set_memo(&row.memo);
-            }
             let fixed_ips = edit.row.fixed_ips.union(&row.fixed_ips).cloned().collect();
             edit.set_fixed_ips(fixed_ips);
         }
+        edit.change_context(&context)?;
         edit.set_operator_classification(classification)?;
         edit.mark(ChangeKind::Merged, first_absorbed);
         for &device in &absorbed {
             let edit = edits.existing(self, txn, customer, device)?;
+            // Its entry keeps the context it had, also what the survivor
+            // does not take.
+            edit.clear_context()?;
             edit.mark(ChangeKind::Merged, survivor);
             edit.delete();
         }
@@ -1287,6 +1401,9 @@ impl Dai<'_> {
                     Origin::Observation
                 },
                 operator_asset_id: None,
+                tags: Vec::new(),
+                owner: None,
+                criticality: None,
                 memo: String::new(),
                 fixed_ips: BTreeSet::new(),
                 operator_classification: DaiOperatorClassification::default(),

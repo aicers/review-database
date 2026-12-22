@@ -16,7 +16,9 @@ use super::super::super::{
     radius_tests::radius,
 };
 use super::*;
-use crate::{DaiNetbiosRealm, PackNormalizeKind, PackNormalizeRow, PackSshRule};
+use crate::{
+    DaiDeviceContextEdit, DaiNetbiosRealm, PackNormalizeKind, PackNormalizeRow, PackSshRule,
+};
 
 const ACCOUNT_DEVICES: &str = super::super::super::super::super::DAI_ACCOUNT_DEVICES;
 const ACCOUNTS: &str = super::super::super::super::super::DAI_ACCOUNTS;
@@ -215,7 +217,13 @@ impl Fixture {
 
     fn merge_into(&self, survivor: Uuid, other: Uuid) {
         self.dai()
-            .merge_devices(CUSTOMER, survivor, &[other], &NOW)
+            .merge_devices(
+                CUSTOMER,
+                survivor,
+                &[other],
+                &DaiDeviceContextEdit::default(),
+                &NOW,
+            )
             .unwrap();
     }
 
@@ -1025,7 +1033,13 @@ fn a_row_added_during_a_device_merge_ends_up_under_the_survivor() {
         if is_merge_first {
             set_before_apply_commit_hook(Box::new(move |db| {
                 open_dai(db)
-                    .merge_devices(CUSTOMER, survivor, &[absorbed], &NOW)
+                    .merge_devices(
+                        CUSTOMER,
+                        survivor,
+                        &[absorbed],
+                        &DaiDeviceContextEdit::default(),
+                        &NOW,
+                    )
                     .unwrap();
             }));
             observe(&f.store, &logon, END, NOON);
