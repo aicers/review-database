@@ -158,6 +158,12 @@ impl Dai<'_> {
         let Some(row) = Self::value_in(snapshot, &self.recompute, RECOMPUTE_KEY)? else {
             return Ok(None);
         };
+        Ok(Some((row, self.identification_customers_in(snapshot)?)))
+    }
+
+    /// Returns the customers with device identification on, in id order, as
+    /// `snapshot` holds them.
+    fn identification_customers_in(&self, snapshot: &Snapshot<'_>) -> Result<Vec<u32>> {
         let mut customers = Vec::new();
         for (key, value) in Self::scan(&self.settings, snapshot, &[])? {
             let settings: DaiSettings = super::super::deserialize(&value)?;
@@ -165,7 +171,14 @@ impl Dai<'_> {
                 customers.push(KeyReader::new(&key).u32()?);
             }
         }
-        Ok(Some((row, customers)))
+        Ok(customers)
+    }
+
+    /// Returns the customers with device identification on, as
+    /// [`Store::dai_identification_customers`](crate::Store::dai_identification_customers)
+    /// describes.
+    pub(crate) fn identification_customers(&self) -> Result<Vec<u32>> {
+        self.identification_customers_in(&self.db.snapshot())
     }
 
     /// Returns the state of the recompute, as

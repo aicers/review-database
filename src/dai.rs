@@ -116,7 +116,9 @@
 //! gives each device whose classification it changes one version step, so a
 //! write with a device version read before the apply can be refused after it.
 //! [`Store::preview_classification_pack`] counts those devices for a version
-//! that is only staged.
+//! that is only staged, one customer at a time;
+//! [`Store::dai_identification_customers`] lists the customers with device
+//! identification on, whether or not a pack is staged or applied.
 //!
 //! # Active queries
 //!
@@ -1729,12 +1731,43 @@ impl Store {
         )
     }
 
+    /// Returns, in id order, every customer with device identification on:
+    /// those whose [`DaiSettings::device_account_identification`] is `true`.
+    ///
+    /// The list comes from the stored DAI settings alone. It depends on no
+    /// classification pack being staged or applied, so it is the same before
+    /// the first apply, and it includes a customer that has no node. A
+    /// customer [`delete_dai_customer`](Self::delete_dai_customer) deleted
+    /// has no settings left and is not listed.
+    ///
+    /// It relates to the two methods on the recompute, which read the same
+    /// settings, as follows:
+    ///
+    /// - [`dai_recompute_state`](Self::dai_recompute_state) counts exactly
+    ///   these customers in [`DaiRecomputeState::customers`], once a pack was
+    ///   applied; before that it returns `None`.
+    /// - [`dai_recompute_customers`](Self::dai_recompute_customers) lists
+    ///   those of them whose recompute is not finished; before the first
+    ///   apply it lists none.
+    ///
+    /// Each call reads its own snapshot, so the results of two calls can
+    /// differ by a change of the settings between them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_identification_customers(&self) -> Result<Vec<u32>> {
+        self.dai().identification_customers()
+    }
+
     /// Returns how far bringing the devices to the applied classification
     /// pack has come, or `None` before the first apply.
     ///
     /// Every apply, a rollback included, starts a recompute to the version it
     /// applies and clears the progress of every customer. The state counts
-    /// the customers with device identification on only.
+    /// the customers with device identification on only, which
+    /// [`dai_identification_customers`](Self::dai_identification_customers)
+    /// lists.
     ///
     /// # Errors
     ///
@@ -1746,6 +1779,10 @@ impl Store {
     /// Returns, in id order, the customers with device identification on
     /// whose devices are not all brought to the applied classification pack;
     /// none before the first apply.
+    ///
+    /// [`dai_identification_customers`](Self::dai_identification_customers)
+    /// lists every customer with device identification on, the finished ones
+    /// included, also before the first apply.
     ///
     /// A caller passes each to
     /// [`recompute_dai_customer`](Self::recompute_dai_customer) until it is
