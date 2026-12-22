@@ -26,7 +26,8 @@
 //! again, so retention deleting the account, or a `NetBIOS` realm mapping
 //! merging it, conflicts with that write. The `NetBIOS` realm table, the
 //! renaming and merging of accounts it causes and the account aliases a
-//! merge leaves are in `netbios`.
+//! merge leaves are in `netbios`; the devices each account used are in
+//! `account_device`.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -46,6 +47,7 @@ use super::{
     device::{Identifier, IdentifierKind, new_device_id},
     observation::{DaiCounterKind, server_counter_key},
 };
+use crate::Map;
 
 /// The number of accounts one responding server may create per UTC day.
 pub(super) const ACCOUNT_CAP: u64 = 200;
@@ -729,10 +731,11 @@ impl Dai<'_> {
     /// deletes the logons whose date is more than 180 days before the date
     /// of `now`, the account evidence whose time is more than 180 days
     /// before `now`, each alias changed more than 180 days before `now`
-    /// whose account was last seen more than 180 days before `now`, and then
+    /// whose account was last seen more than 180 days before `now`, each
+    /// device an account last used more than 180 days before `now`, and then
     /// each account last seen more than 180 days before `now` that no
-    /// logon, account evidence row or alias refers to, with its name index
-    /// entries. The per-day creation tallies go with the counters.
+    /// logon, account evidence row, alias or used device refers to, with its
+    /// name index entries. The per-day creation tallies go with the counters.
     pub(super) fn apply_account_retention(&self, now: i64) -> Result<()> {
         let oldest_date = i64::from(date_of(now)?) - i64::from(ACCOUNT_DAYS);
         let long_ago = now.saturating_sub(i64::from(ACCOUNT_DAYS) * DAY);
@@ -743,11 +746,13 @@ impl Dai<'_> {
             Ok(decode_account_evidence_key(key)?.3 < long_ago)
         })?;
         self.expire_account_aliases(long_ago)?;
+        self.expire_account_devices(now)?;
         self.expire_accounts(long_ago)
     }
 
     /// Deletes each account last seen before `long_ago` that no logon,
-    /// account evidence row or alias refers to, with its name index entries.
+    /// account evidence row, alias or used device refers to, with its name
+    /// index entries.
     ///
     /// An account evidence row is written with the account, which is last
     /// seen no earlier than the row's time, and a merge moving one to its
@@ -756,10 +761,11 @@ impl Dai<'_> {
     /// logon may be of a date later than its account's last seen time, and
     /// a merge writes an alias to a survivor it may leave last seen before
     /// `long_ago`, so in the transaction that deletes them the accounts of a
-    /// chunk are read for update first, and every logon added and every
-    /// merge into one of them rewrites its row; their logons and the aliases
-    /// of their customers are read after that, so a write committed before
-    /// those reads is seen by them and one committed after conflicts.
+    /// chunk are read for update first, and every logon or used device added
+    /// and every merge into one of them rewrites its row; their logons, their
+    /// used devices and the aliases of their customers are read after that,
+    /// so a write committed before those reads is seen by them and one
+    /// committed after conflicts.
     fn expire_accounts(&self, long_ago: i64) -> Result<()> {
         let old = |value: &[u8]| -> Result<bool> {
             Ok(super::super::deserialize::<AccountRow>(value)?.last_seen < long_ago)
@@ -802,7 +808,8 @@ impl Dai<'_> {
                 }
                 for (customer, account, row) in expired {
                     if aliased.contains(&(customer, account))
-                        || self.has_logons(txn, customer, account)?
+                        || Self::has_rows_of(txn, &self.logons, customer, account)?
+                        || Self::has_rows_of(txn, &self.account_devices, customer, account)?
                         || self.radius_account_referenced(txn, customer, account)?
                     {
                         continue;
@@ -815,12 +822,13 @@ impl Dai<'_> {
         Ok(())
     }
 
-    /// Returns whether `account` has a logon row, as `txn` sees them.
-    fn has_logons(&self, txn: &Txn<'_>, customer: u32, account: Uuid) -> Result<bool> {
+    /// Returns whether `account` has a row in `map`, a table keyed by
+    /// (customer, account id, ...), as `txn` sees them.
+    fn has_rows_of(txn: &Txn<'_>, map: &Map<'_>, customer: u32, account: Uuid) -> Result<bool> {
         let mut opts = rocksdb::ReadOptions::default();
         opts.set_iterate_range(rocksdb::PrefixRange(account_key(customer, account)));
         Ok(txn
-            .iter_rows(&self.logons, opts, IteratorMode::Start)
+            .iter_rows(map, opts, IteratorMode::Start)
             .next()
             .transpose()?
             .is_some())
@@ -857,9 +865,10 @@ impl Dai<'_> {
 
     // ---- Customer deletion ----
 
-    /// Deletes the customer's rows of every account table, its pending
-    /// `NetBIOS` logons, its `NetBIOS` realm table and learned realms, and its
-    /// account aliases. Its per-server counts go with its counters.
+    /// Deletes the customer's rows of every account table, the devices its
+    /// accounts used, its pending `NetBIOS` logons, its `NetBIOS` realm table
+    /// and learned realms, and its account aliases. Its per-server counts go
+    /// with its counters.
     pub(super) fn delete_customer_account_rows(&self, customer_id: u32) -> Result<()> {
         let prefix = customer_key(customer_id);
         for map in [
@@ -871,6 +880,7 @@ impl Dai<'_> {
             &self.account_aliases,
             &self.logons,
             &self.account_evidence,
+            &self.account_devices,
             &self.account_bare_names,
             &self.account_names,
             &self.accounts,

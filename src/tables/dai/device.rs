@@ -1191,8 +1191,8 @@ impl Dai<'_> {
     /// unchanged, if it has one.
     ///
     /// A row of a table keyed by device that a transaction adds (a binding's
-    /// reverse index row, a service, a software string, a conflict naming
-    /// the device) is found by an untracked scan in a
+    /// reverse index row, a service, a software string), or that names one (a
+    /// conflict, a device an account used), is found by an untracked scan in a
     /// transaction that moves the device's rows, a merge or a split, which
     /// reads the device row for update. Writing the device row whenever such
     /// a row is added makes the two conflict whichever commits first, so the

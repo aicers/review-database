@@ -99,23 +99,23 @@ pub use self::dai::{
     DaiDailyCount, DaiDecidingBinding, DaiDeviceAlias, DaiDeviceBinding, DaiDeviceChange,
     DaiDeviceCheck, DaiDeviceDetail, DaiDeviceError, DaiDeviceFilter, DaiDeviceIdentifier,
     DaiDeviceListRow, DaiDeviceName, DaiDevicesByIdError, DaiDhcpFingerprint, DaiEvidenceRef,
-    DaiEvidenceSource, DaiExplanation, DaiFeedChange, DaiFeedChangeKind, DaiFeedDevice,
-    DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage, DaiFeedRequest, DaiFieldChange,
-    DaiFingerprintExport, DaiFingerprintExportRow, DaiFingerprintKind, DaiFingerprintLabel,
-    DaiFingerprintLabelError, DaiFingerprintLabelFields, DaiFingerprintPageKey, DaiGapCause,
-    DaiIdentifier, DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome, DaiImportRow,
-    DaiImportRowError, DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter, DaiIpDeviceRow,
-    DaiKindReceipt, DaiLogon, DaiLogonKey, DaiNameSource, DaiNetbiosLearned, DaiNetbiosRealm,
-    DaiNetbiosRealms, DaiNetworks, DaiObservationKindSetting, DaiObservedAttribute, DaiOrigin,
-    DaiPage, DaiPageDirection, DaiPageRequest, DaiPastIp, DaiPendingHead, DaiRangeCandidate,
-    DaiRangeError, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
-    DaiResolveError, DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiResolveWhen,
-    DaiResolvedAccount, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget,
-    DaiSensorCollection, DaiServerDailyCount, DaiService, DaiSettings, DaiSettingsUpdate,
-    DaiSharedIp, DaiSharedIpCandidate, DaiSharedIpCandidateError, DaiSharedIpCandidateState,
-    DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSoftware,
-    DaiSoftwareProduct, DaiSoftwareProductVersion, DaiStoreOutcome, DaiSubjectKind, DaiTimeRange,
-    DaiUnknownFingerprint, DaiVerdict, dai_network_digest,
+    DaiEvidenceSource, DaiExplanation, DaiFeedAccount, DaiFeedChange, DaiFeedChangeKind,
+    DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage, DaiFeedRequest,
+    DaiFieldChange, DaiFingerprintExport, DaiFingerprintExportRow, DaiFingerprintKind,
+    DaiFingerprintLabel, DaiFingerprintLabelError, DaiFingerprintLabelFields,
+    DaiFingerprintPageKey, DaiGapCause, DaiIdentifier, DaiIdentifierKind, DaiIgnoredRange,
+    DaiImportOutcome, DaiImportRow, DaiImportRowError, DaiIpActiveKind, DaiIpActiveQuery,
+    DaiIpDeviceFilter, DaiIpDeviceRow, DaiKindReceipt, DaiLogon, DaiLogonKey, DaiNameSource,
+    DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworks, DaiObservationKindSetting,
+    DaiObservedAttribute, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiPastIp,
+    DaiPendingHead, DaiRangeCandidate, DaiRangeError, DaiRecomputeState, DaiRelaySite,
+    DaiRelaySites, DaiResolveAnswer, DaiResolveError, DaiResolveItem, DaiResolveItemError,
+    DaiResolveOptions, DaiResolveWhen, DaiResolvedAccount, DaiSearchMatch, DaiSearchMatchKind,
+    DaiSearchResult, DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount, DaiService,
+    DaiSettings, DaiSettingsUpdate, DaiSharedIp, DaiSharedIpCandidate, DaiSharedIpCandidateError,
+    DaiSharedIpCandidateState, DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiSiteActiveQuery,
+    DaiSiteCollection, DaiSoftware, DaiSoftwareProduct, DaiSoftwareProductVersion, DaiStoreOutcome,
+    DaiSubjectKind, DaiTimeRange, DaiUnknownFingerprint, DaiVerdict, dai_network_digest,
 };
 pub(crate) use self::engine_instance::{
     DetectorIdMarks, EngineExclusionCounts, EngineInstances, Row as EngineInstanceRow,
@@ -371,6 +371,8 @@ pub(super) const DAI_ACCOUNT_NAMES: &str = "dai account names";
 pub(super) const DAI_ACCOUNT_BARE_NAMES: &str = "dai account bare names";
 /// The authenticated logons of non-machine accounts at each address.
 pub(super) const DAI_ACCOUNT_EVIDENCE: &str = "dai account evidence";
+/// The first and last time each account used each device.
+pub(super) const DAI_ACCOUNT_DEVICES: &str = "dai account devices";
 /// The logon counts of each account.
 pub(super) const DAI_LOGONS: &str = "dai logons";
 /// The authenticated NTLM and Kerberos logons of each address awaiting a
@@ -538,7 +540,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 164] = [
+pub(crate) const MAP_NAMES: [&str; 165] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -664,6 +666,7 @@ pub(crate) const MAP_NAMES: [&str; 164] = [
     DAI_ACCOUNT_NAMES,
     DAI_ACCOUNT_BARE_NAMES,
     DAI_ACCOUNT_EVIDENCE,
+    DAI_ACCOUNT_DEVICES,
     DAI_LOGONS,
     DAI_NETBIOS_PENDING,
     DAI_NETBIOS_REALMS,

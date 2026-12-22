@@ -50,7 +50,7 @@ const SERVER: &str = "10.0.0.254";
 /// The confirmed Kerberos realm of [`CUSTOMER`].
 const REALM: &str = "CORP.EXAMPLE";
 /// The DAI device column families.
-const DEVICE_FAMILIES: [&str; 27] = [
+const DEVICE_FAMILIES: [&str; 28] = [
     super::super::DAI_RESOLVER_POINTS,
     super::super::DAI_DEVICES,
     super::super::DAI_DEVICE_IDENTIFIERS,
@@ -74,6 +74,7 @@ const DEVICE_FAMILIES: [&str; 27] = [
     super::super::DAI_ACCOUNT_NAMES,
     super::super::DAI_ACCOUNT_BARE_NAMES,
     super::super::DAI_ACCOUNT_EVIDENCE,
+    super::super::DAI_ACCOUNT_DEVICES,
     super::super::DAI_LOGONS,
     super::super::DAI_ARP_MACS,
     super::super::DAI_ARP_IPS,

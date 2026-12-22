@@ -84,14 +84,23 @@
 //! therefore never finds a smaller one appear later, and a store restored
 //! from a backup continues above the numbers it gave before.
 //!
-//! [`DaiFeedChange`](crate::DaiFeedChange) defines twelve kinds. Four are
-//! written, by [`Store::apply_dai_slot`] only, which says when; nothing
-//! writes the other eight yet. A change made by an operator, an import, a
+//! [`DaiFeedChange`](crate::DaiFeedChange) defines twelve kinds. Eight are
+//! written, by [`Store::apply_dai_slot`] only, which says when: a new device,
+//! a change of a device's type, OS family or roles, a new service, a new
+//! version of SSH server software, and the first use of a device by an
+//! account, one kind for privileged accounts and one for the others. Nothing
+//! writes the other four yet. A change made by an operator, an import, a
 //! merge, a split, retention or the recompute after a pack change is not in
 //! the feed, nor is one of the customer's first 7 days after device
 //! identification was last turned on. The feed starts empty and is not
 //! filled from the change histories. It keeps a change for 180 days after it
 //! was recorded, and the last number for as long as the customer exists.
+//!
+//! The first use of a device by an account is known from a table of its own,
+//! `dai account devices`, which holds the first and last time each account
+//! used each device. It starts empty too and is not filled from the logons
+//! and RADIUS sessions stored before, so the next use of a device an account
+//! already used is reported once.
 //!
 //! # Unknown fingerprints and labels
 //!
@@ -632,10 +641,12 @@ impl Store {
     ///   move to that survivor (where the survivor has a row of the same
     ///   key, the counts are added, with the earlier first and the later
     ///   last seen time), its account evidence rows move to the survivor
-    ///   (keeping one row of a key both have), every evidence row that
-    ///   recorded counting on it records the survivor's row instead, so a
-    ///   repeat of an observation counted before the merge widens the
-    ///   survivor's logon row; its name index and bare-name index entries
+    ///   (keeping one row of a key both have), the devices it used count as
+    ///   used by the survivor (from the earlier first to the later last time
+    ///   where both used one), every evidence row that recorded counting on
+    ///   it records the survivor's row instead, so a repeat of an
+    ///   observation counted before the merge widens the survivor's logon
+    ///   row; its name index and bare-name index entries
     ///   are removed; the survivor keeps its own forms first and adds the
     ///   merged account's, up to 16, widens its first and last seen times,
     ///   is privileged if either was, keeps its kind and kind source and
@@ -725,15 +736,16 @@ impl Store {
     /// of the address racing the deletion conflicts; its fixed IPs,
     /// conflicts, services, software strings, DHCP fingerprints, observed
     /// attributes, device classifications and device changes; its change
-    /// feed with the feed's last number; its pending
-    /// `NetBIOS` logons, `NetBIOS` realm table with its learned realms,
-    /// account aliases, logons, account evidence, account bare-name and name
-    /// index entries and accounts; its O20 (ARP) counting rows, switch
-    /// candidates and device creation counts (its "ARP exclusion end" rows
-    /// go with its evidence, and its counts of devices not created with its
-    /// counters); then the customer's active query settings, site settings,
-    /// IP state, answers and daily counts; then its settings, sites, relay
-    /// site table, site policy guard and recompute progress.
+    /// feed with the feed's last number; its pending `NetBIOS` logons,
+    /// `NetBIOS` realm table with its learned realms, account aliases,
+    /// logons, account evidence, the devices its accounts used, account
+    /// bare-name and name index entries and accounts; its O20 (ARP) counting
+    /// rows, switch candidates and device creation counts (its "ARP
+    /// exclusion end" rows go with its evidence, and its counts of devices
+    /// not created with its counters); then the customer's active query
+    /// settings, site settings, IP state, answers and daily counts; then its
+    /// settings, sites, relay site table, site policy guard and recompute
+    /// progress.
     /// Every customer-keyed row is deleted after every sensor-keyed one, so
     /// an application racing the deletion conflicts on the pending
     /// observations it reads. The restore generation, the global active query
@@ -985,11 +997,13 @@ impl Store {
     /// than 180 days ago and points at an account last seen more than 180
     /// days ago (or at none), so an alias lasts at least 180 days after the
     /// merge that made it and as long as later evidence keeps its account
-    /// seen, and then each account last seen more than 180 days ago that no
-    /// logon, account evidence row or alias refers to, with its canonical
-    /// name and bare-name index entries; an account a row still refers to
-    /// stays, and one whose alias this run deleted goes in the same run when
-    /// nothing else refers to it.
+    /// seen, each `dai account devices` row whose last time is more than 180
+    /// days ago, so that the account's next use of the device is a first use
+    /// again, and then each account last seen more than 180 days ago that no
+    /// logon, account evidence row, alias or `dai account devices` row
+    /// refers to, with its canonical name and bare-name index entries; an
+    /// account a row still refers to stays, and one whose alias this run
+    /// deleted goes in the same run when nothing else refers to it.
     /// A step that changes a binding or evidence row reads the address's IP
     /// state for update first and writes it back.
     ///
@@ -1396,6 +1410,18 @@ impl Store {
     ///     on a non-machine account write one account evidence row at
     ///     (sensor's site, client IP, the observation's last seen time, the
     ///     account), of source Kerberos or NTLM.
+    ///   - *Devices used.* `dai account devices` holds the first and last
+    ///     time each account used each device, by an accepted O4 or a
+    ///     successful O5 that counts a logon whose source subject is a
+    ///     device, or by an O27 of an account and a device that one of the
+    ///     account's device sessions starts at, continues through or ends
+    ///     at. The O27 is decided once, after its application derived the
+    ///     sessions again. If only a later derivation finds the device of
+    ///     an O27, the next record of the session records the use. No other
+    ///     observation records one, nor does one merged into an observation
+    ///     applied before or a recomputation, and a machine account is never
+    ///     recorded. An earlier use lowers the first time; the last time
+    ///     moves only to a later UTC date.
     ///   - *Machine account device.* An account's machine account device is
     ///     the device holding a machine account identifier exactly equal to
     ///     its canonical name, or none. Observation-derived links require a
@@ -1426,17 +1452,33 @@ impl Store {
     ///     value, and a change of only the OS name or version is none;
     ///   - `RolesChanged`, if the set of the roles of grade medium or higher
     ///     differs, with everything it adds and removes, a role whose grade
-    ///     crosses medium included.
+    ///     crosses medium included;
+    ///   - `ServiceNew`, if it adds the service (port, protocol) to the
+    ///     device. A service an operator marked as removed is still there;
+    ///     one that retention deleted is new again;
+    ///   - `SoftwareVersionNew`, if it adds an SSH server banner to the
+    ///     device: one for each distinct (product, version) that the pack
+    ///     applied now gives for the banner and for no other SSH server
+    ///     banner of the device. A product without a version, a stored
+    ///     banner that only a new pack recognizes, and every other software
+    ///     string write none;
+    ///   - `AccountFirstDevice`, if it is the first use of a device by an
+    ///     account (see *Devices used*), or `PrivilegedAccountFirstDevice`
+    ///     instead if the account is marked privileged at that time.
     ///
     ///   A value or role an operator set has no grade and counts as medium
-    ///   or higher. The last three are not written if the device's stored
-    ///   classification was computed with another pack version than the new
-    ///   one, or with none or never while a pack is applied, because the
-    ///   change may come from the pack; a device the observation creates has
-    ///   none, and its roles are written as added. A recomputation of
-    ///   bindings writes nothing, and nor does an observation whose time is
-    ///   before the end of the customer's learning period, 7 days after its
-    ///   last-enabled time, or of a customer that has none.
+    ///   or higher. A change of the type, the OS family or the roles is not
+    ///   written if the device's stored classification was computed with
+    ///   another pack version than the new one, or with none or never while a
+    ///   pack is applied, because the change may come from the pack; a device
+    ///   the observation creates has none, and its roles are written as
+    ///   added. A recomputation of bindings writes nothing, and nor does an
+    ///   observation whose time is before the end of the customer's learning
+    ///   period, 7 days after its last-enabled time, or of a customer that
+    ///   has none. Nor is a service or software change written before 7 days
+    ///   after the device was created, or an account change before 7 days
+    ///   after the account's first seen time. The rows are written all the
+    ///   same, so nothing is reported later for them.
     ///
     /// Applying reads no per-kind enablement: receipt drops disabled kinds
     /// when a send finishes. Turning one off leaves already queued rows
@@ -1447,8 +1489,8 @@ impl Store {
     /// which end and expire by the rules above and retention. New tables
     /// receive only newly applied observations, without migration or
     /// backfill. Backups and online restores preserve the fingerprint,
-    /// attribute, account, `NetBIOS` learning, `NetBIOS` realm, account alias
-    /// and O20 tables, and the change feeds.
+    /// attribute, account, `dai account devices`, `NetBIOS` learning,
+    /// `NetBIOS` realm, account alias and O20 tables, and the change feeds.
     ///
     /// The transaction reads the customer's `dai site policy guard` row for
     /// update, without incrementing it, before the configuration, so a
@@ -1590,7 +1632,9 @@ impl Store {
     ///
     /// Each account whose canonical name equals a machine account identifier
     /// of an absorbed device gets the survivor as its machine account
-    /// device. Logons naming an absorbed device are not rewritten.
+    /// device. The accounts that used an absorbed device have used the
+    /// survivor, from the earlier first to the later last time where they
+    /// used both. Logons naming an absorbed device are not rewritten.
     ///
     /// # Errors
     ///
@@ -1641,7 +1685,9 @@ impl Store {
     /// inputs it has then, as part of its entry. Each account whose
     /// canonical name equals a moved machine account identifier gets the
     /// new device as its machine account device; logons naming the device
-    /// split are not rewritten.
+    /// split are not rewritten. The accounts that used the device split keep
+    /// having used it and have used the new device too, at the same times, so
+    /// that neither is reported as one they had not used.
     ///
     /// # Errors
     ///
@@ -2138,7 +2184,8 @@ impl Store {
     }
 
     /// Returns one page of the customer's change feed: the changes
-    /// observations made across its devices, by sequence number.
+    /// observations made across its devices and to which devices its accounts
+    /// use, by sequence number.
     ///
     /// The page has up to `request.limit` changes in `request.order`, of the
     /// kinds and recorded times asked for. It starts after `request.from`,
@@ -2156,9 +2203,11 @@ impl Store {
     /// Each device of a change is given as it is at `now`: its current id,
     /// following the alias of an id merged away, its representative name and
     /// the addresses [`dai_devices`](Self::dai_devices) gives as its current
-    /// IPs, or only the id if no row is left of it. Account ids are given as
-    /// stored. The whole page, the last number included, comes from one
-    /// database snapshot. A customer with no change has an empty page and
+    /// IPs, or only the id if no row is left of it. Each account is given
+    /// likewise: its current id, following the alias of an id merged away,
+    /// and its canonical name, or only the id if no row is left of it. The
+    /// whole page, the last number included, comes from one database
+    /// snapshot. A customer with no change has an empty page and
     /// the last number 0.
     ///
     /// # Errors

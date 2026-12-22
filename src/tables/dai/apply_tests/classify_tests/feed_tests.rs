@@ -2,6 +2,8 @@
 //! changes of a device are written and which are not, and its reads,
 //! retention, deletion and restore.
 
+mod first_use_tests;
+
 use std::{
     collections::{BTreeSet, HashSet},
     slice::from_ref,
@@ -13,9 +15,10 @@ use super::super::super::{
 };
 use super::*;
 use crate::{
-    DAI_CHANGE_FEED_MAX_EXAMINED, DaiCurrentIp, DaiDeviceCheck, DaiDeviceRole, DaiFeedChange,
-    DaiFeedChangeKind, DaiFeedDevice, DaiFeedError, DaiFeedOrder, DaiFeedPage, DaiFeedRequest,
-    DaiInferredRole, DaiInferredValue, DaiOperatorClassification, DaiTimeRange, PackPatternRule,
+    DAI_CHANGE_FEED_MAX_EXAMINED, DaiCurrentIp, DaiDeviceCheck, DaiDeviceRole, DaiFeedAccount,
+    DaiFeedChange, DaiFeedChangeKind, DaiFeedDevice, DaiFeedError, DaiFeedOrder, DaiFeedPage,
+    DaiFeedRequest, DaiInferredRole, DaiInferredValue, DaiOperatorClassification, DaiTimeRange,
+    PackPatternRule,
 };
 
 const FEED: &str = super::super::super::super::DAI_CHANGE_FEED;
@@ -153,6 +156,14 @@ fn bare(device: Uuid) -> DaiFeedDevice {
         device,
         representative_name: None,
         current_ips: Vec::new(),
+    }
+}
+
+/// Returns an account only the id is left of.
+fn nameless(account: Uuid) -> DaiFeedAccount {
+    DaiFeedAccount {
+        account,
+        name: None,
     }
 }
 
@@ -878,8 +889,8 @@ fn each_kind() -> Vec<(FeedChange, DaiFeedChange, DaiFeedChangeKind)> {
             product: "openssh".to_string() => "openssh".to_string(),
             version: "9.6p1".to_string() => "9.6p1".to_string()
         }),
-        both!(AccountFirstDevice { account: a => a, device: d => bare(d) }),
-        both!(PrivilegedAccountFirstDevice { account: a => a, device: d => bare(d) }),
+        both!(AccountFirstDevice { account: a => nameless(a), device: d => bare(d) }),
+        both!(PrivilegedAccountFirstDevice { account: a => nameless(a), device: d => bare(d) }),
         both!(ConflictOpened {
             conflict: uuid(4) => uuid(4),
             identifier_kind: IdentifierKind::MachineAccount => DaiIdentifierKind::MachineAccount,
