@@ -402,6 +402,11 @@ fn only_a_binding_in_effect_at_the_last_seen_time_resolves() {
     // An operator's fixed IP has no time.
     f.put(FIXED, &address_key(CUSTOMER, &site, addr), &Uuid::nil());
     assert_eq!(f.counts(&site, m(10)), counts(1, 1));
+    // It comes before an account binding in effect.
+    f.seen(CUSTOMER, &site, pool, t(150));
+    assert_eq!(f.counts(&site, m(10)).account_only, 1);
+    f.put(FIXED, &address_key(CUSTOMER, &site, pool), &Uuid::nil());
+    assert_eq!(f.counts(&site, m(10)), counts(2, 0));
 }
 
 #[test]
