@@ -2,10 +2,11 @@
 //! applied, and the applied one's rules compiled in memory.
 //!
 //! A pack is a versioned archive of rule tables that tell a device's type,
-//! operating system, vendor and roles from what was observed of it. The
-//! caller verifies the archive's signature, unpacks it and checks its size
-//! and file hashes; this module checks the parsed [`ClassificationPack`] and
-//! stores it with the original archive.
+//! operating system, vendor and roles from what was observed of it, and of
+//! the dates operating systems stop getting security updates. Only packs of
+//! format 2 are taken. The caller verifies the archive's signature, unpacks
+//! it and checks its size and file hashes; this module checks the parsed
+//! [`ClassificationPack`] and stores it with the original archive.
 //!
 //! Two column families hold the versions, both keyed by version: `dai
 //! classification packs` holds their records and `dai classification pack
@@ -58,7 +59,7 @@ pub use self::{
         DaiInferredValue, DaiOperatorClassification,
     },
     pack::{
-        ClassificationPack, PackChanges, PackDhcpRule, PackManifest, PackMdnsRule,
+        ClassificationPack, PackChanges, PackDhcpRule, PackEolRow, PackManifest, PackMdnsRule,
         PackNormalizeKind, PackNormalizeRow, PackOuiRule, PackPatternRule, PackProductRow,
         PackProtocol, PackResult, PackRoleRule, PackRuleChanges, PackService, PackSource,
         PackSourceChange, PackSourceFile, PackSshRule, PackSynRule, PackUaField, PackUaMapRule,
@@ -204,8 +205,8 @@ pub enum ClassificationPackError {
     InvalidPack {
         /// The path of the file in the pack.
         file: &'static str,
-        /// The id of the rule, or the value, that fails the check; `None`
-        /// if the file as a whole does.
+        /// The id of the row, or the value, that fails the check; `None` if
+        /// the file as a whole does.
         subject: Option<String>,
         reason: String,
     },
@@ -566,8 +567,8 @@ impl Store {
     }
 
     /// Returns the in-memory tables of the applied classification pack:
-    /// its version, its vocabulary and its compiled rules. They are empty,
-    /// and have no version, if no pack is applied.
+    /// its version, its vocabulary, its end-of-support dates and its compiled
+    /// rules. They are empty, and have no version, if no pack is applied.
     ///
     /// The tables are replaced, never changed, so a caller reads one
     /// consistent set of one version for as long as it holds it, whatever

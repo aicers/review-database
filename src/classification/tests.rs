@@ -8,6 +8,7 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU16, Ordering},
 };
 
+use jiff::civil::date;
 use regex::{Regex, RegexSet};
 use serde::de::DeserializeOwned;
 use tempfile::TempDir;
@@ -15,8 +16,8 @@ use tempfile::TempDir;
 use super::{
     ClassificationPackState::{Applied, Discarded, Kept, Staged},
     pack::{
-        DHCP, DHCP_VENDOR_CLASS, MANIFEST, MDNS, NORMALIZE, OUI, PRODUCTS, ROLES, SSDP, SSH, SYN,
-        UA_MAP, UA_REGEXES,
+        DHCP, DHCP_VENDOR_CLASS, EOL, MANIFEST, MDNS, NORMALIZE, OUI, PRODUCTS, ROLES, SSDP, SSH,
+        SYN, UA_MAP, UA_REGEXES,
     },
     *,
 };
@@ -28,66 +29,70 @@ use crate::{
 const CUSTOMER: u32 = 7;
 
 /// The files of the test pack, by their paths in a pack.
-const FILES: [(&str, &str); 15] = [
+const FILES: [(&str, &str); 16] = [
     (
         "manifest.json",
-        include_str!("../../tests/fixtures/classification_pack_v1/manifest.json"),
+        include_str!("../../tests/fixtures/classification_pack_v2/manifest.json"),
     ),
     (
         "changes.json",
-        include_str!("../../tests/fixtures/classification_pack_v1/changes.json"),
+        include_str!("../../tests/fixtures/classification_pack_v2/changes.json"),
     ),
     (
         "NOTICE",
-        include_str!("../../tests/fixtures/classification_pack_v1/NOTICE"),
+        include_str!("../../tests/fixtures/classification_pack_v2/NOTICE"),
     ),
     (
         "oui.jsonl",
-        include_str!("../../tests/fixtures/classification_pack_v1/oui.jsonl"),
+        include_str!("../../tests/fixtures/classification_pack_v2/oui.jsonl"),
     ),
     (
         "dhcp.jsonl",
-        include_str!("../../tests/fixtures/classification_pack_v1/dhcp.jsonl"),
+        include_str!("../../tests/fixtures/classification_pack_v2/dhcp.jsonl"),
     ),
     (
         "dhcp_vendor_class.jsonl",
-        include_str!("../../tests/fixtures/classification_pack_v1/dhcp_vendor_class.jsonl"),
+        include_str!("../../tests/fixtures/classification_pack_v2/dhcp_vendor_class.jsonl"),
     ),
     (
         "mdns.jsonl",
-        include_str!("../../tests/fixtures/classification_pack_v1/mdns.jsonl"),
+        include_str!("../../tests/fixtures/classification_pack_v2/mdns.jsonl"),
     ),
     (
         "syn.jsonl",
-        include_str!("../../tests/fixtures/classification_pack_v1/syn.jsonl"),
+        include_str!("../../tests/fixtures/classification_pack_v2/syn.jsonl"),
     ),
     (
         "ssh.jsonl",
-        include_str!("../../tests/fixtures/classification_pack_v1/ssh.jsonl"),
+        include_str!("../../tests/fixtures/classification_pack_v2/ssh.jsonl"),
     ),
     (
         "ssdp.jsonl",
-        include_str!("../../tests/fixtures/classification_pack_v1/ssdp.jsonl"),
+        include_str!("../../tests/fixtures/classification_pack_v2/ssdp.jsonl"),
     ),
     (
         "ua/regexes.json",
-        include_str!("../../tests/fixtures/classification_pack_v1/ua/regexes.json"),
+        include_str!("../../tests/fixtures/classification_pack_v2/ua/regexes.json"),
     ),
     (
         "ua_map.jsonl",
-        include_str!("../../tests/fixtures/classification_pack_v1/ua_map.jsonl"),
+        include_str!("../../tests/fixtures/classification_pack_v2/ua_map.jsonl"),
     ),
     (
         "roles.jsonl",
-        include_str!("../../tests/fixtures/classification_pack_v1/roles.jsonl"),
+        include_str!("../../tests/fixtures/classification_pack_v2/roles.jsonl"),
     ),
     (
         "normalize.jsonl",
-        include_str!("../../tests/fixtures/classification_pack_v1/normalize.jsonl"),
+        include_str!("../../tests/fixtures/classification_pack_v2/normalize.jsonl"),
     ),
     (
         "products.jsonl",
-        include_str!("../../tests/fixtures/classification_pack_v1/products.jsonl"),
+        include_str!("../../tests/fixtures/classification_pack_v2/products.jsonl"),
+    ),
+    (
+        "eol.jsonl",
+        include_str!("../../tests/fixtures/classification_pack_v2/eol.jsonl"),
     ),
 ];
 
@@ -412,6 +417,31 @@ fn full_pack_passes_the_checks_and_reads_back_equal() {
     assert_eq!(pack.oui.len(), 3);
     assert_eq!(pack.roles.len(), 4);
     assert_eq!(pack.ssh[1].result, None);
+    // An absent `os_minor` and an empty one are different.
+    let versions: Vec<_> = pack
+        .ua_map
+        .iter()
+        .map(|rule| (rule.os_major.as_deref(), rule.os_minor.as_deref()))
+        .collect();
+    assert_eq!(
+        versions,
+        [
+            (None, None),
+            (None, None),
+            (Some("8"), Some("")),
+            (Some("8"), Some("1")),
+            (Some("24"), None),
+        ]
+    );
+    assert_eq!(
+        pack.eol[1],
+        PackEolRow {
+            id: "eol-2".to_owned(),
+            os_name: "Android".to_owned(),
+            os_version: None,
+            eol: date(2025, 3, 31),
+        }
+    );
     assert_eq!(pack.manifest.sources[1].files, None);
     for (file, rows) in [
         ("dhcp", pack.dhcp.len()),
@@ -423,6 +453,7 @@ fn full_pack_passes_the_checks_and_reads_back_equal() {
         ("ua_map", pack.ua_map.len()),
         ("normalize", pack.normalize.len()),
         ("products", pack.products.len()),
+        ("eol", pack.eol.len()),
     ] {
         assert!(rows > 0, "{file}");
     }
@@ -475,7 +506,13 @@ fn pack_with_empty_rule_files_passes() {
         "ua/regexes.json",
         r#"{"user_agent_parsers":[],"os_parsers":[],"device_parsers":[]}"#.to_owned(),
     );
-    parse(&files).unwrap().check().unwrap();
+    let pack = parse(&files).unwrap();
+    pack.check().unwrap();
+    let tables = ClassificationTables::compile(pack).unwrap();
+    for name in ["Android", "Ubuntu", ""] {
+        assert_eq!(tables.os_eol(name, None), None);
+        assert_eq!(tables.os_eol(name, Some("14")), None);
+    }
 }
 
 #[test]
@@ -658,6 +695,13 @@ fn every_rule_file_refuses_an_unknown_column() {
             "unknown field `hostname`",
         );
     }
+
+    assert_refused(
+        &test,
+        (EOL, r#""eol":"#, r#""hostname":"x","eol":"#),
+        Some("eol-1"),
+        "unknown field `hostname`",
+    );
 
     // `ua-parser` reads the rows of these lists, and ignores such a column.
     for (regex, subject, list) in [
@@ -976,26 +1020,208 @@ fn pack_breaking_a_normalize_check_is_refused() {
 }
 
 #[test]
-fn another_format_is_its_own_refusal() {
+fn a_ua_map_row_with_a_misplaced_or_empty_os_version_is_refused() {
     let test = TestStore::new();
-    // Whatever the rest of the pack looks like.
-    for manifest in [
-        r#"{"format":2}"#.to_owned(),
-        files()[MANIFEST].replace("\"format\": 1", "\"format\": 2"),
+    let device = r#""family":"AcmePhone""#;
+    let with = |column: &str| format!("{device},{column}");
+    for (from, to, subject, reason) in [
+        (
+            r#""os_major":"24""#,
+            r#""os_major":"""#,
+            "ua-5",
+            "os_major is empty",
+        ),
+        (
+            r#""os_major":"8","os_minor":"""#,
+            r#""os_major":"","os_minor":"""#,
+            "ua-3",
+            "os_major is empty",
+        ),
+        (
+            r#""os_major":"8","os_minor":"1""#,
+            r#""os_minor":"1""#,
+            "ua-4",
+            "os_minor without os_major",
+        ),
+        (
+            r#""os_major":"8","os_minor":"""#,
+            r#""os_minor":"""#,
+            "ua-3",
+            "os_minor without os_major",
+        ),
+        (
+            device,
+            &with(r#""os_major":"1""#),
+            "ua-2",
+            "a field other than os",
+        ),
+        (
+            device,
+            &with(r#""os_minor":"""#),
+            "ua-2",
+            "a field other than os",
+        ),
+        (
+            device,
+            &with(r#""os_major":"1","os_minor":"2""#),
+            "ua-2",
+            "a field other than os",
+        ),
+        (
+            r#""os_major":"24""#,
+            r#""os_major":24"#,
+            "ua-5",
+            "line 5: invalid type",
+        ),
     ] {
-        let files = Files::from([(MANIFEST, manifest)]);
-        assert_eq!(
-            parse(&files).unwrap_err(),
-            ClassificationPackError::UnsupportedFormat { format: 2 }
+        assert_refused(&test, (UA_MAP, from, to), Some(subject), reason);
+    }
+}
+
+#[test]
+fn pack_breaking_an_eol_check_is_refused() {
+    let test = TestStore::new();
+    for (from, to, subject, reason) in [
+        // An id is used once, in the file and in the pack.
+        ("eol-2", "eol-1", "eol-1", EOL),
+        ("eol-2", "oui-1", "oui-1", OUI),
+        ("eol-2", "dhcp-1", "dhcp-1", DHCP),
+        (
+            "eol-2",
+            "vendor-class-1",
+            "vendor-class-1",
+            DHCP_VENDOR_CLASS,
+        ),
+        ("eol-2", "mdns-1", "mdns-1", MDNS),
+        ("eol-2", "syn-1", "syn-1", SYN),
+        ("eol-2", "ssh-1", "ssh-1", SSH),
+        ("eol-2", "ssdp-1", "ssdp-1", SSDP),
+        ("eol-2", "ua-1", "ua-1", UA_MAP),
+        ("eol-2", "role-1", "role-1", ROLES),
+        // The name and the version are defined, the version under the name.
+        (
+            r#""os_name":"Windows 8.1""#,
+            r#""os_name":"Debian""#,
+            "eol-3",
+            "OS name \"Debian\" has no row",
+        ),
+        (
+            r#""os_version":"6.3""#,
+            r#""os_version":"26.04""#,
+            "eol-3",
+            "no row under OS name \"Windows 8.1\"",
+        ),
+        (
+            r#""os_version":"6.3""#,
+            r#""os_version":"14""#,
+            "eol-3",
+            "no row under OS name \"Windows 8.1\"",
+        ),
+        // A name and a version, or a name alone, has one row.
+        (
+            r#""id":"eol-2","#,
+            r#""id":"eol-2","os_version":"14","#,
+            "eol-2",
+            "the same os_name and os_version",
+        ),
+        (
+            r#""os_version":"14","#,
+            "",
+            "eol-2",
+            "the same os_name and os_version",
+        ),
+        // Every column but the version is required.
+        (
+            r#""os_name":"Windows 8.1","#,
+            "",
+            "eol-3",
+            "line 3: missing field `os_name`",
+        ),
+        (
+            r#","eol":"2025-03-31""#,
+            "",
+            "eol-2",
+            "line 2: missing field `eol`",
+        ),
+        (r#""2025-03-31""#, "null", "eol-2", "invalid type"),
+    ] {
+        assert_refused(&test, (EOL, from, to), Some(subject), reason);
+    }
+    assert_refused(
+        &test,
+        (EOL, r#""id":"eol-2","#, ""),
+        None,
+        "line 2: missing field `id`",
+    );
+}
+
+#[test]
+fn an_eol_that_is_not_a_plain_calendar_date_is_refused() {
+    let test = TestStore::new();
+    for text in [
+        "",
+        "2025-02-30",
+        "2025-02-29",
+        "2025-13-01",
+        "2025-02-03T00:00:00",
+        "2025-02-03 00:00:00",
+        "2025-02-03T00:00:00Z",
+        "2025-02-03[UTC]",
+        "20250203",
+        "2025-2-3",
+        "2025-02",
+        "2025-W06-1",
+        " 2025-02-03",
+        "2025-02-03 ",
+        "+002025-02-03",
+        "-002025-02-03",
+    ] {
+        assert_refused(
+            &test,
+            (EOL, "2025-03-31", text),
+            Some("eol-2"),
+            "line 2: \"",
         );
     }
+
     let mut pack = test_pack();
-    pack.manifest.format = 2;
-    pack.oui[0].bits = 1;
-    assert_eq!(
-        refusal(stage_pack(&test, &pack)),
-        ClassificationPackError::UnsupportedFormat { format: 2 }
-    );
+    // It would be stored as a text that does not parse.
+    pack.eol[1].eol = date(-1, 12, 31);
+    let ClassificationPackError::InvalidPack { file, subject, .. } =
+        refusal(stage_pack(&test, &pack))
+    else {
+        panic!("the pack is refused as invalid");
+    };
+    assert_eq!((file, subject.as_deref()), (EOL, Some("eol-2")));
+    for (year, month, day) in [(0, 1, 1), (2024, 2, 29), (9999, 12, 31)] {
+        pack.eol[1].eol = date(year, month, day);
+        pack.check().unwrap();
+        let json = serde_json::to_vec(&pack).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ClassificationPack>(&json).unwrap(),
+            pack
+        );
+    }
+}
+
+#[test]
+fn another_format_is_its_own_refusal() {
+    let test = TestStore::new();
+    for format in [0, 1, 3] {
+        let refused = ClassificationPackError::UnsupportedFormat { format };
+        // Whatever the rest of the pack looks like.
+        for manifest in [
+            format!(r#"{{"format":{format}}}"#),
+            files()[MANIFEST].replace("\"format\": 2", &format!("\"format\": {format}")),
+        ] {
+            let files = Files::from([(MANIFEST, manifest)]);
+            assert_eq!(parse(&files).unwrap_err(), refused);
+        }
+        let mut pack = test_pack();
+        pack.manifest.format = format;
+        pack.oui[0].bits = 1;
+        assert_eq!(refusal(stage_pack(&test, &pack)), refused);
+    }
     assert_eq!(test.rows(), Vec::<Row>::new());
 }
 
@@ -1385,6 +1611,8 @@ fn tables_hold_the_vocabulary_and_the_compiled_rules() {
         tables.os_names(),
         [
             os_name("Windows", DaiOsFamily::Windows, &[]),
+            os_name("Windows 8", DaiOsFamily::Windows, &[]),
+            os_name("Windows 8.1", DaiOsFamily::Windows, &["6.3"]),
             os_name("Android", DaiOsFamily::Android, &["14", "15"]),
             os_name("Ubuntu", DaiOsFamily::Linux, &["24.04"]),
         ]
@@ -1438,6 +1666,107 @@ fn tables_hold_the_vocabulary_and_the_compiled_rules() {
     assert_eq!(agent.unwrap().family, "Firefox");
     assert_eq!(os.unwrap().os, "Windows");
     assert_eq!(device.unwrap().brand.unwrap(), "Acme");
+}
+
+/// Returns the id and the version of the row the lookup finds.
+fn eol_of<'t>(
+    tables: &'t ClassificationTables,
+    os_name: &str,
+    os_version: Option<&str>,
+) -> Option<(&'t str, Option<&'t str>)> {
+    tables
+        .os_eol(os_name, os_version)
+        .map(|row| (row.id.as_str(), row.os_version.as_deref()))
+}
+
+#[test]
+fn the_eol_lookup_prefers_the_version_and_falls_back_to_the_name() {
+    let tables = ClassificationTables::compile(test_pack()).unwrap();
+    for (os_name, os_version, found) in [
+        // A name with a row of a version and one of every version.
+        ("Android", Some("14"), Some(("eol-1", Some("14")))),
+        ("Android", Some("15"), Some(("eol-2", None))),
+        ("Android", Some("no such version"), Some(("eol-2", None))),
+        ("Android", Some(""), Some(("eol-2", None))),
+        ("Android", None, Some(("eol-2", None))),
+        // A name with a row of a version only.
+        ("Windows 8.1", Some("6.3"), Some(("eol-3", Some("6.3")))),
+        ("Windows 8.1", Some("6.2"), None),
+        ("Windows 8.1", None, None),
+        // A name with a row of every version only.
+        ("Windows 8", Some("6.2"), Some(("eol-4", None))),
+        ("Windows 8", None, Some(("eol-4", None))),
+        // Names without a row.
+        ("Windows", None, None),
+        ("Ubuntu", Some("24.04"), None),
+        ("android", Some("14"), None),
+        ("", None, None),
+    ] {
+        assert_eq!(
+            eol_of(&tables, os_name, os_version),
+            found,
+            "{os_name} {os_version:?}"
+        );
+    }
+    let row = tables.os_eol("Android", Some("14")).unwrap();
+    assert_eq!(row.eol, date(2027, 3, 31));
+}
+
+#[test]
+fn the_eol_lookup_answers_from_the_applied_pack() {
+    let mut test = TestStore::new();
+    let found = |test: &TestStore| {
+        test.classification_tables()
+            .os_eol("Android", Some("14"))
+            .map(|row| (row.id.clone(), row.eol))
+    };
+    assert_eq!(found(&test), None);
+
+    let first = Some(("eol-1".to_owned(), date(2027, 3, 31)));
+    test.stage("20261201.1").unwrap();
+    assert_eq!(found(&test), None);
+    test.apply_classification_pack(v("20261201.1"), at(10))
+        .unwrap();
+    assert_eq!(found(&test), first);
+
+    // The second pack has another date for the version, the third no row.
+    let mut second = pack_of(v("20261202.1"));
+    second.eol[0].eol = date(2028, 1, 2);
+    stage_pack(&test, &second).unwrap();
+    assert_eq!(found(&test), first);
+    test.apply_classification_pack(v("20261202.1"), at(20))
+        .unwrap();
+    assert_eq!(found(&test), Some(("eol-1".to_owned(), date(2028, 1, 2))));
+
+    let mut third = pack_of(v("20261203.1"));
+    third.eol.clear();
+    stage_pack(&test, &third).unwrap();
+    test.apply_classification_pack(v("20261203.1"), at(30))
+        .unwrap();
+    assert_eq!(found(&test), None);
+
+    // A rollback, which a store opened again keeps.
+    test.apply_classification_pack(v("20261201.1"), at(40))
+        .unwrap();
+    assert_eq!(found(&test), first);
+    test.reopen().unwrap();
+    assert_eq!(found(&test), first);
+}
+
+/// A pack of format 1 has no content of `eol.jsonl`, which is not the same
+/// as an empty one.
+#[test]
+fn a_stored_pack_without_eol_rows_is_an_error() {
+    let mut test = TestStore::new();
+    test.stage_and_apply("20261201.1", 10);
+    let mut pack = serde_json::to_value(pack_of(v("20261201.1"))).unwrap();
+    pack.as_object_mut().unwrap().remove("eol").unwrap();
+    test.overwrite_pack("20261201.1", &serde_json::to_vec(&pack).unwrap());
+    let error = test.reopen().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("missing field `eol`"),
+        "{error:#}"
+    );
 }
 
 #[test]

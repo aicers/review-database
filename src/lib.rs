@@ -59,11 +59,11 @@ pub use self::classification::{
     DaiClassificationSummary, DaiConfidence, DaiConflictCandidate, DaiDeviceClassification,
     DaiDeviceRole, DaiDeviceType, DaiInferenceEvidence, DaiInferenceOrigin, DaiInferredField,
     DaiInferredRole, DaiInferredSummary, DaiInferredValue, DaiInputKind, DaiOperatorClassification,
-    DaiOsFamily, NewClassificationPack, PackChanges, PackDhcpRule, PackManifest, PackMdnsRule,
-    PackNormalizeKind, PackNormalizeRow, PackOuiRule, PackPatternRule, PackProductRow,
-    PackProtocol, PackResult, PackRoleRule, PackRuleChanges, PackService, PackSource,
-    PackSourceChange, PackSourceFile, PackSshRule, PackSynRule, PackUaField, PackUaMapRule,
-    PackVersion, PackVersionError,
+    DaiOsFamily, NewClassificationPack, PackChanges, PackDhcpRule, PackEolRow, PackManifest,
+    PackMdnsRule, PackNormalizeKind, PackNormalizeRow, PackOuiRule, PackPatternRule,
+    PackProductRow, PackProtocol, PackResult, PackRoleRule, PackRuleChanges, PackService,
+    PackSource, PackSourceChange, PackSourceFile, PackSshRule, PackSynRule, PackUaField,
+    PackUaMapRule, PackVersion, PackVersionError,
 };
 pub use self::cluster::*;
 pub use self::clustering_model_type::{

@@ -11,12 +11,13 @@ use std::{
 
 use regex::Regex;
 use review_protocol::types::{DaiObservationBody, DaiSide, DaiSoftwareSource};
+use ua_parser::os;
 
 use super::{
     ClassificationTables, DaiConfidence, DaiConflictCandidate, DaiDeviceClassification,
     DaiDeviceRole, DaiDeviceType, DaiInferenceEvidence, DaiInferenceOrigin, DaiInferredField,
     DaiInferredRole, DaiInferredValue, DaiInputKind, DaiOperatorClassification, DaiOsFamily,
-    PackDhcpRule, PackMdnsRule, PackProtocol, PackResult, PackSynRule,
+    PackDhcpRule, PackMdnsRule, PackProtocol, PackResult, PackSynRule, PackUaMapRule,
     pack::{INITIAL_TTLS, OUI_BITS},
     tables::CompiledRules,
 };
@@ -264,14 +265,18 @@ impl Matcher {
             DaiInputKind::Ssdp => matching(&regexes.ssdp, text),
             DaiInputKind::SshBanner => matching(&regexes.ssh, text),
             DaiInputKind::UserAgent => {
-                let os = regexes.user_agent.os.extract(text).map(|os| os.os);
+                let os = regexes.user_agent.os.extract(text);
                 let device = regexes.user_agent.dev.extract(text).map(|dev| dev.device);
-                let of_os = os.and_then(|family| rules.index.ua_os.get(&*family));
+                let of_os = os.iter().flat_map(|os| {
+                    let of_family = rules.index.ua_os.get(&*os.os).into_iter().flatten();
+                    of_family.filter(|index| {
+                        let rule = rules.pack.ua_map.get(**index);
+                        rule.is_some_and(|rule| os_version_matches(rule, os))
+                    })
+                });
                 let of_device = device.and_then(|family| rules.index.ua_device.get(&*family));
                 of_os
-                    .into_iter()
-                    .chain(of_device)
-                    .flatten()
+                    .chain(of_device.into_iter().flatten())
                     .copied()
                     .collect()
             }
@@ -905,6 +910,19 @@ fn mdns_match(
         (Some(service), None) => Some(service.to_owned()),
         (None, entry) => entry.cloned(),
     }
+}
+
+/// Returns whether the OS version columns `rule` has match `os`, an operating
+/// system of its family. An empty `os_minor` matches one without a minor
+/// version, which the parser never gives as an empty text.
+fn os_version_matches(rule: &PackUaMapRule, os: &os::ValueRef<'_>) -> bool {
+    rule.os_major
+        .as_deref()
+        .is_none_or(|major| os.major.as_deref() == Some(major))
+        && rule
+            .os_minor
+            .as_deref()
+            .is_none_or(|minor| os.minor.as_deref().unwrap_or_default() == minor)
 }
 
 fn syn_matches(rule: &PackSynRule, body: &DaiObservationBody) -> bool {
