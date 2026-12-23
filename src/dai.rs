@@ -125,14 +125,83 @@
 //! from a backup continues above the numbers it gave before.
 //!
 //! [`DaiFeedChange`](crate::DaiFeedChange) defines twelve kinds. Four are
-//! written by [`Store::apply_dai_slot`] and two, `CoverageLow` and
-//! `CoverageRecovered`, by [`Store::evaluate_dai_coverage`], which say when;
-//! nothing writes the other six yet. A change made by an operator, an import,
-//! a merge, a split, retention or the recompute after a pack change is not in
-//! the feed, nor is one of the customer's first 7 days after device
-//! identification was last turned on. The feed starts empty and is not
-//! filled from the change histories. It keeps a change for 180 days after it
-//! was recorded, and the last number for as long as the customer exists.
+//! written by [`Store::apply_dai_slot`], two, `CoverageLow` and
+//! `CoverageRecovered`, by [`Store::evaluate_dai_coverage`], and
+//! `CheckMatched` by [`Store::evaluate_dai_checks`], which say when; nothing
+//! writes the other five yet. A change made by an operator, an import, a
+//! merge, a split, retention or the recompute after a pack change is not in
+//! the feed, although a check a device matches because of one is. Nothing is
+//! in it of the customer's first 7 days after device identification was last
+//! turned on. The feed starts empty and is not filled from the change
+//! histories. It keeps a change for 180 days after it was recorded, and the
+//! last number for as long as the customer exists.
+//!
+//! # Checks
+//!
+//! Four fixed *checks* tell an operator which devices need attention. A
+//! customer turns each on or off and sets its thresholds with
+//! [`Store::set_dai_check_settings`]:
+//!
+//! | [`DaiDeviceCheck`](crate::DaiDeviceCheck) | Matches a device when | Thresholds (default) | Default |
+//! | --- | --- | --- | --- |
+//! | `EolOs` | the end-of-support date of its OS is today (UTC) or earlier | grade floor (medium) | on |
+//! | `EndpointMissing` | the network sees it, but no endpoint was seen on it for N days | N (7; 1 to 30), grade floor (medium) | off |
+//! | `CriticalWithoutOwner` | its criticality is `critical` and it has no owner | none | on |
+//! | `MobileInServerRange` | its type is `mobile` and one of its current IPs is in a chosen range of the same site | up to 100 ranges (none), grade floor (medium) | off |
+//!
+//! Only devices that are active and not ignored are judged; any other
+//! matches nothing. A value of the classification below the grade floor, or
+//! in conflict, counts as absent; one an operator set has no grade and always
+//! counts. A device a check cannot judge does not match, and is counted by
+//! [`DaiNotJudgedReason`](crate::DaiNotJudgedReason).
+//!
+//! `EolOs` looks up the stored OS name and version in the end-of-support
+//! rows of the applied pack, a row of the version before one of the name
+//! alone ([`ClassificationTables::os_eol`](crate::ClassificationTables::os_eol)).
+//! A device with neither an OS family nor an OS name is counted as
+//! `OsUnknown`, and one no row is found for as `VersionUnknown`. So that a
+//! device that was upgraded, or runs an app sending an old user agent, does
+//! not match, the value the row was found by must also be backed by what was
+//! observed, unless an operator set it on the device or on a fingerprint:
+//!
+//! - For a new match, or one by another row than before, software, an
+//!   attribute or a DHCP fingerprint last seen within 30 days must give the
+//!   value. If only user agents of those 30 days give the OS name, none of
+//!   that time may be one of Windows 10. Otherwise the device is counted as
+//!   `VersionUnknown`.
+//! - A match by the same OS name and version stays however old the evidence
+//!   is, unless only user agents, of any age, give the name and one of the
+//!   last 30 days is of Windows 10.
+//!
+//! `EndpointMissing` judges Windows, Linux and macOS devices of no known
+//! type, workstations and servers, that were created at least N days ago and
+//! seen within the last N days. It compares the addresses they held in that
+//! time, those fixed to them included, with the addresses the customer's
+//! endpoints reported, with a margin of 5 minutes. A device matches if no
+//! endpoint reported one of its addresses while it held it.
+//!
+//! **An endpoint's report has no site**, so the check goes by the address
+//! alone. If an address an endpoint reported was active at two or more sites
+//! in the last 30 days, the report may be of another site, and a device with
+//! only such addresses is counted as `SiteAmbiguous`. But the check can still
+//! miss a device: when its private address was also reported by an endpoint
+//! elsewhere, such as a PC at home, and was active at no more than one of the
+//! customer's sites, the device passes for one with an endpoint.
+//!
+//! `EolOs` has no *source* while no pack with end-of-support rows is
+//! applied, and `EndpointMissing` while no endpoint of the customer reported
+//! an address in the last 30 days. A check without a source cannot be turned
+//! on; one that is on stays on and matches nothing.
+//!
+//! [`Store::evaluate_dai_checks`] judges the devices of one customer and
+//! appends each new match to its change feed. The store starts no thread and
+//! no timer: the caller decides when to evaluate, for instance hourly for
+//! each of [`Store::dai_identification_customers`]. Everything read is as of
+//! the last evaluation. [`Store::dai_checks`] gives the settings and the
+//! counts, [`Store::dai_check_matches`] the devices of a check, and
+//! [`Store::dai_devices`], [`Store::dai_devices_by_id`] and
+//! [`Store::dai_device`] the checks of a device. A check that is off is in
+//! none of them.
 //!
 //! # Coverage
 //!
@@ -252,14 +321,15 @@ use uuid::Uuid;
 
 use crate::{
     DaiAccountDetail, DaiAccountFilter, DaiAccountKind, DaiAccountListRow, DaiActivityChange,
-    DaiBulkContextEdit, DaiCollectionStatus, DaiCoverage, DaiDeviceContextEdit, DaiDeviceDetail,
-    DaiDeviceFilter, DaiDeviceListRow, DaiDeviceTag, DaiFeedPage, DaiFeedRequest, DaiIdentifier,
-    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
-    DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest,
-    DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
-    DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult, DaiSettings,
-    DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome, DaiSubnetCoverage,
-    DaiVerdict, Store,
+    DaiBulkContextEdit, DaiCheckMatch, DaiCheckMatchKey, DaiCheckSettings, DaiChecks,
+    DaiCollectionStatus, DaiCoverage, DaiCustomerChecks, DaiDeviceCheck, DaiDeviceContextEdit,
+    DaiDeviceDetail, DaiDeviceFilter, DaiDeviceListRow, DaiDeviceTag, DaiFeedPage, DaiFeedRequest,
+    DaiIdentifier, DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon,
+    DaiLogonKey, DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage,
+    DaiPageRequest, DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites,
+    DaiResolveAnswer, DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult,
+    DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome,
+    DaiSubnetCoverage, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -337,8 +407,10 @@ impl Store {
     ///
     /// Turning `device_account_identification` on starts a learning period
     /// of 7 days, in which observations write nothing to the customer's
-    /// change feed (see [`apply_dai_slot`](Self::apply_dai_slot)) and no
-    /// coverage alert moves. Turning an observation kind on starts none.
+    /// change feed (see [`apply_dai_slot`](Self::apply_dai_slot)), nor do new
+    /// matches of the checks (see
+    /// [`evaluate_dai_checks`](Self::evaluate_dai_checks)), and no coverage
+    /// alert moves. Turning an observation kind on starts none.
     ///
     /// `update.coverage_alert_percent` sets the threshold of the coverage
     /// alert (see [`evaluate_dai_coverage`](Self::evaluate_dai_coverage)), and
@@ -822,12 +894,14 @@ impl Store {
     /// go with its evidence, and its counts of devices not created with its
     /// counters); then the customer's active query settings, site settings,
     /// IP state, answers and daily counts; its daily coverage counts and
-    /// coverage alerts; then its settings, sites, relay site table, site
-    /// policy guard and recompute progress, with any coverage or change feed
-    /// row a coverage evaluation
-    /// ([`evaluate_dai_coverage`](Self::evaluate_dai_coverage)) wrote
-    /// meanwhile. An evaluation racing that last transaction conflicts with
-    /// it, and then finds device identification off.
+    /// coverage alerts; then its settings, check settings, sites, relay site
+    /// table, site policy guard and recompute progress, with any coverage or
+    /// change feed row an evaluation of the coverage
+    /// ([`evaluate_dai_coverage`](Self::evaluate_dai_coverage)) or of the
+    /// checks ([`evaluate_dai_checks`](Self::evaluate_dai_checks)) wrote
+    /// meanwhile; and last the matches and states of its checks. An
+    /// evaluation racing the transaction that deletes the settings conflicts
+    /// with it, and then finds device identification off.
     /// Every customer-keyed row is deleted after every sensor-keyed one, so
     /// an application racing the deletion conflicts on the pending
     /// observations it reads. The restore generation, the global active query
@@ -1544,7 +1618,7 @@ impl Store {
     /// receive only newly applied observations, without migration or
     /// backfill. Backups and online restores preserve the fingerprint,
     /// attribute, account, `NetBIOS` learning, `NetBIOS` realm, account alias
-    /// and O20 tables, and the change feeds.
+    /// and O20 tables, the change feeds and the checks.
     ///
     /// The transaction reads the customer's `dai site policy guard` row for
     /// update, without incrementing it, before the configuration, so a
@@ -1695,6 +1769,11 @@ impl Store {
     /// The survivor's [`DaiDeviceClassification`] is computed again from the
     /// inputs it has then, a change of an inferred value being part of its
     /// entry, and those of the absorbed devices are deleted.
+    ///
+    /// The matches the absorbed devices have of the checks move to the
+    /// survivor. If several of the merged devices match one check, the match
+    /// with the earliest first time stays. Nothing is written to the change
+    /// feed; the next evaluation judges the survivor as it is then.
     ///
     /// Shared addresses owned by absorbed devices name the survivor in the same
     /// transaction, without changing the shared-IP revision. Concurrent shared-IP
@@ -2313,6 +2392,12 @@ impl Store {
     /// and `without_owner` selects the devices without an owner if `true`,
     /// the others if `false`.
     ///
+    /// Each row also carries the checks the device matched when they were
+    /// last evaluated, and the check filter matches a device with at least
+    /// one of the checks given. Both agree with
+    /// [`dai_check_matches`](Self::dai_check_matches), and a check that is
+    /// off is in no row and matches no device.
+    ///
     /// A starting device id in `page` that is an old id is followed through
     /// its alias, so the page starts at the current device's place.
     ///
@@ -2353,8 +2438,8 @@ impl Store {
     }
 
     /// Returns one page of the customer's change feed: the changes
-    /// observations made across its devices and the coverage alerts of its
-    /// sites, by sequence number.
+    /// observations made across its devices, the coverage alerts of its
+    /// sites and the devices that came to match a check, by sequence number.
     ///
     /// The page has up to `request.limit` changes in `request.order`, of the
     /// kinds and recorded times asked for. It starts after `request.from`,
@@ -2487,6 +2572,140 @@ impl Store {
         self.dai().coverage_subnets(customer_id, site, now)
     }
 
+    /// Returns the customer's checks at `now`: the settings with their
+    /// revision and, for each check, whether it is on, whether it has a
+    /// source now, and what its last finished evaluation found.
+    ///
+    /// A customer that never saved any settings has the
+    /// [`DaiChecks::default`](crate::DaiChecks) with revision 0. A check that
+    /// is off has no last evaluation from the save that turned it off on, and
+    /// one whose source is gone has none from the next evaluation on. The
+    /// matches and the devices not judged are counted as of the last
+    /// evaluation, not as of `now`. Everything comes from one database
+    /// snapshot.
+    ///
+    /// [`DaiDeviceCheck`] describes the checks.
+    /// `EndpointMissing` can miss a device whose private address was also
+    /// reported by an endpoint elsewhere, such as a PC at home.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_checks(&self, customer_id: u32, now: i64) -> Result<DaiCustomerChecks> {
+        self.dai().customer_checks(customer_id, now)
+    }
+
+    /// Replaces the settings of all four checks of the customer, given the
+    /// expected revision, and returns the stored ones.
+    ///
+    /// Every save raises the revision by one, also one that changes nothing.
+    /// A check whose on/off or thresholds it changes starts over: its next
+    /// evaluation is a baseline, which reports no match (see
+    /// [`evaluate_dai_checks`](Self::evaluate_dai_checks)). The others go on
+    /// as they are. Ranges in another order, repeated ranges and the host
+    /// bits of a network are no change, and the stored ranges have none of
+    /// them.
+    ///
+    /// A check turned off is in no read from the save on. Its matches are
+    /// deleted by the next evaluation; if the check is turned on again before
+    /// that, those that still hold keep their first time.
+    ///
+    /// # Errors
+    ///
+    /// Returns, inside the error and changing nothing, a
+    /// [`DaiCheckError`](crate::DaiCheckError): `StaleRevision`, with the
+    /// stored one, if `expected_revision` is not the stored revision;
+    /// `DaysOutOfRange` if the days of `EndpointMissing` are not 1 to 30;
+    /// `TooManyRanges` if there are more than 100 distinct ranges;
+    /// `UnknownRangeSite` if the customer has no site of a range that is not
+    /// stored yet; and `NoSource`, naming the check, if a check that is off
+    /// is turned on without a source. A stored range whose site was removed
+    /// may stay, and matches nothing. A check that is on without a source,
+    /// as `EolOs` is by default before a pack is applied, may stay on.
+    /// Returns an error if the database operation fails.
+    pub fn set_dai_check_settings(
+        &self,
+        customer_id: u32,
+        expected_revision: u64,
+        checks: &DaiChecks,
+    ) -> Result<DaiCheckSettings> {
+        self.dai()
+            .set_check_settings(customer_id, expected_revision, checks, &now_nanos)
+    }
+
+    /// Evaluates the checks of the customer at `now`: stores the devices that
+    /// match, and appends each new match to the customer's change feed.
+    ///
+    /// It does nothing for a customer with device identification off. The
+    /// caller decides when to call it; the store starts no thread and no
+    /// timer. [`DaiDeviceCheck`] says what each check matches, and that
+    /// `EndpointMissing` can miss a device whose private
+    /// address was also reported by an endpoint elsewhere, such as a PC at
+    /// home.
+    ///
+    /// All devices are judged from one database snapshot, by the stored
+    /// classification, even one the recompute after a pack change has not
+    /// reached yet. Only differences are written, at most 100 devices per
+    /// transaction:
+    ///
+    /// - A device that did not match gets a match with `now` as its first
+    ///   time, and in the same transaction a `CheckMatched` change with `now`
+    ///   as both of its times, whatever caused the match.
+    /// - A match that still holds keeps its first time. Its reason is
+    ///   replaced, without a change in the feed, when it is another
+    ///   end-of-support row or date, or when the address or the range no
+    ///   longer matches and another one does.
+    /// - A match that no longer holds is deleted, without a change in the
+    ///   feed. If the device matches again later, that is a new match.
+    ///
+    /// An evaluation of a check is a *baseline*, which adds matches without
+    /// appending changes, if the check was never evaluated or lost its
+    /// source since, if a save changed it since its last finished evaluation,
+    /// or if `now` is within 7 days after device identification was last
+    /// turned on. A baseline of one check does not make one of another.
+    ///
+    /// The matches and the last evaluation of a check that is off, or has no
+    /// source, are deleted.
+    ///
+    /// The last evaluation of a check is stored when it has finished, so
+    /// after an evaluation that failed halfway the next one completes the
+    /// matches, reporting each new match once, or none if the failed one was
+    /// a baseline. Any number of evaluations of one customer may run at the
+    /// same time. If the check settings are saved, or device identification is
+    /// turned off and on again, during an evaluation, it starts over with the
+    /// new settings; if device identification is turned off, or the customer
+    /// deleted, it stops. A device changed meanwhile is judged again before
+    /// anything is written for it, and one merged away is skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn evaluate_dai_checks(&self, customer_id: u32, now: i64) -> Result<()> {
+        self.dai().evaluate_checks(customer_id, now)
+    }
+
+    /// Returns the page `page` selects of the customer's devices that match
+    /// `check` as of its last evaluation, with their number.
+    ///
+    /// The latest first match comes first, and devices of an equal first
+    /// match time are ordered by id. Each device is given as
+    /// [`dai_change_feed`](Self::dai_change_feed) gives it at `now`, with the
+    /// time an evaluation first found the match and the reason. The page
+    /// comes from one database snapshot. It is empty for a check that is off.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_check_matches(
+        &self,
+        customer_id: u32,
+        check: DaiDeviceCheck,
+        page: &DaiPageRequest<DaiCheckMatchKey>,
+        now: i64,
+    ) -> Result<DaiPage<DaiCheckMatch>> {
+        self.dai().check_match_list(customer_id, check, page, now)
+    }
+
     /// Returns the page `page` selects of the customer's IP device rows that
     /// match `filter`, ordered by (site, IP), with their number, as one
     /// database snapshot holds them at `now`.
@@ -2531,6 +2750,9 @@ impl Store {
     /// whole [`DaiDeviceClassification`], with the evidence of each value,
     /// empty if none was computed, and the [`DaiOperatorClassification`] as
     /// it is stored, with the family of a set OS name.
+    ///
+    /// It also has the checks the device matched when they were last
+    /// evaluated, without those that are off.
     ///
     /// Software products come only from the applied pack: client HTTP user
     /// agent families mapped by `uap-core` product rows, and matching SSH

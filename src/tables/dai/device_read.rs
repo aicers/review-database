@@ -13,7 +13,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
-    Dai, DaiIdentifier, DaiIpActiveQuery, DaiRead, DaiVerdict, KeyReader, Snapshot,
+    Dai, DaiDeviceCheck, DaiIdentifier, DaiIpActiveQuery, DaiRead, DaiVerdict, KeyReader, Snapshot,
     apply::{side_number, software_source_number},
     context::{ContextFilter, DaiCriticality},
     cursor::DAY,
@@ -349,6 +349,10 @@ pub struct DaiDeviceFilter {
     pub owner: Option<String>,
     /// `true` matches the devices without an owner, `false` the others.
     pub without_owner: Option<bool>,
+    /// Matches a device that matches at least one of the checks, as
+    /// [`Store::dai_check_matches`](crate::Store::dai_check_matches) lists
+    /// them; a check that is off is matched by none.
+    pub checks: Option<Vec<DaiDeviceCheck>>,
 }
 
 /// An IP address a device holds now.
@@ -397,6 +401,9 @@ pub struct DaiDeviceListRow {
     pub owner: Option<String>,
     /// The criticality an operator set; `None` if it is not set.
     pub criticality: Option<DaiCriticality>,
+    /// The checks the device matched when they were last evaluated, without
+    /// those that are off.
+    pub checks: BTreeSet<DaiDeviceCheck>,
 }
 
 /// The filter of the IP device rows; each field absent matches every row.
@@ -577,6 +584,9 @@ pub struct DaiDeviceDetail {
     pub owner: Option<String>,
     /// The criticality an operator set; `None` if it is not set.
     pub criticality: Option<DaiCriticality>,
+    /// The checks the device matched when they were last evaluated, without
+    /// those that are off.
+    pub checks: BTreeSet<DaiDeviceCheck>,
     /// Empty for none.
     pub memo: String,
     pub version: u64,
@@ -785,7 +795,7 @@ impl Dai<'_> {
     /// site, IP and start.
     pub(super) fn device_bindings_in(
         &self,
-        snapshot: &Snapshot<'_>,
+        snapshot: &(impl DaiRead + ?Sized),
         customer: u32,
         device: Uuid,
     ) -> Result<Vec<DeviceBinding>> {
@@ -834,6 +844,7 @@ impl Dai<'_> {
         let sites = filter.sites.as_deref();
         let network = filter.network.as_ref();
         let context = ContextFilter::new(filter);
+        let check_settings = self.check_settings_in(&snapshot, customer)?;
         let mut rows = Vec::new();
         for (device, row) in self.devices_in(&snapshot, customer)? {
             if let Some((kind, hash)) = &filter.fingerprint
@@ -865,7 +876,16 @@ impl Dai<'_> {
                     continue;
                 }
             }
-            let listed = self.device_list_row(&snapshot, customer, device, &row, &aliases, now)?;
+            let checks = self.device_checks_in(&snapshot, customer, device, &check_settings)?;
+            if filter
+                .checks
+                .as_ref()
+                .is_some_and(|wanted| !wanted.iter().any(|check| checks.contains(check)))
+            {
+                continue;
+            }
+            let listed =
+                self.device_list_row(&snapshot, customer, (device, &row), checks, &aliases, now)?;
             if !classification_matches(filter, &listed.classification) {
                 continue;
             }
@@ -920,8 +940,8 @@ impl Dai<'_> {
         &self,
         snapshot: &Snapshot<'_>,
         customer: u32,
-        device: Uuid,
-        row: &DeviceRow,
+        (device, row): (Uuid, &DeviceRow),
+        checks: BTreeSet<DaiDeviceCheck>,
         aliases: &BTreeMap<Uuid, Vec<Uuid>>,
         now: i64,
     ) -> Result<DaiDeviceListRow> {
@@ -958,6 +978,7 @@ impl Dai<'_> {
             tags: row.tags.clone(),
             owner: row.owner.clone(),
             criticality: row.criticality,
+            checks,
         })
     }
 
@@ -973,6 +994,7 @@ impl Dai<'_> {
         }
         let snapshot = self.db.snapshot();
         let aliases = self.alias_ids_in(&snapshot, customer)?;
+        let settings = self.check_settings_in(&snapshot, customer)?;
         ids.iter()
             .map(|&requested| {
                 let Some(current) = self.current_device_in(&snapshot, customer, requested)? else {
@@ -983,7 +1005,17 @@ impl Dai<'_> {
                     &self.devices,
                     &device_key(customer, current),
                 )?
-                .map(|row| self.device_list_row(&snapshot, customer, current, &row, &aliases, now))
+                .map(|row| {
+                    let checks = self.device_checks_in(&snapshot, customer, current, &settings)?;
+                    self.device_list_row(
+                        &snapshot,
+                        customer,
+                        (current, &row),
+                        checks,
+                        &aliases,
+                        now,
+                    )
+                })
                 .transpose()?;
                 Ok((requested, row))
             })
@@ -1128,6 +1160,7 @@ impl Dai<'_> {
         let (services, software) = self.device_services(&snapshot, &prefix, now)?;
         let (dhcp_fingerprints, observed_attributes) =
             self.device_observed(&snapshot, customer, &prefix, &row.identifiers)?;
+        let check_settings = self.check_settings_in(&snapshot, customer)?;
         let (changes, aliases) = self.device_history(&snapshot, customer, current, &prefix)?;
 
         Ok(Some(DaiDeviceDetail {
@@ -1153,6 +1186,7 @@ impl Dai<'_> {
             tags: row.tags.clone(),
             owner: row.owner.clone(),
             criticality: row.criticality,
+            checks: self.device_checks_in(&snapshot, customer, current, &check_settings)?,
             memo: row.memo.clone(),
             version: row.version,
             first_seen: row.first_seen,

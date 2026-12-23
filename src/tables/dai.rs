@@ -105,6 +105,16 @@
 //! - `dai coverage state`: the alert of each site, keyed by (customer,
 //!   site).
 //!
+//! Three more hold the checks a customer turns on to be told which devices
+//! need attention, and the devices that match them; see `check`:
+//!
+//! - `dai check settings`: the revision, and whether each check is on, its
+//!   thresholds and its baseline number, keyed by customer;
+//! - `dai check matches`: the first match time and the reason of each match,
+//!   keyed by (customer, check, device);
+//! - `dai check state`: what the last finished evaluation of each check
+//!   found, keyed by (customer, check).
+//!
 //! One more, `dai classification recompute`, holds a single row: how far
 //! bringing the devices of every customer to the applied classification pack
 //! has come; see `recompute`.
@@ -180,6 +190,7 @@ mod active_query;
 mod apply;
 mod binding;
 mod change_feed;
+mod check;
 mod classify;
 mod context;
 mod coverage;
@@ -232,6 +243,13 @@ pub use self::change_feed::{
     DAI_CHANGE_FEED_MAX_EXAMINED, DAI_CHANGE_FEED_MAX_LIMIT, DaiDeviceCheck, DaiFeedChange,
     DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage,
     DaiFeedRequest,
+};
+pub use self::check::{
+    DAI_ENDPOINT_MISSING_MAX_DAYS, DAI_ENDPOINT_MISSING_MIN_DAYS, DAI_SERVER_RANGES_MAX,
+    DaiCheckError, DaiCheckEvaluation, DaiCheckMatch, DaiCheckMatchKey, DaiCheckReason,
+    DaiCheckSettings, DaiCheckStatus, DaiChecks, DaiCriticalWithoutOwnerSettings,
+    DaiCustomerChecks, DaiEndpointMissingSettings, DaiEolOsSettings, DaiGradeFloor,
+    DaiMobileInServerRangeSettings, DaiNotJudgedReason, DaiServerRange,
 };
 pub use self::context::{
     DAI_CONTEXT_EDIT_MAX_DEVICES, DAI_DEVICE_MAX_TAGS, DAI_OWNER_MAX_CHARS, DAI_TAG_MAX_CHARS,
@@ -1167,6 +1185,12 @@ pub(crate) struct Dai<'d> {
     change_feed_heads: Map<'d>,
     coverage_daily: Map<'d>,
     coverage_state: Map<'d>,
+    check_settings: Map<'d>,
+    check_matches: Map<'d>,
+    check_state: Map<'d>,
+    /// The addresses the endpoints reported, which `senta` status reports
+    /// write; only read here.
+    endpoint_ip_history: Map<'d>,
     accounts: Map<'d>,
     account_names: Map<'d>,
     account_bare_names: Map<'d>,
@@ -1247,6 +1271,10 @@ impl<'d> Dai<'d> {
             change_feed_heads: Map::open(db, super::DAI_CHANGE_FEED_HEADS)?,
             coverage_daily: Map::open(db, super::DAI_COVERAGE_DAILY)?,
             coverage_state: Map::open(db, super::DAI_COVERAGE_STATE)?,
+            check_settings: Map::open(db, super::DAI_CHECK_SETTINGS)?,
+            check_matches: Map::open(db, super::DAI_CHECK_MATCHES)?,
+            check_state: Map::open(db, super::DAI_CHECK_STATE)?,
+            endpoint_ip_history: Map::open(db, super::SENTA_ENDPOINT_IP_HISTORY)?,
             accounts: Map::open(db, super::DAI_ACCOUNTS)?,
             account_names: Map::open(db, super::DAI_ACCOUNT_NAMES)?,
             account_bare_names: Map::open(db, super::DAI_ACCOUNT_BARE_NAMES)?,
@@ -2224,7 +2252,10 @@ impl<'d> Dai<'d> {
         self.delete_active_query_customer(customer_id)?;
         self.delete_prefix(&self.coverage_daily, &customer_key(customer_id))?;
         self.delete_prefix(&self.coverage_state, &customer_key(customer_id))?;
-        self.delete_customer_rows(customer_id)
+        self.delete_customer_rows(customer_id)?;
+        // An evaluation of the checks stops once the DAI settings are gone,
+        // so none adds a row after this.
+        self.delete_customer_checks(customer_id)
     }
 
     /// Returns the sensor names a deletion of the customer works on:
@@ -2272,14 +2303,16 @@ impl<'d> Dai<'d> {
         })
     }
 
-    /// Deletes, in one transaction, the customer's settings, sites, relay
-    /// site table, site policy guard and recompute progress, and the coverage
-    /// and change feed rows a coverage evaluation wrote since the earlier
+    /// Deletes, in one transaction, the customer's settings, check settings,
+    /// sites, relay site table, site policy guard and recompute progress, and
+    /// the coverage and change feed rows an evaluation wrote since the earlier
     /// transactions of the deletion removed them.
     ///
-    /// An evaluation increments the guard this reads for update, so one that
-    /// commits during this transaction makes it conflict, and one that would
-    /// commit after it finds the guard changed and then no settings.
+    /// A coverage evaluation increments the guard this reads for update, so
+    /// one that commits during this transaction makes it conflict, and one
+    /// that would commit after it finds the guard changed and then no
+    /// settings. An evaluation of the checks reports a match only of a device
+    /// whose row it reads for update, and those rows are gone by now.
     fn delete_customer_rows(&self, customer_id: u32) -> Result<()> {
         self.write(|txn| {
             let key = customer_key(customer_id);
@@ -2304,6 +2337,7 @@ impl<'d> Dai<'d> {
             }
             txn.delete_cf(self.settings.cf, &key)
                 .context("cannot delete DAI customer settings")?;
+            Self::delete_row(txn, &self.check_settings, &key)?;
             self.remove_recompute(txn, customer_id)?;
             txn.delete_cf(self.guard.cf, &key)
                 .context("cannot delete the DAI site policy guard")?;

@@ -1220,6 +1220,8 @@ impl Dai<'_> {
             }
         }
 
+        self.merge_check_matches(txn, customer, survivor, &absorbed)?;
+
         edits.flush(
             self,
             txn,

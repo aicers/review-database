@@ -59,7 +59,7 @@ fn feed_pack(pack: &mut ClassificationPack) {
 }
 
 /// Turns device identification of [`CUSTOMER`] off and on again at `time`.
-fn enable_at(f: &Fixture, time: i64) {
+pub(super) fn enable_at(f: &Fixture, time: i64) {
     for on in [false, true] {
         let stored = f.dai().settings(CUSTOMER).unwrap();
         let update = DaiSettingsUpdate {
@@ -159,7 +159,7 @@ fn bare(device: Uuid) -> DaiFeedDevice {
 
 impl Fixture {
     /// Returns the stored feed of `customer`, by number.
-    fn feed_of(&self, customer: u32) -> Vec<(u64, FeedRow)> {
+    pub(super) fn feed_of(&self, customer: u32) -> Vec<(u64, FeedRow)> {
         self.rows_of(FEED, customer)
             .into_iter()
             .map(|(key, value)| {
@@ -181,14 +181,14 @@ impl Fixture {
     }
 
     /// Returns the changes in the feed of [`CUSTOMER`], in order.
-    fn written(&self) -> Vec<FeedChange> {
+    pub(super) fn written(&self) -> Vec<FeedChange> {
         self.feed_of(CUSTOMER)
             .into_iter()
             .map(|(_, row)| row.change)
             .collect()
     }
 
-    fn clear_feed(&self) {
+    pub(super) fn clear_feed(&self) {
         let dai = self.dai();
         dai.delete_prefix(&dai.change_feed, &customer_key(CUSTOMER))
             .unwrap();

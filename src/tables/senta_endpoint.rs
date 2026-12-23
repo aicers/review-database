@@ -43,6 +43,9 @@
 //!   bit flipped;
 //! - a DAI range evidence as one byte, its number: 1 for `Sensor`, later
 //!   variants taking the next numbers;
+//! - a DAI device check as one byte, its number: 1 for `EolOs`, 2 for
+//!   `EndpointMissing`, 3 for `CriticalWithoutOwner` and 4 for
+//!   `MobileInServerRange`;
 //! - an IP network as its address, encoded as an IP address above, followed
 //!   by its prefix length as one byte.
 //!
