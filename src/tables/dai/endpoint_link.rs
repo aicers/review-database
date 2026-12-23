@@ -498,7 +498,19 @@ impl Dai<'_> {
             }
         }
         if let (Some(name), Some(time)) = (&subject.host_name, confirmed_at) {
-            edit.add_name(name, NameSource::Host, time);
+            // The tables can be confirmed no later than the name the endpoint
+            // gave before was last seen, as when a snapshot arrives late. The
+            // new name still has to count as the later one.
+            let former = subject.row.host_name.as_ref().filter(|it| *it != name);
+            let after_former = former.and_then(|former| {
+                let mut names = edit.row.names.iter();
+                names
+                    .find(|held| held.source == NameSource::Host && held.value == *former)
+                    .map(|held| held.last_seen.saturating_add(1))
+            });
+            let seen = after_former.map_or(time, |after| time.max(after));
+            edit.add_name(name, NameSource::Host, seen);
+            self.record_host_name(txn, customer, subject.endpoint, name)?;
         }
         if let Some(time) = confirmed_at {
             let classifier = Classifier::new(now);

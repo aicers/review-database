@@ -298,10 +298,11 @@
 //!   desktop (VDI), its audit policy and OS family, until when its key counts
 //!   as duplicated, whether an operator placed it on its device, whether it
 //!   was found alive at the same time as another while it had no device, when
-//!   its first usable interface table was received, and when devices were merged
-//!   because of it. A row of release 0.99.1, which lacks these last two, and
-//!   one an approval wrote with release 0.99.0, which lacks the time of the
-//!   report processed last too, is read as one without any;
+//!   its first usable interface table was received, when devices were merged
+//!   because of it, and the host name it gave its device last. A row of release
+//!   0.99.1, which lacks these last three, and one an approval wrote with
+//!   release 0.99.0, which lacks the time of the report processed last too, is
+//!   read as one without any;
 //! - `dai endpoint hardware`: the endpoints that have each hardware identifier
 //!   now.
 //!
@@ -521,9 +522,10 @@
 //! 3. **Wait**, if such a device lacks only the evidence for condition 8, until
 //!    24 hours after the first usable interface table of the endpoint was
 //!    received. The time of receipt is stored, so that neither a table taken long
-//!    before nor a restart changes the wait. For a table stored by a release that
-//!    did not keep the time, and for one that became usable by a confirmation, it
-//!    is when the endpoint is first processed with it.
+//!    before nor a restart changes the wait. For a table that became usable by a
+//!    confirmation, it is when that was received. For one stored by a release
+//!    that did not keep the time, it is when the next recorded confirmation is
+//!    received or the endpoint is first processed with it, whichever is first.
 //! 4. **A new device**, if there is a usable interface table, also one without
 //!    MACs.
 //! 5. **None** without a usable interface table. One that arrives has the rules
@@ -550,7 +552,8 @@
 //!   was taken later, as a name of the source
 //!   [`Host`](crate::DaiNameSource::Host). It counts more than a DHCP name and
 //!   less than the operator's, expires like the former, and makes no duplicate
-//!   candidate.
+//!   candidate. It is last seen when the usable tables were last confirmed, but
+//!   always after the name the endpoint gave the device before.
 //!
 //! ## Merging without an operator
 //!
@@ -4484,8 +4487,8 @@ impl Store {
         self.dai().store_host_snapshot(snapshot, now)
     }
 
-    /// Compares the snapshots `confirmation` lists, whose tables their
-    /// endpoints say have not changed, with the stored tables, in one
+    /// Compares the snapshots `confirmation`, received at `now`, lists, whose
+    /// tables their endpoints say have not changed, with the stored tables, in one
     /// optimistic transaction, and returns the tables that must be sent in
     /// full, each once, in the order they are first listed.
     ///
@@ -4504,7 +4507,8 @@ impl Store {
     ///
     /// A complete table confirmed this way counts as a complete table received
     /// at that time. A partial one stays partial. A confirmed interface table also
-    /// has the last times of its MACs in `dai host macs` moved.
+    /// has the last times of its MACs in `dai host macs` moved and, if it is the
+    /// first usable one of its endpoint, `now` recorded as when it was received.
     ///
     /// The method reads the customer's `dai site policy guard` row and its
     /// settings for update, so a confirmation racing a settings write or the
@@ -4516,8 +4520,9 @@ impl Store {
     pub fn confirm_dai_host_snapshots(
         &self,
         confirmation: &DaiHostConfirmation,
+        now: i64,
     ) -> Result<Vec<DaiHostTableId>> {
-        self.dai().confirm_host_snapshots(confirmation)
+        self.dai().confirm_host_snapshots(confirmation, now)
     }
 
     /// Returns the stored `table` of the customer's `endpoint`, as one database

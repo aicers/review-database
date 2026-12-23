@@ -33,9 +33,10 @@
 //!
 //! Storing or confirming an interface table also records the MACs in it (see
 //! `host_mac`), unless the endpoint's key counted as duplicated at the time of
-//! the table, and when the endpoint's first usable one was received. Both are
-//! needed by the processing of the endpoints (see `endpoint_link`), which reads
-//! the interface and os tables here.
+//! the table, and when the endpoint's first usable one, or the confirmation that
+//! made it usable, was received. Both are needed by the processing of the
+//! endpoints (see `endpoint_link`), which reads the interface and os tables
+//! here.
 //!
 //! Every write reads the customer's guard and settings for update, as the
 //! other writes of host evidence do, so a settings save or a customer's
@@ -749,13 +750,13 @@ impl Dai<'_> {
             &head,
         )?;
         Self::put_row(txn, &self.host_state, &rows_key, &rows)?;
-        self.take_interfaces(txn, customer, id.endpoint, &rows, confirmed_at, Some(now))?;
+        self.take_interfaces(txn, customer, id.endpoint, &rows, confirmed_at, now)?;
         Ok(lossy)
     }
 
     /// Records within `txn` the MACs of `rows`, if they are an interface table
-    /// of `endpoint` confirmed at `confirmed_at`, and, if it was received at
-    /// `received` and is the first usable one, that time.
+    /// of `endpoint` confirmed at `confirmed_at`, and, if it is the first usable
+    /// one, `received`, when it or its confirmation was received.
     ///
     /// Nothing is recorded of a table from before the end of the time the
     /// endpoint's key counted as duplicated: it may be of another machine.
@@ -766,7 +767,7 @@ impl Dai<'_> {
         endpoint: Uuid,
         rows: &DaiHostRows,
         confirmed_at: i64,
-        received: Option<i64>,
+        received: i64,
     ) -> Result<()> {
         let DaiHostRows::Interface(rows) = rows else {
             return Ok(());
@@ -776,9 +777,7 @@ impl Dai<'_> {
             return Ok(());
         }
         self.record_host_macs(txn, customer, endpoint, &table_macs(rows), confirmed_at)?;
-        if let Some(received) = received
-            && row.is_usable(confirmed_at, received)
-        {
+        if row.is_usable(confirmed_at, received) {
             self.receive_interfaces(txn, customer, endpoint, received)?;
         }
         Ok(())
@@ -825,13 +824,14 @@ impl Dai<'_> {
         Self::delete_row(txn, &self.host_snapshots, key)
     }
 
-    /// Compares the snapshots `confirmation` lists with the stored tables, and
-    /// returns those to be sent in full, as
+    /// Compares the snapshots `confirmation`, received at `now`, lists with the
+    /// stored tables, and returns those to be sent in full, as
     /// [`Store::confirm_dai_host_snapshots`](crate::Store::confirm_dai_host_snapshots)
     /// describes.
     pub(crate) fn confirm_host_snapshots(
         &self,
         confirmation: &DaiHostConfirmation,
+        now: i64,
     ) -> Result<Vec<DaiHostTableId>> {
         let customer = confirmation.customer_id;
         self.write_if(|txn| {
@@ -872,7 +872,7 @@ impl Dai<'_> {
                                     id.endpoint,
                                     &rows,
                                     head.confirmed_at,
-                                    None,
+                                    now,
                                 )?;
                             }
                             written = true;

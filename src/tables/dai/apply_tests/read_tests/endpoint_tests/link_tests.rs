@@ -119,7 +119,7 @@ impl World {
         store_table(&self.dai(), &table_of(n, rows, host_name, time), time);
     }
 
-    /// Has endpoint `n` confirm its stored `table` at `time`.
+    /// Has endpoint `n` confirm its stored `table`, received at `time` too.
     fn confirmed(&self, n: u128, table: DaiHostTable, time: i64) {
         let stored = self.store.dai_host_state(CUSTOMER, id(n), table).unwrap();
         let confirmation = DaiHostConfirmation {
@@ -131,7 +131,7 @@ impl World {
                 content_hash: stored.unwrap().content_hash,
             }],
         };
-        let missing = self.store.confirm_dai_host_snapshots(&confirmation);
+        let missing = self.store.confirm_dai_host_snapshots(&confirmation, time);
         assert_eq!(missing.unwrap(), []);
     }
 
@@ -539,6 +539,48 @@ fn an_endpoint_waits_a_day_for_evidence() {
 }
 
 #[test]
+fn a_confirmation_that_makes_a_table_usable_starts_the_wait() {
+    let confirmed = m(90);
+    // The table is too old when it is received, or its key counts as duplicated.
+    for duplicated in [false, true] {
+        for restarted in [false, true] {
+            let mut w = world();
+            let holder = w.leased(lan(1), "10.0.0.1", m(0));
+            let taken = if duplicated {
+                w.store
+                    .record_dai_duplicate_key(id(1), m(5) - DAY, m(5) - DAY)
+                    .unwrap();
+                m(4)
+            } else {
+                m(0) - 31 * DAY
+            };
+            w.interfaces_received(1, &[(LAN, lan(1))], taken, m(10));
+            let received = |w: &World| {
+                let row = w.dai().endpoint_row(CUSTOMER, id(1)).unwrap().unwrap();
+                row.interfaces_received
+            };
+            assert_eq!(received(&w), None);
+            w.confirmed(1, DaiHostTable::Interface, confirmed);
+            assert_eq!(received(&w), Some(confirmed), "{duplicated}");
+            if restarted {
+                // Processed during the wait, and again after a restart.
+                w.alive(1, confirmed + DAY - 1);
+                assert_eq!(w.device_of(1), None);
+                w.times = DaiEndpointReportTimes::default();
+                w.process(&[1], confirmed + DAY);
+            } else {
+                // First processed when the wait is over.
+                w.alive(1, confirmed + DAY + HOUR);
+            }
+            let device = w.device_of(1).unwrap();
+            assert_ne!(device, holder);
+            assert_eq!(w.holder(&mac_id(1)), Some(holder));
+            w.assert_replays_write_nothing(confirmed + DAY + HOUR);
+        }
+    }
+}
+
+#[test]
 fn an_endpoint_waits_only_for_a_device_that_lacks_nothing_but_evidence() {
     // Without and with a MAC that the endpoint never reported.
     for unfit in [false, true] {
@@ -794,6 +836,47 @@ fn the_host_name_is_that_of_the_table_taken_later() {
     assert_eq!(name(&w).as_deref(), Some("by-os"));
     w.retention(m(90) + 180 * DAY + 1);
     assert_eq!(name(&w).as_deref(), Some("by-dhcp"));
+}
+
+#[test]
+fn a_name_a_late_snapshot_brings_back_is_the_latest() {
+    // Whichever table was confirmed after the late snapshot was taken.
+    for confirmed in [DaiHostTable::Interface, DaiHostTable::Os] {
+        for restarted in [false, true] {
+            let mut w = world();
+            let name = |w: &World| {
+                let device = w.f.device(w.device_of(1).unwrap());
+                device.representative_name().map(str::to_string)
+            };
+            let os = |w: &World, domain, host_name, taken, now| {
+                let rows = os_rows(None, Some(domain));
+                store_table(&w.dai(), &table_of(1, rows, host_name, taken), now);
+            };
+            let rows = nics(&[(LAN, lan(1))]);
+            store_table(&w.dai(), &table_of(1, rows, "a", m(1)), m(1));
+            w.alive(1, m(2));
+            assert_eq!(name(&w).as_deref(), Some("a"));
+            os(&w, "one", "b", m(3), m(3));
+            w.process(&[1], m(3));
+            assert_eq!(name(&w).as_deref(), Some("b"));
+            w.confirmed(1, confirmed, m(90));
+            w.process(&[1], m(90));
+            assert_eq!(name(&w).as_deref(), Some("b"));
+            if restarted {
+                w.times = DaiEndpointReportTimes::default();
+            }
+
+            os(&w, "two", "a", m(4), m(91));
+            w.process(&[1], m(91));
+            assert_eq!(name(&w).as_deref(), Some("a"), "{confirmed:?}");
+            w.assert_replays_write_nothing(m(92));
+            // And once more the other way round.
+            os(&w, "three", "b", m(5), m(93));
+            w.process(&[1], m(93));
+            assert_eq!(name(&w).as_deref(), Some("b"), "{confirmed:?}");
+            w.assert_replays_write_nothing(m(94));
+        }
+    }
 }
 
 #[test]
@@ -1055,8 +1138,8 @@ fn an_endpoint_row_of_an_earlier_form_is_read() {
     let mut w = world();
     let key = endpoint_key(CUSTOMER, id(1));
     let full = w.rows_of(DAI_ENDPOINTS, CUSTOMER)[0].1.to_vec();
-    // Release 0.99.0 wrote three fields less, and 0.99.1 two.
-    for missing in 1..=3 {
+    // Release 0.99.0 wrote four fields less, and 0.99.1 three.
+    for missing in 1..=4 {
         let short = &full[..full.len() - missing];
         let db = w.db();
         db.put_cf(db.cf_handle(DAI_ENDPOINTS).unwrap(), &key, short)
@@ -1068,14 +1151,14 @@ fn an_endpoint_row_of_an_earlier_form_is_read() {
     db.put_cf(
         db.cf_handle(DAI_ENDPOINTS).unwrap(),
         &key,
-        &full[..full.len() - 4],
+        &full[..full.len() - 5],
     )
     .unwrap();
     assert!(w.dai().endpoint_row(CUSTOMER, id(1)).is_err());
     db.put_cf(
         db.cf_handle(DAI_ENDPOINTS).unwrap(),
         &key,
-        &full[..full.len() - 3],
+        &full[..full.len() - 4],
     )
     .unwrap();
     w.interfaces(1, &[(LAN, lan(1))], m(0));

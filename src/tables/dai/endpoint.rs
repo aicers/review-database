@@ -486,11 +486,14 @@ pub(crate) struct EndpointRow {
     /// When devices were merged without an operator because of this endpoint,
     /// those of the last 30 days as of the latest one.
     pub(super) merges: Vec<i64>,
+    /// The host name the endpoint gave its device last; `None` until it gives
+    /// one.
+    pub(super) host_name: Option<String>,
 }
 
 /// The number of fields added to [`EndpointRow`] since release 0.99.0, each
 /// stored as one zero byte while it has no value.
-const FIELDS_SINCE_0_99: usize = 3;
+const FIELDS_SINCE_0_99: usize = 4;
 
 impl EndpointRow {
     /// Decodes a stored value, also one without some of the last fields: release
@@ -771,6 +774,21 @@ impl Dai<'_> {
     ) -> Result<()> {
         self.change_endpoint(txn, customer, endpoint, |row| {
             row.interfaces_received.get_or_insert(received);
+        })
+        .map(|_| ())
+    }
+
+    /// Records within `txn` that `name` is the host name `endpoint` gave its
+    /// device last.
+    pub(super) fn record_host_name(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        endpoint: Uuid,
+        name: &str,
+    ) -> Result<()> {
+        self.change_endpoint(txn, customer, endpoint, |row| {
+            row.host_name = Some(name.to_string());
         })
         .map(|_| ())
     }

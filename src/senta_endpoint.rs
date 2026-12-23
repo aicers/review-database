@@ -3162,8 +3162,8 @@ mod tests {
                 let rows = stored_dai_endpoints(&store);
                 assert_eq!(rows.len(), 1);
                 let (key, value) = &rows[0];
-                // The form since then has three more fields at the end.
-                assert_eq!(**value, *[released.as_slice(), &[0; 3]].concat());
+                // The form since then has four more fields at the end.
+                assert_eq!(**value, *[released.as_slice(), &[0; 4]].concat());
                 if old {
                     let db = store.states.db();
                     let cf = db.cf_handle(crate::tables::DAI_ENDPOINTS).unwrap();
