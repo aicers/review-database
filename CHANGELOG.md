@@ -5,6 +5,12 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.99.1](https://github.com/aicers/review-database/compare/0.99.0...0.99.1) - 2026-12-23
+
+### Fixed
+
+- keep DAI devices and conflicts unchanged when an endpoint report is processed again ([#1391](https://github.com/aicers/review-database/pull/1391))
+
 ## [0.99.0](https://github.com/aicers/review-database/compare/0.98.0...0.99.0) - 2026-12-23
 
 ### Upgrading
