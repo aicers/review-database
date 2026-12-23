@@ -33,7 +33,8 @@
 //!   catch-up limit, keyed by their start;
 //! - `dai sensor kind state`: when each (sensor, kind) last stored an
 //!   observation;
-//! - `dai counters`: per customer, counter kind and date;
+//! - `dai counters`: per customer, counter kind and date, and for the counts of
+//!   account creations also per responding server or endpoint;
 //! - `dai earliest pending`: the earliest slot start among the `dai pending`
 //!   rows of each (sensor, kind);
 //! - `dai observations`, `dai observation summaries` and `dai pending`: the
@@ -129,12 +130,14 @@
 //! has come; see `recompute`.
 //!
 //! Nine more hold the accounts that slot application derives from O4, O5
-//! and O6, the devices they used, and the `NetBIOS` domains and realms it
-//! learns; see `account`, `account_device` and `netbios`:
+//! and O6 and that the logons of endpoints name (see `host_account`), the
+//! devices they used, and the `NetBIOS` domains and realms it learns; see
+//! `account`, `account_device` and `netbios`:
 //!
 //! - `dai accounts`: each account, keyed by (customer, account id);
 //! - `dai account names` and `dai account bare names`: the account of each
-//!   canonical name, and the non-machine accounts of each name part;
+//!   canonical name, or of each endpoint and name for an account local to an
+//!   endpoint, and the non-machine domain accounts of each name part;
 //! - `dai account evidence`: the authenticated logons of non-machine
 //!   accounts, keyed by (customer, site, IP, time, account id);
 //! - `dai logons`: the logon counts of each account, keyed by (customer,

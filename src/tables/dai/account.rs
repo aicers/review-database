@@ -8,8 +8,8 @@
 //! - `dai accounts`: each account, keyed by (customer, account id);
 //! - `dai account names`: the account of each canonical name, keyed by
 //!   (customer, canonical name);
-//! - `dai account bare names`: the non-machine accounts whose name part is a
-//!   NAME, keyed by (customer, NAME);
+//! - `dai account bare names`: the non-machine domain accounts whose name part
+//!   is a NAME, keyed by (customer, NAME);
 //! - `dai account evidence`: the authenticated logons of non-machine
 //!   accounts at each address, keyed by (customer, site, IP, time, account
 //!   id);

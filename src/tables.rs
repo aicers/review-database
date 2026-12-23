@@ -395,9 +395,10 @@ pub(super) const DAI_CHECK_MATCHES: &str = "dai check matches";
 pub(super) const DAI_CHECK_STATE: &str = "dai check state";
 /// The accounts of each customer; see `dai::account`.
 pub(super) const DAI_ACCOUNTS: &str = "dai accounts";
-/// The account of each canonical account name.
+/// The account of each canonical account name, and of each endpoint and name for
+/// a local account.
 pub(super) const DAI_ACCOUNT_NAMES: &str = "dai account names";
-/// The non-machine accounts of each account name part.
+/// The non-machine domain accounts of each account name part.
 pub(super) const DAI_ACCOUNT_BARE_NAMES: &str = "dai account bare names";
 /// The authenticated logons of non-machine accounts at each address.
 pub(super) const DAI_ACCOUNT_EVIDENCE: &str = "dai account evidence";

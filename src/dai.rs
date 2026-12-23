@@ -1747,7 +1747,8 @@ impl Store {
     /// period, and the counters (the per-server and per-endpoint refused
     /// account creations included), range blocks, range subnets and range days
     /// dated more than 30 days before the date of `now`, and the per-server and
-    /// per-endpoint account creation tallies of the days before it. Ignored ranges stay.
+    /// per-endpoint account creation tallies of the days before it. Ignored
+    /// ranges stay.
     ///
     /// It deletes the host observations received more than 7 days ago, in any
     /// state and whatever their slot, and the host gaps that ended longer ago
@@ -3886,8 +3887,8 @@ impl Store {
     /// matches canonical account names and forms, ignoring case. Exact matches
     /// precede substrings ordered by canonical name. An account local to an
     /// endpoint is matched by NAME and its forms, not by the endpoint id. Up to
-    /// 20 accounts follow
-    /// device matches, displacing devices to preserve the total limit.
+    /// 20 accounts follow device matches, displacing devices to preserve the
+    /// total limit.
     /// With false the device-only behavior is preserved. At most
     /// [`DAI_SEARCH_MAX_MATCHES`] matches are returned, with `truncated` set
     /// if there were more. An empty text, or one of whitespace alone that
