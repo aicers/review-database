@@ -168,6 +168,33 @@
 //! preserve the stored counts and alerts; an online restore refuses an older
 //! backup lacking their tables, without a format-version change or migration.
 //!
+//! # Duplicate candidates
+//!
+//! A device that changes its network card, or uses a wired and a wireless
+//! one, becomes two devices. A *duplicate candidate* is a stored pair of
+//! devices that may be such a device. Nothing merges by itself: an operator
+//! merges the two, or dismisses the pair.
+//!
+//! A caller runs [`Store::find_dai_duplicate_candidates`], which has the rules
+//! of a candidate, about once a day for each of
+//! [`Store::dai_identification_customers`]; the store starts no thread and no
+//! timer. A run raises new pairs and deletes the open ones that no longer are
+//! candidates, leaving at most 1,000 open ones per customer.
+//! [`Store::dai_duplicate_candidates`] lists the pairs with what the two
+//! devices share and how they differ as of the read.
+//!
+//! [`Store::dismiss_dai_duplicate_candidate`] dismisses a pair, which no run
+//! raises again until [`Store::apply_dai_retention`] deletes it, more than
+//! 365 days after its dismissal. Open pairs do not expire by age. A merge
+//! moves the pairs of the devices it absorbs to the survivor and loses no
+//! dismissal but that of the devices it makes one. A split makes no pair and
+//! changes none.
+//!
+//! The pairs change no device: none of this is in the change feed or a change
+//! history or increments a version. Customer deletion removes them, and
+//! backups and online restores preserve them; an online restore refuses an
+//! older backup lacking their column family.
+//!
 //! # Unknown fingerprints and labels
 //!
 //! [`Store::dai_unknown_fingerprints`] lists DHCP and SYN fingerprints the
@@ -253,13 +280,13 @@ use uuid::Uuid;
 use crate::{
     DaiAccountDetail, DaiAccountFilter, DaiAccountKind, DaiAccountListRow, DaiActivityChange,
     DaiBulkContextEdit, DaiCollectionStatus, DaiCoverage, DaiDeviceContextEdit, DaiDeviceDetail,
-    DaiDeviceFilter, DaiDeviceListRow, DaiDeviceTag, DaiFeedPage, DaiFeedRequest, DaiIdentifier,
-    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
-    DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest,
-    DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
-    DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult, DaiSettings,
-    DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome, DaiSubnetCoverage,
-    DaiVerdict, Store,
+    DaiDeviceFilter, DaiDeviceListRow, DaiDeviceTag, DaiDuplicateCandidate,
+    DaiDuplicateCandidatePageKey, DaiFeedPage, DaiFeedRequest, DaiIdentifier, DaiImportOutcome,
+    DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey, DaiNetbiosRealm,
+    DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest, DaiPendingHead,
+    DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveItem,
+    DaiResolveItemError, DaiResolveOptions, DaiSearchResult, DaiSettings, DaiSettingsUpdate,
+    DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome, DaiSubnetCoverage, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -822,9 +849,10 @@ impl Store {
     /// go with its evidence, and its counts of devices not created with its
     /// counters); then the customer's active query settings, site settings,
     /// IP state, answers and daily counts; its daily coverage counts and
-    /// coverage alerts; then its settings, sites, relay site table, site
-    /// policy guard and recompute progress, with any coverage or change feed
-    /// row a coverage evaluation
+    /// coverage alerts; then, in one transaction, its settings, sites, relay
+    /// site table, shared IPs with their candidates, duplicate candidates,
+    /// site policy guard and recompute progress, with any coverage or change
+    /// feed row a coverage evaluation
     /// ([`evaluate_dai_coverage`](Self::evaluate_dai_coverage)) wrote
     /// meanwhile. An evaluation racing that last transaction conflicts with
     /// it, and then finds device identification off.
@@ -1063,6 +1091,11 @@ impl Store {
     /// candidates expire only when their first dismissal time is more than
     /// 365 days before `now`, regardless of their observation dates. Each row is
     /// checked again within its deletion transaction against concurrent writes.
+    ///
+    /// Duplicate candidates dismissed more than 365 days before `now` are
+    /// deleted the same way, after which a run may raise the pair again; open
+    /// ones stay (see
+    /// [`find_dai_duplicate_candidates`](Self::find_dai_duplicate_candidates)).
     ///
     /// Devices, identifiers (including the ownership history of a MAC an
     /// import removed from its device) and fixed IPs are never removed by
@@ -1700,6 +1733,15 @@ impl Store {
     /// transaction, without changing the shared-IP revision. Concurrent shared-IP
     /// replacements and merges have the result of a serial order, including when
     /// a replacement adds another address for an existing owner.
+    ///
+    /// In the same transaction, a duplicate candidate whose two devices become
+    /// one is deleted, dismissed or not, and any other one of an absorbed
+    /// device names the survivor instead. If the survivor then has two rows
+    /// with the same device, one is kept: a dismissed one over an open one,
+    /// the later dismissal of two dismissed ones and the earlier raised of two
+    /// open ones. A merge and a run of
+    /// [`find_dai_duplicate_candidates`](Self::find_dai_duplicate_candidates)
+    /// have the result of a serial order.
     ///
     /// Each account whose canonical name equals a machine account identifier
     /// of an absorbed device gets the survivor as its machine account
@@ -2485,6 +2527,108 @@ impl Store {
         now: i64,
     ) -> Result<Vec<DaiSubnetCoverage>> {
         self.dai().coverage_subnets(customer_id, site, now)
+    }
+
+    /// Finds the pairs of the customer's devices that may be the same one, the
+    /// duplicate candidates, at `now`, and stores them for an operator.
+    ///
+    /// A caller runs it about once a day. For a customer with device
+    /// identification off it does nothing.
+    ///
+    /// Two devices are a candidate, with the evidence
+    /// [`SameName`](crate::DaiDuplicateEvidence::SameName), if all of these
+    /// hold:
+    ///
+    /// - neither is ignored or hidden; one that is "not seen" may be in a pair;
+    /// - they share a name that at most three devices of the customer have,
+    ///   ignored and hidden ones included. Only names from DHCP, mDNS and NBNS
+    ///   count, compared by Unicode case folding, an mDNS name without a
+    ///   trailing `.local`; a name that is then empty is ignored;
+    /// - their OS families are equal, or at least one has none. A family in
+    ///   conflict counts as none, and the grade does not matter.
+    ///
+    /// Such a pair has the evidence
+    /// [`SameFingerprint`](crate::DaiDuplicateEvidence::SameFingerprint) too
+    /// if the devices share a DHCP fingerprint, by the requested parameters
+    /// and the vendor class as
+    /// [`dai_unknown_fingerprints`](Self::dai_unknown_fingerprints) tells them
+    /// apart, whatever the MACs.
+    ///
+    /// A new pair is stored as open, first raised at `now`. An open pair that
+    /// still is a candidate keeps that time and gets the current evidence, and
+    /// one that no longer is, is deleted. At most 1,000 open pairs are left:
+    /// those whose more recently seen device was seen last, ties decided by
+    /// the smaller and then the larger id. A dismissed pair stays as it is as
+    /// long as its row exists, whatever the devices look like, and takes none
+    /// of these places.
+    ///
+    /// A run writes everything in one transaction, or nothing if it changes
+    /// no pair, so an interrupted one leaves no part of its work and the next
+    /// does all of it. A run and a dismissal, a merge or a customer deletion
+    /// at the same time have the result of one after the other. No device,
+    /// change history or change feed changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn find_dai_duplicate_candidates(&self, customer_id: u32, now: i64) -> Result<()> {
+        self.dai().find_duplicate_candidates(customer_id, now)
+    }
+
+    /// Dismisses the duplicate candidate of the devices `first` and `second`,
+    /// in either order, at `now`: an operator judged them two devices.
+    ///
+    /// An old id is followed to the current device. Dismissing a dismissed
+    /// pair changes nothing, its time included. No run raises the pair again
+    /// until [`apply_dai_retention`](Self::apply_dai_retention) deletes it,
+    /// more than 365 days after its dismissal.
+    ///
+    /// # Errors
+    ///
+    /// Returns, inside the error and changing nothing, a
+    /// [`DaiDuplicateCandidateError`](crate::DaiDuplicateCandidateError):
+    /// `SameDevice` if both ids name one device of the customer, and
+    /// `NotFound` if an id names none or no such pair is stored. Returns an
+    /// error if the database operation fails.
+    pub fn dismiss_dai_duplicate_candidate(
+        &self,
+        customer_id: u32,
+        first: Uuid,
+        second: Uuid,
+        now: i64,
+    ) -> Result<()> {
+        self.dai()
+            .dismiss_duplicate_candidate(customer_id, first, second, now)
+    }
+
+    /// Returns the page `page` selects of the customer's duplicate candidates
+    /// with their number, the open ones, or with `include_dismissed` the
+    /// dismissed ones too, as one database snapshot holds them at `now`.
+    ///
+    /// The order is latest raised first, then the smaller and the larger
+    /// device id, which together are the key a page starts from.
+    ///
+    /// Each pair has its evidence, times and state as stored, and both devices
+    /// as [`dai_change_feed`](Self::dai_change_feed) gives them. What the two
+    /// share (names, common ones included, and DHCP fingerprints) and how they
+    /// differ (their strong identifiers, and whether both were seen together
+    /// within the last 30 days) is computed by this call, as
+    /// [`DaiDuplicateCandidate`] describes. A pair the last run stored may
+    /// therefore have nothing in common any more; it is returned until the
+    /// next run deletes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_duplicate_candidates(
+        &self,
+        customer_id: u32,
+        include_dismissed: bool,
+        page: &DaiPageRequest<DaiDuplicateCandidatePageKey>,
+        now: i64,
+    ) -> Result<DaiPage<DaiDuplicateCandidate>> {
+        self.dai()
+            .duplicate_candidate_list(customer_id, include_dismissed, page, now)
     }
 
     /// Returns the page `page` selects of the customer's IP device rows that

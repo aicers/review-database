@@ -158,21 +158,21 @@ impl From<OverLimit> for DaiImportRowError {
     }
 }
 
-/// Returns the key `tag` is compared and ordered by: tags that differ only
-/// in case, and no others, have the same key.
+/// Returns the key `text`, a tag or a name, is compared and ordered by: texts
+/// that differ only in case, and no others, have the same key.
 ///
-/// It tells the same tags apart as Unicode default case folding, which
+/// It tells the same texts apart as Unicode default case folding, which
 /// lowercase alone does not: `Σ`, `σ` and the final `ς` are one letter, and
 /// `ß` is `SS`. Going through uppercase brings the forms of a letter
 /// together, and going character by character keeps a letter's place in the
 /// word out of it.
-fn tag_key(tag: &str) -> String {
+pub(super) fn caseless_key(text: &str) -> String {
     // Unicode case folding keeps it apart from `i`, although both have the
     // uppercase `I`.
     const DOTLESS_I: char = '\u{131}';
 
-    let mut key = String::with_capacity(tag.len());
-    for c in tag.chars() {
+    let mut key = String::with_capacity(text.len());
+    for c in text.chars() {
         if c == DOTLESS_I {
             key.push(c);
         } else {
@@ -187,12 +187,13 @@ fn tag_key(tag: &str) -> String {
     key
 }
 
-/// Tags by their [`tag_key`], each with its spelling.
+/// Tags by their [`caseless_key`], each with its spelling.
 type TagSet = BTreeMap<String, String>;
 
 /// Adds `tag` to `set`, unless that has it in some spelling.
 fn add_tag(set: &mut TagSet, tag: &str) {
-    set.entry(tag_key(tag)).or_insert_with(|| tag.to_string());
+    set.entry(caseless_key(tag))
+        .or_insert_with(|| tag.to_string());
 }
 
 /// Returns `given`, each trimmed, without the empty ones.
@@ -502,7 +503,7 @@ impl Dai<'_> {
         for (_, row) in self.devices_in(&snapshot, customer)? {
             for tag in row.tags {
                 *tags
-                    .entry(tag_key(&tag))
+                    .entry(caseless_key(&tag))
                     .or_default()
                     .entry(tag)
                     .or_default() += 1;
@@ -538,7 +539,7 @@ impl<'f> ContextFilter<'f> {
             tags: filter
                 .tags
                 .as_ref()
-                .map(|tags| trimmed_tags(tags).map(tag_key).collect()),
+                .map(|tags| trimmed_tags(tags).map(caseless_key).collect()),
             criticalities: filter.criticalities.as_deref(),
             owner: filter
                 .owner
@@ -555,7 +556,7 @@ impl<'f> ContextFilter<'f> {
         let owner = row.owner.as_deref();
         self.tags
             .as_ref()
-            .is_none_or(|tags| row.tags.iter().any(|tag| tags.contains(&tag_key(tag))))
+            .is_none_or(|tags| row.tags.iter().any(|tag| tags.contains(&caseless_key(tag))))
             && self.criticalities.is_none_or(|criticalities| {
                 criticalities.contains(&row.criticality.unwrap_or(DaiCriticality::Normal))
             })

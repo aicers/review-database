@@ -20,10 +20,10 @@ use super::{
     customer_key,
     device::{
         Activity, AliasReason, AliasRow, BindingRow, ChangeEntry, ChangeKind, ChangeOp,
-        ChangeSource, DeviceRow, FixedIpRow, Identifier, IdentifierKind, IdentifierRow, NameSource,
-        Origin, SeenTimes, ServiceRow, Verdict, address_key, binding_key, decode_address_key,
-        decode_device_binding_key, decode_device_key, decode_service_key, decode_software_key,
-        device_key, device_prefix, identifier_key,
+        ChangeSource, DeviceName, DeviceRow, FixedIpRow, Identifier, IdentifierKind, IdentifierRow,
+        NameSource, Origin, SeenTimes, ServiceRow, Verdict, address_key, binding_key,
+        decode_address_key, decode_device_binding_key, decode_device_key, decode_service_key,
+        decode_software_key, device_key, device_prefix, identifier_key,
     },
     kind_from_number,
     observation::ActivityRow,
@@ -436,6 +436,16 @@ pub struct DaiDeviceName {
     pub value: String,
     pub source: DaiNameSource,
     pub last_seen: i64,
+}
+
+impl From<&DeviceName> for DaiDeviceName {
+    fn from(name: &DeviceName) -> Self {
+        Self {
+            value: name.value.clone(),
+            source: name.source.into(),
+            last_seen: name.last_seen,
+        }
+    }
 }
 
 /// A binding in a device's IP history.
@@ -1135,15 +1145,7 @@ impl Dai<'_> {
             device: current,
             alias_followed: current != device,
             identifiers,
-            names: row
-                .names
-                .iter()
-                .map(|name| DaiDeviceName {
-                    value: name.value.clone(),
-                    source: name.source.into(),
-                    last_seen: name.last_seen,
-                })
-                .collect(),
+            names: row.names.iter().map(DaiDeviceName::from).collect(),
             representative_name: row.representative_name().map(str::to_string),
             was_dhcp_server: row.was_dhcp_server,
             verdict: row.verdict.into(),

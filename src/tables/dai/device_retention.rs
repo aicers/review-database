@@ -128,6 +128,7 @@ impl Dai<'_> {
     /// Applies the retention rules of the device tables at the time `now`.
     pub(super) fn apply_device_retention(&self, now: i64) -> Result<()> {
         self.retain_shared_candidates(now)?;
+        self.retain_duplicate_candidates(now)?;
         self.apply_arp_retention(now)?;
         self.estimate_binding_ends(now)?;
         self.expire_activity(now)?;
