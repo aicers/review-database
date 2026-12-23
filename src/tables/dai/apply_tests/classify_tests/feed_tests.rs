@@ -2,6 +2,8 @@
 //! changes of a device are written and which are not, and its reads,
 //! retention, deletion and restore.
 
+mod first_use_tests;
+
 use std::{
     collections::{BTreeSet, HashSet},
     slice::from_ref,
@@ -13,9 +15,10 @@ use super::super::super::{
 };
 use super::*;
 use crate::{
-    DAI_CHANGE_FEED_MAX_EXAMINED, DaiCurrentIp, DaiDeviceCheck, DaiDeviceRole, DaiFeedChange,
-    DaiFeedChangeKind, DaiFeedDevice, DaiFeedError, DaiFeedOrder, DaiFeedPage, DaiFeedRequest,
-    DaiInferredRole, DaiInferredValue, DaiOperatorClassification, DaiTimeRange, PackPatternRule,
+    DAI_CHANGE_FEED_MAX_EXAMINED, DaiCurrentIp, DaiDeviceCheck, DaiDeviceRole, DaiFeedAccount,
+    DaiFeedChange, DaiFeedChangeKind, DaiFeedDevice, DaiFeedError, DaiFeedOrder, DaiFeedPage,
+    DaiFeedRequest, DaiInferredRole, DaiInferredValue, DaiOperatorClassification, DaiTimeRange,
+    PackPatternRule,
 };
 
 const FEED: &str = super::super::super::super::DAI_CHANGE_FEED;
@@ -56,25 +59,6 @@ fn feed_pack(pack: &mut ClassificationPack) {
          "dhcp_vendor_class": "^Print$"},
     ]))
     .unwrap();
-}
-
-/// Turns device identification of [`CUSTOMER`] off and on again at `time`.
-fn enable_at(f: &Fixture, time: i64) {
-    for on in [false, true] {
-        let stored = f.dai().settings(CUSTOMER).unwrap();
-        let update = DaiSettingsUpdate {
-            device_account_identification: on,
-            observation_kinds: stored.enabled_observation_kinds(),
-            inactivity_multiplier: stored.inactivity_multiplier,
-            no_lease_inactivity_secs: stored.no_lease_inactivity_secs,
-            evidence_aging_secs: stored.evidence_aging_secs,
-            kerberos_preauth_realms: stored.kerberos_preauth_realms,
-            coverage_alert_percent: None,
-        };
-        f.dai()
-            .set_settings(CUSTOMER, stored.revision, &update, &time)
-            .unwrap();
-    }
 }
 
 /// Returns a fixture with [`feed_pack`] applied whose customer's learning
@@ -157,6 +141,14 @@ fn bare(device: Uuid) -> DaiFeedDevice {
     }
 }
 
+/// Returns an account only the id is left of.
+fn nameless(account: Uuid) -> DaiFeedAccount {
+    DaiFeedAccount {
+        account,
+        name: None,
+    }
+}
+
 impl Fixture {
     /// Returns the stored feed of `customer`, by number.
     fn feed_of(&self, customer: u32) -> Vec<(u64, FeedRow)> {
@@ -186,12 +178,6 @@ impl Fixture {
             .into_iter()
             .map(|(_, row)| row.change)
             .collect()
-    }
-
-    fn clear_feed(&self) {
-        let dai = self.dai();
-        dai.delete_prefix(&dai.change_feed, &customer_key(CUSTOMER))
-            .unwrap();
     }
 
     /// Returns what applying `body`, seen at `time`, writes to the feed.
@@ -885,8 +871,8 @@ fn each_kind() -> Vec<(FeedChange, DaiFeedChange, DaiFeedChangeKind)> {
             product: "openssh".to_string() => "openssh".to_string(),
             version: "9.6p1".to_string() => "9.6p1".to_string()
         }),
-        both!(AccountFirstDevice { account: a => a, device: d => bare(d) }),
-        both!(PrivilegedAccountFirstDevice { account: a => a, device: d => bare(d) }),
+        both!(AccountFirstDevice { account: a => nameless(a), device: d => bare(d) }),
+        both!(PrivilegedAccountFirstDevice { account: a => nameless(a), device: d => bare(d) }),
         both!(ConflictOpened {
             conflict: uuid(4) => uuid(4),
             identifier_kind: IdentifierKind::MachineAccount => DaiIdentifierKind::MachineAccount,

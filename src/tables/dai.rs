@@ -75,7 +75,8 @@
 //! - `dai fixed ips`: the device an operator fixed at a (customer, site,
 //!   IP);
 //! - `dai conflicts`: the devices that claimed a strong identifier another
-//!   device holds;
+//!   device holds, with the state operators gave the conflict (see
+//!   `conflict`);
 //! - `dai services`, `dai software strings` and `dai device changes`: the
 //!   services, software strings and change history of each device;
 //! - `dai dhcp fingerprints`: observed bodies keyed by customer, MAC and hash;
@@ -91,7 +92,9 @@
 //!   UTC hour).
 //!
 //! Two more hold what changed across a customer, for a reader that follows
-//! it; see `change_feed`:
+//! it: new devices, changes of their type, OS family and roles, new services
+//! and SSH server software versions, the first use of a device by an account,
+//! and the coverage alerts of its sites; see `change_feed`:
 //!
 //! - `dai change feed`: each change with the times it was recorded and
 //!   observed, keyed by (customer, sequence number);
@@ -113,9 +116,9 @@
 //! bringing the devices of every customer to the applied classification pack
 //! has come; see `recompute`.
 //!
-//! Eight more hold the accounts that slot application derives from O4, O5
-//! and O6, and the `NetBIOS` domains and realms it learns; see `account` and
-//! `netbios`:
+//! Nine more hold the accounts that slot application derives from O4, O5
+//! and O6, the devices they used, and the `NetBIOS` domains and realms it
+//! learns; see `account`, `account_device` and `netbios`:
 //!
 //! - `dai accounts`: each account, keyed by (customer, account id);
 //! - `dai account names` and `dai account bare names`: the account of each
@@ -124,6 +127,9 @@
 //!   accounts, keyed by (customer, site, IP, time, account id);
 //! - `dai logons`: the logon counts of each account, keyed by (customer,
 //!   account id, date, source subject, target subject, protocol);
+//! - `dai account devices`: the first and last time each non-machine account
+//!   used each device, by a logon or a RADIUS session, keyed by (customer,
+//!   account id, device);
 //! - `dai netbios pending`: the authenticated NTLM and Kerberos logons
 //!   awaiting a partner, keyed by (customer, site, IP, slot start, kind);
 //! - `dai netbios realms`: the operator's realm and the learned realms of
@@ -172,6 +178,7 @@
 //! range guard, so concurrent range writes recheck all sites after a conflict.
 
 mod account;
+mod account_device;
 mod account_read;
 pub use account_read::{
     DAI_ACCOUNT_HISTORY_MAX_ROWS, DAI_ACCOUNT_LOGON_DAYS, DAI_ACCOUNT_LOGON_MAX_ROWS,
@@ -185,6 +192,7 @@ mod apply;
 mod binding;
 mod change_feed;
 mod classify;
+mod conflict;
 mod context;
 mod coverage;
 mod cursor;
@@ -234,10 +242,11 @@ pub use self::active_query::{
 };
 pub use self::apply::{DAI_APPLY_DEFAULT_MAX_COUNT, DaiPendingHead};
 pub use self::change_feed::{
-    DAI_CHANGE_FEED_MAX_EXAMINED, DAI_CHANGE_FEED_MAX_LIMIT, DaiDeviceCheck, DaiFeedChange,
-    DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage,
-    DaiFeedRequest,
+    DAI_CHANGE_FEED_MAX_EXAMINED, DAI_CHANGE_FEED_MAX_LIMIT, DaiDeviceCheck, DaiFeedAccount,
+    DaiFeedChange, DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder,
+    DaiFeedPage, DaiFeedRequest,
 };
+pub use self::conflict::{DaiConflict, DaiConflictKey, DaiConflictState};
 pub use self::context::{
     DAI_CONTEXT_EDIT_MAX_DEVICES, DAI_DEVICE_MAX_TAGS, DAI_OWNER_MAX_CHARS, DAI_TAG_MAX_CHARS,
     DaiBulkContextEdit, DaiCriticality, DaiDeviceContextEdit, DaiDeviceTag, DaiMergeValue,
@@ -251,10 +260,10 @@ pub(crate) use self::cursor::{is_marked_restored, mark_restored};
 pub use self::device_read::{
     DAI_DEVICES_BY_ID_MAX_IDS, DAI_SEARCH_MAX_MATCHES, DaiActivity, DaiAliasReason, DaiBindingSpan,
     DaiChangeKind, DaiChangeOp, DaiChangeSource, DaiCurrentIp, DaiDeviceAlias, DaiDeviceBinding,
-    DaiDeviceChange, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceIdentifier, DaiDeviceListRow,
-    DaiDeviceName, DaiDevicesByIdError, DaiFieldChange, DaiIpDeviceFilter, DaiIpDeviceRow,
-    DaiNameSource, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiSearchMatch,
-    DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware,
+    DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceIdentifier,
+    DaiDeviceListRow, DaiDeviceName, DaiDevicesByIdError, DaiFieldChange, DaiIpDeviceFilter,
+    DaiIpDeviceRow, DaiNameSource, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest,
+    DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware,
     DaiSoftwareProduct, DaiSoftwareProductVersion, DaiTimeRange,
 };
 pub use self::duplicate_candidate::{
@@ -1182,6 +1191,7 @@ pub(crate) struct Dai<'d> {
     account_names: Map<'d>,
     account_bare_names: Map<'d>,
     account_evidence: Map<'d>,
+    account_devices: Map<'d>,
     logons: Map<'d>,
     netbios_pending: Map<'d>,
     netbios_realms: Map<'d>,
@@ -1263,6 +1273,7 @@ impl<'d> Dai<'d> {
             account_names: Map::open(db, super::DAI_ACCOUNT_NAMES)?,
             account_bare_names: Map::open(db, super::DAI_ACCOUNT_BARE_NAMES)?,
             account_evidence: Map::open(db, super::DAI_ACCOUNT_EVIDENCE)?,
+            account_devices: Map::open(db, super::DAI_ACCOUNT_DEVICES)?,
             logons: Map::open(db, super::DAI_LOGONS)?,
             netbios_pending: Map::open(db, super::DAI_NETBIOS_PENDING)?,
             netbios_realms: Map::open(db, super::DAI_NETBIOS_REALMS)?,

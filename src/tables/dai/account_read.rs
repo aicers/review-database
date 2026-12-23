@@ -196,12 +196,29 @@ pub(super) fn set_update_alias_read_hook(hook: super::TestHook) {
 }
 
 impl Dai<'_> {
+    /// Returns the account `id` names as `read` sees it, following its
+    /// aliases, or `None` if that account has no row.
     pub(super) fn current_account_in(
         &self,
         read: &impl DaiRead,
         customer: u32,
-        mut id: Uuid,
+        id: Uuid,
     ) -> Result<Option<Uuid>> {
+        let id = self.follow_account_aliases(read, customer, id)?;
+        Ok(read
+            .value(&self.accounts, &account_key(customer, id))
+            .context("cannot read DAI accounts")?
+            .map(|_| id))
+    }
+
+    /// Returns the id the aliases of `id` lead to as `read` sees them, `id`
+    /// itself if it has none, whether or not an account row is left of it.
+    pub(super) fn follow_account_aliases(
+        &self,
+        read: &impl DaiRead,
+        customer: u32,
+        mut id: Uuid,
+    ) -> Result<Uuid> {
         let mut visited = BTreeSet::new();
         while visited.insert(id) {
             if let Some(alias) = read
@@ -210,10 +227,7 @@ impl Dai<'_> {
             {
                 id = super::super::deserialize::<AccountAliasRow>(&alias)?.current;
             } else {
-                return Ok(read
-                    .value(&self.accounts, &account_key(customer, id))
-                    .context("cannot read DAI accounts")?
-                    .map(|_| id));
+                return Ok(id);
             }
         }
         anyhow::bail!("cycle in DAI account aliases")

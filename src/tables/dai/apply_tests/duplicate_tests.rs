@@ -3,17 +3,19 @@
 
 use std::cmp::Reverse;
 
+use super::super::conflict::ConflictRow;
 use super::super::duplicate_candidate::{set_before_commit_hook, set_computed_hook};
 use super::super::observed::{ObservedRow, mac_text};
 use super::super::operator::set_before_operation_commit_hook;
 use super::super::unknown_fingerprints::set_after_read_snapshot_hook;
 use super::*;
 use crate::{
-    DaiActivityChange, DaiConfidence, DaiConflictCandidate, DaiDeviceClassification,
-    DaiDeviceContextEdit, DaiDuplicateCandidate, DaiDuplicateCandidateError as Refusal,
-    DaiDuplicateCandidatePageKey, DaiDuplicateCandidateState as State,
-    DaiDuplicateEvidence as Evidence, DaiInferenceEvidence, DaiInferenceOrigin, DaiInferredValue,
-    DaiInputKind, DaiOsFamily, DaiPage, DaiPageDirection, DaiPageRequest, DaiVerdict,
+    DaiActivityChange, DaiConfidence, DaiConflictCandidate, DaiConflictState,
+    DaiDeviceClassification, DaiDeviceContextEdit, DaiDuplicateCandidate,
+    DaiDuplicateCandidateError as Refusal, DaiDuplicateCandidatePageKey,
+    DaiDuplicateCandidateState as State, DaiDuplicateEvidence as Evidence, DaiInferenceEvidence,
+    DaiInferenceOrigin, DaiInferredValue, DaiInputKind, DaiOsFamily, DaiPage, DaiPageDirection,
+    DaiPageRequest, DaiVerdict,
 };
 
 const FAMILY: &str = super::super::super::DAI_DUPLICATE_CANDIDATES;
@@ -152,7 +154,12 @@ impl Fixture {
         self.device_of(CUSTOMER, n, &names, Some(NOON));
     }
 
-    fn set_state(&self, n: u128, verdict: Option<DaiVerdict>, activity: Option<DaiActivityChange>) {
+    fn set_device_state(
+        &self,
+        n: u128,
+        verdict: Option<DaiVerdict>,
+        activity: Option<DaiActivityChange>,
+    ) {
         self.dai()
             .set_device_states(CUSTOMER, &[dev(n)], verdict, activity, &NOW)
             .unwrap();
@@ -340,8 +347,8 @@ fn a_name_pairs_up_to_three_devices() {
     for state in 0..3 {
         f.named(4, &["pc"]);
         match state {
-            1 => f.set_state(4, Some(DaiVerdict::Ignored), None),
-            2 => f.set_state(4, None, Some(DaiActivityChange::Hidden)),
+            1 => f.set_device_state(4, Some(DaiVerdict::Ignored), None),
+            2 => f.set_device_state(4, None, Some(DaiActivityChange::Hidden)),
             _ => {}
         }
         f.run(NOW + 2);
@@ -358,9 +365,9 @@ fn ignored_and_hidden_devices_are_in_no_pair() {
         let f = setup();
         let off = |f: &Fixture| {
             if ignored {
-                f.set_state(2, Some(DaiVerdict::Ignored), None);
+                f.set_device_state(2, Some(DaiVerdict::Ignored), None);
             } else {
-                f.set_state(2, None, Some(DaiActivityChange::Hidden));
+                f.set_device_state(2, None, Some(DaiActivityChange::Hidden));
             }
         };
         f.named(1, &["pc"]);
@@ -368,7 +375,7 @@ fn ignored_and_hidden_devices_are_in_no_pair() {
         off(&f);
         f.run(NOW);
         assert_eq!(f.pairs(), []);
-        f.set_state(
+        f.set_device_state(
             2,
             Some(DaiVerdict::Confirmed),
             Some(DaiActivityChange::Active),
@@ -379,7 +386,7 @@ fn ignored_and_hidden_devices_are_in_no_pair() {
         f.run(NOW + 2);
         assert_eq!(f.pairs(), []);
         // It counts from the run that raises it again.
-        f.set_state(
+        f.set_device_state(
             2,
             Some(DaiVerdict::Observed),
             Some(DaiActivityChange::Active),
@@ -747,6 +754,43 @@ fn a_merge_deletes_the_pairs_it_makes_one_device() {
     assert_eq!(f.pairs(), [open(4, 5, NOW)]);
 }
 
+#[test]
+fn a_merge_updates_pairs_and_conflicts_together() {
+    let f = setup();
+    for n in 1..=3 {
+        f.named(n, &["pc"]);
+    }
+    f.run(NOW);
+    f.dismiss(2, 3, NOW + 1).unwrap();
+    let account = |name: &str| Identifier {
+        kind: IdentifierKind::MachineAccount,
+        value: name.to_string(),
+    };
+    let (gone, kept) = (account("gone$@example"), account("kept$@example"));
+    f.dai()
+        .write_operation(|txn| {
+            for (id, devices) in [(&gone, [1, 2]), (&kept, [2, 3])] {
+                f.dai()
+                    .record_conflict(txn, CUSTOMER, id, devices.map(dev), (NOON, NOON), NOW)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    f.absorb(1, &[2]);
+
+    // The two rows of 3 are one, dismissed, and that of 1 and 2 is gone.
+    assert_eq!(f.pairs(), [(1, 3, NOW, Some(NOW + 1))]);
+    let conflicts = f.rows(super::super::super::DAI_CONFLICTS);
+    let [(key, value)] = conflicts.as_slice() else {
+        panic!("one conflict is left");
+    };
+    assert_eq!(**key, *identifier_key(CUSTOMER, &kept));
+    let row: ConflictRow = crate::tables::deserialize(value).unwrap();
+    assert_eq!(row.devices, [1, 3].map(dev).into());
+    assert_eq!((row.version, row.state), (2, DaiConflictState::Open));
+}
+
 // ---- Races ----
 
 #[test]
@@ -831,7 +875,7 @@ fn a_run_during_a_run_leaves_no_outdated_pair() {
         }
         for n in 3..=4 {
             f.named(n, &["else"]);
-            f.set_state(n, Some(DaiVerdict::Ignored), None);
+            f.set_device_state(n, Some(DaiVerdict::Ignored), None);
         }
         // The outer run is to add only (1, 2); the inner one, after a change
         // of the devices, only (3, 4).

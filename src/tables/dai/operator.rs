@@ -1,6 +1,7 @@
 //! The operator operations on the DAI device tables: import, merge, split,
-//! state change, service removal and the operator's classification. The edits
-//! of the operator context are in `context`, by the same rules.
+//! state change, service removal, the operator's classification and the
+//! machine account. The edits of the operator context are in `context`, by
+//! the same rules.
 //!
 //! Each is one optimistic transaction per unit (a whole call, or one import
 //! row), retried from the start on a commit conflict, that reads every row
@@ -15,11 +16,11 @@
 //!
 //! The rows a merge or a split moves that are keyed by device (bindings'
 //! reverse index rows, services, software strings) or that name a device
-//! (aliases, conflicts, identifier rows) are found by untracked scans; a
-//! device's fixed IPs, by the index its row keeps of them. Every writer that
-//! adds such a row for a device also writes the device's row (see
-//! [`Dai::lock_device`]), which the operation reads for update, so the two
-//! conflict whichever commits first.
+//! (aliases, conflicts, identifier rows, the devices accounts used) are
+//! found by untracked scans; a device's fixed IPs, by the index its row
+//! keeps of them. Every writer that adds such a row for a device also writes
+//! the device's row (see [`Dai::lock_device`]), which the operation reads for
+//! update, so the two conflict whichever commits first.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -41,9 +42,9 @@ use super::{
     },
     customer_key,
     device::{
-        Activity, AliasReason, AliasRow, ChangeKind, ChangeSource, ConflictRow, DeviceEdits,
-        DeviceRow, FixedIpRow, Identifier, IdentifierKind, IdentifierRow, Origin, SeenTimes,
-        ServiceRow, Verdict, address_key, alias_key, decode_device_binding_key, decode_service_key,
+        Activity, AliasReason, AliasRow, ChangeKind, ChangeSource, DeviceEdits, DeviceRow,
+        FixedIpRow, Identifier, IdentifierKind, IdentifierRow, Origin, SeenTimes, ServiceRow,
+        Verdict, address_key, alias_key, decode_device_binding_key, decode_service_key,
         decode_software_key, device_prefix, service_key, software_key, valid_mac,
     },
 };
@@ -201,7 +202,8 @@ pub enum DaiActivityChange {
     Hidden,
 }
 
-/// A refusal of an operator operation on the DAI devices.
+/// A refusal of an operator operation on the DAI devices and their identifier
+/// conflicts.
 ///
 /// It is returned inside the `anyhow::Error` of the refusing method, so a
 /// caller can `downcast_ref` it. A refused operation writes nothing.
@@ -255,6 +257,12 @@ pub enum DaiDeviceError {
     /// The expected version is not the version of the device.
     #[error("the expected device version is not the stored version {stored}")]
     StaleDeviceVersion { stored: u64 },
+    /// The id names no identifier conflict of the customer.
+    #[error("no conflict has id {conflict}")]
+    UnknownConflict { conflict: Uuid },
+    /// The expected version is not the version of the conflict.
+    #[error("the expected conflict version is not the stored version {stored}")]
+    StaleConflictVersion { stored: u64 },
     /// The applied classification pack has no such OS name, or no pack is
     /// applied.
     #[error("the OS name is not in the vocabulary of the applied classification pack")]
@@ -1147,6 +1155,7 @@ impl Dai<'_> {
         }
 
         // The rows naming an absorbed device.
+        self.merge_account_devices(txn, customer, &absorbed_set, survivor)?;
         for row in &rows {
             for (site, ip) in &row.fixed_ips {
                 let key = address_key(customer, site, *ip);
@@ -1206,19 +1215,7 @@ impl Dai<'_> {
             };
             Self::put_row(txn, &self.aliases, &key, &alias)?;
         }
-        for (key, value) in Self::scan(&self.conflicts, txn, &prefix)? {
-            let named = |row: &ConflictRow| row.devices.iter().any(|d| absorbed_set.contains(d));
-            if !named(&super::super::deserialize(&value)?) {
-                continue;
-            }
-            if let Some(mut row) = Self::get_row::<ConflictRow>(txn, &self.conflicts, &key)?
-                && named(&row)
-            {
-                row.devices.retain(|device| !absorbed_set.contains(device));
-                row.devices.insert(survivor);
-                Self::put_row(txn, &self.conflicts, &key, &row)?;
-            }
-        }
+        self.merge_conflicts(txn, customer, &absorbed_set, survivor)?;
         self.merge_duplicate_candidates(txn, customer, &absorbed_set, survivor)?;
 
         edits.flush(
@@ -1304,6 +1301,7 @@ impl Dai<'_> {
             }
             if id.kind == IdentifierKind::MachineAccount {
                 self.set_machine_account_device(txn, customer, &id.value, new)?;
+                self.delete_conflict(txn, customer, id)?;
             }
         }
 
@@ -1381,6 +1379,8 @@ impl Dai<'_> {
                 Self::delete_row(txn, &self.attributes, &key)?;
             }
         }
+        self.split_account_devices(txn, customer, original, new)?;
+
         let (first_seen, last_seen) = seen.unwrap_or((now, now));
         let edit = edits.insert(
             new,
@@ -1617,6 +1617,15 @@ impl Dai<'_> {
                 return Err(DaiDeviceError::MachineAccountHeld { device: holder }.into());
             }
             self.replace_machine_account(txn, customer, device, value.as_deref(), now, &mut edits)?;
+            // The operator decided who holds the account, also if the device
+            // held it before.
+            if let Some(value) = value {
+                let id = Identifier {
+                    kind: IdentifierKind::MachineAccount,
+                    value,
+                };
+                self.delete_conflict(txn, customer, &id)?;
+            }
             edits.flush(
                 self,
                 txn,
@@ -1627,6 +1636,12 @@ impl Dai<'_> {
             )
         })
     }
+
+    /// Makes `value` the only machine account of `device` within `txn` at
+    /// `now`, or removes them all if it is `None`, and deletes the conflict
+    /// over each account whose holder that changes.
+    ///
+    /// The caller has checked that no other device holds `value`.
     fn replace_machine_account(
         &self,
         txn: &Txn<'_>,
@@ -1649,8 +1664,12 @@ impl Dai<'_> {
         {
             return Ok(());
         }
+        let kept = held.iter().any(|id| Some(id.value.as_str()) == value);
         for id in held {
             edit.remove_identifier(&id);
+            if Some(id.value.as_str()) != value {
+                self.delete_conflict(txn, customer, &id)?;
+            }
             if let Some(mut stored) = self.identifier_in(txn, customer, &id)? {
                 stored.release(now);
                 self.put_identifier(txn, customer, &id, &stored)?;
@@ -1681,6 +1700,9 @@ impl Dai<'_> {
             stored.last_confirmed = now;
             self.put_identifier(txn, customer, &id, &stored)?;
             edit.add_identifier(&id);
+            if !kept {
+                self.delete_conflict(txn, customer, &id)?;
+            }
             self.set_machine_account_device(txn, customer, value, device)?;
         }
         Ok(())

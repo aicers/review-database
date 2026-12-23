@@ -659,16 +659,6 @@ pub(crate) fn is_binding_evidence(body: &DaiObservationBody, verified: bool) -> 
     }
 }
 
-/// The stored value of a `dai conflicts` row.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct ConflictRow {
-    /// The devices involved: the holder of the identifier and every device
-    /// that claimed it.
-    pub(crate) devices: BTreeSet<Uuid>,
-    pub(crate) first: i64,
-    pub(crate) last: i64,
-}
-
 /// The stored value of a `dai services` row.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ServiceRow {
@@ -1199,8 +1189,8 @@ impl Dai<'_> {
     /// unchanged, if it has one.
     ///
     /// A row of a table keyed by device that a transaction adds (a binding's
-    /// reverse index row, a service, a software string, a conflict naming
-    /// the device) is found by an untracked scan in a
+    /// reverse index row, a service, a software string), or that names one (a
+    /// conflict, a device an account used), is found by an untracked scan in a
     /// transaction that moves the device's rows, a merge or a split, which
     /// reads the device row for update. Writing the device row whenever such
     /// a row is added makes the two conflict whichever commits first, so the
@@ -1282,40 +1272,6 @@ impl Dai<'_> {
         row: &IdentifierRow,
     ) -> Result<()> {
         Self::put_row(txn, &self.identifiers, &identifier_key(customer, id), row)
-    }
-
-    /// Records within `txn` that the second device of `devices` claimed
-    /// `id`, which the first holds, in an observation seen from the first to
-    /// the second time of `seen`, widening the conflict's devices and times.
-    pub(crate) fn record_conflict(
-        &self,
-        txn: &Txn<'_>,
-        customer: u32,
-        id: &Identifier,
-        devices: [Uuid; 2],
-        seen: (i64, i64),
-    ) -> Result<()> {
-        let (first, last) = seen;
-        let key = identifier_key(customer, id);
-        let stored: Option<ConflictRow> = Self::get_row(txn, &self.conflicts, &key)?;
-        let mut row = stored.clone().unwrap_or(ConflictRow {
-            devices: BTreeSet::new(),
-            first,
-            last,
-        });
-        for device in devices {
-            if row.devices.insert(device) {
-                // A merge re-points the devices of every conflict naming an
-                // absorbed device, found by an untracked scan.
-                self.lock_device(txn, customer, device)?;
-            }
-        }
-        row.first = row.first.min(first);
-        row.last = row.last.max(last);
-        if stored.as_ref() != Some(&row) {
-            Self::put_row(txn, &self.conflicts, &key, &row)?;
-        }
-        Ok(())
     }
 }
 

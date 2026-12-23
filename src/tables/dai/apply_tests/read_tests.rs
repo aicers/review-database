@@ -500,11 +500,7 @@ fn verdicts_activities_and_conflicts_change_no_answer() {
     f.put(
         super::super::super::DAI_CONFLICTS,
         &identifier_key(CUSTOMER, &mac_id(1)),
-        &ConflictRow {
-            devices: [device, Uuid::from_u128(5)].into_iter().collect(),
-            first: m(1),
-            last: m(2),
-        },
+        &conflict_row(&[device, Uuid::from_u128(5)], m(1), m(2)),
     );
     assert_eq!(resolve(), before);
 }
@@ -1714,24 +1710,6 @@ fn the_detail_follows_an_alias_and_holds_every_attribute() {
             detail.software[0].text.as_str()
         ),
         (DaiSide::Server, DaiSoftwareSource::Ssh, "OpenSSH_9")
-    );
-
-    // The change history in version order, ending at the device's version.
-    let versions: Vec<u64> = detail.changes.iter().map(|c| c.version).collect();
-    assert!(versions.windows(2).all(|w| w[0] < w[1]));
-    assert_eq!(versions.last(), Some(&detail.version));
-    let merged = detail
-        .changes
-        .iter()
-        .find(|c| c.kind == crate::DaiChangeKind::Merged)
-        .expect("the merge is in the history");
-    // The absorbed id is answered as the current one; it is in the aliases.
-    assert_eq!(merged.related_device, Some(one));
-    assert!(
-        detail
-            .changes
-            .iter()
-            .all(|c| c.related_device.is_none_or(|related| related != two))
     );
 
     // Another customer's device, and an unknown id.
@@ -2998,11 +2976,7 @@ fn certainty_reads_actual_evidence_conflicts_and_fixed_ips() {
     f.put(
         super::super::super::DAI_CONFLICTS,
         &identifier_key(CUSTOMER, &mac_id(9)),
-        &ConflictRow {
-            devices: [owner, Uuid::from_u128(5)].into_iter().collect(),
-            first: t(0),
-            last: t(1),
-        },
+        &conflict_row(&[owner, Uuid::from_u128(5)], t(0), t(1)),
     );
     for item in [
         at(None, "10.0.0.9", t(5)),
@@ -3036,4 +3010,5 @@ fn certainty_reads_actual_evidence_conflicts_and_fixed_ips() {
     );
 }
 
+mod conflict_tests;
 mod enrichment_tests;

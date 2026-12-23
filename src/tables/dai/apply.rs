@@ -32,7 +32,7 @@ use self::arp::{ArpSwitch, LiveStep};
 use super::{
     Assignment, Dai, DaiSettings, FIVE_MINUTES, KINDS, KeyWriter, Txn,
     binding::{Bindings, NewBinding},
-    change_feed::is_learning,
+    change_feed::{FeedChange, is_learning, is_learning_since},
     classify::Classifier,
     cursor::{decode_pair_key, pair_key},
     customer_key,
@@ -406,9 +406,9 @@ impl<'e> Env<'e> {
 
     /// Applies one pending row, and appends what it changed to the
     /// customer's change feed unless the observation falls in the customer's
-    /// learning period.
+    /// learning period. A conflict it opened is appended even then.
     ///
-    /// The device changes of a replay it causes are not among them.
+    /// What a replay it causes changes is not among them.
     fn apply(&self, addresses: &mut Addresses, pending: &Pending<'_>) -> Result<()> {
         let site = match self.site_of(&pending.row.body) {
             SiteOf::Site(site) => site,
@@ -438,6 +438,8 @@ impl<'e> Env<'e> {
             }
         };
         let mut edits = DeviceEdits::default();
+        // The changes other than those of the devices edited.
+        let mut found = Vec::new();
         let row = pending.row;
         self.dai.count_ip_os(
             self.txn,
@@ -454,14 +456,14 @@ impl<'e> Env<'e> {
             DaiObservationBody::Kerberos { client_ip, .. } => {
                 let indexed =
                     self.apply_kerberos(addresses, &mut edits, &site, *client_ip, pending)?;
-                self.apply_account(addresses, &site, pending, Some(indexed))?;
+                found.extend(self.apply_account(addresses, &site, pending, Some(indexed))?);
             }
             DaiObservationBody::Ntlm { ip, .. } => {
                 let indexed = self.apply_ntlm(addresses, &mut edits, &site, *ip, pending)?;
-                self.apply_account(addresses, &site, pending, Some(indexed))?;
+                found.extend(self.apply_account(addresses, &site, pending, Some(indexed))?);
             }
             DaiObservationBody::AccountString { .. } => {
-                self.apply_account(addresses, &site, pending, None)?;
+                found.extend(self.apply_account(addresses, &site, pending, None)?);
             }
             DaiObservationBody::DhcpServer { .. }
             | DaiObservationBody::Service { .. }
@@ -471,13 +473,13 @@ impl<'e> Env<'e> {
             | DaiObservationBody::SynFingerprint { .. }
             | DaiObservationBody::NbnsLlmnrName { .. }
             | DaiObservationBody::SsdpAdvert { .. } => {
-                self.apply_attribute(addresses, &mut edits, &site, row)?;
+                found = self.apply_attribute(addresses, &mut edits, &site, pending)?;
             }
             DaiObservationBody::ArpPair { .. } => {
                 self.apply_arp(addresses, &mut edits, &site, pending)?;
             }
             DaiObservationBody::RadiusSession { .. } => {
-                self.apply_radius(addresses, &mut edits, &site, pending)?;
+                found.extend(self.apply_radius(addresses, &mut edits, &site, pending)?);
             }
             DaiObservationBody::Dhcpv6Lease { .. } => {
                 self.apply_dhcpv6(addresses, &mut edits, &site, pending)?;
@@ -488,7 +490,7 @@ impl<'e> Env<'e> {
             }
         }
         let observed_at = pending.order.time;
-        let changes = edits.flush_collecting(
+        let mut changes = edits.flush_collecting(
             self.dai,
             self.txn,
             self.customer,
@@ -499,6 +501,7 @@ impl<'e> Env<'e> {
         if is_learning(&self.settings, observed_at) {
             return Ok(());
         }
+        changes.extend(found);
         self.dai
             .append_changes(self.txn, self.customer, self.now, observed_at, changes)
     }
@@ -546,15 +549,62 @@ impl<'e> Env<'e> {
         Ok(indexed)
     }
 
-    /// Applies an address-bound attribute or name through its covering binding.
+    /// Records that `account` used `device` from `first` to `last`, as an
+    /// observation at `observed_at` shows, and returns the change it is that
+    /// it had not before. That is none in the account's learning period.
+    fn account_use(
+        &self,
+        account: Uuid,
+        device: Uuid,
+        (first, last): (i64, i64),
+        observed_at: i64,
+    ) -> Result<Option<FeedChange>> {
+        let new = self.dai.record_account_device(
+            self.txn,
+            self.customer,
+            account,
+            device,
+            (first, last),
+        )?;
+        Ok(new
+            .filter(|row| !is_learning_since(row.first_seen, observed_at))
+            .map(|row| {
+                if row.privileged {
+                    FeedChange::PrivilegedAccountFirstDevice { account, device }
+                } else {
+                    FeedChange::AccountFirstDevice { account, device }
+                }
+            }))
+    }
+
+    /// Returns whether an observation at `observed_at` falls in the learning
+    /// period of `device`, as every one does if the device has no row.
+    fn is_device_learning(
+        &self,
+        edits: &mut DeviceEdits,
+        device: Uuid,
+        observed_at: i64,
+    ) -> Result<bool> {
+        Ok(edits
+            .get(self.dai, self.txn, self.customer, device)?
+            .is_none_or(|edit| is_learning_since(edit.row.created, observed_at)))
+    }
+
+    /// Applies an address-bound attribute or name through its covering binding,
+    /// and returns the changes that the device's services and SSH server
+    /// software it had not shown before are. Those are none in the device's
+    /// learning period.
     fn apply_attribute(
         &self,
         addresses: &mut Addresses,
         edits: &mut DeviceEdits,
         site: &str,
-        row: &SeenRow,
-    ) -> Result<()> {
+        pending: &Pending<'_>,
+    ) -> Result<Vec<FeedChange>> {
+        let row = pending.row;
         let (first, last) = (row.first_seen, row.last_seen);
+        let observed_at = pending.order.time;
+        let mut changes = Vec::new();
         match &row.body {
             DaiObservationBody::DhcpServer { server_ip, .. } => {
                 let address = self.address(addresses, site, *server_ip)?;
@@ -576,6 +626,13 @@ impl<'e> Env<'e> {
                     self.touch(edits, device, first, last)?;
                     if self.widen_service(device, *port, *proto, *external_client, first, last)? {
                         self.inputs_changed(edits, device)?;
+                        if !self.is_device_learning(edits, device, observed_at)? {
+                            changes.push(FeedChange::ServiceNew {
+                                device,
+                                port: *port,
+                                protocol: *proto,
+                            });
+                        }
                     }
                 }
             }
@@ -597,6 +654,24 @@ impl<'e> Env<'e> {
                     );
                     if self.widen_times(device, &key, first, last)? {
                         self.inputs_changed(edits, device)?;
+                        if (*side, *source) == (DaiSide::Server, DaiSoftwareSource::Ssh)
+                            && !self.is_device_learning(edits, device, observed_at)?
+                        {
+                            let versions = self.dai.new_ssh_server_versions(
+                                self.txn,
+                                self.customer,
+                                device,
+                                self.classifier.matcher(self.dai, self.txn)?,
+                                text,
+                            )?;
+                            changes.extend(versions.into_iter().map(|(product, version)| {
+                                FeedChange::SoftwareVersionNew {
+                                    device,
+                                    product,
+                                    version,
+                                }
+                            }));
+                        }
                     }
                 }
             }
@@ -609,7 +684,7 @@ impl<'e> Env<'e> {
             }
             _ => {}
         }
-        Ok(())
+        Ok(changes)
     }
 
     fn apply_observed(
@@ -1082,6 +1157,37 @@ impl<'e> Env<'e> {
         Ok(indexed)
     }
 
+    /// Records that the second device of `devices` claimed `id`, which the
+    /// first holds, in a verified O4 seen from `first` to `last`, and appends
+    /// the conflict this opened, if any, to the customer's change feed.
+    ///
+    /// It is appended during the learning period too: the same devices do not
+    /// report the conflict again.
+    fn open_conflict(
+        &self,
+        id: &Identifier,
+        devices: [Uuid; 2],
+        first: i64,
+        last: i64,
+    ) -> Result<()> {
+        let opened = self.dai.record_conflict(
+            self.txn,
+            self.customer,
+            id,
+            devices,
+            (first, last),
+            self.now,
+        )?;
+        // The time of an O4's order key is its first seen time.
+        self.dai.append_changes(
+            self.txn,
+            self.customer,
+            self.now,
+            first,
+            opened.into_iter().collect(),
+        )
+    }
+
     /// Applies a verified O4 of `body` seen from `first` to `last` to the
     /// `bindings` as `mode` says.
     fn verified_o4(
@@ -1184,13 +1290,7 @@ impl<'e> Env<'e> {
                 }
                 Some(row) => {
                     if live && let Some(holder) = row.device {
-                        self.dai.record_conflict(
-                            self.txn,
-                            self.customer,
-                            &id,
-                            [holder, device],
-                            (first, last),
-                        )?;
+                        self.open_conflict(&id, [holder, device], first, last)?;
                     }
                     false
                 }
@@ -1437,7 +1537,7 @@ impl<'e> Env<'e> {
 
     /// Widens the `dai services` row of (`device`, `port`, `proto`) by an
     /// observation from `first` to `last`, and returns whether it added the
-    /// row or changed its removed flag.
+    /// row.
     fn widen_service(
         &self,
         device: Uuid,
@@ -1469,7 +1569,7 @@ impl<'e> Env<'e> {
         if stored.is_none() {
             self.dai.lock_device(self.txn, self.customer, device)?;
         }
-        Ok(stored.is_none_or(|stored| stored.removed != row.removed))
+        Ok(stored.is_none())
     }
 
     /// Widens the `dai software strings` row of `device` under `key` by an

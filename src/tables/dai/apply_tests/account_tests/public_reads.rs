@@ -542,10 +542,13 @@ fn machine_marks_import_and_detail_links() {
     assert!(matches!(result[0], DaiImportOutcome::Updated { .. }));
     let detail = f.store.dai_device(CUSTOMER, device, NOON).unwrap().unwrap();
     assert_eq!(detail.version, before_import + 1);
-    assert_eq!(
-        detail.changes.last().unwrap().source,
-        crate::DaiChangeSource::Import
-    );
+    // The changes before it have later times.
+    let import = f
+        .history(device)
+        .into_iter()
+        .find(|change| change.version == detail.version)
+        .unwrap();
+    assert_eq!(import.source, crate::DaiChangeSource::Import);
     assert_eq!(
         result[1],
         DaiImportOutcome::Error(DaiImportRowError::DuplicateMachineAccount)
@@ -671,16 +674,10 @@ fn machine_marks_follow_aliases_record_release_and_do_not_change_bindings() {
     assert_eq!(released.owner_at(NOON), Some(device));
     assert_eq!(released.owner_at(NOON + 1), None);
     assert_eq!(bindings, f.rows(super::super::super::super::DAI_BINDINGS));
-    let detail = f.store.dai_device(CUSTOMER, device, NOON).unwrap().unwrap();
-    assert_eq!(detail.changes.len(), 3);
-    assert_eq!(
-        detail.changes.last().unwrap().source,
-        crate::DaiChangeSource::Operator
-    );
-    assert_eq!(
-        detail.changes.last().unwrap().kind,
-        crate::DaiChangeKind::Changed
-    );
+    let history = f.history(device);
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].source, crate::DaiChangeSource::Operator);
+    assert_eq!(history[0].kind, crate::DaiChangeKind::Changed);
 }
 
 #[test]

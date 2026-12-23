@@ -7,7 +7,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Dai, KeyWriter, Txn, cursor::DAY, customer_key, device::EvidenceRow, observation::IdHash,
+    Dai, KeyWriter, Txn,
+    cursor::DAY,
+    customer_key,
+    device::{EvidenceRow, device_prefix},
+    observation::IdHash,
 };
 
 pub(super) const RADIUS_TRANSITIONS: usize = 64;
@@ -91,6 +95,35 @@ impl Dai<'_> {
                 if super::super::deserialize::<RadiusAccountRow>(&value)?.account == account {
                     return Ok(true);
                 }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns whether, as `txn` sees them, `account` has a `dai device
+    /// accounts` interval on `device` that starts at, continues through or
+    /// ends at `time`. The scan is not tracked.
+    pub(super) fn has_device_account_at(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        (device, account): (Uuid, Uuid),
+        time: i64,
+    ) -> Result<bool> {
+        let from = device_prefix(customer, device);
+        let to = KeyWriter::default()
+            .u32(customer)
+            .uuid(device)
+            .i64(time.saturating_add(1))
+            .finish();
+        // The interval, if any, is most likely one of the latest.
+        for (_, value) in Self::scan_range(&self.device_accounts, txn, &from, &to)?
+            .into_iter()
+            .rev()
+        {
+            let row: RadiusAccountRow = super::super::deserialize(&value)?;
+            if row.account == account && time <= row.effective_end() {
+                return Ok(true);
             }
         }
         Ok(false)

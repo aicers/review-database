@@ -14,6 +14,7 @@ use super::{
             ACCOUNT_CAP_GRACE, AccountEvidenceSource, CanonicalName, LogonKey, LogonOutcome,
             LogonProtocol, body_canonical_name,
         },
+        change_feed::FeedChange,
         cursor::date_of,
         netbios::{LATE_LIMIT, PendingKind, PendingLogon},
         resolve::site_ip_subject,
@@ -127,21 +128,25 @@ impl Env<'_> {
     /// of its canonical name, which an accepted O4 or a successful O5
     /// creates first, under the per-server daily cap, if there is none, and
     /// records that logon row in its evidence row.
+    ///
+    /// Returns the change it is that the account an accepted O4 or a
+    /// successful O5 counted on had not used the client's device before, if
+    /// it had not.
     pub(super) fn apply_account(
         &self,
         addresses: &mut Addresses,
         site: &str,
         pending: &Pending<'_>,
         indexed: Option<Indexed>,
-    ) -> Result<()> {
+    ) -> Result<Option<FeedChange>> {
         let row = pending.row;
         let Some(unmapped) = body_canonical_name(&row.body) else {
-            return Ok(());
+            return Ok(None);
         };
         self.learn_netbios(addresses, site, pending, &unmapped)?;
         let canonical = self.mapped_name(unmapped)?;
         let Some(observation) = AccountObservation::of(&row.body, canonical) else {
-            return Ok(());
+            return Ok(None);
         };
         let (first, last) = (row.first_seen, row.last_seen);
         let (mut indexed, account) = match indexed {
@@ -154,7 +159,7 @@ impl Env<'_> {
                     None
                 } else {
                     let Some(account) = self.matching_account(&observation)? else {
-                        return Ok(());
+                        return Ok(None);
                     };
                     Some(account)
                 };
@@ -171,7 +176,7 @@ impl Env<'_> {
                 self.dai
                     .touch_account(self.txn, self.customer, key.account)?;
             }
-            return Ok(());
+            return Ok(None);
         }
         let canonical = &observation.canonical;
         let account = if let Some(account) = account {
@@ -186,7 +191,7 @@ impl Env<'_> {
             account
         } else {
             if observation.authenticated.is_none() || !self.take_creation(observation.server)? {
-                return Ok(());
+                return Ok(None);
             }
             if let Some((domain, _)) = canonical.domain_parts() {
                 // A replacement mapping the domain read its realms row.
@@ -207,19 +212,26 @@ impl Env<'_> {
         )?;
         indexed.row.logon = Some(key);
         Dai::put_row(self.txn, &self.dai.evidence, &indexed.key, &indexed.row)?;
-        if let Some(source) = observation.authenticated
-            && !canonical.is_machine()
-        {
-            self.dai.put_account_evidence(
-                self.txn,
-                self.customer,
-                (site, observation.client),
-                last,
-                account,
-                source,
-            )?;
+        let Some(source) = observation.authenticated else {
+            return Ok(None);
+        };
+        if canonical.is_machine() {
+            return Ok(None);
         }
-        Ok(())
+        self.dai.put_account_evidence(
+            self.txn,
+            self.customer,
+            (site, observation.client),
+            last,
+            account,
+            source,
+        )?;
+        // The device the logon's source subject names, if it names one.
+        let address = self.address(addresses, site, observation.client)?;
+        match covering_device(address, first, last) {
+            Some(device) => self.account_use(account, device, (first, last), pending.order.time),
+            None => Ok(None),
+        }
     }
 
     /// Returns `unmapped`, a canonical name computed without any operator
