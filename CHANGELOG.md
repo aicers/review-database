@@ -5,6 +5,23 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.99.0](https://github.com/aicers/review-database/compare/0.98.0...0.99.0) - 2026-12-23
+
+### Added
+
+- [**breaking**] tie endpoints to DAI devices by endpoint id and hardware, and take the VDI state when approving an endpoint ([#1384](https://github.com/aicers/review-database/pull/1384))
+- [**breaking**] let operators map networks to sites and use the map for endpoint ids in dai_resolve ([#1382](https://github.com/aicers/review-database/pull/1382))
+- [**breaking**] return criticality and matched checks in DAI resolve answers, device names in search and earlier owners of identifiers, and look up current device and account names by id ([#1383](https://github.com/aicers/review-database/pull/1383))
+- store the latest state tables each endpoint reports to DAI and count the endpoints with recent ones ([#1381](https://github.com/aicers/review-database/pull/1381))
+
+### Fixed
+
+- include subnets with only shared or account-only addresses in DAI subnet coverage ([#1389](https://github.com/aicers/review-database/pull/1389))
+
+### Other
+
+- *(deps)* move attrievent to 0.23.0 so only one review-protocol is built ([#1387](https://github.com/aicers/review-database/pull/1387))
+
 ## [0.98.0](https://github.com/aicers/review-database/compare/0.97.0...0.98.0) - 2026-12-23
 
 ### Upgrading
