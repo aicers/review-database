@@ -5,8 +5,8 @@
 use review_protocol::types::DaiAccountSource;
 
 use super::super::account::{
-    ACCOUNT_CAP, AccountEvidenceSource, AccountKind, AccountRow, KindSource, LogonKey,
-    LogonProtocol, LogonRow, MAX_FORMS, decode_account_evidence_key, decode_account_key,
+    ACCOUNT_CAP, AccountEvidenceSource, AccountKind, AccountRow, AccountScope, KindSource,
+    LogonKey, LogonProtocol, LogonRow, MAX_FORMS, decode_account_evidence_key, decode_account_key,
     decode_logon_key, logon_key,
 };
 use super::super::observation::server_counter_key;
@@ -221,6 +221,7 @@ fn accepted_o4_and_successful_o5_create_accounts() {
             first_seen: m(1),
             last_seen: m(2),
             revision: 0,
+            scope: AccountScope::Domain,
         }
     );
     let (bob, row) = &accounts["CORP\\BOB"];
@@ -1172,6 +1173,7 @@ fn account_key_prefix(account: Uuid) -> Vec<u8> {
     super::super::account::account_key(CUSTOMER, account)
 }
 
+mod host_account_tests;
 mod name_tests;
 mod netbios_tests;
 

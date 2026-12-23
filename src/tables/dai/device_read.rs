@@ -1340,11 +1340,7 @@ impl Dai<'_> {
                 earlier_owners.sort_by_key(|owner| Reverse(owner.left));
                 Ok(DaiDeviceIdentifier {
                     account: if id.kind == IdentifierKind::MachineAccount {
-                        Self::value_in(
-                            snapshot,
-                            &self.account_names,
-                            &super::account::name_key(customer, &id.value),
-                        )?
+                        self.account_named_seen_by(snapshot, customer, &id.value)?
                     } else {
                         None
                     },

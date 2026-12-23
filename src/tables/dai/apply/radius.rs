@@ -140,10 +140,6 @@ impl Env<'_> {
         if !self.take_creation(*server_ip)? {
             return Ok(None);
         }
-        if let Some((domain, _)) = name.domain_parts() {
-            self.dai
-                .touch_netbios_domain(self.txn, self.customer, &domain)?;
-        }
         self.dai
             .create_account(self.txn, self.customer, &name, *time, *time)
             .map(Some)

@@ -1488,7 +1488,7 @@ mod tests {
         "dai endpoints",
     ];
     /// The families of the merges of DAI devices without an operator, which
-    /// every backup of the `0.99.0` release and earlier lacks.
+    /// every backup of the `0.99.1` release and earlier lacks.
     const AUTO_MERGE_FAMILIES: [&str; 3] = ["dai host macs", "dai merge blocks", "dai merge queue"];
 
     fn with_endpoint_families(missing: &str) -> String {

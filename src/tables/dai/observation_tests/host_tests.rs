@@ -277,7 +277,7 @@ impl Fixture {
 
     fn apply_host(&self, max_count: usize) -> bool {
         self.store
-            .apply_dai_host_observations(CUSTOMER, max_count)
+            .apply_dai_host_observations(CUSTOMER, max_count, NOON)
             .unwrap()
     }
 
@@ -770,7 +770,11 @@ fn applying_changes_only_the_state() {
 fn a_number_of_0_is_an_error() {
     let f = host_setup();
     f.store_host(&one(Kind::DcLog, NOON, 1, E1, "a"), at(1));
-    assert!(f.store.apply_dai_host_observations(CUSTOMER, 0).is_err());
+    assert!(
+        f.store
+            .apply_dai_host_observations(CUSTOMER, 0, NOON)
+            .is_err()
+    );
     assert_eq!(f.names_in(State::Unapplied), ["a"]);
     assert!(!f.apply_host(usize::MAX));
     assert_eq!(f.names_in(State::Applied), ["a"]);
@@ -788,7 +792,11 @@ fn each_customer_has_its_own_backlog() {
     assert_eq!(f.names_in(State::Unapplied), ["theirs"]);
     // The applied observations of one customer hide no other's backlog.
     assert_eq!(f.backlog(), [(OTHER, NOON)]);
-    assert!(!f.store.apply_dai_host_observations(OTHER, 10).unwrap());
+    assert!(
+        !f.store
+            .apply_dai_host_observations(OTHER, 10, NOON)
+            .unwrap()
+    );
     assert_eq!(f.backlog(), []);
 }
 
@@ -832,7 +840,7 @@ fn of_two_applications_the_later_applies_what_follows() {
     }
     set_before_commit_hook(Box::new(|db| {
         let dai = Dai::open(db).unwrap();
-        assert!(dai.apply_host_observations(CUSTOMER, 1).unwrap());
+        assert!(dai.apply_host_observations(CUSTOMER, 1, NOON).unwrap());
     }));
     assert!(f.apply_host(1));
     assert_eq!(f.names_in(State::Applied), ["a", "b"]);
@@ -859,7 +867,9 @@ fn parts_stored_while_others_are_applied_are_all_applied_once() {
             let store = &f.store;
             scope.spawn(move || {
                 for _ in 0..SENDS {
-                    store.apply_dai_host_observations(CUSTOMER, 3).unwrap();
+                    store
+                        .apply_dai_host_observations(CUSTOMER, 3, NOON)
+                        .unwrap();
                 }
             });
         }
@@ -1464,7 +1474,7 @@ fn an_observation_that_changes_its_state_during_retention_is_deleted() {
     f.store_host(&one(Kind::DcLog, NOON, 1, E1, "a"), at(1));
     set_host_scanned_hook(Box::new(|db| {
         let dai = Dai::open(db).unwrap();
-        dai.apply_host_observations(CUSTOMER, 1).unwrap();
+        dai.apply_host_observations(CUSTOMER, 1, NOON).unwrap();
     }));
     f.store.apply_dai_retention(at(2) + 7 * DAY).unwrap();
     assert_eq!(f.host_rows(), Vec::new());
@@ -1618,7 +1628,7 @@ fn a_deletion_leaves_nothing_of_what_arrives_during_it() {
     set_host_scanned_hook(Box::new(move |db| {
         arrive(db, "after");
         let dai = Dai::open(db).unwrap();
-        dai.apply_host_observations(CUSTOMER, 1).unwrap();
+        dai.apply_host_observations(CUSTOMER, 1, NOON).unwrap();
     }));
     f.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
     assert!(host_rows_of(&f, CUSTOMER).iter().all(Vec::is_empty));

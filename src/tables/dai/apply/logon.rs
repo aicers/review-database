@@ -11,8 +11,8 @@ use super::{
     super::{
         Dai,
         account::{
-            ACCOUNT_CAP_GRACE, AccountEvidenceSource, CanonicalName, LogonKey, LogonOutcome,
-            LogonProtocol, body_canonical_name,
+            AccountEvidenceSource, CanonicalName, LogonKey, LogonOutcome, LogonProtocol,
+            body_canonical_name, caps_account_creation,
         },
         change_feed::FeedChange,
         cursor::date_of,
@@ -193,11 +193,6 @@ impl Env<'_> {
             if observation.authenticated.is_none() || !self.take_creation(observation.server)? {
                 return Ok(None);
             }
-            if let Some((domain, _)) = canonical.domain_parts() {
-                // A replacement mapping the domain read its realms row.
-                self.dai
-                    .touch_netbios_domain(self.txn, self.customer, &domain)?;
-            }
             self.dai
                 .create_account(self.txn, self.customer, canonical, first, last)?
         };
@@ -234,19 +229,9 @@ impl Env<'_> {
         }
     }
 
-    /// Returns `unmapped`, a canonical name computed without any operator
-    /// mapping, as the accounts know it: `NAME@R` for a `DOMAIN\NAME` whose
-    /// DOMAIN the customer's `NetBIOS` realm table maps to R, else as it is.
+    /// Returns `unmapped` as the accounts know it; see [`Dai::mapped_name`].
     pub(super) fn mapped_name(&self, unmapped: CanonicalName) -> Result<CanonicalName> {
-        let Some((domain, _)) = unmapped.domain_parts() else {
-            return Ok(unmapped);
-        };
-        Ok(
-            match self.dai.netbios_mapping(self.txn, self.customer, &domain)? {
-                Some(realm) => unmapped.in_realm(&realm),
-                None => unmapped,
-            },
-        )
+        self.dai.mapped_name(self.txn, self.customer, unmapped)
     }
 
     /// Records the logon of a successful O5 whose canonical name `unmapped`,
@@ -306,36 +291,24 @@ impl Env<'_> {
     }
 
     /// Returns the account `observation` counts on when first applied: the
-    /// account of exactly its canonical name, else, for an O6 whose
-    /// canonical name is a bare `NAME`, the one account the bare-name index
-    /// lists for that NAME if it lists exactly one.
+    /// account of exactly its canonical name, or the one
+    /// [`Dai::account_of_string`] gives for an O6.
     fn matching_account(&self, observation: &AccountObservation) -> Result<Option<Uuid>> {
         let canonical = &observation.canonical;
-        if let Some(account) = self
-            .dai
-            .account_named(self.txn, self.customer, &canonical.name)?
-        {
-            return Ok(Some(account));
+        if observation.by_bare_name {
+            self.dai
+                .account_of_string(self.txn, self.customer, canonical)
+        } else {
+            self.dai
+                .account_named(self.txn, self.customer, &canonical.name)
         }
-        if observation.by_bare_name && canonical.is_bare() {
-            let ids = self
-                .dai
-                .accounts_with_bare_name(self.txn, self.customer, &canonical.bare)?;
-            if let [only] = ids.as_slice() {
-                return Ok(Some(*only));
-            }
-        }
-        Ok(None)
     }
 
     /// Takes one account creation of the responding server `server` under
     /// the per-server daily cap, which does not apply, and counts nothing,
     /// from the customer's first enable time until 7 days after it.
     pub(super) fn take_creation(&self, server: IpAddr) -> Result<bool> {
-        if let Some(enabled) = self.settings.first_enabled_time
-            && self.now >= enabled
-            && self.now < enabled.saturating_add(ACCOUNT_CAP_GRACE)
-        {
+        if !caps_account_creation(&self.settings, self.now) {
             return Ok(true);
         }
         self.dai

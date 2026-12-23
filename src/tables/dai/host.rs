@@ -33,7 +33,8 @@
 //! settings for update, as does a store of observations, so a settings save
 //! or a customer's deletion racing it conflicts.
 //!
-//! The state tables endpoints report of themselves are in `host_state`.
+//! The state tables endpoints report of themselves are in `host_state`, and the
+//! accounts the applied logons name in `host_account`.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -56,8 +57,12 @@ use super::{
     cursor::DAY,
     customer_key,
     hash::host_body_hash,
+    host_account::HostAccounts,
     kind_from_number, kind_number,
-    observation::{DaiBatchError, IdHash, MAX_STRING_LEN, check_part, check_slot_start},
+    observation::{
+        CounterSubject, DaiBatchError, DaiCounterKind, IdHash, MAX_STRING_LEN, check_part,
+        check_slot_start, decode_counter_key,
+    },
     retention::HistoryStarts,
 };
 use crate::EXCLUSIVE;
@@ -125,6 +130,17 @@ pub struct DaiHostEndpointCount {
     pub endpoints: usize,
 }
 
+/// A count of a date and an endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DaiEndpointDailyCount {
+    /// The date, days since the UNIX epoch in UTC.
+    pub date: i32,
+    /// The endpoint.
+    pub endpoint: Uuid,
+    /// The count.
+    pub count: u64,
+}
+
 /// The collection status of a customer's host evidence.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiHostCollectionStatus {
@@ -149,6 +165,9 @@ pub struct DaiHostCollectionStatus {
     /// in the 24 hours before "now" and says that the audit policy is off, so
     /// that they log no logon.
     pub windows_audit_policy_off: usize,
+    /// The account creations refused by the daily cap of 200 new accounts per
+    /// endpoint, per date and endpoint, in date and then endpoint id order.
+    pub account_cap_exceeded: Vec<DaiEndpointDailyCount>,
     /// The number of pairs of devices waiting to be merged by
     /// [`Store::merge_dai_queued_devices`](crate::Store::merge_dai_queued_devices).
     pub queued_merges: usize,
@@ -599,9 +618,21 @@ impl Dai<'_> {
     /// without incrementing it, and the settings for update, so that a
     /// settings save or a customer's deletion racing `txn` conflicts with it.
     pub(super) fn host_settings(&self, txn: &Txn<'_>, customer: u32) -> Result<DaiSettings> {
+        Ok(self
+            .stored_host_settings(txn, customer)?
+            .unwrap_or_default())
+    }
+
+    /// Returns what [`host_settings`](Self::host_settings) does, or `None` if
+    /// the customer has no stored settings, as once it is deleted.
+    pub(super) fn stored_host_settings(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+    ) -> Result<Option<DaiSettings>> {
         txn.get_for_update_cf(self.guard.cf, customer_key(customer), EXCLUSIVE)
             .context("cannot read the DAI site policy guard")?;
-        Ok(self.stored_settings(txn, customer)?.unwrap_or_default())
+        self.stored_settings(txn, customer)
     }
 
     // ---- States ----
@@ -706,10 +737,16 @@ impl Dai<'_> {
 
     // ---- Applying ----
 
-    /// Applies up to `max_count` of the customer's unapplied observations, as
+    /// Applies up to `max_count` of the customer's unapplied observations at
+    /// `now`, as
     /// [`Store::apply_dai_host_observations`](crate::Store::apply_dai_host_observations)
     /// describes, and returns whether any are left.
-    pub(crate) fn apply_host_observations(&self, customer: u32, max_count: usize) -> Result<bool> {
+    pub(crate) fn apply_host_observations(
+        &self,
+        customer: u32,
+        max_count: usize,
+        now: i64,
+    ) -> Result<bool> {
         if max_count == 0 {
             bail!("the number of DAI host observations to apply must be at least 1");
         }
@@ -732,7 +769,12 @@ impl Dai<'_> {
                 .context("cannot read DAI host observations")?
                 .is_some();
             drop(rows);
+            if keys.is_empty() {
+                return Ok((left, false));
+            }
 
+            // Before anything is applied: it reads the customer's guard.
+            let mut accounts = HostAccounts::new(self, txn, customer, now)?;
             let mut applied = false;
             for key in keys {
                 // The scan is not tracked, and this read is: of two
@@ -742,6 +784,9 @@ impl Dai<'_> {
                     continue;
                 };
                 let (id, state) = ObservationId::decode(&key)?;
+                if let Some(accounts) = &mut accounts {
+                    accounts.apply(id.endpoint, &row)?;
+                }
                 self.move_host_observation(txn, &id, (state, State::Applied), &row)?;
                 applied = true;
             }
@@ -966,6 +1011,7 @@ impl Dai<'_> {
                 customer,
                 now.saturating_sub(ENDPOINT_COUNT_AGE)..=now,
             )?,
+            account_cap_exceeded: self.refused_host_accounts(&snapshot, customer)?,
             queued_merges: self.count_queued_pairs(&snapshot, customer)?,
             endpoints_without_interfaces: self.count_without_interfaces(
                 &snapshot,
@@ -973,6 +1019,31 @@ impl Dai<'_> {
                 now.saturating_sub(ENDPOINT_COUNT_AGE)..=now,
             )?,
         })
+    }
+
+    /// Returns the customer's account creations refused by the daily cap of an
+    /// endpoint, in date and then endpoint order.
+    fn refused_host_accounts(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+    ) -> Result<Vec<DaiEndpointDailyCount>> {
+        let prefix = KeyWriter::default()
+            .u32(customer)
+            .byte(DaiCounterKind::HostAccountCapExceeded.number())
+            .finish();
+        let mut counts = Vec::new();
+        for (key, value) in Self::scan(&self.counters, reader, &prefix)? {
+            if let (_, _, date, CounterSubject::Endpoint(endpoint)) = decode_counter_key(&key)? {
+                counts.push(DaiEndpointDailyCount {
+                    date,
+                    endpoint,
+                    count: super::super::deserialize(&value)?,
+                });
+            }
+        }
+        counts.sort_unstable_by_key(|count| (count.date, count.endpoint));
+        Ok(counts)
     }
 
     /// Adds to `endpoints` each endpoint of the customer with an applied

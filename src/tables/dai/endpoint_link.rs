@@ -256,8 +256,7 @@ impl Dai<'_> {
             .max_by_key(|head| head.taken_at)
             .map(|head| head.host_name.clone())
             .filter(|name| !name.is_empty());
-        let rows =
-            |table| self.host_table_rows_in(txn, customer, DaiHostTableId { endpoint, table });
+        let rows = |table| self.host_table_rows(txn, customer, DaiHostTableId { endpoint, table });
         let interfaces = match interface {
             Some(head) => {
                 let DaiHostRows::Interface(rows) = rows(DaiHostTable::Interface)? else {
@@ -317,7 +316,7 @@ impl Dai<'_> {
         if !usable {
             return Ok(BTreeMap::new());
         }
-        match self.host_table_rows_in(txn, customer, id)? {
+        match self.host_table_rows(txn, customer, id)? {
             DaiHostRows::Interface(rows) => Ok(table_macs(&rows)),
             _ => bail!("the interface table of an endpoint has rows of another one"),
         }

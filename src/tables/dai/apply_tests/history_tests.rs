@@ -3,9 +3,9 @@
 //! to each other stay consistent under any period.
 
 use super::super::account::{
-    AccountEvidenceSource, AccountKind, AccountRow, KindSource, LogonKey, LogonProtocol, LogonRow,
-    account_evidence_key, account_key, decode_account_evidence_key, decode_account_key,
-    decode_logon_key, logon_key,
+    AccountEvidenceSource, AccountKind, AccountRow, AccountScope, KindSource, LogonKey,
+    LogonProtocol, LogonRow, account_evidence_key, account_key, decode_account_evidence_key,
+    decode_account_key, decode_logon_key, logon_key,
 };
 use super::super::account_device::{
     AccountDeviceRow, account_device_key, decode_account_device_key,
@@ -365,6 +365,7 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
                 first_seen: time,
                 last_seen: time,
                 revision: 0,
+                scope: AccountScope::Domain,
             })
             .unwrap(),
         ),

@@ -19,6 +19,7 @@ use review_protocol::types::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
 use super::{
     Dai, FIVE_MINUTES, KeyReader, KeyWriter, SensorState, Txn,
@@ -130,6 +131,22 @@ pub(crate) enum DaiCounterKind {
     AccountsCreated,
     /// Devices O20 did not create because of the creation cap.
     ArpDeviceCapExceeded,
+    /// Account creations refused by the per-endpoint daily cap, per endpoint.
+    HostAccountCapExceeded,
+    /// Accounts created under the per-endpoint daily cap, per endpoint; kept
+    /// only for the day it counts.
+    HostAccountsCreated,
+}
+
+/// What the key of a counter holds after its date.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CounterSubject {
+    /// Nothing: the counter is of the whole customer.
+    Customer,
+    /// The responding server.
+    Server(IpAddr),
+    /// The endpoint.
+    Endpoint(Uuid),
 }
 
 impl DaiCounterKind {
@@ -143,13 +160,28 @@ impl DaiCounterKind {
             Self::AccountCapExceeded => 5,
             Self::AccountsCreated => 6,
             Self::ArpDeviceCapExceeded => 7,
+            Self::HostAccountCapExceeded => 8,
+            Self::HostAccountsCreated => 9,
         }
     }
 
     /// Returns whether the keys of the counter kind of `number` hold a
     /// server IP after the date.
-    pub(super) fn is_per_server(number: u8) -> bool {
+    fn is_per_server(number: u8) -> bool {
         number == Self::AccountCapExceeded.number() || number == Self::AccountsCreated.number()
+    }
+
+    /// Returns whether the keys of the counter kind of `number` hold an
+    /// endpoint id after the date.
+    fn is_per_endpoint(number: u8) -> bool {
+        number == Self::HostAccountCapExceeded.number()
+            || number == Self::HostAccountsCreated.number()
+    }
+
+    /// Returns whether the counter kind of `number` is a tally of created
+    /// accounts, which is read only on the day it counts.
+    pub(super) fn is_creation_tally(number: u8) -> bool {
+        number == Self::AccountsCreated.number() || number == Self::HostAccountsCreated.number()
     }
 }
 
@@ -289,26 +321,37 @@ pub(super) fn server_counter_key(
         .finish()
 }
 
-/// Decodes the key of a `dai counters` row.
-pub(super) fn decode_counter_key(key: &[u8]) -> Result<(u32, u8, i32)> {
-    let (customer_id, counter, date, _) = decode_server_counter_key(key)?;
-    Ok((customer_id, counter, date))
+/// Returns the key of a `dai counters` row of a per-endpoint counter kind.
+pub(super) fn endpoint_counter_key(
+    customer_id: u32,
+    counter: DaiCounterKind,
+    date: i32,
+    endpoint: Uuid,
+) -> Vec<u8> {
+    KeyWriter::default()
+        .u32(customer_id)
+        .byte(counter.number())
+        .date(date)
+        .uuid(endpoint)
+        .finish()
 }
 
-/// Decodes the key of a `dai counters` row, with its server IP if its
-/// counter kind is a per-server one.
-pub(super) fn decode_server_counter_key(key: &[u8]) -> Result<(u32, u8, i32, Option<IpAddr>)> {
+/// Decodes the key of a `dai counters` row into its customer, counter kind
+/// number, date and what else the counter is of.
+pub(super) fn decode_counter_key(key: &[u8]) -> Result<(u32, u8, i32, CounterSubject)> {
     let mut reader = KeyReader::new(key);
     let customer_id = reader.u32()?;
     let counter = reader.byte()?;
     let date = reader.date()?;
-    let server = if DaiCounterKind::is_per_server(counter) {
-        Some(reader.ip()?)
+    let subject = if DaiCounterKind::is_per_server(counter) {
+        CounterSubject::Server(reader.ip()?)
+    } else if DaiCounterKind::is_per_endpoint(counter) {
+        CounterSubject::Endpoint(reader.uuid()?)
     } else {
-        None
+        CounterSubject::Customer
     };
     reader.finish()?;
-    Ok((customer_id, counter, date, server))
+    Ok((customer_id, counter, date, subject))
 }
 
 fn observation_key(

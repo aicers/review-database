@@ -493,8 +493,8 @@ pub(crate) struct EndpointRow {
 const FIELDS_SINCE_0_99: usize = 3;
 
 impl EndpointRow {
-    /// Decodes a stored value, also one without some of the last fields, as
-    /// release 0.99.0 wrote it at every approval of an endpoint.
+    /// Decodes a stored value, also one without some of the last fields: release
+    /// 0.99.0 wrote none of [`FIELDS_SINCE_0_99`], and 0.99.1 the first only.
     ///
     /// Every read of a row goes through this. The forms cannot be taken for
     /// each other: an older one ends where a newer one has its next field, and
@@ -1625,10 +1625,33 @@ impl Dai<'_> {
     /// [`Store::dai_endpoint_device`](crate::Store::dai_endpoint_device)
     /// describes.
     pub(crate) fn endpoint_device(&self, customer: u32, endpoint: Uuid) -> Result<Option<Uuid>> {
-        let snapshot = self.db.snapshot();
+        self.endpoint_device_in(&self.db.snapshot(), customer, endpoint)
+    }
+
+    /// Returns the current device of `endpoint` as `reader` sees it, or `None`
+    /// if it has none.
+    pub(super) fn endpoint_device_in(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+        endpoint: Uuid,
+    ) -> Result<Option<Uuid>> {
         let key = identifier_key(customer, &Identifier::endpoint(endpoint));
-        let held: Option<IdentifierRow> = Self::value_in(&snapshot, &self.identifiers, &key)?;
+        let held: Option<IdentifierRow> = Self::value_in(reader, &self.identifiers, &key)?;
         Ok(held.and_then(|row| row.device))
+    }
+
+    /// Returns until when the key of `endpoint` counts as duplicated, itself
+    /// excluded, as `reader` sees it, or `None` if it never did.
+    pub(super) fn key_duplicated_until(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+        endpoint: Uuid,
+    ) -> Result<Option<i64>> {
+        Ok(self
+            .endpoint_seen_by(reader, customer, endpoint)?
+            .and_then(|row| row.key_duplicated_until))
     }
 
     /// Returns the number of the customer's Windows endpoints whose latest

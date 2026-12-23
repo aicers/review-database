@@ -1055,7 +1055,7 @@ fn an_endpoint_row_of_an_earlier_form_is_read() {
     let mut w = world();
     let key = endpoint_key(CUSTOMER, id(1));
     let full = w.rows_of(DAI_ENDPOINTS, CUSTOMER)[0].1.to_vec();
-    // Release 0.99.0 wrote three fields less, and a build after it two.
+    // Release 0.99.0 wrote three fields less, and 0.99.1 two.
     for missing in 1..=3 {
         let short = &full[..full.len() - missing];
         let db = w.db();

@@ -11,7 +11,7 @@ use super::{
     Dai, DaiSiteActiveQuery, Snapshot,
     cursor::pair_key,
     customer_key,
-    observation::{DaiCounterKind, decode_server_counter_key},
+    observation::{CounterSubject, DaiCounterKind, decode_counter_key},
     view::gap_kinds,
 };
 
@@ -256,10 +256,10 @@ impl Dai<'_> {
         status: &mut DaiCollectionStatus,
     ) -> Result<()> {
         for (key, value) in Self::scan(&self.counters, snapshot, &customer_key(customer))? {
-            let (_, counter, date, server) = decode_server_counter_key(&key)?;
+            let (_, counter, date, subject) = decode_counter_key(&key)?;
             let count: u64 = super::super::deserialize(&value)?;
             if counter == DaiCounterKind::AccountCapExceeded.number() {
-                if let Some(server_ip) = server {
+                if let CounterSubject::Server(server_ip) = subject {
                     status.account_cap_exceeded.push(DaiServerDailyCount {
                         date,
                         server_ip,
