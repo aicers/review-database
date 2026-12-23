@@ -271,6 +271,30 @@ fn a_learning_baseline_that_stopped_after_ending_matches_is_one_again() {
     assert_eq!(f.reported(), []);
 }
 
+#[test]
+fn a_learning_baseline_that_stopped_between_two_checks_is_one_of_both_again() {
+    let f = evaluated();
+    enable(&f.store, NOW);
+    let device = f.add_critical([1])[0];
+    let end = NOW + LEARNING;
+    // `eol_os` is evaluated and nothing is written for the others yet.
+    fail_at(CheckPoint::StateWritten);
+    f.store.evaluate_dai_checks(CUSTOMER, end - 1).unwrap_err();
+    assert_eq!(f.rows(MATCHES), []);
+    let evaluated_at = |check| f.check_state(check).unwrap().evaluation.evaluated_at;
+    assert_eq!(
+        (evaluated_at(Check::EolOs), evaluated_at(CRITICAL)),
+        (end - 1, NOW - 1)
+    );
+    f.evaluate_checks(end);
+    assert_eq!(f.times(CRITICAL), [(device, end)]);
+    assert_eq!(f.reported(), []);
+    // The finished evaluation ends it.
+    let new = f.add_critical([2])[0];
+    f.evaluate_checks(end + 1);
+    assert_eq!(f.reported(), [(CRITICAL, new)]);
+}
+
 // ---- Races ----
 
 #[test]

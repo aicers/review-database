@@ -23,11 +23,12 @@
 //! evaluation is a *baseline* of the check. The state is written last, so a
 //! baseline that stopped halfway is a baseline again next time.
 //!
-//! A baseline in the learning period has a state that would not make the
-//! next evaluation one. It therefore clears the baseline number of that
-//! state in its first transaction, whether that adds matches or only ends
-//! some, or a stop halfway would have the next evaluation report what the
-//! baseline was to keep silent.
+//! In the learning period the stored states would not make the next
+//! evaluation a baseline. An evaluation in it therefore begins by clearing
+//! the baseline numbers of all of them in one transaction, and each check
+//! gets its number back with its new state. Otherwise a stop halfway, within
+//! a check or between two, would have an evaluation after the period report
+//! what the baseline was to keep silent.
 //!
 //! # Concurrency
 //!
@@ -351,8 +352,8 @@ pub struct DaiCheckStatus {
     /// Whether the check has what it judges by now.
     pub has_source: bool,
     /// The last finished evaluation; `None` for a check that is off, and
-    /// until the first one finishes after the check was turned on or its
-    /// source came back.
+    /// after an evaluation found it off or without a source, until the next
+    /// one that judges it finishes.
     pub last_evaluation: Option<DaiCheckEvaluation>,
 }
 
@@ -419,8 +420,8 @@ pub(super) struct MatchRow {
 /// The stored value of a `dai check state` row.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct StateRow {
-    /// The baseline number the evaluation used; `None` once a later baseline
-    /// began to write matches.
+    /// The baseline number the evaluation used; `None` once a later
+    /// evaluation began in a learning period.
     pub(super) baseline: Option<u64>,
     pub(super) evaluation: DaiCheckEvaluation,
 }
@@ -680,6 +681,12 @@ impl Dai<'_> {
             .map(|(device, row)| Subject::new(device, row))
             .collect();
         let judge = Judge::new(self, &snapshot, &run);
+        if run.learning {
+            let step = self.clear_baselines(&run)?;
+            if step != Step::Continue {
+                return Ok(step);
+            }
+        }
         for check in DaiDeviceCheck::ALL {
             let judged = run.settings.checks.is_enabled(check)
                 && self.check_has_source(check, run.matcher.tables(), &snapshot, customer, now)?;
@@ -717,6 +724,32 @@ impl Dai<'_> {
                 Step::Restart
             },
         )
+    }
+
+    /// Clears, in one transaction, the baseline number of every state of the
+    /// customer, so that each check is a baseline until an evaluation of it
+    /// has finished.
+    fn clear_baselines(&self, run: &Run) -> Result<Step> {
+        self.write_if(|txn| {
+            let step = self.step_of(txn, run)?;
+            if step != Step::Continue {
+                return Ok((step, false));
+            }
+            let mut changed = false;
+            for check in DaiDeviceCheck::ALL {
+                let key = check_key(run.customer, check);
+                let state: Option<StateRow> = Self::get_row(txn, &self.check_state, &key)?;
+                if let Some(state) = state.filter(|state| state.baseline.is_some()) {
+                    let state = StateRow {
+                        baseline: None,
+                        ..state
+                    };
+                    Self::put_row(txn, &self.check_state, &key, &state)?;
+                    changed = true;
+                }
+            }
+            Ok((step, changed))
+        })
     }
 
     /// Evaluates `check`, which is on and has a source: judges `subjects`
@@ -824,8 +857,8 @@ impl Dai<'_> {
             if step != Step::Continue {
                 return Ok(((step, Vec::new()), false));
             }
-            let state_key = check_key(customer, check);
-            let state: Option<StateRow> = Self::get_row(txn, &self.check_state, &state_key)?;
+            let state: Option<StateRow> =
+                Self::get_row(txn, &self.check_state, &check_key(customer, check))?;
             let baseline = baseline || run.is_baseline(check, state.as_ref());
             let judge = Judge::new(self, txn, run);
             let mut outcomes = Vec::new();
@@ -869,12 +902,6 @@ impl Dai<'_> {
             }
             if !baseline {
                 self.append_changes(txn, customer, run.now, run.now, added)?;
-            } else if let Some(state) = state.filter(|state| state.baseline.is_some()) {
-                let state = StateRow {
-                    baseline: None,
-                    ..state
-                };
-                Self::put_row(txn, &self.check_state, &state_key, &state)?;
             }
             #[cfg(test)]
             run_check_hook(CheckPoint::Committing, self.db)?;
