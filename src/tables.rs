@@ -113,11 +113,12 @@ pub use self::dai::{
     DaiFieldChange, DaiFingerprintExport, DaiFingerprintExportRow, DaiFingerprintKind,
     DaiFingerprintLabel, DaiFingerprintLabelError, DaiFingerprintLabelFields,
     DaiFingerprintPageKey, DaiGapCause, DaiGradeFloor, DaiHostBacklog, DaiHostCollectionStatus,
-    DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause, DaiIdentifier,
-    DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome, DaiImportRow, DaiImportRowError,
-    DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter, DaiIpDeviceRow, DaiKindReceipt, DaiLogon,
-    DaiLogonKey, DaiMergeValue, DaiMobileInServerRangeSettings, DaiNameSource, DaiNetbiosLearned,
-    DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworks, DaiNotJudgedReason, DaiObservationKindSetting,
+    DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause, DaiHostSnapshotOutcome,
+    DaiHostState, DaiIdentifier, DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome,
+    DaiImportRow, DaiImportRowError, DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter,
+    DaiIpDeviceRow, DaiKindReceipt, DaiLogon, DaiLogonKey, DaiMergeValue,
+    DaiMobileInServerRangeSettings, DaiNameSource, DaiNetbiosLearned, DaiNetbiosRealm,
+    DaiNetbiosRealms, DaiNetworks, DaiNotJudgedReason, DaiObservationKindSetting,
     DaiObservedAttribute, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiPastIp,
     DaiPendingHead, DaiRangeCandidate, DaiRangeError, DaiRecomputeState, DaiRelaySite,
     DaiRelaySites, DaiResolveAnswer, DaiResolveError, DaiResolveItem, DaiResolveItemError,
@@ -428,6 +429,14 @@ pub(super) const DAI_HOST_STATUS: &str = "dai host status";
 /// The time ranges whose host records may be missing, keyed by customer and
 /// start.
 pub(super) const DAI_HOST_GAPS: &str = "dai host gaps";
+/// The latest state of each table the endpoints report of themselves, keyed by
+/// customer, section (all but the rows, or the rows), endpoint and table.
+pub(super) const DAI_HOST_STATE: &str = "dai host state";
+/// The snapshots of host state tables of which parts are missing, keyed by
+/// customer, endpoint, table and the time the snapshot was taken.
+pub(super) const DAI_HOST_SNAPSHOTS: &str = "dai host snapshots";
+/// The held parts of those snapshots, keyed as they are and by part number.
+pub(super) const DAI_HOST_SNAPSHOT_PARTS: &str = "dai host snapshot parts";
 
 /// The arrival-order index of the detection events: one empty row per
 /// stored record, keyed by its arrival time and its key; see
@@ -574,7 +583,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 174] = [
+pub(crate) const MAP_NAMES: [&str; 177] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -749,6 +758,9 @@ pub(crate) const MAP_NAMES: [&str; 174] = [
     DAI_HOST_OBSERVATIONS,
     DAI_HOST_STATUS,
     DAI_HOST_GAPS,
+    DAI_HOST_STATE,
+    DAI_HOST_SNAPSHOTS,
+    DAI_HOST_SNAPSHOT_PARTS,
 ];
 
 // Keys for the meta map.

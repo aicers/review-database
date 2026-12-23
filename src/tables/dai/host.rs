@@ -32,6 +32,8 @@
 //! records may be missing. A write of either reads the customer's guard and
 //! settings for update, as does a store of observations, so a settings save
 //! or a customer's deletion racing it conflicts.
+//!
+//! The state tables endpoints report of themselves are in `host_state`.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -73,8 +75,8 @@ const BATCH_KINDS: [DaiObservationKind; 3] = [
 /// The time after its receipt an observation is kept, in any state: 7 days.
 const OBSERVATION_AGE: i64 = 7 * DAY;
 /// The time before "now" in which an endpoint whose observations were
-/// received is counted: 24 hours.
-const ENDPOINT_COUNT_AGE: i64 = DAY;
+/// received, or whose host state was confirmed, is counted: 24 hours.
+pub(super) const ENDPOINT_COUNT_AGE: i64 = DAY;
 
 // ---- Public types ----
 
@@ -110,13 +112,15 @@ pub struct DaiHostExtractor {
     pub received_at: Option<i64>,
 }
 
-/// The number of endpoints that sent observations of a host kind.
+/// The number of endpoints with recent evidence of a host kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DaiHostEndpointCount {
     /// The host kind.
     pub kind: DaiObservationKind,
     /// The number of distinct endpoints whose observations of the kind were
-    /// received in the 24 hours before "now".
+    /// received in the 24 hours before "now" or, for `HostState`, that have a
+    /// stored table whose [`confirmed_at`](crate::DaiHostState::confirmed_at)
+    /// is within them or later.
     pub endpoints: usize,
 }
 
@@ -129,8 +133,8 @@ pub struct DaiHostCollectionStatus {
     /// The earliest slot start among the unapplied observations, in
     /// nanoseconds since the UNIX epoch; `None` if there is none.
     pub earliest_unapplied: Option<i64>,
-    /// The number of endpoints of each of `DcLog` (O13), `WindowsLogon` (O14)
-    /// and `LinuxLogon` (O15), in this order.
+    /// The number of endpoints of each of `DcLog` (O13), `WindowsLogon`
+    /// (O14), `LinuxLogon` (O15) and `HostState` (O16), in this order.
     pub endpoints: Vec<DaiHostEndpointCount>,
 }
 
@@ -336,7 +340,7 @@ fn after_prefix(mut prefix: Vec<u8>) -> Option<Vec<u8>> {
 
 /// Returns read options that keep an iterator within the keys starting with
 /// `prefix`.
-fn within(prefix: &[u8]) -> ReadOptions {
+pub(super) fn within(prefix: &[u8]) -> ReadOptions {
     let mut opts = ReadOptions::default();
     opts.set_iterate_range(PrefixRange(prefix));
     opts
@@ -508,8 +512,6 @@ impl Dai<'_> {
     ) -> Result<(Refused, bool)> {
         let settings = self.host_settings(txn, customer)?;
         let enabled = settings.device_account_identification && settings.is_kind_enabled(kind);
-        let endpoints = Table::<SentaEndpoint>::open_senta_endpoint(self.db)
-            .context("senta endpoint table must be present")?;
         let mut own_endpoints: HashMap<Uuid, bool> = HashMap::new();
         let mut refused = Refused::new();
         let mut written = false;
@@ -522,11 +524,7 @@ impl Dai<'_> {
             let own = if let Some(own) = own_endpoints.get(&id.endpoint) {
                 *own
             } else {
-                // Not read for update: an endpoint's row is rewritten
-                // whenever it connects.
-                let own = endpoints
-                    .row_in_transaction(txn, &trust::keys::endpoint(id.endpoint))?
-                    .is_some_and(|endpoint| endpoint.customer_id == customer);
+                let own = self.is_endpoint_of(txn, customer, id.endpoint)?;
                 own_endpoints.insert(id.endpoint, own);
                 own
             };
@@ -564,10 +562,27 @@ impl Dai<'_> {
     /// Returns the customer's settings within `txn`, reading its guard,
     /// without incrementing it, and the settings for update, so that a
     /// settings save or a customer's deletion racing `txn` conflicts with it.
-    fn host_settings(&self, txn: &Txn<'_>, customer: u32) -> Result<DaiSettings> {
+    pub(super) fn host_settings(&self, txn: &Txn<'_>, customer: u32) -> Result<DaiSettings> {
         txn.get_for_update_cf(self.guard.cf, customer_key(customer), EXCLUSIVE)
             .context("cannot read the DAI site policy guard")?;
         Ok(self.stored_settings(txn, customer)?.unwrap_or_default())
+    }
+
+    /// Returns whether `endpoint` is a known endpoint of `customer` as `txn`
+    /// sees it.
+    ///
+    /// Its row is not read for update: it is rewritten whenever the endpoint
+    /// connects.
+    pub(super) fn is_endpoint_of(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        endpoint: Uuid,
+    ) -> Result<bool> {
+        Ok(Table::<SentaEndpoint>::open_senta_endpoint(self.db)
+            .context("senta endpoint table must be present")?
+            .row_in_transaction(txn, &trust::keys::endpoint(endpoint))?
+            .is_some_and(|row| row.customer_id == customer))
     }
 
     // ---- States ----
@@ -898,7 +913,7 @@ impl Dai<'_> {
             }
         }
 
-        let mut counts = Vec::with_capacity(BATCH_KINDS.len());
+        let mut counts = Vec::with_capacity(HOST_KINDS.len());
         for kind in BATCH_KINDS {
             let mut endpoints = endpoints.remove(&kind_number(kind)).unwrap_or_default();
             self.add_applied_endpoints(&snapshot, customer, kind, recent, &mut endpoints)?;
@@ -907,6 +922,10 @@ impl Dai<'_> {
                 endpoints: endpoints.len(),
             });
         }
+        counts.push(DaiHostEndpointCount {
+            kind: DaiObservationKind::HostState,
+            endpoints: self.count_host_state_endpoints(&snapshot, customer, now)?,
+        });
         Ok(DaiHostCollectionStatus {
             extractor,
             earliest_unapplied,
@@ -989,25 +1008,28 @@ impl Dai<'_> {
     // ---- Retention and deletion ----
 
     /// Deletes the observations received more than 7 days before `now`, in
-    /// any state, and the gaps that ended before their customer's history
+    /// any state, the sets of held snapshot parts that can no longer be
+    /// completed, and the gaps that ended before their customer's history
     /// period.
     pub(super) fn apply_host_retention(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
         let oldest = now.saturating_sub(OBSERVATION_AGE);
         self.delete_host_observations(&[], |row| row.received_at < oldest)?;
+        self.expire_host_snapshots(now)?;
         self.delete_expired(&self.host_gaps, starts, |value| {
             Ok(super::super::deserialize::<GapRow>(value)?.end)
         })
     }
 
-    /// Deletes the customer's rows of the three tables.
+    /// Deletes the customer's rows of the host evidence tables.
     ///
     /// The customer's settings are gone by now, so nothing stores another
-    /// observation, status or gap of it.
+    /// observation, status, gap or snapshot of it.
     pub(super) fn delete_customer_host_rows(&self, customer: u32) -> Result<()> {
         let prefix = customer_key(customer);
         self.delete_host_observations(&prefix, |_| true)?;
         self.delete_prefix(&self.host_status, &prefix)?;
-        self.delete_prefix(&self.host_gaps, &prefix)
+        self.delete_prefix(&self.host_gaps, &prefix)?;
+        self.delete_customer_host_state(customer)
     }
 
     /// Deletes every observation whose key starts with `prefix` and whose row
