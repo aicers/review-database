@@ -1222,6 +1222,53 @@ fn a_pc_installed_over_wireless_and_plugged_in_the_next_day_is_one_device() {
     assert_eq!(w.holder(&mac_id(1)), Some(wireless));
 }
 
+// ---- The order of the steps for the first device ----
+
+#[test]
+fn a_vdi_that_came_back_goes_before_a_device_that_fits() {
+    let mut w = world();
+    let fitting = w.leased(lan(2), "10.0.0.2", m(0));
+    let former = w.leased(lan(1), "10.0.0.1", m(1));
+    set_vdi_in(&w.dai(), 2, true);
+    w.reported(2, own_hw(2), m(2));
+    w.put_on(2, former, m(2));
+    set_vdi_in(&w.dai(), 1, true);
+    w.had(1, "10.0.0.2", m(0), m(5));
+    w.interfaces(1, &[(LAN, lan(1)), (LAN, lan(2))], m(10));
+    w.alive(1, m(10));
+    assert_ne!(former, fitting);
+    assert_eq!(w.device_of(1), Some(former));
+}
+
+#[test]
+fn a_device_that_fits_goes_before_waiting_for_another() {
+    let mut w = world();
+    let undecided = w.leased(lan(1), "10.0.0.1", m(0));
+    let fitting = w.leased(lan(2), "10.0.0.2", m(30));
+    // The endpoint reported nothing while the first was seen.
+    w.had(1, "10.0.0.2", m(30), m(35));
+    w.interfaces(1, &[(LAN, lan(1)), (LAN, lan(2))], m(40));
+    w.alive(1, m(40));
+    assert_ne!(undecided, fitting);
+    assert_eq!(w.device_of(1), Some(fitting));
+    assert_eq!(effect_of(&w, undecided, fitting), Effect::Nothing);
+}
+
+#[test]
+fn a_vdi_that_came_back_does_not_wait_for_another_device() {
+    let mut w = world();
+    let undecided = w.leased(lan(2), "10.0.0.2", m(0));
+    let former = w.leased(lan(1), "10.0.0.1", m(1));
+    set_vdi_in(&w.dai(), 2, true);
+    w.reported(2, own_hw(2), m(2));
+    w.put_on(2, former, m(2));
+    set_vdi_in(&w.dai(), 1, true);
+    w.interfaces(1, &[(LAN, lan(1)), (LAN, lan(2))], m(10));
+    w.alive(1, m(10));
+    assert_ne!(former, undecided);
+    assert_eq!(w.device_of(1), Some(former));
+}
+
 // ---- Blocked pairs ----
 
 #[test]
