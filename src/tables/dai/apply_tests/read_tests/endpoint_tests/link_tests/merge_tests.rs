@@ -1292,9 +1292,7 @@ fn devices_an_operator_split_are_never_merged_again() {
         let expected = BTreeSet::from([set(&[own, split])]);
         assert_eq!(w.blocks(), expected);
         assert_eq!(w.device_of(1), Some(own));
-        // The history period does not end it.
-        w.retention(T + 400 * DAY);
-        assert_eq!(w.blocks(), expected);
+        // The evidence is still there, so that only the block prevents a merge.
         w.confirmed(1, DaiHostTable::Interface, T + HOUR + 1);
         w.process(&[1], T + 2 * HOUR);
         w.store
@@ -1303,6 +1301,9 @@ fn devices_an_operator_split_are_never_merged_again() {
         assert_eq!(w.merge(10, T + 2 * HOUR), (0, 0));
         assert_eq!(effect_of(&w, own, split), Effect::Nothing);
         assert_eq!(w.holder(&mac_id(1)), Some(split));
+        // The history period does not end it.
+        w.retention(T + 400 * DAY);
+        assert_eq!(w.blocks(), expected);
         // An operator may merge them.
         merge_in(&w.dai(), own, &[split]).unwrap();
         assert_eq!(w.blocks(), BTreeSet::new());
