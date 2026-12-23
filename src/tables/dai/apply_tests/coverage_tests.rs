@@ -1103,10 +1103,8 @@ fn subnets_come_by_coverage_then_base_then_network() {
     let base: u64 = found.iter().map(|subnet| subnet.counts.base()).sum();
     assert_eq!((resolved, base), (total.resolved(), total.base()));
 
-    // A subnet of shared IPs only has a base of 0; one shared IP of another
-    // counts there.
-    f.share(&site, &["10.0.9.1", "10.0.5.0"], NOON);
-    f.seen(CUSTOMER, &site, ip("10.0.9.1"), START);
+    // One shared IP of a subnet with others counts there.
+    f.share(&site, &["10.0.5.0"], NOON);
     let found = f.subnets(&site, START);
     assert_eq!(found.len(), expected.len());
     assert_eq!(
@@ -1115,6 +1113,62 @@ fn subnets_come_by_coverage_then_base_then_network() {
             shared: 1,
             ..counts(1, 0)
         }
+    );
+}
+
+#[test]
+fn subnets_without_a_percentage_come_last_by_network() {
+    let f = setup();
+    let site = f.default_site();
+    let (shared, pool) = ("10.0.1.1", "10.0.2.1");
+    let shared_v6 = ["fd00::1", "fd00::2"];
+    // Resolved to a device when last seen, and declared shared afterwards.
+    f.applied(A, &Lease::ack(t(10), shared, 1));
+    f.observed(
+        A,
+        &vpn("pool", t(10), DaiAcctStatus::Start, pool),
+        t(10),
+        t(10),
+    );
+    let (resolved, unresolved) = ("10.0.8.1", "10.0.9.1");
+    f.put(
+        FIXED,
+        &address_key(CUSTOMER, &site, ip(resolved)),
+        &Uuid::nil(),
+    );
+    for addr in [
+        shared,
+        pool,
+        shared_v6[0],
+        shared_v6[1],
+        resolved,
+        unresolved,
+    ] {
+        f.seen(CUSTOMER, &site, ip(addr), t(60));
+    }
+    f.share(&site, &[shared, shared_v6[0], shared_v6[1]], t(70));
+
+    let found = f.subnets(&site, m(5));
+    let left_out = |shared, account_only| DaiCoverageCounts {
+        shared,
+        account_only,
+        ..DaiCoverageCounts::default()
+    };
+    // The larger number of left-out IPs does not come first.
+    let expected = [
+        ("10.0.9.0/24", counts(0, 1), Some(0)),
+        ("10.0.8.0/24", counts(1, 0), Some(100)),
+        ("10.0.1.0/24", left_out(1, 0), None),
+        ("10.0.2.0/24", left_out(0, 1), None),
+        ("fd00::/64", left_out(2, 0), None),
+    ];
+    let found: Vec<_> = found
+        .into_iter()
+        .map(|subnet| (subnet.network, subnet.counts, subnet.counts.percent()))
+        .collect();
+    assert_eq!(
+        found,
+        expected.map(|(network, counts, percent)| (network.parse().unwrap(), counts, percent))
     );
 }
 
@@ -1137,6 +1191,36 @@ fn at_most_256_subnets_are_returned() {
     assert_eq!(found[0].network, "10.0.20.0/24".parse().unwrap());
     assert!(found.iter().all(|subnet| subnet.counts == counts(0, 1)));
     assert!(found.is_sorted_by_key(|subnet| subnet.network));
+}
+
+#[test]
+fn the_limit_cuts_subnets_without_a_percentage_first() {
+    let f = setup();
+    let site = f.default_site();
+    // The first 10 by network are shared; 250 others are unresolved.
+    let shared: Vec<String> = (0..10).map(|n| format!("10.0.{n}.1")).collect();
+    let shared: Vec<&str> = shared.iter().map(String::as_str).collect();
+    f.share(&site, &shared, NOON);
+    for addr in &shared {
+        f.seen(CUSTOMER, &site, ip(addr), START);
+    }
+    for n in 0..250 {
+        f.seen(CUSTOMER, &site, IpAddr::from([10, 1, n, 1]), START);
+    }
+    let found = f.subnets(&site, START);
+    assert_eq!(found.len(), DAI_COVERAGE_MAX_SUBNETS);
+    let (with, without) = found.split_at(250);
+    assert!(with.iter().all(|subnet| subnet.counts == counts(0, 1)));
+    // The last 4 by network of the 10 are cut.
+    let networks: Vec<_> = without
+        .iter()
+        .map(|subnet| {
+            assert_eq!((subnet.counts.shared, subnet.counts.percent()), (1, None));
+            subnet.network.to_string()
+        })
+        .collect();
+    let expected: Vec<_> = (0..6).map(|n| format!("10.0.{n}.0/24")).collect();
+    assert_eq!(networks, expected);
 }
 
 #[test]

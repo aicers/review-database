@@ -3088,12 +3088,15 @@ impl Store {
     ///
     /// It counts the site's active IPs per subnet, as
     /// [`evaluate_dai_coverage`](Self::evaluate_dai_coverage) counts them for
-    /// the site, in one database snapshot, and stores nothing. A subnet whose
-    /// active IPs are all shared or account only has a base of 0 and is left
-    /// out. The lowest coverage, in whole percent, comes first, then the
-    /// larger base, then the network, `IPv4` before `IPv6`; at most
-    /// [`DAI_COVERAGE_MAX_SUBNETS`](crate::DAI_COVERAGE_MAX_SUBNETS) are
-    /// returned. A site the customer does not have gives an empty list.
+    /// the site, in one database snapshot, and stores nothing. Every subnet
+    /// with an active IP is included. The lowest coverage, in whole percent,
+    /// comes first, then the larger base, then the network, `IPv4` before
+    /// `IPv6`. A subnet whose active IPs are all shared or account only has a
+    /// base of 0 and so no coverage percentage; such subnets come after all
+    /// the others, by network. At most the first
+    /// [`DAI_COVERAGE_MAX_SUBNETS`](crate::DAI_COVERAGE_MAX_SUBNETS) in this
+    /// order are returned, so those without a percentage are cut first. A site
+    /// the customer does not have gives an empty list.
     ///
     /// # Errors
     ///
