@@ -305,6 +305,7 @@ fn enable_at(f: &Fixture, time: i64) {
             evidence_aging_secs: stored.evidence_aging_secs,
             kerberos_preauth_realms: stored.kerberos_preauth_realms,
             coverage_alert_percent: None,
+            history_retention_days: None,
         };
         f.dai()
             .set_settings(CUSTOMER, stored.revision, &update, &time)
@@ -345,6 +346,7 @@ impl Fixture {
             evidence_aging_secs: 180 * 86_400,
             kerberos_preauth_realms: vec![REALM.to_string()],
             coverage_alert_percent: None,
+            history_retention_days: None,
         };
         let stored = self.dai().settings(CUSTOMER).unwrap();
         if stored.revision > 0 {
@@ -844,6 +846,7 @@ fn a_configuration_write_racing_an_apply_is_read_by_the_retry() {
             evidence_aging_secs: stored.evidence_aging_secs,
             kerberos_preauth_realms: stored.kerberos_preauth_realms,
             coverage_alert_percent: None,
+            history_retention_days: None,
         };
         dai.set_settings(CUSTOMER, stored.revision, &update, &NOON)
             .unwrap();
@@ -2627,6 +2630,7 @@ mod classify_tests;
 mod coverage_tests;
 mod dhcpv6_tests;
 mod duplicate_tests;
+mod history_tests;
 mod kind_tests;
 mod operator_tests;
 mod read_tests;

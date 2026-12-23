@@ -38,14 +38,12 @@ use super::{
         decode_device_key, decode_evidence_key, decode_identifier_key, device_binding_key,
         resolver_point_key,
     },
+    retention::HistoryStarts,
 };
 
 /// The time after which a device holding a MAC or an operator asset id that
 /// was not seen, or, if it never was, created, becomes "not seen": 90 days.
 const NOT_SEEN_AGE: i64 = 90 * DAY;
-/// The age after which the history rows of the device tables are deleted:
-/// 180 days.
-const HISTORY_AGE: i64 = 180 * DAY;
 
 #[cfg(test)]
 thread_local! {
@@ -126,44 +124,46 @@ impl Locks {
 }
 
 impl Dai<'_> {
-    /// Applies the retention rules of the device tables at the time `now`.
-    pub(super) fn apply_device_retention(&self, now: i64) -> Result<()> {
+    /// Applies the retention rules of the device tables at the time `now`,
+    /// each customer's history from its start in `starts` on being kept.
+    pub(super) fn apply_device_retention(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
         self.retain_shared_candidates(now)?;
         self.retain_duplicate_candidates(now)?;
         self.apply_arp_retention(now)?;
         self.estimate_binding_ends(now)?;
         self.expire_activity(now)?;
-        let long_ago = now.saturating_sub(HISTORY_AGE);
-        self.delete_ended_bindings(long_ago)?;
-        self.delete_old_evidence(long_ago)?;
-        self.delete_where(&self.aliases, |_, value| {
-            Ok(super::super::deserialize::<AliasRow>(value)?.time < long_ago)
+        self.delete_ended_bindings(starts)?;
+        self.delete_old_evidence(starts)?;
+        self.delete_expired(&self.aliases, starts, |value| {
+            Ok(super::super::deserialize::<AliasRow>(value)?.time)
         })?;
-        self.delete_where(&self.changes, |_, value| {
-            Ok(super::super::deserialize::<ChangeEntry>(value)?.time < long_ago)
+        self.delete_expired(&self.changes, starts, |value| {
+            Ok(super::super::deserialize::<ChangeEntry>(value)?.time)
         })?;
-        self.delete_where(&self.conflicts, |_, value| {
-            Ok(super::super::deserialize::<ConflictRow>(value)?.last < long_ago)
+        self.delete_expired(&self.conflicts, starts, |value| {
+            Ok(super::super::deserialize::<ConflictRow>(value)?.last)
         })?;
-        self.expire_inputs(now, long_ago)?;
-        self.delete_where(&self.ip_state, |_, value| {
-            Ok(super::super::deserialize::<OrderKey>(value)?.time < long_ago)
+        self.expire_inputs(now, starts)?;
+        self.delete_expired(&self.ip_state, starts, |value| {
+            Ok(super::super::deserialize::<OrderKey>(value)?.time)
         })?;
-        self.expire_earlier_owners(long_ago)?;
-        self.expire_names(now, long_ago)?;
-        self.expire_change_feed(now)
+        self.expire_earlier_owners(starts)?;
+        self.expire_names(now, starts)?;
+        self.expire_change_feed(starts)
     }
 
     /// Changes, in transactions of at most [`ROWS_PER_TRANSACTION`] rows,
-    /// each binding `selected` selects as `change` says, after reading its
-    /// address's IP state for update, and writes the IP state back.
+    /// each binding `selected` selects, given its customer, as `change` says,
+    /// after reading its address's IP state for update, and writes the IP
+    /// state back.
     fn change_bindings(
         &self,
-        selected: impl Fn(&BindingRow) -> bool,
+        selected: impl Fn(u32, &BindingRow) -> bool,
         change: impl Fn(&mut BindingRow) -> bool,
     ) -> Result<()> {
-        let rows = self.scan_rows(&self.bindings, &[], |_, value| {
-            Ok(selected(&super::super::deserialize(value)?))
+        let rows = self.scan_rows(&self.bindings, &[], |key, value| {
+            let (customer, _, _, _) = decode_binding_key(key)?;
+            Ok(selected(customer, &super::super::deserialize(value)?))
         })?;
         for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
@@ -175,7 +175,7 @@ impl Dai<'_> {
                     else {
                         continue;
                     };
-                    if !selected(&row) {
+                    if !selected(customer, &row) {
                         continue;
                     }
                     if change(&mut row) {
@@ -199,7 +199,7 @@ impl Dai<'_> {
     /// with no end past that time at `now`.
     fn estimate_binding_ends(&self, now: i64) -> Result<()> {
         self.change_bindings(
-            |row| row.end.is_none() && row.last_strong.saturating_add(row.inactivity) < now,
+            |_, row| row.end.is_none() && row.last_strong.saturating_add(row.inactivity) < now,
             |row| {
                 row.end = Some(row.last_strong.saturating_add(row.inactivity));
                 row.end_estimated = true;
@@ -208,19 +208,23 @@ impl Dai<'_> {
         )
     }
 
-    /// Deletes every binding that ended before `long_ago`, with its reverse
-    /// index row.
-    fn delete_ended_bindings(&self, long_ago: i64) -> Result<()> {
-        self.change_bindings(|row| row.end.is_some_and(|end| end < long_ago), |_| false)
+    /// Deletes every binding that ended before its customer's history, with
+    /// its reverse index row.
+    fn delete_ended_bindings(&self, starts: &HistoryStarts) -> Result<()> {
+        self.change_bindings(
+            |customer, row| row.end.is_some_and(|end| end < starts.of(customer)),
+            |_| false,
+        )
     }
 
-    /// Deletes every evidence row last seen before `long_ago`, except binding
-    /// evidence and "ARP exclusion end" rows at or after the start of a
-    /// stored binding of its address that has no end or ended at or after
-    /// `long_ago`, which a recomputation may still replay.
-    fn delete_old_evidence(&self, long_ago: i64) -> Result<()> {
+    /// Deletes every evidence row last seen before its customer's history,
+    /// except binding evidence and "ARP exclusion end" rows at or after the
+    /// start of a stored binding of its address that has no end or ended
+    /// within that history, which a recomputation may still replay.
+    fn delete_old_evidence(&self, starts: &HistoryStarts) -> Result<()> {
         let rows = self.scan_rows(&self.evidence, &[], |key, _| {
-            Ok(decode_evidence_key(key)?.last_seen < long_ago)
+            let decoded = decode_evidence_key(key)?;
+            Ok(decoded.last_seen < starts.of(decoded.customer))
         })?;
         for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
@@ -231,6 +235,7 @@ impl Dai<'_> {
                     let address = (decoded.customer, decoded.site.clone(), decoded.ip);
                     locks.lock(self, txn, decoded.customer, &decoded.site, decoded.ip)?;
                     if !kept_from.contains_key(&address) {
+                        let long_ago = starts.of(decoded.customer);
                         let live = self
                             .bindings_in(txn, decoded.customer, &decoded.site, decoded.ip)?
                             .into_iter()
@@ -256,16 +261,18 @@ impl Dai<'_> {
     }
 
     /// Changes, in transactions of at most [`ROWS_PER_TRANSACTION`] rows,
-    /// each device `selected` selects as `change` says, writing one change
-    /// entry of source expiry at `now` per device it changes.
+    /// each device `selected` selects as `change` says, both given its
+    /// customer, writing one change entry of source expiry at `now` per
+    /// device it changes.
     fn change_devices(
         &self,
         now: i64,
-        selected: impl Fn(&DeviceRow) -> bool,
-        change: impl Fn(&mut super::device::DeviceEdit),
+        selected: impl Fn(u32, &DeviceRow) -> bool,
+        change: impl Fn(u32, &mut super::device::DeviceEdit),
     ) -> Result<()> {
-        let rows = self.scan_rows(&self.devices, &[], |_, value| {
-            Ok(selected(&super::super::deserialize(value)?))
+        let rows = self.scan_rows(&self.devices, &[], |key, value| {
+            let (customer, _) = decode_device_key(key)?;
+            Ok(selected(customer, &super::super::deserialize(value)?))
         })?;
         let mut by_customer: Vec<(u32, Vec<Uuid>)> = Vec::new();
         for (key, _) in &rows {
@@ -281,9 +288,9 @@ impl Dai<'_> {
                     for device in chunk {
                         let mut edits = DeviceEdits::default();
                         if let Some(edit) = edits.get(self, txn, customer, *device)?
-                            && selected(&edit.row)
+                            && selected(customer, &edit.row)
                         {
-                            change(edit);
+                            change(customer, edit);
                         }
                         edits.flush(
                             self,
@@ -302,18 +309,18 @@ impl Dai<'_> {
     }
 
     /// Deletes the DHCP fingerprints, observed attributes, services and
-    /// software strings last seen before `long_ago`, device by device, each
-    /// transaction computing the device's classification without the rows it
-    /// deletes, at `now`.
+    /// software strings last seen before their customer's history, device by
+    /// device, each transaction computing the device's classification without
+    /// the rows it deletes, at `now`.
     ///
     /// The fingerprints of a MAC go with the device that holds it, or on
     /// their own if none does.
-    fn expire_inputs(&self, now: i64, long_ago: i64) -> Result<()> {
+    fn expire_inputs(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
         type Keys = Vec<(InputTable, Box<[u8]>)>;
         let mut expired: BTreeMap<(u32, InputOwner), Keys> = BTreeMap::new();
         for table in InputTable::ALL {
-            let rows = self.scan_rows(table.map(self), &[], |_, value| {
-                Ok(table.last_seen(value)? < long_ago)
+            let rows = self.scan_rows(table.map(self), &[], |key, value| {
+                Ok(table.last_seen(value)? < starts.of_key(key)?)
             })?;
             for (key, _) in rows {
                 let (customer, mut owner) = table.owner(&key)?;
@@ -331,6 +338,7 @@ impl Dai<'_> {
             }
         }
         for ((customer, _), keys) in expired {
+            let long_ago = starts.of(customer);
             for chunk in keys.chunks(ROWS_PER_TRANSACTION) {
                 self.write(|txn| self.delete_expired_inputs(txn, customer, chunk, now, long_ago))?;
             }
@@ -394,35 +402,37 @@ impl Dai<'_> {
         let oldest = now.saturating_sub(NOT_SEEN_AGE);
         self.change_devices(
             now,
-            |row| {
+            |_, row| {
                 row.activity == Activity::Active
                     && row.last_seen.unwrap_or(row.created) < oldest
                     && row.has_strong_hardware_identifier()
             },
-            |edit| edit.set_activity(Activity::NotSeen),
+            |_, edit| edit.set_activity(Activity::NotSeen),
         )
     }
 
-    /// Removes from every device the names of every source except operator last seen
-    /// before `long_ago`.
-    fn expire_names(&self, now: i64, long_ago: i64) -> Result<()> {
-        let expired = move |source: NameSource, last_seen: i64| {
-            source != NameSource::Operator && last_seen < long_ago
+    /// Removes from every device the names of every source except operator
+    /// last seen before its customer's history.
+    fn expire_names(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
+        let expired = |customer: u32, source: NameSource, last_seen: i64| {
+            source != NameSource::Operator && last_seen < starts.of(customer)
         };
         self.change_devices(
             now,
-            |row| {
+            |customer, row| {
                 row.names
                     .iter()
-                    .any(|name| expired(name.source, name.last_seen))
+                    .any(|name| expired(customer, name.source, name.last_seen))
             },
-            |edit| edit.remove_names(|name| expired(name.source, name.last_seen)),
+            |customer, edit| {
+                edit.remove_names(|name| expired(customer, name.source, name.last_seen));
+            },
         )
     }
 
     /// Removes from every identifier row the earlier owners the identifier
-    /// left before `long_ago`, except one whose device still has a stored
-    /// binding with that identifier as its evidence identifier.
+    /// left before its customer's history, except one whose device still has
+    /// a stored binding with that identifier as its evidence identifier.
     ///
     /// The bindings are read without tracking; what makes the decision safe
     /// is the identifier row, read for update and rewritten here, which
@@ -430,10 +440,15 @@ impl Dai<'_> {
     /// identifier writes too, unchanged if need be. So a binding of that
     /// owner added after the scan of [`binds_by`](Self::binds_by) makes this
     /// transaction conflict and the retry see it.
-    fn expire_earlier_owners(&self, long_ago: i64) -> Result<()> {
-        let has_old = |row: &IdentifierRow| row.earlier_owners.iter().any(|o| o.left < long_ago);
-        let rows = self.scan_rows(&self.identifiers, &[], |_, value| {
-            Ok(has_old(&super::super::deserialize(value)?))
+    fn expire_earlier_owners(&self, starts: &HistoryStarts) -> Result<()> {
+        let has_old = |row: &IdentifierRow, long_ago: i64| {
+            row.earlier_owners.iter().any(|o| o.left < long_ago)
+        };
+        let rows = self.scan_rows(&self.identifiers, &[], |key, value| {
+            Ok(has_old(
+                &super::super::deserialize(value)?,
+                starts.of_key(key)?,
+            ))
         })?;
         for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
@@ -443,10 +458,11 @@ impl Dai<'_> {
                     else {
                         continue;
                     };
-                    if !has_old(&row) {
+                    let (customer, id) = decode_identifier_key(key)?;
+                    let long_ago = starts.of(customer);
+                    if !has_old(&row, long_ago) {
                         continue;
                     }
-                    let (customer, id) = decode_identifier_key(key)?;
                     let mut kept = Vec::with_capacity(row.earlier_owners.len());
                     for owner in &row.earlier_owners {
                         if owner.left >= long_ago

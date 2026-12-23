@@ -1104,6 +1104,54 @@ fn retention_boundaries_and_customer_deletion_preserve_other_customers_and_guard
 }
 
 #[test]
+fn answers_and_ip_states_follow_the_history_period_of_their_customer() {
+    let f = Fixture::new();
+    f.ready();
+    let dai = f.dai();
+    // Customer 4 has no stored settings.
+    let customers = [(CUSTOMER, 90, "10.0"), (2, 180, "10.2"), (3, 365, "10.3")];
+    for (customer, days, net16) in customers.into_iter().chain([(4, 180, "10.4")]) {
+        let site = f.store.ensure_default_site(customer).unwrap();
+        if customer != CUSTOMER {
+            f.store
+                .set_dai_active_query_settings(customer, 0, true, &[])
+                .unwrap();
+            let range = net(&format!("{net16}.0.0/16"));
+            f.store
+                .set_dai_active_query_site(customer, &site, 0, &[range], &[], 20)
+                .unwrap();
+        }
+        if customer != 4 {
+            let settings = DaiSettings {
+                device_account_identification: true,
+                history_retention_days: u32::try_from(days).unwrap(),
+                ..DaiSettings::default()
+            };
+            f.put(&dai.settings, &customer_key(customer), &settings);
+        }
+        for (host, time) in [(1, NOW - days * DAY), (2, NOW - days * DAY - 1)] {
+            let round = named(&format!("{net16}.0.{host}"), "A");
+            f.store
+                .store_dai_active_round(customer, &site, time, &[round])
+                .unwrap();
+        }
+    }
+    for map in [&dai.active_answers, &dai.active_query_ips] {
+        assert_eq!(f.rows(map).len(), 8);
+    }
+    f.store.apply_dai_retention(NOW).unwrap();
+    for customer in 1..=4_u32 {
+        for map in [&dai.active_answers, &dai.active_query_ips] {
+            let rows = Dai::scan(map, &dai.db.snapshot(), &customer_key(customer)).unwrap();
+            assert_eq!(rows.len(), 1, "customer {customer}");
+        }
+    }
+    f.store.apply_dai_retention(NOW + 1).unwrap();
+    assert_empty(&f.rows(&dai.active_answers));
+    assert_empty(&f.rows(&dai.active_query_ips));
+}
+
+#[test]
 fn enabled_sites_keep_customer_token_order_and_send_parameters() {
     let f = Fixture::new();
     f.ready();

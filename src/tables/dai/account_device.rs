@@ -27,15 +27,13 @@ use uuid::Uuid;
 use super::{
     Dai, KeyReader, KeyWriter, Txn,
     account::{AccountKind, AccountRow, account_key},
-    cursor::{DAY, date_of},
+    cursor::date_of,
     customer_key,
+    retention::HistoryStarts,
 };
 
 /// The key of a `dai account devices` row with its account and device.
 type AccountDeviceKey = (Box<[u8]>, Uuid, Uuid);
-
-/// The age after its last time at which a row is deleted: 180 days.
-const ACCOUNT_DEVICE_AGE: i64 = 180 * DAY;
 
 /// A `dai account devices` row.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -227,11 +225,11 @@ impl Dai<'_> {
         Self::delete_row(txn, map, key)
     }
 
-    /// Deletes the rows whose last time is more than 180 days before `now`.
-    pub(super) fn expire_account_devices(&self, now: i64) -> Result<()> {
-        let oldest = now.saturating_sub(ACCOUNT_DEVICE_AGE);
-        self.delete_where(&self.account_devices, |_, value| {
-            Ok(super::super::deserialize::<AccountDeviceRow>(value)?.last < oldest)
+    /// Deletes the rows whose last time is before their customer's history in
+    /// `starts`.
+    pub(super) fn expire_account_devices(&self, starts: &HistoryStarts) -> Result<()> {
+        self.delete_expired(&self.account_devices, starts, |value| {
+            Ok(super::super::deserialize::<AccountDeviceRow>(value)?.last)
         })
     }
 }
@@ -263,7 +261,7 @@ fn run_account_devices_scanned_hook(db: &rocksdb::OptimisticTransactionDB) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::cursor::DAY, *};
 
     #[test]
     fn keys_round_trip_under_their_account() {

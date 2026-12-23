@@ -7,15 +7,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Dai, KeyWriter, Txn,
-    cursor::DAY,
-    customer_key,
+    Dai, KeyWriter, Txn, customer_key,
     device::{EvidenceRow, device_prefix},
     observation::IdHash,
+    retention::HistoryStarts,
 };
 
 pub(super) const RADIUS_TRANSITIONS: usize = 64;
-pub(super) const RADIUS_AGE: i64 = 180 * DAY;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct RadiusRecord {
@@ -256,22 +254,25 @@ impl Dai<'_> {
         Ok(())
     }
 
-    pub(super) fn apply_radius_retention(&self, now: i64) -> Result<()> {
+    /// Deletes the account products that ended, and the session state whose
+    /// latest record is, before their customer's history in `starts`, and
+    /// writes the estimated end of every product with none that is past it at
+    /// `now`.
+    pub(super) fn apply_radius_retention(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
         for map in [&self.account_bindings, &self.device_accounts] {
             let keys = self.scan_keys(map, &[])?;
             for key in keys {
+                let customer = super::KeyReader::new(&key).u32()?;
                 self.write(|txn| {
                     let Some(mut row) = Self::get_row::<RadiusAccountRow>(txn, map, &key)? else {
                         return Ok(());
                     };
                     let end = row.effective_end();
-                    if end.saturating_add(RADIUS_AGE) < now {
+                    if end < starts.of(customer) {
                         Self::delete_row(txn, map, &key)?;
                     } else if row.end.is_none() && end <= now {
                         row.end = Some(end);
                         row.end_estimated = true;
-                        let mut reader = super::KeyReader::new(&key);
-                        let customer = reader.u32()?;
                         self.touch_account(txn, customer, row.account)?;
                         Self::put_row(txn, map, &key, &row)?;
                     }
@@ -279,11 +280,8 @@ impl Dai<'_> {
                 })?;
             }
         }
-        self.delete_where(&self.radius_sessions, |_, value| {
-            Ok(super::super::deserialize::<RadiusSession>(value)?
-                .latest
-                .saturating_add(RADIUS_AGE)
-                < now)
+        self.delete_expired(&self.radius_sessions, starts, |value| {
+            Ok(super::super::deserialize::<RadiusSession>(value)?.latest)
         })
     }
 }

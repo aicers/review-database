@@ -334,6 +334,10 @@ const DEFAULT_INACTIVITY_MULTIPLIER: u32 = 2;
 const DEFAULT_NO_LEASE_INACTIVITY_SECS: u64 = 24 * 60 * 60;
 /// The default evidence aging time: 180 days, in seconds.
 const DEFAULT_EVIDENCE_AGING_SECS: u64 = 180 * 24 * 60 * 60;
+/// The default history period, in days.
+const DEFAULT_HISTORY_RETENTION_DAYS: u32 = 180;
+/// The history periods a customer can have, in days.
+const HISTORY_RETENTION_DAYS: std::ops::RangeInclusive<u32> = 90..=365;
 /// The number of characters of a site token.
 const SITE_TOKEN_LEN: usize = 8;
 /// The characters a site token is drawn from.
@@ -390,8 +394,8 @@ type RawRow = (Box<[u8]>, Box<[u8]>);
 ///
 /// A customer with no stored settings has the [`Default`] ones: disabled,
 /// never enabled, the default durations, no realm, a coverage alert below
-/// 50 percent, all revisions 0, and every settable observation kind on
-/// except `SynFingerprint`, none with an enable time.
+/// 50 percent, 180 days of history, all revisions 0, and every settable
+/// observation kind on except `SynFingerprint`, none with an enable time.
 ///
 /// The observation kinds O1, O3, O4, O5, O7, O8, O22 and O34 are always on.
 /// The nine others (`DhcpFingerprint`, `AccountString`, `MdnsAdvert`,
@@ -428,6 +432,11 @@ pub struct DaiSettings {
     /// default. 0 turns the alert off. See
     /// [`Store::evaluate_dai_coverage`](crate::Store::evaluate_dai_coverage).
     pub coverage_alert_percent: u8,
+    /// The *history period*: the days the history of the customer's devices
+    /// and accounts is kept, 90 to 365, 180 by default. It holds whether
+    /// device identification is on or off. See
+    /// [`Store::apply_dai_retention`](crate::Store::apply_dai_retention).
+    pub history_retention_days: u32,
     /// The settings revision, incremented by every settings write.
     pub revision: u64,
     /// The relay site table revision, incremented by every replacement of
@@ -460,6 +469,7 @@ impl Default for DaiSettings {
             evidence_aging_secs: DEFAULT_EVIDENCE_AGING_SECS,
             kerberos_preauth_realms: Vec::new(),
             coverage_alert_percent: coverage::DEFAULT_ALERT_PERCENT,
+            history_retention_days: DEFAULT_HISTORY_RETENTION_DAYS,
             revision: 0,
             relay_revision: 0,
             shared_ip_revision: 0,
@@ -514,6 +524,15 @@ impl DaiSettings {
         // whichever is set when only one is.
         kind_enabled_at.max(self.last_enabled_time)
     }
+
+    /// Returns the start of the history period at `now`: a row of the
+    /// history whose time is before it has expired.
+    ///
+    /// Both the retention run and the application of observations decide by
+    /// it.
+    fn history_start(&self, now: i64) -> i64 {
+        now.saturating_sub(i64::from(self.history_retention_days).saturating_mul(cursor::DAY))
+    }
 }
 
 /// Whether a settable observation kind is on for a customer, in
@@ -551,6 +570,8 @@ pub struct DaiSettingsUpdate {
     /// The threshold of the coverage alert, 0 to 100, where 0 turns the
     /// alert off; `None` keeps the stored one.
     pub coverage_alert_percent: Option<u8>,
+    /// The history period in days, 90 to 365; `None` keeps the stored one.
+    pub history_retention_days: Option<u32>,
 }
 
 /// A site of a customer.
@@ -1568,6 +1589,9 @@ impl<'d> Dai<'d> {
                 evidence_aging_secs: update.evidence_aging_secs,
                 kerberos_preauth_realms: update.kerberos_preauth_realms.clone(),
                 coverage_alert_percent,
+                history_retention_days: update
+                    .history_retention_days
+                    .unwrap_or(stored.history_retention_days),
                 revision: stored.revision.wrapping_add(1),
                 relay_revision: stored.relay_revision,
                 shared_ip_revision: stored.shared_ip_revision,
@@ -2401,6 +2425,11 @@ fn check_settings(update: &DaiSettingsUpdate) -> Result<(), DaiConfigError> {
         .is_some_and(|percent| percent > coverage::MAX_PERCENT)
     {
         Some("coverage_alert_percent")
+    } else if update
+        .history_retention_days
+        .is_some_and(|days| !HISTORY_RETENTION_DAYS.contains(&days))
+    {
+        Some("history_retention_days")
     } else if !valid_kind_list(&update.observation_kinds) {
         Some("observation_kinds")
     } else {

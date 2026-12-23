@@ -123,6 +123,7 @@ fn settings_update(enabled: bool) -> DaiSettingsUpdate {
         evidence_aging_secs: 86_400,
         kerberos_preauth_realms: Vec::new(),
         coverage_alert_percent: None,
+        history_retention_days: None,
     }
 }
 

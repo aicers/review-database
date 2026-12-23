@@ -225,6 +225,7 @@ fn settings_update(enabled: bool) -> DaiSettingsUpdate {
         evidence_aging_secs: 86_400,
         kerberos_preauth_realms: names(&["EXAMPLE.COM", "CORP.EXAMPLE"]),
         coverage_alert_percent: None,
+        history_retention_days: None,
     }
 }
 
@@ -333,6 +334,7 @@ fn a_customer_without_settings_reads_the_defaults() {
             evidence_aging_secs: 180 * 24 * 60 * 60,
             kerberos_preauth_realms: Vec::new(),
             coverage_alert_percent: 50,
+            history_retention_days: 180,
             revision: 0,
             relay_revision: 0,
             shared_ip_revision: 0,
@@ -425,7 +427,7 @@ type Change = fn(&mut DaiSettingsUpdate);
 fn out_of_range_settings_are_refused() {
     let f = setup();
     let before = f.dump();
-    let cases: [(Change, &str); 6] = [
+    let cases: [(Change, &str); 9] = [
         (|u| u.inactivity_multiplier = 0, "inactivity_multiplier"),
         (
             |u| u.no_lease_inactivity_secs = 0,
@@ -444,6 +446,18 @@ fn out_of_range_settings_are_refused() {
             |u| u.coverage_alert_percent = Some(101),
             "coverage_alert_percent",
         ),
+        (
+            |u| u.history_retention_days = Some(0),
+            "history_retention_days",
+        ),
+        (
+            |u| u.history_retention_days = Some(89),
+            "history_retention_days",
+        ),
+        (
+            |u| u.history_retention_days = Some(366),
+            "history_retention_days",
+        ),
     ];
     for (change, field) in cases {
         let mut update = settings_update(true);
@@ -459,6 +473,56 @@ fn out_of_range_settings_are_refused() {
     update.kerberos_preauth_realms.clear();
     update.coverage_alert_percent = Some(100);
     f.store.set_dai_settings(CUSTOMER, 0, &update).unwrap();
+}
+
+#[test]
+fn a_settings_write_keeps_or_sets_the_history_period() {
+    let f = setup();
+    let days = || {
+        f.store
+            .dai_settings(CUSTOMER)
+            .unwrap()
+            .history_retention_days
+    };
+    let save = |revision, history_retention_days| {
+        let update = DaiSettingsUpdate {
+            history_retention_days,
+            ..settings_update(true)
+        };
+        f.store.set_dai_settings(CUSTOMER, revision, &update)
+    };
+    assert_eq!(days(), 180);
+    for (revision, (update, stored)) in [
+        (None, 180),
+        (Some(90), 90),
+        (None, 90),
+        (Some(365), 365),
+        (None, 365),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let settings = save(u64::try_from(revision).unwrap(), update).unwrap();
+        assert_eq!(settings.history_retention_days, stored);
+        assert_eq!(days(), stored);
+    }
+    // Neither a stale revision nor a value out of range changes it.
+    let before = f.dump();
+    let error = save(4, Some(90)).unwrap_err();
+    assert_eq!(
+        dai_error(&error),
+        &DaiConfigError::StaleRevision { stored: 5 }
+    );
+    for refused in [89, 366] {
+        let error = save(5, Some(refused)).unwrap_err();
+        assert_eq!(
+            dai_error(&error),
+            &DaiConfigError::InvalidSettings {
+                field: "history_retention_days"
+            }
+        );
+    }
+    assert_eq!(f.dump(), before);
 }
 
 /// Returns `settings_update(enabled)` with the settable kinds `kinds` on.

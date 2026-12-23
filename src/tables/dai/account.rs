@@ -46,6 +46,7 @@ use super::{
     customer_key,
     device::{Identifier, IdentifierKind, new_device_id},
     observation::{DaiCounterKind, server_counter_key},
+    retention::HistoryStarts,
 };
 use crate::Map;
 
@@ -56,9 +57,6 @@ pub(super) const ACCOUNT_CAP: u64 = 200;
 pub(super) const ACCOUNT_CAP_GRACE: i64 = 7 * DAY;
 /// The number of distinct forms an account keeps.
 pub(super) const MAX_FORMS: usize = 16;
-/// The age after which a logon (by date), an account evidence row (by time)
-/// and an account no row refers to (by last seen) are deleted: 180 days.
-const ACCOUNT_DAYS: i32 = 180;
 /// The prefix of a RADIUS user name naming a host, compared ignoring ASCII
 /// case.
 const HOST_PREFIX: &str = "host/";
@@ -727,32 +725,31 @@ impl Dai<'_> {
 
     // ---- Retention ----
 
-    /// Applies the retention rules of the account tables at the time `now`:
-    /// deletes the logons whose date is more than 180 days before the date
-    /// of `now`, the account evidence whose time is more than 180 days
-    /// before `now`, each alias changed more than 180 days before `now`
-    /// whose account was last seen more than 180 days before `now`, each
-    /// device an account last used more than 180 days before `now`, and then
-    /// each account last seen more than 180 days before `now` that no
-    /// logon, account evidence row, alias or used device refers to, with its
-    /// name index entries. The per-day creation tallies go with the counters.
-    pub(super) fn apply_account_retention(&self, now: i64) -> Result<()> {
-        let oldest_date = i64::from(date_of(now)?) - i64::from(ACCOUNT_DAYS);
-        let long_ago = now.saturating_sub(i64::from(ACCOUNT_DAYS) * DAY);
+    /// Applies the retention rules of the account tables, each customer's
+    /// history from its start in `starts` on being kept: deletes the logons
+    /// dated before the date of the start, the account evidence whose time is
+    /// before the start, each alias changed before it whose account was last
+    /// seen before it, each device an account last used before it, and then
+    /// each account last seen before it that no logon, account evidence row,
+    /// alias, used device or RADIUS account product refers to, with its name
+    /// index entries. The per-day creation tallies go with the counters.
+    pub(super) fn apply_account_retention(&self, starts: &HistoryStarts) -> Result<()> {
         self.delete_where(&self.logons, |key, _| {
-            Ok(i64::from(decode_logon_key(key)?.1.date) < oldest_date)
+            let (customer, logon) = decode_logon_key(key)?;
+            Ok(logon.date < date_of(starts.of(customer))?)
         })?;
         self.delete_where(&self.account_evidence, |key, _| {
-            Ok(decode_account_evidence_key(key)?.3 < long_ago)
+            let (customer, _, _, time, _) = decode_account_evidence_key(key)?;
+            Ok(time < starts.of(customer))
         })?;
-        self.expire_account_aliases(long_ago)?;
-        self.expire_account_devices(now)?;
-        self.expire_accounts(long_ago)
+        self.expire_account_aliases(starts)?;
+        self.expire_account_devices(starts)?;
+        self.expire_accounts(starts)
     }
 
-    /// Deletes each account last seen before `long_ago` that no logon,
-    /// account evidence row, alias or used device refers to, with its name
-    /// index entries.
+    /// Deletes each account last seen before its customer's history in
+    /// `starts` that no logon, account evidence row, alias, used device or
+    /// RADIUS account product refers to, with its name index entries.
     ///
     /// An account evidence row is written with the account, which is last
     /// seen no earlier than the row's time, and a merge moving one to its
@@ -760,17 +757,17 @@ impl Dai<'_> {
     /// scan below refers to an account this keeps or is itself expired. A
     /// logon may be of a date later than its account's last seen time, and
     /// a merge writes an alias to a survivor it may leave last seen before
-    /// `long_ago`, so in the transaction that deletes them the accounts of a
+    /// that history, so in the transaction that deletes them the accounts of a
     /// chunk are read for update first, and every logon or used device added
     /// and every merge into one of them rewrites its row; their logons, their
     /// used devices and the aliases of their customers are read after that,
     /// so a write committed before those reads is seen by them and one
     /// committed after conflicts.
-    fn expire_accounts(&self, long_ago: i64) -> Result<()> {
-        let old = |value: &[u8]| -> Result<bool> {
-            Ok(super::super::deserialize::<AccountRow>(value)?.last_seen < long_ago)
-        };
-        let rows = self.scan_rows(&self.accounts, &[], |_, value| old(value))?;
+    fn expire_accounts(&self, starts: &HistoryStarts) -> Result<()> {
+        let rows = self.scan_rows(&self.accounts, &[], |key, value| {
+            let row: AccountRow = super::super::deserialize(value)?;
+            Ok(row.last_seen < starts.of_key(key)?)
+        })?;
         if rows.is_empty() {
             return Ok(());
         }
@@ -789,7 +786,9 @@ impl Dai<'_> {
                     let Some(row) = Self::get_row::<AccountRow>(txn, &self.accounts, key)? else {
                         continue;
                     };
-                    if row.last_seen >= long_ago || referenced.contains(&(customer, account)) {
+                    if row.last_seen >= starts.of(customer)
+                        || referenced.contains(&(customer, account))
+                    {
                         continue;
                     }
                     expired.push((customer, account, row));

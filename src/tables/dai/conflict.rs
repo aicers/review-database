@@ -11,7 +11,7 @@
 //! ([`Dai::record_conflict`]). A merge renames its devices and deletes a row
 //! left with one ([`Dai::merge_conflicts`]). An operator decision about who
 //! holds the account deletes the row ([`Dai::delete_conflict`]), and so does
-//! retention, 180 days after its last time.
+//! retention, the customer's history period after its last time.
 //!
 //! An earlier form of the row held only the devices and the times. A row
 //! stored in it is not converted, and reading it is an error.

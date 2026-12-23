@@ -18,8 +18,7 @@ use crate::tables::dai::{
     kind_number,
     observed::mac_text,
     radius::{
-        RADIUS_AGE, RADIUS_TRANSITIONS, RadiusAccountRow, RadiusRecord, RadiusSession,
-        device_account_key,
+        RADIUS_TRANSITIONS, RadiusAccountRow, RadiusRecord, RadiusSession, device_account_key,
     },
 };
 
@@ -829,7 +828,7 @@ impl Env<'_> {
         }
         for (start, row) in state.accounts {
             if row.end.is_some_and(|end| end <= start)
-                || row.effective_end().saturating_add(RADIUS_AGE) < self.now
+                || row.effective_end() < self.settings.history_start(self.now)
             {
                 continue;
             }
@@ -970,7 +969,7 @@ impl Env<'_> {
         let mut references: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
         for (start, row) in completed {
             if row.end.is_some_and(|end| end <= start)
-                || row.effective_end().saturating_add(RADIUS_AGE) < self.now
+                || row.effective_end() < self.settings.history_start(self.now)
             {
                 continue;
             }

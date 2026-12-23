@@ -152,8 +152,8 @@
 //!
 //! None of these writes to the change feed, and a refused one deletes
 //! nothing. A later clash over the account of a deleted conflict creates a
-//! new one with a new id. Retention deletes a conflict in any state 180 days
-//! after its last time.
+//! new one with a new id. Retention deletes a conflict in any state the
+//! customer's history period after its last time.
 //!
 //! ## Conflicts stored in the earlier form
 //!
@@ -170,6 +170,31 @@
 //!
 //! Deleting the earlier rows of the `dai conflicts` table once, when updating,
 //! resolves this. Devices that clash again afterwards create a new conflict.
+//!
+//! # The history period
+//!
+//! The history of a customer's devices and accounts is kept for its *history
+//! period*, [`DaiSettings::history_retention_days`]: 90 to 365 days, 180 by
+//! default. It is one period for all of the customer's tables, because their
+//! rows refer to each other. [`Store::apply_dai_retention`] lists what it
+//! deletes by it, and which rows have periods of their own instead.
+//!
+//! - A row follows the customer in its key. A customer without stored settings
+//!   has 180 days, and turning device identification off changes nothing.
+//! - Observation summaries and catch-up gaps are kept by sensor, and follow the
+//!   sensor's current customer. Those of a sensor without one, or whose name
+//!   two customers have, are kept for 180 days.
+//! - A run of [`Store::apply_dai_retention`] reads the periods once, at its
+//!   start; a save during it counts from the next run. A save itself deletes
+//!   nothing: a shorter period deletes the rows beyond it in the next run,
+//!   which cannot be undone, and a longer one keeps what is still stored for
+//!   longer.
+//!
+//! Settings stored before the period was one of them are not converted, and
+//! reading them is an error. While a customer has such a row, whatever reads
+//! its settings fails, and so does [`Store::apply_dai_retention`], for every
+//! customer. Deleting those rows of the `dai customer settings` table once,
+//! when updating, and saving the settings again resolves this.
 //!
 //! # The change feed
 //!
@@ -195,8 +220,8 @@
 //! the customer's first 7 days after device identification was last turned
 //! on, except `ConflictOpened`, which is written then too. The feed starts
 //! empty and is not filled from the change histories. It keeps a change for
-//! 180 days after it was recorded, and the last number for as long as the
-//! customer exists.
+//! the customer's history period after it was recorded, and the last number
+//! for as long as the customer exists.
 //!
 //! The first use of a device by an account is known from a table of its own,
 //! `dai account devices`, which holds the first and last time each account
@@ -336,17 +361,16 @@
 //!
 //! [`Store::dai_unknown_fingerprints`] lists DHCP and SYN fingerprints the
 //! applied pack does not cover, and labelled ones even when it covers them.
-//! Each device computation rebuilds its distinct fingerprint memberships in
-//! the same transaction; index changes alone change no device version or
-//! history. A merged-away device keeps no memberships. There is no backfill:
-//! previously computed devices gain memberships at their next computation.
-//! Unlabelled rows disappear with their last member; labelled rows survive
-//! without members. Source rows expire 180 days after last seen, without a
+//! Each device computation rebuilds its distinct fingerprint memberships in the
+//! same transaction; index changes alone change no device version or history. A
+//! merged-away device keeps no memberships. There is no backfill: previously
+//! computed devices gain memberships at their next computation. Unlabelled rows
+//! disappear with their last member; labelled rows survive without members.
+//! Source rows expire the customer's history period after last seen, without a
 //! separate fingerprint age limit. Seen dates are the earliest and latest
-//! surviving source rows of indexed devices, as UTC dates; sightings from a
-//! MAC no device holds do not contribute. A label without sources retains
-//! its previous dates.
-//! A sighting that only widens dates computes no device.
+//! surviving source rows of indexed devices, as UTC dates; sightings from a MAC
+//! no device holds do not contribute. A label without sources retains its
+//! previous dates. A sighting that only widens dates computes no device.
 //!
 //! [`Store::set_dai_fingerprint_label`] documents operator precedence and
 //! validation. Recompute and preview use these labels, including for inputs
@@ -438,12 +462,12 @@ impl Store {
     /// Returns the DAI settings of the customer.
     ///
     /// A customer with no stored settings reads as [`DaiSettings::default`]:
-    /// disabled, never enabled (no last-enabled and no first-enabled time),
-    /// an inactivity multiplier of 2, 24 hours without a lease, 180 days of
+    /// disabled, never enabled (no last-enabled and no first-enabled time), an
+    /// inactivity multiplier of 2, 24 hours without a lease, 180 days of
     /// evidence aging, no Kerberos realm, a coverage alert below 50 percent,
-    /// all revisions (settings, relay site table, shared IPs and `NetBIOS`
-    /// realm table) 0, and every settable observation kind on except
-    /// `SynFingerprint`, none with an enable time.
+    /// 180 days of history, all revisions (settings, relay site table, shared
+    /// IPs and `NetBIOS` realm table) 0, and every settable observation kind on
+    /// except `SynFingerprint`, none with an enable time.
     ///
     /// The observation kinds O1, O3, O4, O5, O7, O8, O22 and O34 are always
     /// on. The nine others (`DhcpFingerprint` 2, `AccountString` 6,
@@ -516,14 +540,21 @@ impl Store {
     /// site of the customer in the same transaction, open or not, and writes
     /// nothing to the change feed for it. Any other write keeps the alerts.
     ///
+    /// `update.history_retention_days` sets the customer's history period, 90
+    /// to 365 days, and `None` keeps the stored one. The write deletes nothing
+    /// and brings nothing back: the next run of
+    /// [`apply_dai_retention`](Self::apply_dai_retention) to start deletes the
+    /// rows beyond a shorter period, which cannot be undone, and keeps what is
+    /// still stored for a longer one.
+    ///
     /// # Errors
     ///
     /// Returns, inside the error and changing nothing,
     /// [`DaiConfigError::InvalidSettings`](crate::DaiConfigError::InvalidSettings)
     /// if the multiplier or a duration is 0, a realm name is empty,
-    /// `coverage_alert_percent` is above 100, or `observation_kinds` lists a
-    /// kind that is always on or a kind twice (with the field
-    /// `observation_kinds`), and
+    /// `coverage_alert_percent` is above 100, `history_retention_days` is
+    /// below 90 or above 365, or `observation_kinds` lists a kind that is
+    /// always on or a kind twice (with the field `observation_kinds`), and
     /// [`DaiConfigError::StaleRevision`](crate::DaiConfigError::StaleRevision)
     /// if `expected_revision` is not the stored settings revision. Returns an
     /// error if the database operation fails.
@@ -1160,6 +1191,15 @@ impl Store {
     /// Applies the DAI retention rules at the time `now`; the caller runs it
     /// periodically.
     ///
+    /// The *history period* of a customer is its
+    /// [`DaiSettings::history_retention_days`], 180 days without stored
+    /// settings, whether device identification is on or off. The periods are
+    /// read once, at the start of the run: a settings write during it counts
+    /// from the next run. A row belongs to the customer in its key. A summary
+    /// or catch-up gap has only a sensor in its key and belongs to the
+    /// sensor's current customer; if the sensor has none, or two customers have
+    /// its name, the period is 180 days.
+    ///
     /// It folds the per-slot observations whose slot started more than 7
     /// days ago into the summaries; deletes the pending observations whose
     /// slot started more than 30 days ago, counting each as not applied for
@@ -1170,17 +1210,17 @@ impl Store {
     /// sends created more than one day ago, finished or not, with their
     /// staged parts; removes the re-extract marks whose slot started more
     /// than 30 days ago; and deletes the summaries and address activity last
-    /// seen more than 180 days ago, the catch-up gaps that ended more than
-    /// 180 days ago, and the counters (the per-server refused account
-    /// creations included), range blocks, range subnets and range days dated
+    /// seen, and the catch-up gaps that ended, longer ago than the history
+    /// period, and the counters (the per-server refused account creations
+    /// included), range blocks, range subnets and range days dated
     /// more than 30 days before the date of `now`, and the per-server account
     /// creation tallies of the days before it. Ignored ranges stay.
     ///
-    /// Active query answers last seen and IP states last queried more than 180
-    /// days ago, and active query daily counts dated more than 30 days before
-    /// `now`'s UTC date, are deleted, including those of removed sites and
-    /// disabled customers. Daily coverage counts dated 30 days or more before
-    /// that date are deleted likewise, which keeps the 30 dates
+    /// Active query answers last seen and IP states last queried longer ago
+    /// than the history period, and active query daily counts dated more than
+    /// 30 days before `now`'s UTC date, are deleted, including those of removed
+    /// sites and disabled customers. Daily coverage counts dated 30 days or
+    /// more before that date are deleted likewise, which keeps the 30 dates
     /// [`dai_coverage`](Self::dai_coverage) reads.
     ///
     /// Then, for the device tables, it:
@@ -1201,24 +1241,24 @@ impl Store {
     ///    creation, until the first observation applied to it sets its
     ///    first and last seen times and makes it active; a hidden device
     ///    stays hidden;
-    /// 4. deletes, when their time is more than 180 days ago: the ended
-    ///    bindings (by end) with their reverse index rows; the evidence (by
-    ///    last seen), except binding evidence and "ARP exclusion end" rows at
-    ///    or after the start of a stored binding of its (site, IP) that has
-    ///    no end or ended within 180 days, which a recomputation may still
-    ///    replay; the device aliases (by the time they became one); the
-    ///    device changes (by time); the conflicts, in any state (by last
-    ///    time); the services and software strings, DHCP fingerprints and
-    ///    observed attributes (by last seen); the IP states (by the time of
-    ///    their order key); and the earlier owners of an identifier (by the time the
+    /// 4. deletes, when their time is longer ago than the history period: the
+    ///    ended bindings (by end) with their reverse index rows; the evidence
+    ///    (by last seen), except binding evidence and "ARP exclusion end" rows
+    ///    at or after the start of a stored binding of its (site, IP) that has
+    ///    no end or ended within the period, which a recomputation may still
+    ///    replay; the device aliases (by the time they became one); the device
+    ///    changes (by time); the conflicts, in any state (by last time); the
+    ///    services and software strings, DHCP fingerprints and observed
+    ///    attributes (by last seen); the IP states (by the time of their order
+    ///    key); and the earlier owners of an identifier (by the time the
     ///    identifier left them), except one whose device still has a stored
     ///    binding with that identifier as its evidence identifier;
-    /// 5. removes the names of every source except operator last seen more
-    ///    than 180 days ago, with one change entry of source expiry per device; a name
-    ///    an operator set never expires;
-    /// 6. deletes the changes of the change feeds recorded more than 180 days
-    ///    ago, whenever they were observed; the last number of each customer
-    ///    stays (see [`dai_change_feed`](Self::dai_change_feed)).
+    /// 5. removes the names of every source except operator last seen longer
+    ///    ago than the history period, with one change entry of source expiry
+    ///    per device; a name an operator set never expires;
+    /// 6. deletes the changes of the change feeds recorded longer ago than the
+    ///    history period, whenever they were observed; the last number of each
+    ///    customer stays (see [`dai_change_feed`](Self::dai_change_feed)).
     ///
     /// The services, software strings, DHCP fingerprints and observed
     /// attributes are deleted device by device, the fingerprints of a MAC
@@ -1248,26 +1288,33 @@ impl Store {
     ///
     /// Then it deletes the pending `NetBIOS` logons whose slot started more
     /// than 1 hour 10 minutes ago, and the learned (`NetBIOS` domain, realm)
-    /// pairs last seen more than 180 days ago, with the realms row of a
-    /// domain left with neither an operator mapping nor a learned realm;
+    /// pairs last seen longer ago than the history period, with the realms row
+    /// of a domain left with neither an operator mapping nor a learned realm;
     /// operator mappings are never deleted by retention (see
     /// [`dai_netbios_realms`](Self::dai_netbios_realms)).
     ///
-    /// Then, for the account tables, it deletes the logons dated more than
-    /// 180 days before the date of `now`, the account evidence whose time is
-    /// more than 180 days ago, each account alias that both was changed more
-    /// than 180 days ago and points at an account last seen more than 180
-    /// days ago (or at none), so an alias lasts at least 180 days after the
-    /// merge that made it and as long as later evidence keeps its account
-    /// seen, each `dai account devices` row whose last time is more than 180
-    /// days ago, so that the account's next use of the device is a first use
-    /// again, and then each account last seen more than 180 days ago that no
-    /// logon, account evidence row, alias or `dai account devices` row
-    /// refers to, with its canonical name and bare-name index entries; an
-    /// account a row still refers to stays, and one whose alias this run
-    /// deleted goes in the same run when nothing else refers to it.
-    /// A step that changes a binding or evidence row reads the address's IP
-    /// state for update first and writes it back.
+    /// Then it deletes the account bindings and device account sessions that
+    /// ended, and the RADIUS session state whose latest record is, longer ago
+    /// than the history period, and gives each of the first two with no end
+    /// whose last record plus inactivity time has passed that time as its end,
+    /// marked estimated.
+    ///
+    /// Then, for the account tables, it deletes the logons dated more days than
+    /// the history period before the date of `now`, the account evidence whose
+    /// time is longer ago than the period, each account alias that both was
+    /// changed longer ago than the period and points at an account last seen
+    /// longer ago than it (or at none), so an alias lasts at least the period
+    /// after the merge that made it and as long as later evidence keeps its
+    /// account seen, each `dai account devices` row whose last time is longer
+    /// ago than the period, so that the account's next use of the device is a
+    /// first use again, and then each account last seen longer ago than the
+    /// period that no logon, account evidence row, alias, `dai account devices`
+    /// row, account binding or device account session refers to, with its
+    /// canonical name and bare-name index entries; an account a row still
+    /// refers to stays, and one whose alias this run deleted goes in the same
+    /// run when nothing else refers to it. A step that changes a binding or
+    /// evidence row reads the address's IP state for update first and writes it
+    /// back.
     ///
     /// It commits in several transactions, each row's change atomic.
     ///
@@ -1282,8 +1329,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if a conflict of any customer is stored in the
-    /// earlier form, or if the database operation fails.
+    /// Returns an error if the settings or a conflict of any customer are
+    /// stored in the earlier form, or if the database operation fails.
     ///
     /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
     pub fn apply_dai_retention(&self, now: i64) -> Result<()> {
@@ -1372,7 +1419,8 @@ impl Store {
     ///   per device and prefix across renewals and merges, widening seen
     ///   times and keeping the body and attachment of the latest body `time`.
     ///   Prefix records never change bindings. Attributes retain the existing
-    ///   180-day retention, erase and split rules and do not classify devices.
+    ///   retention by the customer's history period, erase and split rules and
+    ///   do not classify devices.
     ///   Late address records replay all binding evidence at their site and
     ///   IP in time order, as late O1 records do; every other recomputation
     ///   replays O31 too. Replay resolves MAC ownership at body `time`, creates
@@ -1560,17 +1608,20 @@ impl Store {
     ///     split moves them with their calling MAC. On a device-account key
     ///     collision the later end wins, with open latest; re-derivation also
     ///     considers the other sessions sharing that key. Account products
-    ///     expire 180 days after their end; session state expires 180 days
-    ///     after its latest record, after which nothing from it is re-derived.
-    ///     While a session is retained, its records also restore unexpired
-    ///     account intervals whose indexed evidence has already expired.
-    ///     Replay never restores account products past their own 180-day end
-    ///     retention, even while their session records remain available.
-    ///     Reusing an expired session's NAS and session id leaves its retained
-    ///     account products intact until their own ends reach that limit.
-    ///     Account products protect their account from expiry. O27 evidence,
-    ///     including VPN, follows binding-evidence retention. Customer deletion
-    ///     removes all three families and online backup/restore preserves them.
+    ///     expire the customer's history period
+    ///     ([`DaiSettings::history_retention_days`]) after their end; session
+    ///     state expires that period after its latest record, after which
+    ///     nothing from it is re-derived. While a session is retained, its
+    ///     records also restore unexpired account intervals whose indexed
+    ///     evidence has already expired. Neither applying a late record nor
+    ///     replay writes an account product that ended longer ago than the
+    ///     period the settings have then, even while their session records
+    ///     remain available. Reusing an expired session's NAS and session id
+    ///     leaves its retained account products intact until their own ends
+    ///     reach that limit. Account products protect their account from
+    ///     expiry. O27 evidence, including VPN, follows binding-evidence
+    ///     retention. Customer deletion removes all three families and online
+    ///     backup/restore preserves them.
     /// - **Observed bodies.** O2 stores a DHCP fingerprint by customer, MAC
     ///   and body identifier hash, even without a device holding that MAC.
     ///   It touches no device or binding. O19 with services or TXT, every
@@ -3114,7 +3165,8 @@ impl Store {
     /// the first, backward). It stays valid when the device is merged into
     /// another between two pages, with either id as `device`.
     ///
-    /// Retention deletes an entry 180 days after its time.
+    /// Retention deletes an entry the customer's history period
+    /// ([`DaiSettings::history_retention_days`]) after its time.
     ///
     /// # Errors
     ///

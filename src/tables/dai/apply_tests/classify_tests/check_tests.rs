@@ -174,6 +174,7 @@ fn switch(store: &Store, on: bool, time: i64) {
         evidence_aging_secs: stored.evidence_aging_secs,
         kerberos_preauth_realms: stored.kerberos_preauth_realms,
         coverage_alert_percent: None,
+        history_retention_days: None,
     };
     store
         .dai()

@@ -1019,10 +1019,10 @@ fn setting_label_racing_loss_of_last_member_refuses_without_orphan_label() {
     let hash = listed(&f)[0].fingerprint_hash.clone();
     let store = Rc::clone(&f.store);
     set_before_operation_commit_hook(Box::new(move |_| {
-        store
-            .dai()
-            .apply_device_retention(m(1) + 180 * DAY + 1)
-            .unwrap();
+        let now = m(1) + 180 * DAY + 1;
+        let dai = store.dai();
+        let starts = dai.history_starts(now).unwrap();
+        dai.apply_device_retention(now, &starts).unwrap();
     }));
     let error = f
         .store
