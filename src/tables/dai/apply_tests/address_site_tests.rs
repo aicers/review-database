@@ -985,6 +985,42 @@ fn an_endpoint_id_gives_the_site_of_the_lookup_at_several_sites() {
 }
 
 #[test]
+fn the_items_of_one_call_are_answered_apart() {
+    let (f, sites) = multi_setup();
+    f.set_table(&[
+        row("10.0.0.0/8", None, &sites.east),
+        row("10.0.0.0/8", Some(E2), &sites.west),
+    ]);
+    let [e1, e2, e3] = [E1, E2, E3].map(|id| id.to_string());
+    let items = [
+        (&e3, X),
+        (&e1, X),
+        // E3 is an endpoint id in the first item and an unknown sensor here.
+        (&e3, EXTERNAL),
+        (&e2, X),
+        (&e2, "fd00::1"),
+    ]
+    .map(|(id, addr)| item(&[id], addr, DaiResolveWhen::At(m(5))));
+    let answers: Vec<Result<String, DaiResolveItemError>> = f
+        .store
+        .dai_resolve(CUSTOMER, &items, DaiResolveOptions::default(), m(60))
+        .unwrap()
+        .into_iter()
+        .map(|answer| answer.map(|answer| answer.site))
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            Err(DaiResolveItemError::NoSite),
+            Ok(sites.east),
+            Ok(sites.default),
+            Ok(sites.west),
+            Err(DaiResolveItemError::NoSite),
+        ]
+    );
+}
+
+#[test]
 fn an_endpoint_id_names_the_device_at_its_site() {
     let (f, sites) = multi_setup();
     f.applied(A, &Lease::ack(m(4), X, 1));
