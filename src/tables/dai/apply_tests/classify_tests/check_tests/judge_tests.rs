@@ -51,8 +51,7 @@ fn only_active_devices_that_are_not_ignored_match() {
     // Such a device is not counted as not judged either.
     f.alter(device, |row| row.verdict = Verdict::Ignored);
     f.evaluate_checks(NOW);
-    let state = f.check_state(Check::EolOs).unwrap();
-    assert!(state.evaluation.not_judged.is_empty());
+    assert!(f.evaluation(Check::EolOs).not_judged.is_empty());
     f.alter(device, |row| row.verdict = Verdict::Observed);
     assert_eq!(f.verdict(Check::EolOs, NOW), "os_unknown");
 }

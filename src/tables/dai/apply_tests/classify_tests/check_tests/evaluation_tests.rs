@@ -119,7 +119,7 @@ fn a_first_evaluation_is_a_baseline_and_later_ones_report_new_devices() {
     assert_eq!(f.rows(MATCHES), rows);
     assert_eq!(f.reported().len(), 1);
     assert_eq!(
-        f.check_state(CRITICAL).unwrap().evaluation,
+        f.evaluation(CRITICAL),
         DaiCheckEvaluation {
             evaluated_at: NOW + 2,
             matches: 3,
@@ -202,10 +202,7 @@ fn an_evaluation_that_stopped_halfway_is_completed_by_the_next() {
     // One transaction wrote 100 devices, and the state is the old one.
     assert_eq!(f.count(MATCHES), 100);
     assert_eq!(f.reported().len(), 100);
-    assert_eq!(
-        f.check_state(CRITICAL).unwrap().evaluation.evaluated_at,
-        NOW - 1
-    );
+    assert_eq!(f.evaluation(CRITICAL).evaluated_at, NOW - 1);
     assert_eq!(f.rows(STATE).len(), state.len());
     f.evaluate_checks(NOW + 1);
     assert_eq!(f.matching(CRITICAL), devices);
@@ -281,7 +278,7 @@ fn a_learning_baseline_that_stopped_between_two_checks_is_one_of_both_again() {
     fail_at(CheckPoint::StateWritten);
     f.store.evaluate_dai_checks(CUSTOMER, end - 1).unwrap_err();
     assert_eq!(f.rows(MATCHES), []);
-    let evaluated_at = |check| f.check_state(check).unwrap().evaluation.evaluated_at;
+    let evaluated_at = |check| f.evaluation(check).evaluated_at;
     assert_eq!(
         (evaluated_at(Check::EolOs), evaluated_at(CRITICAL)),
         (end - 1, NOW - 1)
@@ -296,6 +293,95 @@ fn a_learning_baseline_that_stopped_between_two_checks_is_one_of_both_again() {
 }
 
 // ---- Races ----
+
+#[test]
+fn a_baseline_that_failed_stays_unfinished_when_an_older_one_finishes() {
+    // In a learning period, and for a check that was never evaluated.
+    for learning in [true, false] {
+        let f = if learning { evaluated() } else { checked() };
+        let end = NOW + LEARNING;
+        if learning {
+            enable(&f.store, NOW);
+        }
+        let devices = f.add_critical(1..=150);
+        for device in &devices {
+            f.alter(*device, |row| row.owner = Some("Kim".to_string()));
+        }
+        // The first evaluation has its snapshot when the devices lose their
+        // owner, and finishes after the second has failed.
+        let changed = devices.clone();
+        at(&f, CheckPoint::Begun, move |store| {
+            for device in changed {
+                set_owner(store, device, "");
+            }
+            fail_at(CheckPoint::Written);
+            store.evaluate_dai_checks(CUSTOMER, end - 1).unwrap_err();
+        });
+        f.evaluate_checks(end - 2);
+        assert_eq!(f.count(MATCHES), 100);
+        assert_eq!(f.evaluation(CRITICAL).evaluated_at, end - 2);
+        f.evaluate_checks(end);
+        assert_eq!(f.matching(CRITICAL), devices);
+        assert_eq!(f.reported(), [], "{learning}");
+        // That one makes up for the failed one.
+        let new = f.add_critical([151])[0];
+        f.evaluate_checks(end + 1);
+        assert_eq!(f.reported(), [(CRITICAL, new)]);
+    }
+}
+
+#[test]
+fn a_baseline_is_finished_by_the_later_of_two_at_once() {
+    let f = checked();
+    let devices = f.add_critical([1, 2]);
+    at(&f, CheckPoint::Written, |store| {
+        store.evaluate_dai_checks(CUSTOMER, NOW + 1).unwrap();
+    });
+    f.evaluate_checks(NOW);
+    assert_eq!(f.matching(CRITICAL), devices);
+    let new = f.add_critical([3])[0];
+    f.evaluate_checks(NOW + 2);
+    assert_eq!(f.reported(), [(CRITICAL, new)]);
+}
+
+#[test]
+fn a_check_cleared_during_an_evaluation_starts_over() {
+    // While the evaluation writes, and before it marks its baselines.
+    for (point, learning) in [(CheckPoint::Written, false), (CheckPoint::Begun, true)] {
+        let f = evaluated();
+        let check = Check::EolOs;
+        let device = f.add(1, |_| {});
+        f.classify_as(device, system("Windows 7", ""));
+        f.input(device, Input::Ssdp("Windows 7//high"), NOW);
+        let end = NOW + LEARNING;
+        if learning {
+            enable(&f.store, NOW);
+            f.evaluate_checks(NOW);
+        }
+        at(&f, point, move |store| {
+            apply_pack(store, "20261219.1", |pack| pack.eol.clear());
+            store.evaluate_dai_checks(CUSTOMER, end - 1).unwrap();
+            apply_pack(store, "20261220.1", eol_pack);
+        });
+        f.evaluate_checks(end - 2);
+        assert_eq!(f.times(check), [], "{point:?}");
+        let reported = f.reported();
+        f.evaluate_checks(end);
+        assert_eq!(f.times(check), [(device, end)], "{point:?}");
+        assert_eq!(f.reported(), reported, "{point:?}");
+    }
+}
+
+#[test]
+fn an_unfinished_first_evaluation_reads_as_none() {
+    let f = checked();
+    f.add_critical([1]);
+    fail_at(CheckPoint::Written);
+    f.store.evaluate_dai_checks(CUSTOMER, NOW).unwrap_err();
+    assert!(f.check_state(CRITICAL).is_some());
+    let status = &f.store.dai_checks(CUSTOMER, NOW).unwrap().statuses[2];
+    assert_eq!(status.last_evaluation, None);
+}
 
 #[test]
 fn two_evaluations_at_once_write_and_report_each_match_once() {
@@ -342,7 +428,7 @@ fn settings_saved_during_an_evaluation_take_effect_in_it() {
         let state = f.check_state(Check::EolOs).unwrap();
         assert_eq!(state.baseline, Some(1));
         assert_eq!(
-            state.evaluation.not_judged,
+            f.evaluation(Check::EolOs).not_judged,
             BTreeMap::from([(NotJudged::OsUnknown, 1)])
         );
     }
@@ -396,7 +482,7 @@ fn a_changed_owner_is_judged_before_anything_is_written() {
         f.evaluate_checks(NOW);
         assert_eq!(f.matching(CRITICAL), [devices[1]]);
         assert_eq!(f.reported(), [(CRITICAL, devices[1])]);
-        assert_eq!(f.check_state(CRITICAL).unwrap().evaluation.matches, 1);
+        assert_eq!(f.evaluation(CRITICAL).matches, 1);
         // And the other way round: a match about to end holds again.
         f.alter(devices[1], |row| row.owner = Some("Lee".to_string()));
         let second = devices[1];
@@ -440,7 +526,7 @@ fn a_merge_during_an_evaluation_leaves_one_match() {
         at(&f, point, move |store| merge(store, survivor, &[absorbed]));
         f.evaluate_checks(NOW);
         assert_eq!(f.times(CRITICAL), [(survivor, NOW)], "{point:?}");
-        assert_eq!(f.check_state(CRITICAL).unwrap().evaluation.matches, 1);
+        assert_eq!(f.evaluation(CRITICAL).matches, 1);
         let reported = f.reported();
         assert!(reported.contains(&(CRITICAL, survivor)));
         assert_eq!(

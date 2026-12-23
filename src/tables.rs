@@ -378,7 +378,8 @@ pub(super) const DAI_COVERAGE_STATE: &str = "dai coverage state";
 pub(super) const DAI_CHECK_SETTINGS: &str = "dai check settings";
 /// The devices that match a check, keyed by (customer, check, device).
 pub(super) const DAI_CHECK_MATCHES: &str = "dai check matches";
-/// What the last evaluation of a check found, keyed by (customer, check).
+/// What the last evaluation of a check found and its unfinished baselines,
+/// keyed by (customer, check).
 pub(super) const DAI_CHECK_STATE: &str = "dai check state";
 /// The accounts of each customer; see `dai::account`.
 pub(super) const DAI_ACCOUNTS: &str = "dai accounts";

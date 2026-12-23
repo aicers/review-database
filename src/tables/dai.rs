@@ -116,7 +116,8 @@
 //! - `dai check matches`: the first match time and the reason of each match,
 //!   keyed by (customer, check, device);
 //! - `dai check state`: what the last finished evaluation of each check
-//!   found, keyed by (customer, check).
+//!   found, and the baselines of it that have not finished, keyed by
+//!   (customer, check).
 //!
 //! One more, `dai classification recompute`, holds a single row: how far
 //! bringing the devices of every customer to the applied classification pack

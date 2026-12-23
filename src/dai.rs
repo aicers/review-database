@@ -2719,7 +2719,8 @@ impl Store {
     /// The last evaluation of a check is stored when it has finished, so
     /// after an evaluation that failed halfway the next one completes the
     /// matches, reporting each new match once, or none if the failed one was
-    /// a baseline. Any number of evaluations of one customer may run at the
+    /// a baseline, also if another evaluation finished while the failed one
+    /// was running. Any number of evaluations of one customer may run at the
     /// same time. If the check settings are saved, or device identification is
     /// turned off and on again, during an evaluation, it starts over with the
     /// new settings; if device identification is turned off, or the customer

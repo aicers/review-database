@@ -9,7 +9,8 @@
 //! - `dai check matches`, keyed by (customer, check, device): a device that
 //!   matches a check, with the first match time and the reason;
 //! - `dai check state`, keyed by (customer, check): what the last finished
-//!   evaluation of the check found, and the baseline number it used.
+//!   evaluation of the check found, the baseline number of the last finished
+//!   baseline, and the marks of the unfinished ones.
 //!
 //! What each check matches is in `judge`. This module holds the settings,
 //! the evaluation and the reads.
@@ -20,15 +21,22 @@
 //! snapshot and then writes only what differs from the stored matches, in
 //! transactions of at most [`DEVICES_PER_TRANSACTION`] devices. A new match
 //! goes to the change feed in the transaction that adds its row, unless the
-//! evaluation is a *baseline* of the check. The state is written last, so a
-//! baseline that stopped halfway is a baseline again next time.
+//! evaluation is a *baseline* of the check. What an evaluation found is
+//! written last.
 //!
-//! In the learning period the stored states would not make the next
-//! evaluation a baseline. An evaluation in it therefore begins by clearing
-//! the baseline numbers of all of them in one transaction, and each check
-//! gets its number back with its new state. Otherwise a stop halfway, within
-//! a check or between two, would have an evaluation after the period report
-//! what the baseline was to keep silent.
+//! A baseline that stopped halfway has to be a baseline again next time,
+//! also if the learning period is over by then or another evaluation has
+//! finished meanwhile. So before it writes any match, an evaluation puts a
+//! mark of its own, in one transaction, on the state of every check it is a
+//! baseline of, and a check with a mark is a baseline. The mark goes when
+//!
+//! - the evaluation finishes the check, or
+//! - another baseline does whose snapshot has the mark. An evaluation takes
+//!   its snapshot before it marks, so that baseline saw all that the marked
+//!   one was to add.
+//!
+//! An evaluation that finishes while another is halfway therefore leaves the
+//! mark of the other.
 //!
 //! # Concurrency
 //!
@@ -418,12 +426,16 @@ pub(super) struct MatchRow {
 }
 
 /// The stored value of a `dai check state` row.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct StateRow {
-    /// The baseline number the evaluation used; `None` once a later
-    /// evaluation began in a learning period.
+    /// The baseline number the last finished baseline used; `None` if none
+    /// has finished.
     pub(super) baseline: Option<u64>,
-    pub(super) evaluation: DaiCheckEvaluation,
+    /// The marks of the baselines that began and have not finished, each a
+    /// random id. The check is a baseline while there is one.
+    pub(super) unfinished: BTreeSet<Uuid>,
+    /// `None` if no evaluation has finished.
+    pub(super) evaluation: Option<DaiCheckEvaluation>,
 }
 
 pub(super) fn check_key(customer: u32, check: DaiDeviceCheck) -> Vec<u8> {
@@ -454,6 +466,8 @@ fn decode_match_key(key: &[u8]) -> Result<Uuid> {
 /// What an evaluation began with, which every transaction of it holds
 /// against what is stored by then.
 struct Run {
+    /// The mark of its unfinished baselines, another for each snapshot.
+    id: Uuid,
     customer: u32,
     now: i64,
     last_enabled_time: Option<i64>,
@@ -666,6 +680,7 @@ impl Dai<'_> {
             return Ok(Step::Stop);
         }
         let run = Run {
+            id: uuid::Builder::from_random_bytes(rand::random()).into_uuid(),
             customer,
             now,
             last_enabled_time: dai_settings.last_enabled_time,
@@ -681,16 +696,20 @@ impl Dai<'_> {
             .map(|(device, row)| Subject::new(device, row))
             .collect();
         let judge = Judge::new(self, &snapshot, &run);
-        if run.learning {
-            let step = self.clear_baselines(&run)?;
-            if step != Step::Continue {
-                return Ok(step);
+        let mut judged = BTreeSet::new();
+        for check in DaiDeviceCheck::ALL {
+            if run.settings.checks.is_enabled(check)
+                && self.check_has_source(check, run.matcher.tables(), &snapshot, customer, now)?
+            {
+                judged.insert(check);
             }
         }
+        let step = self.mark_baselines(&run, &judged, &snapshot)?;
+        if step != Step::Continue {
+            return Ok(step);
+        }
         for check in DaiDeviceCheck::ALL {
-            let judged = run.settings.checks.is_enabled(check)
-                && self.check_has_source(check, run.matcher.tables(), &snapshot, customer, now)?;
-            let step = if judged {
+            let step = if judged.contains(&check) {
                 self.evaluate_check(&run, check, &judge, &subjects)?
             } else {
                 self.clear_check(&run, check)?
@@ -726,25 +745,43 @@ impl Dai<'_> {
         )
     }
 
-    /// Clears, in one transaction, the baseline number of every state of the
-    /// customer, so that each check is a baseline until an evaluation of it
-    /// has finished.
-    fn clear_baselines(&self, run: &Run) -> Result<Step> {
+    /// Puts, in one transaction, the mark of `run` on the state of every
+    /// check it is a baseline of by `snapshot`, so that each stays one until
+    /// a baseline that saw as much has finished.
+    ///
+    /// Only the checks `judged`, which the run evaluates, get a state if
+    /// they had none; the others are about to lose theirs.
+    fn mark_baselines(
+        &self,
+        run: &Run,
+        judged: &BTreeSet<DaiDeviceCheck>,
+        snapshot: &(impl DaiRead + ?Sized),
+    ) -> Result<Step> {
+        let mut baselines = Vec::new();
+        for check in DaiDeviceCheck::ALL {
+            let key = check_key(run.customer, check);
+            let seen: Option<StateRow> = Self::value_in(snapshot, &self.check_state, &key)?;
+            if run.is_baseline(check, seen.as_ref()) {
+                baselines.push((key, seen.is_none() && judged.contains(&check)));
+            }
+        }
+        if baselines.is_empty() {
+            return Ok(Step::Continue);
+        }
         self.write_if(|txn| {
             let step = self.step_of(txn, run)?;
             if step != Step::Continue {
                 return Ok((step, false));
             }
             let mut changed = false;
-            for check in DaiDeviceCheck::ALL {
-                let key = check_key(run.customer, check);
-                let state: Option<StateRow> = Self::get_row(txn, &self.check_state, &key)?;
-                if let Some(state) = state.filter(|state| state.baseline.is_some()) {
-                    let state = StateRow {
-                        baseline: None,
-                        ..state
-                    };
-                    Self::put_row(txn, &self.check_state, &key, &state)?;
+            for (key, may_add) in &baselines {
+                let stored: Option<StateRow> = Self::get_row(txn, &self.check_state, key)?;
+                // A state that is gone since the snapshot was cleared with
+                // its matches, which this run takes to be stored: without a
+                // mark it does not finish the baseline.
+                if let Some(mut state) = stored.or_else(|| may_add.then(StateRow::default)) {
+                    state.unfinished.insert(run.id);
+                    Self::put_row(txn, &self.check_state, key, &state)?;
                     changed = true;
                 }
             }
@@ -764,6 +801,8 @@ impl Dai<'_> {
         let prefix = check_key(run.customer, check);
         let state: Option<StateRow> = Self::value_in(judge.reader, &self.check_state, &prefix)?;
         let baseline = run.is_baseline(check, state.as_ref());
+        // The marks this evaluation makes up for if it is a baseline.
+        let seen = state.unwrap_or_default().unfinished;
         let mut stored = Self::matches_in(self, judge.reader, run.customer, check)?;
         let mut judged = BTreeMap::new();
         for subject in subjects {
@@ -818,17 +857,22 @@ impl Dai<'_> {
         let step = self.write_if(|txn| {
             let step = self.step_of(txn, run)?;
             if step == Step::Continue {
-                let row = StateRow {
-                    baseline: Some(run.settings.baseline(check)),
-                    evaluation: DaiCheckEvaluation {
-                        evaluated_at: run.now,
-                        // Counted as stored: a merge or another evaluation
-                        // may have changed them.
-                        matches: Self::scan(&self.check_matches, txn, &prefix)?.len(),
-                        not_judged: not_judged.clone(),
-                    },
-                };
-                Self::put_row(txn, &self.check_state, &prefix, &row)?;
+                let mut state: StateRow =
+                    Self::get_row(txn, &self.check_state, &prefix)?.unwrap_or_default();
+                // Without its mark, either a later baseline has finished, or
+                // the check was cleared meanwhile and is to start over.
+                if state.unfinished.remove(&run.id) {
+                    state.unfinished.retain(|mark| !seen.contains(mark));
+                    state.baseline = Some(run.settings.baseline(check));
+                }
+                state.evaluation = Some(DaiCheckEvaluation {
+                    evaluated_at: run.now,
+                    // Counted as stored: a merge or another evaluation may
+                    // have changed them.
+                    matches: Self::scan(&self.check_matches, txn, &prefix)?.len(),
+                    not_judged: not_judged.clone(),
+                });
+                Self::put_row(txn, &self.check_state, &prefix, &state)?;
             }
             Ok((step, step == Step::Continue))
         })?;
@@ -1053,7 +1097,7 @@ impl Dai<'_> {
                     check,
                     enabled,
                     has_source: self.check_has_source(check, &tables, &snapshot, customer, now)?,
-                    last_evaluation: state.map(|state| state.evaluation),
+                    last_evaluation: state.and_then(|state| state.evaluation),
                 })
             })
             .collect::<Result<_>>()?;
@@ -1123,6 +1167,9 @@ impl Run {
     /// is a baseline, which adds matches without reporting them.
     fn is_baseline(&self, check: DaiDeviceCheck, state: Option<&StateRow>) -> bool {
         self.learning
-            || state.is_none_or(|state| state.baseline != Some(self.settings.baseline(check)))
+            || state.is_none_or(|state| {
+                !state.unfinished.is_empty()
+                    || state.baseline != Some(self.settings.baseline(check))
+            })
     }
 }

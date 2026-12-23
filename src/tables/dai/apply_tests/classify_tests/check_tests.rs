@@ -417,14 +417,18 @@ impl Fixture {
             .unwrap()
     }
 
+    /// Returns what the last finished evaluation of `check` found.
+    fn evaluation(&self, check: Check) -> DaiCheckEvaluation {
+        self.check_state(check)
+            .and_then(|state| state.evaluation)
+            .expect("an evaluated check")
+    }
+
     /// Evaluates at `now` and returns what `check` says of the only device
     /// there is: `match`, `none` or why it was not judged.
     fn verdict(&self, check: Check, now: i64) -> &'static str {
         self.evaluate_checks(now);
-        let evaluation = self
-            .check_state(check)
-            .expect("an evaluated check")
-            .evaluation;
+        let evaluation = self.evaluation(check);
         assert_eq!(evaluation.evaluated_at, now);
         assert_eq!(evaluation.matches, self.stored_matches(check).len());
         let not_judged: Vec<_> = evaluation.not_judged.into_iter().collect();
