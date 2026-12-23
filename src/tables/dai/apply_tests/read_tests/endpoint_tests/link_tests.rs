@@ -539,6 +539,27 @@ fn an_endpoint_waits_a_day_for_evidence() {
 }
 
 #[test]
+fn an_endpoint_waits_only_for_a_device_that_lacks_nothing_but_evidence() {
+    // Without and with a MAC that the endpoint never reported.
+    for unfit in [false, true] {
+        let mut w = world();
+        let holder = w.leased(lan(1), "10.0.0.1", m(0));
+        if unfit {
+            w.give(holder, &mac_id(7));
+        }
+        w.interfaces(1, &[(LAN, lan(1))], m(10));
+        w.alive(1, m(11));
+        assert_eq!(w.device_of(1).is_some(), unfit);
+        assert_ne!(w.device_of(1), Some(holder));
+        assert_eq!(
+            (w.queue(), w.candidates()),
+            (BTreeMap::new(), BTreeMap::new())
+        );
+        w.assert_replays_write_nothing(m(12));
+    }
+}
+
+#[test]
 fn evidence_that_arrives_during_the_wait_links_the_endpoint() {
     let mut w = world();
     let holder = w.leased(lan(1), "10.0.0.1", m(0));
