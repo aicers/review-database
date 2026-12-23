@@ -28,15 +28,20 @@
 //! also if the learning period is over by then or another evaluation has
 //! finished meanwhile. So before it writes any match, an evaluation puts a
 //! mark of its own, in one transaction, on the state of every check it is a
-//! baseline of, and a check with a mark is a baseline. The mark goes when
+//! baseline of, and a check with a mark is a baseline. The mark counts the
+//! transactions the evaluation has written matches of the check in. It goes
+//! when
 //!
 //! - the evaluation finishes the check, or
-//! - another baseline does whose snapshot has the mark. An evaluation takes
-//!   its snapshot before it marks, so that baseline saw all that the marked
-//!   one was to add.
+//! - another baseline does whose snapshot has the mark with the same count,
+//!   and so all that the marked one has written.
 //!
-//! An evaluation that finishes while another is halfway therefore leaves the
-//! mark of the other.
+//! In the second case the marked evaluation may still be running, and would
+//! go on to judge changed devices again and add matches the other did not
+//! see. So an evaluation holds what it began as against the state in every
+//! transaction: a baseline whose mark is gone starts over from a new
+//! snapshot, and so does an evaluation that is no baseline once the check
+//! has become one. Each time it does, another evaluation has got further.
 //!
 //! # Concurrency
 //!
@@ -49,6 +54,8 @@
 //!   the customer, which removes the settings, stops it. A deletion removes
 //!   the matches and states after the settings, when no evaluation can add
 //!   one any more.
+//! - A check whose state is no longer one the evaluation can go on with, as
+//!   described above, starts it over, also if the check was cleared.
 //! - A device whose version or whose stored match is no longer the one it was
 //!   judged by is judged again in the transaction.
 //! - A merge reads the match keys of every merged device for update, so it
@@ -431,9 +438,10 @@ pub(super) struct StateRow {
     /// The baseline number the last finished baseline used; `None` if none
     /// has finished.
     pub(super) baseline: Option<u64>,
-    /// The marks of the baselines that began and have not finished, each a
-    /// random id. The check is a baseline while there is one.
-    pub(super) unfinished: BTreeSet<Uuid>,
+    /// The marks of the baselines that began and have not finished: the
+    /// random id of each, with the number of transactions it has written
+    /// matches of the check in. The check is a baseline while there is one.
+    pub(super) unfinished: BTreeMap<Uuid, u64>,
     /// `None` if no evaluation has finished.
     pub(super) evaluation: Option<DaiCheckEvaluation>,
 }
@@ -480,9 +488,10 @@ struct Run {
 /// How an evaluation goes on after one of its transactions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Step {
-    /// The settings are those the evaluation began with.
+    /// Nothing the evaluation began with has changed.
     Continue,
-    /// They changed: it starts over.
+    /// They changed, or the state of a check did in a way the evaluation
+    /// cannot go on with: it starts over.
     Restart,
     /// Device identification is off.
     Stop,
@@ -527,6 +536,8 @@ pub(super) type CheckHook = Box<dyn FnOnce(&rocksdb::OptimisticTransactionDB) ->
 pub(super) enum CheckPoint {
     /// The snapshot is taken and nothing is written.
     Begun,
+    /// The baselines are marked and no match is written.
+    Marked,
     /// A transaction writing matches is about to commit.
     Committing,
     /// A transaction writing matches has committed.
@@ -708,6 +719,8 @@ impl Dai<'_> {
         if step != Step::Continue {
             return Ok(step);
         }
+        #[cfg(test)]
+        run_check_hook(CheckPoint::Marked, self.db)?;
         for check in DaiDeviceCheck::ALL {
             let step = if judged.contains(&check) {
                 self.evaluate_check(&run, check, &judge, &subjects)?
@@ -745,12 +758,43 @@ impl Dai<'_> {
         )
     }
 
+    /// Returns how `run` goes on with `check`, which it began as a `baseline`
+    /// or not, by what `txn` reads for update, with the state of the check.
+    fn step_of_check(
+        &self,
+        txn: &Txn<'_>,
+        run: &Run,
+        check: DaiDeviceCheck,
+        baseline: bool,
+    ) -> Result<(Step, StateRow)> {
+        let step = self.step_of(txn, run)?;
+        let state: Option<StateRow> =
+            Self::get_row(txn, &self.check_state, &check_key(run.customer, check))?;
+        let holds = if baseline {
+            // Without its mark, a later baseline has finished or the check
+            // was cleared, and nothing would tell that this one is halfway.
+            state
+                .as_ref()
+                .is_some_and(|state| state.unfinished.contains_key(&run.id))
+        } else {
+            !run.is_baseline(check, state.as_ref())
+        };
+        let step = if step == Step::Continue && !holds {
+            Step::Restart
+        } else {
+            step
+        };
+        Ok((step, state.unwrap_or_default()))
+    }
+
     /// Puts, in one transaction, the mark of `run` on the state of every
     /// check it is a baseline of by `snapshot`, so that each stays one until
     /// a baseline that saw as much has finished.
     ///
     /// Only the checks `judged`, which the run evaluates, get a state if
-    /// they had none; the others are about to lose theirs.
+    /// they had none; the others are about to lose theirs. If one of `judged`
+    /// lost its state since the snapshot, it was cleared with the matches the
+    /// run takes to be stored, and the run starts over.
     fn mark_baselines(
         &self,
         run: &Run,
@@ -762,7 +806,7 @@ impl Dai<'_> {
             let key = check_key(run.customer, check);
             let seen: Option<StateRow> = Self::value_in(snapshot, &self.check_state, &key)?;
             if run.is_baseline(check, seen.as_ref()) {
-                baselines.push((key, seen.is_none() && judged.contains(&check)));
+                baselines.push((key, seen.is_some(), judged.contains(&check)));
             }
         }
         if baselines.is_empty() {
@@ -774,13 +818,13 @@ impl Dai<'_> {
                 return Ok((step, false));
             }
             let mut changed = false;
-            for (key, may_add) in &baselines {
+            for (key, had_state, is_judged) in &baselines {
                 let stored: Option<StateRow> = Self::get_row(txn, &self.check_state, key)?;
-                // A state that is gone since the snapshot was cleared with
-                // its matches, which this run takes to be stored: without a
-                // mark it does not finish the baseline.
-                if let Some(mut state) = stored.or_else(|| may_add.then(StateRow::default)) {
-                    state.unfinished.insert(run.id);
+                if stored.is_none() && *is_judged && *had_state {
+                    return Ok((Step::Restart, false));
+                }
+                if let Some(mut state) = stored.or_else(|| is_judged.then(StateRow::default)) {
+                    state.unfinished.insert(run.id, 0);
                     Self::put_row(txn, &self.check_state, key, &state)?;
                     changed = true;
                 }
@@ -855,14 +899,14 @@ impl Dai<'_> {
             }
         }
         let step = self.write_if(|txn| {
-            let step = self.step_of(txn, run)?;
+            let (step, mut state) = self.step_of_check(txn, run, check, baseline)?;
             if step == Step::Continue {
-                let mut state: StateRow =
-                    Self::get_row(txn, &self.check_state, &prefix)?.unwrap_or_default();
-                // Without its mark, either a later baseline has finished, or
-                // the check was cleared meanwhile and is to start over.
-                if state.unfinished.remove(&run.id) {
-                    state.unfinished.retain(|mark| !seen.contains(mark));
+                if baseline {
+                    state.unfinished.remove(&run.id);
+                    // One that has written since the snapshot stays.
+                    state
+                        .unfinished
+                        .retain(|mark, written| seen.get(mark) != Some(written));
                     state.baseline = Some(run.settings.baseline(check));
                 }
                 state.evaluation = Some(DaiCheckEvaluation {
@@ -885,8 +929,8 @@ impl Dai<'_> {
     /// them, and returns the outcome of each device it judged again or found
     /// gone.
     ///
-    /// Each new match is appended to the change feed unless the evaluation
-    /// began as a `baseline`, or is one by the state as it is by now.
+    /// Each new match is appended to the change feed unless the evaluation is
+    /// a `baseline`, which counts the transaction in its mark instead.
     fn write_matches(
         &self,
         run: &Run,
@@ -897,13 +941,10 @@ impl Dai<'_> {
     ) -> Result<(Step, Vec<(Uuid, Outcome)>)> {
         let customer = run.customer;
         self.write_if(|txn| {
-            let step = self.step_of(txn, run)?;
+            let (step, mut state) = self.step_of_check(txn, run, check, baseline)?;
             if step != Step::Continue {
                 return Ok(((step, Vec::new()), false));
             }
-            let state: Option<StateRow> =
-                Self::get_row(txn, &self.check_state, &check_key(customer, check))?;
-            let baseline = baseline || run.is_baseline(check, state.as_ref());
             let judge = Judge::new(self, txn, run);
             let mut outcomes = Vec::new();
             let mut added = Vec::new();
@@ -944,7 +985,11 @@ impl Dai<'_> {
                 }
                 outcomes.extend(again.map(|outcome| (device, outcome)));
             }
-            if !baseline {
+            if baseline {
+                let written = state.unfinished.entry(run.id).or_default();
+                *written = written.wrapping_add(1);
+                Self::put_row(txn, &self.check_state, &check_key(customer, check), &state)?;
+            } else {
                 self.append_changes(txn, customer, run.now, run.now, added)?;
             }
             #[cfg(test)]

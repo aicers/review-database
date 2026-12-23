@@ -1,6 +1,8 @@
 //! Tests of the evaluation: baselines, new and ended matches, failures and
 //! races, merges, the reads, deletion and restore.
 
+use std::sync::mpsc;
+
 use anyhow::bail;
 
 use super::*;
@@ -330,6 +332,131 @@ fn a_baseline_that_failed_stays_unfinished_when_an_older_one_finishes() {
     }
 }
 
+/// Sets, or with an empty `owner` clears, the owner of each of `devices`.
+fn set_owners(store: &Store, devices: &[Uuid], owner: &str) {
+    for &device in devices {
+        set_owner(store, device, owner);
+    }
+}
+
+#[test]
+fn a_baseline_another_one_finished_starts_over() {
+    // In a learning period, and for a check that was never evaluated.
+    for learning in [true, false] {
+        let f = if learning { evaluated() } else { checked() };
+        let end = NOW + LEARNING;
+        if learning {
+            enable(&f.store, NOW);
+        }
+        let devices = f.add_critical(1..=150);
+        // The second evaluation sees the mark of the first and no match, and
+        // the devices match again when the first goes on, which then fails.
+        let changed = devices.clone();
+        at(&f, CheckPoint::Marked, move |store| {
+            set_owners(store, &changed, "Kim");
+            store.evaluate_dai_checks(CUSTOMER, end - 1).unwrap();
+            set_owners(store, &changed, "");
+            fail_at(CheckPoint::Written);
+        });
+        f.store.evaluate_dai_checks(CUSTOMER, end - 2).unwrap_err();
+        assert_eq!(f.count(MATCHES), 100);
+        f.evaluate_checks(end);
+        assert_eq!(f.matching(CRITICAL), devices);
+        // The first starts over: in the learning period as a baseline, and
+        // otherwise as one that reports what is new since the second.
+        let mut reported: Vec<_> = f.reported().into_iter().map(|(_, d)| d).collect();
+        reported.sort_unstable();
+        let expected = if learning { vec![] } else { devices };
+        assert_eq!(reported, expected, "{learning}");
+    }
+}
+
+#[test]
+fn a_baseline_that_wrote_since_the_snapshot_of_another_stays_unfinished() {
+    // The first evaluation fails before the second finishes, or goes on after.
+    for fails in [true, false] {
+        let f = checked();
+        let devices = f.add_critical(1..=150);
+        let (marked, is_marked) = mpsc::channel();
+        let (go_on, may_go_on) = mpsc::channel();
+        let (written, is_written) = mpsc::channel();
+        let (end, may_end) = mpsc::channel::<()>();
+        let store: &Store = &f.store;
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || {
+                set_check_hook(
+                    CheckPoint::Marked,
+                    Box::new(move |_| {
+                        marked.send(())?;
+                        Ok(may_go_on.recv()?)
+                    }),
+                );
+                set_check_hook(
+                    CheckPoint::Written,
+                    Box::new(move |_| {
+                        written.send(())?;
+                        may_end.recv()?;
+                        if fails {
+                            bail!("stopped");
+                        }
+                        Ok(())
+                    }),
+                );
+                store.evaluate_dai_checks(CUSTOMER, NOW)
+            });
+            is_marked.recv().unwrap();
+            set_owners(store, &devices, "Kim");
+            // The snapshot of the second has the mark of the first and no
+            // device that matches; then the first writes 100 matches.
+            let (changed, at_once) = (devices.clone(), end.clone());
+            at(&f, CheckPoint::Begun, move |store| {
+                set_owners(store, &changed, "");
+                go_on.send(()).unwrap();
+                is_written.recv().unwrap();
+                if fails {
+                    at_once.send(()).unwrap();
+                }
+            });
+            f.evaluate_checks(NOW + 1);
+            assert_eq!(f.count(MATCHES), 100);
+            if !fails {
+                end.send(()).unwrap();
+            }
+            assert_eq!(first.join().unwrap().is_err(), fails);
+        });
+        assert_eq!(f.count(MATCHES), if fails { 100 } else { 150 });
+        f.evaluate_checks(NOW + 2);
+        assert_eq!(f.matching(CRITICAL), devices);
+        assert_eq!(f.reported(), [], "{fails}");
+        let new = f.add_critical([151])[0];
+        f.evaluate_checks(NOW + 3);
+        assert_eq!(f.reported(), [(CRITICAL, new)]);
+    }
+}
+
+#[test]
+fn an_evaluation_whose_check_became_a_baseline_starts_over_as_one() {
+    let f = evaluated();
+    enable(&f.store, NOW);
+    let end = NOW + LEARNING;
+    let devices = f.add_critical(1..=150);
+    // The evaluation is past the learning period, and one that is not marks
+    // the check and fails before the first writes.
+    at(&f, CheckPoint::Marked, move |store| {
+        fail_at(CheckPoint::Marked);
+        store.evaluate_dai_checks(CUSTOMER, end - 1).unwrap_err();
+        fail_at(CheckPoint::Written);
+    });
+    f.store.evaluate_dai_checks(CUSTOMER, end).unwrap_err();
+    assert_eq!(f.count(MATCHES), 100);
+    // Its own mark is there beside that of the other.
+    assert_eq!(f.check_state(CRITICAL).unwrap().unfinished.len(), 2);
+    f.evaluate_checks(end + 1);
+    assert_eq!(f.matching(CRITICAL), devices);
+    assert_eq!(f.reported(), []);
+    assert_eq!(f.check_state(CRITICAL).unwrap().unfinished, BTreeMap::new());
+}
+
 #[test]
 fn a_baseline_is_finished_by_the_later_of_two_at_once() {
     let f = checked();
@@ -364,10 +491,19 @@ fn a_check_cleared_during_an_evaluation_starts_over() {
             apply_pack(store, "20261220.1", eol_pack);
         });
         f.evaluate_checks(end - 2);
-        assert_eq!(f.times(check), [], "{point:?}");
-        let reported = f.reported();
+        // It found the check cleared and is the baseline that follows.
+        assert_eq!(f.times(check), [(device, end - 2)], "{point:?}");
+        let state = f.check_state(check).unwrap();
+        assert_eq!(state.baseline, Some(0));
+        assert_eq!(state.evaluation.unwrap().matches, 1);
+        let reported = if learning {
+            vec![]
+        } else {
+            vec![(check, device)]
+        };
+        assert_eq!(f.reported(), reported, "{point:?}");
         f.evaluate_checks(end);
-        assert_eq!(f.times(check), [(device, end)], "{point:?}");
+        assert_eq!(f.times(check), [(device, end - 2)], "{point:?}");
         assert_eq!(f.reported(), reported, "{point:?}");
     }
 }

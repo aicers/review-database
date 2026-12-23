@@ -2721,11 +2721,14 @@ impl Store {
     /// matches, reporting each new match once, or none if the failed one was
     /// a baseline, also if another evaluation finished while the failed one
     /// was running. Any number of evaluations of one customer may run at the
-    /// same time. If the check settings are saved, or device identification is
-    /// turned off and on again, during an evaluation, it starts over with the
-    /// new settings; if device identification is turned off, or the customer
-    /// deleted, it stops. A device changed meanwhile is judged again before
-    /// anything is written for it, and one merged away is skipped.
+    /// same time. One starts over if another has meanwhile finished the
+    /// baseline it was making, deleted the matches of a check, or begun a
+    /// baseline of a check it was to report. If the check settings are saved,
+    /// or device identification is turned off and on again, during an
+    /// evaluation, it starts over with the new settings; if device
+    /// identification is turned off, or the customer deleted, it stops. A
+    /// device changed meanwhile is judged again before anything is written
+    /// for it, and one merged away is skipped.
     ///
     /// # Errors
     ///
