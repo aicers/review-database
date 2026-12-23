@@ -226,6 +226,7 @@ fn settings_update(enabled: bool) -> DaiSettingsUpdate {
         kerberos_preauth_realms: names(&["EXAMPLE.COM", "CORP.EXAMPLE"]),
         coverage_alert_percent: None,
         history_retention_days: None,
+        host_kinds: None,
     }
 }
 
@@ -339,6 +340,14 @@ fn a_customer_without_settings_reads_the_defaults() {
             relay_revision: 0,
             shared_ip_revision: 0,
             netbios_revision: 0,
+            host_kinds: HOST_KINDS
+                .into_iter()
+                .map(|kind| DaiObservationKindSetting {
+                    kind,
+                    enabled: true,
+                    enabled_at: None,
+                })
+                .collect(),
         }
     );
     assert_eq!(f.store.dai_sites(CUSTOMER).unwrap(), Vec::new());
@@ -677,6 +686,11 @@ fn an_always_on_or_repeated_kind_is_refused() {
     let before = f.dump();
     for kinds in [
         vec![DaiObservationKind::DhcpLease],
+        vec![DaiObservationKind::DcLog],
+        vec![DaiObservationKind::WindowsLogon],
+        vec![DaiObservationKind::LinuxLogon],
+        vec![DaiObservationKind::HostState],
+        vec![DaiObservationKind::EndpointReport],
         vec![DaiObservationKind::ArpPair, DaiObservationKind::IpActivity],
         vec![DaiObservationKind::ArpPair, DaiObservationKind::ArpPair],
         vec![
@@ -750,6 +764,226 @@ fn changing_the_enabled_kinds_increments_every_sensor_epoch() {
     dai.set_settings(CUSTOMER, 4, &kinds_update(true, &fewer), &at(0, 0))
         .unwrap();
     assert_eq!(f.epochs(&[A, B, C, D]), [3, 3, 3, 0]);
+}
+
+/// An update that keeps every other setting's value and has the host kinds
+/// `host_kinds` on, or keeps them for `None`.
+fn host_update(enabled: bool, host_kinds: Option<&[DaiObservationKind]>) -> DaiSettingsUpdate {
+    DaiSettingsUpdate {
+        host_kinds: host_kinds.map(<[_]>::to_vec),
+        ..settings_update(enabled)
+    }
+}
+
+#[test]
+fn every_host_kind_is_on_by_default_and_kept_by_a_save_without_the_field() {
+    let f = setup();
+    let dai = f.dai();
+    let settings = f.store.dai_settings(CUSTOMER).unwrap();
+    assert_eq!(settings.enabled_host_kinds(), HOST_KINDS);
+    for kind in HOST_KINDS {
+        assert!(settings.is_kind_enabled(kind), "{kind:?}");
+        assert_eq!(settings.effective_enable_time(kind), None);
+    }
+    // A name of a source of evidence is never on.
+    assert!(!settings.is_kind_enabled(DaiObservationKind::EndpointReport));
+
+    let saved = dai
+        .set_settings(CUSTOMER, 0, &host_update(true, None), &at(1, 0))
+        .unwrap();
+    assert_eq!(saved.host_kinds, settings.host_kinds);
+    // Values other than the default are kept as well, with their times.
+    let some = [DaiObservationKind::HostState, DaiObservationKind::DcLog];
+    let off = dai
+        .set_settings(CUSTOMER, 1, &host_update(true, Some(&[])), &at(2, 0))
+        .unwrap();
+    assert_eq!(off.enabled_host_kinds(), []);
+    let on = dai
+        .set_settings(CUSTOMER, 2, &host_update(true, Some(&some)), &at(3, 0))
+        .unwrap();
+    let kept = dai
+        .set_settings(CUSTOMER, 3, &host_update(true, None), &at(4, 0))
+        .unwrap();
+    assert_eq!(kept.host_kinds, on.host_kinds);
+    assert_eq!(
+        kept.enabled_host_kinds(),
+        [DaiObservationKind::DcLog, DaiObservationKind::HostState]
+    );
+    assert_eq!(f.store.dai_settings(CUSTOMER).unwrap(), kept);
+}
+
+#[test]
+fn each_host_kind_is_turned_on_alone_and_records_when() {
+    for kind in HOST_KINDS {
+        let f = setup();
+        let dai = f.dai();
+        let only = dai
+            .set_settings(CUSTOMER, 0, &host_update(true, Some(&[kind])), &at(1, 0))
+            .unwrap();
+        assert_eq!(only.enabled_host_kinds(), [kind]);
+        for other in HOST_KINDS {
+            assert_eq!(only.is_kind_enabled(other), other == kind, "{other:?}");
+        }
+        // It was on before, so it has no time of its own.
+        assert_eq!(only.effective_enable_time(kind), Some(at(1, 0)));
+        dai.set_settings(CUSTOMER, 1, &host_update(true, Some(&[])), &at(2, 0))
+            .unwrap();
+        let again = dai
+            .set_settings(CUSTOMER, 2, &host_update(true, Some(&[kind])), &at(3, 0))
+            .unwrap();
+        assert_eq!(
+            again.host_kinds,
+            HOST_KINDS.map(|other| DaiObservationKindSetting {
+                kind: other,
+                enabled: other == kind,
+                enabled_at: (other == kind).then(|| at(3, 0)),
+            })
+        );
+        assert_eq!(again.effective_enable_time(kind), Some(at(3, 0)));
+        // Left on, it keeps the time.
+        let left = dai
+            .set_settings(
+                CUSTOMER,
+                3,
+                &host_update(true, Some(&HOST_KINDS)),
+                &at(4, 0),
+            )
+            .unwrap();
+        assert_eq!(left.effective_enable_time(kind), Some(at(3, 0)));
+        assert_eq!(left.enabled_host_kinds(), HOST_KINDS);
+        // The settable sensor kinds are as they were.
+        assert_eq!(
+            left.observation_kinds,
+            DaiSettings::default().observation_kinds
+        );
+    }
+}
+
+#[test]
+fn a_kind_that_is_no_host_kind_or_repeated_is_refused() {
+    let f = setup();
+    let before = f.dump();
+    let others = KINDS
+        .into_iter()
+        .chain([DaiObservationKind::EndpointReport])
+        .map(|kind| vec![DaiObservationKind::DcLog, kind]);
+    let repeated = HOST_KINDS.map(|kind| vec![kind, DaiObservationKind::ArpPair, kind]);
+    let twice = HOST_KINDS.map(|kind| vec![kind, kind]);
+    for kinds in others.chain(repeated).chain(twice) {
+        let err = f
+            .store
+            .set_dai_settings(CUSTOMER, 0, &host_update(true, Some(&kinds)))
+            .unwrap_err();
+        assert_eq!(
+            dai_error(&err),
+            &DaiConfigError::InvalidSettings {
+                field: "host_kinds"
+            },
+            "{kinds:?}"
+        );
+    }
+    assert_eq!(f.dump(), before);
+}
+
+#[test]
+fn a_save_of_host_kinds_alone_changes_no_epoch_and_no_cursor() {
+    let f = setup();
+    let dai = f.dai();
+    dai.set_settings(CUSTOMER, 0, &host_update(true, None), &at(0, 0))
+        .unwrap();
+    f.store
+        .dai_cursors(&names(&[A, B, C, D]), at(1, 0))
+        .unwrap();
+    let state = |f: &Fixture| {
+        let cursors = Map::open(f.db(), super::super::DAI_CURSORS).unwrap();
+        let states = Map::open(f.db(), super::super::DAI_SENSOR_STATE).unwrap();
+        let txn = f.db().transaction();
+        (
+            f.epochs(&[A, B, C, D]),
+            Dai::scan(&cursors, &txn, &[]).unwrap(),
+            Dai::scan(&states, &txn, &[]).unwrap(),
+        )
+    };
+    let before = state(&f);
+    assert_ne!(before.1, Vec::new());
+    let mut revision = 1;
+    for kinds in [
+        &[][..],
+        &[DaiObservationKind::DcLog],
+        &[DaiObservationKind::HostState],
+        &HOST_KINDS,
+    ] {
+        let settings = dai
+            .set_settings(
+                CUSTOMER,
+                revision,
+                &host_update(true, Some(kinds)),
+                &at(10, 0),
+            )
+            .unwrap();
+        revision += 1;
+        assert_eq!(settings.revision, revision);
+        assert_eq!(state(&f), before, "{kinds:?}");
+    }
+}
+
+#[test]
+fn settings_stored_without_the_host_kinds_are_an_error() {
+    let f = setup();
+    let stored = DaiSettings::default();
+    // The fields of a row stored before the host kinds were one, in order.
+    let earlier = (
+        true,
+        Some(at(0, 0)),
+        Some(at(0, 0)),
+        stored.observation_kinds,
+        stored.inactivity_multiplier,
+        stored.no_lease_inactivity_secs,
+        stored.evidence_aging_secs,
+        stored.kerberos_preauth_realms,
+        stored.coverage_alert_percent,
+        stored.history_retention_days,
+        [1_u64, 0, 0, 0],
+    );
+    let settings = f
+        .db()
+        .cf_handle(super::super::DAI_CUSTOMER_SETTINGS)
+        .unwrap();
+    f.db()
+        .put_cf(
+            settings,
+            customer_key(CUSTOMER),
+            super::super::serialize(&earlier).unwrap(),
+        )
+        .unwrap();
+    assert!(f.store.dai_settings(CUSTOMER).is_err());
+}
+
+#[test]
+fn every_kind_number_reads_back_as_its_kind() {
+    let assigned: Vec<DaiObservationKind> = KINDS
+        .into_iter()
+        .chain(HOST_KINDS)
+        .chain([DaiObservationKind::EndpointReport])
+        .collect();
+    for kind in &assigned {
+        assert_eq!(kind_from_number(kind_number(*kind)), Some(*kind));
+    }
+    assert_eq!(
+        [13, 14, 15, 16, 23].map(kind_from_number),
+        [
+            Some(DaiObservationKind::DcLog),
+            Some(DaiObservationKind::WindowsLogon),
+            Some(DaiObservationKind::LinuxLogon),
+            Some(DaiObservationKind::HostState),
+            Some(DaiObservationKind::EndpointReport),
+        ]
+    );
+    let read = (0..=u8::MAX).filter_map(kind_from_number).count();
+    assert_eq!(read, assigned.len());
+    for number in [0, 9, 12, 17, 18, 24, 26, 30, 33, 35, 36, u8::MAX] {
+        assert_eq!(kind_from_number(number), None, "{number}");
+    }
 }
 
 // ---- Sites ----

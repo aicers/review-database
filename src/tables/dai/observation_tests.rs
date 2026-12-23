@@ -124,6 +124,7 @@ fn settings_update(enabled: bool) -> DaiSettingsUpdate {
         kerberos_preauth_realms: Vec::new(),
         coverage_alert_percent: None,
         history_retention_days: None,
+        host_kinds: None,
     }
 }
 
@@ -2881,4 +2882,5 @@ fn observation_keys_read_back_and_order_by_their_components() {
 }
 
 #[cfg(test)]
+mod host_tests;
 mod kind_tests;

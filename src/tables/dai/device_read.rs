@@ -241,7 +241,7 @@ pub struct DaiTimeRange {
 
 impl DaiTimeRange {
     /// Returns whether `[first, last]` overlaps the range.
-    fn overlaps(self, first: i64, last: i64) -> bool {
+    pub(super) fn overlaps(self, first: i64, last: i64) -> bool {
         first <= self.to && last >= self.from
     }
 }

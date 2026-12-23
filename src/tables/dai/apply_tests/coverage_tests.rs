@@ -132,6 +132,7 @@ impl Fixture {
             kerberos_preauth_realms: stored.kerberos_preauth_realms,
             coverage_alert_percent: None,
             history_retention_days: None,
+            host_kinds: None,
         };
         change(&mut update);
         self.dai()
@@ -902,6 +903,7 @@ fn a_settings_save_and_an_evaluation_do_not_cross() {
             kerberos_preauth_realms: stored.kerberos_preauth_realms,
             coverage_alert_percent: Some(40),
             history_retention_days: None,
+            host_kinds: None,
         };
         dai.set_settings(CUSTOMER, stored.revision, &update, &h(3))
             .unwrap();
@@ -970,6 +972,7 @@ fn alert_other(f: &Fixture) {
         kerberos_preauth_realms: Vec::new(),
         coverage_alert_percent: None,
         history_retention_days: None,
+        host_kinds: None,
     };
     f.dai().set_settings(OTHER, 0, &update, &NOON).unwrap();
     let site = f.store.ensure_default_site(OTHER).unwrap();

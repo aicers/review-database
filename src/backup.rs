@@ -1366,7 +1366,7 @@ mod tests {
                                       \"dai device identifiers\", \"dai devices\", \"dai dhcp fingerprints\", \
                                       \"dai duplicate candidates\", \
                                       \"dai earliest pending\", \"dai evidence\", \
-                                      \"dai fingerprint labels\", \"dai fixed ips\", \"dai ip activity\", \"dai ip os families\", \"dai ip state\", \
+                                      \"dai fingerprint labels\", \"dai fixed ips\", \"dai host gaps\", \"dai host observations\", \"dai host status\", \"dai ip activity\", \"dai ip os families\", \"dai ip state\", \
                                       \"dai logons\", \"dai meta\", \"dai netbios pending\", \
                                       \"dai netbios realms\", \"dai observation summaries\", \
                                       \"dai observations\", \"dai pending\", \"dai radius sessions\", \
@@ -1466,6 +1466,9 @@ mod tests {
     const CHECK_FAMILIES: [&str; 3] =
         ["dai check matches", "dai check settings", "dai check state"];
     const DUPLICATE_FAMILY: &str = "dai duplicate candidates";
+    /// The families of the DAI host evidence, which every backup of the
+    /// `0.97.0` release and earlier lacks.
+    const HOST_FAMILIES: [&str; 3] = ["dai host gaps", "dai host observations", "dai host status"];
 
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
@@ -1482,6 +1485,7 @@ mod tests {
         names.extend(COVERAGE_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(CHECK_FAMILIES.map(|name| format!("\"{name}\"")));
         names.push(format!("\"{DUPLICATE_FAMILY}\""));
+        names.extend(HOST_FAMILIES.map(|name| format!("\"{name}\"")));
         // As the names sort, not the quoted ones: one can start another.
         names.sort_unstable_by(|a, b| a.trim_matches('"').cmp(b.trim_matches('"')));
         names.join(", ")
@@ -1939,7 +1943,6 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_lacking_a_family() {
         let _permit = acquire_db_permit();
-        let last = *MAP_NAMES.last().unwrap();
         for missing in [
             CONFIG_REVISIONS,
             ENGINE_EXCLUSION_COUNTS,
@@ -1962,7 +1965,9 @@ mod tests {
             "dai unknown fingerprints",
             "dai unknown fingerprint devices",
             DUPLICATE_FAMILY,
-            last,
+            HOST_FAMILIES[0],
+            HOST_FAMILIES[1],
+            HOST_FAMILIES[2],
         ] {
             let data_dir = tempfile::tempdir().unwrap();
             let backup_dir = tempfile::tempdir().unwrap();
@@ -2010,7 +2015,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 171);
+        assert_eq!(MAP_NAMES.len(), 174);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2025,6 +2030,7 @@ mod tests {
                     || COVERAGE_FAMILIES.contains(name)
                     || CHECK_FAMILIES.contains(name)
                     || *name == DUPLICATE_FAMILY
+                    || HOST_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2067,6 +2073,7 @@ mod tests {
         missing.extend(COVERAGE_FAMILIES);
         missing.extend(CHECK_FAMILIES);
         missing.push(DUPLICATE_FAMILY);
+        missing.extend(HOST_FAMILIES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2116,7 +2123,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 171);
+        assert_eq!(MAP_NAMES.len(), 174);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2131,6 +2138,7 @@ mod tests {
                     || COVERAGE_FAMILIES.contains(name)
                     || CHECK_FAMILIES.contains(name)
                     || *name == DUPLICATE_FAMILY
+                    || HOST_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2171,6 +2179,7 @@ mod tests {
         missing.extend(COVERAGE_FAMILIES);
         missing.extend(CHECK_FAMILIES);
         missing.push(DUPLICATE_FAMILY);
+        missing.extend(HOST_FAMILIES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2220,7 +2229,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 171);
+        assert_eq!(MAP_NAMES.len(), 174);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2230,6 +2239,7 @@ mod tests {
                     || COVERAGE_FAMILIES.contains(name)
                     || CHECK_FAMILIES.contains(name)
                     || *name == DUPLICATE_FAMILY
+                    || HOST_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2296,7 +2306,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 171);
+        assert_eq!(MAP_NAMES.len(), 174);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2306,6 +2316,7 @@ mod tests {
                     || COVERAGE_FAMILIES.contains(name)
                     || CHECK_FAMILIES.contains(name)
                     || *name == DUPLICATE_FAMILY
+                    || HOST_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2380,6 +2391,7 @@ mod tests {
                     || COVERAGE_FAMILIES.contains(name)
                     || CHECK_FAMILIES.contains(name)
                     || *name == DUPLICATE_FAMILY
+                    || HOST_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2411,7 +2423,7 @@ mod tests {
              \"dai classification recompute\", \"dai coverage daily\", \
              \"dai coverage state\", \"dai device accounts\", \"dai device classification\", \
              \"dai duplicate candidates\", \
-             \"dai fingerprint labels\", \"dai ip os families\", \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing \
+             \"dai fingerprint labels\", \"dai host gaps\", \"dai host observations\", \"dai host status\", \"dai ip os families\", \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2441,6 +2453,7 @@ mod tests {
                     || COVERAGE_FAMILIES.contains(name)
                     || CHECK_FAMILIES.contains(name)
                     || *name == DUPLICATE_FAMILY
+                    || HOST_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2471,7 +2484,7 @@ mod tests {
              \"dai check matches\", \"dai check settings\", \"dai check state\", \
              \"dai coverage daily\", \"dai coverage state\", \"dai device accounts\", \
              \"dai duplicate candidates\", \
-             \"dai fingerprint labels\", \"dai ip os families\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing was restored"
+             \"dai fingerprint labels\", \"dai host gaps\", \"dai host observations\", \"dai host status\", \"dai ip os families\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);

@@ -89,6 +89,7 @@ impl Dai<'_> {
         self.delete_expired_of_sensors(&self.catchup_gaps, &starts, |value| {
             super::super::deserialize::<i64>(value)
         })?;
+        self.apply_host_retention(now, &starts)?;
         let today = date_of(now)?;
         let oldest_counter = i64::from(today) - i64::from(RECENT_DAYS);
         // A per-day account creation tally is read only on its own day.

@@ -315,6 +315,7 @@ fn a_customer_never_enabled_gets_conflicts_too() {
         kerberos_preauth_realms: vec![REALM.to_string()],
         coverage_alert_percent: None,
         history_retention_days: None,
+        host_kinds: None,
     };
     f.dai().set_settings(OTHER, 0, &update, &NOON).unwrap();
     f.store.ensure_default_site(OTHER).unwrap();

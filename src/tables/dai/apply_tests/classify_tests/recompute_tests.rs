@@ -64,6 +64,7 @@ fn switch_of(store: &Store, customer: u32, on: bool) {
         kerberos_preauth_realms: stored.kerberos_preauth_realms,
         coverage_alert_percent: None,
         history_retention_days: None,
+        host_kinds: None,
     };
     store
         .set_dai_settings(customer, stored.revision, &update)

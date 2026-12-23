@@ -2055,6 +2055,7 @@ fn customer_operations_change_neither_the_packs_nor_the_tables() {
                 kerberos_preauth_realms: Vec::new(),
                 coverage_alert_percent: None,
                 history_retention_days: None,
+                host_kinds: None,
             },
         )
         .unwrap();

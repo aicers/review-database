@@ -31,6 +31,49 @@
 //! node table names the sensor for exactly one customer; a name it gives
 //! for no customer, or for two or more, is not a *customer sensor*.
 //!
+//! # Host evidence
+//!
+//! Evidence also comes from the records endpoints produce, which one agent
+//! at a time, the *extractor*, sends for each customer. An endpoint is no DAI
+//! sensor: host evidence has no cursor, configuration epoch, staged part or
+//! resolver point, never causes an evidence gap, and changes nothing that
+//! [`Store::dai_resolve`] and [`Store::dai_collection_status`] answer.
+//!
+//! The *host kinds* are `DcLog` (O13, domain controller logs), `WindowsLogon`
+//! (O14), `LinuxLogon` (O15) and `HostState` (O16, host state tables, which
+//! are not stored yet). A customer turns each on or off in
+//! [`DaiSettings::host_kinds`]; all are on by default. `EndpointReport` (O23)
+//! only names a source of evidence: it has no switch and no observations.
+//!
+//! [`Store::store_dai_host_observations`] stores the observations of O13 to
+//! O15 in `dai host observations`, one row per (customer, kind, slot start,
+//! endpoint, body, `send_id`). A row is in one of three states:
+//!
+//! - *unapplied*: [`Store::apply_dai_host_observations`] applies it next, in
+//!   the order of slot start. [`Store::dai_host_backlog`] lists the customers
+//!   that have such rows;
+//! - *applied*;
+//! - *waiting*: it needs another record first, such as a logoff its logon. It
+//!   is not in the backlog and is not applied until it is made unapplied
+//!   again, and its row keeps the time it began to wait.
+//!
+//! Applying an observation only marks it: it changes no device, account or
+//! binding yet, and nothing makes one wait.
+//!
+//! `dai host status` holds, per customer, the agent that is or last was the
+//! extractor and its last status, and `dai host gaps` the time ranges whose
+//! records may be missing, with one of two causes
+//! ([`DaiHostGapCause`](crate::DaiHostGapCause)): *interrupted*, if no agent
+//! was receiving records, and *dropped*, if the extractor discarded them.
+//! [`Store::store_dai_host_status`] writes both, and
+//! [`Store::dai_host_gaps`] and [`Store::dai_host_collection_status`] read
+//! them. A customer with device identification or all four host kinds off has
+//! no status row, so that the time spent off never becomes a gap. The time
+//! lost when a backup is restored is not recorded as one.
+//!
+//! An online restore refuses an older backup lacking the three tables,
+//! without a format-version change or migration.
+//!
 //! # Unregistered ranges
 //!
 //! Per sensor and per UTC date, an agent also sends the counts of the
@@ -190,11 +233,12 @@
 //!   which cannot be undone, and a longer one keeps what is still stored for
 //!   longer.
 //!
-//! Settings stored before the period was one of them are not converted, and
-//! reading them is an error. While a customer has such a row, whatever reads
-//! its settings fails, and so does [`Store::apply_dai_retention`], for every
-//! customer. Deleting those rows of the `dai customer settings` table once,
-//! when updating, and saving the settings again resolves this.
+//! Settings stored before the period, or the host kinds, were among them are
+//! not converted, and reading them is an error. While a customer has such a
+//! row, whatever reads its settings fails, and so does
+//! [`Store::apply_dai_retention`], for every customer. Deleting those rows of
+//! the `dai customer settings` table once, when updating, and saving the
+//! settings again resolves this.
 //!
 //! # The change feed
 //!
@@ -436,7 +480,9 @@
 use std::net::IpAddr;
 
 use anyhow::Result;
-use review_protocol::types::{DaiCursors, DaiObservationBatch};
+use review_protocol::types::{
+    DaiCursors, DaiHostObservationBatch, DaiHostStatus, DaiObservationBatch,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -445,12 +491,13 @@ use crate::{
     DaiCollectionStatus, DaiConflict, DaiConflictKey, DaiConflictState, DaiCoverage,
     DaiCustomerChecks, DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit,
     DaiDeviceDetail, DaiDeviceFilter, DaiDeviceListRow, DaiDeviceTag, DaiDuplicateCandidate,
-    DaiDuplicateCandidatePageKey, DaiFeedPage, DaiFeedRequest, DaiIdentifier, DaiImportOutcome,
-    DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey, DaiNetbiosRealm,
-    DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest, DaiPendingHead,
-    DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveItem,
-    DaiResolveItemError, DaiResolveOptions, DaiSearchResult, DaiSettings, DaiSettingsUpdate,
-    DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome, DaiSubnetCoverage, DaiVerdict, Store,
+    DaiDuplicateCandidatePageKey, DaiFeedPage, DaiFeedRequest, DaiHostBacklog,
+    DaiHostCollectionStatus, DaiHostGap, DaiIdentifier, DaiImportOutcome, DaiImportRow,
+    DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey, DaiNetbiosRealm, DaiNetbiosRealms,
+    DaiOperatorClassification, DaiPage, DaiPageRequest, DaiPendingHead, DaiRecomputeState,
+    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
+    DaiResolveOptions, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry,
+    DaiSharedIps, DaiSite, DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -466,8 +513,8 @@ impl Store {
     /// inactivity multiplier of 2, 24 hours without a lease, 180 days of
     /// evidence aging, no Kerberos realm, a coverage alert below 50 percent,
     /// 180 days of history, all revisions (settings, relay site table, shared
-    /// IPs and `NetBIOS` realm table) 0, and every settable observation kind on
-    /// except `SynFingerprint`, none with an enable time.
+    /// IPs and `NetBIOS` realm table) 0, and every settable observation kind and
+    /// every host kind on except `SynFingerprint`, none with an enable time.
     ///
     /// The observation kinds O1, O3, O4, O5, O7, O8, O22 and O34 are always
     /// on. The nine others (`DhcpFingerprint` 2, `AccountString` 6,
@@ -481,6 +528,12 @@ impl Store {
     /// [`DaiSettings::effective_enable_time`], is the later of the kind's
     /// `enabled_at` and the last-enabled time, and the last-enabled time
     /// alone when the kind has no `enabled_at` or is always on.
+    ///
+    /// The four host kinds (`DcLog` 13, `WindowsLogon` 14, `LinuxLogon` 15 and
+    /// `HostState` 16), of which endpoints rather than sensors are the source,
+    /// are settable apart from those: [`DaiSettings::host_kinds`] lists all
+    /// four in the same form, and [`DaiSettings::enabled_host_kinds`] gives
+    /// those on.
     ///
     /// # Errors
     ///
@@ -507,6 +560,14 @@ impl Store {
     /// others are turned off. A kind the write turns on gets the time of the
     /// write as its `enabled_at`, a kind it leaves on keeps its own, and a
     /// kind off has none.
+    ///
+    /// `update.host_kinds` lists the host kinds to have on in the same way, and
+    /// `None` keeps the stored ones; an empty list turns all four off. A write
+    /// that changes only them increments the settings revision and changes no
+    /// sensor's configuration epoch or cursors. A write that leaves
+    /// `device_account_identification` or all four host kinds off deletes the
+    /// customer's host status row, in the same transaction (see
+    /// [`store_dai_host_status`](Self::store_dai_host_status)).
     ///
     /// Turning `device_account_identification` on also moves, in the same
     /// transaction, every existing DAI cursor row of the customer's sensors
@@ -553,8 +614,10 @@ impl Store {
     /// [`DaiConfigError::InvalidSettings`](crate::DaiConfigError::InvalidSettings)
     /// if the multiplier or a duration is 0, a realm name is empty,
     /// `coverage_alert_percent` is above 100, `history_retention_days` is
-    /// below 90 or above 365, or `observation_kinds` lists a kind that is
-    /// always on or a kind twice (with the field `observation_kinds`), and
+    /// below 90 or above 365, `observation_kinds` lists a kind that is not a
+    /// settable sensor kind or a kind twice (with the field
+    /// `observation_kinds`), or `host_kinds` one that is not a host kind or a
+    /// kind twice (with the field `host_kinds`), and
     /// [`DaiConfigError::StaleRevision`](crate::DaiConfigError::StaleRevision)
     /// if `expected_revision` is not the stored settings revision. Returns an
     /// error if the database operation fails.
@@ -1030,7 +1093,9 @@ impl Store {
     /// progress, with any coverage or change feed row an evaluation of the
     /// coverage ([`evaluate_dai_coverage`](Self::evaluate_dai_coverage)) or
     /// of the checks ([`evaluate_dai_checks`](Self::evaluate_dai_checks))
-    /// wrote meanwhile; and last the matches and states of its checks. An
+    /// wrote meanwhile; then its host observations, in every state, its host
+    /// status and its host gaps, which nothing adds to once the settings are
+    /// gone; and last the matches and states of its checks. An
     /// evaluation racing the transaction that deletes the settings conflicts
     /// with it, and then finds device identification off.
     /// Every customer-keyed row is deleted after every sensor-keyed one, so
@@ -1215,6 +1280,12 @@ impl Store {
     /// included), range blocks, range subnets and range days dated
     /// more than 30 days before the date of `now`, and the per-server account
     /// creation tallies of the days before it. Ignored ranges stay.
+    ///
+    /// It deletes the host observations received more than 7 days ago, in any
+    /// state and whatever their slot, and the host gaps that ended longer ago
+    /// than the history period. No host observation is folded into a summary,
+    /// and deleting an unapplied one counts nowhere. The host status has no age
+    /// limit.
     ///
     /// Active query answers last seen and IP states last queried longer ago
     /// than the history period, and active query daily counts dated more than
@@ -3316,6 +3387,189 @@ impl Store {
     /// Returns an error if the database operation fails.
     pub fn dai_collection_status(&self, customer_id: u32, now: i64) -> Result<DaiCollectionStatus> {
         self.dai().collection_status(customer_id, now)
+    }
+}
+
+impl Store {
+    /// Stores one part of a batch of host observations received at `now`, in
+    /// one optimistic transaction, and returns how many of its observations it
+    /// refused.
+    ///
+    /// Each part is stored on its own, whether or not the others arrive. An
+    /// observation is stored as unapplied under its customer, kind, slot
+    /// start, endpoint, body and `send_id`. One that is already stored under
+    /// them stays as it is, in every state, and is not refused, even if the
+    /// customer's settings or the endpoint have changed since. So a repeated
+    /// part changes nothing, while equal observations of two sends are two
+    /// rows.
+    ///
+    /// These observations are refused, one at a time:
+    ///
+    /// - one whose body does not belong to the batch's kind;
+    /// - one whose first or last seen time, or the time in its body, is
+    ///   outside the slot;
+    /// - one with a string longer than 512 bytes;
+    /// - every one while the customer has device identification or the batch's
+    ///   kind off;
+    /// - one of an endpoint that is unknown or belongs to another customer.
+    ///
+    /// The warnings logged for them name the customer, the kind number, the
+    /// slot and the endpoint, never a value of a body. They are in no counter
+    /// of [`dai_collection_status`](Self::dai_collection_status).
+    ///
+    /// The method reads the customer's `dai site policy guard` row and its
+    /// settings for update, so a store racing a settings write or the deletion
+    /// of the customer conflicts with it and is checked again.
+    ///
+    /// # Errors
+    ///
+    /// Returns, inside the error and writing nothing, a
+    /// [`DaiBatchError`](crate::DaiBatchError) if the batch's kind is not
+    /// `DcLog`, `WindowsLogon` or `LinuxLogon`, `slot_start` is not a multiple
+    /// of 300 seconds, `part_count` is 0, or `part` is not below `part_count`.
+    /// Returns an error if the database operation fails.
+    pub fn store_dai_host_observations(
+        &self,
+        batch: &DaiHostObservationBatch,
+        now: i64,
+    ) -> Result<u32> {
+        self.dai().store_host_observations(batch, now)
+    }
+
+    /// Applies up to `max_count` of the customer's unapplied host
+    /// observations, in one optimistic transaction, and returns whether any
+    /// are left.
+    ///
+    /// [`DAI_HOST_APPLY_DEFAULT_MAX_COUNT`](crate::DAI_HOST_APPLY_DEFAULT_MAX_COUNT)
+    /// is the default `max_count`. The observations are applied in the order
+    /// of slot start, then kind number, endpoint, body hash and `send_id`; one
+    /// that arrives later for an earlier slot is among the next. Applying one
+    /// only marks it as applied. A waiting observation is not applied.
+    ///
+    /// It reads no settings: what is stored is applied after its kind or
+    /// device identification is turned off, too. Of two calls at the same time
+    /// for one customer the later conflicts with the earlier and applies what
+    /// follows. An observation stored during the call may be left without the
+    /// answer telling so; [`dai_host_backlog`](Self::dai_host_backlog) then
+    /// lists it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, writing nothing, if `max_count` is 0, and an error if
+    /// the database operation fails.
+    pub fn apply_dai_host_observations(&self, customer_id: u32, max_count: usize) -> Result<bool> {
+        self.dai().apply_host_observations(customer_id, max_count)
+    }
+
+    /// Returns, in customer order, every customer with unapplied host
+    /// observations and the earliest slot start among them.
+    ///
+    /// A waiting observation is not counted. Customers with device
+    /// identification off are listed too. A caller uses it to find the
+    /// customer to pass to
+    /// [`apply_dai_host_observations`](Self::apply_dai_host_observations)
+    /// next.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_host_backlog(&self) -> Result<Vec<DaiHostBacklog>> {
+        self.dai().host_backlog()
+    }
+
+    /// Records `agent` as the extractor of the customer's host evidence,
+    /// leaving the stored status as it is.
+    ///
+    /// `agent` is any name by which the caller knows the agent again. The
+    /// caller reads it back with
+    /// [`dai_host_collection_status`](Self::dai_host_collection_status) after
+    /// a restart, to give the role to the same agent. For a customer that has
+    /// device identification or all four host kinds off it writes nothing,
+    /// which is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn record_dai_host_extractor(&self, customer_id: u32, agent: &str) -> Result<()> {
+        self.dai().record_host_extractor(customer_id, agent)
+    }
+
+    /// Stores `status`, received at `now` from `agent`, the extractor of the
+    /// customer the status names, and adds the gaps it shows, in one
+    /// optimistic transaction.
+    ///
+    /// The status replaces the stored one, and `agent` the stored extractor,
+    /// except that:
+    ///
+    /// - a host kind without a last record time in the status keeps the stored
+    ///   one. An entry of a kind that is no host kind is ignored;
+    /// - a status without `extracting_since` leaves the stored `stored_until`
+    ///   as it is.
+    ///
+    /// The gaps added are:
+    ///
+    /// - *interrupted*, from the stored `stored_until` to the status's
+    ///   `extracting_since`, if the latter is later and is not the last
+    ///   `extracting_since` stored, whichever agent sent it and however many
+    ///   statuses without one came in between. A status without
+    ///   `extracting_since`, or for a customer without a stored
+    ///   `stored_until`, adds none;
+    /// - *dropped*, each range `status.dropped` lists, whatever else the
+    ///   status says. A range that ends before it starts is ignored.
+    ///
+    /// Of two gaps with the same start the one with the later end stays, and a
+    /// dropped one before an interrupted one that ends at the same time. So
+    /// storing the same status again adds nothing.
+    ///
+    /// For a customer that has device identification or all four host kinds
+    /// off it writes nothing, neither the status nor a gap, which is not an
+    /// error. The settings write that turns them off deletes the status row
+    /// (see [`set_dai_settings`](Self::set_dai_settings)), so the first status
+    /// after they are on again adds no interrupted gap.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn store_dai_host_status(
+        &self,
+        agent: &str,
+        status: &DaiHostStatus,
+        now: i64,
+    ) -> Result<()> {
+        self.dai().store_host_status(agent, status, now)
+    }
+
+    /// Returns the collection status of the customer's host evidence at `now`,
+    /// as one database snapshot holds it.
+    ///
+    /// It holds the extractor with its last status, the earliest slot start of
+    /// the customer's unapplied observations, and, for each of `DcLog`,
+    /// `WindowsLogon` and `LinuxLogon`, the number of distinct endpoints whose
+    /// stored observations were received in the 24 hours up to `now`, in any
+    /// state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_host_collection_status(
+        &self,
+        customer_id: u32,
+        now: i64,
+    ) -> Result<DaiHostCollectionStatus> {
+        self.dai().host_collection_status(customer_id, now)
+    }
+
+    /// Returns, in the order of their start, the customer's stored gaps that
+    /// overlap `range`: the time ranges whose host records may be missing.
+    ///
+    /// Both `range` and a gap include their ends, so a gap that only touches
+    /// `range` is returned, and so is one that starts before it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_host_gaps(&self, customer_id: u32, range: DaiTimeRange) -> Result<Vec<DaiHostGap>> {
+        self.dai().host_gaps(customer_id, range)
     }
 }
 

@@ -175,6 +175,7 @@ fn switch(store: &Store, on: bool, time: i64) {
         kerberos_preauth_realms: stored.kerberos_preauth_realms,
         coverage_alert_percent: None,
         history_retention_days: None,
+        host_kinds: None,
     };
     store
         .dai()
