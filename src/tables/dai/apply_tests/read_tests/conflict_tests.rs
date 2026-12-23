@@ -593,8 +593,14 @@ fn setting_the_only_account_held_deletes_its_conflict_and_changes_nothing_else()
 
 #[test]
 fn setting_or_removing_an_account_deletes_the_conflicts_of_all_accounts_concerned() {
-    // One of the accounts held, another one, and none.
-    for name in [Some(HOST), Some("NEW$"), None] {
+    // One of the accounts held, another one, and none, with the accounts
+    // whose conflicts that deletes.
+    let cases: [(Option<&str>, &[&str]); 3] = [
+        (Some(HOST), &[HOST, ALT]),
+        (Some("NEW$"), &[HOST, ALT, "NEW$"]),
+        (None, &[HOST, ALT]),
+    ];
+    for (name, deleted) in cases {
         let (f, [one, two, three, _]) = two_accounts();
         // One over an account no device holds, and one of other devices.
         for (value, last) in [("NEW$", m(1)), ("STAYS$", m(1))] {
@@ -604,14 +610,36 @@ fn setting_or_removing_an_account_deletes_the_conflicts_of_all_accounts_concerne
                 &conflict_row(&[two, three], m(0), last),
             );
         }
+        let mut left = f.conflicts();
+        assert_eq!(left.len(), 4);
+        let deleted: Vec<_> = deleted
+            .iter()
+            .map(|value| (*value, left.remove(&account(value).value).unwrap()))
+            .collect();
         f.set_account(one, name).unwrap();
-        let left: Vec<String> = f.conflicts().into_keys().collect();
-        let mut expected = vec![account("STAYS$").value];
-        if name != Some("NEW$") {
-            expected.insert(0, account("NEW$").value);
-        }
-        assert_eq!(left, expected, "{name:?}");
+        assert_eq!(f.conflicts(), left, "{name:?}");
         assert_eq!(f.stored_feed(), NO_CHANGE);
+
+        // Each account clashes later: a new conflict.
+        for ((value, old), time) in deleted.into_iter().zip((8..).step_by(2)) {
+            let id = account(value);
+            let holder = || f.identifier(&id).unwrap().device;
+            if name != Some(value) {
+                // The decision left it without a holder: the device uses it
+                // again first.
+                assert_eq!(holder(), None, "{name:?} {value}");
+                f.claim(1, value, m(time));
+            }
+            assert_eq!(holder(), Some(one), "{name:?} {value}");
+            assert_eq!(f.conflicts(), left, "{name:?} {value}");
+            f.claim(2, value, m(time + 1));
+            let new = f.conflicts().remove(&id.value).unwrap();
+            assert_ne!(new.id, old.id, "{name:?} {value}");
+            assert_eq!((new.version, new.state), (1, Open), "{name:?} {value}");
+            assert_eq!(new.devices, set(&[one, two]), "{name:?} {value}");
+            left.insert(id.value, new);
+            assert_eq!(f.conflicts(), left, "{name:?} {value}");
+        }
     }
 }
 
