@@ -531,7 +531,8 @@ impl Dai<'_> {
     /// Returns the coverage of the subnets of the customer's `site` at
     /// `now`, as
     /// [`Store::dai_coverage_subnets`](crate::Store::dai_coverage_subnets)
-    /// describes.
+    /// describes. The subnets without a coverage percentage are included,
+    /// after all the others, so the limit cuts them first.
     pub(crate) fn coverage_subnets(
         &self,
         customer: u32,
@@ -553,12 +554,14 @@ impl Dai<'_> {
         })?;
         let mut subnets: Vec<DaiSubnetCoverage> = subnets
             .into_iter()
-            .filter(|(_, counts)| counts.base() > 0)
             .map(|(network, counts)| DaiSubnetCoverage { network, counts })
             .collect();
         subnets.sort_unstable_by_key(|subnet| {
+            let percent = subnet.counts.percent();
             (
-                subnet.counts.percent(),
+                // `None` sorts before any percentage by itself.
+                percent.is_none(),
+                percent,
                 Reverse(subnet.counts.base()),
                 subnet.network,
             )
