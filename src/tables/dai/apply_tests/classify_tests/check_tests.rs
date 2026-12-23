@@ -3,6 +3,7 @@
 
 mod evaluation_tests;
 mod judge_tests;
+mod resolve_tests;
 mod settings_tests;
 
 use super::{

@@ -24,8 +24,8 @@ use super::{
         Activity, AliasReason, AliasRow, BindingRow, ChangeEntry, ChangeKind, ChangeOp,
         ChangeSource, DeviceName, DeviceRow, FixedIpRow, Identifier, IdentifierKind, IdentifierRow,
         NameSource, Origin, SeenTimes, ServiceRow, Verdict, address_key, binding_key,
-        decode_address_key, decode_device_binding_key, decode_device_key, decode_service_key,
-        decode_software_key, device_key, device_prefix, identifier_key,
+        decode_address_key, decode_device_binding_key, decode_device_key, decode_identifier_key,
+        decode_service_key, decode_software_key, device_key, device_prefix, identifier_key,
     },
     kind_from_number,
     observation::ActivityRow,
@@ -441,6 +441,29 @@ pub struct DaiDeviceIdentifier {
     pub identifier: DaiIdentifier,
     /// `None` if the identifier has no ownership row.
     pub last_confirmed: Option<i64>,
+    /// The devices that held it before, the latest first, and of two it left
+    /// at the same time the one that held it later first.
+    ///
+    /// A device is listed once for each time it held it, also the device
+    /// that holds it now.
+    pub earlier_owners: Vec<DaiEarlierOwner>,
+}
+
+/// A device that held an identifier before.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DaiEarlierOwner {
+    /// The current device id.
+    pub device: Uuid,
+    /// When the identifier left the device.
+    pub left: i64,
+}
+
+/// A strong identifier a device held before and does not hold now.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiEarlierIdentifier {
+    pub identifier: DaiIdentifier,
+    /// When it last left the device.
+    pub left: i64,
 }
 
 /// A name of a device.
@@ -631,6 +654,10 @@ pub struct DaiDeviceDetail {
     /// The identifiers the device holds, machine accounts included, in the
     /// order they were added.
     pub identifiers: Vec<DaiDeviceIdentifier>,
+    /// The identifiers the device held before and does not hold now, each
+    /// once, those no device holds now included: the one that left it last
+    /// first, and those that left at the same time by kind and value.
+    pub earlier_identifiers: Vec<DaiEarlierIdentifier>,
     pub names: Vec<DaiDeviceName>,
     pub representative_name: Option<String>,
     pub was_dhcp_server: bool,
@@ -713,6 +740,9 @@ pub enum DaiSearchTarget {
 pub struct DaiSearchMatch {
     pub matched: DaiSearchMatchKind,
     pub target: DaiSearchTarget,
+    /// The representative name of the device `target` names; `None` if it
+    /// has no name or `target` names no device.
+    pub device_name: Option<String>,
 }
 
 /// The result of a search.
@@ -1181,24 +1211,7 @@ impl Dai<'_> {
             return Ok(None);
         };
 
-        let mut identifiers = Vec::with_capacity(row.identifiers.len());
-        for id in &row.identifiers {
-            let held: Option<IdentifierRow> =
-                Self::value_in(&snapshot, &self.identifiers, &identifier_key(customer, id))?;
-            identifiers.push(DaiDeviceIdentifier {
-                account: if id.kind == IdentifierKind::MachineAccount {
-                    Self::value_in(
-                        &snapshot,
-                        &self.account_names,
-                        &super::account::name_key(customer, &id.value),
-                    )?
-                } else {
-                    None
-                },
-                identifier: DaiIdentifier::from(id),
-                last_confirmed: held.map(|held| held.last_confirmed),
-            });
-        }
+        let identifiers = self.device_identifiers(&snapshot, customer, &row.identifiers)?;
 
         let mut ip_history: Vec<DaiDeviceBinding> = self
             .device_bindings_in(&snapshot, customer, current)?
@@ -1229,12 +1242,18 @@ impl Dai<'_> {
             self.device_observed(&snapshot, customer, &prefix, &row.identifiers)?;
         let check_settings = self.check_settings_in(&snapshot, customer)?;
         let aliases = self.device_aliases(&snapshot, customer, current)?;
+        let ids: BTreeSet<Uuid> = aliases
+            .iter()
+            .map(|alias| alias.device)
+            .chain([current])
+            .collect();
 
         Ok(Some(DaiDeviceDetail {
             requested: device,
             device: current,
             alias_followed: current != device,
             identifiers,
+            earlier_identifiers: self.earlier_identifiers(&snapshot, customer, &ids)?,
             names: row.names.iter().map(DaiDeviceName::from).collect(),
             representative_name: row.representative_name().map(str::to_string),
             was_dhcp_server: row.was_dhcp_server,
@@ -1261,6 +1280,83 @@ impl Dai<'_> {
             operator_classification: row.operator_classification,
             aliases,
         }))
+    }
+
+    /// Returns the identifiers `held` of a device in detail, in their order.
+    fn device_identifiers(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        held: &[Identifier],
+    ) -> Result<Vec<DaiDeviceIdentifier>> {
+        held.iter()
+            .map(|id| {
+                let row: Option<IdentifierRow> =
+                    Self::value_in(snapshot, &self.identifiers, &identifier_key(customer, id))?;
+                let mut earlier_owners = Vec::new();
+                // Stored in the order they held it, so that reversing keeps
+                // the later of two with the same time first.
+                for owner in row.iter().flat_map(|row| row.earlier_owners.iter().rev()) {
+                    earlier_owners.push(DaiEarlierOwner {
+                        device: self.current_or_same(snapshot, customer, owner.device)?,
+                        left: owner.left,
+                    });
+                }
+                earlier_owners.sort_by_key(|owner| Reverse(owner.left));
+                Ok(DaiDeviceIdentifier {
+                    account: if id.kind == IdentifierKind::MachineAccount {
+                        Self::value_in(
+                            snapshot,
+                            &self.account_names,
+                            &super::account::name_key(customer, &id.value),
+                        )?
+                    } else {
+                        None
+                    },
+                    identifier: DaiIdentifier::from(id),
+                    last_confirmed: row.map(|row| row.last_confirmed),
+                    earlier_owners,
+                })
+            })
+            .collect()
+    }
+
+    /// Returns the identifiers the device with the ids `ids`, its current
+    /// one and its old ones, held before and does not hold now, the latest
+    /// to leave first, then by kind and value.
+    ///
+    /// The ownership history is stored by identifier only, so this reads
+    /// every identifier of the customer.
+    fn earlier_identifiers(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        ids: &BTreeSet<Uuid>,
+    ) -> Result<Vec<DaiEarlierIdentifier>> {
+        let mut earlier = Vec::new();
+        for (key, value) in Self::scan(&self.identifiers, snapshot, &customer_key(customer))? {
+            let row: IdentifierRow = super::super::deserialize(&value)?;
+            if row.device.is_some_and(|device| ids.contains(&device)) {
+                continue;
+            }
+            let left = row
+                .earlier_owners
+                .iter()
+                .filter(|owner| ids.contains(&owner.device))
+                .map(|owner| owner.left)
+                .max();
+            if let Some(left) = left {
+                let (_, id) = decode_identifier_key(&key)?;
+                earlier.push(DaiEarlierIdentifier {
+                    identifier: DaiIdentifier::from(&id),
+                    left,
+                });
+            }
+        }
+        earlier.sort_unstable_by(|a, b| {
+            (Reverse(a.left), &a.identifier).cmp(&(Reverse(b.left), &b.identifier))
+        });
+        Ok(earlier)
     }
 
     /// Reads both observed-body lists from the same device-detail snapshot.
@@ -1455,7 +1551,40 @@ impl Dai<'_> {
             return Ok(DaiSearchResult::default());
         }
         let snapshot = self.db.snapshot();
-        let view = self.customer_view(&snapshot, customer)?;
+        let mut result = self.search_in(&snapshot, customer, text, include_accounts, now)?;
+        // Only the matches returned need a name.
+        for found in &mut result.matches {
+            if let DaiSearchTarget::Device(device) = found.target {
+                found.device_name = self.device_name_in(&snapshot, customer, device)?;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Returns the representative name of the device whose current id is
+    /// `device` as `snapshot` holds it, or `None` if it has none.
+    fn device_name_in(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        device: Uuid,
+    ) -> Result<Option<String>> {
+        let row: Option<DeviceRow> =
+            Self::value_in(snapshot, &self.devices, &device_key(customer, device))?;
+        Ok(row.and_then(|row| row.representative_name().map(str::to_string)))
+    }
+
+    /// Returns the matches of [`search`](Self::search) for the text `text`,
+    /// which is not empty, in `snapshot`, without the names of their devices.
+    fn search_in(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        text: &str,
+        include_accounts: bool,
+        now: i64,
+    ) -> Result<DaiSearchResult> {
+        let view = self.customer_view(snapshot, customer)?;
         let mut found = Found::default();
         // An operator asset id is stored as imported, surrounding spaces
         // included, so it is matched against the text as given; every
@@ -1464,13 +1593,13 @@ impl Dai<'_> {
         let text = text.trim();
 
         if let Ok(ip) = text.parse::<IpAddr>() {
-            self.search_ip(&snapshot, &view, ip, now, &mut found)?;
+            self.search_ip(snapshot, &view, ip, now, &mut found)?;
         }
         if let Some(mac) = parse_mac(text) {
-            self.search_identifier(&snapshot, customer, &Identifier::mac(&mac), &mut found)?;
+            self.search_identifier(snapshot, customer, &Identifier::mac(&mac), &mut found)?;
         }
         self.search_identifier(
-            &snapshot,
+            snapshot,
             customer,
             &Identifier {
                 kind: IdentifierKind::OperatorAssetId,
@@ -1488,7 +1617,7 @@ impl Dai<'_> {
                 .is_some()
             {
                 found.push(DaiSearchMatchKind::DeviceId, DaiSearchTarget::Device(id));
-            } else if let Some(current) = self.current_device_in(&snapshot, customer, id)? {
+            } else if let Some(current) = self.current_device_in(snapshot, customer, id)? {
                 found.push(
                     DaiSearchMatchKind::OldDeviceId,
                     DaiSearchTarget::Device(current),
@@ -1496,7 +1625,7 @@ impl Dai<'_> {
             }
         }
         let needle = text.to_lowercase();
-        for (device, row) in self.devices_in(&snapshot, customer)? {
+        for (device, row) in self.devices_in(snapshot, customer)? {
             if row
                 .names
                 .iter()
@@ -1505,15 +1634,15 @@ impl Dai<'_> {
                 found.push(DaiSearchMatchKind::Name, DaiSearchTarget::Device(device));
             }
         }
-        for (key, value) in Self::scan(&self.ip_activity, &snapshot, &customer_key(customer))? {
+        for (key, value) in Self::scan(&self.ip_activity, snapshot, &customer_key(customer))? {
             let (_, site, ip) = decode_address_key(&key)?;
             let activity: ActivityRow = super::super::deserialize(&value)?;
             if !(now.saturating_sub(IP_DEVICE_DAYS)..=now).contains(&activity.last_seen)
-                || self.bound_at(&snapshot, customer, &site, ip, activity.last_seen)?
+                || self.bound_at(snapshot, customer, &site, ip, activity.last_seen)?
             {
                 continue;
             }
-            let answers = self.active_answers_at(&snapshot, customer, &site, ip, now)?;
+            let answers = self.active_answers_at(snapshot, customer, &site, ip, now)?;
             if answers.iter().any(|answer| {
                 use super::{DaiActiveQueryResult, DaiActiveQueryValue};
                 let DaiActiveQueryResult::Value(value) = &answer.value else {
@@ -1548,7 +1677,7 @@ impl Dai<'_> {
         if include_accounts
             && text.chars().count() >= super::account_read::DAI_ACCOUNT_SEARCH_MIN_CHARS
         {
-            self.append_account_matches(&snapshot, customer, &needle, &mut result)?;
+            self.append_account_matches(snapshot, customer, &needle, &mut result)?;
         }
         Ok(result)
     }
@@ -1585,6 +1714,7 @@ impl Dai<'_> {
             .extend(accounts.into_iter().map(|(_, _, id)| DaiSearchMatch {
                 matched: DaiSearchMatchKind::Account,
                 target: DaiSearchTarget::Account(id),
+                device_name: None,
             }));
         Ok(())
     }
@@ -1681,7 +1811,11 @@ impl Found {
         if self.matches.len() > DAI_SEARCH_MAX_MATCHES {
             return;
         }
-        let found = DaiSearchMatch { matched, target };
+        let found = DaiSearchMatch {
+            matched,
+            target,
+            device_name: None,
+        };
         if !self.matches.contains(&found) {
             self.matches.push(found);
         }

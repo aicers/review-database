@@ -216,9 +216,9 @@
 //! customer's deletion removes never cross; see `coverage`.
 //!
 //! The reads that answer operators and lookups (`resolve`, `device_read`
-//! and `status`, on the state `view` loads, and `coverage`) read through one
-//! database [`Snapshot`] each instead of a transaction, so each answers from
-//! one consistent state. Active query operations instead use optimistic transaction
+//! and `status`, on the state `view` loads, `name_read` and `coverage`) read
+//! through one database [`Snapshot`] each instead of a transaction, so each
+//! answers from one consistent state. Active query operations instead use optimistic transaction
 //! snapshots. Their site writes also take the customer policy guard and a global
 //! range guard, so concurrent range writes recheck all sites after a conflict.
 
@@ -249,6 +249,7 @@ mod duplicate_candidate;
 mod hash;
 mod host;
 mod host_state;
+mod name_read;
 mod netbios;
 mod observation;
 mod observed;
@@ -316,10 +317,11 @@ pub use self::device_read::{
     DAI_DEVICES_BY_ID_MAX_IDS, DAI_SEARCH_MAX_MATCHES, DaiActivity, DaiAliasReason, DaiBindingSpan,
     DaiChangeKind, DaiChangeOp, DaiChangeSource, DaiCurrentIp, DaiDeviceAlias, DaiDeviceBinding,
     DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceIdentifier,
-    DaiDeviceListRow, DaiDeviceName, DaiDevicesByIdError, DaiFieldChange, DaiIpDeviceFilter,
-    DaiIpDeviceRow, DaiNameSource, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest,
-    DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware,
-    DaiSoftwareProduct, DaiSoftwareProductVersion, DaiTimeRange,
+    DaiDeviceListRow, DaiDeviceName, DaiDevicesByIdError, DaiEarlierIdentifier, DaiEarlierOwner,
+    DaiFieldChange, DaiIpDeviceFilter, DaiIpDeviceRow, DaiNameSource, DaiOrigin, DaiPage,
+    DaiPageDirection, DaiPageRequest, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult,
+    DaiSearchTarget, DaiService, DaiSoftware, DaiSoftwareProduct, DaiSoftwareProductVersion,
+    DaiTimeRange,
 };
 pub use self::duplicate_candidate::{
     DaiDuplicateCandidate, DaiDuplicateCandidateError, DaiDuplicateCandidatePageKey,
@@ -332,6 +334,7 @@ pub use self::host::{
     DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause,
 };
 pub use self::host_state::{DaiHostSnapshotOutcome, DaiHostState};
+pub use self::name_read::{DAI_NAMES_BY_ID_MAX_IDS, DaiNameById, DaiNames, DaiNamesByIdError};
 pub use self::netbios::{DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms};
 pub use self::observation::{DaiBatchError, DaiStoreOutcome};
 pub use self::observed::{DaiDhcpFingerprint, DaiObservedAttribute};
