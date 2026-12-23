@@ -634,7 +634,13 @@ fn operator_operations_and_retention_write_nothing() {
     let imported = f.import_rows(&[row("asset", &[acme(9)])])[0];
     unchanged("import");
     f.dai()
-        .merge_devices(CUSTOMER, device, &[other], &NOW)
+        .merge_devices(
+            CUSTOMER,
+            device,
+            &[other],
+            &crate::DaiDeviceContextEdit::default(),
+            &NOW,
+        )
         .unwrap();
     assert_eq!(
         f.stored(device).unwrap().roles[0].role,
@@ -1217,7 +1223,13 @@ fn a_change_has_its_devices_as_they_are_now() {
 
     // Merged, the first is the second, which has what both had.
     f.dai()
-        .merge_devices(CUSTOMER, second, &[first], &NOW)
+        .merge_devices(
+            CUSTOMER,
+            second,
+            &[first],
+            &crate::DaiDeviceContextEdit::default(),
+            &NOW,
+        )
         .unwrap();
     let merged = device(second, Some("one"), &["10.0.0.1", "10.0.0.2", "10.0.0.11"]);
     let (devices, of_conflict) = read(NOW);

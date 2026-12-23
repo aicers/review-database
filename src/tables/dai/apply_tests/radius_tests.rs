@@ -700,7 +700,13 @@ fn device_merge_and_split_move_device_accounts_by_calling_mac() {
     f.applied(A, &Lease::ack(m(1), Z, 1));
     let survivor = f.owner(1);
     f.dai()
-        .merge_devices(CUSTOMER, survivor, &[radius_device], &NOON)
+        .merge_devices(
+            CUSTOMER,
+            survivor,
+            &[radius_device],
+            &crate::DaiDeviceContextEdit::default(),
+            &NOON,
+        )
         .unwrap();
     assert_eq!(products(&f, DEVICE_CF)[0].device, Some(survivor));
     let id: crate::DaiIdentifier = (&Identifier::mac("00:00:00:00:00:09")).into();
@@ -978,7 +984,13 @@ fn splitting_an_unrelated_device_preserves_radius_device_accounts() {
     let original = f.owner(1);
     f.applied(A, &Lease::ack(m(2), "10.0.0.11", 2));
     f.dai()
-        .merge_devices(CUSTOMER, original, &[f.owner(2)], &NOON)
+        .merge_devices(
+            CUSTOMER,
+            original,
+            &[f.owner(2)],
+            &crate::DaiDeviceContextEdit::default(),
+            &NOON,
+        )
         .unwrap();
     let id: crate::DaiIdentifier = (&mac_id(1)).into();
     let new = f

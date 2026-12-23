@@ -14,7 +14,8 @@ use super::super::super::{
 use super::*;
 use crate::{
     DaiCertainty, DaiConflict, DaiConflictKey, DaiConflictState, DaiDeviceChange,
-    DaiDeviceChangeKey, DaiDeviceError, DaiFeedChange, DaiFeedOrder, DaiFeedRequest,
+    DaiDeviceChangeKey, DaiDeviceContextEdit, DaiDeviceError, DaiFeedChange, DaiFeedOrder,
+    DaiFeedRequest,
     tables::{
         DAI_CHANGE_FEED, DAI_CONFLICTS, DAI_DEVICE_CHANGES, DAI_DEVICES, deserialize, serialize,
     },
@@ -169,7 +170,7 @@ impl Fixture {
 
     /// Returns the observed time and the change of each row of the feed of
     /// [`CUSTOMER`].
-    fn feed(&self) -> Vec<(i64, FeedChange)> {
+    fn stored_feed(&self) -> Vec<(i64, FeedChange)> {
         self.rows_of(DAI_CHANGE_FEED, CUSTOMER)
             .into_iter()
             .map(|(_, value)| deserialize::<FeedRow>(&value).unwrap())
@@ -179,7 +180,13 @@ impl Fixture {
 
     fn merged(&self, survivor: Uuid, others: &[Uuid]) {
         self.dai()
-            .merge_devices(CUSTOMER, survivor, others, &NOW)
+            .merge_devices(
+                CUSTOMER,
+                survivor,
+                others,
+                &DaiDeviceContextEdit::default(),
+                &NOW,
+            )
             .unwrap();
     }
 
@@ -271,7 +278,7 @@ fn a_first_clash_opens_a_conflict_also_during_the_learning_period_and_when_retri
                 state_time: NOON,
             }
         );
-        assert_eq!(f.feed(), [(m(2), opened(&row, &[one, two]))]);
+        assert_eq!(f.stored_feed(), [(m(2), opened(&row, &[one, two]))]);
         assert_eq!(f.identifier(&account(HOST)).unwrap().device, Some(one));
 
         // The feed names it with its devices as they are.
@@ -306,6 +313,7 @@ fn a_customer_never_enabled_gets_conflicts_too() {
         no_lease_inactivity_secs: 3600,
         evidence_aging_secs: 180 * 86_400,
         kerberos_preauth_realms: vec![REALM.to_string()],
+        coverage_alert_percent: None,
     };
     f.dai().set_settings(OTHER, 0, &update, &NOON).unwrap();
     f.store.ensure_default_site(OTHER).unwrap();
@@ -336,7 +344,7 @@ fn the_same_devices_clashing_again_only_widen_the_times() {
                 ..before
             }
         );
-        assert_eq!(f.feed(), NO_CHANGE);
+        assert_eq!(f.stored_feed(), NO_CHANGE);
     }
 }
 
@@ -358,7 +366,7 @@ fn a_third_device_opens_the_conflict_again_from_each_state() {
                 ..before
             }
         );
-        assert_eq!(f.feed(), [(m(4), opened(&row, &[one, two, three]))]);
+        assert_eq!(f.stored_feed(), [(m(4), opened(&row, &[one, two, three]))]);
     }
 }
 
@@ -370,7 +378,7 @@ fn a_late_clash_is_observed_at_its_own_time_and_a_replay_records_none() {
     f.claim(2, HOST, m(3));
     let row = f.conflict();
     assert_eq!((row.first, row.last), (m(3), m(3)));
-    assert_eq!(f.feed(), [(m(3), opened(&row, &[one, two]))]);
+    assert_eq!(f.stored_feed(), [(m(3), opened(&row, &[one, two]))]);
 
     // A late ACK has the address's evidence replayed, the O4 included.
     f.clear_feed();
@@ -381,7 +389,7 @@ fn a_late_clash_is_observed_at_its_own_time_and_a_replay_records_none() {
         .unwrap();
     f.applied(A, &long_ack(t(150), ADDRS[1], 2));
     assert_eq!(f.count(DAI_CONFLICTS), 0);
-    assert_eq!(f.feed(), NO_CHANGE);
+    assert_eq!(f.stored_feed(), NO_CHANGE);
 }
 
 // ---- Certainty ----
@@ -451,7 +459,7 @@ fn certainty_is_high_again_after_each_kind_of_deletion() {
         delete(&f, devices);
         assert_eq!(f.count(DAI_CONFLICTS), 0, "{name}");
         assert_eq!(f.certainty(1), DaiCertainty::High, "{name}");
-        assert_eq!(f.feed(), NO_CHANGE, "{name}");
+        assert_eq!(f.stored_feed(), NO_CHANGE, "{name}");
     }
 }
 
@@ -489,7 +497,7 @@ fn a_merge_keeps_a_conflict_of_two_or_more_and_deletes_one_of_a_single_device() 
         );
         f.merged(three, &[four]);
         assert_eq!(f.count(DAI_CONFLICTS), 0);
-        assert_eq!(f.feed(), NO_CHANGE);
+        assert_eq!(f.stored_feed(), NO_CHANGE);
 
         // Another device clashes later: a new conflict.
         f.applied(A, &long_ack(m(4), "10.0.0.6", 6));
@@ -510,7 +518,7 @@ fn an_observation_adding_a_device_within_its_merge_leaves_no_absorbed_device() {
     let row = f.conflict();
     assert_eq!(row.devices, set(&[one, two, four]));
     assert_eq!((row.state, row.version), (Open, 4));
-    assert_eq!(f.feed(), [(m(4), opened(&row, &[one, two, three]))]);
+    assert_eq!(f.stored_feed(), [(m(4), opened(&row, &[one, two, three]))]);
 }
 
 #[test]
@@ -519,14 +527,20 @@ fn a_merge_within_an_observation_adding_a_device_leaves_no_absorbed_device() {
     let (f, [one, two, three, four]) = disputed(Dismissed);
     set_before_apply_commit_hook(Box::new(move |db| {
         open_dai(db)
-            .merge_devices(CUSTOMER, four, &[three], &NOW)
+            .merge_devices(
+                CUSTOMER,
+                four,
+                &[three],
+                &DaiDeviceContextEdit::default(),
+                &NOW,
+            )
             .unwrap();
     }));
     f.claim(3, HOST, m(4));
     let row = f.conflict();
     assert_eq!(row.devices, set(&[one, two, four]));
     assert_eq!((row.state, row.version), (Open, 3));
-    assert_eq!(f.feed(), [(m(4), opened(&row, &[one, two, four]))]);
+    assert_eq!(f.stored_feed(), [(m(4), opened(&row, &[one, two, four]))]);
 }
 
 #[test]
@@ -574,7 +588,7 @@ fn setting_the_only_account_held_deletes_its_conflict_and_changes_nothing_else()
     let new = f.conflict();
     assert_ne!(new.id, id);
     assert_eq!((new.version, new.state, new.first), (1, Open, m(8)));
-    assert_eq!(f.feed(), [(m(8), opened(&new, &[one, two]))]);
+    assert_eq!(f.stored_feed(), [(m(8), opened(&new, &[one, two]))]);
 }
 
 #[test]
@@ -597,7 +611,7 @@ fn setting_or_removing_an_account_deletes_the_conflicts_of_all_accounts_concerne
             expected.insert(0, account("NEW$").value);
         }
         assert_eq!(left, expected, "{name:?}");
-        assert_eq!(f.feed(), NO_CHANGE);
+        assert_eq!(f.stored_feed(), NO_CHANGE);
     }
 }
 
@@ -646,6 +660,29 @@ fn a_refused_operation_deletes_no_conflict() {
         refusal(dai.split_device(CUSTOMER, one, &all, &NOW)),
         DaiDeviceError::SplitAllIdentifiers
     );
+    // A merge that needs a choice between two owners.
+    for (device, owner) in [(one, "Kim"), (two, "Lee")] {
+        let edit = DaiDeviceContextEdit {
+            owner: crate::DaiValueChange::Set(owner.to_string()),
+            ..DaiDeviceContextEdit::default()
+        };
+        let version = f.device(device).version;
+        f.store
+            .set_dai_device_context(CUSTOMER, device, version, &edit)
+            .unwrap();
+    }
+    assert_eq!(
+        refusal(dai.merge_devices(
+            CUSTOMER,
+            one,
+            &[two],
+            &DaiDeviceContextEdit::default(),
+            &NOW
+        )),
+        DaiDeviceError::MergeChoiceNeeded {
+            values: vec![crate::DaiMergeValue::Owner]
+        }
+    );
     assert_eq!(f.rows(DAI_CONFLICTS), before);
 }
 
@@ -668,7 +705,7 @@ fn a_split_deletes_the_conflicts_of_the_accounts_it_moves_only() {
     // Without an account: the MAC moves.
     split(&mac_id(1));
     assert_eq!(f.conflicts().len(), 1);
-    assert_eq!(f.feed(), NO_CHANGE);
+    assert_eq!(f.stored_feed(), NO_CHANGE);
 
     f.claim(2, ALT, m(8));
     let again = &f.conflicts()[&account(ALT).value];
@@ -705,7 +742,7 @@ fn an_import_deletes_the_conflict_of_an_account_the_device_loses_only() {
         assert_eq!(f.conflict(), host);
     }
     assert_eq!(f.identifier(&account(HOST)).unwrap().device, Some(one));
-    assert_eq!(f.feed(), NO_CHANGE);
+    assert_eq!(f.stored_feed(), NO_CHANGE);
     // The lost account attaches to whoever uses it next, and clashes anew.
     f.claim(2, ALT, m(8));
     assert_eq!(f.identifier(&account(ALT)).unwrap().device, Some(two));
@@ -736,7 +773,7 @@ fn a_decision_within_an_observation_adding_a_device_leaves_no_conflict() {
     f.claim(3, HOST, m(4));
     assert_eq!(f.count(DAI_CONFLICTS), 0);
     assert_eq!(f.identifier(&account(HOST)).unwrap().device, Some(three));
-    assert_eq!(f.feed(), NO_CHANGE);
+    assert_eq!(f.stored_feed(), NO_CHANGE);
 }
 
 // ---- The state ----
@@ -775,7 +812,7 @@ fn each_state_can_be_set_from_each_other() {
                     }
                 );
             }
-            assert_eq!(f.feed(), NO_CHANGE);
+            assert_eq!(f.stored_feed(), NO_CHANGE);
         }
     }
 }
@@ -862,7 +899,7 @@ fn a_state_set_while_a_device_joins_is_open_again() {
         let row = f.conflict();
         assert_eq!((row.id, row.version, row.state), (id, version, state));
         assert_eq!(row.last, m(4));
-        assert_eq!(f.feed().len(), usize::from(n == 3));
+        assert_eq!(f.stored_feed().len(), usize::from(n == 3));
     }
 }
 
@@ -945,7 +982,13 @@ fn the_devices_of_a_conflict_are_those_of_one_snapshot() {
     // A merge committing after the read started is not in it.
     set_after_read_snapshot_hook(Box::new(move |db| {
         open_dai(db)
-            .merge_devices(CUSTOMER, three, &[two], &NOW)
+            .merge_devices(
+                CUSTOMER,
+                three,
+                &[two],
+                &DaiDeviceContextEdit::default(),
+                &NOW,
+            )
             .unwrap();
     }));
     assert_eq!(read(), before);

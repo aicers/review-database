@@ -190,7 +190,15 @@ fn merged_products_and_split_strings() {
         12,
     );
     let (one, two) = (f.holder(acme(1)), f.holder(acme(2)));
-    f.dai().merge_devices(CUSTOMER, one, &[two], &NOW).unwrap();
+    f.dai()
+        .merge_devices(
+            CUSTOMER,
+            one,
+            &[two],
+            &crate::DaiDeviceContextEdit::default(),
+            &NOW,
+        )
+        .unwrap();
     assert_eq!(f.rows(PRODUCTS).len(), 1);
     assert_eq!(products(&f, one)[0].versions.len(), 2);
     f.assert_current(one);

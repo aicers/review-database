@@ -397,7 +397,14 @@ fn an_old_device_id_in_a_row_is_answered_as_the_current_one() {
     f.applied(A, &Lease::ack(m(0), "10.0.0.2", 2));
     let (one, two) = (f.owner(1), f.owner(2));
     assert_eq!(
-        f.store.merge_dai_devices(CUSTOMER, one, &[two]).unwrap(),
+        f.store
+            .merge_dai_devices(
+                CUSTOMER,
+                one,
+                &[two],
+                &crate::DaiDeviceContextEdit::default()
+            )
+            .unwrap(),
         one
     );
     assert_eq!(
@@ -1500,7 +1507,12 @@ fn a_page_from_an_old_device_id_starts_at_the_current_device() {
     owners.sort_unstable();
     let (survivor, absorbed) = (owners[0], owners[4]);
     f.store
-        .merge_dai_devices(CUSTOMER, survivor, &[absorbed])
+        .merge_dai_devices(
+            CUSTOMER,
+            survivor,
+            &[absorbed],
+            &crate::DaiDeviceContextEdit::default(),
+        )
         .unwrap();
     let ids = |request: DaiPageRequest<Uuid>| -> Vec<Uuid> {
         f.store
@@ -1599,7 +1611,14 @@ fn the_detail_follows_an_alias_and_holds_every_attribute() {
     assert_eq!(import(&f, CUSTOMER, row), one);
     f.applied(A, &Lease::ack(m(0), "10.0.0.2", 2));
     let two = f.owner(2);
-    f.store.merge_dai_devices(CUSTOMER, one, &[two]).unwrap();
+    f.store
+        .merge_dai_devices(
+            CUSTOMER,
+            one,
+            &[two],
+            &crate::DaiDeviceContextEdit::default(),
+        )
+        .unwrap();
 
     let detail = f.store.dai_device(CUSTOMER, two, NOW).unwrap().unwrap();
     assert_eq!(
@@ -1707,6 +1726,7 @@ fn the_detail_follows_an_alias_and_holds_every_attribute() {
 // ---- Search ----
 
 #[test]
+#[allow(clippy::too_many_lines)] // Every kind of match, one after the other.
 fn search_finds_by_each_kind() {
     let f = setup();
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
@@ -1795,7 +1815,14 @@ fn search_finds_by_each_kind() {
     assert_eq!(search("ALPHA"), device(DaiSearchMatchKind::Name, one));
     assert_none(&search(""));
 
-    f.store.merge_dai_devices(CUSTOMER, one, &[two]).unwrap();
+    f.store
+        .merge_dai_devices(
+            CUSTOMER,
+            one,
+            &[two],
+            &crate::DaiDeviceContextEdit::default(),
+        )
+        .unwrap();
     assert_eq!(
         search(&two.to_string()),
         device(DaiSearchMatchKind::OldDeviceId, one)
@@ -2292,7 +2319,14 @@ fn device_rows_by_id_preserve_requests_and_follow_aliases() {
     let one = f.owner(1);
     let two = f.owner(2);
     let old = import(&f, CUSTOMER, import_row("old", &[], &[]));
-    f.store.merge_dai_devices(CUSTOMER, one, &[old]).unwrap();
+    f.store
+        .merge_dai_devices(
+            CUSTOMER,
+            one,
+            &[old],
+            &crate::DaiDeviceContextEdit::default(),
+        )
+        .unwrap();
     let foreign = import(&f, OTHER, import_row("foreign", &[], &[]));
     let unknown = Uuid::nil();
     let ids = [two, old, unknown, one, old, foreign];
@@ -2355,10 +2389,20 @@ fn list_alias_ids_include_chained_merges_and_imported_aliases_in_order() {
     }
     let (first, second, survivor) = (f.owner(1), f.owner(2), f.owner(3));
     f.store
-        .merge_dai_devices(CUSTOMER, second, &[first])
+        .merge_dai_devices(
+            CUSTOMER,
+            second,
+            &[first],
+            &crate::DaiDeviceContextEdit::default(),
+        )
         .unwrap();
     f.store
-        .merge_dai_devices(CUSTOMER, survivor, &[second])
+        .merge_dai_devices(
+            CUSTOMER,
+            survivor,
+            &[second],
+            &crate::DaiDeviceContextEdit::default(),
+        )
         .unwrap();
     let imported = [Uuid::from_u128(1), Uuid::from_u128(2)];
     // An import writer does not exist yet; both rows share a time to check the id tie-break.

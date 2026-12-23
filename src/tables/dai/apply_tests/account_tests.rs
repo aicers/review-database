@@ -590,7 +590,14 @@ fn a_repeat_widens_the_logon_row_it_first_counted_on() {
 
     // After the merge, the client's binding names the survivor, and another
     // observation counts on a row of its subject.
-    f.store.merge_dai_devices(CUSTOMER, two, &[one]).unwrap();
+    f.store
+        .merge_dai_devices(
+            CUSTOMER,
+            two,
+            &[one],
+            &crate::DaiDeviceContextEdit::default(),
+        )
+        .unwrap();
     f.observed(A, &o5("10.0.0.1", "CORP", "alice", false, KDC), m(2), m(2));
     let from_two = key(
         alice,
@@ -945,7 +952,14 @@ fn machine_account_devices_follow_attachment_merge_and_split() {
     // Attaching the identifier changed the device, not the account.
     assert_eq!(f.device(two).version, versions.1 + 1);
 
-    f.store.merge_dai_devices(CUSTOMER, one, &[two]).unwrap();
+    f.store
+        .merge_dai_devices(
+            CUSTOMER,
+            one,
+            &[two],
+            &crate::DaiDeviceContextEdit::default(),
+        )
+        .unwrap();
     for name in ["HOST1$@CORP.EXAMPLE", "HOST2$@CORP.EXAMPLE"] {
         assert_eq!(f.account(name).1.machine_device, Some(one), "{name}");
     }

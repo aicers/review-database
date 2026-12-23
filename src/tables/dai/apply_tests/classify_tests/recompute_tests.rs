@@ -62,6 +62,7 @@ fn switch_of(store: &Store, customer: u32, on: bool) {
         no_lease_inactivity_secs: stored.no_lease_inactivity_secs,
         evidence_aging_secs: stored.evidence_aging_secs,
         kerberos_preauth_realms: stored.kerberos_preauth_realms,
+        coverage_alert_percent: None,
     };
     store
         .set_dai_settings(customer, stored.revision, &update)
@@ -591,7 +592,12 @@ fn a_device_merged_away_before_its_turn_gets_no_row() {
     let store = Rc::clone(&f.store);
     set_before_operation_commit_hook(Box::new(move |_| {
         store
-            .merge_dai_devices(CUSTOMER, survivor, &[last])
+            .merge_dai_devices(
+                CUSTOMER,
+                survivor,
+                &[last],
+                &crate::DaiDeviceContextEdit::default(),
+            )
             .unwrap();
     }));
     assert!(f.step());

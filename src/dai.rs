@@ -60,21 +60,60 @@
 //!
 //! An operator changes them with [`Store::import_dai_devices`],
 //! [`Store::merge_dai_devices`], [`Store::split_dai_device`],
-//! [`Store::set_dai_device_states`], [`Store::remove_dai_service`] and
-//! [`Store::set_dai_device_classification`]. Each is scoped to one customer,
+//! [`Store::set_dai_device_states`], [`Store::remove_dai_service`],
+//! [`Store::set_dai_device_classification`],
+//! [`Store::set_dai_device_context`] and
+//! [`Store::edit_dai_device_contexts`]. Each is scoped to one customer,
 //! accepts an old device id (one a merge made an alias) wherever it takes one
 //! and acts on the current device, and is one optimistic transaction per unit
 //! (a whole call, or one import row), retried from the start on a commit
 //! conflict, so one racing slot application, retention or another operation
 //! is never refused for that and never loses the other's change. A device's
 //! version and change history follow its row: only a change to an identifier,
-//! a name, the operator asset id, the memo, the origin, the verdict, the
-//! activity, the operator's classification or a value of the device's
-//! classification, or a merge or a split, increments the version and writes
-//! one change entry, and only when a value actually changes. Their refusals
-//! are a [`DaiDeviceError`](crate::DaiDeviceError) inside the error.
-//! [`Store::dai_device_changes`] pages through that history, the entries of
-//! the devices merged into the device included.
+//! a name, the operator asset id, a value of the operator context, the
+//! origin, the verdict, the activity, the operator's classification or a
+//! value of the device's classification, or a merge or a split, increments
+//! the version and writes one change entry, and only when a value actually
+//! changes. Their refusals are a [`DaiDeviceError`](crate::DaiDeviceError)
+//! inside the error. [`Store::dai_device_changes`] pages through that
+//! history, the entries of the devices merged into the device included.
+//!
+//! # The operator context
+//!
+//! What a device is to the organization is up to its operators, and no
+//! observation changes it. The *operator context* of a device is four
+//! values:
+//!
+//! - **tags**: a set of up to [`DAI_DEVICE_MAX_TAGS`](crate::DAI_DEVICE_MAX_TAGS)
+//!   texts of up to [`DAI_TAG_MAX_CHARS`](crate::DAI_TAG_MAX_CHARS)
+//!   characters. Tags that differ only in case are one tag, which keeps the
+//!   spelling it was set in. Wherever tags are compared, this is by Unicode
+//!   case folding: `Σ` and `ς` are the same, and so are `ß` and `SS`;
+//! - **owner**: the person in charge, of up to
+//!   [`DAI_OWNER_MAX_CHARS`](crate::DAI_OWNER_MAX_CHARS) characters, or none;
+//! - **criticality**: a [`DaiCriticality`](crate::DaiCriticality), or not
+//!   set, which is stored as such and which only the filter of
+//!   [`Store::dai_devices`] treats as normal;
+//! - **memo**: any text, or none.
+//!
+//! Characters are Unicode characters. Whitespace around a tag and an owner
+//! is removed before anything else; a tag that is then empty is ignored, and
+//! such an owner is none.
+//!
+//! [`Store::set_dai_device_context`] edits all four on one device and
+//! [`Store::edit_dai_device_contexts`] the first three on many. An import
+//! row leaves each value it does not have, the memo included, as it is, and
+//! clears one it has empty. A merge asks, by refusing, for a choice where
+//! the devices have different owners, criticalities or memos, or too many
+//! tags together, so that none is lost silently; the entry of each absorbed
+//! device records the context it had. A split leaves the context on the
+//! device split. [`Store::dai_device_tags`] lists the tags in use.
+//!
+//! In the change history the paths are `tags`, `owner`, `criticality` and
+//! `memo`, each with the whole value before and after as JSON: the tags as
+//! an array, the criticality as `critical`, `normal` or `low`, and `null`
+//! for none. The texts may name people: no error and no log line holds a
+//! tag, an owner or a memo.
 //!
 //! # Identifier conflicts
 //!
@@ -130,14 +169,49 @@
 //! from a backup continues above the numbers it gave before.
 //!
 //! [`DaiFeedChange`](crate::DaiFeedChange) defines twelve kinds. Five are
-//! written, by [`Store::apply_dai_slot`] only, which says when; nothing
-//! writes the other seven yet. A change made by an operator, an import, a
-//! merge, a split, retention or the recompute after a pack change is not in
+//! written by [`Store::apply_dai_slot`] and two, `CoverageLow` and
+//! `CoverageRecovered`, by [`Store::evaluate_dai_coverage`], which say when;
+//! nothing writes the other five yet. A change made by an operator, an import,
+//! a merge, a split, retention or the recompute after a pack change is not in
 //! the feed, nor is one of the customer's first 7 days after device
 //! identification was last turned on, except `ConflictOpened`, which is
 //! written then too. The feed starts empty and is not filled from the change
 //! histories. It keeps a change for 180 days after it was recorded, and the
 //! last number for as long as the customer exists.
+//!
+//! # Coverage
+//!
+//! The *coverage* of a site is the share of its active IP addresses that
+//! resolve to a device. It shows how much of a network neither DHCP,
+//! `DHCPv6`, ARP nor RADIUS evidence reaches, where addresses stay plain IPs.
+//!
+//! The active IPs of a site at a time are those last seen within the 24
+//! hours up to it. Each is in exactly one group, by the first line that
+//! applies:
+//!
+//! - *shared*: declared as a shared IP now;
+//! - *resolved* by DHCP, `DHCPv6`, ARP or RADIUS: with a device binding in
+//!   effect at its last seen time, by the kind of evidence that opened the
+//!   binding;
+//! - *resolved* by a fixed IP: fixed to a device by an operator now;
+//! - *account only*: with an account binding in effect at its last seen time,
+//!   such as an address of a VPN pool;
+//! - *unresolved*: any other.
+//!
+//! Shared and account-only IPs are not expected to resolve to a device, so
+//! they are left out of the coverage, but still counted. The *base* is the
+//! resolved and unresolved IPs, and the coverage is the resolved divided by
+//! the base, a whole percent rounded down; with a base of 0 there is none.
+//!
+//! A caller runs [`Store::evaluate_dai_coverage`] about once an hour. It
+//! keeps the counts of each site per UTC date, for 30 dates, and writes to
+//! the change feed when the coverage of a site falls below the customer's
+//! threshold, [`DaiSettings::coverage_alert_percent`], and when it recovers.
+//! [`Store::dai_coverage`] reads the counts now, the stored dates and the
+//! alerts, and [`Store::dai_coverage_subnets`] the subnets of a site. Dates
+//! before the first evaluation are not filled in. Backups and online restores
+//! preserve the stored counts and alerts; an online restore refuses an older
+//! backup lacking their tables, without a format-version change or migration.
 //!
 //! # Unknown fingerprints and labels
 //!
@@ -198,9 +272,10 @@
 //! [`Store::dai_resolve`], [`Store::dai_devices`],
 //! [`Store::dai_devices_by_id`], [`Store::dai_ip_only_devices`], [`Store::dai_device`],
 //! [`Store::dai_device_changes`], [`Store::dai_conflicts`],
-//! [`Store::dai_search`] and [`Store::dai_collection_status`] read one
-//! customer's devices, bindings and collection state, each from one database
-//! snapshot taken as it starts, and write nothing. A device id given to one,
+//! [`Store::dai_search`], [`Store::dai_coverage`],
+//! [`Store::dai_coverage_subnets`] and [`Store::dai_collection_status`] read
+//! one customer's devices, bindings and collection state, each from one
+//! database snapshot taken as it starts, and write nothing. A device id given to one,
 //! or held by a row it reads, is followed through the aliases a merge or an
 //! import left to the current device.
 //!
@@ -223,14 +298,15 @@ use uuid::Uuid;
 
 use crate::{
     DaiAccountDetail, DaiAccountFilter, DaiAccountKind, DaiAccountListRow, DaiActivityChange,
-    DaiCollectionStatus, DaiConflict, DaiConflictKey, DaiConflictState, DaiDeviceChange,
-    DaiDeviceChangeKey, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceListRow, DaiFeedPage,
-    DaiFeedRequest, DaiIdentifier, DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter,
-    DaiIpDeviceRow, DaiLogon, DaiLogonKey, DaiNetbiosRealm, DaiNetbiosRealms,
-    DaiOperatorClassification, DaiPage, DaiPageRequest, DaiPendingHead, DaiRecomputeState,
-    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
-    DaiResolveOptions, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry,
-    DaiSharedIps, DaiSite, DaiStoreOutcome, DaiVerdict, Store,
+    DaiBulkContextEdit, DaiCollectionStatus, DaiConflict, DaiConflictKey, DaiConflictState,
+    DaiCoverage, DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceContextEdit, DaiDeviceDetail,
+    DaiDeviceFilter, DaiDeviceListRow, DaiDeviceTag, DaiFeedPage, DaiFeedRequest, DaiIdentifier,
+    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
+    DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest,
+    DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
+    DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult, DaiSettings,
+    DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome, DaiSubnetCoverage,
+    DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -244,10 +320,10 @@ impl Store {
     /// A customer with no stored settings reads as [`DaiSettings::default`]:
     /// disabled, never enabled (no last-enabled and no first-enabled time),
     /// an inactivity multiplier of 2, 24 hours without a lease, 180 days of
-    /// evidence aging, no Kerberos realm, all three revisions (settings,
-    /// relay site table and `NetBIOS` realm table) 0, and every settable
-    /// observation kind on except `SynFingerprint`, none with an enable
-    /// time.
+    /// evidence aging, no Kerberos realm, a coverage alert below 50 percent,
+    /// all revisions (settings, relay site table, shared IPs and `NetBIOS`
+    /// realm table) 0, and every settable observation kind on except
+    /// `SynFingerprint`, none with an enable time.
     ///
     /// The observation kinds O1, O3, O4, O5, O7, O8, O22 and O34 are always
     /// on. The nine others (`DhcpFingerprint` 2, `AccountString` 6,
@@ -308,16 +384,24 @@ impl Store {
     ///
     /// Turning `device_account_identification` on starts a learning period
     /// of 7 days, in which observations write nothing to the customer's
-    /// change feed (see [`apply_dai_slot`](Self::apply_dai_slot)). Turning an
-    /// observation kind on starts none.
+    /// change feed (see [`apply_dai_slot`](Self::apply_dai_slot)) and no
+    /// coverage alert moves. Turning an observation kind on starts none.
+    ///
+    /// `update.coverage_alert_percent` sets the threshold of the coverage
+    /// alert (see [`evaluate_dai_coverage`](Self::evaluate_dai_coverage)), and
+    /// `None` keeps the stored one. A write that changes the threshold, or
+    /// turns `device_account_identification` on, deletes the alert of every
+    /// site of the customer in the same transaction, open or not, and writes
+    /// nothing to the change feed for it. Any other write keeps the alerts.
     ///
     /// # Errors
     ///
     /// Returns, inside the error and changing nothing,
     /// [`DaiConfigError::InvalidSettings`](crate::DaiConfigError::InvalidSettings)
-    /// if the multiplier or a duration is 0, a realm name is empty, or
-    /// `observation_kinds` lists a kind that is always on or a kind twice
-    /// (with the field `observation_kinds`), and
+    /// if the multiplier or a duration is 0, a realm name is empty,
+    /// `coverage_alert_percent` is above 100, or `observation_kinds` lists a
+    /// kind that is always on or a kind twice (with the field
+    /// `observation_kinds`), and
     /// [`DaiConfigError::StaleRevision`](crate::DaiConfigError::StaleRevision)
     /// if `expected_revision` is not the stored settings revision. Returns an
     /// error if the database operation fails.
@@ -426,6 +510,10 @@ impl Store {
 
     /// Removes the customer's site `token`, incrementing the configuration
     /// epoch of every sensor of the customer.
+    ///
+    /// The site's coverage alert is deleted in the same transaction, without
+    /// a change in the change feed. Its daily coverage counts stay until
+    /// [`apply_dai_retention`](Self::apply_dai_retention) deletes them.
     ///
     /// # Errors
     ///
@@ -780,8 +868,13 @@ impl Store {
     /// candidates and device creation counts (its "ARP exclusion end" rows
     /// go with its evidence, and its counts of devices not created with its
     /// counters); then the customer's active query settings, site settings,
-    /// IP state, answers and daily counts; then its settings, sites, relay
-    /// site table, site policy guard and recompute progress.
+    /// IP state, answers and daily counts; its daily coverage counts and
+    /// coverage alerts; then its settings, sites, relay site table, site
+    /// policy guard and recompute progress, with any coverage or change feed
+    /// row a coverage evaluation
+    /// ([`evaluate_dai_coverage`](Self::evaluate_dai_coverage)) wrote
+    /// meanwhile. An evaluation racing that last transaction conflicts with
+    /// it, and then finds device identification off.
     /// Every customer-keyed row is deleted after every sensor-keyed one, so
     /// an application racing the deletion conflicts on the pending
     /// observations it reads. The restore generation, the global active query
@@ -959,7 +1052,9 @@ impl Store {
     /// Active query answers last seen and IP states last queried more than 180
     /// days ago, and active query daily counts dated more than 30 days before
     /// `now`'s UTC date, are deleted, including those of removed sites and
-    /// disabled customers.
+    /// disabled customers. Daily coverage counts dated 30 days or more before
+    /// that date are deleted likewise, which keeps the 30 dates
+    /// [`dai_coverage`](Self::dai_coverage) reads.
     ///
     /// Then, for the device tables, it:
     ///
@@ -1553,8 +1648,9 @@ impl Store {
     /// its first byte set, a fixed IP names a token that is not one of the
     /// customer's sites, its asset id and MACs name two or more devices
     /// ("merge first", with those devices), its asset id is new but its MACs
-    /// belong to a device with another asset id, or a fixed IP is fixed to
-    /// another device. Duplicates within a row are collapsed.
+    /// belong to a device with another asset id, a fixed IP is fixed to
+    /// another device, or its tags or owner are over a limit (`TooManyTags`,
+    /// `TagTooLong` or `OwnerTooLong`). Duplicates within a row are collapsed.
     ///
     /// The row's device is the one holding its asset id, which it
     /// **updates**; else the one device holding any of its MACs, to which it
@@ -1562,11 +1658,14 @@ impl Store {
     /// device it **creates**: a random UUID v4, verdict observed, activity
     /// active, origin import, holding the asset id, with no first and last
     /// seen time until an observation applies to it. Afterwards the device's
-    /// operator name, MACs, fixed IPs and memo are the row's: an empty name
-    /// or memo removes it, a MAC the row does not list leaves the device
+    /// operator name, MACs and fixed IPs are the row's: an absent or empty
+    /// name removes it, a MAC the row does not list leaves the device
     /// (its bindings stay, and the MAC belongs to no device from the import
     /// time until a device next takes it), and a fixed IP it does not list
-    /// is deleted. Its observed names stay. A nonempty `machine_account`
+    /// is deleted. Its observed names stay. Of the tags, the owner, the
+    /// criticality and the memo, one the row does not have keeps what the
+    /// device has, one that is given but empty clears it, and any other
+    /// replaces it, the tags as a whole. A nonempty `machine_account`
     /// replaces all machine account identifiers with the normalized NAME$@REALM
     /// value in the same version and import change entry; absent or empty
     /// leaves them alone. Invalid form, another holder (device id only), or a
@@ -1603,8 +1702,9 @@ impl Store {
         self.dai().import_devices(customer_id, rows, &now_nanos)
     }
 
-    /// Merges the devices `others` into `survivor` in one transaction, and
-    /// returns the survivor's current id.
+    /// Merges the devices `others` into `survivor` in one transaction, with
+    /// `choices` for the survivor's operator context, and returns the
+    /// survivor's current id.
     ///
     /// Attribute rows move to the survivor. Same-kind, same-body rows widen
     /// their times and keep the attachment address of the later sighting.
@@ -1617,10 +1717,10 @@ impl Store {
     /// (widening times), observed attributes and fixed IPs; its first and
     /// last seen times widen,
     /// a time it has none of taking the absorbed one's; an operator asset id
-    /// or a memo only an absorbed device has moves to it; it keeps its
-    /// verdict, activity and origin. Each absorbed device's row is deleted
-    /// and its id becomes an alias of the survivor, reason merged; every
-    /// alias, conflict, fixed IP and ownership history entry that named an
+    /// only an absorbed device has moves to it; it keeps its verdict,
+    /// activity and origin. Each absorbed device's row is deleted and its id
+    /// becomes an alias of the survivor, reason merged; every alias,
+    /// conflict, fixed IP and ownership history entry that named an
     /// absorbed device names the survivor. A conflict left with one device is
     /// deleted; another one keeps its id and its state, also when the survivor
     /// was not in it before, and its version rises. Where one merged device's ACK
@@ -1636,6 +1736,18 @@ impl Store {
     /// absorbed device get one change entry of kind merged, source operator,
     /// naming the other side (the survivor's names the first absorbed
     /// device).
+    ///
+    /// The survivor's tags, owner, criticality and memo are those `choices`
+    /// sets or clears, whatever the devices have. For one it leaves at
+    /// [`DaiValueChange::Keep`](crate::DaiValueChange::Keep), no choice is
+    /// made: the tags are then the union of all devices' tags, a tag spelled
+    /// as on the survivor or else on the first of `others` that has it, and
+    /// each other value is the one the devices that have one agree on. The
+    /// memo follows this rule too: the merge is refused, rather than an
+    /// absorbed device's memo lost, if they differ. A criticality that is not
+    /// set does not differ from any other. The entry of each absorbed device
+    /// records every one of the four values it had, with `null` after it, so
+    /// a value that was not chosen is still found there.
     ///
     /// The survivor's [`DaiOperatorClassification`] takes over what it leaves
     /// open from each absorbed device in the order of `others`, each merged
@@ -1665,7 +1777,12 @@ impl Store {
     /// `others` is empty; `UnknownDevice` if an id names no device of the
     /// customer; `SurvivorAmongOthers` if one of `others` is, or is an alias
     /// of, the survivor; `AssetIdConflict` if two of the devices carry
-    /// different operator asset ids. Returns an error if the database
+    /// different operator asset ids; `MergeChoiceNeeded`, naming each of the
+    /// owner, the criticality and the memo that differs between the devices
+    /// with no choice made; `TooManyTags` if the tags chosen, or with no
+    /// choice the union, are over the limit; `TagTooLong` or `OwnerTooLong`
+    /// if a chosen one is. The devices are asked for choices before the
+    /// union is held against its limit. Returns an error if the database
     /// operation fails.
     ///
     /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
@@ -1674,9 +1791,10 @@ impl Store {
         customer_id: u32,
         survivor: Uuid,
         others: &[Uuid],
+        choices: &DaiDeviceContextEdit,
     ) -> Result<Uuid> {
         self.dai()
-            .merge_devices(customer_id, survivor, others, &now_nanos)
+            .merge_devices(customer_id, survivor, others, choices, &now_nanos)
     }
 
     /// Moves the identifiers `identifiers` of `device` to a new device in
@@ -1698,12 +1816,13 @@ impl Store {
     /// account a binding that stays. The new device's first and last seen
     /// times are the earliest start and the latest last strong evidence time
     /// of its bindings, or the time of the split if it has none. Names,
-    /// services, software strings, fixed IPs, the memo and the operator's
-    /// classification stay, the new device having none. An attribute
-    /// moves only when a binding of the new device at its stored site and IP
-    /// covers its last seen time; otherwise it stays. MAC-keyed fingerprints
-    /// do not move. Both devices get one change entry of kind split, source operator, naming the
-    /// other. The [`DaiDeviceClassification`] of each is computed from the
+    /// services, software strings, fixed IPs, the tags, the owner, the
+    /// criticality, the memo and the operator's classification stay, the new
+    /// device having none. An attribute moves only when a binding of the new
+    /// device at its stored site and IP covers its last seen time;
+    /// otherwise it stays. MAC-keyed fingerprints do not move. Both devices
+    /// get one change entry of kind split, source operator, naming the other.
+    /// The [`DaiDeviceClassification`] of each is computed from the
     /// inputs it has then, as part of its entry. Each account whose
     /// canonical name equals a moved machine account identifier gets the
     /// new device as its machine account device; logons naming the device
@@ -1849,6 +1968,92 @@ impl Store {
             classification,
             &now_nanos,
         )
+    }
+
+    /// Changes the tags, owner, criticality and memo of `device`, and returns
+    /// the device's version afterwards.
+    ///
+    /// Each value of `context` is left alone, cleared or set, the tags as the
+    /// whole new set, which also takes the new spelling of a tag the device
+    /// has already. The changes are one version step and one change entry of
+    /// source operator with the paths `tags`, `owner`, `criticality` and
+    /// `memo`. If nothing changes, nothing is written.
+    ///
+    /// `expected_version` is the device version the caller read. Any change
+    /// of the device raises it, one an observation makes included.
+    ///
+    /// # Errors
+    ///
+    /// Returns, inside the error and changing nothing, a
+    /// [`DaiDeviceError`](crate::DaiDeviceError), checked in this order:
+    ///
+    /// - `UnknownDevice` if `device` names no device of the customer;
+    /// - `StaleDeviceVersion`, with the stored version, if `expected_version`
+    ///   is not the device's, even if the values would change nothing;
+    /// - `TagTooLong`, `TooManyTags` or `OwnerTooLong` if a tag, the set of
+    ///   tags or the owner is over its limit.
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn set_dai_device_context(
+        &self,
+        customer_id: u32,
+        device: Uuid,
+        expected_version: u64,
+        context: &DaiDeviceContextEdit,
+    ) -> Result<u64> {
+        self.dai()
+            .set_device_context(customer_id, device, expected_version, context, &now_nanos)
+    }
+
+    /// Adds and removes tags and changes the owner and the criticality of up
+    /// to [`DAI_CONTEXT_EDIT_MAX_DEVICES`](crate::DAI_CONTEXT_EDIT_MAX_DEVICES)
+    /// devices in one transaction: of all of them, or of none.
+    ///
+    /// Tags are compared ignoring case. A tag a device has already keeps its
+    /// spelling when it is added. The memo cannot be changed here, and no
+    /// device version is asked for. A device named more than once, by an old
+    /// id included, is changed once. Each device whose values change gets one
+    /// version and one change entry of source operator, as
+    /// [`set_dai_device_context`](Self::set_dai_device_context) describes;
+    /// the others get none.
+    ///
+    /// # Errors
+    ///
+    /// Returns, inside the error and changing nothing, a
+    /// [`DaiDeviceError`](crate::DaiDeviceError), checked in this order:
+    ///
+    /// - `TooManyContextDevices` if `devices` has more ids than the limit;
+    /// - `TagTooLong` if a tag to add or to remove is over its limit, and
+    ///   `OwnerTooLong` if the owner is;
+    /// - `TagAddedAndRemoved` if a tag is both;
+    /// - `UnknownDevices`, with every id that names no device of the
+    ///   customer, and with those the next error would list;
+    /// - `DevicesOverTagLimit`, with every id of a device that would have too
+    ///   many tags after both the additions and the removals.
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn edit_dai_device_contexts(
+        &self,
+        customer_id: u32,
+        devices: &[Uuid],
+        edit: &DaiBulkContextEdit,
+    ) -> Result<()> {
+        self.dai()
+            .edit_device_contexts(customer_id, devices, edit, &now_nanos)
+    }
+
+    /// Returns the tags the customer's devices have, each with the number of
+    /// devices that have it, ordered by tag ignoring case, as one database
+    /// snapshot holds them.
+    ///
+    /// Spellings that differ only in case are one entry, shown in the one
+    /// most devices use. Devices of any verdict and activity count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_device_tags(&self, customer_id: u32) -> Result<Vec<DaiDeviceTag>> {
+        self.dai().device_tags(customer_id)
     }
 
     /// Returns, in id order, every customer with device identification on:
@@ -2172,6 +2377,15 @@ impl Store {
     /// [`dai_conflicts`](Self::dai_conflicts)), whether they hold the
     /// identifier or claimed it, and the others if `false`.
     ///
+    /// Each row also carries the tags, the owner and the criticality an
+    /// operator set; the memo is in [`dai_device`](Self::dai_device) only.
+    /// The tag filter matches a device with at least one of the tags,
+    /// ignoring case, and the criticality filter one with a listed value,
+    /// where normal also matches a device without a criticality. The owner
+    /// filter takes a part of the owner by the rules of the vendor filter,
+    /// and `without_owner` selects the devices without an owner if `true`,
+    /// the others if `false`.
+    ///
     /// A starting device id in `page` that is an old id is followed through
     /// its alias, so the page starts at the current device's place.
     ///
@@ -2212,7 +2426,8 @@ impl Store {
     }
 
     /// Returns one page of the customer's change feed: the changes
-    /// observations made across its devices, by sequence number.
+    /// observations made across its devices and the coverage alerts of its
+    /// sites, by sequence number.
     ///
     /// The page has up to `request.limit` changes in `request.order`, of the
     /// kinds and recorded times asked for. It starts after `request.from`,
@@ -2250,6 +2465,101 @@ impl Store {
         self.dai().read_change_feed(customer_id, request, now)
     }
 
+    /// Counts the coverage of each of the customer's sites at `now`, stores
+    /// it for the UTC date of `now` and moves the sites' coverage alerts.
+    ///
+    /// The store starts no timer: a caller runs this about once an hour for
+    /// each customer. For a customer with device identification off it does
+    /// nothing.
+    ///
+    /// Each active IP of a site, one last seen within the 24 hours up to
+    /// `now`, counts in one group of
+    /// [`DaiCoverageCounts`](crate::DaiCoverageCounts), the first that applies
+    /// of: declared shared; with a device binding in effect at its last seen
+    /// time, by the kind of evidence that opened it (DHCP, `DHCPv6`, ARP or
+    /// RADIUS); fixed to a device; with an account binding in effect at its
+    /// last seen time; and unresolved. The coverage is the share of the base,
+    /// the resolved and unresolved IPs, that is resolved, a whole percent
+    /// rounded down. Shared and account-only IPs are left out of it.
+    ///
+    /// The counts replace those stored for the date, so the last evaluation
+    /// of a date is the one kept. A site without active IPs gets zeros.
+    ///
+    /// The alert of a site then moves with the threshold,
+    /// [`DaiSettings::coverage_alert_percent`]:
+    ///
+    /// - closed, it opens at the third evaluation in a row that finds the
+    ///   coverage below the threshold, and `CoverageLow` is written to the
+    ///   change feed (see [`dai_change_feed`](Self::dai_change_feed)). A
+    ///   coverage at or above the threshold starts the three over;
+    /// - open, it closes when the coverage is at least the threshold plus 5,
+    ///   or 100 if that is more, and `CoverageRecovered` is written. Until
+    ///   then nothing is written;
+    /// - an evaluation that finds a base below 20 leaves it as it is, the
+    ///   number of evaluations in a row included.
+    ///
+    /// No alert moves while the threshold is 0 or `now` is earlier than 7
+    /// days after the customer's last-enabled time. A change has the site,
+    /// its coverage and the threshold, with `now` as its recorded and its
+    /// observed time.
+    ///
+    /// Everything is one transaction, retried from the start on a commit
+    /// conflict. It increments the customer's `dai site policy guard` row, so
+    /// it and a settings save, a site removal or a customer deletion at the
+    /// same time leave the result of one before the other.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn evaluate_dai_coverage(&self, customer_id: u32, now: i64) -> Result<()> {
+        self.dai().evaluate_coverage(customer_id, now)
+    }
+
+    /// Returns the coverage of the customer's sites at `now`: its threshold
+    /// and, for each site it has, in token order, the counts at `now`, since
+    /// when its alert is open, and the stored counts of the last 30 UTC
+    /// dates.
+    ///
+    /// The counts at `now` are counted by this call, as
+    /// [`evaluate_dai_coverage`](Self::evaluate_dai_coverage) counts them,
+    /// whether or not device identification is on.
+    /// [`DaiCoverageCounts::percent`](crate::DaiCoverageCounts::percent) gives
+    /// the coverage, without the shared and account-only IPs, or `None` with
+    /// no other active IP. The dates run up to that of `now`, oldest first,
+    /// and one without an evaluation is left out. All of it comes from one
+    /// database snapshot, and nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_coverage(&self, customer_id: u32, now: i64) -> Result<DaiCoverage> {
+        self.dai().coverage(customer_id, now)
+    }
+
+    /// Returns the coverage of the /24 `IPv4` and /64 `IPv6` subnets of the
+    /// customer's site `site` at `now`.
+    ///
+    /// It counts the site's active IPs per subnet, as
+    /// [`evaluate_dai_coverage`](Self::evaluate_dai_coverage) counts them for
+    /// the site, in one database snapshot, and stores nothing. A subnet whose
+    /// active IPs are all shared or account only has a base of 0 and is left
+    /// out. The lowest coverage, in whole percent, comes first, then the
+    /// larger base, then the network, `IPv4` before `IPv6`; at most
+    /// [`DAI_COVERAGE_MAX_SUBNETS`](crate::DAI_COVERAGE_MAX_SUBNETS) are
+    /// returned. A site the customer does not have gives an empty list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_coverage_subnets(
+        &self,
+        customer_id: u32,
+        site: &str,
+        now: i64,
+    ) -> Result<Vec<DaiSubnetCoverage>> {
+        self.dai().coverage_subnets(customer_id, site, now)
+    }
+
     /// Returns the page `page` selects of the customer's IP device rows that
     /// match `filter`, ordered by (site, IP), with their number, as one
     /// database snapshot holds them at `now`.
@@ -2279,7 +2589,8 @@ impl Store {
     ///
     /// An old id is followed to the current device. The detail holds its
     /// identifiers, machine accounts included, its names, states and seen
-    /// times, its fixed IPs, every binding newest first with its end as
+    /// times, the tags, owner, criticality and memo an operator set, its
+    /// fixed IPs, every binding newest first with its end as
     /// [`dai_resolve`](Self::dai_resolve) reports it, its services (each
     /// "not seen" when last seen more than 30 days before `now`), software
     /// strings and the old ids aliased to it. Its change history is read with
