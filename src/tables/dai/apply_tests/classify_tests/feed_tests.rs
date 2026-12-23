@@ -151,7 +151,7 @@ fn nameless(account: Uuid) -> DaiFeedAccount {
 
 impl Fixture {
     /// Returns the stored feed of `customer`, by number.
-    fn feed_of(&self, customer: u32) -> Vec<(u64, FeedRow)> {
+    pub(super) fn feed_of(&self, customer: u32) -> Vec<(u64, FeedRow)> {
         self.rows_of(FEED, customer)
             .into_iter()
             .map(|(key, value)| {
@@ -173,7 +173,7 @@ impl Fixture {
     }
 
     /// Returns the changes in the feed of [`CUSTOMER`], in order.
-    fn written(&self) -> Vec<FeedChange> {
+    pub(super) fn written(&self) -> Vec<FeedChange> {
         self.feed_of(CUSTOMER)
             .into_iter()
             .map(|(_, row)| row.change)

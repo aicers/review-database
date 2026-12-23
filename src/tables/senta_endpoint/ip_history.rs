@@ -27,6 +27,25 @@ pub struct SentaEndpointIpHistory {
     pub last_seen: i64,
 }
 
+impl SentaEndpointIpHistory {
+    /// Returns the key prefix of the periods of `ip` of the customer.
+    pub(crate) fn address_prefix(customer_id: u32, ip: IpAddr) -> Vec<u8> {
+        KeyWriter::default().u32(customer_id).ip(ip).finish()
+    }
+
+    /// Decodes a row of the history table.
+    pub(crate) fn decode_row(key: &[u8], value: &[u8]) -> Result<Self> {
+        Self::decode(key, value)
+    }
+
+    /// Returns whether the period, with a five-minute margin on both sides,
+    /// shares a time with the one from `first` to `last`, both included.
+    pub(crate) fn overlaps(&self, first: i64, last: i64) -> bool {
+        self.first_seen.saturating_sub(LOOKUP_MARGIN) <= last
+            && first <= self.last_seen.saturating_add(LOOKUP_MARGIN)
+    }
+}
+
 impl Row for SentaEndpointIpHistory {
     const TABLE: &'static str = crate::tables::SENTA_ENDPOINT_IP_HISTORY;
 
@@ -145,13 +164,11 @@ impl<'d> SentaEndpointIpHistoryTable<'d> {
     ///
     /// Returns an error if reading or decoding the matching history fails.
     pub fn endpoints_by_ip(&self, customer_id: u32, ip: IpAddr, at: i64) -> Result<Vec<Uuid>> {
-        let prefix = KeyWriter::default().u32(customer_id).ip(ip).finish();
+        let prefix = SentaEndpointIpHistory::address_prefix(customer_id, ip);
         let mut endpoints = BTreeSet::new();
         for row in self.rows.iter(&prefix) {
             let row = row?;
-            if row.first_seen.saturating_sub(LOOKUP_MARGIN) <= at
-                && at <= row.last_seen.saturating_add(LOOKUP_MARGIN)
-            {
+            if row.overlaps(at, at) {
                 endpoints.insert(row.endpoint_id);
             }
         }

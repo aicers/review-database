@@ -1218,6 +1218,8 @@ impl Dai<'_> {
         self.merge_conflicts(txn, customer, &absorbed_set, survivor)?;
         self.merge_duplicate_candidates(txn, customer, &absorbed_set, survivor)?;
 
+        self.merge_check_matches(txn, customer, survivor, &absorbed)?;
+
         edits.flush(
             self,
             txn,
