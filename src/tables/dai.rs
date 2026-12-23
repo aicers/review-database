@@ -149,6 +149,20 @@
 //! - `dai account aliases`: the current account of each account id merged
 //!   away, keyed by (customer, old account id).
 //!
+//! Three more hold the evidence taken from the records endpoints produce,
+//! which one agent at a time, the *extractor*, sends for each customer; see
+//! `host`. An endpoint is no DAI sensor: these rows have no cursor, config
+//! epoch, staged part or resolver point, and take no part in an evidence gap:
+//!
+//! - `dai host observations`: each observation of a domain controller log
+//!   (O13) or of a Windows (O14) or Linux (O15) logon, keyed by (customer,
+//!   state, ...), where the state is unapplied, waiting or applied and what
+//!   follows it orders the rows of that state for their reader;
+//! - `dai host status`: the agent that is or last was the extractor, and its
+//!   last status, keyed by customer;
+//! - `dai host gaps`: the end and the cause of each time range whose records
+//!   may be missing, keyed by (customer, start).
+//!
 //! Six more hold active query settings and display-only results; see `active_query`:
 //!
 //! - `dai active query settings` and `dai active query sites`: customer and site settings;
@@ -214,6 +228,7 @@ mod device_read;
 mod device_retention;
 mod duplicate_candidate;
 mod hash;
+mod host;
 mod netbios;
 mod observation;
 mod observed;
@@ -292,6 +307,10 @@ pub use self::duplicate_candidate::{
     DaiSharedName,
 };
 pub use self::hash::{DaiNetworks, dai_network_digest};
+pub use self::host::{
+    DAI_HOST_APPLY_DEFAULT_MAX_COUNT, DaiHostBacklog, DaiHostCollectionStatus,
+    DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause,
+};
 pub use self::netbios::{DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms};
 pub use self::observation::{DaiBatchError, DaiStoreOutcome};
 pub use self::observed::{DaiDhcpFingerprint, DaiObservedAttribute};
@@ -344,7 +363,7 @@ const SITE_TOKEN_LEN: usize = 8;
 const SITE_TOKEN_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 /// The characters a site's display name may not contain.
 const FORBIDDEN_SITE_NAME_CHARS: [char; 4] = ['|', ';', ',', '"'];
-/// The observation kinds, in the order of their numbers.
+/// The observation kinds sensors are read for, in the order of their numbers.
 const KINDS: [DaiObservationKind; 17] = [
     DaiObservationKind::DhcpLease,
     DaiObservationKind::DhcpFingerprint,
@@ -377,6 +396,15 @@ const SETTABLE_KINDS: [DaiObservationKind; 9] = [
     DaiObservationKind::SsdpAdvert,
     DaiObservationKind::Dhcpv6Lease,
 ];
+/// The kinds of host evidence, taken from the records endpoints produce, in
+/// the order of their numbers. A customer can turn each on and off, and all
+/// are on by default. An endpoint is no DAI sensor, so none is in [`KINDS`].
+const HOST_KINDS: [DaiObservationKind; 4] = [
+    DaiObservationKind::DcLog,
+    DaiObservationKind::WindowsLogon,
+    DaiObservationKind::LinuxLogon,
+    DaiObservationKind::HostState,
+];
 /// The settable kinds a customer with no stored settings has off.
 const DEFAULT_DISABLED_KINDS: [DaiObservationKind; 1] = [DaiObservationKind::SynFingerprint];
 /// The number of rows a retention or deletion transaction handles at most.
@@ -395,13 +423,21 @@ type RawRow = (Box<[u8]>, Box<[u8]>);
 /// A customer with no stored settings has the [`Default`] ones: disabled,
 /// never enabled, the default durations, no realm, a coverage alert below
 /// 50 percent, 180 days of history, all revisions 0, and every settable
-/// observation kind on except `SynFingerprint`, none with an enable time.
+/// observation kind and every host kind on except `SynFingerprint`, none
+/// with an enable time.
 ///
 /// The observation kinds O1, O3, O4, O5, O7, O8, O22 and O34 are always on.
-/// The nine others (`DhcpFingerprint`, `AccountString`, `MdnsAdvert`,
-/// `ArpPair`, `SynFingerprint`, `RadiusSession`, `NbnsLlmnrName`,
-/// `SsdpAdvert` and `Dhcpv6Lease`) are settable per customer, in
+/// The nine others that sensors are read for (`DhcpFingerprint`,
+/// `AccountString`, `MdnsAdvert`, `ArpPair`, `SynFingerprint`,
+/// `RadiusSession`, `NbnsLlmnrName`, `SsdpAdvert` and `Dhcpv6Lease`) are
+/// settable per customer, in
 /// [`observation_kinds`](Self::observation_kinds).
+///
+/// The *host kinds* `DcLog` (O13), `WindowsLogon` (O14), `LinuxLogon` (O15)
+/// and `HostState` (O16) are what endpoints, not sensors, are read for. They
+/// are settable too, in [`host_kinds`](Self::host_kinds), and are in nothing
+/// that concerns a sensor. `EndpointReport` (O23) only names a source of
+/// evidence and has no switch.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaiSettings {
     /// Whether device account identification is enabled.
@@ -448,6 +484,10 @@ pub struct DaiSettings {
     /// the table with
     /// [`Store::replace_dai_netbios_realms`](crate::Store::replace_dai_netbios_realms).
     pub netbios_revision: u64,
+    /// Each host kind with whether it is on, all four in the order of their
+    /// numbers.
+    // Last, so that a row stored without it always ends early when read.
+    pub host_kinds: Vec<DaiObservationKindSetting>,
 }
 
 impl Default for DaiSettings {
@@ -461,6 +501,14 @@ impl Default for DaiSettings {
                 .map(|kind| DaiObservationKindSetting {
                     kind,
                     enabled: !DEFAULT_DISABLED_KINDS.contains(&kind),
+                    enabled_at: None,
+                })
+                .collect(),
+            host_kinds: HOST_KINDS
+                .into_iter()
+                .map(|kind| DaiObservationKindSetting {
+                    kind,
+                    enabled: true,
                     enabled_at: None,
                 })
                 .collect(),
@@ -486,20 +534,48 @@ thread_local! {
 
 impl DaiSettings {
     /// Returns whether observations of `kind` are collected for the
-    /// customer: always for a kind that is always on, and for a settable
-    /// kind while it is on.
+    /// customer: always for a sensor kind that is always on, for a settable
+    /// sensor kind or a host kind while it is on, and never for
+    /// `EndpointReport`, of which there are no observations.
     #[must_use]
     pub fn is_kind_enabled(&self, kind: DaiObservationKind) -> bool {
-        if !SETTABLE_KINDS.contains(&kind) {
+        if KINDS.contains(&kind) && !SETTABLE_KINDS.contains(&kind) {
             return true;
         }
-        self.observation_kinds
-            .iter()
-            .any(|setting| setting.kind == kind && setting.enabled)
+        self.kind_setting(kind)
+            .is_some_and(|setting| setting.enabled)
     }
 
-    /// Returns the settable observation kinds that are on, in the order of
-    /// their numbers: the `kinds` of the customer's sensors in the
+    /// Returns the stored setting of `kind`, a settable sensor kind or a host
+    /// kind, or `None` for any other.
+    fn kind_setting(&self, kind: DaiObservationKind) -> Option<&DaiObservationKindSetting> {
+        self.observation_kinds
+            .iter()
+            .chain(&self.host_kinds)
+            .find(|setting| setting.kind == kind)
+    }
+
+    /// Returns the host kinds that are on, in the order of their numbers: the
+    /// `kinds` of the customer in the host evidence configuration.
+    #[must_use]
+    pub fn enabled_host_kinds(&self) -> Vec<DaiObservationKind> {
+        HOST_KINDS
+            .into_iter()
+            .filter(|kind| self.is_kind_enabled(*kind))
+            .collect()
+    }
+
+    /// Returns whether any host evidence is collected for the customer:
+    /// whether device identification and at least one host kind are on.
+    fn collects_host_evidence(&self) -> bool {
+        self.device_account_identification
+            && HOST_KINDS
+                .into_iter()
+                .any(|kind| self.is_kind_enabled(kind))
+    }
+
+    /// Returns the settable sensor kinds that are on, in the order of their
+    /// numbers: the `kinds` of the customer's sensors in the
     /// extractor configuration.
     #[must_use]
     pub fn enabled_observation_kinds(&self) -> Vec<DaiObservationKind> {
@@ -516,9 +592,7 @@ impl DaiSettings {
     #[must_use]
     pub fn effective_enable_time(&self, kind: DaiObservationKind) -> Option<i64> {
         let kind_enabled_at = self
-            .observation_kinds
-            .iter()
-            .find(|setting| setting.kind == kind)
+            .kind_setting(kind)
             .and_then(|setting| setting.enabled_at);
         // `None` orders before every time, so the later of the two is
         // whichever is set when only one is.
@@ -536,7 +610,7 @@ impl DaiSettings {
 }
 
 /// Whether a settable observation kind is on for a customer, in
-/// [`DaiSettings::observation_kinds`].
+/// [`DaiSettings::observation_kinds`] and [`DaiSettings::host_kinds`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaiObservationKindSetting {
     /// The observation kind.
@@ -572,6 +646,10 @@ pub struct DaiSettingsUpdate {
     pub coverage_alert_percent: Option<u8>,
     /// The history period in days, 90 to 365; `None` keeps the stored one.
     pub history_retention_days: Option<u32>,
+    /// The host kinds to have on, in any order; each one at most once, and no
+    /// other kind. The host kinds not listed are turned off, and an empty
+    /// list turns all four off. `None` keeps the stored ones.
+    pub host_kinds: Option<Vec<DaiObservationKind>>,
 }
 
 /// A site of a customer.
@@ -636,7 +714,8 @@ pub enum DaiConfigError {
     #[error("the expected revision is not the stored revision {stored}")]
     StaleRevision { stored: u64 },
     /// A settings field is out of range or empty, or `observation_kinds`
-    /// lists a kind that is always on or a kind twice.
+    /// lists a kind that is not a settable sensor kind or a kind twice, or
+    /// `host_kinds` one that is not a host kind or a kind twice.
     #[error("the DAI setting {field} is out of range, empty or repeats a value")]
     InvalidSettings {
         /// The name of the [`DaiSettingsUpdate`] field.
@@ -778,10 +857,15 @@ pub(super) fn kind_number(kind: DaiObservationKind) -> u8 {
         DaiObservationKind::AccountString => 6,
         DaiObservationKind::Service => 7,
         DaiObservationKind::SoftwareString => 8,
+        DaiObservationKind::DcLog => 13,
+        DaiObservationKind::WindowsLogon => 14,
+        DaiObservationKind::LinuxLogon => 15,
+        DaiObservationKind::HostState => 16,
         DaiObservationKind::MdnsAdvert => 19,
         DaiObservationKind::ArpPair => 20,
         DaiObservationKind::SynFingerprint => 21,
         DaiObservationKind::DnsName => 22,
+        DaiObservationKind::EndpointReport => 23,
         DaiObservationKind::RadiusSession => 27,
         DaiObservationKind::NbnsLlmnrName => 28,
         DaiObservationKind::SsdpAdvert => 29,
@@ -790,10 +874,14 @@ pub(super) fn kind_number(kind: DaiObservationKind) -> u8 {
     }
 }
 
-/// Returns the observation kind of number `number`, or `None` if no kind has
-/// it.
+/// Returns the observation kind of number `number`, a sensor kind, a host
+/// kind or `EndpointReport`, or `None` if no kind has it.
 pub(super) fn kind_from_number(number: u8) -> Option<DaiObservationKind> {
-    KINDS.into_iter().find(|kind| kind_number(*kind) == number)
+    KINDS
+        .into_iter()
+        .chain(HOST_KINDS)
+        .chain([DaiObservationKind::EndpointReport])
+        .find(|kind| kind_number(*kind) == number)
 }
 
 /// The customer of each customer sensor.
@@ -908,8 +996,10 @@ thread_local! {
     /// A hook the tests run once, in the thread that set it, right before
     /// the next cursor read that creates rows, the next store of a part
     /// that stages or finishes it, the next range day send that stores its
-    /// counts, the next coverage evaluation that writes, or the last
-    /// transaction of the next customer deletion, commits.
+    /// counts, the next coverage evaluation that writes, the next store of
+    /// host observations or of an extractor status that writes, the next
+    /// application of host observations, or the last transaction of the next
+    /// customer deletion that deletes its settings, commits.
     static BEFORE_COMMIT: std::cell::RefCell<Option<TestHook>> =
         const { std::cell::RefCell::new(None) };
     /// A hook the tests run once, in the thread that set it, in the next
@@ -1256,6 +1346,9 @@ pub(crate) struct Dai<'d> {
     active_answers: Map<'d>,
     active_query_daily: Map<'d>,
     recompute: Map<'d>,
+    host_observations: Map<'d>,
+    host_status: Map<'d>,
+    host_gaps: Map<'d>,
 }
 
 impl<'d> Dai<'d> {
@@ -1342,6 +1435,9 @@ impl<'d> Dai<'d> {
             active_answers: Map::open(db, super::DAI_ACTIVE_ANSWERS)?,
             active_query_daily: Map::open(db, super::DAI_ACTIVE_QUERY_DAILY)?,
             recompute: Map::open(db, super::DAI_CLASSIFICATION_RECOMPUTE)?,
+            host_observations: Map::open(db, super::DAI_HOST_OBSERVATIONS)?,
+            host_status: Map::open(db, super::DAI_HOST_STATUS)?,
+            host_gaps: Map::open(db, super::DAI_HOST_GAPS)?,
         })
     }
 
@@ -1567,7 +1663,14 @@ impl<'d> Dai<'d> {
                 None if turned_on => Some(now),
                 time => time,
             };
-            let observation_kinds = updated_kinds(&stored, &update.observation_kinds, now);
+            let observation_kinds =
+                updated_kinds(&stored, &SETTABLE_KINDS, &update.observation_kinds, now);
+            // No sensor is read for a host kind, so a change of them alone
+            // moves no epoch and no cursor.
+            let host_kinds = match &update.host_kinds {
+                Some(enabled) => updated_kinds(&stored, &HOST_KINDS, enabled, now),
+                None => stored.host_kinds.clone(),
+            };
             let kinds_turned_on: Vec<DaiObservationKind> = observation_kinds
                 .iter()
                 .filter(|setting| setting.enabled && !stored.is_kind_enabled(setting.kind))
@@ -1584,6 +1687,7 @@ impl<'d> Dai<'d> {
                 last_enabled_time,
                 first_enabled_time,
                 observation_kinds,
+                host_kinds,
                 inactivity_multiplier: update.inactivity_multiplier,
                 no_lease_inactivity_secs: update.no_lease_inactivity_secs,
                 evidence_aging_secs: update.evidence_aging_secs,
@@ -1627,6 +1731,9 @@ impl<'d> Dai<'d> {
             }
             if turned_on || coverage_alert_percent != stored.coverage_alert_percent {
                 self.reset_coverage_alerts(txn, customer_id)?;
+            }
+            if !settings.collects_host_evidence() {
+                Self::delete_row(txn, &self.host_status, &customer_key(customer_id))?;
             }
             self.put_settings(txn, customer_id, &settings)?;
             Ok(settings)
@@ -2303,6 +2410,8 @@ impl<'d> Dai<'d> {
         self.delete_prefix(&self.coverage_daily, &customer_key(customer_id))?;
         self.delete_prefix(&self.coverage_state, &customer_key(customer_id))?;
         self.delete_customer_rows(customer_id)?;
+        // Nothing stores host evidence once the DAI settings are gone.
+        self.delete_customer_host_rows(customer_id)?;
         // An evaluation of the checks stops once the DAI settings are gone,
         // so none adds a row after this.
         self.delete_customer_checks(customer_id)
@@ -2430,8 +2539,14 @@ fn check_settings(update: &DaiSettingsUpdate) -> Result<(), DaiConfigError> {
         .is_some_and(|days| !HISTORY_RETENTION_DAYS.contains(&days))
     {
         Some("history_retention_days")
-    } else if !valid_kind_list(&update.observation_kinds) {
+    } else if !valid_kind_list(&update.observation_kinds, &SETTABLE_KINDS) {
         Some("observation_kinds")
+    } else if update
+        .host_kinds
+        .as_ref()
+        .is_some_and(|kinds| !valid_kind_list(kinds, &HOST_KINDS))
+    {
+        Some("host_kinds")
     } else {
         None
     };
@@ -2440,34 +2555,33 @@ fn check_settings(update: &DaiSettingsUpdate) -> Result<(), DaiConfigError> {
     })
 }
 
-/// Returns whether `kinds` lists only settable observation kinds, each at
-/// most once.
-fn valid_kind_list(kinds: &[DaiObservationKind]) -> bool {
+/// Returns whether `kinds` lists only kinds of `settable`, each at most once.
+fn valid_kind_list(kinds: &[DaiObservationKind], settable: &[DaiObservationKind]) -> bool {
     let mut seen = BTreeSet::new();
     kinds
         .iter()
-        .all(|kind| SETTABLE_KINDS.contains(kind) && seen.insert(*kind))
+        .all(|kind| settable.contains(kind) && seen.insert(*kind))
 }
 
-/// Returns the settable kinds of settings `stored` after a write at `now`
-/// that has the kinds `enabled` on: a kind the write turns on gets `now` as
-/// its enable time, a kind left on keeps its own, and a kind off has none.
+/// Returns the kinds `settable` of settings `stored` after a write at `now`
+/// that has the kinds `enabled` of them on: a kind the write turns on gets
+/// `now` as its enable time, a kind left on keeps its own, and a kind off has
+/// none.
 fn updated_kinds(
     stored: &DaiSettings,
+    settable: &[DaiObservationKind],
     enabled: &[DaiObservationKind],
     now: i64,
 ) -> Vec<DaiObservationKindSetting> {
-    SETTABLE_KINDS
-        .into_iter()
-        .map(|kind| {
+    settable
+        .iter()
+        .map(|&kind| {
             let on = enabled.contains(&kind);
             let enabled_at = if !on {
                 None
             } else if stored.is_kind_enabled(kind) {
                 stored
-                    .observation_kinds
-                    .iter()
-                    .find(|setting| setting.kind == kind)
+                    .kind_setting(kind)
                     .and_then(|setting| setting.enabled_at)
             } else {
                 Some(now)

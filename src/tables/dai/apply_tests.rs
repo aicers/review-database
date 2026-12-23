@@ -306,6 +306,7 @@ fn enable_at(f: &Fixture, time: i64) {
             kerberos_preauth_realms: stored.kerberos_preauth_realms,
             coverage_alert_percent: None,
             history_retention_days: None,
+            host_kinds: None,
         };
         f.dai()
             .set_settings(CUSTOMER, stored.revision, &update, &time)
@@ -347,6 +348,7 @@ impl Fixture {
             kerberos_preauth_realms: vec![REALM.to_string()],
             coverage_alert_percent: None,
             history_retention_days: None,
+            host_kinds: None,
         };
         let stored = self.dai().settings(CUSTOMER).unwrap();
         if stored.revision > 0 {
@@ -847,6 +849,7 @@ fn a_configuration_write_racing_an_apply_is_read_by_the_retry() {
             kerberos_preauth_realms: stored.kerberos_preauth_realms,
             coverage_alert_percent: None,
             history_retention_days: None,
+            host_kinds: None,
         };
         dai.set_settings(CUSTOMER, stored.revision, &update, &NOON)
             .unwrap();

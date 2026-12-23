@@ -7,6 +7,7 @@ use std::{
     net::IpAddr,
 };
 
+use anyhow::Context;
 use attrievent::attribute::{
     AmsiAttr, ArpAttr, AuditdAttr, BootpAttr, ConnAttr, CreateRemoteThreadAttr, DceRpcAttr,
     DhcpAttr, DnsAttr, DnsQueryAttr, DriverLoadAttr, EndpointVerdictAttr,
@@ -118,7 +119,14 @@ impl StoredDetectionEvent {
 }
 
 /// Resolves the display name of an attribute for a raw event kind.
+///
+/// `attrievent` can be built with another release of `review-protocol` than
+/// this crate, whose [`RawEventKind`] is then another type. The number of a
+/// kind is the same in every release, so the kind is handed over by it.
 fn raw_event_attribute(kind: RawEventKind, name: &str) -> anyhow::Result<RawEventAttrKind> {
+    let kind = u32::from(kind)
+        .try_into()
+        .with_context(|| format!("handing raw event kind {kind:?} to attrievent"))?;
     RawEventAttrKind::from_kind_and_attr_name(&kind, name)
 }
 

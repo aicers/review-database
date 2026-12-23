@@ -38,7 +38,7 @@ const MAX_CONFIRMED: usize = 2_016;
 /// the summaries: 7 days.
 pub(super) const PER_SLOT_AGE: i64 = 7 * DAY;
 /// The longest string, in bytes, an observation body may hold.
-const MAX_STRING_LEN: usize = 512;
+pub(super) const MAX_STRING_LEN: usize = 512;
 
 /// An identifier hash.
 pub(super) type IdHash = [u8; IDENTIFIER_HASH_LEN];
@@ -80,7 +80,9 @@ pub enum DaiStoreOutcome {
 /// A refusal of an invalid part of a send of observations.
 ///
 /// It is returned inside the `anyhow::Error` of
-/// [`Store::store_dai_observations`](crate::Store::store_dai_observations),
+/// [`Store::store_dai_observations`](crate::Store::store_dai_observations)
+/// and
+/// [`Store::store_dai_host_observations`](crate::Store::store_dai_host_observations),
 /// so a caller can `downcast_ref` it. A refused part writes nothing.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum DaiBatchError {
@@ -102,6 +104,10 @@ pub enum DaiBatchError {
     /// The slot start of a late slot is not a multiple of 300 seconds.
     #[error("late slot start {slot_start} is not a multiple of 300 s")]
     LateSlotStart { slot_start: i64 },
+    /// The kind of a batch of host observations is not `DcLog`,
+    /// `WindowsLogon` or `LinuxLogon`.
+    #[error("host observations of kind {} are not sent in batches", kind_number(*.kind))]
+    HostKind { kind: DaiObservationKind },
 }
 
 /// The kind of a DAI counter, with its fixed number.
@@ -374,6 +380,27 @@ fn ip_activity_key(customer_id: u32, site: &str, ip: IpAddr) -> Vec<u8> {
 
 // ---- Checks ----
 
+/// Checks that `slot_start` starts a slot, and returns the end of the slot.
+pub(super) fn check_slot_start(slot_start: i64) -> Result<i64, DaiBatchError> {
+    if slot_start.rem_euclid(FIVE_MINUTES) == 0 {
+        slot_start.checked_add(FIVE_MINUTES)
+    } else {
+        None
+    }
+    .ok_or(DaiBatchError::SlotStart { slot_start })
+}
+
+/// Checks the index of a part against the number of parts of its send.
+pub(super) fn check_part(part: u32, part_count: u32) -> Result<(), DaiBatchError> {
+    if part_count == 0 {
+        return Err(DaiBatchError::ZeroPartCount);
+    }
+    if part >= part_count {
+        return Err(DaiBatchError::PartOutOfRange { part, part_count });
+    }
+    Ok(())
+}
+
 /// Checks the fields of a part, and returns the end of its slot.
 fn check_batch(batch: &DaiObservationBatch) -> Result<i64, DaiBatchError> {
     if batch.slot_len_secs != SLOT_LEN_SECS {
@@ -382,21 +409,8 @@ fn check_batch(batch: &DaiObservationBatch) -> Result<i64, DaiBatchError> {
         });
     }
     let slot_start = batch.slot_start;
-    let slot_end = if slot_start.rem_euclid(FIVE_MINUTES) == 0 {
-        slot_start.checked_add(FIVE_MINUTES)
-    } else {
-        None
-    }
-    .ok_or(DaiBatchError::SlotStart { slot_start })?;
-    if batch.part_count == 0 {
-        return Err(DaiBatchError::ZeroPartCount);
-    }
-    if batch.part >= batch.part_count {
-        return Err(DaiBatchError::PartOutOfRange {
-            part: batch.part,
-            part_count: batch.part_count,
-        });
-    }
+    let slot_end = check_slot_start(slot_start)?;
+    check_part(batch.part, batch.part_count)?;
     if !(slot_start..slot_end).contains(&batch.counted_from) {
         return Err(DaiBatchError::CountedFrom {
             counted_from: batch.counted_from,

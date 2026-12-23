@@ -3012,3 +3012,190 @@ fn certainty_reads_actual_evidence_conflicts_and_fixed_ips() {
 
 mod conflict_tests;
 mod enrichment_tests;
+
+/// Each number of a kind of host evidence, stored as the evidence kind of a
+/// binding or the source of a change, reads as its kind.
+#[test]
+fn the_kinds_of_host_evidence_read_back_from_bindings_and_changes() {
+    let f = setup();
+    let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(A, &long_ack(t(10), "10.0.0.1", 1));
+    let device = f.owner(1);
+    let (_, _, start, stored) = f.binding_rows(CUSTOMER).remove(0);
+    let (version, change) = f.changes(device).remove(0);
+    let binding_key = f.rows(super::super::super::DAI_BINDINGS)[0].0.clone();
+    for (number, kind) in [
+        (13, Some(Kind::DcLog)),
+        (14, Some(Kind::WindowsLogon)),
+        (15, Some(Kind::LinuxLogon)),
+        (16, Some(Kind::HostState)),
+        (23, Some(Kind::EndpointReport)),
+        (1, Some(Kind::DhcpLease)),
+        (17, None),
+        (36, None),
+    ] {
+        let binding = BindingRow {
+            evidence_kind: number,
+            ..stored.clone()
+        };
+        f.put(super::super::super::DAI_BINDINGS, &binding_key, &binding);
+        let entry = ChangeEntry {
+            source: ChangeSource::Observation(number),
+            ..change.clone()
+        };
+        f.put(
+            super::super::super::DAI_DEVICE_CHANGES,
+            &super::super::device::change_key(CUSTOMER, device, version),
+            &entry,
+        );
+        let detail = f
+            .store
+            .dai_device(CUSTOMER, device, NOW)
+            .unwrap()
+            .expect("the device is stored");
+        assert_eq!(detail.ip_history[0].evidence_kind, kind, "{number}");
+        assert_eq!(
+            f.history(device).last().unwrap().source,
+            crate::DaiChangeSource::Observation(kind),
+            "{number}"
+        );
+        let answer = answer(&f, at(Some(&site), "10.0.0.1", start));
+        assert_eq!(
+            answer.explanation.unwrap().bindings[0].evidence_kind,
+            kind,
+            "{number}"
+        );
+    }
+}
+
+/// Host observations, statuses and gaps change nothing of what the sensors'
+/// evidence answers.
+#[test]
+#[allow(clippy::too_many_lines)] // The host evidence stored between two equal reads.
+fn host_evidence_changes_no_answer_and_no_collection_status() {
+    use review_protocol::types::{
+        DaiHostObservation, DaiHostObservationBatch, DaiHostObservationBody, DaiHostStatus,
+        DaiHostTicket, DaiHostTimeRange, HostAccountName,
+    };
+
+    let f = setup();
+    f.applied(A, &long_ack(t(10), "10.0.0.1", 1));
+    f.lease(A, &Lease::ack(m(20), "10.0.0.2", 2));
+    set_cursor(&f, A, Kind::DhcpLease, m(30), true);
+    set_cursor(&f, B, Kind::Kerberos, m(5), false);
+    let read = |f: &Fixture| {
+        let items = [
+            at(None, "10.0.0.1", t(20)),
+            at(None, "10.0.0.1", m(40)),
+            at(None, "10.0.0.9", m(40)),
+            window(None, "10.0.0.1", t(0), m(50)),
+        ];
+        let options = crate::DaiResolveOptions {
+            with_explanation: true,
+            with_accounts: true,
+            with_past_ips: true,
+        };
+        (
+            f.store.dai_resolve(CUSTOMER, &items, options, NOW).unwrap(),
+            f.store.dai_collection_status(CUSTOMER, NOW).unwrap(),
+            f.store.dai_pending_heads().unwrap(),
+        )
+    };
+    let before = read(&f);
+    assert!(before.0.iter().any(|answer| {
+        !answer
+            .as_ref()
+            .unwrap()
+            .explanation
+            .as_ref()
+            .unwrap()
+            .gap_causes
+            .is_empty()
+    }));
+
+    let endpoint = Uuid::from_u128(1);
+    let txn = f.db().transaction();
+    f.store
+        .senta_endpoint_map()
+        .write_row(
+            &txn,
+            &crate::SentaEndpoint {
+                endpoint_id: endpoint,
+                customer_id: CUSTOMER,
+                customer_endpoint_id: Uuid::nil(),
+                spki_hash: [0; 32],
+                standing: "active".to_string(),
+                host_name: "host".to_string(),
+                os: "windows".to_string(),
+                senta_version: "1.0.0".to_string(),
+                bundle: "bundle".to_string(),
+                enrolled_at: 1,
+                last_connected_at: 1,
+                connected: true,
+            },
+        )
+        .unwrap();
+    txn.commit().unwrap();
+    let observation = |endpoint, slot: i64| DaiHostObservationBatch {
+        customer_id: CUSTOMER,
+        kind: Kind::DcLog,
+        slot_start: slot,
+        send_id: 1,
+        part: 0,
+        part_count: 1,
+        observations: vec![DaiHostObservation {
+            endpoint,
+            first_seen: slot,
+            last_seen: slot,
+            count: 1,
+            body: DaiHostObservationBody::DcKerberos {
+                account: HostAccountName {
+                    name: "alice".to_string(),
+                    domain: None,
+                    sid: None,
+                },
+                client_ip: ip("10.0.0.1"),
+                ticket: DaiHostTicket::Service,
+            },
+        }],
+    };
+    for (endpoint, slot, refused) in [
+        (endpoint, NOON, 0),
+        (endpoint, m(5), 0),
+        (Uuid::from_u128(2), NOON, 1),
+    ] {
+        let batch = observation(endpoint, slot);
+        assert_eq!(
+            f.store.store_dai_host_observations(&batch, NOW).unwrap(),
+            refused
+        );
+    }
+    assert!(f.store.apply_dai_host_observations(CUSTOMER, 1).unwrap());
+    for since in [t(0), m(30)] {
+        let status = DaiHostStatus {
+            customer_id: CUSTOMER,
+            extracting_since: Some(since),
+            last_record_time: Vec::new(),
+            stored_until: since,
+            dropped: vec![DaiHostTimeRange {
+                start: t(5),
+                end: t(30),
+            }],
+        };
+        f.store.store_dai_host_status("x", &status, NOW).unwrap();
+    }
+    assert_eq!(
+        f.store
+            .dai_host_gaps(
+                CUSTOMER,
+                DaiTimeRange {
+                    from: t(0),
+                    to: NOW
+                }
+            )
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(read(&f), before);
+}

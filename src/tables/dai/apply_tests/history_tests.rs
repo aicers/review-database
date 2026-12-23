@@ -60,6 +60,7 @@ fn save_days(dai: &Dai<'_>, customer: u32, on: bool, days: u32) {
         kerberos_preauth_realms: stored.kerberos_preauth_realms,
         coverage_alert_percent: None,
         history_retention_days: Some(days),
+        host_kinds: None,
     };
     dai.set_settings(customer, stored.revision, &update, &(NOON - HOUR))
         .unwrap();

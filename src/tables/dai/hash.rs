@@ -6,7 +6,9 @@
 
 use anyhow::{Context, Result};
 use aws_lc_rs::digest;
-use review_protocol::types::{DaiObservationBody, HostNetworkGroup as ProtocolGroup};
+use review_protocol::types::{
+    DaiHostObservationBody, DaiObservationBody, HostNetworkGroup as ProtocolGroup,
+};
 use serde::Serialize;
 
 use crate::{HostNetworkGroup, OwnedNetworkSet};
@@ -314,6 +316,18 @@ pub(super) fn exclusion_end_hash(
         .first_chunk::<IDENTIFIER_HASH_LEN>()
         .copied()
         .context("a SHA-256 digest is shorter than an identifier hash")
+}
+
+/// Returns the hash that stands for the body of a host observation in its
+/// key: the first 16 bytes of SHA-256 over the bincode 2
+/// `config::standard()` serde encoding of the whole body.
+pub(super) fn host_body_hash(body: &DaiHostObservationBody) -> Result<[u8; IDENTIFIER_HASH_LEN]> {
+    let encoded = encode(body)?;
+    digest::digest(&digest::SHA256, &encoded)
+        .as_ref()
+        .first_chunk::<IDENTIFIER_HASH_LEN>()
+        .copied()
+        .context("a SHA-256 digest is shorter than the hash of a host observation body")
 }
 
 /// Returns the bincode 2 `config::standard()` serde encoding of `value`.
