@@ -1537,10 +1537,33 @@ impl Dai<'_> {
     /// [`Store::dai_endpoint_device`](crate::Store::dai_endpoint_device)
     /// describes.
     pub(crate) fn endpoint_device(&self, customer: u32, endpoint: Uuid) -> Result<Option<Uuid>> {
-        let snapshot = self.db.snapshot();
+        self.endpoint_device_in(&self.db.snapshot(), customer, endpoint)
+    }
+
+    /// Returns the current device of `endpoint` as `reader` sees it, or `None`
+    /// if it has none.
+    pub(super) fn endpoint_device_in(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+        endpoint: Uuid,
+    ) -> Result<Option<Uuid>> {
         let key = identifier_key(customer, &Identifier::endpoint(endpoint));
-        let held: Option<IdentifierRow> = Self::value_in(&snapshot, &self.identifiers, &key)?;
+        let held: Option<IdentifierRow> = Self::value_in(reader, &self.identifiers, &key)?;
         Ok(held.and_then(|row| row.device))
+    }
+
+    /// Returns until when the key of `endpoint` counts as duplicated, itself
+    /// excluded, as `reader` sees it, or `None` if it never did.
+    pub(super) fn key_duplicated_until(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+        endpoint: Uuid,
+    ) -> Result<Option<i64>> {
+        Ok(self
+            .endpoint_seen_by(reader, customer, endpoint)?
+            .and_then(|row| row.key_duplicated_until))
     }
 
     /// Returns the number of the customer's Windows endpoints whose latest

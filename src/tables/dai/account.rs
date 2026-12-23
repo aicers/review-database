@@ -8,13 +8,20 @@
 //! - `dai accounts`: each account, keyed by (customer, account id);
 //! - `dai account names`: the account of each canonical name, keyed by
 //!   (customer, canonical name);
-//! - `dai account bare names`: the non-machine accounts whose name part is a
-//!   NAME, keyed by (customer, NAME);
+//! - `dai account bare names`: the non-machine domain accounts whose name part
+//!   is a NAME, keyed by (customer, NAME);
 //! - `dai account evidence`: the authenticated logons of non-machine
 //!   accounts at each address, keyed by (customer, site, IP, time, account
 //!   id);
 //! - `dai logons`: the logon counts of each account, keyed by (customer,
 //!   account id, date, source subject, target subject, protocol).
+//!
+//! An account is of a domain or local to one endpoint ([`AccountScope`]). A
+//! local one is found by its endpoint and NAME only: its key in `dai account
+//! names` is `\\<endpoint id>\<NAME>` ([`local_index_name`]), which no
+//! canonical name of a domain account is ([`names_local_key`]), and it is in no
+//! row of `dai account bare names`. Its row holds NAME as its name, so whatever
+//! reads a name from the row never gives the endpoint id.
 //!
 //! Every key starts with the customer id, so a prefix read by customer id
 //! returns exactly that customer's rows; a `dai logons` key then holds the
@@ -30,6 +37,7 @@
 //! `account_device`.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashSet},
     net::IpAddr,
 };
@@ -41,16 +49,17 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Dai, DaiRead, KeyReader, KeyWriter, ROWS_PER_TRANSACTION, Txn,
+    Dai, DaiRead, DaiSettings, KeyReader, KeyWriter, ROWS_PER_TRANSACTION, Txn,
     cursor::{DAY, date_of},
     customer_key,
     device::{Identifier, IdentifierKind, new_device_id},
-    observation::{DaiCounterKind, server_counter_key},
+    observation::{DaiCounterKind, endpoint_counter_key, server_counter_key},
     retention::HistoryStarts,
 };
 use crate::Map;
 
-/// The number of accounts one responding server may create per UTC day.
+/// The number of accounts one responding server, or one endpoint, may create
+/// per UTC day.
 pub(super) const ACCOUNT_CAP: u64 = 200;
 /// The time after a customer's first enable time during which no account
 /// cap applies: 7 days, in nanoseconds.
@@ -60,6 +69,9 @@ pub(super) const MAX_FORMS: usize = 16;
 /// The prefix of a RADIUS user name naming a host, compared ignoring ASCII
 /// case.
 const HOST_PREFIX: &str = "host/";
+/// What the key of a local account in `dai account names` starts with, before
+/// its endpoint id.
+const LOCAL_KEY_START: &str = "\\\\";
 
 // ---- Canonical names ----
 
@@ -168,6 +180,19 @@ impl CanonicalName {
         })
     }
 
+    /// Returns the canonical name `DOMAIN\NAME` of `name`, taken whole whatever
+    /// it holds, or `None` if it has none.
+    pub(super) fn of_domain(domain: &str, name: &str) -> Option<Self> {
+        let name = name.trim();
+        Self::with_domain(domain, name, name).filter(Self::is_available)
+    }
+
+    /// Returns whether a domain account may have the name, whether or not its
+    /// DOMAIN is mapped to a realm: neither form is the key of a local account.
+    fn is_available(&self) -> bool {
+        !names_local_key(&self.name) && !names_local_key(&self.bare)
+    }
+
     fn with_domain(domain: &str, name: &str, form: &str) -> Option<Self> {
         if name.is_empty() {
             return None;
@@ -201,7 +226,15 @@ impl CanonicalName {
 ///    `NAME@REALM`, or `NAME` if REALM is empty;
 /// 6. otherwise the source's own domain: `NAME@realm` for O4, `domain\NAME`
 ///    for O5 (each `NAME` if empty), `NAME` for O6 and O27.
+///
+/// A text whose name would spell out the key of a local account
+/// ([`names_local_key`]) has none.
 pub(super) fn canonical_name(text: &str, source: TextSource<'_>) -> Option<CanonicalName> {
+    split_name(text, source).filter(CanonicalName::is_available)
+}
+
+/// Applies the rules of [`canonical_name`] to `text`.
+fn split_name(text: &str, source: TextSource<'_>) -> Option<CanonicalName> {
     let text = text.trim();
     if text.is_empty() {
         return None;
@@ -257,7 +290,54 @@ pub(super) fn body_canonical_name(body: &DaiObservationBody) -> Option<Canonical
     }
 }
 
+// ---- Local accounts ----
+
+/// Returns the name under which `dai account names` lists the local account
+/// `name` of `endpoint`.
+fn local_index_name(endpoint: Uuid, name: &str) -> String {
+    format!("{LOCAL_KEY_START}{endpoint}\\{name}")
+}
+
+/// Returns whether `name` has the form of [`local_index_name`].
+///
+/// A canonical name has no lowercase ASCII letter, so it can have the form only
+/// for an endpoint id without a letter; such a name is of no domain account, or
+/// a text spelling out the key of a local account would find it.
+fn names_local_key(name: &str) -> bool {
+    name.strip_prefix(LOCAL_KEY_START)
+        .and_then(|rest| rest.split_once('\\'))
+        .is_some_and(|(id, _)| Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id))
+}
+
+/// Returns the NAME of the local account a host reports as `name`: the whole of
+/// it, trimmed and with ASCII letters uppercased, or `None` if that is empty.
+pub(super) fn local_name(name: &str) -> Option<String> {
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_ascii_uppercase())
+}
+
+/// Returns whether the daily caps on account creations apply at `now`: they do
+/// not, and nothing is counted, from the customer's first enable time until
+/// [`ACCOUNT_CAP_GRACE`] after it.
+pub(super) fn caps_account_creation(settings: &DaiSettings, now: i64) -> bool {
+    settings
+        .first_enabled_time
+        .is_none_or(|enabled| now < enabled || now >= enabled.saturating_add(ACCOUNT_CAP_GRACE))
+}
+
 // ---- Rows ----
+
+/// Where an account is known.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) enum AccountScope {
+    /// It is found by its canonical name; an account of a bare `NAME` is too.
+    Domain,
+    /// It exists on one endpoint only.
+    Local {
+        /// The endpoint, which keeps it whatever device it is on.
+        endpoint: Uuid,
+    },
+}
 
 /// The kind of an account.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -282,7 +362,7 @@ pub(super) enum KindSource {
 /// A `dai accounts` row.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct AccountRow {
-    /// The canonical name.
+    /// The canonical name; NAME for a local account.
     pub(super) name: String,
     /// The name part of the canonical name, NAME.
     pub(super) name_part: String,
@@ -300,9 +380,31 @@ pub(super) struct AccountRow {
     pub(super) first_seen: i64,
     pub(super) last_seen: i64,
     pub(super) revision: u64,
+    pub(super) scope: AccountScope,
 }
 
 impl AccountRow {
+    /// Returns the endpoint of a local account, or `None` for a domain one.
+    pub(super) fn local_endpoint(&self) -> Option<Uuid> {
+        match self.scope {
+            AccountScope::Domain => None,
+            AccountScope::Local { endpoint } => Some(endpoint),
+        }
+    }
+
+    /// Returns the name under which `dai account names` lists the account.
+    fn index_name(&self) -> Cow<'_, str> {
+        match self.scope {
+            AccountScope::Domain => Cow::Borrowed(&self.name),
+            AccountScope::Local { endpoint } => Cow::Owned(local_index_name(endpoint, &self.name)),
+        }
+    }
+
+    /// Returns whether `dai account bare names` lists the account.
+    fn has_bare_name(&self) -> bool {
+        self.scope == AccountScope::Domain && self.kind != AccountKind::Machine
+    }
+
     /// Adds `form` if it is new and there is room, and widens the first and
     /// last seen times by `[first, last]`.
     fn widen(&mut self, form: &str, first: i64, last: i64) {
@@ -470,18 +572,92 @@ pub(super) fn decode_logon_key(key: &[u8]) -> Result<(u32, LogonKey)> {
 impl Dai<'_> {
     // ---- Reads and writes of slot application ----
 
-    /// Returns the id of the account whose canonical name is `name`, read
-    /// for update within `txn`.
+    /// Returns the id of the domain account whose canonical name is `name`,
+    /// read for update within `txn`.
     pub(super) fn account_named(
         &self,
         txn: &Txn<'_>,
         customer: u32,
         name: &str,
     ) -> Result<Option<Uuid>> {
+        if names_local_key(name) {
+            return Ok(None);
+        }
         Self::get_row(txn, &self.account_names, &name_key(customer, name))
     }
 
-    /// Returns the ids of the non-machine accounts whose name part is
+    /// Returns the id of the domain account whose canonical name is `name` as
+    /// `reader` sees it, not read for update.
+    pub(super) fn account_named_seen_by(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+        name: &str,
+    ) -> Result<Option<Uuid>> {
+        if names_local_key(name) {
+            return Ok(None);
+        }
+        Self::value_in(reader, &self.account_names, &name_key(customer, name))
+    }
+
+    /// Returns the id of the local account `name`, a [`local_name`], of
+    /// `endpoint`, read for update within `txn`.
+    pub(super) fn local_account_named(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        endpoint: Uuid,
+        name: &str,
+    ) -> Result<Option<Uuid>> {
+        let key = name_key(customer, &local_index_name(endpoint, name));
+        Self::get_row(txn, &self.account_names, &key)
+    }
+
+    /// Returns the account an O6 whose canonical name is `canonical` counts on
+    /// when first applied, read for update within `txn`: the account of exactly
+    /// that name, else, for a bare `NAME`, the one account the bare-name index
+    /// lists for it if it lists exactly one.
+    pub(super) fn account_of_string(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        canonical: &CanonicalName,
+    ) -> Result<Option<Uuid>> {
+        if let Some(account) = self.account_named(txn, customer, &canonical.name)? {
+            return Ok(Some(account));
+        }
+        if !canonical.is_bare() {
+            return Ok(None);
+        }
+        let ids = self.accounts_with_bare_name(txn, customer, &canonical.bare)?;
+        Ok(match ids.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        })
+    }
+
+    /// Returns `unmapped`, a canonical name computed without any operator
+    /// mapping, as the accounts know it: `NAME@R` for a `DOMAIN\NAME` whose
+    /// DOMAIN the customer's `NetBIOS` realm table maps to R, else as it is.
+    ///
+    /// The caller read the customer's guard for update first; see
+    /// [`netbios_mapping`](Self::netbios_mapping).
+    pub(super) fn mapped_name(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        unmapped: CanonicalName,
+    ) -> Result<CanonicalName> {
+        let Some((domain, _)) = unmapped.domain_parts() else {
+            return Ok(unmapped);
+        };
+        Ok(match self.netbios_mapping(txn, customer, &domain)? {
+            Some(realm) => unmapped.in_realm(&realm),
+            None => unmapped,
+        })
+    }
+
+    /// Returns the ids of the non-machine domain accounts whose name part is
     /// `bare`, read for update within `txn`.
     pub(super) fn accounts_with_bare_name(
         &self,
@@ -495,9 +671,12 @@ impl Dai<'_> {
         )
     }
 
-    /// Creates, within `txn`, an account of the canonical name `canonical`
-    /// seen from `first` to `last`, with its name index entries, and returns
-    /// its id. The caller has found no account of the name.
+    /// Creates, within `txn`, a domain account of the canonical name
+    /// `canonical` seen from `first` to `last`, with its name index entries, and
+    /// returns its id. The caller has found no account of the name.
+    ///
+    /// A `DOMAIN\NAME` also writes the `NetBIOS` realms row of its DOMAIN, which
+    /// a replacement mapping the domain read.
     pub(super) fn create_account(
         &self,
         txn: &Txn<'_>,
@@ -506,14 +685,9 @@ impl Dai<'_> {
         first: i64,
         last: i64,
     ) -> Result<Uuid> {
-        let account = loop {
-            let account = new_device_id();
-            if Self::get_row::<AccountRow>(txn, &self.accounts, &account_key(customer, account))?
-                .is_none()
-            {
-                break account;
-            }
-        };
+        if let Some((domain, _)) = canonical.domain_parts() {
+            self.touch_netbios_domain(txn, customer, &domain)?;
+        }
         let machine = canonical.is_machine();
         let machine_device = if canonical.is_linkable() {
             self.machine_account_holder(txn, customer, &canonical.name)?
@@ -536,16 +710,60 @@ impl Dai<'_> {
             first_seen: first,
             last_seen: last,
             revision: 0,
+            scope: AccountScope::Domain,
         };
-        Self::put_row(txn, &self.accounts, &account_key(customer, account), &row)?;
+        self.insert_account(txn, customer, &row)
+    }
+
+    /// Creates, within `txn`, the local account `name`, a [`local_name`], of
+    /// `endpoint`, reported as `form` and seen from `first` to `last`. It is a
+    /// user account whatever its name ends in, and no device's machine account.
+    /// The caller has found no such account.
+    pub(super) fn create_local_account(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        endpoint: Uuid,
+        (name, form): (String, &str),
+        (first, last): (i64, i64),
+    ) -> Result<Uuid> {
+        let row = AccountRow {
+            name_part: name.clone(),
+            name,
+            realm_form: false,
+            forms: vec![form.to_string()],
+            kind: AccountKind::User,
+            kind_source: KindSource::Name,
+            privileged: false,
+            machine_device: None,
+            first_seen: first,
+            last_seen: last,
+            revision: 0,
+            scope: AccountScope::Local { endpoint },
+        };
+        self.insert_account(txn, customer, &row)
+    }
+
+    /// Stores, within `txn`, `row` as a new account with its name index
+    /// entries, and returns its id.
+    fn insert_account(&self, txn: &Txn<'_>, customer: u32, row: &AccountRow) -> Result<Uuid> {
+        let account = loop {
+            let account = new_device_id();
+            if Self::get_row::<AccountRow>(txn, &self.accounts, &account_key(customer, account))?
+                .is_none()
+            {
+                break account;
+            }
+        };
+        Self::put_row(txn, &self.accounts, &account_key(customer, account), row)?;
         Self::put_row(
             txn,
             &self.account_names,
-            &name_key(customer, &canonical.name),
+            &name_key(customer, &row.index_name()),
             &account,
         )?;
-        if !machine {
-            let key = name_key(customer, &canonical.bare);
+        if row.has_bare_name() {
+            let key = name_key(customer, &row.name_part);
             let mut ids: Vec<Uuid> =
                 Self::get_row(txn, &self.account_bare_names, &key)?.unwrap_or_default();
             ids.push(account);
@@ -667,16 +885,43 @@ impl Dai<'_> {
         server: IpAddr,
         date: i32,
     ) -> Result<bool> {
-        let key = server_counter_key(customer, DaiCounterKind::AccountsCreated, date, server);
-        let created: u64 = Self::get_row(txn, &self.counters, &key)?.unwrap_or_default();
-        if created >= ACCOUNT_CAP {
-            let refused =
-                server_counter_key(customer, DaiCounterKind::AccountCapExceeded, date, server);
-            let count: u64 = Self::get_row(txn, &self.counters, &refused)?.unwrap_or_default();
-            Self::put_row(txn, &self.counters, &refused, &count.saturating_add(1))?;
+        self.take_capped_creation(
+            txn,
+            &server_counter_key(customer, DaiCounterKind::AccountsCreated, date, server),
+            &server_counter_key(customer, DaiCounterKind::AccountCapExceeded, date, server),
+        )
+    }
+
+    /// Takes, within `txn`, one account creation of the observations of
+    /// `endpoint` on `date`, as
+    /// [`take_account_creation`](Self::take_account_creation) does of a
+    /// responding server, under a count of its own.
+    pub(super) fn take_endpoint_account_creation(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        endpoint: Uuid,
+        date: i32,
+    ) -> Result<bool> {
+        let key = |kind| endpoint_counter_key(customer, kind, date, endpoint);
+        self.take_capped_creation(
+            txn,
+            &key(DaiCounterKind::HostAccountsCreated),
+            &key(DaiCounterKind::HostAccountCapExceeded),
+        )
+    }
+
+    /// Adds 1, within `txn`, to the tally of created accounts under `created`
+    /// and returns `true`, or, if it has reached [`ACCOUNT_CAP`], to the
+    /// refused count under `refused` and returns `false`.
+    fn take_capped_creation(&self, txn: &Txn<'_>, created: &[u8], refused: &[u8]) -> Result<bool> {
+        let tally: u64 = Self::get_row(txn, &self.counters, created)?.unwrap_or_default();
+        if tally >= ACCOUNT_CAP {
+            let count: u64 = Self::get_row(txn, &self.counters, refused)?.unwrap_or_default();
+            Self::put_row(txn, &self.counters, refused, &count.saturating_add(1))?;
             return Ok(false);
         }
-        Self::put_row(txn, &self.counters, &key, &created.saturating_add(1))?;
+        Self::put_row(txn, &self.counters, created, &tally.saturating_add(1))?;
         Ok(true)
     }
 
@@ -843,11 +1088,11 @@ impl Dai<'_> {
         row: &AccountRow,
     ) -> Result<()> {
         Self::delete_row(txn, &self.accounts, &account_key(customer, account))?;
-        let names = name_key(customer, &row.name);
+        let names = name_key(customer, &row.index_name());
         if Self::get_row::<Uuid>(txn, &self.account_names, &names)? == Some(account) {
             Self::delete_row(txn, &self.account_names, &names)?;
         }
-        if row.kind != AccountKind::Machine {
+        if row.has_bare_name() {
             let key = name_key(customer, &row.name_part);
             let mut ids: Vec<Uuid> =
                 Self::get_row(txn, &self.account_bare_names, &key)?.unwrap_or_default();
@@ -866,8 +1111,13 @@ impl Dai<'_> {
 
     /// Deletes the customer's rows of every account table, the devices its
     /// accounts used, its pending `NetBIOS` logons, its `NetBIOS` realm table
-    /// and learned realms, and its account aliases. Its per-server counts go
-    /// with its counters.
+    /// and learned realms, its account aliases, and its counters, which hold the
+    /// per-server and per-endpoint counts of account creations.
+    ///
+    /// The customer's settings are gone by now. An application of host
+    /// observations reads them, and the guard deleted with them, for update, so
+    /// one that created an account committed before that, and none creates one
+    /// after it.
     pub(super) fn delete_customer_account_rows(&self, customer_id: u32) -> Result<()> {
         let prefix = customer_key(customer_id);
         for map in [
@@ -883,6 +1133,7 @@ impl Dai<'_> {
             &self.account_bare_names,
             &self.account_names,
             &self.accounts,
+            &self.counters,
         ] {
             self.delete_prefix(map, &prefix)?;
         }
@@ -1096,6 +1347,62 @@ mod tests {
             body_canonical_name(&body).map(|name| name.name).as_deref(),
             Some("HOST/PC01@CORP.LOCAL")
         );
+    }
+
+    #[test]
+    fn a_text_spelling_out_a_local_key_has_no_canonical_name() {
+        // The ids without a letter are the ones uppercasing does not change.
+        let id = Uuid::from_u128(1);
+        let key = local_index_name(id, "ROOT");
+        assert_eq!(key, "\\\\00000000-0000-0000-0000-000000000001\\ROOT");
+        assert!(names_local_key(&key));
+        let domain = format!("\\\\{id}");
+        let deeper = format!("{domain}\\a");
+        let realm = format!("{key}@corp");
+        let dn = format!("{key}=x");
+        let below = format!("corp\\{key}");
+        let host = format!("host/{key}");
+        for (text, source) in [
+            ("root", TextSource::Ntlm { domain: &domain }),
+            ("root", TextSource::Ntlm { domain: &deeper }),
+            (&dn, O6),
+            (&dn, KRB),
+            (&dn, RADIUS),
+            (&host, RADIUS),
+            // Once CORP is mapped to a realm, the name would start with NAME.
+            (&below, NTLM),
+        ] {
+            assert_eq!(canonical(text, source), None, "{text:?} {source:?}");
+        }
+        assert_eq!(CanonicalName::of_domain("azuread", &key), None);
+        // The split leaves the one backslash that makes these no key.
+        for text in [&key, &realm] {
+            for source in [KRB, NTLM, O6, RADIUS] {
+                let name = canonical(text, source).unwrap();
+                assert!(!names_local_key(&name), "{text:?} {source:?}");
+            }
+        }
+        // Not quite the form, so named as ever.
+        for domain in [
+            "\\\\server",
+            "\\\\1",
+            "\\00000000-0000-0000-0000-000000000001",
+        ] {
+            assert!(canonical("a", TextSource::Ntlm { domain }).is_some());
+        }
+        let lettered = local_index_name(Uuid::from_u128(0xa), "A");
+        assert!(names_local_key(&lettered));
+        assert!(!names_local_key(&lettered.to_ascii_uppercase()));
+    }
+
+    #[test]
+    fn a_domain_name_is_not_split_again() {
+        let name = CanonicalName::of_domain("AzureAD", " alice@corp.example ").unwrap();
+        assert_eq!(name.name, "AZUREAD\\ALICE@CORP.EXAMPLE");
+        assert_eq!(name.bare, "ALICE@CORP.EXAMPLE");
+        assert_eq!(name.form, "alice@corp.example");
+        assert!(!name.realm_form);
+        assert_eq!(CanonicalName::of_domain("AzureAD", " "), None);
     }
 
     #[test]

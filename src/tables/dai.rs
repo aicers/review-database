@@ -33,7 +33,8 @@
 //!   catch-up limit, keyed by their start;
 //! - `dai sensor kind state`: when each (sensor, kind) last stored an
 //!   observation;
-//! - `dai counters`: per customer, counter kind and date;
+//! - `dai counters`: per customer, counter kind and date, and for the counts of
+//!   account creations also per responding server or endpoint;
 //! - `dai earliest pending`: the earliest slot start among the `dai pending`
 //!   rows of each (sensor, kind);
 //! - `dai observations`, `dai observation summaries` and `dai pending`: the
@@ -129,12 +130,14 @@
 //! has come; see `recompute`.
 //!
 //! Nine more hold the accounts that slot application derives from O4, O5
-//! and O6, the devices they used, and the `NetBIOS` domains and realms it
-//! learns; see `account`, `account_device` and `netbios`:
+//! and O6 and that the logons of endpoints name (see `host_account`), the
+//! devices they used, and the `NetBIOS` domains and realms it learns; see
+//! `account`, `account_device` and `netbios`:
 //!
 //! - `dai accounts`: each account, keyed by (customer, account id);
 //! - `dai account names` and `dai account bare names`: the account of each
-//!   canonical name, and the non-machine accounts of each name part;
+//!   canonical name, or of each endpoint and name for an account local to an
+//!   endpoint, and the non-machine domain accounts of each name part;
 //! - `dai account evidence`: the authenticated logons of non-machine
 //!   accounts, keyed by (customer, site, IP, time, account id);
 //! - `dai logons`: the logon counts of each account, keyed by (customer,
@@ -258,7 +261,7 @@ pub use account_read::{
     DAI_ACCOUNT_SEARCH_MIN_CHARS, DAI_ACCOUNTS_BY_ID_MAX_IDS, DAI_SEARCH_MAX_ACCOUNTS,
     DaiAccountBinding, DaiAccountDetail, DaiAccountDeviceSession, DaiAccountError,
     DaiAccountFilter, DaiAccountKind, DaiAccountKindSource, DaiAccountListRow,
-    DaiAccountsByIdError, DaiLogon, DaiLogonKey,
+    DaiAccountsByIdError, DaiLocalAccount, DaiLogon, DaiLogonKey,
 };
 mod active_query;
 mod address_site;
@@ -278,6 +281,7 @@ mod duplicate_candidate;
 mod endpoint;
 mod hash;
 mod host;
+mod host_account;
 mod host_state;
 mod name_read;
 mod netbios;
@@ -369,8 +373,8 @@ pub use self::endpoint::{
 };
 pub use self::hash::{DaiNetworks, dai_network_digest};
 pub use self::host::{
-    DAI_HOST_APPLY_DEFAULT_MAX_COUNT, DaiHostBacklog, DaiHostCollectionStatus,
-    DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause,
+    DAI_HOST_APPLY_DEFAULT_MAX_COUNT, DaiEndpointDailyCount, DaiHostBacklog,
+    DaiHostCollectionStatus, DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause,
 };
 pub use self::host_state::{DaiHostSnapshotOutcome, DaiHostState};
 pub use self::name_read::{DAI_NAMES_BY_ID_MAX_IDS, DaiNameById, DaiNames, DaiNamesByIdError};
@@ -2555,11 +2559,13 @@ impl<'d> Dai<'d> {
         self.delete_sensor_rows(customer_id, &names)?;
         self.delete_customer_observation_rows(customer_id)?;
         self.delete_customer_device_rows(customer_id)?;
-        self.delete_customer_account_rows(customer_id)?;
         self.delete_active_query_customer(customer_id)?;
         self.delete_prefix(&self.coverage_daily, &customer_key(customer_id))?;
         self.delete_prefix(&self.coverage_state, &customer_key(customer_id))?;
         self.delete_customer_rows(customer_id)?;
+        // Applying host observations creates no account once the DAI settings
+        // are gone.
+        self.delete_customer_account_rows(customer_id)?;
         // Nothing stores host evidence once the DAI settings are gone.
         self.delete_customer_host_rows(customer_id)?;
         // Nor does anything store or process an endpoint's report then. An

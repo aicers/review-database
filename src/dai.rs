@@ -58,8 +58,10 @@
 //!   is not in the backlog and is not applied until it is made unapplied
 //!   again, and its row keeps the time it began to wait.
 //!
-//! Applying an observation only marks it: it changes no device, account or
-//! binding yet, and nothing makes one wait.
+//! Applying an observation marks it. A logon that started, or one over the
+//! network, also finds or creates the account it names; see "The accounts of
+//! endpoints" below. Nothing else has an effect yet: no device and no binding
+//! changes, no logon is counted, and nothing makes an observation wait.
 //!
 //! `dai host status` holds, per customer, the agent that is or last was the
 //! extractor and its last status, and `dai host gaps` the time ranges whose
@@ -124,6 +126,102 @@
 //! limit and stays when `HostState` or device identification is turned off;
 //! only `confirmed_at` then stands still. Whoever reads a table decides from it
 //! whether the table is recent enough.
+//!
+//! # The accounts of endpoints
+//!
+//! An account has a *scope*: it is a *domain account*, found by its canonical
+//! name, or *local* to one endpoint. Every account a sensor's observation names
+//! is a domain account, a bare `NAME` included. A logon an endpoint reports
+//! names either.
+//!
+//! A local account is found by its endpoint and NAME, which is the whole
+//! reported name, trimmed and with ASCII letters uppercased, and never split. So
+//! the `root` of two Linux hosts, or the `Administrator` of two PCs that share a
+//! host name, are two accounts.
+//!
+//! - It belongs to the endpoint and not to its device: a merge, a split or a
+//!   detachment changes no account, and a reinstalled machine, whose endpoint
+//!   has a new id, has new local accounts.
+//! - No O4, O5, O6 or O27 finds it, whatever the observation holds, and it is in
+//!   no bare-name index: a local `admin` does not keep an O6 for `admin` from
+//!   counting on the only domain account with that name part. To make sure of
+//!   this, a text that would name a domain account `\\<endpoint id>\...`, which
+//!   is how the local accounts are indexed, names no account.
+//! - It is a user account, also if its name ends in `$`, and has no machine
+//!   account device.
+//! - A `NetBIOS` realm mapping neither renames nor merges it, also one of a
+//!   domain that equals the endpoint's host name.
+//! - Its forms, seen times, operator edits, expiry and deletion are those of any
+//!   account.
+//! - Whatever returns its name returns NAME. [`Store::dai_accounts`] and the
+//!   other account reads also give its endpoint and the device that one is on
+//!   now, as a [`DaiLocalAccount`](crate::DaiLocalAccount).
+//!
+//! ## Which account a logon names
+//!
+//! It is decided once, when the observation is applied; a host state table that
+//! arrives later does not change it. A table is *usable* for this if its
+//! `confirmed_at` is within the last 30 days and later than the time until which
+//! the endpoint's key last counted as duplicated.
+//!
+//! For **Windows** the first of these rules that applies:
+//!
+//! 1. the domain is `AzureAD` or `MicrosoftAccount`, ignoring case: the domain
+//!    account `DOMAIN\NAME`, NAME being the whole name, even with an `@`;
+//! 2. the usable os table of the endpoint has the `domain_role`
+//!    `domain_controller`: a domain account, as a domain controller has no local
+//!    ones;
+//! 3. the domain is absent, empty or `-`, and the name holds no `\` or `@`:
+//!    local;
+//! 4. the domain equals a host name of the endpoint: local. The host names are
+//!    the one the endpoint enrolled with and the one sent with its most recently
+//!    taken usable table. Of each only the part before the first dot counts, at
+//!    most 15 characters, ignoring ASCII case;
+//! 5. otherwise a domain account.
+//!
+//! For **Linux** the first of these:
+//!
+//! 1. the observation has a domain, or the name holds a `\` or `@` anywhere: a
+//!    domain account;
+//! 2. the endpoint has a usable, complete user table without the name, ignoring
+//!    ASCII case: the existing account an O6 with this name would count on, else
+//!    local;
+//! 3. otherwise local. Without a table, or with a partial one, a local user may
+//!    be missing from it and must not be taken for a domain account.
+//!
+//! Where no rule gives the name, a domain account has the canonical name of an
+//! O5 with this user and domain. For Windows a domain of `-` counts as empty
+//! there; for Linux it is a domain like any other, so `alice` with it names
+//! `-\ALICE`. A name without a canonical name, such as an empty one, `@` or
+//! `corp\`, names no account. For every domain account the `NetBIOS` realm
+//! mapping comes last, as with O5. Host observations teach no such mapping.
+//!
+//! ## Creating accounts
+//!
+//! A logon whose phase is `Start` or whose way is `Network` creates the account
+//! it names if there is none. The account gets the reported name as a form,
+//! without the domain, and its first and last seen times widen by those of the
+//! observation. The end of another logon and a `Sudo` change no account.
+//!
+//! The observations of one endpoint create at most 200 accounts per UTC day of
+//! the application time, local and domain ones together. Past that, each that
+//! would create one creates none and adds 1 to the endpoint's refused count of
+//! the date, which [`Store::dai_host_collection_status`] gives; accounts that
+//! exist are still found. As for responding servers, there is no cap and nothing
+//! is counted until 7 days after the customer's `first_enabled_time`. The caps
+//! of the servers are counted apart.
+//!
+//! ## Limits
+//!
+//! - After a PC is renamed, its local accounts can be taken for accounts of a
+//!   domain with the new name until the endpoint sends a whole table again, which
+//!   takes up to a day.
+//! - A Linux user created since the last user table, or left out of it as
+//!   disabled, is taken for a domain account if an O6 with that name would count
+//!   on one.
+//! - A domain user of a Linux host whose name comes without a domain is local as
+//!   long as no domain account with that name is known. An account created that
+//!   way stays when the domain account is found later.
 //!
 //! # The sites of endpoint addresses
 //!
@@ -1352,6 +1450,9 @@ impl Store {
     ///   its id becomes an *alias* of the survivor, changed at `now`, and
     ///   every alias that pointed at it points at the survivor.
     ///
+    /// An account local to an endpoint has no domain and stays as it is, also
+    /// if D equals the endpoint's host name.
+    ///
     /// Either way the account's machine account device becomes the device
     /// holding a machine account identifier equal to its new canonical
     /// name, or none. A merge is never undone: changing a mapping to
@@ -1363,7 +1464,9 @@ impl Store {
     /// guard`, and writes the settings every slot application reads for
     /// update, so an application racing it either commits first and is
     /// renamed or merged, or is applied again under the new mappings: no
-    /// `D\NAME` account of a mapped domain is left once both commit.
+    /// `D\NAME` account of a mapped domain is left once both commit. The same
+    /// holds for an application of host observations
+    /// ([`apply_dai_host_observations`](Self::apply_dai_host_observations)).
     ///
     /// # Errors
     ///
@@ -1424,9 +1527,8 @@ impl Store {
     /// its pending observations, and, for a name it collected that the node
     /// table shows as a sensor of another customer, the observations naming
     /// this customer; every sensor site history row naming the customer, and
-    /// the sensor state rows of the names it owns; the customer's counters
-    /// (its per-server account cap counts and creation tallies included),
-    /// address activity, range blocks, range subnets and ignored ranges; the
+    /// the sensor state rows of the names it owns; the customer's address
+    /// activity, range blocks, range subnets and ignored ranges; the
     /// customer's devices, device identifiers and device aliases; its
     /// bindings with their reverse index rows, evidence and IP states, one
     /// address at a time, in transactions that read the address's IP state
@@ -1434,10 +1536,7 @@ impl Store {
     /// of the address racing the deletion conflicts; its fixed IPs,
     /// conflicts, services, software strings, DHCP fingerprints, observed
     /// attributes, device classifications and device changes; its change
-    /// feed with the feed's last number; its pending `NetBIOS` logons,
-    /// `NetBIOS` realm table with its learned realms, account aliases,
-    /// logons, account evidence, the devices its accounts used, account
-    /// bare-name and name index entries and accounts; its O20 (ARP) counting
+    /// feed with the feed's last number; its O20 (ARP) counting
     /// rows, switch candidates and device creation counts (its "ARP
     /// exclusion end" rows go with its evidence, and its counts of devices
     /// not created with its counters); then the customer's active query
@@ -1449,7 +1548,14 @@ impl Store {
     /// coverage or change feed row an evaluation of the coverage
     /// ([`evaluate_dai_coverage`](Self::evaluate_dai_coverage)) or of the
     /// checks ([`evaluate_dai_checks`](Self::evaluate_dai_checks)) wrote
-    /// meanwhile; then its host observations, in every state, its recorded
+    /// meanwhile; then its pending `NetBIOS` logons, `NetBIOS` realm table with
+    /// its learned realms, account aliases, logons, account evidence, the
+    /// devices its accounts used, account bare-name and name index entries,
+    /// accounts and counters (its per-server and per-endpoint account cap
+    /// counts and creation tallies included), with any account that
+    /// [`apply_dai_host_observations`](Self::apply_dai_host_observations)
+    /// created meanwhile, which creates none once the settings are gone; then
+    /// its host observations, in every state, its recorded
     /// addresses without a site, its host status, its host gaps, its host
     /// state tables and the held parts of host snapshots, and its endpoints'
     /// reports, address periods, rows and hardware index, with any device that
@@ -1639,10 +1745,11 @@ impl Store {
     /// staged parts; removes the re-extract marks whose slot started more
     /// than 30 days ago; and deletes the summaries and address activity last
     /// seen, and the catch-up gaps that ended, longer ago than the history
-    /// period, and the counters (the per-server refused account creations
-    /// included), range blocks, range subnets and range days dated
-    /// more than 30 days before the date of `now`, and the per-server account
-    /// creation tallies of the days before it. Ignored ranges stay.
+    /// period, and the counters (the per-server and per-endpoint refused
+    /// account creations included), range blocks, range subnets and range days
+    /// dated more than 30 days before the date of `now`, and the per-server and
+    /// per-endpoint account creation tallies of the days before it. Ignored
+    /// ranges stay.
     ///
     /// It deletes the host observations received more than 7 days ago, in any
     /// state and whatever their slot, and the host gaps that ended longer ago
@@ -2118,7 +2225,10 @@ impl Store {
     ///   a UPN suffix included (`NAME` if it is empty); (6) otherwise the
     ///   source's own domain: `NAME@realm` for O4, `domain\NAME` for O5
     ///   (each `NAME` if the `realm` or `domain` is empty; separators inside
-    ///   the O5 `user` win over its `domain`), `NAME` for O6 and O27. O27 also strips the RADIUS `host/` prefix. An account whose name part ends in `$` is a
+    ///   the O5 `user` win over its `domain`), `NAME` for O6 and O27. A text
+    ///   whose name would be `\\<endpoint id>\...`, as the index lists the
+    ///   local accounts of endpoints, has none. O27 also strips the RADIUS
+    ///   `host/` prefix. An account whose name part ends in `$` is a
     ///   machine account, any other a user account, whatever the form
     ///   (`CORP\PC01$` and `PC01$` are machine accounts); its kind source
     ///   is the name, and it is not privileged. It keeps the first 16
@@ -2212,6 +2322,12 @@ impl Store {
     ///     [`merge_dai_devices`](Self::merge_dai_devices) and
     ///     [`split_dai_device`](Self::split_dai_device), and set again when
     ///     a `NetBIOS` realm mapping renames or merges the account.
+    ///
+    ///   All of this concerns the *domain accounts*. The accounts local to an
+    ///   endpoint, which
+    ///   [`apply_dai_host_observations`](Self::apply_dai_host_observations)
+    ///   creates, are found by no O4, O5, O6 or O27, are in no bare-name index
+    ///   and have no machine account device.
     ///
     ///   Accounts also change through operator account edits and machine
     ///   account marks or imports, never by a recomputation of bindings.
@@ -3770,8 +3886,10 @@ impl Store {
     ///
     /// With `include_accounts`, trimmed text of at least two characters also
     /// matches canonical account names and forms, ignoring case. Exact matches
-    /// precede substrings ordered by canonical name. Up to 20 accounts follow
-    /// device matches, displacing devices to preserve the total limit.
+    /// precede substrings ordered by canonical name. An account local to an
+    /// endpoint is matched by NAME and its forms, not by the endpoint id. Up to
+    /// 20 accounts follow device matches, displacing devices to preserve the
+    /// total limit.
     /// With false the device-only behavior is preserved. At most
     /// [`DAI_SEARCH_MAX_MATCHES`] matches are returned, with `truncated` set
     /// if there were more. An empty text, or one of whitespace alone that
@@ -3871,17 +3989,57 @@ impl Store {
     }
 
     /// Applies up to `max_count` of the customer's unapplied host
-    /// observations, in one optimistic transaction, and returns whether any
-    /// are left.
+    /// observations at `now`, in one optimistic transaction, and returns
+    /// whether any are left.
     ///
     /// [`DAI_HOST_APPLY_DEFAULT_MAX_COUNT`](crate::DAI_HOST_APPLY_DEFAULT_MAX_COUNT)
     /// is the default `max_count`. The observations are applied in the order
     /// of slot start, then kind number, endpoint, body hash and `send_id`; one
-    /// that arrives later for an earlier slot is among the next. Applying one
-    /// only marks it as applied. A waiting observation is not applied.
+    /// that arrives later for an earlier slot is among the next. A waiting
+    /// observation is not applied.
     ///
-    /// It reads no settings: what is stored is applied after its kind or
-    /// device identification is turned off, too. Of two calls at the same time
+    /// Applying one marks it as applied. A `Logon` whose phase is `Start` or
+    /// whose way is `Network` also finds the account it names, local to the
+    /// endpoint or of a domain, or creates it: the account gets the reported
+    /// name, trimmed and without the domain, as a form, up to 16, and its first
+    /// and last seen times widen by those of the observation. Any other
+    /// observation changes no account, and none changes a device, a binding or
+    /// a logon count.
+    ///
+    /// - **Which account.** The rules are those of "The accounts of endpoints"
+    ///   in the documentation of the DAI module. In short, for Windows a domain
+    ///   `AzureAD` or `MicrosoftAccount` and a domain controller give a domain
+    ///   account; no domain, or one that equals a host name of the endpoint, a
+    ///   local one; any other a domain account. For Linux a domain or a
+    ///   separator (`\` or `@`) in the name gives a domain account; a name
+    ///   missing from a usable, complete user table the domain account an O6
+    ///   with this name would count on, if there is one; any other a local one.
+    ///   The canonical name of a domain account is that of an O5, the
+    ///   `NetBIOS` realm mapping included. A name without one gives no account.
+    ///   What is stored of an endpoint is read once per call.
+    /// - **Daily cap.** The observations of one endpoint create at most 200
+    ///   accounts per UTC day of `now`. Past that, one that would create an
+    ///   account creates none and adds 1 to the endpoint's refused count of the
+    ///   date, which
+    ///   [`dai_host_collection_status`](Self::dai_host_collection_status) gives;
+    ///   accounts that exist are still found. From the customer's
+    ///   `first_enabled_time` until 7 days after it there is no cap and nothing
+    ///   is counted.
+    /// - **Limits.** After a PC is renamed, its local accounts can be taken for
+    ///   accounts of a domain with the new name until the endpoint sends a whole
+    ///   table again, up to a day. A Linux user created since the last user
+    ///   table, or left out of it as disabled, is taken for a domain account if
+    ///   an O6 with that name would count on one. A domain user of a Linux host
+    ///   whose name comes without a domain is local as long as no domain account
+    ///   with that name is known, and an account created that way stays when the
+    ///   domain account is found later.
+    ///
+    /// What is stored is applied after its kind or device identification is
+    /// turned off, too. Only without any settings, as while the customer is
+    /// being deleted, no account is found or created. The method reads the
+    /// customer's `dai site policy guard` row and its settings for update, so a
+    /// call racing the replacement of the `NetBIOS` realm table or the deletion
+    /// of the customer conflicts with it. Of two calls at the same time
     /// for one customer the later conflicts with the earlier and applies what
     /// follows. An observation stored during the call may be left without the
     /// answer telling so; [`dai_host_backlog`](Self::dai_host_backlog) then
@@ -3891,8 +4049,14 @@ impl Store {
     ///
     /// Returns an error, writing nothing, if `max_count` is 0, and an error if
     /// the database operation fails.
-    pub fn apply_dai_host_observations(&self, customer_id: u32, max_count: usize) -> Result<bool> {
-        self.dai().apply_host_observations(customer_id, max_count)
+    pub fn apply_dai_host_observations(
+        &self,
+        customer_id: u32,
+        max_count: usize,
+        now: i64,
+    ) -> Result<bool> {
+        self.dai()
+            .apply_host_observations(customer_id, max_count, now)
     }
 
     /// Returns, in customer order, every customer with unapplied host
@@ -3997,7 +4161,11 @@ impl Store {
     /// The status also holds the number of Windows endpoints whose latest status
     /// report ([`store_dai_endpoint_report`](Self::store_dai_endpoint_report))
     /// was received in the 24 hours up to `now` and says that the audit policy
-    /// is off.
+    /// is off, and the account creations refused by the daily cap of an
+    /// endpoint
+    /// ([`apply_dai_host_observations`](Self::apply_dai_host_observations)), per
+    /// date and endpoint, in date and then endpoint id order, for the dates
+    /// retention keeps.
     ///
     /// # Errors
     ///
@@ -4591,6 +4759,8 @@ impl Store {
     /// Returns accounts ordered by id from one snapshot at `now`, with a matching total.
     /// Filters are combined; name substrings match trimmed NAME only, ignoring case.
     /// Starting ids follow aliases, and alias ids are ordered by change time then id.
+    /// The row of an account local to an endpoint has NAME as its name, and gives the endpoint
+    /// and the device that is on now, if any; so do the other reads and the edit of accounts.
     /// # Errors
     /// Returns an error if reading the database fails.
     pub fn dai_accounts(
@@ -4644,7 +4814,8 @@ impl Store {
     }
     /// Returns the current id and the name of each of the customer's devices
     /// `devices` and accounts `accounts`, from one database snapshot: the
-    /// representative name of a device, the canonical name of an account.
+    /// representative name of a device, the canonical name of an account, which
+    /// for one local to an endpoint is NAME alone.
     ///
     /// Each list has one entry per id given, in the same order, repeated ids
     /// included; either may be empty. An id that was merged away is followed
@@ -4672,6 +4843,7 @@ impl Store {
     /// Edits kind and privilege atomically, following aliases, without changing any device version.
     /// Giving a kind sets its source to Operator. Only a change to kind, source or privilege
     /// increments revision; equal edits write nothing. Privilege-only edits preserve kind source.
+    /// An edit of an account local to an endpoint changes no account of another endpoint.
     /// # Errors
     /// Returns `DaiAccountError` for unknown ids, stale revisions (including stored revision),
     /// assigning Machine or editing a machine kind. Machine privilege remains editable.
