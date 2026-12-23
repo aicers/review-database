@@ -1093,6 +1093,61 @@ fn the_stored_form_is_fixed_and_the_earlier_one_is_an_error() {
     assert!(deserialize::<ConflictRow>(&earlier).is_err());
 }
 
+/// The operations the documentation names fail while a conflict is stored in
+/// the earlier form, and succeed once its row is deleted.
+#[test]
+fn a_conflict_in_the_earlier_form_fails_what_reads_it_until_it_is_deleted() {
+    let (f, [one, two, three, four]) = crowd();
+    let claim = verified(ADDRS[1], HOST);
+    let slot = slot_floor(m(2)).unwrap();
+    f.enqueue(A, &claim, m(2), m(2));
+    let key = identifier_key(CUSTOMER, &account(HOST));
+    f.put(DAI_CONFLICTS, &key, &(set(&[one, two]), m(1), m(1)));
+
+    let apply = || {
+        f.dai()
+            .apply_slot(A, slot, DAI_APPLY_DEFAULT_MAX_COUNT, NOON)
+    };
+    // The merged devices are not in the conflict.
+    let merge = || {
+        let keep = DaiDeviceContextEdit::default();
+        f.dai().merge_devices(CUSTOMER, three, &[four], &keep, &NOW)
+    };
+    let list = |customer| f.store.dai_conflicts(customer, None, &forward(10), NOW);
+    let filter = DaiDeviceFilter {
+        open_conflict: Some(true),
+        ..DaiDeviceFilter::default()
+    };
+    let filtered = || f.store.dai_devices(CUSTOMER, &filter, &forward(10), NOW);
+    let resolve = || {
+        let items = [at(None, ADDRS[0], m(5))];
+        let options = crate::DaiResolveOptions::default();
+        f.store.dai_resolve(CUSTOMER, &items, options, NOW)
+    };
+    // The conflict is far from expiring.
+    let retain = || f.store.apply_dai_retention(NOON);
+
+    assert!(apply().is_err());
+    assert!(merge().is_err());
+    assert!(list(CUSTOMER).is_err());
+    assert!(filtered().is_err());
+    assert!(resolve().is_err());
+    assert!(f.set_state(Uuid::from_u128(1), 1, Dismissed).is_err());
+    assert!(retain().is_err());
+    assert!(list(OTHER).is_ok());
+
+    f.dai()
+        .write(|txn| Dai::delete_row(txn, &f.dai().conflicts, &key))
+        .unwrap();
+    retain().unwrap();
+    apply().unwrap();
+    merge().unwrap();
+    assert_eq!(list(CUSTOMER).unwrap().total, 1);
+    assert_eq!(f.conflict().devices, set(&[one, two]));
+    assert_eq!(filtered().unwrap().total, 2);
+    resolve().unwrap();
+}
+
 // ---- The change history ----
 
 /// Returns the position of each entry stored under one of `devices`, in the

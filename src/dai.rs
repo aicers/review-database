@@ -155,8 +155,21 @@
 //! new one with a new id. Retention deletes a conflict in any state 180 days
 //! after its last time.
 //!
-//! A conflict stored before conflicts had an id and a state is not converted:
-//! an operation that reads it returns an error.
+//! ## Conflicts stored in the earlier form
+//!
+//! Releases from 0.69.0 on stored conflicts without an id and a state. Those
+//! rows are not converted, and reading one is an error. While one is left:
+//!
+//! - for its customer, [`Store::merge_dai_devices`], [`Store::dai_conflicts`],
+//!   [`Store::set_dai_conflict_state`] and [`Store::dai_devices`] with the
+//!   filter `open_conflict` fail, and so do [`Store::apply_dai_slot`] when an
+//!   observation it applies clashes over the account of the row and
+//!   [`Store::dai_resolve`] when the holder of that account is an answer;
+//! - [`Store::apply_dai_retention`] fails whichever customer the row is of,
+//!   and does nothing of what follows the conflicts for any customer.
+//!
+//! Deleting the earlier rows of the `dai conflicts` table once, when updating,
+//! resolves this. Devices that clash again afterwards create a new conflict.
 //!
 //! # The change feed
 //!
@@ -395,8 +408,9 @@ impl Store {
     ///
     /// Turning `device_account_identification` on starts a learning period
     /// of 7 days, in which observations write nothing to the customer's
-    /// change feed (see [`apply_dai_slot`](Self::apply_dai_slot)) and no
-    /// coverage alert moves. Turning an observation kind on starts none.
+    /// change feed except `ConflictOpened` (see
+    /// [`apply_dai_slot`](Self::apply_dai_slot)) and no coverage alert moves.
+    /// Turning an observation kind on starts none.
     ///
     /// `update.coverage_alert_percent` sets the threshold of the coverage
     /// alert (see [`evaluate_dai_coverage`](Self::evaluate_dai_coverage)), and
@@ -1152,9 +1166,19 @@ impl Store {
     ///
     /// It commits in several transactions, each row's change atomic.
     ///
+    /// Conflicts stored by the releases from 0.69.0 on that had no conflict
+    /// id and state are not converted, and not deleted here either. While one
+    /// is left, of whichever customer, every call fails when it comes to the
+    /// conflicts, and does nothing of what follows them for any customer. For
+    /// the customer that has it, merges of devices,
+    /// [`dai_conflicts`](Self::dai_conflicts) and the application of an
+    /// observation that clashes over the same account fail too. Deleting those
+    /// rows of the `dai conflicts` table once, when updating, resolves this.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns an error if a conflict of any customer is stored in the
+    /// earlier form, or if the database operation fails.
     ///
     /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
     pub fn apply_dai_retention(&self, now: i64) -> Result<()> {
@@ -2746,9 +2770,18 @@ impl Store {
     /// [`dai_change_feed`](Self::dai_change_feed) gives those of a change:
     /// the current id, the representative name and the current IPs at `now`.
     ///
+    /// Conflicts stored by the releases from 0.69.0 on that had no conflict
+    /// id and state are not converted. While the customer has one, this
+    /// function fails, and so do merges of the customer's devices and the
+    /// application of an observation that clashes over the same account;
+    /// [`apply_dai_retention`](Self::apply_dai_retention) fails whichever
+    /// customer has it. Deleting those rows of the `dai conflicts` table once,
+    /// when updating, resolves this.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns an error if a conflict of the customer is stored in the
+    /// earlier form, or if the database operation fails.
     pub fn dai_conflicts(
         &self,
         customer_id: u32,
