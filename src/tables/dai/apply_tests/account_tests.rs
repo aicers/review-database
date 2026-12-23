@@ -1172,6 +1172,7 @@ fn account_key_prefix(account: Uuid) -> Vec<u8> {
     super::super::account::account_key(CUSTOMER, account)
 }
 
+mod name_tests;
 mod netbios_tests;
 
 mod public_reads;

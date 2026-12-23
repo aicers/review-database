@@ -386,9 +386,9 @@
 //! each of [`Store::dai_identification_customers`]. Everything read is as of
 //! the last evaluation. [`Store::dai_checks`] gives the settings and the
 //! counts, [`Store::dai_check_matches`] the devices of a check, and
-//! [`Store::dai_devices`], [`Store::dai_devices_by_id`] and
-//! [`Store::dai_device`] the checks of a device. A check that is off is in
-//! none of them.
+//! [`Store::dai_devices`], [`Store::dai_devices_by_id`],
+//! [`Store::dai_device`] and [`Store::dai_resolve`] the checks of a device. A
+//! check that is off is in none of them.
 //!
 //! # Coverage
 //!
@@ -509,7 +509,7 @@
 //! [`Store::dai_resolve`], [`Store::dai_devices`],
 //! [`Store::dai_devices_by_id`], [`Store::dai_ip_only_devices`], [`Store::dai_device`],
 //! [`Store::dai_device_changes`], [`Store::dai_conflicts`],
-//! [`Store::dai_search`], [`Store::dai_coverage`],
+//! [`Store::dai_search`], [`Store::dai_names_by_id`], [`Store::dai_coverage`],
 //! [`Store::dai_coverage_subnets`] and [`Store::dai_collection_status`] read
 //! one customer's devices, bindings and collection state, each from one
 //! database snapshot taken as it starts, and write nothing. A device id given to one,
@@ -523,7 +523,10 @@
 //! device from the removal until a device next takes it, which then holds
 //! it from the removal on; a merge makes the survivor the owner wherever an
 //! absorbed device was; a split makes the new device the owner of each
-//! moved identifier wherever the device split was.
+//! moved identifier wherever the device split was. [`Store::dai_device`]
+//! gives this history, which the other identifiers have too, as the earlier
+//! owners of the identifiers a device holds and the identifiers it held
+//! before.
 //!
 //! [`DaiDeviceClassification`]: crate::DaiDeviceClassification
 
@@ -545,11 +548,11 @@ use crate::{
     DaiDuplicateCandidatePageKey, DaiFeedPage, DaiFeedRequest, DaiHostBacklog,
     DaiHostCollectionStatus, DaiHostGap, DaiHostSnapshotOutcome, DaiHostState, DaiIdentifier,
     DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
-    DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest,
-    DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
-    DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult, DaiSettings,
-    DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome, DaiSubnetCoverage,
-    DaiTimeRange, DaiVerdict, Store,
+    DaiNames, DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage,
+    DaiPageRequest, DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites,
+    DaiResolveAnswer, DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult,
+    DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome,
+    DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -2658,6 +2661,14 @@ impl Store {
     /// rule still applies, and explanations retain active answers and gap causes.
     /// After undeclaration, resolution follows bindings again.
     ///
+    /// An answer whose subject is a device, evidence gaps included, always
+    /// carries the device's criticality, `None` if it is not set, and the
+    /// checks it matches, as [`dai_devices`](Self::dai_devices) gives them:
+    /// a check that is off is not among them. Like the classification, both
+    /// are the values the device has now, whatever time the item asks about.
+    /// Every other answer has no criticality and no checks, also one of an
+    /// address declared shared whose owner has them.
+    ///
     /// `options` applies to every item. `with_explanation` includes the
     /// explanation above. With `with_accounts`, `accounts` is present and
     /// contains at most 16 current accounts, with canonical names, kinds,
@@ -3212,6 +3223,16 @@ impl Store {
     /// strings and the old ids aliased to it. Its change history is read with
     /// [`dai_device_changes`](Self::dai_device_changes).
     ///
+    /// Each identifier has its earlier owners with the time it left each, and
+    /// the detail has the identifiers the device held before and does not
+    /// hold now with the time each last left it, both latest first. They are
+    /// the ownership history as it is stored, with current device ids: after
+    /// a merge, what the absorbed devices held counts as held by the
+    /// survivor, and a move between the merged devices is no longer visible;
+    /// a split moves an identifier together with its history, so it adds
+    /// neither an earlier owner nor an earlier identifier; and owners that
+    /// [retention](Self::apply_dai_retention) deleted are gone.
+    ///
     /// The detail includes DHCP fingerprints of every MAC identifier held
     /// by the device, newest last seen first, and its observed attributes,
     /// by kind number then newest last seen first. Both include the body and
@@ -3388,6 +3409,9 @@ impl Store {
     /// - a case-insensitive substring of any of a device's names;
     /// - a case-insensitive substring of a PTR name, NBNS computer name or mDNS
     ///   host name valid at `now` for an IP device row, once per row.
+    ///
+    /// Each match that names a device has the device's representative name,
+    /// whatever the text matched, or none if the device has no name.
     ///
     /// With `include_accounts`, trimmed text of at least two characters also
     /// matches canonical account names and forms, ignoring case. Exact matches
@@ -4072,6 +4096,33 @@ impl Store {
         now: i64,
     ) -> Result<Vec<(Uuid, Option<DaiAccountListRow>)>> {
         self.dai().accounts_by_id(customer_id, ids, now)
+    }
+    /// Returns the current id and the name of each of the customer's devices
+    /// `devices` and accounts `accounts`, from one database snapshot: the
+    /// representative name of a device, the canonical name of an account.
+    ///
+    /// Each list has one entry per id given, in the same order, repeated ids
+    /// included; either may be empty. An id that was merged away is followed
+    /// to the current device or account. An id that names nothing of the
+    /// customer, as one of another customer, has neither a current id nor a
+    /// name, and a device without a name has a current id and no name.
+    ///
+    /// # Errors
+    ///
+    /// Returns, inside the error,
+    /// [`DaiNamesByIdError::TooManyDevices`](crate::DaiNamesByIdError::TooManyDevices)
+    /// or
+    /// [`DaiNamesByIdError::TooManyAccounts`](crate::DaiNamesByIdError::TooManyAccounts)
+    /// if a list has more than
+    /// [`DAI_NAMES_BY_ID_MAX_IDS`](crate::DAI_NAMES_BY_ID_MAX_IDS) ids.
+    /// Returns an error if the database operation fails.
+    pub fn dai_names_by_id(
+        &self,
+        customer_id: u32,
+        devices: &[Uuid],
+        accounts: &[Uuid],
+    ) -> Result<DaiNames> {
+        self.dai().names_by_id(customer_id, devices, accounts)
     }
     /// Edits kind and privilege atomically, following aliases, without changing any device version.
     /// Giving a kind sets its source to Operator. Only a change to kind, source or privilege

@@ -13,7 +13,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
-    Dai, DaiActiveAnswer, Snapshot,
+    Dai, DaiActiveAnswer, DaiCriticality, DaiDeviceCheck, Snapshot,
+    check::CheckSettingsRow,
     conflict::ConflictRow,
     device::{
         BindingRow, DeviceRow, address_key, decode_evidence_key, device_key, evidence_key_prefix,
@@ -259,6 +260,14 @@ pub struct DaiResolveAnswer {
     /// The type, OS, vendor and roles, inferred or set by an operator, the device
     /// has now, when `subject` names one.
     pub classification: Option<DaiClassificationSummary>,
+    /// The criticality an operator set of the device `subject` names, as it
+    /// is now; `None` if it is not set, which is not the same as normal, or
+    /// if `subject` names no device.
+    pub criticality: Option<DaiCriticality>,
+    /// The checks the device `subject` names matched when they were last
+    /// evaluated, without those that are off now, in the order of
+    /// [`DaiDeviceCheck::ALL`]; empty if `subject` names no device.
+    pub checks: BTreeSet<DaiDeviceCheck>,
     /// The current devices the evidence gives, in id order.
     pub devices: Vec<Uuid>,
     /// The distinct sources of the bindings and fixed IP that decided it,
@@ -277,6 +286,7 @@ struct ResolveContext<'a> {
     /// The catch-up gaps of the customer's sensors' pairs of the gap kinds.
     gaps: Vec<Gap>,
     options: DaiResolveOptions,
+    check_settings: CheckSettingsRow,
     accounts: RefCell<enrichment::AccountCache>,
     now: i64,
 }
@@ -306,12 +316,14 @@ impl Dai<'_> {
             .into_iter()
             .filter(|gap| gap_kinds.contains(&gap.kind))
             .collect();
+        let check_settings = self.check_settings_in(&snapshot, customer)?;
         let context = ResolveContext {
             snapshot: &snapshot,
             view,
             collections,
             gaps,
             options,
+            check_settings,
             accounts: RefCell::default(),
             now,
         };
@@ -446,25 +458,27 @@ impl Dai<'_> {
             1 => DaiSubjectKind::Device,
             _ => DaiSubjectKind::Ambiguous,
         };
-        let device_name = if kind == DaiSubjectKind::Device {
-            if let Some(device) = devices.first() {
-                Self::value_in::<DeviceRow>(
-                    snapshot,
-                    &self.devices,
-                    &device_key(customer, *device),
-                )?
-                .and_then(|row| row.representative_name().map(str::to_string))
-            } else {
-                None
+        // The device the subject names, also once the answer is found to be
+        // an evidence gap.
+        let device = (kind == DaiSubjectKind::Device)
+            .then(|| devices.first().copied())
+            .flatten();
+        let device_row = match device {
+            Some(device) => {
+                Self::value_in::<DeviceRow>(snapshot, &self.devices, &device_key(customer, device))?
             }
-        } else {
-            None
+            None => None,
         };
-        let classification = match (kind, devices.first()) {
-            (DaiSubjectKind::Device, Some(device)) => {
-                Some(self.classification_summary(snapshot, customer, *device)?)
-            }
-            _ => None,
+        let device_name = device_row
+            .as_ref()
+            .and_then(|row| row.representative_name().map(str::to_string));
+        let criticality = device_row.as_ref().and_then(|row| row.criticality);
+        let (classification, checks) = match device {
+            Some(device) => (
+                Some(self.classification_summary(snapshot, customer, device)?),
+                self.device_checks_in(snapshot, customer, device, &context.check_settings)?,
+            ),
+            None => (None, BTreeSet::new()),
         };
         let site_name = view
             .sites
@@ -475,14 +489,11 @@ impl Dai<'_> {
                     && stored.token == site
             })
             .map(|stored| stored.name.clone());
-        let subject = match (kind, devices.first()) {
-            (DaiSubjectKind::Device, Some(device)) => format!("dev:{device}"),
-            _ => ip_subject(view, &site, item.ip),
+        let subject = match device {
+            Some(device) => format!("dev:{device}"),
+            None => ip_subject(view, &site, item.ip),
         };
 
-        let device = (kind == DaiSubjectKind::Device)
-            .then(|| devices.first().copied())
-            .flatten();
         let accounts = if context.options.with_accounts {
             Some(if kind == DaiSubjectKind::Ambiguous {
                 Vec::new()
@@ -574,6 +585,8 @@ impl Dai<'_> {
             owner_device,
             owner_device_name,
             classification,
+            criticality,
+            checks,
             devices: devices.into_iter().collect(),
             evidence_sources: sources,
             explanation,

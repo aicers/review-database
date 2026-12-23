@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod context_tests;
+mod ownership_tests;
 
 /// The time of an operation, an hour after [`NOON`].
 const NOW: i64 = NOON + HOUR;

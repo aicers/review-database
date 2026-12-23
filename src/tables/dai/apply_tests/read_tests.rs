@@ -1571,6 +1571,7 @@ fn ip_device_rows_and_search_leave_out_activity_after_now() {
                 ip: ip("10.0.0.1"),
                 last_seen: NOW,
             },
+            device_name: None,
         }]
     );
     assert_eq!(search("10.0.0.2").len(), 1);
@@ -1751,7 +1752,14 @@ fn search_finds_by_each_kind() {
         result
             .matches
             .into_iter()
-            .map(|found| (found.matched, found.target))
+            .map(|found| {
+                let name = match found.target {
+                    DaiSearchTarget::Device(id) if id == one => Some("Alpha-Host"),
+                    _ => None,
+                };
+                assert_eq!(found.device_name.as_deref(), name, "{text}");
+                (found.matched, found.target)
+            })
             .collect()
     };
     let device = |kind, id| vec![(kind, DaiSearchTarget::Device(id))];
@@ -1875,6 +1883,7 @@ fn search_by_ip_finds_rows_under_tokens_no_site_holds() {
             DaiSearchMatch {
                 matched: DaiSearchMatchKind::Ip,
                 target: DaiSearchTarget::Device(one),
+                device_name: None,
             },
             DaiSearchMatch {
                 matched: DaiSearchMatchKind::Ip,
@@ -1883,6 +1892,7 @@ fn search_by_ip_finds_rows_under_tokens_no_site_holds() {
                     ip: ip("10.0.0.60"),
                     last_seen: m(20),
                 },
+                device_name: None,
             },
         ]
     );
@@ -1901,12 +1911,53 @@ fn search_returns_at_most_the_limit() {
     let all = f.store.dai_search(CUSTOMER, "Bulk", false, NOW).unwrap();
     assert_eq!(all.matches.len(), DAI_SEARCH_MAX_MATCHES);
     assert!(all.truncated);
+    let names: std::collections::BTreeSet<_> =
+        all.matches.iter().map(|m| m.device_name.clone()).collect();
+    assert_eq!(names.len(), DAI_SEARCH_MAX_MATCHES);
+    assert!(!names.contains(&None));
     let one = f
         .store
         .dai_search(CUSTOMER, "bulk device 007", false, NOW)
         .unwrap();
     assert_eq!(one.matches.len(), 1);
     assert!(!one.truncated);
+}
+
+#[test]
+fn a_search_match_has_the_representative_name_whatever_name_matched() {
+    let f = setup();
+    let lease = |time, hostname| Lease {
+        hostname: Some(hostname),
+        ..Lease::ack(time, "10.0.0.1", 1)
+    };
+    f.applied(A, &lease(m(0), "first-host"));
+    f.applied(A, &lease(m(1), "second-host"));
+    let device = f.owner(1);
+    let names = |text: &str| -> Vec<Option<String>> {
+        f.store
+            .dai_search(CUSTOMER, text, false, NOW)
+            .unwrap()
+            .matches
+            .into_iter()
+            .map(|found| {
+                assert_eq!(found.target, DaiSearchTarget::Device(device));
+                found.device_name
+            })
+            .collect()
+    };
+    assert_eq!(names("first"), [Some("second-host".to_string())]);
+    import(
+        &f,
+        CUSTOMER,
+        DaiImportRow {
+            name: Some("Front desk".to_string()),
+            ..import_row(" ", &[1], &[])
+        },
+    );
+    // An asset id of a space is found before any other rule applies.
+    for text in ["first", "second", "10.0.0.1", " "] {
+        assert_eq!(names(text), [Some("Front desk".to_string())], "{text:?}");
+    }
 }
 
 // ---- The collection status ----

@@ -16,7 +16,7 @@ fn request<K>() -> DaiPageRequest<K> {
         limit: 200,
     }
 }
-fn seed(f: &Fixture, name: &str) -> Uuid {
+pub(super) fn seed(f: &Fixture, name: &str) -> Uuid {
     let dai = f.dai();
     dai.write_operation(|txn| {
         dai.create_account(
@@ -33,7 +33,7 @@ fn seed(f: &Fixture, name: &str) -> Uuid {
     })
     .unwrap()
 }
-fn imported(f: &Fixture, asset: &str, machine: Option<&str>) -> Uuid {
+pub(super) fn imported(f: &Fixture, asset: &str, machine: Option<&str>) -> Uuid {
     let outcomes = f
         .dai()
         .import_devices(
@@ -636,6 +636,13 @@ fn search_accounts_exact_first_caps_and_device_priority() {
             .count(),
         20
     );
+    for found in &found.matches {
+        let name = match found.target {
+            DaiSearchTarget::Device(_) => Some("needle"),
+            _ => None,
+        };
+        assert_eq!(found.device_name.as_deref(), name);
+    }
 }
 
 #[test]
