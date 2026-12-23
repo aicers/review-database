@@ -746,6 +746,44 @@ fn a_clone_found_by_the_report_of_the_other_is_not_linked_after_a_restart() {
 }
 
 #[test]
+fn the_longest_time_a_clone_was_found_alive_outlasts_a_restart() {
+    // The reports of (endpoint, minute) after those of endpoints 1 and 3 at
+    // minute 1, and the last minute they show endpoint 2 alive with another.
+    let cases: [(&[(u128, i64)], i64); 2] = [
+        // The last one, of endpoint 1, extends what endpoint 2 was found with
+        // at its own last report, which was until minute 31.
+        (&[(2, 5), (1, 10), (2, 15), (1, 20)], 35),
+        // The last one shows it until minute 31 with endpoint 1 and until
+        // minute 34 with endpoint 3.
+        (&[(3, 4), (2, 5), (3, 10), (1, 11), (2, 15)], 34),
+    ];
+    for (reports, until) in cases {
+        let mut w = world();
+        let same = hw(1, Some(1));
+        let device = w.device_of_mac(1);
+        // An open conflict keeps endpoint 2 off the device.
+        w.put_dispute(&smbios(1), &[device], Open);
+        w.on_device(1, same.clone(), device);
+        w.on_device(3, same.clone(), device);
+        for (n, minute) in reports {
+            w.reported(*n, same.clone(), m(*minute));
+        }
+        assert_eq!(w.device_of(2), None);
+        w.dismiss(&smbios(1));
+
+        w.times = DaiEndpointReportTimes::default();
+        let before = w.written();
+        w.process(&[1, 2, 3], m(21));
+        assert_eq!(w.written(), before);
+        for (time, linked) in [(m(until), None), (m(until) + 1, Some(device))] {
+            w.times = DaiEndpointReportTimes::default();
+            w.reported(2, same.clone(), time);
+            assert_eq!(w.device_of(2), linked, "{reports:?} {time}");
+        }
+    }
+}
+
+#[test]
 fn of_several_devices_that_of_the_endpoint_that_reported_last_is_taken() {
     for last in [1, 3] {
         let mut w = world();

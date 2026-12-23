@@ -413,8 +413,8 @@ pub(super) struct AliveMark {
     /// When the latest report of the endpoint was received by then. Neither it
     /// nor an earlier one puts the endpoint on a device any more.
     pub(super) report: i64,
-    /// Until when, itself included, the reports found show it, whatever is
-    /// received later.
+    /// The latest time until when, itself included, the reports found show it
+    /// for any such endpoint, whatever is received later.
     pub(super) until: i64,
 }
 
@@ -1139,9 +1139,12 @@ impl Dai<'_> {
         Ok(())
     }
 
-    /// Stores `mark` within `txn` for `endpoint`, which has no device, unless one
-    /// of the same report or a later one is stored: one write per report is
-    /// enough, however many clones there are.
+    /// Extends the mark of `endpoint`, which has no device, by `mark` within
+    /// `txn`, writing only if that changes it.
+    ///
+    /// The later of each of the two times is kept: a report of the other
+    /// endpoint can show for longer that the two are alive, without a new report
+    /// of this one, and so can another clone with the same report of this one.
     fn mark_alive(
         &self,
         txn: &Txn<'_>,
@@ -1150,12 +1153,10 @@ impl Dai<'_> {
         mark: AliveMark,
     ) -> Result<()> {
         self.change_endpoint(txn, customer, endpoint, |row| {
-            if row
-                .alive_mark
-                .is_none_or(|stored| stored.report < mark.report)
-            {
-                row.alive_mark = Some(mark);
-            }
+            row.alive_mark = Some(row.alive_mark.map_or(mark, |stored| AliveMark {
+                report: stored.report.max(mark.report),
+                until: stored.until.max(mark.until),
+            }));
         })
         .map(|_| ())
     }
