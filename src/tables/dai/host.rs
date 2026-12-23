@@ -149,6 +149,13 @@ pub struct DaiHostCollectionStatus {
     /// in the 24 hours before "now" and says that the audit policy is off, so
     /// that they log no logon.
     pub windows_audit_policy_off: usize,
+    /// The number of pairs of devices waiting to be merged by
+    /// [`Store::merge_dai_queued_devices`](crate::Store::merge_dai_queued_devices).
+    pub queued_merges: usize,
+    /// The number of endpoints whose latest status report was received in the 24
+    /// hours before "now" and that have no device because they never sent an
+    /// interface table.
+    pub endpoints_without_interfaces: usize,
 }
 
 /// Why the host records of a time range may be missing.
@@ -955,6 +962,12 @@ impl Dai<'_> {
                 now,
             )?,
             windows_audit_policy_off: self.windows_audit_policy_off(
+                &snapshot,
+                customer,
+                now.saturating_sub(ENDPOINT_COUNT_AGE)..=now,
+            )?,
+            queued_merges: self.count_queued_pairs(&snapshot, customer)?,
+            endpoints_without_interfaces: self.count_without_interfaces(
                 &snapshot,
                 customer,
                 now.saturating_sub(ENDPOINT_COUNT_AGE)..=now,

@@ -99,6 +99,7 @@ use super::{
         identifier_key,
     },
     device_retention::NOT_SEEN_AGE,
+    endpoint_link::TablesSeen,
     kind_number,
 };
 use crate::{
@@ -126,6 +127,8 @@ const DUPLICATED_KEY_AGE: i64 = DAY;
 const LAST_SEEN_STEP: i64 = DAY;
 /// The time after its end a period of an address is kept: 30 days.
 const ADDRESS_AGE: i64 = 30 * DAY;
+/// How long after it was last confirmed a host state table is usable: 30 days.
+const TABLE_AGE: i64 = 30 * DAY;
 /// The fewest characters of a usable serial number.
 const MIN_SERIAL_CHARS: usize = 4;
 /// SMBIOS UUIDs that firmware vendors ship unset.
@@ -239,6 +242,9 @@ pub struct DaiEndpointAddress {
 pub struct DaiDeviceEndpoint {
     /// The endpoint.
     pub endpoint: Uuid,
+    /// The host name it gave when it last connected; `None` if it is not
+    /// enrolled any more.
+    pub host_name: Option<String>,
     /// When its first report was received; `None` before one was processed.
     pub first_report: Option<i64>,
     /// When its latest report was received; `None` if none is stored.
@@ -254,21 +260,28 @@ pub struct DaiDeviceEndpoint {
     pub key_duplicated_until: Option<i64>,
 }
 
-/// The times of the reports of the last 30 minutes, in memory, by which
-/// [`Store::process_dai_endpoints`](crate::Store::process_dai_endpoints) tells
-/// that two endpoints are alive at the same time.
+/// What [`Store::process_dai_endpoints`](crate::Store::process_dai_endpoints)
+/// keeps in memory between its calls: the times of the reports of the last 30
+/// minutes, by which it tells that two endpoints are alive at the same time, and
+/// the interface and os tables it last went by of each endpoint, with its device
+/// then.
 ///
 /// The caller starts with an empty one, keeps it, and passes the same one to
-/// every call, for all customers. It need not be stored: losing it only delays
-/// what it finds until the reports have come in that order again. Reports
-/// processed before are added to it without being processed again.
+/// every call, for all customers. It need not be stored. Losing it only delays
+/// what the report times show until the reports have come in that order again,
+/// and has the tables of every endpoint gone by once more, which changes
+/// nothing. Reports processed before are added to it without being processed
+/// again.
 #[derive(Clone, Debug, Default)]
-pub struct DaiEndpointReportTimes(HashMap<u32, HashMap<Uuid, BTreeSet<i64>>>);
+pub struct DaiEndpointReportTimes {
+    reports: HashMap<u32, HashMap<Uuid, BTreeSet<i64>>>,
+    tables: HashMap<u32, HashMap<Uuid, TablesSeen>>,
+}
 
 impl DaiEndpointReportTimes {
     /// Adds that `endpoint` of `customer` reported at `time`.
     fn add(&mut self, customer: u32, endpoint: Uuid, time: i64) {
-        self.0
+        self.reports
             .entry(customer)
             .or_default()
             .entry(endpoint)
@@ -279,7 +292,7 @@ impl DaiEndpointReportTimes {
     /// Forgets the reports of `customer` before the 30 minutes up to `now`.
     fn forget_old(&mut self, customer: u32, now: i64) {
         let oldest = now.saturating_sub(ALIVE_WINDOW);
-        if let Some(endpoints) = self.0.get_mut(&customer) {
+        if let Some(endpoints) = self.reports.get_mut(&customer) {
             endpoints.retain(|_, times| {
                 times.retain(|time| *time >= oldest);
                 !times.is_empty()
@@ -289,12 +302,19 @@ impl DaiEndpointReportTimes {
 
     /// Forgets the reports of `customer`.
     fn forget_customer(&mut self, customer: u32) {
-        self.0.remove(&customer);
+        self.reports.remove(&customer);
+        self.tables.remove(&customer);
+    }
+
+    /// Returns what the tables of `endpoint` of `customer` last gone by were, and
+    /// its device.
+    pub(super) fn tables_seen(&self, customer: u32, endpoint: Uuid) -> Option<&TablesSeen> {
+        self.tables.get(&customer)?.get(&endpoint)
     }
 
     /// Returns the time of the latest report of `endpoint` of `customer`.
     fn latest(&self, customer: u32, endpoint: Uuid) -> Option<i64> {
-        self.0.get(&customer)?.get(&endpoint)?.last().copied()
+        self.reports.get(&customer)?.get(&endpoint)?.last().copied()
     }
 
     /// Returns until when, itself included, `a` and `b` count as alive at the
@@ -304,7 +324,7 @@ impl DaiEndpointReportTimes {
     /// included, came in the order A, B, A, B, or B, A, B, A, possibly with
     /// more in between. Two of one time count in the order of the endpoint ids.
     fn alive_together(&self, customer: u32, a: Uuid, b: Uuid, now: i64) -> Option<i64> {
-        let endpoints = self.0.get(&customer)?;
+        let endpoints = self.reports.get(&customer)?;
         let oldest = now.saturating_sub(ALIVE_WINDOW);
         let mut reports: Vec<(i64, Uuid)> = [a, b]
             .into_iter()
@@ -458,52 +478,51 @@ pub(crate) struct EndpointRow {
     /// the VDI state changed since. The stored report is not processed again
     /// while it is that one.
     ///
-    /// It is the last field: see [`decode`](Self::decode).
+    /// The fields from this one on were added after release 0.99.0: see
+    /// [`decode`](Self::decode).
     pub(super) processed: Option<i64>,
+    /// When the first usable interface table was received; `None` until one is.
+    pub(super) interfaces_received: Option<i64>,
+    /// When devices were merged without an operator because of this endpoint,
+    /// those of the last 30 days as of the latest one.
+    pub(super) merges: Vec<i64>,
 }
 
-/// The stored value of a `dai endpoints` row as release 0.99.0 wrote it, at
-/// every approval of an endpoint: an [`EndpointRow`] without its last field.
-#[derive(Deserialize)]
-struct EndpointRowV0_99 {
-    first_report: Option<i64>,
-    hardware: Hardware,
-    vdi: DaiVdiState,
-    audit_policy: Option<DaiAuditPolicyState>,
-    os_family: Option<DaiHostOsFamily>,
-    key_duplicated_until: Option<i64>,
-    placed_by_operator: bool,
-    alive_mark: Option<AliveMark>,
-}
-
-impl From<EndpointRowV0_99> for EndpointRow {
-    fn from(row: EndpointRowV0_99) -> Self {
-        Self {
-            first_report: row.first_report,
-            hardware: row.hardware,
-            vdi: row.vdi,
-            audit_policy: row.audit_policy,
-            os_family: row.os_family,
-            key_duplicated_until: row.key_duplicated_until,
-            placed_by_operator: row.placed_by_operator,
-            alive_mark: row.alive_mark,
-            processed: None,
-        }
-    }
-}
+/// The number of fields added to [`EndpointRow`] since release 0.99.0, each
+/// stored as one zero byte while it has no value.
+const FIELDS_SINCE_0_99: usize = 3;
 
 impl EndpointRow {
-    /// Decodes a stored value, also one in the form of release 0.99.0.
+    /// Decodes a stored value, also one without some of the last fields, as
+    /// release 0.99.0 wrote it at every approval of an endpoint.
     ///
-    /// Every read of a row goes through this. The two forms cannot be taken for
-    /// each other: the older one ends where the newer one has its last field,
-    /// and neither may end early or late.
+    /// Every read of a row goes through this. The forms cannot be taken for
+    /// each other: an older one ends where a newer one has its next field, and
+    /// none may end early or late.
     fn decode(value: &[u8]) -> Result<Self> {
-        super::super::deserialize(value).or_else(|error| {
-            super::super::deserialize::<EndpointRowV0_99>(value)
-                .map(Self::from)
-                .map_err(|_| error)
-        })
+        let mut decoded = super::super::deserialize(value);
+        let mut padded = value.to_vec();
+        for _ in 0..FIELDS_SINCE_0_99 {
+            if decoded.is_ok() {
+                break;
+            }
+            padded.push(0);
+            decoded = super::super::deserialize(&padded).or(decoded);
+        }
+        decoded
+    }
+
+    /// Returns whether a table confirmed at `confirmed_at` is of the endpoint
+    /// itself: its key last counted as duplicated before that.
+    pub(super) fn is_table_its_own(&self, confirmed_at: i64) -> bool {
+        self.key_duplicated_until
+            .is_none_or(|until| confirmed_at > until)
+    }
+
+    /// Returns whether a table confirmed at `confirmed_at` is *usable* at
+    /// `now`.
+    pub(super) fn is_usable(&self, confirmed_at: i64, now: i64) -> bool {
+        confirmed_at >= now.saturating_sub(TABLE_AGE) && self.is_table_its_own(confirmed_at)
     }
 
     /// Returns the hardware the endpoint has now, or `None` if it is not known
@@ -578,7 +597,7 @@ fn address_prefix(customer: u32, endpoint: Uuid, ip: IpAddr) -> KeyWriter {
 }
 
 /// Decodes a `dai endpoint addresses` row.
-fn decode_address(key: &[u8], value: &[u8]) -> Result<DaiEndpointAddress> {
+pub(super) fn decode_address(key: &[u8], value: &[u8]) -> Result<DaiEndpointAddress> {
     let mut reader = KeyReader::new(key);
     reader.u32()?;
     reader.uuid()?;
@@ -690,7 +709,12 @@ impl Dai<'_> {
 
     /// Returns the endpoint row of `endpoint`, read for update within `txn`,
     /// or that of an endpoint nothing is known of if there is none.
-    fn endpoint_in(&self, txn: &Txn<'_>, customer: u32, endpoint: Uuid) -> Result<EndpointRow> {
+    pub(super) fn endpoint_in(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        endpoint: Uuid,
+    ) -> Result<EndpointRow> {
         let key = endpoint_key(customer, endpoint);
         let value = txn
             .get_for_update_cf(self.endpoints.cf, key, super::EXCLUSIVE)
@@ -734,6 +758,38 @@ impl Dai<'_> {
         let key = endpoint_key(customer, endpoint);
         Self::put_row(txn, &self.endpoints, &key, &row)?;
         Ok(true)
+    }
+
+    /// Records within `txn` that an interface table of `endpoint` that is usable
+    /// was received at `received`, unless one was before.
+    pub(super) fn receive_interfaces(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        endpoint: Uuid,
+        received: i64,
+    ) -> Result<()> {
+        self.change_endpoint(txn, customer, endpoint, |row| {
+            row.interfaces_received.get_or_insert(received);
+        })
+        .map(|_| ())
+    }
+
+    /// Records within `txn` that two devices were merged at `now` without an
+    /// operator because of `endpoint`, and forgets the merges before `oldest`.
+    pub(super) fn record_automatic_merge(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        endpoint: Uuid,
+        now: i64,
+        oldest: i64,
+    ) -> Result<()> {
+        self.change_endpoint(txn, customer, endpoint, |row| {
+            row.merges.retain(|time| *time >= oldest);
+            row.merges.push(now);
+        })
+        .map(|_| ())
     }
 
     /// Stores within `txn` whether `endpoint` is a VDI, whatever the
@@ -821,9 +877,10 @@ impl Dai<'_> {
     /// [`Store::process_dai_endpoints`](crate::Store::process_dai_endpoints)
     /// describes, adding the times of their reports to `times`.
     ///
-    /// Only the reports not processed yet go through the steps, and without any
-    /// nothing is committed. The steps run one after the other over all of
-    /// them, so that an endpoint is linked and separated by what the others
+    /// Only the reports not processed yet go through the steps, and only the
+    /// endpoints whose tables or device changed through those of
+    /// `endpoint_link`; without any nothing is committed. The steps run one after
+    /// the other over all of them, so that an endpoint is linked and separated by what the others
     /// report now, in whatever order they are given.
     pub(crate) fn process_endpoints(
         &self,
@@ -838,19 +895,21 @@ impl Dai<'_> {
                 endpoints.len()
             );
         }
-        self.write_if(|txn| {
+        let seen = self.write_if(|txn| {
             if !self
                 .host_settings(txn, customer)?
                 .device_account_identification
             {
                 times.forget_customer(customer);
-                return Ok(((), false));
+                return Ok((Vec::new(), false));
             }
             let mut reports = BTreeMap::new();
+            let mut reported = BTreeMap::new();
             for &endpoint in endpoints {
                 let key = endpoint_key(customer, endpoint);
                 if let Some(row) = Self::value_in::<ReportRow>(txn, &self.endpoint_reports, &key)? {
                     times.add(customer, endpoint, row.received_at);
+                    reported.insert(endpoint, row.received_at);
                     let processed = self.endpoint_in(txn, customer, endpoint)?.processed;
                     if processed != Some(row.received_at) {
                         reports.insert(endpoint, row);
@@ -871,15 +930,26 @@ impl Dai<'_> {
             for (&endpoint, report) in &reports {
                 self.see_device(txn, customer, endpoint, report.received_at, now)?;
             }
+            let seen = self.follow_host_tables(txn, customer, &reported, times, now)?;
             #[cfg(test)]
             super::run_before_commit_hook(self.db);
-            Ok(((), !reports.is_empty()))
-        })
+            let any = !reports.is_empty() || !seen.is_empty();
+            Ok((seen, any))
+        })?;
+        // Only what was committed counts as done.
+        for (endpoint, tables) in seen {
+            times
+                .tables
+                .entry(customer)
+                .or_default()
+                .insert(endpoint, tables);
+        }
+        Ok(())
     }
 
     /// Returns the current device of `endpoint`, or `None` if it has none,
     /// reading the identifier and the device for update within `txn`.
-    fn device_of_endpoint(
+    pub(super) fn device_of_endpoint(
         &self,
         txn: &Txn<'_>,
         customer: u32,
@@ -1012,7 +1082,7 @@ impl Dai<'_> {
     /// Gives `id` at `time`, within `txn`, to `device`, whose edit is `edit`,
     /// unless another device holds it, which is returned then. An identifier
     /// that left its last holder belongs to `device` from then on.
-    fn hold_identifier(
+    pub(super) fn hold_identifier(
         &self,
         txn: &Txn<'_>,
         customer: u32,
@@ -1263,8 +1333,9 @@ impl Dai<'_> {
     /// Moves `endpoint` from `original` to a new device at `now` within `txn`,
     /// and returns the new one.
     ///
-    /// The new device holds the endpoint id from `now` on. Everything but the
-    /// open bindings [`end_bindings`](Self::end_bindings) ends stays with
+    /// The new device holds the endpoint id from `now` on, and the MACs of
+    /// `original` that this endpoint and no other ever reported. Everything but
+    /// the open bindings [`end_bindings`](Self::end_bindings) ends stays with
     /// `original`, the endpoint's hardware identifiers included. Both devices
     /// get one change entry of kind split, naming the other.
     fn detach_endpoint(
@@ -1275,8 +1346,22 @@ impl Dai<'_> {
         endpoint: Uuid,
         now: i64,
     ) -> Result<Uuid> {
-        let moved = [Identifier::endpoint(endpoint)];
         let mut edits = DeviceEdits::default();
+        let mut moved = vec![Identifier::endpoint(endpoint)];
+        for id in &edits
+            .existing(self, txn, customer, original)?
+            .row
+            .identifiers
+        {
+            if id.kind == IdentifierKind::Mac
+                && self
+                    .mac_reporters(txn, customer, &id.value)?
+                    .into_keys()
+                    .eq([endpoint])
+            {
+                moved.push(id.clone());
+            }
+        }
         let new = edits.new_id(self, txn, customer)?;
         for id in &moved {
             let mut row = self
@@ -1522,6 +1607,9 @@ impl Dai<'_> {
                     Self::value_in(&snapshot, &self.endpoint_reports, &key)?;
                 Ok(DaiDeviceEndpoint {
                     endpoint,
+                    host_name: self
+                        .senta_endpoint_in(&snapshot, endpoint)?
+                        .map(|enrolled| enrolled.host_name),
                     first_report: row.first_report,
                     last_report: report.map(|report| report.received_at),
                     vdi: row.vdi,
@@ -1557,6 +1645,33 @@ impl Dai<'_> {
             if row.os_family == DaiHostOsFamily::Windows
                 && row.audit_policy == DaiAuditPolicyState::Off
                 && received.contains(&row.received_at)
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Returns the number of the customer's endpoints whose latest report was
+    /// received in `received` and that have no device because they never sent an
+    /// interface table.
+    pub(super) fn count_without_interfaces(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+        received: RangeInclusive<i64>,
+    ) -> Result<usize> {
+        let mut count = 0;
+        for (key, value) in Self::scan(&self.endpoint_reports, reader, &customer_key(customer))? {
+            let row: ReportRow = super::super::deserialize(&value)?;
+            if !received.contains(&row.received_at) {
+                continue;
+            }
+            let (_, endpoint) = decode_endpoint_key(&key)?;
+            let id = identifier_key(customer, &Identifier::endpoint(endpoint));
+            let held: Option<IdentifierRow> = Self::value_in(reader, &self.identifiers, &id)?;
+            if held.and_then(|row| row.device).is_none()
+                && !self.has_interface_table(reader, customer, endpoint)?
             {
                 count += 1;
             }
@@ -1648,13 +1763,15 @@ impl Dai<'_> {
         )
     }
 
-    /// Deletes the customer's rows of the four tables, and those a detachment
-    /// left in the device tables.
+    /// Deletes the customer's rows of the four tables, of the reported MACs and
+    /// of the queued and blocked pairs, and those the processing left in the
+    /// device tables.
     ///
     /// The customer's settings are gone by now, so nothing stores or processes
-    /// another report of it. Before that, a detachment may have committed after
-    /// the devices were listed for their deletion, whose new device is then
-    /// still there.
+    /// another report or table of it, nor merges its devices. Before that, the
+    /// processing may have committed after the devices were listed for their
+    /// deletion, and a device it created is then still there, with the
+    /// candidates and conflicts that name it.
     pub(super) fn delete_customer_endpoint_rows(&self, customer: u32) -> Result<()> {
         let prefix = customer_key(customer);
         for map in [
@@ -1662,11 +1779,19 @@ impl Dai<'_> {
             &self.endpoint_addresses,
             &self.endpoints,
             &self.endpoint_hardware,
+            &self.host_macs,
+            &self.merge_queue,
+            &self.merge_blocks,
+            &self.duplicate_candidates,
             &self.devices,
             &self.identifiers,
             &self.classifications,
+            &self.unknown_fingerprints,
+            &self.unknown_fingerprint_devices,
             &self.conflicts,
             &self.changes,
+            &self.change_feed,
+            &self.change_feed_heads,
         ] {
             self.delete_prefix(map, &prefix)?;
         }

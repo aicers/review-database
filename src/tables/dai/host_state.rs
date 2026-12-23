@@ -29,6 +29,14 @@
 //! [`RowKey`] tells which stored rows a partial snapshot replaces. It is no
 //! identity: rows of one snapshot with one key are all stored.
 //!
+//! # Interfaces
+//!
+//! Storing or confirming an interface table also records the MACs in it (see
+//! `host_mac`), unless the endpoint's key counted as duplicated at the time of
+//! the table, and when the endpoint's first usable one was received. Both are
+//! needed by the processing of the endpoints (see `endpoint_link`), which reads
+//! the interface and os tables here.
+//!
 //! Every write reads the customer's guard and settings for update, as the
 //! other writes of host evidence do, so a settings save or a customer's
 //! deletion racing it conflicts.
@@ -51,6 +59,7 @@ use uuid::Uuid;
 use super::{
     Dai, DaiRead, DaiSettings, KeyReader, KeyWriter, ROWS_PER_TRANSACTION, Txn, customer_key,
     host::{ENDPOINT_COUNT_AGE, within},
+    host_mac::table_macs,
     observation::{MAX_STRING_LEN, check_part, part_key},
 };
 
@@ -107,11 +116,11 @@ pub struct DaiHostState {
 
 /// The stored value of the head of a `dai host state` table.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct HeadRow {
-    taken_at: i64,
-    confirmed_at: i64,
-    host_name: String,
-    content_hash: String,
+pub(super) struct HeadRow {
+    pub(super) taken_at: i64,
+    pub(super) confirmed_at: i64,
+    pub(super) host_name: String,
+    pub(super) content_hash: String,
     partial: bool,
 }
 
@@ -643,7 +652,7 @@ impl Dai<'_> {
         if let Some(set) = &held {
             self.delete_held_set(txn, &key, set)?;
         }
-        let lossy = self.replace_table(txn, id, stored.as_ref(), snapshot, rows)?;
+        let lossy = self.replace_table(txn, id, stored.as_ref(), snapshot, rows, now)?;
         Ok(Attempt::Replaced { lossy })
     }
 
@@ -672,9 +681,9 @@ impl Dai<'_> {
         joined.context("a host snapshot has no part")
     }
 
-    /// Replaces, within `txn`, the table `id` whose stored head is `head` by
-    /// the snapshot whose shared fields `snapshot` has and whose rows are
-    /// `rows`, and returns whether rows or text were lost to the limits.
+    /// Replaces, within `txn` at `now`, the table `id` whose stored head is
+    /// `head` by the snapshot whose shared fields `snapshot` has and whose rows
+    /// are `rows`, and returns whether rows or text were lost to the limits.
     fn replace_table(
         &self,
         txn: &Txn<'_>,
@@ -682,6 +691,7 @@ impl Dai<'_> {
         head: Option<&HeadRow>,
         snapshot: &DaiHostSnapshot,
         mut rows: DaiHostRows,
+        now: i64,
     ) -> Result<bool> {
         let customer = snapshot.customer_id;
         let rows_key = state_key(customer, Section::Rows, id);
@@ -718,7 +728,88 @@ impl Dai<'_> {
             &head,
         )?;
         Self::put_row(txn, &self.host_state, &rows_key, &rows)?;
+        self.take_interfaces(txn, customer, id.endpoint, &rows, confirmed_at, Some(now))?;
         Ok(lossy)
+    }
+
+    /// Records within `txn` the MACs of `rows`, if they are an interface table
+    /// of `endpoint` confirmed at `confirmed_at`, and, if it was received at
+    /// `received` and is the first usable one, that time.
+    ///
+    /// Nothing is recorded of a table from before the end of the time the
+    /// endpoint's key counted as duplicated: it may be of another machine.
+    fn take_interfaces(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        endpoint: Uuid,
+        rows: &DaiHostRows,
+        confirmed_at: i64,
+        received: Option<i64>,
+    ) -> Result<()> {
+        let DaiHostRows::Interface(rows) = rows else {
+            return Ok(());
+        };
+        let row = self.endpoint_in(txn, customer, endpoint)?;
+        if !row.is_table_its_own(confirmed_at) {
+            return Ok(());
+        }
+        self.record_host_macs(txn, customer, endpoint, &table_macs(rows), confirmed_at)?;
+        if let Some(received) = received
+            && row.is_usable(confirmed_at, received)
+        {
+            self.receive_interfaces(txn, customer, endpoint, received)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the head of the table `id` of the customer, read for update
+    /// within `txn`, or `None` if none was received.
+    pub(super) fn host_table_head_in(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        id: DaiHostTableId,
+    ) -> Result<Option<HeadRow>> {
+        Self::get_row(
+            txn,
+            &self.host_state,
+            &state_key(customer, Section::Head, id),
+        )
+    }
+
+    /// Returns the rows of the table `id` of the customer, whose head the
+    /// caller has read for update within `txn`: both are written together.
+    pub(super) fn host_table_rows_in(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        id: DaiHostTableId,
+    ) -> Result<DaiHostRows> {
+        Self::value_in(
+            txn,
+            &self.host_state,
+            &state_key(customer, Section::Rows, id),
+        )?
+        .context("a host state table has no rows entry")
+    }
+
+    /// Returns whether an interface table of the customer's `endpoint` was ever
+    /// received.
+    pub(super) fn has_interface_table(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+        endpoint: Uuid,
+    ) -> Result<bool> {
+        let id = DaiHostTableId {
+            endpoint,
+            table: DaiHostTable::Interface,
+        };
+        Ok(reader
+            .value(&self.host_state, &state_key(customer, Section::Head, id))
+            .context("cannot read DAI host state")?
+            .is_some())
     }
 
     /// Deletes, within `txn`, the set `set` stored under `key` and its parts.
@@ -768,6 +859,17 @@ impl Dai<'_> {
                         if digest.taken_at.saturating_sub(head.confirmed_at) > CONFIRMATION_STEP {
                             head.confirmed_at = digest.taken_at;
                             Self::put_row(txn, &self.host_state, &key, &head)?;
+                            if id.table == DaiHostTable::Interface {
+                                let rows = self.host_table_rows_in(txn, customer, id)?;
+                                self.take_interfaces(
+                                    txn,
+                                    customer,
+                                    id.endpoint,
+                                    &rows,
+                                    head.confirmed_at,
+                                    None,
+                                )?;
+                            }
                             written = true;
                         }
                     }

@@ -1657,6 +1657,7 @@ fn the_endpoints_of_a_device_are_read_with_what_is_known_of_them() {
     let expected = [
         DaiDeviceEndpoint {
             endpoint: id(1),
+            host_name: Some("host".to_string()),
             first_report: Some(m(1)),
             last_report: Some(m(3)),
             vdi: DaiVdiState::No,
@@ -1666,6 +1667,7 @@ fn the_endpoints_of_a_device_are_read_with_what_is_known_of_them() {
         },
         DaiDeviceEndpoint {
             endpoint: id(2),
+            host_name: Some("host".to_string()),
             first_report: Some(m(4)),
             last_report: Some(m(4)),
             vdi: DaiVdiState::No,
@@ -1953,4 +1955,5 @@ fn a_backup_keeps_the_endpoint_tables() {
     assert_eq!(after, before);
 }
 
+mod link_tests;
 mod replay_tests;

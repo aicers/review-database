@@ -46,7 +46,7 @@ use super::{
     sensor_key,
 };
 use crate::{
-    Map,
+    EXCLUSIVE, Map,
     classification::{
         DaiDeviceClassification, DaiDeviceRole, DaiInferredField, DaiOperatorClassification,
         PackVersion,
@@ -175,9 +175,11 @@ impl Identifier {
     }
 }
 
-/// The source of a name of a device, lowest first: the representative name
-/// is the most recently seen value of the highest source.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+/// The source of a name of a device.
+///
+/// It is stored by position: a source is added at the end only. The order in
+/// which they count is that of [`rank`](Self::rank).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub(crate) enum NameSource {
     /// A DNS query name.
     DnsQuery,
@@ -195,9 +197,27 @@ pub(crate) enum NameSource {
     Dhcp,
     /// A name an operator set; it never expires.
     Operator,
+    /// The host name an endpoint sent with its host state tables.
+    Host,
 }
 
 impl NameSource {
+    /// Returns the rank of the source: the representative name of a device is
+    /// the most recently seen value of the source of the highest rank.
+    fn rank(self) -> u8 {
+        match self {
+            Self::DnsQuery => 0,
+            Self::DnsCanonical => 1,
+            Self::DnsPtr => 2,
+            Self::Nbns => 3,
+            Self::Llmnr => 4,
+            Self::Mdns => 5,
+            Self::Dhcp => 6,
+            Self::Host => 7,
+            Self::Operator => 8,
+        }
+    }
+
     fn json_name(self) -> &'static str {
         match self {
             Self::DnsQuery => "dns_query",
@@ -208,6 +228,7 @@ impl NameSource {
             Self::Mdns => "mdns",
             Self::Dhcp => "dhcp",
             Self::Operator => "operator",
+            Self::Host => "host",
         }
     }
 }
@@ -334,11 +355,12 @@ pub(crate) struct DeviceRow {
 
 impl DeviceRow {
     /// Returns the representative name: the most recently seen value of the
-    /// highest source, operator > DHCP > DNS, or `None` if it has no name.
+    /// highest source, operator > host > DHCP > mDNS > LLMNR > NBNS > DNS, or
+    /// `None` if it has no name.
     pub(crate) fn representative_name(&self) -> Option<&str> {
         self.names
             .iter()
-            .max_by_key(|name| (name.source, name.last_seen))
+            .max_by_key(|name| (name.source.rank(), name.last_seen))
             .map(|name| name.value.as_str())
     }
 
@@ -769,8 +791,8 @@ pub(crate) enum ChangeSource {
         /// The version applied.
         to: PackVersion,
     },
-    /// A rule that separates what is not one device: the detachment of an
-    /// endpoint.
+    /// A rule that separates what is not one device, the detachment of an
+    /// endpoint, or joins what is one, the merge of a queued pair.
     // Last: the rows are stored by position.
     Automatic,
 }
@@ -800,6 +822,31 @@ pub(crate) struct ChangeEntry {
     /// for retention.
     pub(crate) time: i64,
     pub(crate) source: ChangeSource,
+    /// Why a queued pair was merged; `None` for any other change.
+    ///
+    /// It is the last field: see [`decode`](Self::decode).
+    pub(crate) reason: Option<ChangeReason>,
+}
+
+impl ChangeEntry {
+    /// Decodes a stored value, also one written before entries had a reason.
+    ///
+    /// Every read of an entry goes through this. The older form ends where the
+    /// newer one has its last field, and an absent reason is one zero byte.
+    pub(crate) fn decode(value: &[u8]) -> Result<Self> {
+        super::super::deserialize(value)
+            .or_else(|error| super::super::deserialize(&[value, &[0]].concat()).map_err(|_| error))
+    }
+}
+
+/// What led to a merge without an operator.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct ChangeReason {
+    /// The endpoint on one of the two devices.
+    pub(crate) endpoint: Uuid,
+    /// The MAC of the other device that the endpoint reported, as lowercase
+    /// colon-separated hex.
+    pub(crate) mac: String,
 }
 
 /// The stored value of a `dai fixed ips` row, keyed by (customer, site, IP)
@@ -1723,9 +1770,19 @@ impl DeviceEdit {
 #[derive(Default)]
 pub(crate) struct DeviceEdits {
     edits: BTreeMap<Uuid, DeviceEdit>,
+    /// The reason every change entry gets.
+    reason: Option<ChangeReason>,
 }
 
 impl DeviceEdits {
+    /// Returns no edits yet, whose change entries will have `reason`.
+    pub(crate) fn with_reason(reason: Option<ChangeReason>) -> Self {
+        Self {
+            edits: BTreeMap::new(),
+            reason,
+        }
+    }
+
     /// Updates only the shared-IP owner role, leaving pending pack changes for
     /// the next full computation. The classification lock serializes this with
     /// recomputations and the equal result is written back to detect races.
@@ -1947,9 +2004,12 @@ impl DeviceEdits {
                     fields: edit.fields,
                     time,
                     source,
+                    reason: self.reason.clone(),
                 };
                 let key = change_key(customer, device, edit.row.version);
-                Dai::get_row::<ChangeEntry>(txn, &dai.changes, &key)?;
+                // The key is read for update; no entry has it.
+                txn.get_for_update_cf(dai.changes.cf, &key, EXCLUSIVE)
+                    .context("cannot read DAI tables")?;
                 Dai::put_row(txn, &dai.changes, &key, &entry)?;
             }
             let key = device_key(customer, device);
@@ -2163,6 +2223,7 @@ mod tests {
             NameSource::Llmnr,
             NameSource::Mdns,
             NameSource::Dhcp,
+            NameSource::Host,
             NameSource::Operator,
         ]
         .into_iter()

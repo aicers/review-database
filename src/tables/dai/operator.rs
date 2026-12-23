@@ -42,9 +42,9 @@ use super::{
     },
     customer_key,
     device::{
-        Activity, AliasReason, AliasRow, ChangeKind, ChangeSource, DeviceEdits, DeviceRow,
-        FixedIpRow, Identifier, IdentifierKind, IdentifierRow, Origin, SeenTimes, ServiceRow,
-        Verdict, address_key, alias_key, decode_device_binding_key, decode_service_key,
+        Activity, AliasReason, AliasRow, ChangeKind, ChangeReason, ChangeSource, DeviceEdits,
+        DeviceRow, FixedIpRow, Identifier, IdentifierKind, IdentifierRow, Origin, SeenTimes,
+        ServiceRow, Verdict, address_key, alias_key, decode_device_binding_key, decode_service_key,
         decode_software_key, device_prefix, service_key, software_key, valid_mac,
     },
 };
@@ -517,6 +517,15 @@ struct CheckedRow<'r> {
     machine_account: Option<String>,
 }
 
+/// Why two devices are merged.
+pub(super) enum MergeCause {
+    /// An operator said so. The endpoints of several devices then count as
+    /// placed by the operator.
+    Operator,
+    /// They met the conditions of `auto_merge`.
+    Automatic(ChangeReason),
+}
+
 /// Returns the change a value of an import row makes: an absent one none.
 fn given<T: Clone>(value: Option<&T>) -> DaiValueChange<T> {
     value.map_or(DaiValueChange::Keep, |value| {
@@ -874,13 +883,22 @@ impl Dai<'_> {
             taken.last_confirmed = now;
             self.put_identifier(txn, customer, &id, &taken)?;
         }
-        let removed: Vec<Identifier> = edit
+        let missing: Vec<Identifier> = edit
             .row
             .identifiers
             .iter()
             .filter(|id| id.kind == IdentifierKind::Mac && !row.macs.contains(&id.value))
             .cloned()
             .collect();
+        // The next table of an endpoint of the device would bring one back that
+        // it still reports.
+        let endpoints = edit.row.endpoints()?;
+        let mut removed = Vec::with_capacity(missing.len());
+        for id in missing {
+            if !self.is_lately_reported(txn, customer, &id.value, &endpoints, now)? {
+                removed.push(id);
+            }
+        }
         for id in removed {
             edit.remove_identifier(&id);
             if let Some(mut stored) = self.identifier_in(txn, customer, &id)?
@@ -937,22 +955,30 @@ impl Dai<'_> {
         let choices = checked_context(choices).map_err(DaiDeviceError::from)?;
         self.write_operation(|txn| {
             let now = clock.now()?;
-            self.merge_attempt(txn, customer, survivor, others, &choices, now)
+            let cause = MergeCause::Operator;
+            self.merge_attempt(txn, customer, survivor, others, &choices, cause, now)
         })
     }
 
     /// Runs one attempt of [`merge_devices`](Self::merge_devices), with the
-    /// checked `choices`, within `txn` at `now`.
+    /// checked `choices`, within `txn` at `now`, or merges the devices of a
+    /// queued pair, as `cause` says.
     #[allow(clippy::too_many_lines)] // Every table a merge moves, in turn.
-    fn merge_attempt(
+    #[allow(clippy::too_many_arguments)] // Those of the operation, with its cause and time.
+    pub(super) fn merge_attempt(
         &self,
         txn: &Txn<'_>,
         customer: u32,
         survivor: Uuid,
         others: &[Uuid],
         choices: &DaiDeviceContextEdit,
+        cause: MergeCause,
         now: i64,
     ) -> Result<Uuid> {
+        let (source, reason) = match cause {
+            MergeCause::Operator => (ChangeSource::Operator, None),
+            MergeCause::Automatic(reason) => (ChangeSource::Automatic, Some(reason)),
+        };
         let survivor = self
             .resolve_device(txn, customer, survivor)?
             .ok_or(DaiDeviceError::UnknownDevice { device: survivor })?;
@@ -973,7 +999,7 @@ impl Dai<'_> {
         };
         let absorbed_set: BTreeSet<Uuid> = absorbed.iter().copied().collect();
 
-        let mut edits = DeviceEdits::default();
+        let mut edits = DeviceEdits::with_reason(reason);
         let mut rows = Vec::with_capacity(absorbed.len());
         for &device in &absorbed {
             rows.push(edits.existing(self, txn, customer, device)?.row.clone());
@@ -1054,7 +1080,9 @@ impl Dai<'_> {
 
         // The operator decided that the endpoints of several devices are of
         // one.
-        if endpoints.iter().filter(|held| !held.is_empty()).count() > 1 {
+        if source == ChangeSource::Operator
+            && endpoints.iter().filter(|held| !held.is_empty()).count() > 1
+        {
             for endpoint in endpoints.into_iter().flatten() {
                 self.place_by_operator(txn, customer, endpoint)?;
             }
@@ -1242,17 +1270,11 @@ impl Dai<'_> {
         }
         self.merge_conflicts(txn, customer, &absorbed_set, survivor)?;
         self.merge_duplicate_candidates(txn, customer, &absorbed_set, survivor)?;
+        self.merge_pairs(txn, customer, &absorbed_set, survivor)?;
 
         self.merge_check_matches(txn, customer, survivor, &absorbed)?;
 
-        edits.flush(
-            self,
-            txn,
-            customer,
-            ChangeSource::Operator,
-            now,
-            &Classifier::new(now),
-        )?;
+        edits.flush(self, txn, customer, source, now, &Classifier::new(now))?;
         Ok(survivor)
     }
 
@@ -1413,6 +1435,7 @@ impl Dai<'_> {
             }
         }
         self.split_account_devices(txn, customer, original, new)?;
+        self.block_pair(txn, customer, original, new)?;
 
         let (first_seen, last_seen) = seen.unwrap_or((now, now));
         let edit = edits.insert(
@@ -1605,7 +1628,7 @@ impl Dai<'_> {
 }
 
 /// Normalizes an operator machine account without including its text in errors.
-fn normalize_machine_account(value: &str) -> Result<String, ()> {
+pub(super) fn normalize_machine_account(value: &str) -> Result<String, ()> {
     let value = value.trim().to_ascii_uppercase();
     let Some((name, realm)) = value.split_once('@') else {
         return Err(());
