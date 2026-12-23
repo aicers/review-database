@@ -5,6 +5,41 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.99.0](https://github.com/aicers/review-database/compare/0.98.0...0.99.0) - 2026-12-23
+
+### Upgrading
+
+- The online restore refuses backups made before the tables added in this
+  release existed: `dai endpoint reports`, `dai endpoint addresses`,
+  `dai endpoints`, `dai endpoint hardware`, `dai host state`,
+  `dai host snapshots`, `dai host snapshot parts`, `dai network sites` and
+  `dai unknown site addresses`. No migration is needed, and
+  `DATABASE_FORMAT_VERSION` stays as it is.
+- Both endpoint enrollment approval functions take a new `vdi: bool`.
+- Create the customer's deletion job before calling `delete_dai_customer`.
+  An approval stores the VDI state even while DAI is off.
+- Replacing the network-to-site table of a customer without a stored DAI site
+  with an empty one is refused with `NoStoredSite`. Configure DAI first.
+- Processing stored endpoint reports again after a restart can still link an
+  endpoint that found no match the first time, and can rewrite a conflict's
+  times. Do not call the two endpoint report functions until a later release
+  fixes this. Rows this release writes stay readable by that release.
+
+### Added
+
+- [**breaking**] tie endpoints to DAI devices by endpoint id and hardware, and take the VDI state when approving an endpoint ([#1384](https://github.com/aicers/review-database/pull/1384))
+- [**breaking**] let operators map networks to sites and use the map for endpoint ids in dai_resolve ([#1382](https://github.com/aicers/review-database/pull/1382))
+- [**breaking**] return criticality and matched checks in DAI resolve answers, device names in search and earlier owners of identifiers, and look up current device and account names by id ([#1383](https://github.com/aicers/review-database/pull/1383))
+- store the latest state tables each endpoint reports to DAI and count the endpoints with recent ones ([#1381](https://github.com/aicers/review-database/pull/1381))
+
+### Fixed
+
+- include subnets with only shared or account-only addresses in DAI subnet coverage ([#1389](https://github.com/aicers/review-database/pull/1389))
+
+### Other
+
+- *(deps)* move attrievent to 0.23.0 so only one review-protocol is built ([#1387](https://github.com/aicers/review-database/pull/1387))
+
 ## [0.98.0](https://github.com/aicers/review-database/compare/0.97.0...0.98.0) - 2026-12-23
 
 ### Upgrading
