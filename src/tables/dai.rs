@@ -203,9 +203,10 @@
 //! - `dai endpoint addresses`: the last time of each period in which an
 //!   endpoint reported an address, keyed by (customer, endpoint, IP, first
 //!   seen);
-//! - `dai endpoints`: the first report time, the hardware last taken over, the
-//!   VDI state, the audit policy, the OS family, the duplicated key mark and
-//!   the operator mark of each endpoint, keyed by (customer, endpoint);
+//! - `dai endpoints`: the first report time, the time of the report processed
+//!   last, the hardware last taken over, the VDI state, the audit policy, the
+//!   OS family, the duplicated key mark and the operator mark of each endpoint,
+//!   keyed by (customer, endpoint);
 //! - `dai endpoint hardware`: the endpoints that have each hardware identifier
 //!   now, keyed by (customer, identifier kind and value, endpoint).
 //!

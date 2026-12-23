@@ -14,7 +14,8 @@
 //!   last time of each period in which the endpoint reported the address. The
 //!   periods are those of the endpoint IP history, which is keyed by address;
 //! - `dai endpoints`, by (customer, endpoint): what the processing took over
-//!   of the reports, the VDI state, and the marks ([`EndpointRow`]);
+//!   of the reports, which report it processed last, the VDI state, and the
+//!   marks ([`EndpointRow`]);
 //! - `dai endpoint hardware`, by (customer, identifier kind, value, endpoint):
 //!   an empty row for each hardware identifier an endpoint has now, which finds
 //!   the endpoints of the same hardware without reading any other.
@@ -22,6 +23,16 @@
 //! [`Dai::store_endpoint_report`] writes the first two and nothing else: it
 //! runs for each report of each endpoint. [`Dai::process_endpoints`] does the
 //! rest from the stored reports, and is the only writer of the fourth.
+//!
+//! # Processing a report again
+//!
+//! A report is processed once. [`EndpointRow::processed`] holds the time of the
+//! last one, which tells it from any other of its endpoint, and an endpoint
+//! whose stored report is that one is left alone, whatever happened since to
+//! other endpoints, devices and conflicts. Its time still goes to the report
+//! times in memory, which a restart empties. Only a changed VDI state of the
+//! endpoint itself has its report processed once more
+//! ([`Dai::set_endpoint_vdi`]).
 //!
 //! # Hardware
 //!
@@ -44,9 +55,10 @@
 //! The processing reads each endpoint row, identifier row, conflict and device
 //! it decides from for update, so that one racing a merge, a split or a
 //! re-approval does too. It does not track the reports: one that arrives
-//! meanwhile is processed next time. Nor does it track the scan of the
-//! hardware table: only another processing of the customer adds rows to that,
-//! and two at the same time only find later what they missed of each other.
+//! meanwhile is processed next time, as the row then holds the time of the one
+//! before. Nor does it track the scan of the hardware table: only another
+//! processing of the customer adds rows to that, and two at the same time only
+//! find later what they missed of each other.
 //!
 //! The retention that takes a VDI off its device reads the settings the same way
 //! in the transaction that does so, so a longer history period saved meanwhile
@@ -56,8 +68,9 @@
 //!
 //! The report times that tell clones apart are in memory only. A clone without
 //! a device leaves no conflict and no device behind, so its row keeps what was
-//! found ([`AliveMark`]). Otherwise the same stored reports, processed again
-//! after a restart, would no longer show the turns and would link it.
+//! found ([`AliveMark`]). Otherwise its next report after a restart, or the same
+//! one after its VDI state changed there and back between two calls, would no
+//! longer show the turns and would link it.
 //!
 //! No error message or log line here holds a hardware identifier.
 
@@ -185,6 +198,9 @@ pub struct DaiEndpointReport {
     /// The endpoint.
     pub endpoint: Uuid,
     /// When the report was received, in nanoseconds since the UNIX epoch.
+    ///
+    /// This tells the report from the others of the endpoint: one with the time
+    /// of the report processed last counts as that one, and is not processed.
     pub received_at: i64,
     /// The hardware the endpoint runs on.
     pub hardware: DaiEndpointHardware,
@@ -244,7 +260,8 @@ pub struct DaiDeviceEndpoint {
 ///
 /// The caller starts with an empty one, keeps it, and passes the same one to
 /// every call, for all customers. It need not be stored: losing it only delays
-/// what it finds until the reports have come in that order again.
+/// what it finds until the reports have come in that order again. Reports
+/// processed before are added to it without being processed again.
 #[derive(Clone, Debug, Default)]
 pub struct DaiEndpointReportTimes(HashMap<u32, HashMap<Uuid, BTreeSet<i64>>>);
 
@@ -437,9 +454,58 @@ pub(crate) struct EndpointRow {
     /// The last time the endpoint was found alive at the same time as another
     /// while it had no device, on the hardware it has now.
     pub(super) alive_mark: Option<AliveMark>,
+    /// When the report processed last was received; `None` if none was, or if
+    /// the VDI state changed since. The stored report is not processed again
+    /// while it is that one.
+    ///
+    /// It is the last field: see [`decode`](Self::decode).
+    pub(super) processed: Option<i64>,
+}
+
+/// The stored value of a `dai endpoints` row as release 0.99.0 wrote it, at
+/// every approval of an endpoint: an [`EndpointRow`] without its last field.
+#[derive(Deserialize)]
+struct EndpointRowV0_99 {
+    first_report: Option<i64>,
+    hardware: Hardware,
+    vdi: DaiVdiState,
+    audit_policy: Option<DaiAuditPolicyState>,
+    os_family: Option<DaiHostOsFamily>,
+    key_duplicated_until: Option<i64>,
+    placed_by_operator: bool,
+    alive_mark: Option<AliveMark>,
+}
+
+impl From<EndpointRowV0_99> for EndpointRow {
+    fn from(row: EndpointRowV0_99) -> Self {
+        Self {
+            first_report: row.first_report,
+            hardware: row.hardware,
+            vdi: row.vdi,
+            audit_policy: row.audit_policy,
+            os_family: row.os_family,
+            key_duplicated_until: row.key_duplicated_until,
+            placed_by_operator: row.placed_by_operator,
+            alive_mark: row.alive_mark,
+            processed: None,
+        }
+    }
 }
 
 impl EndpointRow {
+    /// Decodes a stored value, also one in the form of release 0.99.0.
+    ///
+    /// Every read of a row goes through this. The two forms cannot be taken for
+    /// each other: the older one ends where the newer one has its last field,
+    /// and neither may end early or late.
+    fn decode(value: &[u8]) -> Result<Self> {
+        super::super::deserialize(value).or_else(|error| {
+            super::super::deserialize::<EndpointRowV0_99>(value)
+                .map(Self::from)
+                .map_err(|_| error)
+        })
+    }
+
     /// Returns the hardware the endpoint has now, or `None` if it is not known
     /// to be no VDI, whatever was taken over before that changed.
     fn current_hardware(&self) -> Option<&Hardware> {
@@ -464,7 +530,8 @@ impl EndpointRow {
     /// the earlier of the two times.
     ///
     /// The time of the report decides, so that a report left out while the mark
-    /// lasted is not used when it is processed again after it.
+    /// lasted is not used when a changed VDI state has it processed again after
+    /// it.
     fn may_be_of_another(&self, received_at: i64, now: i64) -> bool {
         self.key_duplicated_until
             .is_some_and(|until| received_at.min(now) < until)
@@ -624,10 +691,29 @@ impl Dai<'_> {
     /// Returns the endpoint row of `endpoint`, read for update within `txn`,
     /// or that of an endpoint nothing is known of if there is none.
     fn endpoint_in(&self, txn: &Txn<'_>, customer: u32, endpoint: Uuid) -> Result<EndpointRow> {
-        Ok(
-            Self::get_row(txn, &self.endpoints, &endpoint_key(customer, endpoint))?
-                .unwrap_or_default(),
-        )
+        let key = endpoint_key(customer, endpoint);
+        let value = txn
+            .get_for_update_cf(self.endpoints.cf, key, super::EXCLUSIVE)
+            .context("cannot read DAI tables")?;
+        Ok(value
+            .map(|value| EndpointRow::decode(&value))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    /// Returns the endpoint row of `endpoint` as `reader` sees it, not read for
+    /// update, or `None` if there is none.
+    fn endpoint_seen_by(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        customer: u32,
+        endpoint: Uuid,
+    ) -> Result<Option<EndpointRow>> {
+        reader
+            .value(&self.endpoints, &endpoint_key(customer, endpoint))
+            .context("cannot read DAI tables")?
+            .map(|value| EndpointRow::decode(&value))
+            .transpose()
     }
 
     /// Changes, within `txn`, the endpoint row of `endpoint` as `change` says,
@@ -652,6 +738,9 @@ impl Dai<'_> {
 
     /// Stores within `txn` whether `endpoint` is a VDI, whatever the
     /// customer's settings.
+    ///
+    /// If that changes the state, the stored report counts as not processed:
+    /// it gives the endpoint other hardware now.
     pub(crate) fn set_endpoint_vdi(
         &self,
         txn: &Txn<'_>,
@@ -659,12 +748,16 @@ impl Dai<'_> {
         endpoint: Uuid,
         vdi: bool,
     ) -> Result<()> {
+        let vdi = if vdi {
+            DaiVdiState::Yes
+        } else {
+            DaiVdiState::No
+        };
         self.change_endpoint(txn, customer, endpoint, |row| {
-            row.vdi = if vdi {
-                DaiVdiState::Yes
-            } else {
-                DaiVdiState::No
-            };
+            if row.vdi != vdi {
+                row.vdi = vdi;
+                row.processed = None;
+            }
         })
         .map(|_| ())
     }
@@ -676,7 +769,7 @@ impl Dai<'_> {
         customer: u32,
         endpoint: Uuid,
     ) -> Result<Option<EndpointRow>> {
-        self.read(|txn| Self::get_row(txn, &self.endpoints, &endpoint_key(customer, endpoint)))
+        self.endpoint_seen_by(&self.db.snapshot(), customer, endpoint)
     }
 
     /// Records within `txn` that an operator placed `endpoint` on its device.
@@ -728,9 +821,10 @@ impl Dai<'_> {
     /// [`Store::process_dai_endpoints`](crate::Store::process_dai_endpoints)
     /// describes, adding the times of their reports to `times`.
     ///
-    /// The steps run one after the other over all the endpoints, so that an
-    /// endpoint is linked and separated by what the others report now, in
-    /// whatever order they are given.
+    /// Only the reports not processed yet go through the steps, and without any
+    /// nothing is committed. The steps run one after the other over all of
+    /// them, so that an endpoint is linked and separated by what the others
+    /// report now, in whatever order they are given.
     pub(crate) fn process_endpoints(
         &self,
         customer: u32,
@@ -744,20 +838,23 @@ impl Dai<'_> {
                 endpoints.len()
             );
         }
-        self.write(|txn| {
+        self.write_if(|txn| {
             if !self
                 .host_settings(txn, customer)?
                 .device_account_identification
             {
                 times.forget_customer(customer);
-                return Ok(());
+                return Ok(((), false));
             }
             let mut reports = BTreeMap::new();
             for &endpoint in endpoints {
                 let key = endpoint_key(customer, endpoint);
                 if let Some(row) = Self::value_in::<ReportRow>(txn, &self.endpoint_reports, &key)? {
                     times.add(customer, endpoint, row.received_at);
-                    reports.insert(endpoint, row);
+                    let processed = self.endpoint_in(txn, customer, endpoint)?.processed;
+                    if processed != Some(row.received_at) {
+                        reports.insert(endpoint, row);
+                    }
                 }
             }
             times.forget_old(customer, now);
@@ -776,7 +873,7 @@ impl Dai<'_> {
             }
             #[cfg(test)]
             super::run_before_commit_hook(self.db);
-            Ok(())
+            Ok(((), !reports.is_empty()))
         })
     }
 
@@ -799,8 +896,9 @@ impl Dai<'_> {
             .then_some(device))
     }
 
-    /// Takes `report` of `endpoint` over into its endpoint row, within `txn`
-    /// at `now`, and changes its device if its hardware changed.
+    /// Takes `report` of `endpoint` over into its endpoint row, which holds it
+    /// as processed from then on, within `txn` at `now`, and changes its device
+    /// if its hardware changed.
     ///
     /// If the endpoint's key counted as duplicated when the report was received,
     /// that may be of another machine, and the hardware stays as it is.
@@ -814,6 +912,7 @@ impl Dai<'_> {
     ) -> Result<()> {
         let mut changed = None;
         self.change_endpoint(txn, customer, endpoint, |row| {
+            row.processed = Some(report.received_at);
             row.first_report.get_or_insert(report.first_received_at);
             row.audit_policy = Some(report.audit_policy);
             row.os_family = Some(report.os_family);
@@ -1279,7 +1378,8 @@ impl Dai<'_> {
     /// less than a day later, and makes a device that is not seen active.
     ///
     /// A device last seen longer ago than one becomes "not seen" by stays so
-    /// if the report does not move that time: the report was processed before.
+    /// if the report does not move that time: the report, processed again for a
+    /// changed VDI state, is as old.
     fn see_device(
         &self,
         txn: &Txn<'_>,
@@ -1415,8 +1515,9 @@ impl Dai<'_> {
             .into_iter()
             .map(|endpoint| {
                 let key = endpoint_key(customer, endpoint);
-                let row: EndpointRow =
-                    Self::value_in(&snapshot, &self.endpoints, &key)?.unwrap_or_default();
+                let row = self
+                    .endpoint_seen_by(&snapshot, customer, endpoint)?
+                    .unwrap_or_default();
                 let report: Option<ReportRow> =
                     Self::value_in(&snapshot, &self.endpoint_reports, &key)?;
                 Ok(DaiDeviceEndpoint {
@@ -1481,7 +1582,7 @@ impl Dai<'_> {
         let mut expired = Vec::new();
         for entry in self.db.iterator_cf(self.endpoints.cf, IteratorMode::Start) {
             let (key, value) = entry.context("cannot read DAI tables")?;
-            let row: EndpointRow = super::super::deserialize(&value)?;
+            let row = EndpointRow::decode(&value)?;
             if row.vdi != DaiVdiState::Yes {
                 continue;
             }
