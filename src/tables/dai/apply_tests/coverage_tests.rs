@@ -131,6 +131,7 @@ impl Fixture {
             evidence_aging_secs: stored.evidence_aging_secs,
             kerberos_preauth_realms: stored.kerberos_preauth_realms,
             coverage_alert_percent: None,
+            history_retention_days: None,
         };
         change(&mut update);
         self.dai()
@@ -900,6 +901,7 @@ fn a_settings_save_and_an_evaluation_do_not_cross() {
             evidence_aging_secs: stored.evidence_aging_secs,
             kerberos_preauth_realms: stored.kerberos_preauth_realms,
             coverage_alert_percent: Some(40),
+            history_retention_days: None,
         };
         dai.set_settings(CUSTOMER, stored.revision, &update, &h(3))
             .unwrap();
@@ -967,6 +969,7 @@ fn alert_other(f: &Fixture) {
         evidence_aging_secs: 86_400,
         kerberos_preauth_realms: Vec::new(),
         coverage_alert_percent: None,
+        history_retention_days: None,
     };
     f.dai().set_settings(OTHER, 0, &update, &NOON).unwrap();
     let site = f.store.ensure_default_site(OTHER).unwrap();

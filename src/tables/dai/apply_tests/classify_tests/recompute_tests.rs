@@ -63,6 +63,7 @@ fn switch_of(store: &Store, customer: u32, on: bool) {
         evidence_aging_secs: stored.evidence_aging_secs,
         kerberos_preauth_realms: stored.kerberos_preauth_realms,
         coverage_alert_percent: None,
+        history_retention_days: None,
     };
     store
         .set_dai_settings(customer, stored.revision, &update)

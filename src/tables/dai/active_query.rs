@@ -14,6 +14,7 @@ use super::{
     customer_key,
     device::{address_key, decode_address_key},
     observation::ActivityRow,
+    retention::HistoryStarts,
     site_key,
     view::in_effect_at,
 };
@@ -43,7 +44,6 @@ const ACTIVE_QUERY_KINDS: [DaiActiveQueryKind; 4] = [
     DaiActiveQueryKind::Mdns,
     DaiActiveQueryKind::Ssdp,
 ];
-const ACTIVE_QUERY_HISTORY_AGE: i64 = 180 * DAY;
 const ACTIVE_QUERY_INTERVAL: i64 = 2 * DAY;
 const ACTIVE_QUERY_RESOLUTION_DELAY: i64 = 15 * 60 * 1_000_000_000;
 
@@ -804,13 +804,19 @@ impl Dai<'_> {
         })
     }
 
-    pub(super) fn apply_active_query_retention(&self, now: i64) -> Result<()> {
-        let oldest = now.saturating_sub(ACTIVE_QUERY_HISTORY_AGE);
-        self.delete_where(&self.active_answers, |_, v| {
-            Ok(super::super::deserialize::<ActiveQueryAnswer>(v)?.last_seen < oldest)
+    /// Deletes the answers last seen and the IP states last queried before
+    /// their customer's history in `starts`, and the daily counts dated more
+    /// than 30 days before the date of `now`.
+    pub(super) fn apply_active_query_retention(
+        &self,
+        now: i64,
+        starts: &HistoryStarts,
+    ) -> Result<()> {
+        self.delete_expired(&self.active_answers, starts, |v| {
+            Ok(super::super::deserialize::<ActiveQueryAnswer>(v)?.last_seen)
         })?;
-        self.delete_where(&self.active_query_ips, |_, v| {
-            Ok(super::super::deserialize::<ActiveQueryIp>(v)?.last_query < oldest)
+        self.delete_expired(&self.active_query_ips, starts, |v| {
+            Ok(super::super::deserialize::<ActiveQueryIp>(v)?.last_query)
         })?;
         let oldest_date = i64::from(date_of(now)?) - ACTIVE_QUERY_DAILY_AGE_DAYS;
         self.delete_where(&self.active_query_daily, |key, _| {

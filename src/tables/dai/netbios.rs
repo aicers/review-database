@@ -52,9 +52,9 @@ use super::{
         account_key, decode_account_evidence_key, decode_account_key, decode_logon_key, logon_key,
         name_key,
     },
-    cursor::DAY,
     customer_key,
     device::{EvidenceRow, decode_evidence_key},
+    retention::HistoryStarts,
 };
 
 /// One minute, in nanoseconds.
@@ -76,9 +76,6 @@ const MAX_REALM_USERS: usize = 64;
 /// The most logons a pending row holds: the users of one kind one address
 /// logged on with in one slot, each with its binding.
 const MAX_PENDING_LOGONS: usize = 64;
-/// The age, after its last seen time, at which a learned realm is deleted:
-/// 180 days.
-const LEARNED_AGE: i64 = 180 * DAY;
 /// The number of bytes of a stored user-name hash.
 const USER_HASH_LEN: usize = 16;
 /// The characters a domain or realm of the `NetBIOS` realm table may not hold.
@@ -765,24 +762,26 @@ impl Dai<'_> {
     // ---- Retention ----
 
     /// Deletes the pending logons whose slot started more than 1 hour 10
-    /// minutes before `now`, and the learned realms last seen more than 180
-    /// days before `now`, with each realms row left with no operator
-    /// mapping and no learned realm.
-    pub(super) fn apply_netbios_retention(&self, now: i64) -> Result<()> {
+    /// minutes before `now`, and the learned realms last seen before their
+    /// customer's history in `starts`, with each realms row left with no
+    /// operator mapping and no learned realm.
+    pub(super) fn apply_netbios_retention(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
         let oldest = now.saturating_sub(PENDING_AGE);
         self.delete_where(&self.netbios_pending, |key, _| {
             Ok(decode_pending_key(key)?.0 < oldest)
         })?;
-        let long_ago = now.saturating_sub(LEARNED_AGE);
-        let stale = |row: &RealmsRow| {
+        let stale = |row: &RealmsRow, long_ago: i64| {
             row.is_empty()
                 || row
                     .learned
                     .values()
                     .any(|learned| learned.last_seen < long_ago)
         };
-        let rows = self.scan_rows(&self.netbios_realms, &[], |_, value| {
-            Ok(stale(&super::super::deserialize(value)?))
+        let rows = self.scan_rows(&self.netbios_realms, &[], |key, value| {
+            Ok(stale(
+                &super::super::deserialize(value)?,
+                starts.of_key(key)?,
+            ))
         })?;
         for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
@@ -791,7 +790,8 @@ impl Dai<'_> {
                     else {
                         continue;
                     };
-                    if !stale(&row) {
+                    let long_ago = starts.of_key(key)?;
+                    if !stale(&row, long_ago) {
                         continue;
                     }
                     row.learned
@@ -808,14 +808,15 @@ impl Dai<'_> {
         Ok(())
     }
 
-    /// Deletes each alias changed before `long_ago` whose account was last
-    /// seen before `long_ago` or no longer exists.
+    /// Deletes each alias changed before its customer's history in `starts`
+    /// whose account was last seen before it too or no longer exists.
     ///
     /// The account is read for update, so evidence widening it after the
     /// read conflicts with the deletion.
-    pub(super) fn expire_account_aliases(&self, long_ago: i64) -> Result<()> {
-        let rows = self.scan_rows(&self.account_aliases, &[], |_, value| {
-            Ok(super::super::deserialize::<AccountAliasRow>(value)?.changed < long_ago)
+    pub(super) fn expire_account_aliases(&self, starts: &HistoryStarts) -> Result<()> {
+        let rows = self.scan_rows(&self.account_aliases, &[], |key, value| {
+            let alias: AccountAliasRow = super::super::deserialize(value)?;
+            Ok(alias.changed < starts.of_key(key)?)
         })?;
         for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
@@ -825,10 +826,11 @@ impl Dai<'_> {
                     else {
                         continue;
                     };
+                    let (customer, _) = decode_account_key(key)?;
+                    let long_ago = starts.of(customer);
                     if alias.changed >= long_ago {
                         continue;
                     }
-                    let (customer, _) = decode_account_key(key)?;
                     let current = Self::get_row::<AccountRow>(
                         txn,
                         &self.accounts,

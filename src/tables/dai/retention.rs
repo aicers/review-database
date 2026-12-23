@@ -6,14 +6,18 @@
 //! [`ROWS_PER_TRANSACTION`](super::ROWS_PER_TRANSACTION) rows, each row read
 //! for update and checked again before it is changed, so a row a concurrent
 //! write changed in between is decided from its new value.
+//!
+//! How long the history of a customer is kept is a setting of the customer.
+//! A run reads the settings of every customer once, at its start, into
+//! [`HistoryStarts`], and decides every row of the history by it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use review_protocol::types::DaiObservationKind;
 
 use super::{
-    Dai, DeletionNames, ROWS_PER_TRANSACTION, Txn,
+    CustomerSensors, Dai, DaiSettings, DeletionNames, KeyReader, ROWS_PER_TRANSACTION, Txn,
     cursor::{CursorRow, DAY, RECENT_DAYS, date_of, decode_pair_key, pair_key},
     customer_key,
     observation::{
@@ -29,28 +33,61 @@ use crate::Map;
 const RECENT_AGE: i64 = 30 * DAY;
 /// The age after which a send is deleted, finished or not: one day.
 const SEND_AGE: i64 = DAY;
-/// The age after which a summary, an address activity or a catch-up gap is
-/// deleted: 180 days.
-const LONG_AGE: i64 = 180 * DAY;
+
+/// The start of the history period of each customer in one retention run: a
+/// row of the history whose time is before its customer's has expired.
+pub(super) struct HistoryStarts {
+    /// That of the default settings, for a customer without stored ones and
+    /// for a sensor without a customer.
+    default: i64,
+    /// Those of the customers with stored settings.
+    customers: HashMap<u32, i64>,
+}
+
+impl HistoryStarts {
+    /// Returns the start of the history period of `customer`.
+    pub(super) fn of(&self, customer: u32) -> i64 {
+        self.customers
+            .get(&customer)
+            .copied()
+            .unwrap_or(self.default)
+    }
+
+    /// Returns the start of the history period of the customer that `key`,
+    /// the key of a row keyed by customer, starts with.
+    pub(super) fn of_key(&self, key: &[u8]) -> Result<i64> {
+        Ok(self.of(KeyReader::new(key).u32()?))
+    }
+
+    /// Returns the start of the history period of the customer `sensors`
+    /// gives the sensor that `key`, the key of a row keyed by sensor, starts
+    /// with, or the default one if it gives none.
+    fn of_sensor_key(&self, sensors: &CustomerSensors, key: &[u8]) -> Result<i64> {
+        let sensor = KeyReader::new(key).str()?;
+        Ok(sensors
+            .customer(&sensor)
+            .map_or(self.default, |customer| self.of(customer)))
+    }
+}
 
 impl Dai<'_> {
     /// Applies the retention rules at the time `now`, as
     /// [`Store::apply_dai_retention`](crate::Store::apply_dai_retention)
     /// describes.
     pub(crate) fn apply_retention(&self, now: i64) -> Result<()> {
+        let starts = self.history_starts(now)?;
         self.fold_observations(now)?;
         self.expire_pending(now)?;
         self.expire_sends(now)?;
         self.expire_marks(now)?;
-        let long_ago = now.saturating_sub(LONG_AGE);
-        self.delete_where(&self.summaries, |_, value| {
-            Ok(super::super::deserialize::<SeenRow>(value)?.last_seen < long_ago)
+        self.delete_expired_of_sensors(&self.summaries, &starts, |value| {
+            Ok(super::super::deserialize::<SeenRow>(value)?.last_seen)
         })?;
-        self.delete_where(&self.ip_activity, |_, value| {
-            Ok(super::super::deserialize::<ActivityRow>(value)?.last_seen < long_ago)
+        self.delete_expired(&self.ip_activity, &starts, |value| {
+            Ok(super::super::deserialize::<ActivityRow>(value)?.last_seen)
         })?;
-        self.delete_where(&self.catchup_gaps, |_, value| {
-            Ok(super::super::deserialize::<i64>(value)? < long_ago)
+        self.delete_expired_of_sensors(&self.catchup_gaps, &starts, |value| {
+            super::super::deserialize::<i64>(value)
         })?;
         let today = date_of(now)?;
         let oldest_counter = i64::from(today) - i64::from(RECENT_DAYS);
@@ -61,12 +98,72 @@ impl Dai<'_> {
             Ok(i64::from(date) < oldest_counter || (counter == tally && date < today))
         })?;
         self.expire_range_rows(now)?;
-        self.apply_active_query_retention(now)?;
+        self.apply_active_query_retention(now, &starts)?;
         self.expire_coverage(now)?;
-        self.apply_device_retention(now)?;
-        self.apply_netbios_retention(now)?;
-        self.apply_radius_retention(now)?;
-        self.apply_account_retention(now)
+        self.apply_device_retention(now, &starts)?;
+        self.apply_netbios_retention(now, &starts)?;
+        self.apply_radius_retention(now, &starts)?;
+        self.apply_account_retention(&starts)
+    }
+
+    /// Reads the start of the history period of every customer at `now`.
+    pub(super) fn history_starts(&self, now: i64) -> Result<HistoryStarts> {
+        let mut customers = HashMap::new();
+        for (key, value) in self.scan_rows(&self.settings, &[], |_, _| Ok(true))? {
+            let mut reader = KeyReader::new(&key);
+            let customer = reader.u32()?;
+            reader.finish()?;
+            let settings: DaiSettings = super::super::deserialize(&value)
+                .with_context(|| format!("cannot read the DAI settings of customer {customer}"))?;
+            customers.insert(customer, settings.history_start(now));
+        }
+        Ok(HistoryStarts {
+            default: DaiSettings::default().history_start(now),
+            customers,
+        })
+    }
+
+    /// Deletes every row of `map`, a table keyed by customer, whose time,
+    /// which `time` reads from its value, is before the start of its
+    /// customer's history period.
+    pub(super) fn delete_expired(
+        &self,
+        map: &Map<'_>,
+        starts: &HistoryStarts,
+        time: impl Fn(&[u8]) -> Result<i64>,
+    ) -> Result<()> {
+        self.delete_where(map, |key, value| Ok(time(value)? < starts.of_key(key)?))
+    }
+
+    /// Deletes every row of `map`, a table keyed by sensor, whose time, which
+    /// `time` reads from its value, is before the start of the history
+    /// period of the sensor's current customer.
+    ///
+    /// The customer is decided again in the transaction that deletes a row,
+    /// so a sensor that moved since the scan follows its new customer.
+    fn delete_expired_of_sensors(
+        &self,
+        map: &Map<'_>,
+        starts: &HistoryStarts,
+        time: impl Fn(&[u8]) -> Result<i64>,
+    ) -> Result<()> {
+        let expired = |sensors: &CustomerSensors, key: &[u8], value: &[u8]| -> Result<bool> {
+            Ok(time(value)? < starts.of_sensor_key(sensors, key)?)
+        };
+        let sensors = self.read(|txn| self.customer_sensors_in(txn))?;
+        let rows = self.scan_rows(map, &[], |key, value| expired(&sensors, key, value))?;
+        #[cfg(test)]
+        run_sensor_rows_scanned_hook(self.db);
+        for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
+            self.write(|txn| {
+                let sensors = self.customer_sensors_in(txn)?;
+                for (key, _) in chunk {
+                    Self::delete_if(txn, map, key, |key, value| expired(&sensors, key, value))?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Deletes every row of `map` that `expired` selects, each read for
@@ -80,18 +177,28 @@ impl Dai<'_> {
         for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
                 for (key, _) in chunk {
-                    let Some(value) = txn
-                        .get_for_update_cf(map.cf, key, crate::EXCLUSIVE)
-                        .map_err(anyhow::Error::from)?
-                    else {
-                        continue;
-                    };
-                    if expired(key, &value)? {
-                        Self::delete_row(txn, map, key)?;
-                    }
+                    Self::delete_if(txn, map, key, &expired)?;
                 }
                 Ok(())
             })?;
+        }
+        Ok(())
+    }
+
+    /// Deletes, within `txn`, the row of `map` stored under `key`, read for
+    /// update, if there is one and `expired` selects it.
+    fn delete_if(
+        txn: &Txn<'_>,
+        map: &Map<'_>,
+        key: &[u8],
+        expired: impl Fn(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        if let Some(value) = txn
+            .get_for_update_cf(map.cf, key, crate::EXCLUSIVE)
+            .map_err(anyhow::Error::from)?
+            && expired(key, &value)?
+        {
+            Self::delete_row(txn, map, key)?;
         }
         Ok(())
     }
@@ -377,5 +484,29 @@ impl Dai<'_> {
         self.delete_prefix(&self.range_blocks, &prefix)?;
         self.delete_prefix(&self.range_subnets, &prefix)?;
         self.delete_prefix(&self.range_ignores, &prefix)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A hook the tests run once, in the thread that set it, in the next
+    /// expiry of a table keyed by sensor in that thread, right after its scan
+    /// and before the transactions that delete rows.
+    static SENSOR_ROWS_SCANNED: std::cell::RefCell<Option<super::TestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the hook the next expiry of a table keyed by sensor in this thread
+/// runs after its scan.
+#[cfg(test)]
+pub(super) fn set_sensor_rows_scanned_hook(hook: super::TestHook) {
+    SENSOR_ROWS_SCANNED.with(|cell| *cell.borrow_mut() = Some(hook));
+}
+
+/// Runs, and clears, the sensor-rows-scanned hook set in this thread, if any.
+#[cfg(test)]
+fn run_sensor_rows_scanned_hook(db: &rocksdb::OptimisticTransactionDB) {
+    if let Some(hook) = SENSOR_ROWS_SCANNED.with(|cell| cell.borrow_mut().take()) {
+        hook(db);
     }
 }

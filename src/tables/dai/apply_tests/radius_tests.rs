@@ -1743,7 +1743,9 @@ fn dhcp_first_same_device_radius_stop_preserves_the_original_binding() {
 #[test]
 fn retention_before_ipless_discovery_never_restores_a_deleted_account() {
     use super::super::account::account_key;
-    use super::super::radius::RADIUS_AGE;
+
+    /// The default history period.
+    const RADIUS_AGE: i64 = 180 * DAY;
 
     for late_user in ["bob@example.test", "carol@example.test"] {
         let f = setup();
@@ -1809,6 +1811,66 @@ fn retention_before_ipless_discovery_never_restores_a_deleted_account() {
                 .iter()
                 .all(|row| exists(row.account))
         );
+    }
+}
+
+/// Sets the history period of [`CUSTOMER`].
+fn keep_days(f: &Fixture, days: i64) {
+    f.update_settings(|update| {
+        update.history_retention_days = Some(u32::try_from(days).unwrap());
+    });
+}
+
+#[test]
+fn a_late_record_writes_the_products_within_the_customers_period_only() {
+    for days in [90, 365] {
+        // A session that ended exactly the period ago, and one a nanosecond
+        // earlier.
+        for (early, written) in [(0, 1), (1, 0)] {
+            let f = setup();
+            keep_days(&f, days);
+            let (start, end) = (m(0), m(10) - early);
+            let now = m(10) + days * DAY;
+            for (time, status) in [(start, DaiAcctStatus::Start), (end, DaiAcctStatus::Stop)] {
+                let body = radius(time, status, Some(Y));
+                f.enqueue(A, &body, time, time);
+                f.store
+                    .apply_dai_slot(
+                        A,
+                        slot_floor(time).unwrap(),
+                        DAI_APPLY_DEFAULT_MAX_COUNT,
+                        now,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(f.count(SESSION_CF), 1);
+            for cf in [ACCOUNT_CF, DEVICE_CF] {
+                let ends: Vec<_> = products(&f, cf).iter().map(|row| row.end).collect();
+                assert_eq!(ends, vec![Some(end); written], "{cf}, {days} days");
+            }
+            // Retention at the same time agrees.
+            f.retention(now);
+            for cf in [ACCOUNT_CF, DEVICE_CF] {
+                assert_eq!(products(&f, cf).len(), written, "{cf}, {days} days");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_recomputation_writes_the_products_within_the_customers_period_only() {
+    for days in [90, 365] {
+        let f = setup();
+        keep_days(&f, days);
+        apply(&f, 0, DaiAcctStatus::Start, Some(Y));
+        apply(&f, 10, DaiAcctStatus::Stop, Some(Y));
+        for (now, written) in [(m(10) + days * DAY, 1), (m(10) + days * DAY + 1, 0)] {
+            replay_at(&f, Y, now);
+            for cf in [ACCOUNT_CF, DEVICE_CF] {
+                assert_eq!(products(&f, cf).len(), written, "{cf}, {days} days");
+            }
+        }
+        assert_eq!(f.count(SESSION_CF), 1);
     }
 }
 

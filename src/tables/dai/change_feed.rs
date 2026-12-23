@@ -62,6 +62,7 @@ use super::{
     customer_key,
     device::{DeviceRow, IdentifierKind, device_key},
     device_read::{DeviceBinding, current_ips},
+    retention::HistoryStarts,
 };
 use crate::classification::{
     DaiConfidence, DaiDeviceClassification, DaiDeviceRole, DaiDeviceType, DaiInferredField,
@@ -77,8 +78,6 @@ pub const DAI_CHANGE_FEED_MAX_LIMIT: usize = 500;
 pub const DAI_CHANGE_FEED_MAX_EXAMINED: usize = 10_000;
 /// The length of each learning period: 7 days.
 const LEARNING_PERIOD: i64 = 7 * DAY;
-/// The age after which a change is deleted, by its recorded time: 180 days.
-const FEED_AGE: i64 = 180 * DAY;
 /// The number of nanoseconds in a microsecond.
 const NANOS_PER_MICRO: i64 = 1_000;
 
@@ -636,12 +635,11 @@ impl Dai<'_> {
         Ok((rows, None))
     }
 
-    /// Deletes the changes recorded more than 180 days before `now`. The
-    /// head rows stay, so numbers never start over.
-    pub(super) fn expire_change_feed(&self, now: i64) -> Result<()> {
-        let oldest = now.saturating_sub(FEED_AGE);
-        self.delete_where(&self.change_feed, |_, value| {
-            Ok(super::super::deserialize::<FeedRow>(value)?.recorded_at < oldest)
+    /// Deletes the changes recorded before their customer's history in
+    /// `starts`. The head rows stay, so numbers never start over.
+    pub(super) fn expire_change_feed(&self, starts: &HistoryStarts) -> Result<()> {
+        self.delete_expired(&self.change_feed, starts, |value| {
+            Ok(super::super::deserialize::<FeedRow>(value)?.recorded_at)
         })
     }
 }
