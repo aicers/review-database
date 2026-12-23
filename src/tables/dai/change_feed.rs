@@ -28,10 +28,21 @@
 //! Rows are stored with `bincode`, which writes the position of a variant
 //! and no field names. Adding, removing, reordering or changing a variant or
 //! a field of [`FeedChange`] or of an enum it holds can make stored rows
-//! unreadable, so all twelve kinds are defined although only six are written
-//! yet: the four of [`push_created`] and [`push_classification`], and the two
-//! of a coverage evaluation (see `coverage`). No device name, account name or
-//! identifier value is stored.
+//! unreadable, so all twelve kinds are defined although only ten are written
+//! yet: the four of [`push_created`] and [`push_classification`], a new
+//! service, a new version of SSH server software, the first use of a device
+//! by an account, privileged or not, and the two of a coverage evaluation
+//! (see `coverage`). No device name, account name or identifier value is
+//! stored.
+//!
+//! # Learning periods
+//!
+//! Three periods of 7 days hold back a change an observation makes, never the
+//! rows it is about, so what is first seen in one is not reported afterwards:
+//! that of the customer, from its last-enabled time, for every kind; that of
+//! the device, from its creation, for services and software; and that of the
+//! account, from its first seen time, for the devices it uses. A coverage
+//! evaluation heeds only the customer's; see `coverage`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,6 +55,7 @@ use uuid::Uuid;
 use super::{
     Dai, DaiCurrentIp, DaiIdentifierKind, DaiRead, DaiSettings, DaiTimeRange, KeyReader, KeyWriter,
     Snapshot, Txn,
+    account::{AccountRow, account_key},
     cursor::DAY,
     customer_key,
     device::{DeviceRow, IdentifierKind, device_key},
@@ -61,8 +73,7 @@ pub const DAI_CHANGE_FEED_MAX_LIMIT: usize = 500;
 /// [`Store::dai_change_feed`](crate::Store::dai_change_feed) call examines,
 /// matching or not.
 pub const DAI_CHANGE_FEED_MAX_EXAMINED: usize = 10_000;
-/// How long after the customer's last-enabled time an observation writes no
-/// change: 7 days.
+/// The length of each learning period: 7 days.
 const LEARNING_PERIOD: i64 = 7 * DAY;
 /// The age after which a change is deleted, by its recorded time: 180 days.
 const FEED_AGE: i64 = 180 * DAY;
@@ -147,7 +158,17 @@ pub struct DaiFeedDevice {
     pub current_ips: Vec<DaiCurrentIp>,
 }
 
-/// What changed, with its devices as they are now.
+/// An account of a change, as it is when the feed is read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiFeedAccount {
+    /// The current account id: a stored id that was merged away is followed
+    /// to the account it now names.
+    pub account: Uuid,
+    /// The canonical name; `None` if no row is left of the account.
+    pub name: Option<String>,
+}
+
+/// What changed, with its devices and accounts as they are now.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DaiFeedChange {
     /// An observation created a device, also when it did because the
@@ -171,29 +192,30 @@ pub enum DaiFeedChange {
         added: BTreeSet<DaiDeviceRole>,
         removed: BTreeSet<DaiDeviceRole>,
     },
-    /// A device offers a service it did not.
+    /// A device offers a service it was not seen offering before.
     ServiceNew {
         device: DaiFeedDevice,
         port: u16,
         /// The IP protocol number.
         protocol: u8,
     },
-    /// A device runs a version of a product it did not.
+    /// An SSH server of a device shows a version of a product that none of
+    /// the device's SSH servers was seen with before.
     SoftwareVersionNew {
         device: DaiFeedDevice,
         product: String,
         version: String,
     },
-    /// An account was used on a device for the first time.
+    /// An account not marked privileged then was used on a device for the
+    /// first time.
     AccountFirstDevice {
-        /// The account id as stored; an alias is not followed.
-        account: Uuid,
+        account: DaiFeedAccount,
         device: DaiFeedDevice,
     },
-    /// A privileged account was used on a device for the first time.
+    /// An account marked privileged then was used on a device for the first
+    /// time.
     PrivilegedAccountFirstDevice {
-        /// The account id as stored; an alias is not followed.
-        account: Uuid,
+        account: DaiFeedAccount,
         device: DaiFeedDevice,
     },
     /// Several devices claimed one identifier.
@@ -276,7 +298,8 @@ pub(super) struct FeedRow {
     pub(super) change: FeedChange,
 }
 
-/// A change as stored: [`DaiFeedChange`] with device ids for the devices.
+/// A change as stored: [`DaiFeedChange`] with ids for the devices and
+/// accounts.
 ///
 /// The variants and their fields are fixed: see the module's note on stored
 /// rows.
@@ -383,7 +406,14 @@ fn decode_feed_key(key: &[u8]) -> Result<u64> {
 pub(super) fn is_learning(settings: &DaiSettings, observed_at: i64) -> bool {
     settings
         .last_enabled_time
-        .is_none_or(|enabled| observed_at < enabled.saturating_add(LEARNING_PERIOD))
+        .is_none_or(|enabled| is_learning_since(enabled, observed_at))
+}
+
+/// Returns whether an observation at `observed_at` falls before the end of
+/// the learning period that starts at `start`, the creation of a device or
+/// the first seen time of an account.
+pub(super) fn is_learning_since(start: i64, observed_at: i64) -> bool {
+    observed_at < start.saturating_add(LEARNING_PERIOD)
 }
 
 /// Returns whether `grade` is medium or higher, as that of a value an
@@ -526,12 +556,13 @@ impl Dai<'_> {
             Self::value_in(&snapshot, &self.change_feed_heads, &customer_key(customer))?
                 .unwrap_or_default();
         let (rows, next_number) = self.feed_rows(&snapshot, customer, request)?;
-        let mut devices = FeedDevices {
+        let mut reader = FeedReader {
             dai: self,
             snapshot: &snapshot,
             customer,
             now,
-            found: BTreeMap::new(),
+            devices: BTreeMap::new(),
+            accounts: BTreeMap::new(),
         };
         let changes = rows
             .into_iter()
@@ -540,7 +571,7 @@ impl Dai<'_> {
                     number,
                     recorded_at: row.recorded_at,
                     observed_at: row.observed_at,
-                    change: devices.public_change(row.change)?,
+                    change: reader.public_change(row.change)?,
                 })
             })
             .collect::<Result<_>>()?;
@@ -616,21 +647,23 @@ impl Dai<'_> {
     }
 }
 
-/// The devices of one read of a change feed, each read once.
-struct FeedDevices<'r, 'd> {
+/// The devices and accounts of one read of a change feed, each read once.
+struct FeedReader<'r, 'd> {
     dai: &'r Dai<'d>,
     snapshot: &'r Snapshot<'d>,
     customer: u32,
     now: i64,
     /// The devices read so far, by stored id.
-    found: BTreeMap<Uuid, DaiFeedDevice>,
+    devices: BTreeMap<Uuid, DaiFeedDevice>,
+    /// The accounts read so far, by stored id.
+    accounts: BTreeMap<Uuid, DaiFeedAccount>,
 }
 
-impl FeedDevices<'_, '_> {
+impl FeedReader<'_, '_> {
     /// Returns the current device the stored id `device` names, only its id
     /// if no row is left of it.
-    fn get(&mut self, device: Uuid) -> Result<DaiFeedDevice> {
-        if let Some(found) = self.found.get(&device) {
+    fn device(&mut self, device: Uuid) -> Result<DaiFeedDevice> {
+        if let Some(found) = self.devices.get(&device) {
             return Ok(found.clone());
         }
         let (dai, snapshot, customer) = (self.dai, self.snapshot, self.customer);
@@ -652,7 +685,25 @@ impl FeedDevices<'_, '_> {
                 current_ips: Vec::new(),
             },
         };
-        self.found.insert(device, found.clone());
+        self.devices.insert(device, found.clone());
+        Ok(found)
+    }
+
+    /// Returns the current account the stored id `account` names, only its
+    /// id if no row is left of it.
+    fn account(&mut self, account: Uuid) -> Result<DaiFeedAccount> {
+        if let Some(found) = self.accounts.get(&account) {
+            return Ok(found.clone());
+        }
+        let (dai, snapshot, customer) = (self.dai, self.snapshot, self.customer);
+        let current = dai.follow_account_aliases(snapshot, customer, account)?;
+        let row: Option<AccountRow> =
+            Dai::value_in(snapshot, &dai.accounts, &account_key(customer, current))?;
+        let found = DaiFeedAccount {
+            account: current,
+            name: row.map(|row| row.name),
+        };
+        self.accounts.insert(account, found.clone());
         Ok(found)
     }
 
@@ -661,7 +712,7 @@ impl FeedDevices<'_, '_> {
     fn get_each_once(&mut self, devices: BTreeSet<Uuid>) -> Result<Vec<DaiFeedDevice>> {
         let mut current: Vec<DaiFeedDevice> = Vec::with_capacity(devices.len());
         for device in devices {
-            let found = self.get(device)?;
+            let found = self.device(device)?;
             if current.iter().all(|held| held.device != found.device) {
                 current.push(found);
             }
@@ -669,18 +720,18 @@ impl FeedDevices<'_, '_> {
         Ok(current)
     }
 
-    /// Returns `change` with its devices as they are now.
+    /// Returns `change` with its devices and accounts as they are now.
     fn public_change(&mut self, change: FeedChange) -> Result<DaiFeedChange> {
         Ok(match change {
             FeedChange::NewDevice { device } => DaiFeedChange::NewDevice {
-                device: self.get(device)?,
+                device: self.device(device)?,
             },
             FeedChange::DeviceTypeChanged {
                 device,
                 before,
                 after,
             } => DaiFeedChange::DeviceTypeChanged {
-                device: self.get(device)?,
+                device: self.device(device)?,
                 before,
                 after,
             },
@@ -689,7 +740,7 @@ impl FeedDevices<'_, '_> {
                 before,
                 after,
             } => DaiFeedChange::OsChanged {
-                device: self.get(device)?,
+                device: self.device(device)?,
                 before,
                 after,
             },
@@ -698,7 +749,7 @@ impl FeedDevices<'_, '_> {
                 added,
                 removed,
             } => DaiFeedChange::RolesChanged {
-                device: self.get(device)?,
+                device: self.device(device)?,
                 added,
                 removed,
             },
@@ -707,7 +758,7 @@ impl FeedDevices<'_, '_> {
                 port,
                 protocol,
             } => DaiFeedChange::ServiceNew {
-                device: self.get(device)?,
+                device: self.device(device)?,
                 port,
                 protocol,
             },
@@ -716,20 +767,20 @@ impl FeedDevices<'_, '_> {
                 product,
                 version,
             } => DaiFeedChange::SoftwareVersionNew {
-                device: self.get(device)?,
+                device: self.device(device)?,
                 product,
                 version,
             },
             FeedChange::AccountFirstDevice { account, device } => {
                 DaiFeedChange::AccountFirstDevice {
-                    account,
-                    device: self.get(device)?,
+                    account: self.account(account)?,
+                    device: self.device(device)?,
                 }
             }
             FeedChange::PrivilegedAccountFirstDevice { account, device } => {
                 DaiFeedChange::PrivilegedAccountFirstDevice {
-                    account,
-                    device: self.get(device)?,
+                    account: self.account(account)?,
+                    device: self.device(device)?,
                 }
             }
             FeedChange::ConflictOpened {
@@ -743,7 +794,7 @@ impl FeedDevices<'_, '_> {
             },
             FeedChange::CheckMatched { check, device } => DaiFeedChange::CheckMatched {
                 check,
-                device: self.get(device)?,
+                device: self.device(device)?,
             },
             FeedChange::CoverageLow {
                 site,

@@ -12,11 +12,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
+use review_protocol::types::{DaiSide, DaiSoftwareSource};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
     Dai, KeyReader, KeyWriter, Snapshot, Txn,
+    apply::{side_number, software_source_number},
     device::{SeenTimes, decode_software_key, device_prefix, software_key},
     device_read::{
         DaiSoftwareProduct, DaiSoftwareProductVersion, side_from_number, source_from_number,
@@ -96,6 +98,48 @@ impl Dai<'_> {
             Self::put_row(txn, &self.software_products, &key, &row)?;
         }
         Ok(())
+    }
+
+    /// Returns, by product, the versions that the SSH server banner `text` of
+    /// `device` gives by the rules of `matcher` and no other SSH server
+    /// banner of the device does. A product given without a version is none.
+    ///
+    /// The scan of the other banners is not tracked, but a transaction adding
+    /// one writes the device's row, as the caller does.
+    pub(super) fn new_ssh_server_versions(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        device: Uuid,
+        matcher: &Matcher,
+        text: &str,
+    ) -> Result<BTreeSet<(String, String)>> {
+        let (side, source) = (DaiSide::Server, DaiSoftwareSource::Ssh);
+        let versions = |text: &str| {
+            matcher
+                .software_products(side, source, text)
+                .into_iter()
+                .filter_map(|(product, version)| Some((product, version?)))
+        };
+        let mut new: BTreeSet<_> = versions(text).collect();
+        if new.is_empty() {
+            return Ok(new);
+        }
+        let banners = KeyWriter::default()
+            .u32(customer)
+            .uuid(device)
+            .byte(side_number(side))
+            .byte(software_source_number(source))
+            .finish();
+        for (key, _) in Self::scan(&self.software, txn, &banners)? {
+            let (_, _, _, other) = decode_software_key(&key)?;
+            if other != text {
+                for known in versions(&other) {
+                    new.remove(&known);
+                }
+            }
+        }
+        Ok(new)
     }
 
     pub(super) fn device_software_products(
