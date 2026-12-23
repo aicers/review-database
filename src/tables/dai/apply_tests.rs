@@ -2626,6 +2626,7 @@ mod arp_tests;
 mod classify_tests;
 mod coverage_tests;
 mod dhcpv6_tests;
+mod duplicate_tests;
 mod kind_tests;
 mod operator_tests;
 mod read_tests;

@@ -61,7 +61,7 @@ use super::{
     cursor::DAY,
     customer_key,
     device::{DeviceRow, IdentifierKind, device_key},
-    device_read::current_ips,
+    device_read::{DeviceBinding, current_ips},
 };
 use crate::classification::{
     DaiConfidence, DaiDeviceClassification, DaiDeviceRole, DaiDeviceType, DaiInferredField,
@@ -646,6 +646,23 @@ impl Dai<'_> {
     }
 }
 
+/// Returns the current device `device` of the row `row`, `None` if none is
+/// left of it, and the bindings `bindings`, as a read at `now` gives it.
+pub(super) fn feed_device(
+    device: Uuid,
+    row: Option<&DeviceRow>,
+    bindings: &[DeviceBinding],
+    now: i64,
+) -> DaiFeedDevice {
+    DaiFeedDevice {
+        device,
+        representative_name: row
+            .and_then(DeviceRow::representative_name)
+            .map(str::to_string),
+        current_ips: current_ips(bindings, now),
+    }
+}
+
 /// The devices and accounts of one read of a change feed, or the devices of
 /// one read of the conflicts, each read once.
 pub(super) struct FeedReader<'r, 'd> {
@@ -689,21 +706,11 @@ impl<'r, 'd> FeedReader<'r, 'd> {
         let current = dai.current_or_same(snapshot, customer, device)?;
         let row: Option<DeviceRow> =
             Dai::value_in(snapshot, &dai.devices, &device_key(customer, current))?;
-        let found = match row {
-            Some(row) => DaiFeedDevice {
-                device: current,
-                representative_name: row.representative_name().map(str::to_string),
-                current_ips: current_ips(
-                    &dai.device_bindings_in(snapshot, customer, current)?,
-                    self.now,
-                ),
-            },
-            None => DaiFeedDevice {
-                device: current,
-                representative_name: None,
-                current_ips: Vec::new(),
-            },
+        let bindings = match row {
+            Some(_) => dai.device_bindings_in(snapshot, customer, current)?,
+            None => Vec::new(),
         };
+        let found = feed_device(current, row.as_ref(), &bindings, self.now);
         self.devices.insert(device, found.clone());
         Ok(found)
     }

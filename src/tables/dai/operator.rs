@@ -1216,6 +1216,7 @@ impl Dai<'_> {
             Self::put_row(txn, &self.aliases, &key, &alias)?;
         }
         self.merge_conflicts(txn, customer, &absorbed_set, survivor)?;
+        self.merge_duplicate_candidates(txn, customer, &absorbed_set, survivor)?;
 
         edits.flush(
             self,
