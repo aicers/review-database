@@ -10,13 +10,16 @@ use super::super::account::{
 use super::super::account_device::{
     AccountDeviceRow, account_device_key, decode_account_device_key,
 };
+use super::super::apply::arp::{ArpCandidate, ArpMacRow, arp_mac_key};
 use super::super::change_feed::{FeedRow, feed_key};
 use super::super::coverage::daily_key;
+use super::super::cursor::CursorRow;
 use super::super::device::{EarlierOwner, Origin, alias_key, change_key, software_key};
 use super::super::netbios::{AccountAliasRow, LearnedRealm, RealmsRow, account_alias_key};
-use super::super::observation::{ActivityRow, ObservationRow, counter_key, summary_key};
+use super::super::observation::{ActivityRow, ObservationRow, counter_key, part_key, summary_key};
 use super::super::observed::{AttributeRow, ObservedRow, attribute_key, fingerprint_prefix};
 use super::super::radius::{RadiusAccountRow, RadiusSession, device_account_key};
+use super::super::range::{block_key, day_key, subnet_key};
 use super::super::retention::set_sensor_rows_scanned_hook;
 use super::radius_tests::radius;
 use super::*;
@@ -950,6 +953,165 @@ fn the_other_periods_do_not_follow_the_setting() {
         }
         assert!(f.has(tables::DAI_COVERAGE_DAILY, &kept_day));
         assert!(!f.has(tables::DAI_COVERAGE_DAILY, &old_day));
+    }
+}
+
+/// Returns a row of every short-lived table that a fixed period decides by
+/// the age of the row, `age` before [`NOON`]; those kept by date or hour are
+/// in [`dated_rows`]. Rows of different `n` share no key.
+fn short_lived_rows(n: u8, age: ShortAges) -> Vec<Stored> {
+    let site = format!("site{n}");
+    let addr = ip(&format!("10.2.0.{n}"));
+    let created = NOON - age.send;
+    // A send and its staged part.
+    let send = KeyWriter::default()
+        .str(A)
+        .dai_kind(Kind::DnsName)
+        .i64(NOON)
+        .u64(u64::from(n))
+        .finish();
+    // The stored form of a send without marks.
+    let send_row = (
+        1_u32,
+        BTreeSet::<u32>::new(),
+        (0_u64, 0_u64, 0_u64),
+        (None::<i64>, Vec::<()>::new(), None::<u64>, None::<i64>, 0),
+        created,
+        false,
+        Vec::<()>::new(),
+    );
+    let netbios = KeyWriter::default()
+        .u32(CUSTOMER)
+        .str(&site)
+        .ip(addr)
+        .i64(NOON - age.netbios)
+        .byte(1)
+        .finish();
+    vec![
+        (
+            tables::DAI_SEND_PARTS,
+            part_key(&send, 0),
+            serialize(&()).unwrap(),
+        ),
+        (tables::DAI_SLOT_SENDS, send, serialize(&send_row).unwrap()),
+        (
+            tables::DAI_NETBIOS_PENDING,
+            netbios,
+            serialize(&Vec::<()>::new()).unwrap(),
+        ),
+        (
+            tables::DAI_ARP_MACS,
+            arp_mac_key(CUSTOMER, &site, "02:00:00:00:00:01", None),
+            serialize(&ArpMacRow::from([(addr, NOON - age.arp_count)])).unwrap(),
+        ),
+        (
+            tables::DAI_ARP_IPS,
+            address_key(CUSTOMER, &site, addr),
+            serialize(&ArpCandidate {
+                mac: "02:00:00:00:00:01".to_string(),
+                slot_start: NOON,
+                written: NOON - age.arp_candidate,
+            })
+            .unwrap(),
+        ),
+    ]
+}
+
+/// The ages of the rows of [`short_lived_rows`].
+#[derive(Clone, Copy)]
+struct ShortAges {
+    send: i64,
+    netbios: i64,
+    arp_count: i64,
+    arp_candidate: i64,
+}
+
+/// Returns a row of every table whose rows are kept for 30 days by their
+/// date, dated `date`, and an ARP creation count of the UTC hour `hour`.
+fn dated_rows(date: i32, hour: i64) -> Vec<Stored> {
+    let net = "10.2.0.0/24".parse().unwrap();
+    let evidence = review_protocol::types::DaiRangeEvidence::Sensor;
+    let active_daily = KeyWriter::default()
+        .u32(CUSTOMER)
+        .str("site")
+        .date(date)
+        .byte(1)
+        .finish();
+    let creations = KeyWriter::default()
+        .u32(CUSTOMER)
+        .str("site")
+        .i64(hour)
+        .finish();
+    // Retention decides these by their keys alone.
+    [
+        (tables::DAI_ACTIVE_QUERY_DAILY, active_daily),
+        (
+            tables::DAI_RANGE_BLOCKS,
+            block_key(CUSTOMER, A, date, evidence, net),
+        ),
+        (
+            tables::DAI_RANGE_SUBNETS,
+            subnet_key(CUSTOMER, A, date, net),
+        ),
+        (tables::DAI_RANGE_DAYS, day_key(A, date, evidence)),
+        (tables::DAI_ARP_CREATIONS, creations),
+    ]
+    .into_iter()
+    .map(|(family, key)| (family, key, serialize(&()).unwrap()))
+    .collect()
+}
+
+#[test]
+fn the_short_lived_rows_do_not_follow_the_setting() {
+    let limits = ShortAges {
+        send: DAY,
+        netbios: 70 * MINUTE,
+        arp_count: DAY,
+        arp_candidate: HOUR,
+    };
+    let past = ShortAges {
+        send: limits.send + 1,
+        netbios: limits.netbios + 1,
+        arp_count: limits.arp_count + 1,
+        arp_candidate: limits.arp_candidate + 1,
+    };
+    let date = date_of(NOON).unwrap();
+    let hour = NOON.div_euclid(HOUR) * HOUR;
+    let mut kept = short_lived_rows(1, limits);
+    kept.extend(dated_rows(date - 30, hour));
+    let mut old = short_lived_rows(2, past);
+    old.extend(dated_rows(date - 31, hour - HOUR));
+    // The re-extract marks of a cursor, by the start of their slot.
+    let cursor = pair_key(A, Kind::DnsName);
+    let (kept_mark, old_mark) = (NOON - 30 * DAY, NOON - 30 * DAY - 1);
+
+    for days in [90, 365] {
+        let f = setup();
+        save_days(&f.dai(), CUSTOMER, true, days);
+        f.store_rows(&kept);
+        f.store_rows(&old);
+        f.put(
+            tables::DAI_CURSORS,
+            &cursor,
+            &CursorRow {
+                cursor: NOON,
+                marks: BTreeMap::from([(old_mark, 1), (kept_mark, 2)]),
+                ..CursorRow::default()
+            },
+        );
+        f.retention(NOON);
+        for (family, key, _) in &kept {
+            assert!(f.has(family, key), "{days} days: {family}");
+        }
+        for (family, key, _) in &old {
+            assert!(!f.has(family, key), "{days} days: {family}");
+        }
+        let dai = f.dai();
+        let row: CursorRow = dai
+            .read(|txn| Dai::get_row(txn, &dai.cursors, &cursor))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.marks, BTreeMap::from([(kept_mark, 2)]), "{days} days");
     }
 }
 
