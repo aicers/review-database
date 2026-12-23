@@ -349,6 +349,29 @@ fn settings_saved_during_an_evaluation_take_effect_in_it() {
 }
 
 #[test]
+fn settings_saved_after_the_last_state_take_effect_too() {
+    let f = evaluated();
+    let site = f.first_site();
+    configure(&f.store, |c| {
+        c.mobile_in_server_range.enabled = true;
+        c.mobile_in_server_range.ranges = vec![range(&site, "10.0.0.0/24")];
+    })
+    .unwrap();
+    f.add_critical([1]);
+    // The states of `eol_os` and `critical_without_owner` come first.
+    for _ in 0..2 {
+        at(&f, CheckPoint::StateWritten, |_| {});
+    }
+    at(&f, CheckPoint::StateWritten, |store| {
+        let statuses = store.dai_checks(CUSTOMER, NOW).unwrap().statuses;
+        assert!(statuses[3].last_evaluation.is_some());
+        configure(store, |c| c.critical_without_owner.enabled = false).unwrap();
+    });
+    f.evaluate_checks(NOW);
+    assert_eq!((f.rows(MATCHES), f.check_state(CRITICAL)), (vec![], None));
+}
+
+#[test]
 fn turning_a_check_on_during_an_evaluation_starts_it_as_a_baseline() {
     let f = evaluated();
     configure(&f.store, |c| c.critical_without_owner.enabled = false).unwrap();

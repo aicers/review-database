@@ -15,11 +15,11 @@
 //!
 //! The rows a merge or a split moves that are keyed by device (bindings'
 //! reverse index rows, services, software strings) or that name a device
-//! (aliases, conflicts, identifier rows) are found by untracked scans; a
-//! device's fixed IPs, by the index its row keeps of them. Every writer that
-//! adds such a row for a device also writes the device's row (see
-//! [`Dai::lock_device`]), which the operation reads for update, so the two
-//! conflict whichever commits first.
+//! (aliases, conflicts, identifier rows, the devices accounts used) are
+//! found by untracked scans; a device's fixed IPs, by the index its row
+//! keeps of them. Every writer that adds such a row for a device also writes
+//! the device's row (see [`Dai::lock_device`]), which the operation reads for
+//! update, so the two conflict whichever commits first.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -1147,6 +1147,7 @@ impl Dai<'_> {
         }
 
         // The rows naming an absorbed device.
+        self.merge_account_devices(txn, customer, &absorbed_set, survivor)?;
         for row in &rows {
             for (site, ip) in &row.fixed_ips {
                 let key = address_key(customer, site, *ip);
@@ -1382,6 +1383,8 @@ impl Dai<'_> {
                 Self::delete_row(txn, &self.attributes, &key)?;
             }
         }
+        self.split_account_devices(txn, customer, original, new)?;
+
         let (first_seen, last_seen) = seen.unwrap_or((now, now));
         let edit = edits.insert(
             new,

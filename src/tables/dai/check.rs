@@ -68,7 +68,7 @@ use self::judge::{Judge, Outcome, Subject};
 use super::{
     Clock, Dai, DaiDeviceCheck, DaiFeedDevice, DaiPage, DaiPageRequest, DaiRead, DaiSettings,
     KeyReader, KeyWriter, Txn,
-    change_feed::{FeedChange, FeedDevices, is_learning},
+    change_feed::{FeedChange, FeedReader, is_learning},
     customer_key,
     device_read::page,
 };
@@ -1098,13 +1098,13 @@ impl Dai<'_> {
                 limit: request.limit,
             },
         );
-        let mut devices = FeedDevices::new(self, &snapshot, customer, now);
+        let mut reader = FeedReader::new(self, &snapshot, customer, now);
         let rows = selected
             .rows
             .into_iter()
             .map(|(device, row)| {
                 Ok(DaiCheckMatch {
-                    device: devices.get(device)?,
+                    device: reader.device(device)?,
                     first_matched_at: row.first_matched_at,
                     reason: row.reason,
                 })
