@@ -268,7 +268,7 @@ impl Dai<'_> {
     /// it was never computed.
     pub(super) fn classification_in(
         &self,
-        reader: &super::Snapshot<'_>,
+        reader: &(impl DaiRead + ?Sized),
         customer: u32,
         device: Uuid,
     ) -> Result<DaiDeviceClassification> {

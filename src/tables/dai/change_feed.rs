@@ -1,6 +1,7 @@
 //! The change feed of device identification (DAI): one list per customer of
-//! the changes observations make and of the coverage alerts of its sites,
-//! numbered in the order they are written.
+//! the changes observations make, of the coverage alerts of its sites and of
+//! the devices that come to match a check, numbered in the order they are
+//! written.
 //!
 //! Two column families hold it:
 //!
@@ -28,12 +29,13 @@
 //! Rows are stored with `bincode`, which writes the position of a variant
 //! and no field names. Adding, removing, reordering or changing a variant or
 //! a field of [`FeedChange`] or of an enum it holds can make stored rows
-//! unreadable, so all twelve kinds are defined although only eleven are
-//! written yet: the four of [`push_created`] and [`push_classification`], a
-//! new service, a new version of SSH server software, the first use of a
-//! device by an account, privileged or not, the conflict of
-//! [`Dai::record_conflict`], and the two of a coverage evaluation (see
-//! `coverage`). No device name, account name or identifier value is stored.
+//! unreadable. The twelve kinds are the four of [`push_created`] and
+//! [`push_classification`], a new service, a new version of SSH server
+//! software, the first use of a device by an account, privileged or not, the
+//! conflict of [`Dai::record_conflict`], the two of a coverage evaluation (see
+//! `coverage`) and [`FeedChange::CheckMatched`], which the evaluation of the
+//! checks appends (see `check`). No device name, account name or identifier
+//! value is stored.
 //!
 //! # Learning periods
 //!
@@ -43,8 +45,8 @@
 //! opened conflict; that of the device, from its creation, for services and
 //! software; and that of the account, from its first seen time, for the
 //! devices it uses. No period holds back an opened conflict, because the same
-//! devices would not report it again. A coverage evaluation heeds only the
-//! customer's; see `coverage`.
+//! devices would not report it again. An evaluation, of the coverage or the
+//! checks, heeds only the customer's; see `coverage` and `check`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -140,7 +142,7 @@ pub struct DaiFeedEntry {
     pub recorded_at: i64,
     /// The time of the observation that made the change, in nanoseconds
     /// since the UNIX epoch; a late observation has an old one. A change of
-    /// a coverage evaluation has its recorded time.
+    /// a coverage evaluation, or of one of the checks, has its recorded time.
     pub observed_at: i64,
     pub change: DaiFeedChange,
 }
@@ -231,7 +233,8 @@ pub enum DaiFeedChange {
         /// ids stored; devices merged since are one.
         devices: Vec<DaiFeedDevice>,
     },
-    /// A device came to match a check.
+    /// An evaluation of the checks found a device that matches one and did
+    /// not before.
     CheckMatched {
         check: DaiDeviceCheck,
         device: DaiFeedDevice,
@@ -275,19 +278,45 @@ pub enum DaiFeedChangeKind {
     CoverageRecovered,
 }
 
-/// A check a device can match.
+/// A check a device can match, one of four fixed rules a customer turns on
+/// with [`Store::set_dai_check_settings`](crate::Store::set_dai_check_settings).
+///
+/// Only active devices that are not ignored match one. A value of the
+/// classification counts from the grade floor set on, as does one an operator
+/// set; a lower one and a field in conflict count as absent.
 ///
 /// It is stored in the change feed by position: see the module's note on
 /// stored rows.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum DaiDeviceCheck {
-    /// The operating system is past its end of life.
+    /// The end-of-support date of the device's OS is today (UTC) or earlier.
+    ///
+    /// The date is that of the applied pack's row of the OS name and version
+    /// or, if there is none, of the OS name alone. Unless an operator set the
+    /// value the row was found by, an input seen within the last 30 days has
+    /// to give it, and user agents alone do not count beside a recent one of
+    /// Windows 10. A match by the same name and version stays without a
+    /// recent input.
     EolOs,
-    /// The device has no endpoint agent.
+    /// The network sees the device, but no endpoint was seen on it for the
+    /// number of days set.
+    ///
+    /// It is for Windows, Linux and macOS devices that are a workstation, a
+    /// server or of no known type, were created at least that many days ago
+    /// and were seen since. No endpoint of the customer may have reported an
+    /// address the device held in that time.
+    ///
+    /// An endpoint's report has no site, so the check can miss a device
+    /// whose private address was also reported by an endpoint elsewhere,
+    /// such as a PC at home. Only where the address was active at two or
+    /// more sites in the last 30 days is the device counted as
+    /// [`DaiNotJudgedReason::SiteAmbiguous`](crate::DaiNotJudgedReason)
+    /// instead.
     EndpointMissing,
-    /// The device is critical and has no owner.
+    /// The criticality of the device is critical and it has no owner.
     CriticalWithoutOwner,
-    /// The device is a mobile one in a server range.
+    /// The type of the device is mobile and one of its current IPs is in a
+    /// chosen range of the same site.
     MobileInServerRange,
 }
 
@@ -298,7 +327,8 @@ pub(super) struct FeedRow {
     /// The "now" of the operation that wrote the change.
     pub(super) recorded_at: i64,
     /// The time the device's change entry gets: the observation's order-key
-    /// time. That of a coverage evaluation is its "now".
+    /// time. That of an evaluation, of the coverage or the checks, is its
+    /// "now".
     pub(super) observed_at: i64,
     pub(super) change: FeedChange,
 }
@@ -404,10 +434,10 @@ fn decode_feed_key(key: &[u8]) -> Result<u64> {
     Ok(number)
 }
 
-/// Returns whether an observation, or a coverage evaluation, at
-/// `observed_at` falls before the end of the learning period of a customer
-/// with `settings`: 7 days from its last-enabled time. That of a customer
-/// never enabled has not ended.
+/// Returns whether an observation, or an evaluation of the coverage or the
+/// checks, at `observed_at` falls before the end of the learning period of a
+/// customer with `settings`: 7 days from its last-enabled time. That of a
+/// customer never enabled has not ended.
 pub(super) fn is_learning(settings: &DaiSettings, observed_at: i64) -> bool {
     settings
         .last_enabled_time
@@ -662,7 +692,7 @@ pub(super) fn feed_device(
 }
 
 /// The devices and accounts of one read of a change feed, or the devices of
-/// one read of the conflicts, each read once.
+/// one read of the conflicts or of the matches of a check, each read once.
 pub(super) struct FeedReader<'r, 'd> {
     dai: &'r Dai<'d>,
     snapshot: &'r Snapshot<'d>,
@@ -696,7 +726,7 @@ impl<'r, 'd> FeedReader<'r, 'd> {
 
     /// Returns the current device the stored id `device` names, only its id
     /// if no row is left of it.
-    fn device(&mut self, device: Uuid) -> Result<DaiFeedDevice> {
+    pub(super) fn device(&mut self, device: Uuid) -> Result<DaiFeedDevice> {
         if let Some(found) = self.devices.get(&device) {
             return Ok(found.clone());
         }

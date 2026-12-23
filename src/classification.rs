@@ -51,7 +51,7 @@ use rocksdb::{ColumnFamily, IteratorMode, OptimisticTransactionDB, Transaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub(crate) use self::infer::Matcher;
+pub(crate) use self::infer::{DeviceInputs, Matcher};
 pub use self::{
     device::{
         DaiClassificationSummary, DaiConflictCandidate, DaiDeviceClassification,

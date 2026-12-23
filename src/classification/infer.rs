@@ -190,6 +190,19 @@ impl Matcher {
         }
     }
 
+    /// Returns whether `ua-parser`, with the regexes of the applied pack,
+    /// reads the client user agent `text` as Windows 10.
+    pub(crate) fn is_windows_10_user_agent(&self, text: &str) -> bool {
+        self.tables.rules.as_ref().is_some_and(|rules| {
+            rules
+                .regexes
+                .user_agent
+                .os
+                .extract(text)
+                .is_some_and(|os| os.os == "Windows" && os.major.as_deref() == Some("10"))
+        })
+    }
+
     /// Extracts canonical products and optional versions from one software row.
     pub(crate) fn software_products(
         &self,
@@ -451,6 +464,17 @@ impl<'m> DeviceInputs<'m> {
             .filter(|m| m.grade >= DaiConfidence::Medium)
             .filter_map(|m| m.os_family)
             .collect()
+    }
+
+    /// Returns whether one of the inputs matched a rule that yields the OS
+    /// `name`, together with `version` if one is given, with a grade of at
+    /// least `floor`.
+    pub(crate) fn gives_os(&self, name: &str, version: Option<&str>, floor: DaiConfidence) -> bool {
+        self.matches.iter().any(|m| {
+            m.grade >= floor
+                && m.os_name == Some(name)
+                && version.is_none_or(|version| m.os_version == Some(version))
+        })
     }
 
     /// Adds a service that has not been removed, without an age window.

@@ -1,6 +1,7 @@
 //! Tests of the stored device classifications: what computes a device, the
 //! history it leaves, the races it survives and the reads that show it.
 
+mod check_tests;
 mod feed_tests;
 mod fingerprint_tests;
 mod override_tests;

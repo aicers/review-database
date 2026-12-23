@@ -173,6 +173,13 @@ impl ClassificationTables {
             .and_then(|version| row_of(Some(version)))
             .or_else(|| row_of(None))
     }
+
+    /// Returns whether a pack is applied that has end-of-support rows.
+    pub(crate) fn has_eol_rows(&self) -> bool {
+        self.rules
+            .as_ref()
+            .is_some_and(|rules| !rules.pack.eol.is_empty())
+    }
 }
 
 /// Returns the rows of `kind`, the first one of each value.
