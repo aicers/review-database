@@ -28,21 +28,23 @@
 //! Rows are stored with `bincode`, which writes the position of a variant
 //! and no field names. Adding, removing, reordering or changing a variant or
 //! a field of [`FeedChange`] or of an enum it holds can make stored rows
-//! unreadable, so all twelve kinds are defined although only ten are written
-//! yet: the four of [`push_created`] and [`push_classification`], a new
-//! service, a new version of SSH server software, the first use of a device
-//! by an account, privileged or not, and the two of a coverage evaluation
-//! (see `coverage`). No device name, account name or identifier value is
-//! stored.
+//! unreadable, so all twelve kinds are defined although only eleven are
+//! written yet: the four of [`push_created`] and [`push_classification`], a
+//! new service, a new version of SSH server software, the first use of a
+//! device by an account, privileged or not, the conflict of
+//! [`Dai::record_conflict`], and the two of a coverage evaluation (see
+//! `coverage`). No device name, account name or identifier value is stored.
 //!
 //! # Learning periods
 //!
 //! Three periods of 7 days hold back a change an observation makes, never the
 //! rows it is about, so what is first seen in one is not reported afterwards:
-//! that of the customer, from its last-enabled time, for every kind; that of
-//! the device, from its creation, for services and software; and that of the
-//! account, from its first seen time, for the devices it uses. A coverage
-//! evaluation heeds only the customer's; see `coverage`.
+//! that of the customer, from its last-enabled time, for every kind but an
+//! opened conflict; that of the device, from its creation, for services and
+//! software; and that of the account, from its first seen time, for the
+//! devices it uses. No period holds back an opened conflict, because the same
+//! devices would not report it again. A coverage evaluation heeds only the
+//! customer's; see `coverage`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -218,8 +220,12 @@ pub enum DaiFeedChange {
         account: DaiFeedAccount,
         device: DaiFeedDevice,
     },
-    /// Several devices claimed one identifier.
+    /// Several devices claimed one identifier: an observation created the
+    /// conflict or added a device to it.
     ConflictOpened {
+        /// The id of the conflict, as
+        /// [`Store::dai_conflicts`](crate::Store::dai_conflicts) lists it
+        /// while it is stored.
         conflict: Uuid,
         identifier_kind: DaiIdentifierKind,
         /// The current devices of the conflict, each once, ordered by the
@@ -556,14 +562,7 @@ impl Dai<'_> {
             Self::value_in(&snapshot, &self.change_feed_heads, &customer_key(customer))?
                 .unwrap_or_default();
         let (rows, next_number) = self.feed_rows(&snapshot, customer, request)?;
-        let mut reader = FeedReader {
-            dai: self,
-            snapshot: &snapshot,
-            customer,
-            now,
-            devices: BTreeMap::new(),
-            accounts: BTreeMap::new(),
-        };
+        let mut reader = FeedReader::new(self, &snapshot, customer, now);
         let changes = rows
             .into_iter()
             .map(|(number, row)| {
@@ -647,8 +646,9 @@ impl Dai<'_> {
     }
 }
 
-/// The devices and accounts of one read of a change feed, each read once.
-struct FeedReader<'r, 'd> {
+/// The devices and accounts of one read of a change feed, or the devices of
+/// one read of the conflicts, each read once.
+pub(super) struct FeedReader<'r, 'd> {
     dai: &'r Dai<'d>,
     snapshot: &'r Snapshot<'d>,
     customer: u32,
@@ -659,7 +659,26 @@ struct FeedReader<'r, 'd> {
     accounts: BTreeMap<Uuid, DaiFeedAccount>,
 }
 
-impl FeedReader<'_, '_> {
+impl<'r, 'd> FeedReader<'r, 'd> {
+    /// Returns a reader of the customer's devices and accounts as `snapshot`
+    /// holds them, with the devices' addresses at `now`, that has read none
+    /// yet.
+    pub(super) fn new(
+        dai: &'r Dai<'d>,
+        snapshot: &'r Snapshot<'d>,
+        customer: u32,
+        now: i64,
+    ) -> Self {
+        Self {
+            dai,
+            snapshot,
+            customer,
+            now,
+            devices: BTreeMap::new(),
+            accounts: BTreeMap::new(),
+        }
+    }
+
     /// Returns the current device the stored id `device` names, only its id
     /// if no row is left of it.
     fn device(&mut self, device: Uuid) -> Result<DaiFeedDevice> {
@@ -709,7 +728,7 @@ impl FeedReader<'_, '_> {
 
     /// Returns the current devices the stored ids `devices` name, in the
     /// order of the ids, a device several of them name once.
-    fn get_each_once(&mut self, devices: BTreeSet<Uuid>) -> Result<Vec<DaiFeedDevice>> {
+    pub(super) fn get_each_once(&mut self, devices: BTreeSet<Uuid>) -> Result<Vec<DaiFeedDevice>> {
         let mut current: Vec<DaiFeedDevice> = Vec::with_capacity(devices.len());
         for device in devices {
             let found = self.device(device)?;

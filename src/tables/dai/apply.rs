@@ -406,7 +406,7 @@ impl<'e> Env<'e> {
 
     /// Applies one pending row, and appends what it changed to the
     /// customer's change feed unless the observation falls in the customer's
-    /// learning period.
+    /// learning period. A conflict it opened is appended even then.
     ///
     /// What a replay it causes changes is not among them.
     fn apply(&self, addresses: &mut Addresses, pending: &Pending<'_>) -> Result<()> {
@@ -1157,6 +1157,37 @@ impl<'e> Env<'e> {
         Ok(indexed)
     }
 
+    /// Records that the second device of `devices` claimed `id`, which the
+    /// first holds, in a verified O4 seen from `first` to `last`, and appends
+    /// the conflict this opened, if any, to the customer's change feed.
+    ///
+    /// It is appended during the learning period too: the same devices do not
+    /// report the conflict again.
+    fn open_conflict(
+        &self,
+        id: &Identifier,
+        devices: [Uuid; 2],
+        first: i64,
+        last: i64,
+    ) -> Result<()> {
+        let opened = self.dai.record_conflict(
+            self.txn,
+            self.customer,
+            id,
+            devices,
+            (first, last),
+            self.now,
+        )?;
+        // The time of an O4's order key is its first seen time.
+        self.dai.append_changes(
+            self.txn,
+            self.customer,
+            self.now,
+            first,
+            opened.into_iter().collect(),
+        )
+    }
+
     /// Applies a verified O4 of `body` seen from `first` to `last` to the
     /// `bindings` as `mode` says.
     fn verified_o4(
@@ -1259,13 +1290,7 @@ impl<'e> Env<'e> {
                 }
                 Some(row) => {
                     if live && let Some(holder) = row.device {
-                        self.dai.record_conflict(
-                            self.txn,
-                            self.customer,
-                            &id,
-                            [holder, device],
-                            (first, last),
-                        )?;
+                        self.open_conflict(&id, [holder, device], first, last)?;
                     }
                     false
                 }

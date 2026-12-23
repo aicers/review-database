@@ -12,13 +12,14 @@ use uuid::Uuid;
 
 use super::apply::{set_apply_scanned_hook, set_before_apply_commit_hook};
 use super::change_feed::FeedChange;
+use super::conflict::ConflictRow;
 use super::cursor::{DAY, date_of, pair_key, slot_floor};
 use super::device::{
     Activity, AliasReason, AliasRow, BindingRow, ChangeEntry, ChangeKind, ChangeOp, ChangeSource,
-    ConflictRow, DeviceName, DeviceRow, EvidenceRow, Identifier, IdentifierKind, IdentifierRow,
-    NameSource, OrderKey, SeenTimes, ServiceRow, Verdict, address_key, binding_key,
-    decode_binding_key, decode_evidence_key, device_binding_key, device_key, evidence_key,
-    identifier_key, resolver_point_key, service_key,
+    DeviceName, DeviceRow, EvidenceRow, Identifier, IdentifierKind, IdentifierRow, NameSource,
+    OrderKey, SeenTimes, ServiceRow, Verdict, address_key, binding_key, decode_binding_key,
+    decode_evidence_key, device_binding_key, device_key, evidence_key, identifier_key,
+    resolver_point_key, service_key,
 };
 use super::device_retention::{set_address_read_hook, set_owners_checked_hook};
 use super::hash::identifier_hash;
@@ -292,6 +293,39 @@ fn setup() -> Fixture {
     fixture
 }
 
+/// Turns device identification of [`CUSTOMER`] off and on again at `time`.
+fn enable_at(f: &Fixture, time: i64) {
+    for on in [false, true] {
+        let stored = f.dai().settings(CUSTOMER).unwrap();
+        let update = DaiSettingsUpdate {
+            device_account_identification: on,
+            observation_kinds: stored.enabled_observation_kinds(),
+            inactivity_multiplier: stored.inactivity_multiplier,
+            no_lease_inactivity_secs: stored.no_lease_inactivity_secs,
+            evidence_aging_secs: stored.evidence_aging_secs,
+            kerberos_preauth_realms: stored.kerberos_preauth_realms,
+            coverage_alert_percent: None,
+        };
+        f.dai()
+            .set_settings(CUSTOMER, stored.revision, &update, &time)
+            .unwrap();
+    }
+}
+
+/// Returns an open conflict of `devices` first and last seen at `first` and
+/// `last`, at its first version.
+fn conflict_row(devices: &[Uuid], first: i64, last: i64) -> ConflictRow {
+    ConflictRow {
+        devices: devices.iter().copied().collect(),
+        first,
+        last,
+        id: uuid::Builder::from_random_bytes(rand::random()).into_uuid(),
+        version: 1,
+        state: DaiConflictState::Open,
+        state_time: last,
+    }
+}
+
 impl Fixture {
     fn dai(&self) -> Dai<'_> {
         self.store.dai()
@@ -502,6 +536,28 @@ impl Fixture {
                 )
             })
             .collect()
+    }
+
+    fn clear_feed(&self) {
+        let dai = self.dai();
+        dai.delete_prefix(&dai.change_feed, &customer_key(CUSTOMER))
+            .unwrap();
+    }
+
+    /// Returns the change history of the device `device` names as the store
+    /// answers it, newest first.
+    fn history(&self, device: Uuid) -> Vec<DaiDeviceChange> {
+        let all = DaiPageRequest {
+            from: None,
+            direction: DaiPageDirection::Forward,
+            limit: usize::MAX,
+        };
+        let page = self
+            .store
+            .dai_device_changes(CUSTOMER, device, &all)
+            .unwrap();
+        assert_eq!((page.has_more, page.total), (false, page.rows.len()));
+        page.rows
     }
 
     fn counter(&self, customer: u32, kind: DaiCounterKind) -> u64 {
@@ -2065,11 +2121,7 @@ fn retention_deletes_old_history_and_keeps_what_a_replay_needs() {
         &row,
     );
     // A conflict and an alias, both old.
-    let conflict = ConflictRow {
-        devices: [ended].into_iter().collect(),
-        first: NOON,
-        last: NOON,
-    };
+    let conflict = conflict_row(&[ended], NOON, NOON);
     f.put(
         super::super::DAI_CONFLICTS,
         &identifier_key(CUSTOMER, &mac_id(9)),
@@ -2281,11 +2333,7 @@ fn customer_deletion_removes_the_device_rows_of_the_customer_only() {
         f.put(
             super::super::DAI_CONFLICTS,
             &identifier_key(customer, &mac_id(1)),
-            &ConflictRow {
-                devices: [Uuid::nil()].into_iter().collect(),
-                first: NOON,
-                last: NOON,
-            },
+            &conflict_row(&[Uuid::nil()], NOON, NOON),
         );
         // The applications above fall in the learning period.
         let created = FeedChange::NewDevice {

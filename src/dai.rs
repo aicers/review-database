@@ -75,7 +75,8 @@
 //! value of the device's classification, or a merge or a split, increments
 //! the version and writes one change entry, and only when a value actually
 //! changes. Their refusals are a [`DaiDeviceError`](crate::DaiDeviceError)
-//! inside the error.
+//! inside the error. [`Store::dai_device_changes`] pages through that
+//! history, the entries of the devices merged into the device included.
 //!
 //! # The operator context
 //!
@@ -114,6 +115,62 @@
 //! for none. The texts may name people: no error and no log line holds a
 //! tag, an owner or a memo.
 //!
+//! # Identifier conflicts
+//!
+//! When an observation shows a device claiming a machine account another
+//! device holds, the account stays where it is and the two devices are
+//! recorded as a *conflict*, one per account. A conflict has a random id, a
+//! *version*, raised by each change of its devices or its state and only
+//! then, its first and last times, and a *state*
+//! ([`DaiConflictState`](crate::DaiConflictState)):
+//!
+//! - *open*: nobody has looked at it;
+//! - *acknowledged*: an operator considers it a real conflict;
+//! - *dismissed*: an operator considers its cause normal.
+//!
+//! An open or acknowledged conflict makes the certainty of the holder's
+//! [`Store::dai_resolve`] answers low; a dismissed one has no influence.
+//!
+//! [`Store::apply_dai_slot`] creates a conflict as open. A further device
+//! that claims the account joins it and opens it again, whatever its state
+//! was. Both write a `ConflictOpened` change to the feed. The devices it has
+//! already, clashing again, only widen its times.
+//!
+//! [`Store::dai_conflicts`] lists the conflicts, and
+//! [`Store::set_dai_conflict_state`] sets the state of one, given the version
+//! the caller read, so that a device that joined meanwhile is not dismissed
+//! unseen. Other operator operations change conflicts too:
+//!
+//! - a merge makes a conflict name the survivor instead of the absorbed
+//!   devices, and deletes it if that leaves one device;
+//! - a split deletes the conflicts over the machine accounts it moves;
+//! - [`Store::set_dai_device_machine_account`] and
+//!   [`Store::remove_dai_device_machine_account`] delete those over every
+//!   account the device held and over the account set;
+//! - an import with a machine account deletes only those over the accounts
+//!   whose holder it changes.
+//!
+//! None of these writes to the change feed, and a refused one deletes
+//! nothing. A later clash over the account of a deleted conflict creates a
+//! new one with a new id. Retention deletes a conflict in any state 180 days
+//! after its last time.
+//!
+//! ## Conflicts stored in the earlier form
+//!
+//! Releases from 0.69.0 on stored conflicts without an id and a state. Those
+//! rows are not converted, and reading one is an error. While one is left:
+//!
+//! - for its customer, [`Store::merge_dai_devices`], [`Store::dai_conflicts`],
+//!   [`Store::set_dai_conflict_state`] and [`Store::dai_devices`] with the
+//!   filter `open_conflict` fail, and so do [`Store::apply_dai_slot`] when an
+//!   observation it applies clashes over the account of the row and
+//!   [`Store::dai_resolve`] when the holder of that account is an answer;
+//! - [`Store::apply_dai_retention`] fails whichever customer the row is of,
+//!   and does nothing of what follows the conflicts for any customer.
+//!
+//! Deleting the earlier rows of the `dai conflicts` table once, when updating,
+//! resolves this. Devices that clash again afterwards create a new conflict.
+//!
 //! # The change feed
 //!
 //! [`Store::dai_change_feed`] lists what changed across a customer, in the
@@ -124,19 +181,21 @@
 //! therefore never finds a smaller one appear later, and a store restored
 //! from a backup continues above the numbers it gave before.
 //!
-//! [`DaiFeedChange`](crate::DaiFeedChange) defines twelve kinds. Eight are
+//! [`DaiFeedChange`](crate::DaiFeedChange) defines twelve kinds. Nine are
 //! written by [`Store::apply_dai_slot`]: a new device, a change of a device's
 //! type, OS family or roles, a new service, a new version of SSH server
-//! software, and the first use of a device by an account, one kind for
-//! privileged accounts and one for the others. Two, `CoverageLow` and
+//! software, the first use of a device by an account, one kind for
+//! privileged accounts and one for the others, and `ConflictOpened`, a
+//! conflict created or joined by another device. Two, `CoverageLow` and
 //! `CoverageRecovered`, are written by [`Store::evaluate_dai_coverage`]. Both
-//! functions say when; nothing writes the other two yet. A change made by an
-//! operator, an import, a merge, a split, retention or the recompute after a
-//! pack change is not in the feed, nor is one of the customer's first 7 days
-//! after device identification was last turned on. The feed starts empty and
-//! is not filled from the change histories. It keeps a change for 180 days
-//! after it was recorded, and the last number for as long as the customer
-//! exists.
+//! functions say when; nothing writes the last one, `CheckMatched`, yet. A
+//! change made by an operator, an import, a merge, a split, retention or the
+//! recompute after a pack change is not in the feed, nor is one of the
+//! customer's first 7 days after device identification was last turned on,
+//! except `ConflictOpened`, which is written then too. The feed starts empty
+//! and is not filled from the change histories. It keeps a change for 180
+//! days after it was recorded, and the last number for as long as the
+//! customer exists.
 //!
 //! The first use of a device by an account is known from a table of its own,
 //! `dai account devices`, which holds the first and last time each account
@@ -236,6 +295,7 @@
 //!
 //! [`Store::dai_resolve`], [`Store::dai_devices`],
 //! [`Store::dai_devices_by_id`], [`Store::dai_ip_only_devices`], [`Store::dai_device`],
+//! [`Store::dai_device_changes`], [`Store::dai_conflicts`],
 //! [`Store::dai_search`], [`Store::dai_coverage`],
 //! [`Store::dai_coverage_subnets`] and [`Store::dai_collection_status`] read
 //! one customer's devices, bindings and collection state, each from one
@@ -262,7 +322,8 @@ use uuid::Uuid;
 
 use crate::{
     DaiAccountDetail, DaiAccountFilter, DaiAccountKind, DaiAccountListRow, DaiActivityChange,
-    DaiBulkContextEdit, DaiCollectionStatus, DaiCoverage, DaiDeviceContextEdit, DaiDeviceDetail,
+    DaiBulkContextEdit, DaiCollectionStatus, DaiConflict, DaiConflictKey, DaiConflictState,
+    DaiCoverage, DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceContextEdit, DaiDeviceDetail,
     DaiDeviceFilter, DaiDeviceListRow, DaiDeviceTag, DaiFeedPage, DaiFeedRequest, DaiIdentifier,
     DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
     DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest,
@@ -347,8 +408,9 @@ impl Store {
     ///
     /// Turning `device_account_identification` on starts a learning period
     /// of 7 days, in which observations write nothing to the customer's
-    /// change feed (see [`apply_dai_slot`](Self::apply_dai_slot)) and no
-    /// coverage alert moves. Turning an observation kind on starts none.
+    /// change feed except `ConflictOpened` (see
+    /// [`apply_dai_slot`](Self::apply_dai_slot)) and no coverage alert moves.
+    /// Turning an observation kind on starts none.
     ///
     /// `update.coverage_alert_percent` sets the threshold of the coverage
     /// alert (see [`evaluate_dai_coverage`](Self::evaluate_dai_coverage)), and
@@ -1045,11 +1107,10 @@ impl Store {
     ///    or after the start of a stored binding of its (site, IP) that has
     ///    no end or ended within 180 days, which a recomputation may still
     ///    replay; the device aliases (by the time they became one); the
-    ///    device changes (by time); the conflicts (by last time); the
-    ///    services and software strings, DHCP fingerprints and observed
-    ///    attributes (by last seen);
-    ///    the IP states (by the time of their order
-    ///    key); and the earlier owners of an identifier (by the time the
+    ///    device changes (by time); the conflicts, in any state (by last
+    ///    time); the services and software strings, DHCP fingerprints and
+    ///    observed attributes (by last seen); the IP states (by the time of
+    ///    their order key); and the earlier owners of an identifier (by the time the
     ///    identifier left them), except one whose device still has a stored
     ///    binding with that identifier as its evidence identifier;
     /// 5. removes the names of every source except operator last seen more
@@ -1105,9 +1166,19 @@ impl Store {
     ///
     /// It commits in several transactions, each row's change atomic.
     ///
+    /// Conflicts stored by the releases from 0.69.0 on that had no conflict
+    /// id and state are not converted, and not deleted here either. While one
+    /// is left, of whichever customer, every call fails when it comes to the
+    /// conflicts, and does nothing of what follows them for any customer. For
+    /// the customer that has it, merges of devices,
+    /// [`dai_conflicts`](Self::dai_conflicts) and the application of an
+    /// observation that clashes over the same account fail too. Deleting those
+    /// rows of the `dai conflicts` table once, when updating, resolves this.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns an error if a conflict of any customer is stored in the
+    /// earlier form, or if the database operation fails.
     ///
     /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
     pub fn apply_dai_retention(&self, now: i64) -> Result<()> {
@@ -1289,8 +1360,9 @@ impl Store {
     ///   it, and a verified O4, when that binding's evidence kind is
     ///   `DhcpLease`, `RadiusSession` or `Dhcpv6Lease` (never `ArpPair`),
     ///   attaches its machine account (or records a conflict if another
-    ///   device holds it) and moves the binding's last strong evidence time,
-    ///   alike when applied and when a recomputation replays it; O3 sets
+    ///   device holds it, see below) and moves the binding's last strong
+    ///   evidence time, alike when applied and when a recomputation replays
+    ///   it; O3 sets
     ///   the DHCP server flag, O7 widens a
     ///   service, O8 a software string and O22 adds a DNS name. None of them
     ///   creates a device or a binding.
@@ -1300,6 +1372,13 @@ impl Store {
     ///   binding, it still confirms an already-owned machine-account identifier
     ///   and touches its device; it attaches no unowned identifier and extends
     ///   no binding.
+    /// - **Conflicts.** A verified O4 whose machine account another device
+    ///   holds creates a conflict between the holder and the device of its
+    ///   binding: open, with a new random id and the O4's first and last seen
+    ///   times. If the account has a conflict, its times are widened; if that
+    ///   lacks one of the two devices, the device is added, the conflict
+    ///   becomes open, whatever its state was, and its version rises. The
+    ///   replay by a recomputation records no conflict.
     /// - **RADIUS sessions (O27).** The session key includes customer, site,
     ///   NAS IP, NAS id (including empty), session id and generation. Records
     ///   are ordered by body time. A Start after a Stop begins a generation;
@@ -1560,7 +1639,10 @@ impl Store {
     ///     string write none;
     ///   - `AccountFirstDevice`, if it is the first use of a device by an
     ///     account (see *Devices used*), or `PrivilegedAccountFirstDevice`
-    ///     instead if the account is marked privileged at that time.
+    ///     instead if the account is marked privileged at that time;
+    ///   - `ConflictOpened`, if it creates a conflict or adds a device to
+    ///     one, also to one that is open, with the conflict's id, the kind of
+    ///     its identifier and all devices it has then.
     ///
     ///   A value or role an operator set has no grade and counts as medium
     ///   or higher. A change of the type, the OS family or the roles is not
@@ -1571,10 +1653,11 @@ impl Store {
     ///   added. A recomputation of bindings writes nothing, and nor does an
     ///   observation whose time is before the end of the customer's learning
     ///   period, 7 days after its last-enabled time, or of a customer that
-    ///   has none. Nor is a service or software change written before 7 days
-    ///   after the device was created, or an account change before 7 days
-    ///   after the account's first seen time. The rows are written all the
-    ///   same, so nothing is reported later for them.
+    ///   has none, except `ConflictOpened`: the same devices would not report
+    ///   the conflict again later. Nor is a service or software change
+    ///   written before 7 days after the device was created, or an account
+    ///   change before 7 days after the account's first seen time. The rows
+    ///   are written all the same, so nothing is reported later for them.
     ///
     /// Applying reads no per-kind enablement: receipt drops disabled kinds
     /// when a send finishes. Turning one off leaves already queued rows
@@ -1653,6 +1736,10 @@ impl Store {
     /// value in the same version and import change entry; absent or empty
     /// leaves them alone. Invalid form, another holder (device id only), or a
     /// duplicate normalized value in an earlier request row refuses only that row.
+    /// The conflict over each account whose holder the row changes is deleted:
+    /// those of the accounts the device loses, and that of the account it
+    /// newly takes. An account the device held before and after keeps its
+    /// conflict, so importing the same row again leaves every conflict as it is.
     /// Form validation follows `set_dai_device_machine_account`; an existing
     /// account with an equal canonical name is linked regardless of kind or
     /// name form, without creating one. A MAC or
@@ -1700,7 +1787,9 @@ impl Store {
     /// activity and origin. Each absorbed device's row is deleted and its id
     /// becomes an alias of the survivor, reason merged; every alias,
     /// conflict, fixed IP and ownership history entry that named an
-    /// absorbed device names the survivor. Where one merged device's ACK
+    /// absorbed device names the survivor. A conflict left with one device is
+    /// deleted; another one keeps its id and its state, also when the survivor
+    /// was not in it before, and its version rises. Where one merged device's ACK
     /// took an address over from another's binding, the two now name one
     /// device and the ACK extends that binding instead, as a recomputation
     /// would replay it; likewise a verified O4 of an absorbed device's
@@ -1807,7 +1896,8 @@ impl Store {
     /// new device as its machine account device; logons naming the device
     /// split are not rewritten. The accounts that used the device split keep
     /// having used it and have used the new device too, at the same times, so
-    /// that neither is reported as one they had not used.
+    /// that neither is reported as one they had not used. The conflict over
+    /// each moved machine account is deleted.
     ///
     /// # Errors
     ///
@@ -2198,8 +2288,9 @@ impl Store {
     ///   effect, the device fixed there. None is the IP, one a device, two
     ///   or more [`DaiSubjectKind::Ambiguous`].
     ///
-    /// Verdicts and activities change no answer. Identifier conflicts lower
-    /// certainty without changing the subject. A device's subject id is `dev:<device id>`; any other is
+    /// Verdicts and activities change no answer. Open and acknowledged
+    /// identifier conflicts lower certainty without changing the subject. A
+    /// device's subject id is `dev:<device id>`; any other is
     /// `ip:<site token>/<IP>` for a multi-site customer with device
     /// identification on and the IP in one of its Intranet or Gateway
     /// networks, else `ip:<IP>`, the IP in canonical text form. The evidence
@@ -2254,8 +2345,9 @@ impl Store {
     ///
     /// Certainty is always computed. A device has high certainty only with
     /// continuous DHCP, `DHCPv6` or RADIUS bindings, before every lease expiry,
-    /// outside estimated tails after last strong evidence, and without conflicts
-    /// on any held identifier. All other device answers (including fixed IPs
+    /// outside estimated tails after last strong evidence, and without an open or
+    /// acknowledged conflict on any held identifier; a dismissed one has no
+    /// influence. All other device answers (including fixed IPs
     /// and device evidence gaps) have low certainty. IP and ambiguous answers
     /// and IP evidence gaps have no certainty. Static-IP evidence is currently
     /// supplied as an empty list to the central certainty calculation.
@@ -2349,6 +2441,11 @@ impl Store {
     /// trimmed, an empty one matching every device.
     /// `type_unknown` selects the devices whose type is empty or in conflict
     /// if `true`, the others if `false`.
+    ///
+    /// `open_conflict` selects, if `true`, the devices named in at least one
+    /// identifier conflict in the state open (see
+    /// [`dai_conflicts`](Self::dai_conflicts)), whether they hold the
+    /// identifier or claimed it, and the others if `false`.
     ///
     /// Each row also carries the tags, the owner and the criticality an
     /// operator set; the memo is in [`dai_device`](Self::dai_device) only.
@@ -2568,8 +2665,8 @@ impl Store {
     /// fixed IPs, every binding newest first with its end as
     /// [`dai_resolve`](Self::dai_resolve) reports it, its services (each
     /// "not seen" when last seen more than 30 days before `now`), software
-    /// strings, change history in version order and the old ids aliased to
-    /// it.
+    /// strings and the old ids aliased to it. Its change history is read with
+    /// [`dai_device_changes`](Self::dai_device_changes).
     ///
     /// The detail includes DHCP fingerprints of every MAC identifier held
     /// by the device, newest last seen first, and its observed attributes,
@@ -2626,6 +2723,103 @@ impl Store {
         now: i64,
     ) -> Result<Option<DaiDeviceDetail>> {
         self.dai().device_detail(customer_id, device, now)
+    }
+
+    /// Returns the page `page` selects of the change history of the device
+    /// `device` names, with the number of its entries, as one database
+    /// snapshot holds them.
+    ///
+    /// The history holds the entries of the device and of every old id
+    /// aliased to it, so that of a merge's survivor includes those of the
+    /// devices merged into it, in any number of steps. Each entry has the id
+    /// of the device it was recorded under and the version of that device.
+    /// An old id is followed to the current device; an id that names no
+    /// device of the customer has no entry.
+    ///
+    /// Entries are ordered by time, the newest first, which can differ from
+    /// the version order, since a late observation makes an entry of its own
+    /// time. Those of one time are ordered by the id they were recorded under
+    /// and then by version, the highest first. To read on, pass the
+    /// [`key`](crate::DaiDeviceChange::key) of the last entry of the page (of
+    /// the first, backward). It stays valid when the device is merged into
+    /// another between two pages, with either id as `device`.
+    ///
+    /// Retention deletes an entry 180 days after its time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_device_changes(
+        &self,
+        customer_id: u32,
+        device: Uuid,
+        page: &DaiPageRequest<DaiDeviceChangeKey>,
+    ) -> Result<DaiPage<DaiDeviceChange>> {
+        self.dai().device_changes(customer_id, device, page)
+    }
+
+    /// Returns the page `page` selects of the customer's identifier
+    /// conflicts, only those in one of `states` if given, with the number of
+    /// matching conflicts, as one database snapshot holds them at `now`.
+    ///
+    /// The latest last time comes first, and conflicts of one last time are
+    /// ordered by id. To read on, pass the [`key`](crate::DaiConflict::key)
+    /// of the last conflict of the page (of the first, backward).
+    ///
+    /// The devices of a conflict are given as
+    /// [`dai_change_feed`](Self::dai_change_feed) gives those of a change:
+    /// the current id, the representative name and the current IPs at `now`.
+    ///
+    /// Conflicts stored by the releases from 0.69.0 on that had no conflict
+    /// id and state are not converted. While the customer has one, this
+    /// function fails, and so do merges of the customer's devices and the
+    /// application of an observation that clashes over the same account;
+    /// [`apply_dai_retention`](Self::apply_dai_retention) fails whichever
+    /// customer has it. Deleting those rows of the `dai conflicts` table once,
+    /// when updating, resolves this.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a conflict of the customer is stored in the
+    /// earlier form, or if the database operation fails.
+    pub fn dai_conflicts(
+        &self,
+        customer_id: u32,
+        states: Option<&[DaiConflictState]>,
+        page: &DaiPageRequest<DaiConflictKey>,
+        now: i64,
+    ) -> Result<DaiPage<DaiConflict>> {
+        self.dai().conflict_list(customer_id, states, page, now)
+    }
+
+    /// Sets the state of the customer's identifier conflict of the id
+    /// `conflict`, in one transaction, and returns its version afterwards.
+    ///
+    /// `expected_version` is the version the caller read. An observation that
+    /// adds a device to the conflict raises it, so a conflict is never
+    /// dismissed with a device the caller did not see. Any of the three
+    /// states can be set from any other, which raises the version. Setting
+    /// the state the conflict has changes nothing, the time the state was set
+    /// included. Setting the state writes nothing to the change feed and
+    /// changes no device.
+    ///
+    /// # Errors
+    ///
+    /// Returns, inside the error and changing nothing, a
+    /// [`DaiDeviceError`](crate::DaiDeviceError): `UnknownConflict` if the id
+    /// names no conflict of the customer, as that of a deleted one or of
+    /// another customer's does not; `StaleConflictVersion`, with the stored
+    /// version, if `expected_version` is not it. Returns an error if the
+    /// database operation fails.
+    pub fn set_dai_conflict_state(
+        &self,
+        customer_id: u32,
+        conflict: Uuid,
+        expected_version: u64,
+        state: DaiConflictState,
+    ) -> Result<u64> {
+        self.dai()
+            .set_conflict_state(customer_id, conflict, expected_version, state, &now_nanos)
     }
 
     /// Searches the customer's devices and IP device rows for `text`, as one
@@ -3043,7 +3237,11 @@ impl Store {
     /// A changed mark records confirmation time, one operator version and change entry,
     /// and links an existing account with an equal canonical name regardless of kind or
     /// name form, without creating one. An identical sole mark
-    /// writes nothing, including confirmation time. No bindings or recomputation change.
+    /// writes nothing, including confirmation time, except that conflicts are
+    /// deleted as follows. No bindings or recomputation change.
+    /// The operator decides who holds the accounts, so the conflicts over every
+    /// account the device held and over the account set are deleted, also when
+    /// the device held only that account already.
     /// # Errors
     /// Returns `DaiDeviceError` for unknown device, stale version, invalid form or another
     /// holder (device id only), or a database error. Refusals write nothing.
@@ -3065,6 +3263,7 @@ impl Store {
     /// Removes all device machine accounts, following aliases, retaining their earlier owner.
     /// Clears existing matching accounts' machine device. A change writes one operator version
     /// and change entry; no marks means no write. No bindings or recomputation change.
+    /// The conflicts over the accounts removed are deleted.
     /// # Errors
     /// Returns `DaiDeviceError` for unknown devices or stale versions, or a database error.
     /// Refusals write nothing.
