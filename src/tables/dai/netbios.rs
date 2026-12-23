@@ -30,7 +30,8 @@
 //! of its writes that the replacement acts on also writes a row the
 //! replacement reads for update before its scans: creating a `DOMAIN\NAME`
 //! account writes the realms row of DOMAIN, and every logon, account
-//! evidence or evidence row naming an account writes that account's row.
+//! evidence, used device or evidence row naming an account writes that
+//! account's row.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -591,10 +592,10 @@ impl Dai<'_> {
     }
 
     /// Merges, within `txn`, the account `account` of the row `row` into the
-    /// account `survivor` at the time `now`: moves its logons, widens and
-    /// writes the survivor, deletes the account with its name index entries
-    /// and writes its alias. Its account evidence, the evidence rows naming
-    /// it and the aliases pointing at it are moved by
+    /// account `survivor` at the time `now`: moves its logons and the devices
+    /// it used, widens and writes the survivor, deletes the account with its
+    /// name index entries and writes its alias. Its account evidence, the
+    /// evidence rows naming it and the aliases pointing at it are moved by
     /// [`repoint_account_references`](Self::repoint_account_references).
     fn merge_account(
         &self,
@@ -644,6 +645,8 @@ impl Dai<'_> {
             Self::put_row(txn, &self.logons, &target, &combined)?;
             Self::delete_row(txn, &self.logons, &key)?;
         }
+
+        self.repoint_account_devices(txn, customer, account, survivor)?;
 
         self.delete_account(txn, customer, account, row)?;
         Self::put_row(

@@ -13,6 +13,7 @@ use super::{Addresses, Bindings, DeviceEdits, Env, Pending};
 use crate::tables::dai::{
     Dai, KeyWriter,
     account::body_canonical_name,
+    change_feed::FeedChange,
     device::{BindingRow, EvidenceRow, Identifier, OrderKey, address_key, evidence_key},
     kind_number,
     observed::mac_text,
@@ -149,6 +150,8 @@ impl Env<'_> {
             .map(Some)
     }
 
+    /// Applies an O27 at `site`, and returns the change its account's first
+    /// use of its device is, if it is one.
     #[allow(clippy::too_many_lines)] // Pair, repartition and replay one accounting record atomically.
     pub(super) fn apply_radius(
         &self,
@@ -156,7 +159,7 @@ impl Env<'_> {
         edits: &mut DeviceEdits,
         site: &str,
         pending: &Pending<'_>,
-    ) -> Result<()> {
+    ) -> Result<Option<FeedChange>> {
         let body = &pending.row.body;
         let DaiObservationBody::RadiusSession {
             time,
@@ -168,7 +171,7 @@ impl Env<'_> {
             ..
         } = body
         else {
-            return Ok(());
+            return Ok(None);
         };
         let prefix = KeyWriter::default()
             .u32(self.customer)
@@ -216,6 +219,8 @@ impl Env<'_> {
             records.extend(session.closing);
             Dai::delete_row(self.txn, &self.dai.radius_sessions, &key)?;
         }
+        // The account of a record not applied before.
+        let mut applied_account = None;
         if let Some(record) = records
             .iter_mut()
             .find(|r| r.hash == *pending.hash && r.evidence.slot_start == pending.slot_start)
@@ -235,6 +240,7 @@ impl Env<'_> {
             record.last_seen = record.last_seen.max(pending.row.last_seen);
         } else {
             let account = self.radius_account(body)?;
+            applied_account = account;
             records.push(RadiusRecord {
                 evidence: EvidenceRow {
                     slot_start: pending.slot_start,
@@ -369,7 +375,46 @@ impl Env<'_> {
             self.recompute(&mut address.bindings, site, ip, i64::MIN, None)?;
         }
         sessions.extend(peers);
-        self.derive_radius_devices(edits, &sessions)
+        self.derive_radius_devices(edits, &sessions)?;
+        match applied_account {
+            Some(account) => self.radius_first_use(body, account, *time),
+            None => Ok(None),
+        }
+    }
+
+    /// Records that `account` used the device of the O27 `body` at its time
+    /// `time`, if one of the account's sessions on the device, as derived by
+    /// now, starts at, continues through or ends at it.
+    ///
+    /// The application of the record calls this once, after everything it
+    /// derives again: a replay, which may give this and other records a
+    /// device or take it from them, records nothing.
+    fn radius_first_use(
+        &self,
+        body: &DaiObservationBody,
+        account: Uuid,
+        time: i64,
+    ) -> Result<Option<FeedChange>> {
+        let DaiObservationBody::RadiusSession {
+            calling_mac: Some(mac),
+            ..
+        } = body
+        else {
+            return Ok(None);
+        };
+        if vpn(body) {
+            return Ok(None);
+        }
+        let Some(device) = self.mac_owner(&mac_text(*mac), time)? else {
+            return Ok(None);
+        };
+        if !self
+            .dai
+            .has_device_account_at(self.txn, self.customer, (device, account), time)?
+        {
+            return Ok(None);
+        }
+        self.account_use(account, device, (time, time), time)
     }
 
     fn radius_records(&self, sessions: &Sessions) -> Vec<ReplayRecord> {

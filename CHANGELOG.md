@@ -5,6 +5,13 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.97.0](https://github.com/aicers/review-database/compare/0.96.0...0.97.0) - 2026-12-23
+
+### Added
+
+- [**breaking**] report the share of active IPs that resolve to a DAI device per site and record in the change feed when it falls below a threshold or recovers ([#1371](https://github.com/aicers/review-database/pull/1371))
+- [**breaking**] add tags, an owner and a criticality to DAI devices and refuse merges that would lose differing values ([#1352](https://github.com/aicers/review-database/pull/1352))
+
 ## [0.96.0](https://github.com/aicers/review-database/compare/0.95.1...0.96.0) - 2026-12-22
 
 ### Added

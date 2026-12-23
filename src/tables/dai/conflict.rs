@@ -25,7 +25,7 @@ use uuid::Uuid;
 use super::{
     Clock, Dai, DaiDeviceError, DaiFeedDevice, DaiIdentifier, DaiPage, DaiPageRequest, Snapshot,
     Txn,
-    change_feed::{FeedChange, FeedDevices},
+    change_feed::{FeedChange, FeedReader},
     customer_key,
     device::{Identifier, decode_identifier_key, identifier_key},
     device_read::page,
@@ -317,7 +317,7 @@ impl Dai<'_> {
         rows.sort_unstable_by_key(|(position, _)| *position);
         let selected = page(rows, request);
         // The devices are needed only for the rows returned on this page.
-        let mut devices = FeedDevices::new(self, &snapshot, customer, now);
+        let mut devices = FeedReader::new(self, &snapshot, customer, now);
         let rows = selected
             .rows
             .into_iter()
