@@ -6,7 +6,10 @@
 //!
 //! A replacement takes the customer's guard, as does the removal of a site,
 //! so of the two racing each other the later is checked again: no entry
-//! names a site that is not stored.
+//! names a site that is not stored. The deletion of the customer reads the
+//! guard too and deletes the sites with the table, and a customer without a
+//! stored site is refused even an empty table, so a replacement racing the
+//! deletion never leaves a table behind.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -141,6 +144,11 @@ impl Dai<'_> {
                     }
                     .into());
                 }
+            }
+            // A row would have been refused for its site; an empty table has
+            // none to refuse.
+            if sites.is_empty() {
+                return Err(DaiConfigError::NoStoredSite.into());
             }
             let table = DaiNetworkSites {
                 rows: sorted

@@ -812,6 +812,11 @@ pub enum DaiConfigError {
     /// A relay entry names a token that is not one of the customer's sites.
     #[error("no site has token {site:?}")]
     UnknownRelaySite { site: String },
+    /// The network-to-site table to store is empty and the customer has no
+    /// stored site, not even the default one: its DAI was never configured, or
+    /// the customer was deleted.
+    #[error("the customer has no stored site")]
+    NoStoredSite,
     /// The network-to-site table to store has more than
     /// [`DAI_NETWORK_SITES_MAX_ROWS`] rows.
     #[error("a network-to-site table has at most {DAI_NETWORK_SITES_MAX_ROWS} rows, not {count}")]

@@ -1070,7 +1070,8 @@ impl Store {
     /// The method reads and increments the customer's `dai site policy guard`
     /// row, as does [`remove_dai_site`](Self::remove_dai_site), so of the two
     /// racing each other the later is checked again, and no row ever names a
-    /// site that is not stored.
+    /// site that is not stored. [`delete_dai_customer`](Self::delete_dai_customer)
+    /// reads that row too, so a replacement racing it leaves no table behind.
     ///
     /// # Errors
     ///
@@ -1082,7 +1083,9 @@ impl Store {
     /// `UnknownNetworkSite` if a row names a token that is not one of the
     /// customer's stored sites, the default site included;
     /// `NotEndpointOfCustomer` if a `server` is not an endpoint of the
-    /// customer. Returns an error if the database operation fails.
+    /// customer; `NoStoredSite` if `rows` is empty and the customer has no
+    /// stored site, because its DAI was never configured or it was deleted.
+    /// Returns an error if the database operation fails.
     pub fn replace_dai_network_sites(
         &self,
         customer_id: u32,

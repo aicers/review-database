@@ -1246,6 +1246,50 @@ fn deleting_a_customer_removes_its_table_and_recorded_addresses_only() {
 }
 
 #[test]
+fn a_replacement_and_a_deletion_of_the_customer_racing_leave_no_table() {
+    // The deletion commits first: the retry finds revision 0, as expected, and
+    // must not store the table again, not even an empty one.
+    for with_row in [false, true] {
+        let (f, sites) = multi_setup();
+        let rows: Vec<DaiNetworkSite> = with_row
+            .then(|| row("10.0.0.0/8", None, &sites.east))
+            .into_iter()
+            .collect();
+        set_after_checks_hook(Box::new(|db| {
+            open_dai(db).delete_customer(CUSTOMER, &[]).unwrap();
+        }));
+        let error = f
+            .store
+            .replace_dai_network_sites(CUSTOMER, 0, &rows)
+            .unwrap_err();
+        if with_row {
+            assert!(matches!(
+                config_error(&error),
+                DaiConfigError::UnknownNetworkSite { .. }
+            ));
+        } else {
+            assert_eq!(config_error(&error), &DaiConfigError::NoStoredSite);
+        }
+        assert_eq!(f.store.dai_sites(CUSTOMER).unwrap(), []);
+        assert!(f.site_dump().iter().all(Vec::is_empty));
+        assert_eq!(f.table(), DaiNetworkSites::default());
+    }
+
+    // The replacement commits first: the deletion runs again and removes it.
+    let (f, _) = multi_setup();
+    set_before_commit_hook(Box::new(|db| {
+        assert_eq!(
+            open_dai(db)
+                .replace_network_sites(CUSTOMER, 0, &[])
+                .unwrap(),
+            1
+        );
+    }));
+    f.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
+    assert!(f.site_dump().iter().all(Vec::is_empty));
+}
+
+#[test]
 fn a_backup_keeps_the_table_and_the_recorded_addresses() {
     let (mut f, _) = multi_setup();
     fill(&f);
