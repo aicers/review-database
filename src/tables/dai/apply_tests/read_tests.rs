@@ -3062,6 +3062,7 @@ fn certainty_reads_actual_evidence_conflicts_and_fixed_ips() {
 }
 
 mod conflict_tests;
+mod endpoint_tests;
 mod enrichment_tests;
 
 /// Each number of a kind of host evidence, stored as the evidence kind of a

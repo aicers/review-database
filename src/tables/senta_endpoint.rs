@@ -91,6 +91,7 @@ pub use self::giganto_last_received::{
 pub use self::giganto_loss::{
     SentaEndpointGigantoLoss, SentaEndpointGigantoLossKey, SentaEndpointGigantoLossTable,
 };
+pub(super) use self::ip_history::next_period;
 pub use self::ip_history::{SentaEndpointIpHistory, SentaEndpointIpHistoryTable};
 pub use self::shell_close_statement::{
     SentaEndpointShellCloseStatement, SentaEndpointShellCloseStatementOutcome,

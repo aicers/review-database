@@ -196,6 +196,19 @@
 //!   endpoint's own address from one in a server's record; see
 //!   `address_site`, which has the rules that decide the site of each.
 //!
+//! Four more tie the enrolled endpoints to the devices; see `endpoint`:
+//!
+//! - `dai endpoint reports`: the latest status report of each endpoint, keyed
+//!   by (customer, endpoint);
+//! - `dai endpoint addresses`: the last time of each period in which an
+//!   endpoint reported an address, keyed by (customer, endpoint, IP, first
+//!   seen);
+//! - `dai endpoints`: the first report time, the hardware last taken over, the
+//!   VDI state, the audit policy, the OS family, the duplicated key mark and
+//!   the operator mark of each endpoint, keyed by (customer, endpoint);
+//! - `dai endpoint hardware`: the endpoints that have each hardware identifier
+//!   now, keyed by (customer, identifier kind and value, endpoint).
+//!
 //! Six more hold active query settings and display-only results; see `active_query`:
 //!
 //! - `dai active query settings` and `dai active query sites`: customer and site settings;
@@ -261,6 +274,7 @@ mod device;
 mod device_read;
 mod device_retention;
 mod duplicate_candidate;
+mod endpoint;
 mod hash;
 mod host;
 mod host_state;
@@ -346,6 +360,11 @@ pub use self::duplicate_candidate::{
     DaiDuplicateCandidate, DaiDuplicateCandidateError, DaiDuplicateCandidatePageKey,
     DaiDuplicateCandidateState, DaiDuplicateDevice, DaiDuplicateEvidence, DaiSharedFingerprint,
     DaiSharedName,
+};
+pub use self::endpoint::{
+    DAI_PROCESS_MAX_ENDPOINTS, DaiAuditPolicyState, DaiDeviceEndpoint, DaiEndpointAddress,
+    DaiEndpointHardware, DaiEndpointReport, DaiEndpointReportTimes, DaiReportedEndpoint,
+    DaiVdiState,
 };
 pub use self::hash::{DaiNetworks, dai_network_digest};
 pub use self::host::{
@@ -1085,8 +1104,10 @@ thread_local! {
     /// counts, the next coverage evaluation that writes, the next store of
     /// host observations or of an extractor status that writes, the next
     /// store of a part or confirmation of host snapshots that writes, the next
-    /// application of host observations, or the last transaction of the next
-    /// customer deletion that deletes its settings, commits.
+    /// application of host observations, the next store of an endpoint's
+    /// report that writes, the next processing of endpoints, or the last
+    /// transaction of the next customer deletion that deletes its settings,
+    /// commits.
     static BEFORE_COMMIT: std::cell::RefCell<Option<TestHook>> =
         const { std::cell::RefCell::new(None) };
     /// A hook the tests run once, in the thread that set it, in the next
@@ -1443,7 +1464,11 @@ pub(crate) struct Dai<'d> {
     unknown_site_addresses: Map<'d>,
     /// The enrolled endpoints, which the `senta` writers write; only read
     /// here.
+    senta_endpoints: Map<'d>,
+    endpoint_reports: Map<'d>,
+    endpoint_addresses: Map<'d>,
     endpoints: Map<'d>,
+    endpoint_hardware: Map<'d>,
 }
 
 impl<'d> Dai<'d> {
@@ -1538,7 +1563,11 @@ impl<'d> Dai<'d> {
             host_snapshot_parts: Map::open(db, super::DAI_HOST_SNAPSHOT_PARTS)?,
             network_sites: Map::open(db, super::DAI_NETWORK_SITES)?,
             unknown_site_addresses: Map::open(db, super::DAI_UNKNOWN_SITE_ADDRESSES)?,
-            endpoints: Map::open(db, super::SENTA_ENDPOINTS)?,
+            senta_endpoints: Map::open(db, super::SENTA_ENDPOINTS)?,
+            endpoint_reports: Map::open(db, super::DAI_ENDPOINT_REPORTS)?,
+            endpoint_addresses: Map::open(db, super::DAI_ENDPOINT_ADDRESSES)?,
+            endpoints: Map::open(db, super::DAI_ENDPOINTS)?,
+            endpoint_hardware: Map::open(db, super::DAI_ENDPOINT_HARDWARE)?,
         })
     }
 
@@ -2531,6 +2560,9 @@ impl<'d> Dai<'d> {
         self.delete_customer_rows(customer_id)?;
         // Nothing stores host evidence once the DAI settings are gone.
         self.delete_customer_host_rows(customer_id)?;
+        // Nor does anything store or process an endpoint's report then. An
+        // approval still stores a VDI state, but a deletion job refuses it.
+        self.delete_customer_endpoint_rows(customer_id)?;
         // An evaluation of the checks stops once the DAI settings are gone,
         // so none adds a row after this.
         self.delete_customer_checks(customer_id)

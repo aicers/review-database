@@ -221,8 +221,9 @@ pub enum DaiFeedChange {
         account: DaiFeedAccount,
         device: DaiFeedDevice,
     },
-    /// Several devices claimed one identifier: an observation created the
-    /// conflict or added a device to it.
+    /// Several devices claimed one identifier, or endpoints that are not one
+    /// machine share a hardware identifier: an observation, or the report of an
+    /// endpoint, created the conflict or added a device to it.
     ConflictOpened {
         /// The id of the conflict, as
         /// [`Store::dai_conflicts`](crate::Store::dai_conflicts) lists it

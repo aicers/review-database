@@ -164,6 +164,13 @@ pub enum DaiIdentifierKind {
     OperatorAssetId,
     /// A machine account, as `<CNAME>@<REALM>` ASCII-uppercased.
     MachineAccount,
+    /// The id of an enrolled endpoint, lowercase hyphenated.
+    EndpointId,
+    /// The hash of the machine id an endpoint reports, in lowercase hex.
+    MachineIdHash,
+    /// The SMBIOS UUID an endpoint reports, lowercase hyphenated, followed by
+    /// `/` and the serial number if that is usable.
+    Smbios,
 }
 
 /// A strong identifier of a device: its kind and its value.
@@ -393,6 +400,9 @@ impl From<DaiIdentifierKind> for IdentifierKind {
             DaiIdentifierKind::Mac => Self::Mac,
             DaiIdentifierKind::OperatorAssetId => Self::OperatorAssetId,
             DaiIdentifierKind::MachineAccount => Self::MachineAccount,
+            DaiIdentifierKind::EndpointId => Self::EndpointId,
+            DaiIdentifierKind::MachineIdHash => Self::MachineIdHash,
+            DaiIdentifierKind::Smbios => Self::Smbios,
         }
     }
 }
@@ -403,6 +413,9 @@ impl From<IdentifierKind> for DaiIdentifierKind {
             IdentifierKind::Mac => Self::Mac,
             IdentifierKind::OperatorAssetId => Self::OperatorAssetId,
             IdentifierKind::MachineAccount => Self::MachineAccount,
+            IdentifierKind::EndpointId => Self::EndpointId,
+            IdentifierKind::MachineIdHash => Self::MachineIdHash,
+            IdentifierKind::Smbios => Self::Smbios,
         }
     }
 }
@@ -989,6 +1002,10 @@ impl Dai<'_> {
         let survivor_row = &edits.existing(self, txn, customer, survivor)?.row;
         let merged: Vec<&DeviceRow> = std::iter::once(survivor_row).chain(&rows).collect();
         let context = merged_context(&merged, choices)?;
+        let endpoints = merged
+            .iter()
+            .map(|row| row.endpoints())
+            .collect::<Result<Vec<_>>>()?;
 
         // Serialize the shared-address scan with replacements, including additions
         // that leave an existing owner's role and device row unchanged. Refusal
@@ -1033,6 +1050,14 @@ impl Dai<'_> {
             edit.clear_context()?;
             edit.mark(ChangeKind::Merged, survivor);
             edit.delete();
+        }
+
+        // The operator decided that the endpoints of several devices are of
+        // one.
+        if endpoints.iter().filter(|held| !held.is_empty()).count() > 1 {
+            for endpoint in endpoints.into_iter().flatten() {
+                self.place_by_operator(txn, customer, endpoint)?;
+            }
         }
 
         // The accounts of the absorbed devices' machine accounts.
@@ -1283,6 +1308,7 @@ impl Dai<'_> {
             }
             .into());
         }
+        let (chosen, endpoints) = self.split_with_hardware(txn, customer, &held, chosen)?;
         if held.iter().all(|id| chosen.contains(id)) {
             return Err(DaiDeviceError::SplitAllIdentifiers.into());
         }
@@ -1295,7 +1321,10 @@ impl Dai<'_> {
         // The moved identifiers belonged to the new device whenever they
         // belonged to the original one.
         let from = BTreeSet::from([original]);
-        for id in chosen {
+        for endpoint in endpoints {
+            self.place_by_operator(txn, customer, endpoint)?;
+        }
+        for id in &chosen {
             if let Some(mut row) = self.identifier_in(txn, customer, id)?
                 && row.rename(&from, new)
             {
@@ -1303,6 +1332,8 @@ impl Dai<'_> {
             }
             if id.kind == IdentifierKind::MachineAccount {
                 self.set_machine_account_device(txn, customer, &id.value, new)?;
+            }
+            if id.kind == IdentifierKind::MachineAccount || id.kind.is_endpoint_hardware() {
                 self.delete_conflict(txn, customer, id)?;
             }
         }
@@ -1419,7 +1450,7 @@ impl Dai<'_> {
         }
         edit.mark(ChangeKind::Split, original);
         let edit = edits.existing(self, txn, customer, original)?;
-        for id in chosen {
+        for id in &chosen {
             edit.remove_identifier(id);
         }
         if asset.is_some() {

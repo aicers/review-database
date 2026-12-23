@@ -1,5 +1,6 @@
 //! The identifier conflicts of device identification (DAI): the devices
-//! that claimed one machine account, and what an operator made of it.
+//! that claimed one machine account, or whose endpoints have one hardware
+//! identifier, and what an operator made of it.
 //!
 //! A `dai conflicts` row has the key of the identifier's row in `dai device
 //! identifiers`, and an id of its own, by which operators and the change
@@ -8,10 +9,15 @@
 //! other. A lookup by id scans the customer's rows, which are few.
 //!
 //! An observation creates a row, adds a device to it or widens its times
-//! ([`Dai::record_conflict`]). A merge renames its devices and deletes a row
-//! left with one ([`Dai::merge_conflicts`]). An operator decision about who
-//! holds the account deletes the row ([`Dai::delete_conflict`]), and so does
+//! ([`Dai::record_conflict`]), and so does the report of an endpoint (see
+//! `endpoint`). A merge renames its devices and deletes a row left with one
+//! ([`Dai::merge_conflicts`]). An operator decision about who holds the
+//! identifier deletes the row ([`Dai::delete_conflict`]), and so does
 //! retention, the customer's history period after its last time.
+//!
+//! A conflict over a machine account names at least two devices. One over a
+//! hardware identifier names the devices the endpoints sharing it are on,
+//! which is one device if an operator put them together.
 //!
 //! An earlier form of the row held only the devices and the times. A row
 //! stored in it is not converted, and reading it is an error.
@@ -48,7 +54,8 @@ pub enum DaiConflictState {
     Dismissed,
 }
 
-/// A machine account several devices claimed.
+/// An identifier in dispute: a machine account several devices claimed, or a
+/// hardware identifier of endpoints that are not one machine.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiConflict {
     /// A random UUID v4. A conflict over the same account that arises after
@@ -58,7 +65,9 @@ pub struct DaiConflict {
     pub version: u64,
     pub identifier: DaiIdentifier,
     /// The holder of the identifier and every device that claimed it, as
-    /// they are when the conflict is read, ordered by the ids stored.
+    /// they are when the conflict is read, ordered by the ids stored. For a
+    /// hardware identifier, the devices of the endpoints that share it: only
+    /// one if an operator put two of them on one device.
     pub devices: Vec<DaiFeedDevice>,
     /// The earliest time an observation of the conflict was seen.
     pub first_seen: i64,
@@ -106,8 +115,9 @@ impl PartialOrd for DaiConflictKey {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct ConflictRow {
     /// The devices involved: the holder of the identifier and every device
-    /// that claimed it. A merge renames them, so each has a `dai devices`
-    /// row.
+    /// that claimed it, or, for a hardware identifier, the devices of the
+    /// endpoints that share it. A merge renames them, so each has a `dai
+    /// devices` row.
     pub(super) devices: BTreeSet<Uuid>,
     pub(super) first: i64,
     pub(super) last: i64,
@@ -134,7 +144,8 @@ impl ConflictRow {
 impl Dai<'_> {
     /// Records within `txn`, at `now`, that the second device of `devices`
     /// claimed `id`, which the first holds, in an observation seen from the
-    /// first to the second time of `seen`.
+    /// first to the second time of `seen`; or, for a hardware identifier, that
+    /// endpoints of the two share it, where the two can be the same device.
     ///
     /// Creates an open conflict, or widens the times of the stored one. If
     /// that lacks one of the devices, it is added and the conflict is open
@@ -204,7 +215,8 @@ impl Dai<'_> {
     }
 
     /// Makes every conflict naming a device of `absorbed` name `survivor`
-    /// instead within `txn`, and deletes those left with one device.
+    /// instead within `txn`, and deletes those left with one device, except
+    /// one that named only one before.
     ///
     /// The caller has read the row of each of the devices for update, which
     /// an observation adding one of them to a conflict writes.
@@ -225,9 +237,12 @@ impl Dai<'_> {
             else {
                 continue;
             };
+            // A conflict that named one device already, that of two endpoints
+            // of it an operator put together, still tells of them.
+            let named_one = row.devices.len() == 1;
             row.devices.retain(|device| !absorbed.contains(device));
             row.devices.insert(survivor);
-            if row.devices.len() > 1 {
+            if named_one || row.devices.len() > 1 {
                 row.raise_version();
                 Self::put_row(txn, &self.conflicts, &key, &row)?;
             } else {

@@ -60,7 +60,7 @@ use super::{
     observation::{DaiBatchError, IdHash, MAX_STRING_LEN, check_part, check_slot_start},
     retention::HistoryStarts,
 };
-use crate::{EXCLUSIVE, SentaEndpoint, tables::senta_endpoint::trust, types::FromKeyValue};
+use crate::EXCLUSIVE;
 
 /// The default number of observations one
 /// [`Store::apply_dai_host_observations`](crate::Store::apply_dai_host_observations)
@@ -145,6 +145,10 @@ pub struct DaiHostCollectionStatus {
     /// The same of the addresses in the records of servers, such as the
     /// client of a logon.
     pub unknown_site_record_networks: Vec<DaiUnknownSiteNetwork>,
+    /// The number of Windows endpoints whose latest status report was received
+    /// in the 24 hours before "now" and says that the audit policy is off, so
+    /// that they log no logon.
+    pub windows_audit_policy_off: usize,
 }
 
 /// Why the host records of a time range may be missing.
@@ -579,14 +583,9 @@ impl Dai<'_> {
         customer: u32,
         endpoint: Uuid,
     ) -> Result<bool> {
-        let key = trust::keys::endpoint(endpoint);
-        let Some(value) = reader
-            .value(&self.endpoints, &key)
-            .context("cannot read the senta endpoints")?
-        else {
-            return Ok(false);
-        };
-        Ok(SentaEndpoint::from_key_value(&key, &value)?.customer_id == customer)
+        Ok(self
+            .senta_endpoint_in(reader, endpoint)?
+            .is_some_and(|row| row.customer_id == customer))
     }
 
     /// Returns the customer's settings within `txn`, reading its guard,
@@ -954,6 +953,11 @@ impl Dai<'_> {
                 customer,
                 AddressSource::ServerRecord,
                 now,
+            )?,
+            windows_audit_policy_off: self.windows_audit_policy_off(
+                &snapshot,
+                customer,
+                now.saturating_sub(ENDPOINT_COUNT_AGE)..=now,
             )?,
         })
     }

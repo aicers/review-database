@@ -201,7 +201,8 @@ impl From<ChangeOp> for DaiChangeOp {
 /// What made a device change.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DaiChangeSource {
-    /// An observation of the kind; `None` for a kind number no kind has.
+    /// An observation of the kind; `None` for a kind number no kind has. The
+    /// reports of an endpoint are of the kind `EndpointReport`.
     Observation(Option<DaiObservationKind>),
     /// An operator import.
     Import,
@@ -218,6 +219,10 @@ pub enum DaiChangeSource {
         /// The version applied.
         to: PackVersion,
     },
+    /// The rule that detaches an endpoint from its device when its hardware
+    /// turns out to be cloned; see
+    /// [`Store::process_dai_endpoints`](crate::Store::process_dai_endpoints).
+    Automatic,
 }
 
 impl From<ChangeSource> for DaiChangeSource {
@@ -228,6 +233,7 @@ impl From<ChangeSource> for DaiChangeSource {
             ChangeSource::Operator => Self::Operator,
             ChangeSource::Expiry => Self::Expiry,
             ChangeSource::RuleRecompute { from, to } => Self::RuleRecompute { from, to },
+            ChangeSource::Automatic => Self::Automatic,
         }
     }
 }
@@ -1788,7 +1794,10 @@ impl Dai<'_> {
             let matched = match id.kind {
                 IdentifierKind::Mac => DaiSearchMatchKind::Mac,
                 IdentifierKind::OperatorAssetId => DaiSearchMatchKind::AssetId,
-                IdentifierKind::MachineAccount => return Ok(()),
+                IdentifierKind::MachineAccount
+                | IdentifierKind::EndpointId
+                | IdentifierKind::MachineIdHash
+                | IdentifierKind::Smbios => return Ok(()),
             };
             let device = self.current_or_same(snapshot, customer, device)?;
             found.push(matched, DaiSearchTarget::Device(device));

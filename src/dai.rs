@@ -180,6 +180,136 @@
 //! An online restore refuses an older backup lacking either table, without a
 //! format-version change or migration.
 //!
+//! # Endpoints
+//!
+//! An enrolled endpoint is on the device that holds its id, and a machine
+//! that is reinstalled, whose endpoint gets a new id, is recognized by the
+//! hardware it reports. Four tables hold what this needs:
+//!
+//! - `dai endpoint reports`: the latest status report of each endpoint,
+//!   without its addresses;
+//! - `dai endpoint addresses`: the periods in which an endpoint reported each
+//!   address, formed as in the endpoint IP history
+//!   ([`SentaEndpointIpHistoryTable`](crate::SentaEndpointIpHistoryTable)): a
+//!   gap of more than 15 minutes starts a new one. That history is read by
+//!   address, this table by endpoint;
+//! - `dai endpoints`: per endpoint, the time of its first report, the hardware
+//!   last taken over, whether it is a virtual desktop (VDI), its audit policy
+//!   and OS family, until when its key counts as duplicated, and whether an
+//!   operator placed it on its device;
+//! - `dai endpoint hardware`: the endpoints that have each hardware identifier
+//!   now.
+//!
+//! ## What the caller does
+//!
+//! 1. It passes whether the endpoint is a VDI to
+//!    [`Store::approve_senta_endpoint_enrollment`] and
+//!    [`Store::reapprove_senta_endpoint_enrollment`].
+//! 2. It passes every status report to [`Store::store_dai_endpoint_report`],
+//!    which only stores it.
+//! 3. It passes every `DuplicateKey` event to
+//!    [`Store::record_dai_duplicate_key`].
+//! 4. About once a minute, for each customer with device identification on, it
+//!    lists the endpoints with [`Store::dai_reported_endpoints`] and passes
+//!    those whose report it has not processed yet to
+//!    [`Store::process_dai_endpoints`], at most
+//!    [`DAI_PROCESS_MAX_ENDPOINTS`](crate::DAI_PROCESS_MAX_ENDPOINTS) at a
+//!    time. It remembers in memory which reports it has processed, and so
+//!    processes every endpoint once after a restart, which changes nothing
+//!    that was processed before. It keeps one
+//!    [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) for all of
+//!    these calls.
+//!
+//! With device identification off nothing but the VDI state is written.
+//!
+//! ## Identifiers
+//!
+//! An endpoint gives a device up to three strong identifiers
+//! ([`DaiIdentifierKind`](crate::DaiIdentifierKind)): `EndpointId`, its id, and
+//! the *hardware identifiers* `MachineIdHash`, the hash of the machine id in
+//! hex, and `Smbios`, the SMBIOS UUID in lowercase, followed by `/` and the
+//! serial number, without surrounding whitespace, if that is usable.
+//!
+//! - Values that firmware leaves unset count as absent. A UUID is unusable if
+//!   it is no UUID, all `0`, all `f`, `03000200-0400-0500-0006-000700080009`
+//!   or `12345678-1234-5678-90ab-cddeefaabbcc`; there is no `Smbios` then. A
+//!   serial number is unusable if, ignoring case and surrounding whitespace,
+//!   it is shorter than 4 characters, one repeated character, or one of `To be
+//!   filled by O.E.M.`, `Default string`, `System Serial Number`, `Not
+//!   Specified`, `Not Applicable`, `None`, `Unknown`, `0123456789` and
+//!   `123456789`.
+//! - Only an endpoint known not to be a VDI has hardware identifiers. One
+//!   approved before the state was stored is unknown, and has none until it is
+//!   approved again.
+//! - Evidence does not age out for any of the three. A device with one keeps
+//!   its other identifiers when their evidence ages, and becomes "not seen"
+//!   after 90 days, as one with a MAC or an operator asset id.
+//! - [`Store::dai_search`] does not match them.
+//!
+//! Two endpoints of a customer have the **same hardware** if both have an
+//! `Smbios` and it is equal, or if at least one has none and their
+//! `MachineIdHash` is equal. The identifier compared is the one they *share*.
+//!
+//! ## Rules
+//!
+//! [`Store::process_dai_endpoints`] applies them to the latest report of each
+//! endpoint. "Report time" is when that was received.
+//!
+//! - **Changed hardware.** The device follows the endpoint id, so the endpoint
+//!   stays on its device. A hardware identifier it no longer has leaves the
+//!   device at the report time, unless another endpoint of the device has it.
+//!   A new one is added if no device holds it. If another device holds it, it
+//!   stays there, and if an endpoint of that device has the same hardware, a
+//!   conflict over the identifier the two share is recorded. A VDI state
+//!   changed by a re-approval counts as changed hardware.
+//! - **Reinstallation.** An endpoint without a device is put on the device of
+//!   another endpoint with the same hardware, that of the one that reported
+//!   last if there are several. It is not if it is alive at the same time as
+//!   any endpoint with the same hardware, if the identifier the two share has
+//!   an open or acknowledged conflict, or if an operator placed it. The device
+//!   gets the endpoint id and those hardware identifiers of the endpoint that
+//!   no device holds; one another device holds stays there without a conflict.
+//! - **Alive at the same time.** Two endpoints with the same hardware are if
+//!   their reports of the last 30 minutes came in the order A, B, A, B, with
+//!   others possibly in between. A, B, A is not enough: that is a machine with
+//!   two operating systems, restarted twice. The hardware was cloned then: if
+//!   both are on one device, the one enrolled later is *detached*, unless an
+//!   operator placed it, and a conflict over the identifier they share names
+//!   the devices the two are on afterwards, which is one device if an operator
+//!   placed the endpoint there. Nothing is recorded while one of the two has no
+//!   device.
+//! - **Detaching** creates a device that holds the endpoint id from "now" on.
+//!   An open binding of the old device whose evidence identifier moves with it
+//!   ends at "now", as if its end had been observed, and the next evidence
+//!   opens one of the new device. Everything else stays with the old device:
+//!   the ownership before "now", ended bindings, open bindings started by other
+//!   identifiers, hardware identifiers, machine accounts and everything an
+//!   operator set.
+//! - **Last seen.** The report time becomes the last seen time of the
+//!   endpoint's device if that is at least a day earlier. A device that is "not
+//!   seen" becomes active, as with an observation.
+//! - **Duplicated key.** For 24 hours after a `DuplicateKey` event two machines
+//!   may report under one endpoint id. A report received until then, whenever
+//!   it is processed, leaves the hardware of the endpoint as it is and does not
+//!   put it on a device.
+//! - **Operators.** An endpoint an operator placed on its device, by a merge of
+//!   devices of which at least two have an endpoint or by a split that moves
+//!   it, is never moved by these rules. Only conflicts are recorded for it.
+//!
+//! An endpoint no rule finds a device for has none, and none is created for
+//! it. The changes of a device have the source `EndpointReport`
+//! ([`DaiChangeSource::Observation`](crate::DaiChangeSource::Observation)) at
+//! the report time, and those of a detachment the source
+//! [`DaiChangeSource::Automatic`](crate::DaiChangeSource::Automatic) at "now".
+//! They are not in the change feed, except `ConflictOpened`.
+//!
+//! [`Store::dai_device_endpoints`] and [`Store::dai_endpoint_device`] read
+//! which endpoints are on which device.
+//!
+//! An online restore refuses an older backup lacking the four tables, without
+//! a format-version change or migration. They start empty and are not filled
+//! from the status reports stored before.
+//!
 //! # Unregistered ranges
 //!
 //! Per sensor and per UTC date, an agent also sends the counts of the
@@ -200,12 +330,12 @@
 //!
 //! [`Store::apply_dai_slot`] turns a sensor's pending observations into
 //! *devices*, each identified by a random UUID v4 and holding strong
-//! identifiers (a MAC, an operator asset id, a machine account), into
-//! *bindings*, a device holding an IP address at a site from a start to an
-//! end, and into device attributes. A (site, IP) with no binding at a time
-//! is an *IP device*: a placeholder, never a row. O1 means `DhcpLease`, O3
-//! `DhcpServer`, O4 `Kerberos`, O5 `Ntlm`, O7 `Service`, O8 `SoftwareString`
-//! and O22 `DnsName`.
+//! identifiers (a MAC, an operator asset id, a machine account, and those of
+//! an endpoint, see above), into *bindings*, a device holding an IP address
+//! at a site from a start to an end, and into device attributes. A (site, IP)
+//! with no binding at a time is an *IP device*: a placeholder, never a row.
+//! O1 means `DhcpLease`, O3 `DhcpServer`, O4 `Kerberos`, O5 `Ntlm`, O7
+//! `Service`, O8 `SoftwareString` and O22 `DnsName`.
 //!
 //! An operator changes them with [`Store::import_dai_devices`],
 //! [`Store::merge_dai_devices`], [`Store::split_dai_device`],
@@ -268,9 +398,13 @@
 //!
 //! When an observation shows a device claiming a machine account another
 //! device holds, the account stays where it is and the two devices are
-//! recorded as a *conflict*, one per account. A conflict has a random id, a
-//! *version*, raised by each change of its devices or its state and only
-//! then, its first and last times, and a *state*
+//! recorded as a *conflict*, one per account. The reports of endpoints that
+//! are not one machine but share a hardware identifier make a conflict over
+//! that (see "Endpoints" above), which follows the same rules. It names the
+//! devices the endpoints are on, which can be a single one.
+//!
+//! A conflict has a random id, a *version*, raised by each change of its
+//! devices or its state and only then, its first and last times, and a *state*
 //! ([`DaiConflictState`](crate::DaiConflictState)):
 //!
 //! - *open*: nobody has looked at it;
@@ -288,11 +422,17 @@
 //! [`Store::dai_conflicts`] lists the conflicts, and
 //! [`Store::set_dai_conflict_state`] sets the state of one, given the version
 //! the caller read, so that a device that joined meanwhile is not dismissed
-//! unseen. Other operator operations change conflicts too:
+//! unseen. [`Store::process_dai_endpoints`] likewise creates, joins and widens
+//! a conflict over a hardware identifier. While that is open or acknowledged,
+//! it puts no endpoint on a device by the identifier.
+//!
+//! Other operator operations change conflicts too:
 //!
 //! - a merge makes a conflict name the survivor instead of the absorbed
-//!   devices, and deletes it if that leaves one device;
-//! - a split deletes the conflicts over the machine accounts it moves;
+//!   devices, and deletes it if that leaves one device, unless it named only
+//!   one before;
+//! - a split deletes the conflicts over the machine accounts and hardware
+//!   identifiers it moves;
 //! - [`Store::set_dai_device_machine_account`] and
 //!   [`Store::remove_dai_device_machine_account`] delete those over every
 //!   account the device held and over the account set;
@@ -361,7 +501,8 @@
 //! type, OS family or roles, a new service, a new version of SSH server
 //! software, the first use of a device by an account, one kind for
 //! privileged accounts and one for the others, and `ConflictOpened`, a
-//! conflict created or joined by another device. Two, `CoverageLow` and
+//! conflict created or joined by another device, which
+//! [`Store::process_dai_endpoints`] writes too. Two, `CoverageLow` and
 //! `CoverageRecovered`, are written by [`Store::evaluate_dai_coverage`], and
 //! the last one, `CheckMatched`, by [`Store::evaluate_dai_checks`]. The
 //! functions say when. A change made by an operator, an import, a merge, a
@@ -600,15 +741,16 @@ use crate::{
     DaiBulkContextEdit, DaiCheckMatch, DaiCheckMatchKey, DaiCheckSettings, DaiChecks,
     DaiCollectionStatus, DaiConflict, DaiConflictKey, DaiConflictState, DaiCoverage,
     DaiCustomerChecks, DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit,
-    DaiDeviceDetail, DaiDeviceFilter, DaiDeviceListRow, DaiDeviceTag, DaiDuplicateCandidate,
-    DaiDuplicateCandidatePageKey, DaiFeedPage, DaiFeedRequest, DaiHostBacklog,
-    DaiHostCollectionStatus, DaiHostGap, DaiHostSnapshotOutcome, DaiHostState, DaiIdentifier,
-    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
-    DaiNames, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites,
-    DaiOperatorClassification, DaiPage, DaiPageRequest, DaiPendingHead, DaiRecomputeState,
-    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
-    DaiResolveOptions, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry,
-    DaiSharedIps, DaiSite, DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
+    DaiDeviceDetail, DaiDeviceEndpoint, DaiDeviceFilter, DaiDeviceListRow, DaiDeviceTag,
+    DaiDuplicateCandidate, DaiDuplicateCandidatePageKey, DaiEndpointAddress, DaiEndpointReport,
+    DaiEndpointReportTimes, DaiFeedPage, DaiFeedRequest, DaiHostBacklog, DaiHostCollectionStatus,
+    DaiHostGap, DaiHostSnapshotOutcome, DaiHostState, DaiIdentifier, DaiImportOutcome,
+    DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey, DaiNames,
+    DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites, DaiOperatorClassification,
+    DaiPage, DaiPageRequest, DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites,
+    DaiReportedEndpoint, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError, DaiResolveOptions,
+    DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSite,
+    DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -1288,12 +1430,18 @@ impl Store {
     /// checks ([`evaluate_dai_checks`](Self::evaluate_dai_checks)) wrote
     /// meanwhile; then its host observations, in every state, its recorded
     /// addresses without a site, its host status, its host gaps, its host
-    /// state tables and the held parts of host snapshots, which nothing adds
-    /// to once the settings and sites are gone; and last the matches and
-    /// states of its checks. An evaluation racing the transaction that deletes
-    /// the settings conflicts with it, and then finds device identification
-    /// off. Every customer-keyed row is deleted after every sensor-keyed one,
-    /// so an application racing the deletion conflicts on the pending
+    /// state tables and the held parts of host snapshots, and its endpoints'
+    /// reports, address periods, rows and hardware index, with any device that
+    /// [`process_dai_endpoints`](Self::process_dai_endpoints) detached an
+    /// endpoint to meanwhile, which no observation, snapshot or report adds to
+    /// once the settings and sites are gone; and last the matches and states of
+    /// its checks. The approval of an endpoint stores its VDI state whatever
+    /// the settings, so the customer's deletion job, which refuses approvals,
+    /// is to be created before this is called. An evaluation racing the
+    /// transaction that deletes the settings conflicts with it, and then finds
+    /// device identification off. Every customer-keyed row is deleted after
+    /// every sensor-keyed one, so an application racing the deletion conflicts
+    /// on the pending
     /// observations it reads. The restore generation, the global active query
     /// range guard, the classification packs and the rest of the recompute,
     /// which belong to no customer, stay. An interrupted call repeated with
@@ -1484,6 +1632,10 @@ impl Store {
     /// recorded more than 24 hours ago. The host status, the stored host state
     /// tables and the network-to-site table have no age limit.
     ///
+    /// It deletes the periods in which an endpoint reported an address 30 days
+    /// after their last time. The other rows of an endpoint stay as long as the
+    /// endpoint, also with device identification off.
+    ///
     /// Active query answers last seen and IP states last queried longer ago
     /// than the history period, and active query daily counts dated more than
     /// 30 days before `now`'s UTC date, are deleted, including those of removed
@@ -1502,13 +1654,18 @@ impl Store {
     ///    plus inactivity time is before `now` that time as its end, marked
     ///    estimated (a rule applying an observation timed before it treats
     ///    the binding as it did before the end was written);
-    /// 3. makes every active device holding a MAC or an operator asset id
+    /// 3. makes every active device holding a MAC, an operator asset id, an
+    ///    endpoint id or a hardware identifier of an endpoint
     ///    last seen more than 90 days ago "not seen", with one change entry
     ///    of source expiry; a device no observation has applied to yet, as
     ///    one an import created, has no last seen time and counts from its
     ///    creation, until the first observation applied to it sets its
     ///    first and last seen times and makes it active; a hidden device
-    ///    stays hidden;
+    ///    stays hidden. Then it takes each endpoint that is a VDI and whose
+    ///    latest report is older than the history period off its device, with
+    ///    one change entry of source expiry, and forgets that an operator
+    ///    placed it: a VDI that is reset at each start leaves a new endpoint id
+    ///    behind every time;
     /// 4. deletes, when their time is longer ago than the history period: the
     ///    ended bindings (by end) with their reverse index rows; the evidence
     ///    (by last seen), except binding evidence and "ARP exclusion end" rows
@@ -1774,7 +1931,8 @@ impl Store {
     ///   it.
     /// - **Evidence aging.** An ACK whose MAC was last confirmed more than the
     ///   evidence aging time before it moves the MAC to a new device, unless
-    ///   its device has an operator asset id or is confirmed.
+    ///   its device has an operator asset id, an endpoint id or a hardware
+    ///   identifier of an endpoint, or is confirmed.
     /// - **Other kinds.** An INFORM ACK confirms the open binding of its MAC.
     ///   O4, O5, O3, O7, O8 and O22 act only on the device of the one binding
     ///   in effect over their whole first-to-last-seen range: they confirm
@@ -2213,10 +2371,14 @@ impl Store {
     /// becomes an alias of the survivor, reason merged; every alias,
     /// conflict, fixed IP and ownership history entry that named an
     /// absorbed device names the survivor. A conflict left with one device is
-    /// deleted; another one keeps its id and its state, also when the survivor
-    /// was not in it before, and its version rises. Where one merged device's ACK
-    /// took an address over from another's binding, the two now name one
-    /// device and the ACK extends that binding instead, as a recomputation
+    /// deleted, unless it named only one before; another one keeps its id and
+    /// its state, also when the survivor was not in it before, and its version
+    /// rises. If at least two of the merged devices have an endpoint, all the
+    /// endpoints of the survivor count as placed by an operator from then on,
+    /// so that no rule moves them (see
+    /// [`process_dai_endpoints`](Self::process_dai_endpoints)). Where one
+    /// merged device's ACK took an address over from another's binding, the
+    /// two now name one device and the ACK extends that binding instead, as a recomputation
     /// would replay it; likewise a verified O4 of an absorbed device's
     /// machine account now extends the survivor's binding it covers. So the
     /// bindings of each address any merged device holds are derived again
@@ -2336,7 +2498,13 @@ impl Store {
     /// split are not rewritten. The accounts that used the device split keep
     /// having used it and have used the new device too, at the same times, so
     /// that neither is reported as one they had not used. The conflict over
-    /// each moved machine account is deleted.
+    /// each moved machine account or hardware identifier is deleted.
+    ///
+    /// The hardware identifiers of an endpoint whose `EndpointId` is among
+    /// `identifiers` move with it, except those another endpoint that stays has
+    /// too. Such an endpoint counts as placed by an operator from then on, so
+    /// that no rule moves it (see
+    /// [`process_dai_endpoints`](Self::process_dai_endpoints)).
     ///
     /// # Errors
     ///
@@ -2344,7 +2512,8 @@ impl Store {
     /// [`DaiDeviceError`](crate::DaiDeviceError): `EmptySplit` if
     /// `identifiers` is empty; `UnknownDevice` if `device` names no device of
     /// the customer; `IdentifierNotOnDevice` if one is not on it;
-    /// `SplitAllIdentifiers` if they are all of its identifiers. Returns an
+    /// `SplitAllIdentifiers` if they, with the hardware identifiers that move
+    /// along, are all of its identifiers. Returns an
     /// error if the database operation fails.
     ///
     /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
@@ -3799,6 +3968,10 @@ impl Store {
     /// networks each. An operator gives them a site with
     /// [`replace_dai_network_sites`](Self::replace_dai_network_sites), which
     /// removes none of them: they leave the counts after 24 hours.
+    /// The status also holds the number of Windows endpoints whose latest status
+    /// report ([`store_dai_endpoint_report`](Self::store_dai_endpoint_report))
+    /// was received in the 24 hours up to `now` and says that the audit policy
+    /// is off.
     ///
     /// # Errors
     ///
@@ -3949,6 +4122,167 @@ impl Store {
         table: DaiHostTable,
     ) -> Result<Option<DaiHostState>> {
         self.dai().host_state(customer_id, endpoint, table)
+    }
+}
+
+impl Store {
+    /// Stores what device identification takes from a status report of an
+    /// endpoint, in one optimistic transaction.
+    ///
+    /// The caller passes every status report. This only stores it, as the
+    /// endpoint's latest one, and, for each of its addresses, extends the
+    /// latest period in which the endpoint reported it if the report was
+    /// received at most 15 minutes after that, or else begins a new one, as
+    /// [`SentaEndpointIpHistoryTable::record`](crate::SentaEndpointIpHistoryTable::record)
+    /// does. [`process_dai_endpoints`](Self::process_dai_endpoints) does the
+    /// rest later. It reads and writes no device, identifier or binding.
+    ///
+    /// The customer is the endpoint's. If the endpoint has no row, or its
+    /// customer has device identification off, nothing is written, which is not
+    /// an error. A store racing a settings write or the deletion of the
+    /// customer conflicts with it and is checked again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn store_dai_endpoint_report(&self, report: &DaiEndpointReport) -> Result<()> {
+        self.dai().store_endpoint_report(report)
+    }
+
+    /// Records at `now` that a `DuplicateKey` event of `endpoint` happened at
+    /// `happened_at`: two machines may be using one endpoint id.
+    ///
+    /// The key of the endpoint counts as duplicated until 24 hours after
+    /// `happened_at`. A mark is never shortened, so an older event after a newer
+    /// one changes nothing, and an event whose 24 hours are over at `now` is
+    /// ignored. [`process_dai_endpoints`](Self::process_dai_endpoints) says what
+    /// the mark does. If the endpoint has no row, or its customer has device
+    /// identification off, nothing is written, which is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn record_dai_duplicate_key(
+        &self,
+        endpoint: Uuid,
+        happened_at: i64,
+        now: i64,
+    ) -> Result<()> {
+        self.dai().record_duplicate_key(endpoint, happened_at, now)
+    }
+
+    /// Returns the customer's endpoints with a stored report, in id order, with
+    /// the time of the latest report of each.
+    ///
+    /// A caller compares the times with those of the reports it has processed
+    /// to find what to pass to
+    /// [`process_dai_endpoints`](Self::process_dai_endpoints). The reports are
+    /// kept, and listed, when device identification is turned off.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_reported_endpoints(&self, customer_id: u32) -> Result<Vec<DaiReportedEndpoint>> {
+        self.dai().reported_endpoints(customer_id)
+    }
+
+    /// Processes the latest reports of `endpoints`, endpoints of the customer,
+    /// at `now`, in one optimistic transaction.
+    ///
+    /// A caller runs this about once a minute for the endpoints whose latest
+    /// report it has not processed, and for every endpoint once after a restart.
+    /// `times` is one record the caller keeps for all of these calls; losing it
+    /// only delays finding that two endpoints are alive at the same time.
+    ///
+    /// The module documentation of `dai` states the rules; in this order, for
+    /// all of `endpoints` one step after the other, it:
+    ///
+    /// 1. takes over the time of the first report, the audit policy, the OS
+    ///    family and the hardware, and moves the hardware identifiers of the
+    ///    endpoint's device if the hardware changed;
+    /// 2. puts an endpoint without a device on the device of another endpoint
+    ///    with the same hardware, as a reinstalled one;
+    /// 3. detaches the endpoint enrolled later of two that have the same
+    ///    hardware, are alive at the same time and are on one device, and
+    ///    records a conflict over the identifier they share;
+    /// 4. moves the last seen time of the endpoint's device to the time of the
+    ///    report, at most once a day, and makes one that is "not seen" active.
+    ///
+    /// Step 1 leaves the hardware as it is, and step 2 is left out, for a report
+    /// received while the key of the endpoint counted as duplicated
+    /// ([`record_dai_duplicate_key`](Self::record_dai_duplicate_key)). Steps 2
+    /// and 3 never move an endpoint an operator placed on its device. No step
+    /// creates the first device of an endpoint.
+    ///
+    /// An endpoint without a stored report of the customer is skipped, and one
+    /// given twice is processed once. Processing the same report again leaves
+    /// the same result and writes nothing. For a customer with device
+    /// identification off it does nothing. A call that races a merge, a split, a
+    /// re-approval, a settings write or the deletion of the customer conflicts
+    /// with it and is run again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, writing nothing, if `endpoints` has more than
+    /// [`DAI_PROCESS_MAX_ENDPOINTS`](crate::DAI_PROCESS_MAX_ENDPOINTS) entries,
+    /// and an error if the database operation fails.
+    pub fn process_dai_endpoints(
+        &self,
+        customer_id: u32,
+        endpoints: &[Uuid],
+        times: &mut DaiEndpointReportTimes,
+        now: i64,
+    ) -> Result<()> {
+        self.dai()
+            .process_endpoints(customer_id, endpoints, times, now)
+    }
+
+    /// Returns the endpoints on the device `device` names, in id order, as one
+    /// database snapshot holds them.
+    ///
+    /// An old device id is followed to the current device. An id that names no
+    /// device of the customer has no endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_device_endpoints(
+        &self,
+        customer_id: u32,
+        device: Uuid,
+    ) -> Result<Vec<DaiDeviceEndpoint>> {
+        self.dai().device_endpoints(customer_id, device)
+    }
+
+    /// Returns the current device of the customer's endpoint `endpoint`, or
+    /// `None` if it has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_endpoint_device(&self, customer_id: u32, endpoint: Uuid) -> Result<Option<Uuid>> {
+        self.dai().endpoint_device(customer_id, endpoint)
+    }
+
+    /// Returns the periods in which the customer's endpoint `endpoint` reported
+    /// each IP address, in the order of the address, `IPv4` before `IPv6`, and
+    /// then of the start.
+    ///
+    /// They are the periods of the endpoint IP history
+    /// ([`SentaEndpointIpHistoryTable`](crate::SentaEndpointIpHistoryTable)),
+    /// for the reports since device identification was turned on, read by the
+    /// endpoint alone. [`apply_dai_retention`](Self::apply_dai_retention)
+    /// deletes a period 30 days after its last time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_endpoint_addresses(
+        &self,
+        customer_id: u32,
+        endpoint: Uuid,
+    ) -> Result<Vec<DaiEndpointAddress>> {
+        self.dai().endpoint_address_periods(customer_id, endpoint)
     }
 }
 

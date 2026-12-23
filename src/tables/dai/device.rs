@@ -3,9 +3,10 @@
 //!
 //! A *device* is identified by a random UUID v4, shown lowercase
 //! hyphenated, and holds strong identifiers (a MAC, an operator asset id, a
-//! machine account), each of which belongs to one device of the customer at
-//! a time. A *binding* is a device holding an IP address at a site from a
-//! start to an end. A (site, IP) with no binding at a time is an *IP
+//! machine account, an endpoint id, or a hardware identifier an endpoint
+//! reports, see `endpoint`), each of which belongs to one device of the
+//! customer at a time. A *binding* is a device holding an IP address at a site
+//! from a start to an end. A (site, IP) with no binding at a time is an *IP
 //! device*, a placeholder that is never a row.
 //!
 //! Every key starts with the customer id, so a prefix read by customer id
@@ -75,6 +76,8 @@ const RANK_EXCLUSION_END: u8 = u8::MAX;
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
 /// The kind of a strong identifier of a device, with the byte its keys hold.
+///
+/// Values hold it by position: a kind is added at the end only.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) enum IdentifierKind {
     /// A MAC address, as lowercase colon-separated hex.
@@ -83,23 +86,53 @@ pub(crate) enum IdentifierKind {
     OperatorAssetId,
     /// A machine account, as `<CNAME>@<REALM>` ASCII-uppercased.
     MachineAccount,
+    /// The id of an enrolled endpoint, lowercase hyphenated.
+    EndpointId,
+    /// The hash of the machine id an endpoint reported, in lowercase hex.
+    MachineIdHash,
+    /// The SMBIOS UUID an endpoint reported, lowercase hyphenated, followed by
+    /// `/` and the serial number if that is usable.
+    Smbios,
 }
 
 impl IdentifierKind {
+    /// Every kind.
+    const ALL: [Self; 6] = [
+        Self::Mac,
+        Self::OperatorAssetId,
+        Self::MachineAccount,
+        Self::EndpointId,
+        Self::MachineIdHash,
+        Self::Smbios,
+    ];
+
+    /// Returns whether an identifier of the kind is one of the hardware an
+    /// endpoint reports.
+    pub(crate) fn is_endpoint_hardware(self) -> bool {
+        matches!(self, Self::MachineIdHash | Self::Smbios)
+    }
+
+    /// Returns whether an identifier of the kind is known from an endpoint:
+    /// its id or the hardware it reports.
+    fn is_of_endpoint(self) -> bool {
+        self == Self::EndpointId || self.is_endpoint_hardware()
+    }
+
     /// Returns the byte the keys hold for the kind.
     pub(crate) fn number(self) -> u8 {
         match self {
             Self::Mac => 1,
             Self::OperatorAssetId => 2,
             Self::MachineAccount => 3,
+            Self::EndpointId => 4,
+            Self::MachineIdHash => 5,
+            Self::Smbios => 6,
         }
     }
 
     /// Returns the kind whose key byte is `number`, or `None` if none is.
     pub(crate) fn from_number(number: u8) -> Option<Self> {
-        [Self::Mac, Self::OperatorAssetId, Self::MachineAccount]
-            .into_iter()
-            .find(|kind| kind.number() == number)
+        Self::ALL.into_iter().find(|kind| kind.number() == number)
     }
 
     fn json_name(self) -> &'static str {
@@ -107,6 +140,9 @@ impl IdentifierKind {
             Self::Mac => "mac",
             Self::OperatorAssetId => "operator_asset_id",
             Self::MachineAccount => "machine_account",
+            Self::EndpointId => "endpoint_id",
+            Self::MachineIdHash => "machine_id_hash",
+            Self::Smbios => "smbios",
         }
     }
 }
@@ -123,6 +159,14 @@ impl Identifier {
         Self {
             kind: IdentifierKind::Mac,
             value: value.to_string(),
+        }
+    }
+
+    /// Returns the identifier of the endpoint `endpoint`.
+    pub(crate) fn endpoint(endpoint: Uuid) -> Self {
+        Self {
+            kind: IdentifierKind::EndpointId,
+            value: endpoint.to_string(),
         }
     }
 
@@ -298,25 +342,38 @@ impl DeviceRow {
             .map(|name| name.value.as_str())
     }
 
+    /// Returns the endpoints on the device, in the order they were added.
+    pub(super) fn endpoints(&self) -> Result<Vec<Uuid>> {
+        self.identifiers
+            .iter()
+            .filter(|id| id.kind == IdentifierKind::EndpointId)
+            .map(|id| {
+                Uuid::parse_str(&id.value).context("an endpoint id of a DAI device is not a UUID")
+            })
+            .collect()
+    }
+
     /// Returns whether evidence aging leaves the device's identifiers on it:
-    /// it has an operator asset id or an operator confirmed it.
+    /// it has an operator asset id, an endpoint id or a hardware identifier of
+    /// an endpoint, or an operator confirmed it.
     pub(super) fn keeps_identifiers(&self) -> bool {
         self.verdict == Verdict::Confirmed
             || self.operator_asset_id.is_some()
             || self
                 .identifiers
                 .iter()
-                .any(|id| id.kind == IdentifierKind::OperatorAssetId)
+                .any(|id| id.kind == IdentifierKind::OperatorAssetId || id.kind.is_of_endpoint())
     }
 
-    /// Returns whether the device holds a MAC or an operator asset id.
+    /// Returns whether the device holds a MAC, an operator asset id, an
+    /// endpoint id or a hardware identifier of an endpoint.
     pub(super) fn has_strong_hardware_identifier(&self) -> bool {
         self.operator_asset_id.is_some()
             || self.identifiers.iter().any(|id| {
                 matches!(
                     id.kind,
                     IdentifierKind::Mac | IdentifierKind::OperatorAssetId
-                )
+                ) || id.kind.is_of_endpoint()
             })
     }
 }
@@ -335,17 +392,18 @@ pub(crate) struct EarlierOwner {
 ///
 /// The identifier belonged to each earlier owner until it left it, and from
 /// the time the last one left (or always, if there is none) to `device`. A
-/// row whose `device` is `None` is the history of a MAC an import removed
-/// from its device, which no device has taken since: no device holds it
-/// from the time its last earlier owner left on, and the next device to
-/// take it, by an observation creating a device or by an import, becomes
+/// row whose `device` is `None` is the history of an identifier that left its
+/// device, as a MAC an import removed or a hardware identifier its endpoint no
+/// longer reports, and that no device has taken since: no device holds it from
+/// the time its last earlier owner left on, and the next device to take it, by
+/// an observation creating a device, an import or an endpoint's report, becomes
 /// `device` and holds it from that time on.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct IdentifierRow {
     /// The device holding the identifier now, or `None` if none does.
     pub(crate) device: Option<Uuid>,
     /// The latest time an observation confirmed the identifier, or an
-    /// import gave it to its device.
+    /// import, an endpoint's report or a detachment gave it to its device.
     pub(crate) last_confirmed: i64,
     /// The devices that held it before, ordered by the time it left them.
     pub(crate) earlier_owners: Vec<EarlierOwner>,
@@ -711,6 +769,10 @@ pub(crate) enum ChangeSource {
         /// The version applied.
         to: PackVersion,
     },
+    /// A rule that separates what is not one device: the detachment of an
+    /// endpoint.
+    // Last: the rows are stored by position.
+    Automatic,
 }
 
 /// A field a change changed, with its values before and after as JSON
