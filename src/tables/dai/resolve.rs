@@ -13,7 +13,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
-    Dai, DaiActiveAnswer, DaiCriticality, DaiDeviceCheck, Snapshot,
+    Dai, DaiActiveAnswer, DaiCriticality, DaiDeviceCheck, DaiNetworkSites, Snapshot,
     check::CheckSettingsRow,
     conflict::ConflictRow,
     device::{
@@ -54,6 +54,11 @@ pub struct DaiResolveItem {
     /// With neither, uses the customer's one site in use.
     pub site: Option<String>,
     /// The sensors whose site history chooses the site; empty for none.
+    ///
+    /// An entry that has the form of a UUID and is no sensor of the customer
+    /// is an endpoint id. For an address in one of the customer's internal
+    /// networks its site is the customer's one site in use, or the one the
+    /// network-to-site table gives now, whatever time the item asks about.
     pub sensors: Vec<String>,
     /// The IP address.
     pub ip: IpAddr,
@@ -79,7 +84,8 @@ pub enum DaiResolveItemError {
     /// The item supplies both a site token and sensors.
     #[error("the item supplies both a site token and sensors")]
     SiteAndSensors,
-    /// The sensors name more than one site over the item's time or window.
+    /// The sensors, or the sensors and endpoints, name more than one site over
+    /// the item's time or window.
     #[error("the sensors name more than one site")]
     SiteAmbiguous,
     /// The site token is not one of the customer's sites.
@@ -88,8 +94,15 @@ pub enum DaiResolveItemError {
     /// The item has neither a site token nor sensors and the customer is multi-site.
     #[error("the customer is multi-site, so the item needs a site token")]
     SiteRequired,
-    /// No site can be chosen, including a sensor without history or a default site.
-    #[error("the customer has no site")]
+    /// No site can be chosen: the customer has no site at all, or a sensor has
+    /// neither history nor a default site, or the site of an endpoint id among
+    /// the sensors is unknown.
+    ///
+    /// The last happens to an address in an internal network of a multi-site
+    /// customer when no row of the network-to-site table matches it, or when
+    /// the endpoint is unknown or another customer's. Such an item is never
+    /// answered from the default site.
+    #[error("no site can be chosen for the item")]
     NoSite,
     /// The window's `from` is after its `to`.
     #[error("the window starts at {from}, after its end {to}")]
@@ -278,10 +291,31 @@ pub struct DaiResolveAnswer {
     pub explanation: Option<DaiExplanation>,
 }
 
+/// What gives the endpoint ids among the items' sensors their sites, of a
+/// customer without a single site in use.
+#[derive(Default)]
+struct EndpointSites {
+    /// The ids that are endpoints of the customer.
+    own: BTreeSet<Uuid>,
+    table: DaiNetworkSites,
+}
+
+impl EndpointSites {
+    /// Returns the site of `ip` as `endpoint` reports it, or `None` if the
+    /// table gives none or `endpoint` is not the customer's.
+    fn site_of(&self, endpoint: Uuid, ip: IpAddr) -> Option<&str> {
+        self.own
+            .contains(&endpoint)
+            .then(|| self.table.site_of(endpoint, ip))
+            .flatten()
+    }
+}
+
 /// The state every item of one resolve call reads.
 struct ResolveContext<'a> {
     snapshot: &'a Snapshot<'a>,
     view: CustomerView,
+    endpoint_sites: EndpointSites,
     collections: BTreeMap<String, SensorCollection>,
     /// The catch-up gaps of the customer's sensors' pairs of the gap kinds.
     gaps: Vec<Gap>,
@@ -309,6 +343,7 @@ impl Dai<'_> {
         for sensor in items.iter().flat_map(|item| &item.sensors) {
             self.include_sensor_history(&snapshot, &mut view, sensor)?;
         }
+        let endpoint_sites = self.endpoint_sites(&snapshot, &view, items)?;
         let collections = self.collections(&snapshot, &view)?;
         let gap_kinds = gap_kinds(&view.settings);
         let gaps = self
@@ -320,6 +355,7 @@ impl Dai<'_> {
         let context = ResolveContext {
             snapshot: &snapshot,
             view,
+            endpoint_sites,
             collections,
             gaps,
             options,
@@ -331,6 +367,39 @@ impl Dai<'_> {
             .iter()
             .map(|item| self.resolve_item(&context, item))
             .collect()
+    }
+
+    /// Reads what gives the endpoint ids that `items` name for internal
+    /// addresses their sites. It reads nothing if no item needs it, as when
+    /// the customer has one site in use.
+    fn endpoint_sites(
+        &self,
+        snapshot: &Snapshot<'_>,
+        view: &CustomerView,
+        items: &[DaiResolveItem],
+    ) -> Result<EndpointSites> {
+        if view.single_site.is_some() {
+            return Ok(EndpointSites::default());
+        }
+        let named: BTreeSet<Uuid> = items
+            .iter()
+            .filter(|item| view.is_internal(item.ip))
+            .flat_map(|item| &item.sensors)
+            .filter_map(|sensor| view.endpoint_named(sensor))
+            .collect();
+        let mut own = BTreeSet::new();
+        for endpoint in named {
+            if self.is_endpoint_of(snapshot, view.customer, endpoint)? {
+                own.insert(endpoint);
+            }
+        }
+        if own.is_empty() {
+            return Ok(EndpointSites::default());
+        }
+        Ok(EndpointSites {
+            own,
+            table: self.network_sites_in(snapshot, view.customer)?,
+        })
     }
 
     /// Resolves one item; the outer error is a database failure, the inner
@@ -367,8 +436,20 @@ impl Dai<'_> {
                 site.clone()
             }
             None if !item.sensors.is_empty() => {
+                let internal = view.is_internal(item.ip);
                 let mut candidates = BTreeSet::new();
                 for sensor in &item.sensors {
+                    if internal && let Some(endpoint) = view.endpoint_named(sensor) {
+                        let site = view
+                            .single_site
+                            .as_deref()
+                            .or_else(|| context.endpoint_sites.site_of(endpoint, item.ip));
+                        let Some(site) = site else {
+                            return Ok(Err(DaiResolveItemError::NoSite));
+                        };
+                        candidates.insert(site);
+                        continue;
+                    }
                     let Some(sites) = view.sites_during(sensor, from, to) else {
                         return Ok(Err(DaiResolveItemError::NoSite));
                     };

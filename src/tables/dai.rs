@@ -182,6 +182,20 @@
 //! it lost any to these limits. It is *confirmed* as of the latest time its
 //! endpoint is known to have had this content.
 //!
+//! Two more hold what gives the addresses endpoints report a site, which an
+//! endpoint, unlike a sensor, does not have:
+//!
+//! - `dai network sites`: the operator's table from networks to sites, whole,
+//!   with its revision, keyed by customer; see `network_site`. A row of the
+//!   table can be for the reports of one endpoint. For an address an endpoint
+//!   reports, the *lookup* takes the row with the longest matching prefix
+//!   among those of the endpoint, and only if none matches among those for
+//!   every endpoint;
+//! - `dai unknown site addresses`: when the site of an address was last
+//!   unknown, keyed by (customer, source, IP), where the source tells an
+//!   endpoint's own address from one in a server's record; see
+//!   `address_site`, which has the rules that decide the site of each.
+//!
 //! Six more hold active query settings and display-only results; see `active_query`:
 //!
 //! - `dai active query settings` and `dai active query sites`: customer and site settings;
@@ -233,6 +247,7 @@ pub use account_read::{
     DaiAccountsByIdError, DaiLogon, DaiLogonKey,
 };
 mod active_query;
+mod address_site;
 mod apply;
 mod binding;
 mod change_feed;
@@ -251,6 +266,7 @@ mod host;
 mod host_state;
 mod name_read;
 mod netbios;
+mod network_site;
 mod observation;
 mod observed;
 mod operator;
@@ -277,10 +293,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
+use ipnet::IpNet;
 use review_protocol::types::DaiObservationKind;
 use rocksdb::{IteratorMode, OptimisticTransactionDB, Transaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
+use uuid::Uuid;
 
 pub use self::active_query::{
     DaiActiveAnswer, DaiActiveQueryEnabledSite, DaiActiveQueryError, DaiActiveQueryKind,
@@ -289,6 +307,7 @@ pub use self::active_query::{
     DaiActiveQuerySsdp, DaiActiveQueryStatus, DaiActiveQueryValue, DaiIpActiveKind,
     DaiIpActiveQuery, DaiSiteActiveQuery,
 };
+pub use self::address_site::{DAI_UNKNOWN_SITE_MAX_NETWORKS, DaiUnknownSiteNetwork};
 pub use self::apply::{DAI_APPLY_DEFAULT_MAX_COUNT, DaiPendingHead};
 pub use self::change_feed::{
     DAI_CHANGE_FEED_MAX_EXAMINED, DAI_CHANGE_FEED_MAX_LIMIT, DaiDeviceCheck, DaiFeedAccount,
@@ -336,6 +355,7 @@ pub use self::host::{
 pub use self::host_state::{DaiHostSnapshotOutcome, DaiHostState};
 pub use self::name_read::{DAI_NAMES_BY_ID_MAX_IDS, DaiNameById, DaiNames, DaiNamesByIdError};
 pub use self::netbios::{DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms};
+pub use self::network_site::{DAI_NETWORK_SITES_MAX_ROWS, DaiNetworkSite, DaiNetworkSites};
 pub use self::observation::{DaiBatchError, DaiStoreOutcome};
 pub use self::observed::{DaiDhcpFingerprint, DaiObservedAttribute};
 pub use self::operator::{
@@ -713,7 +733,7 @@ pub struct DaiRelaySites {
 }
 
 /// A refusal of a write of a customer's DAI settings, sites, relay site
-/// table or `NetBIOS` realm table.
+/// table, network-to-site table or `NetBIOS` realm table.
 ///
 /// It is returned inside the `anyhow::Error` of the refusing method, so a
 /// caller can `downcast_ref` it. A refused write commits nothing.
@@ -721,7 +741,7 @@ pub struct DaiRelaySites {
 pub enum DaiConfigError {
     /// The owner names no current device of the customer.
     #[error("shared IP owner names no device of the customer")]
-    UnknownSharedIpOwner { device: uuid::Uuid },
+    UnknownSharedIpOwner { device: Uuid },
     /// A shared IP names an unknown site.
     #[error("shared IP site {site:?} is unknown")]
     UnknownSharedIpSite { site: String },
@@ -776,6 +796,9 @@ pub enum DaiConfigError {
     /// The relay site table names the site to remove.
     #[error("the relay site table names site {token:?}")]
     SiteInRelayTable { token: String },
+    /// The network-to-site table names the site to remove.
+    #[error("the network-to-site table names site {token:?}")]
+    SiteInNetworkTable { token: String },
     /// The assignment in effect, or a scheduled one, still puts a sensor in
     /// the site to remove.
     #[error("a sensor is still assigned to site {token:?}")]
@@ -789,6 +812,36 @@ pub enum DaiConfigError {
     /// A relay entry names a token that is not one of the customer's sites.
     #[error("no site has token {site:?}")]
     UnknownRelaySite { site: String },
+    /// The network-to-site table to store is empty and the customer has no
+    /// stored site, not even the default one: its DAI was never configured, or
+    /// the customer was deleted.
+    #[error("the customer has no stored site")]
+    NoStoredSite,
+    /// The network-to-site table to store has more than
+    /// [`DAI_NETWORK_SITES_MAX_ROWS`] rows.
+    #[error("a network-to-site table has at most {DAI_NETWORK_SITES_MAX_ROWS} rows, not {count}")]
+    TooManyNetworkSites { count: usize },
+    /// Two network-to-site rows have the same network, its host bits cleared,
+    /// and the same `server`.
+    #[error("{} is listed twice", network_row(.network, .server.as_ref()))]
+    DuplicateNetworkSite {
+        network: IpNet,
+        server: Option<Uuid>,
+    },
+    /// A network-to-site row names a token that is not one of the customer's
+    /// sites.
+    #[error("no site has token {site:?}, which {} names", network_row(.network, .server.as_ref()))]
+    UnknownNetworkSite {
+        network: IpNet,
+        server: Option<Uuid>,
+        site: String,
+    },
+    /// The `server` of a network-to-site row is not an endpoint of the
+    /// customer.
+    #[error(
+        "{server}, which the row of network {network} names, is not an endpoint of the customer"
+    )]
+    NotEndpointOfCustomer { network: IpNet, server: Uuid },
     /// A `NetBIOS` realm table entry's domain or realm is empty after
     /// trimming, or contains one of `\`, `@` and `=`.
     #[error("the NetBIOS realm entry {domain:?} -> {realm:?} has an empty or invalid name")]
@@ -816,6 +869,14 @@ pub enum DaiConfigError {
         /// The id and name of each such policy, ordered by id.
         policies: Vec<(u32, String)>,
     },
+}
+
+/// Names a network-to-site row for an error message.
+fn network_row(network: &IpNet, server: Option<&Uuid>) -> String {
+    match server {
+        Some(server) => format!("the row of network {network} and server {server}"),
+        None => format!("the row of network {network} without a server"),
+    }
 }
 
 /// Lists `policies` for an error message.
@@ -1008,8 +1069,9 @@ type TestHook = Box<dyn FnOnce(&OptimisticTransactionDB)>;
 #[cfg(test)]
 thread_local! {
     /// A hook the tests run once, in the thread that set it, right after the
-    /// next site condition check of a policy save or a site write, before
-    /// that write commits.
+    /// next site condition check of a policy save or a site write, or the
+    /// checks of the next site removal or replacement of a network-to-site
+    /// table, before that write commits.
     static AFTER_CHECKS: std::cell::RefCell<Option<TestHook>> =
         const { std::cell::RefCell::new(None) };
     /// A hook the tests run once, in the thread that set it, in
@@ -1377,6 +1439,11 @@ pub(crate) struct Dai<'d> {
     host_state: Map<'d>,
     host_snapshots: Map<'d>,
     host_snapshot_parts: Map<'d>,
+    network_sites: Map<'d>,
+    unknown_site_addresses: Map<'d>,
+    /// The enrolled endpoints, which the `senta` writers write; only read
+    /// here.
+    endpoints: Map<'d>,
 }
 
 impl<'d> Dai<'d> {
@@ -1469,6 +1536,9 @@ impl<'d> Dai<'d> {
             host_state: Map::open(db, super::DAI_HOST_STATE)?,
             host_snapshots: Map::open(db, super::DAI_HOST_SNAPSHOTS)?,
             host_snapshot_parts: Map::open(db, super::DAI_HOST_SNAPSHOT_PARTS)?,
+            network_sites: Map::open(db, super::DAI_NETWORK_SITES)?,
+            unknown_site_addresses: Map::open(db, super::DAI_UNKNOWN_SITE_ADDRESSES)?,
+            endpoints: Map::open(db, super::SENTA_ENDPOINTS)?,
         })
     }
 
@@ -2013,6 +2083,17 @@ impl<'d> Dai<'d> {
                 .into());
             }
             if self
+                .network_sites_in(txn, customer_id)?
+                .rows
+                .iter()
+                .any(|row| row.site == token)
+            {
+                return Err(DaiConfigError::SiteInNetworkTable {
+                    token: token.to_string(),
+                }
+                .into());
+            }
+            if self
                 .shared_entries(txn, customer_id)?
                 .iter()
                 .any(|entry| entry.site == token)
@@ -2035,6 +2116,8 @@ impl<'d> Dai<'d> {
                 .collect();
             let sensors = self.customer_sensors(txn, customer_id, &before, &after)?;
             self.bump_epochs(txn, &sensors)?;
+            #[cfg(test)]
+            run_after_checks_hook(self.db);
             Self::delete_row(txn, &self.active_query_sites, &site_key(customer_id, token))?;
             Self::delete_row(txn, &self.coverage_state, &site_key(customer_id, token))?;
             txn.delete_cf(self.sites.cf, site_key(customer_id, token))
@@ -2499,10 +2582,10 @@ impl<'d> Dai<'d> {
     }
 
     /// Deletes, in one transaction, the customer's settings, check settings,
-    /// sites, relay site table, shared IPs with their candidates, duplicate
-    /// candidates, site policy guard and recompute progress, and the coverage
-    /// and change feed rows an evaluation wrote since the earlier transactions
-    /// of the deletion removed them.
+    /// sites, relay site table, network-to-site table with its revision, shared
+    /// IPs with their candidates, duplicate candidates, site policy guard and
+    /// recompute progress, and the coverage and change feed rows an evaluation
+    /// wrote since the earlier transactions of the deletion removed them.
     ///
     /// A coverage evaluation, like a run that finds duplicate candidates,
     /// increments the guard this reads for update, so one that commits during
@@ -2518,6 +2601,7 @@ impl<'d> Dai<'d> {
             for map in [
                 &self.sites,
                 &self.relay_sites,
+                &self.network_sites,
                 &self.ip_os_families,
                 &self.shared_ip_candidates,
                 &self.duplicate_candidates,
