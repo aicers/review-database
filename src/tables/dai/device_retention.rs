@@ -130,6 +130,8 @@ impl Dai<'_> {
     pub(super) fn apply_device_retention(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
         self.retain_shared_candidates(now)?;
         self.retain_duplicate_candidates(now)?;
+        self.expire_host_macs(starts)?;
+        self.retain_pairs()?;
         self.apply_arp_retention(now)?;
         self.estimate_binding_ends(now)?;
         self.expire_activity(now)?;
@@ -140,7 +142,7 @@ impl Dai<'_> {
             Ok(super::super::deserialize::<AliasRow>(value)?.time)
         })?;
         self.delete_expired(&self.changes, starts, |value| {
-            Ok(super::super::deserialize::<ChangeEntry>(value)?.time)
+            Ok(ChangeEntry::decode(value)?.time)
         })?;
         self.delete_expired(&self.conflicts, starts, |value| {
             Ok(super::super::deserialize::<ConflictRow>(value)?.last)

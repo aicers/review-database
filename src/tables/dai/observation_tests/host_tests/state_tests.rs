@@ -335,8 +335,13 @@ impl Fixture {
     }
 
     fn confirm(&self, entries: &[(Uuid, Table, i64, &str)]) -> Vec<(Uuid, Table)> {
+        let now = entries
+            .iter()
+            .map(|entry| entry.2)
+            .max()
+            .unwrap_or_default();
         self.store
-            .confirm_dai_host_snapshots(&confirm(entries))
+            .confirm_dai_host_snapshots(&confirm(entries), now)
             .unwrap()
             .into_iter()
             .map(|id| (id.endpoint, id.table))

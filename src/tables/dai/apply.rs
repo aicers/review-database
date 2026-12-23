@@ -1316,6 +1316,11 @@ impl<'e> Env<'e> {
     /// identifier row of each replayed ACK or O20 that binds an earlier
     /// owner, so retention removing that owner conflicts with it.
     ///
+    /// A binding a detachment ended keeps that end: if the replay has one of the
+    /// same device and identifier open at that time, that ends it too, before
+    /// anything later is replayed (see
+    /// [`detachment_ends`](Self::detachment_ends)).
+    ///
     /// `live`, if given, is the order key of the late observation and the
     /// step that applies it, which runs in its place in the order, against
     /// the bindings the replay derived up to it, instead of its replay.
@@ -1346,6 +1351,7 @@ impl<'e> Env<'e> {
             .into_iter()
             .filter(|(start, _)| *start >= from)
             .peekable();
+        let mut ends = self.detachment_ends(bindings, from)?.into_iter().peekable();
         let removed = bindings.split_off(from);
         let kept = |start: i64, device: Uuid, kind: DaiObservationKind| {
             removed.get(&(start, device, kind_number(kind))).copied()
@@ -1365,6 +1371,9 @@ impl<'e> Env<'e> {
                     }
                     bindings.0.insert(start, row);
                 }
+            }
+            while let Some(end) = ends.next_if(|(time, ..)| *time <= order.time) {
+                end_detached(bindings, &end);
             }
             bindings.enforce_shared();
             if let Some((live_order, step)) = &mut live
@@ -1490,6 +1499,9 @@ impl<'e> Env<'e> {
             }
             bindings.0.insert(start, row);
         }
+        for end in ends {
+            end_detached(bindings, &end);
+        }
         bindings.enforce_shared();
         self.derive_replayed_radius_devices(&mut edits, &radius)?;
         edits.flush(
@@ -1507,6 +1519,36 @@ impl<'e> Env<'e> {
             step(bindings)?;
         }
         Ok(())
+    }
+
+    /// Returns the ends that detachments of endpoints gave the bindings of
+    /// `bindings` starting at or after `from`, by time.
+    ///
+    /// No evidence tells of a detachment, but the identifier it moved does: it
+    /// left the device of the binding it had started exactly when that ended.
+    /// Nothing else gives a binding such an end unless evidence of that time
+    /// does, which the replay meets as well.
+    fn detachment_ends(&self, bindings: &Bindings, from: i64) -> Result<Vec<DetachmentEnd>> {
+        let mut ends = Vec::new();
+        for row in bindings.0.range(from..).map(|(_, row)| row) {
+            let Some(end) = row.end.filter(|_| !row.end_estimated) else {
+                continue;
+            };
+            let id = &row.evidence_identifier;
+            let left = self
+                .dai
+                .identifier_in(self.txn, self.customer, id)?
+                .is_some_and(|held| {
+                    held.earlier_owners
+                        .iter()
+                        .any(|owner| owner.device == row.device && owner.left == end)
+                });
+            if left {
+                ends.push((end, row.device, id.clone()));
+            }
+        }
+        ends.sort_unstable();
+        Ok(ends)
     }
 
     /// Returns the binding evidence and the "ARP exclusion end" rows stored
@@ -1594,6 +1636,22 @@ impl<'e> Env<'e> {
             self.dai.lock_device(self.txn, self.customer, device)?;
         }
         Ok(stored.is_none())
+    }
+}
+
+/// When a detachment of an endpoint ended a binding, the device of that and the
+/// identifier that had started it.
+type DetachmentEnd = (i64, Uuid, Identifier);
+
+/// Ends the binding of `bindings` open at the time of `end` as that says, if it
+/// is one of the same device and identifier.
+fn end_detached(bindings: &mut Bindings, (time, device, id): &DetachmentEnd) {
+    if let Some(start) = bindings.open_at(*time)
+        && bindings
+            .get(start)
+            .is_some_and(|row| row.device == *device && row.evidence_identifier == *id)
+    {
+        bindings.close(start, *time);
     }
 }
 

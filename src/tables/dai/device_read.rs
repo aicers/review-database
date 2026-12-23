@@ -22,10 +22,11 @@ use super::{
     customer_key,
     device::{
         Activity, AliasReason, AliasRow, BindingRow, ChangeEntry, ChangeKind, ChangeOp,
-        ChangeSource, DeviceName, DeviceRow, FixedIpRow, Identifier, IdentifierKind, IdentifierRow,
-        NameSource, Origin, SeenTimes, ServiceRow, Verdict, address_key, binding_key,
-        decode_address_key, decode_device_binding_key, decode_device_key, decode_identifier_key,
-        decode_service_key, decode_software_key, device_key, device_prefix, identifier_key,
+        ChangeReason, ChangeSource, DeviceName, DeviceRow, FixedIpRow, Identifier, IdentifierKind,
+        IdentifierRow, NameSource, Origin, SeenTimes, ServiceRow, Verdict, address_key,
+        binding_key, decode_address_key, decode_device_binding_key, decode_device_key,
+        decode_identifier_key, decode_service_key, decode_software_key, device_key, device_prefix,
+        identifier_key,
     },
     kind_from_number,
     observation::ActivityRow,
@@ -125,6 +126,9 @@ pub enum DaiNameSource {
     Dhcp,
     /// A name an operator set.
     Operator,
+    /// The host name an endpoint sent with its host state tables. It counts
+    /// more than a DHCP hostname and less than the name an operator set.
+    Host,
 }
 
 impl From<NameSource> for DaiNameSource {
@@ -138,6 +142,7 @@ impl From<NameSource> for DaiNameSource {
             NameSource::Mdns => Self::Mdns,
             NameSource::Dhcp => Self::Dhcp,
             NameSource::Operator => Self::Operator,
+            NameSource::Host => Self::Host,
         }
     }
 }
@@ -220,8 +225,10 @@ pub enum DaiChangeSource {
         to: PackVersion,
     },
     /// The rule that detaches an endpoint from its device when its hardware
-    /// turns out to be cloned; see
-    /// [`Store::process_dai_endpoints`](crate::Store::process_dai_endpoints).
+    /// turns out to be cloned, see
+    /// [`Store::process_dai_endpoints`](crate::Store::process_dai_endpoints),
+    /// or the merge of a queued pair of devices, see
+    /// [`Store::merge_dai_queued_devices`](crate::Store::merge_dai_queued_devices).
     Automatic,
 }
 
@@ -596,6 +603,28 @@ pub struct DaiDeviceChange {
     pub fields: Vec<DaiFieldChange>,
     pub time: i64,
     pub source: DaiChangeSource,
+    /// Why the devices were merged without an operator; `None` for any other
+    /// change.
+    pub reason: Option<DaiChangeReason>,
+}
+
+/// What led to a merge of two devices without an operator: an endpoint on one
+/// of them reported a MAC address the other one held.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiChangeReason {
+    /// The endpoint.
+    pub endpoint: Uuid,
+    /// The MAC address, as lowercase colon-separated hex.
+    pub mac: String,
+}
+
+impl From<ChangeReason> for DaiChangeReason {
+    fn from(reason: ChangeReason) -> Self {
+        Self {
+            endpoint: reason.endpoint,
+            mac: reason.mac,
+        }
+    }
 }
 
 impl DaiDeviceChange {
@@ -1470,7 +1499,7 @@ impl Dai<'_> {
                     let device = reader.uuid()?;
                     let version = reader.u64()?;
                     reader.finish()?;
-                    let entry: ChangeEntry = super::super::deserialize(&value)?;
+                    let entry = ChangeEntry::decode(&value)?;
                     let position = DaiDeviceChangeKey {
                         time: entry.time,
                         device,
@@ -1506,6 +1535,7 @@ impl Dai<'_> {
                         .collect(),
                     time: entry.time,
                     source: entry.source.into(),
+                    reason: entry.reason.map(DaiChangeReason::from),
                 })
             })
             .collect::<Result<_>>()?;

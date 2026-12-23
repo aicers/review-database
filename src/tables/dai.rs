@@ -209,9 +209,21 @@
 //! - `dai endpoints`: the first report time, the time of the report processed
 //!   last, the hardware last taken over, the VDI state, the audit policy, the
 //!   OS family, the duplicated key mark and the operator mark of each endpoint,
-//!   keyed by (customer, endpoint);
+//!   when its first interface table was received and when devices were merged
+//!   because of it, keyed by (customer, endpoint);
 //! - `dai endpoint hardware`: the endpoints that have each hardware identifier
 //!   now, keyed by (customer, identifier kind and value, endpoint).
+//!
+//! Three more merge the devices an endpoint tells are one machine; see
+//! `endpoint_link`, `host_mac` and `auto_merge`:
+//!
+//! - `dai host macs`: the first and last time each endpoint reported a MAC
+//!   address and the type of the adapter, keyed by (customer, MAC, endpoint);
+//! - `dai merge queue`: the pairs to be merged without an operator, each with
+//!   the time it was queued, the endpoint and the MAC, keyed by (customer,
+//!   smaller device id, larger device id);
+//! - `dai merge blocks`: the pairs an operator split, which are never merged
+//!   without one, keyed likewise.
 //!
 //! Six more hold active query settings and display-only results; see `active_query`:
 //!
@@ -266,6 +278,7 @@ pub use account_read::{
 mod active_query;
 mod address_site;
 mod apply;
+mod auto_merge;
 mod binding;
 mod change_feed;
 mod check;
@@ -279,9 +292,11 @@ mod device_read;
 mod device_retention;
 mod duplicate_candidate;
 mod endpoint;
+mod endpoint_link;
 mod hash;
 mod host;
 mod host_account;
+mod host_mac;
 mod host_state;
 mod name_read;
 mod netbios;
@@ -328,6 +343,7 @@ pub use self::active_query::{
 };
 pub use self::address_site::{DAI_UNKNOWN_SITE_MAX_NETWORKS, DaiUnknownSiteNetwork};
 pub use self::apply::{DAI_APPLY_DEFAULT_MAX_COUNT, DaiPendingHead};
+pub use self::auto_merge::{DAI_MERGE_DEFAULT_MAX_COUNT, DaiMergeRun};
 pub use self::change_feed::{
     DAI_CHANGE_FEED_MAX_EXAMINED, DAI_CHANGE_FEED_MAX_LIMIT, DaiDeviceCheck, DaiFeedAccount,
     DaiFeedChange, DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder,
@@ -353,13 +369,13 @@ pub use self::coverage::{
 pub(crate) use self::cursor::{is_marked_restored, mark_restored};
 pub use self::device_read::{
     DAI_DEVICES_BY_ID_MAX_IDS, DAI_SEARCH_MAX_MATCHES, DaiActivity, DaiAliasReason, DaiBindingSpan,
-    DaiChangeKind, DaiChangeOp, DaiChangeSource, DaiCurrentIp, DaiDeviceAlias, DaiDeviceBinding,
-    DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceIdentifier,
-    DaiDeviceListRow, DaiDeviceName, DaiDevicesByIdError, DaiEarlierIdentifier, DaiEarlierOwner,
-    DaiFieldChange, DaiIpDeviceFilter, DaiIpDeviceRow, DaiNameSource, DaiOrigin, DaiPage,
-    DaiPageDirection, DaiPageRequest, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult,
-    DaiSearchTarget, DaiService, DaiSoftware, DaiSoftwareProduct, DaiSoftwareProductVersion,
-    DaiTimeRange,
+    DaiChangeKind, DaiChangeOp, DaiChangeReason, DaiChangeSource, DaiCurrentIp, DaiDeviceAlias,
+    DaiDeviceBinding, DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceDetail, DaiDeviceFilter,
+    DaiDeviceIdentifier, DaiDeviceListRow, DaiDeviceName, DaiDevicesByIdError,
+    DaiEarlierIdentifier, DaiEarlierOwner, DaiFieldChange, DaiIpDeviceFilter, DaiIpDeviceRow,
+    DaiNameSource, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiSearchMatch,
+    DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware,
+    DaiSoftwareProduct, DaiSoftwareProductVersion, DaiTimeRange,
 };
 pub use self::duplicate_candidate::{
     DaiDuplicateCandidate, DaiDuplicateCandidateError, DaiDuplicateCandidatePageKey,
@@ -376,6 +392,7 @@ pub use self::host::{
     DAI_HOST_APPLY_DEFAULT_MAX_COUNT, DaiEndpointDailyCount, DaiHostBacklog,
     DaiHostCollectionStatus, DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause,
 };
+pub use self::host_mac::{DaiMacEndpoint, DaiSharedMac};
 pub use self::host_state::{DaiHostSnapshotOutcome, DaiHostState};
 pub use self::name_read::{DAI_NAMES_BY_ID_MAX_IDS, DaiNameById, DaiNames, DaiNamesByIdError};
 pub use self::netbios::{DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms};
@@ -1475,6 +1492,9 @@ pub(crate) struct Dai<'d> {
     endpoint_addresses: Map<'d>,
     endpoints: Map<'d>,
     endpoint_hardware: Map<'d>,
+    host_macs: Map<'d>,
+    merge_queue: Map<'d>,
+    merge_blocks: Map<'d>,
 }
 
 impl<'d> Dai<'d> {
@@ -1574,6 +1594,9 @@ impl<'d> Dai<'d> {
             endpoint_addresses: Map::open(db, super::DAI_ENDPOINT_ADDRESSES)?,
             endpoints: Map::open(db, super::DAI_ENDPOINTS)?,
             endpoint_hardware: Map::open(db, super::DAI_ENDPOINT_HARDWARE)?,
+            host_macs: Map::open(db, super::DAI_HOST_MACS)?,
+            merge_queue: Map::open(db, super::DAI_MERGE_QUEUE)?,
+            merge_blocks: Map::open(db, super::DAI_MERGE_BLOCKS)?,
         })
     }
 

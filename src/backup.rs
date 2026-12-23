@@ -1366,8 +1366,8 @@ mod tests {
                                       \"dai device identifiers\", \"dai devices\", \"dai dhcp fingerprints\", \
                                       \"dai duplicate candidates\", \
                                       \"dai earliest pending\", \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \"dai evidence\", \
-                                      \"dai fingerprint labels\", \"dai fixed ips\", \"dai host gaps\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip activity\", \"dai ip os families\", \"dai ip state\", \
-                                      \"dai logons\", \"dai meta\", \"dai netbios pending\", \
+                                      \"dai fingerprint labels\", \"dai fixed ips\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip activity\", \"dai ip os families\", \"dai ip state\", \
+                                      \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai meta\", \"dai netbios pending\", \
                                       \"dai netbios realms\", \"dai network sites\", \"dai observation summaries\", \
                                       \"dai observations\", \"dai pending\", \"dai radius sessions\", \
                                       \"dai range blocks\", \"dai range days\", \
@@ -1487,6 +1487,9 @@ mod tests {
         "dai endpoint reports",
         "dai endpoints",
     ];
+    /// The families of the merges of DAI devices without an operator, which
+    /// every backup of the `0.99.1` release and earlier lacks.
+    const AUTO_MERGE_FAMILIES: [&str; 3] = ["dai host macs", "dai merge blocks", "dai merge queue"];
 
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
@@ -1506,6 +1509,7 @@ mod tests {
         names.extend(HOST_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(ADDRESS_SITE_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(DAI_ENDPOINT_FAMILIES.map(|name| format!("\"{name}\"")));
+        names.extend(AUTO_MERGE_FAMILIES.map(|name| format!("\"{name}\"")));
         // As the names sort, not the quoted ones: one can start another.
         names.sort_unstable_by(|a, b| a.trim_matches('"').cmp(b.trim_matches('"')));
         names.join(", ")
@@ -1997,6 +2001,9 @@ mod tests {
             DAI_ENDPOINT_FAMILIES[1],
             DAI_ENDPOINT_FAMILIES[2],
             DAI_ENDPOINT_FAMILIES[3],
+            AUTO_MERGE_FAMILIES[0],
+            AUTO_MERGE_FAMILIES[1],
+            AUTO_MERGE_FAMILIES[2],
         ] {
             let data_dir = tempfile::tempdir().unwrap();
             let backup_dir = tempfile::tempdir().unwrap();
@@ -2045,7 +2052,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 183);
+        assert_eq!(MAP_NAMES.len(), 186);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2063,6 +2070,7 @@ mod tests {
                     || HOST_FAMILIES.contains(name)
                     || ADDRESS_SITE_FAMILIES.contains(name)
                     || DAI_ENDPOINT_FAMILIES.contains(name)
+                    || AUTO_MERGE_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2108,6 +2116,7 @@ mod tests {
         missing.extend(HOST_FAMILIES);
         missing.extend(ADDRESS_SITE_FAMILIES);
         missing.extend(DAI_ENDPOINT_FAMILIES);
+        missing.extend(AUTO_MERGE_FAMILIES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2158,7 +2167,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // Every family group, one after the other.
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 183);
+        assert_eq!(MAP_NAMES.len(), 186);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2176,6 +2185,7 @@ mod tests {
                     || HOST_FAMILIES.contains(name)
                     || ADDRESS_SITE_FAMILIES.contains(name)
                     || DAI_ENDPOINT_FAMILIES.contains(name)
+                    || AUTO_MERGE_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2219,6 +2229,7 @@ mod tests {
         missing.extend(HOST_FAMILIES);
         missing.extend(ADDRESS_SITE_FAMILIES);
         missing.extend(DAI_ENDPOINT_FAMILIES);
+        missing.extend(AUTO_MERGE_FAMILIES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2268,7 +2279,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 183);
+        assert_eq!(MAP_NAMES.len(), 186);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2281,6 +2292,7 @@ mod tests {
                     || HOST_FAMILIES.contains(name)
                     || ADDRESS_SITE_FAMILIES.contains(name)
                     || DAI_ENDPOINT_FAMILIES.contains(name)
+                    || AUTO_MERGE_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2347,7 +2359,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 183);
+        assert_eq!(MAP_NAMES.len(), 186);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2360,6 +2372,7 @@ mod tests {
                     || HOST_FAMILIES.contains(name)
                     || ADDRESS_SITE_FAMILIES.contains(name)
                     || DAI_ENDPOINT_FAMILIES.contains(name)
+                    || AUTO_MERGE_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2437,6 +2450,7 @@ mod tests {
                     || HOST_FAMILIES.contains(name)
                     || ADDRESS_SITE_FAMILIES.contains(name)
                     || DAI_ENDPOINT_FAMILIES.contains(name)
+                    || AUTO_MERGE_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2469,7 +2483,7 @@ mod tests {
              \"dai coverage state\", \"dai device accounts\", \"dai device classification\", \
              \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host gaps\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing \
+             \"dai fingerprint labels\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2502,6 +2516,7 @@ mod tests {
                     || HOST_FAMILIES.contains(name)
                     || ADDRESS_SITE_FAMILIES.contains(name)
                     || DAI_ENDPOINT_FAMILIES.contains(name)
+                    || AUTO_MERGE_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2533,7 +2548,7 @@ mod tests {
              \"dai coverage daily\", \"dai coverage state\", \"dai device accounts\", \
              \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host gaps\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing was restored"
+             \"dai fingerprint labels\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);
@@ -2719,6 +2734,36 @@ mod tests {
                 "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
                  column families [], missing column families [\"dai check matches\", \
                  \"dai check settings\", \"dai check state\"]; nothing was restored"
+            )
+        );
+        assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    /// A backup without the families of the merges without an operator is
+    /// refused, naming them, and nothing is restored.
+    #[test]
+    fn online_restore_refuses_a_backup_before_the_automatic_merges() {
+        let _permit = acquire_db_permit();
+        let missing = AUTO_MERGE_FAMILIES;
+        let families: Vec<_> = MAP_NAMES
+            .into_iter()
+            .filter(|name| !missing.contains(name))
+            .collect();
+        assert_eq!(families.len(), MAP_NAMES.len() - missing.len());
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        put_event(&store);
+        add_backup_with_families(backup.path(), &families);
+        let before = RestoreState::read(&store, data.path(), backup.path());
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
+                 column families [], missing column families [\"dai host macs\", \
+                 \"dai merge blocks\", \"dai merge queue\"]; nothing was restored"
             )
         );
         assert_eq!(live_event_count(&store), 1);

@@ -13,7 +13,7 @@ enum Unblocked {
 impl World {
     /// Processes the endpoints of [`CUSTOMER`] again at `now`, as sweeps after
     /// a restart and as repeated calls do, and asserts that nothing is written.
-    fn assert_replays_write_nothing(&mut self, now: i64) {
+    pub(super) fn assert_replays_write_nothing(&mut self, now: i64) {
         let kept = self.times.clone();
         let rows = self.everything();
         let written = self.written();

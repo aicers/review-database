@@ -1616,8 +1616,11 @@ fn a_deletion_leaves_nothing_of_what_arrives_during_it() {
         let mut whole = table(at(9));
         whole.endpoint = E2;
         dai.store_host_snapshot(&whole, at(9)).unwrap();
-        dai.confirm_host_snapshots(&confirm(&[(E1, DaiHostTable::Software, at(200), "h1")]))
-            .unwrap();
+        dai.confirm_host_snapshots(
+            &confirm(&[(E1, DaiHostTable::Software, at(200), "h1")]),
+            at(200),
+        )
+        .unwrap();
     };
     let f = host_setup();
     fill(&f);

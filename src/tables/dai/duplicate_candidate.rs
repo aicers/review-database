@@ -4,9 +4,13 @@
 //! A device that changes its network card, or uses a wired and a wireless
 //! one, becomes two devices. `dai duplicate candidates` holds the pairs that
 //! may be such a device, keyed by (customer, smaller device id, larger device
-//! id). A run ([`Dai::find_duplicate_candidates`]) finds them; only an
-//! operator merges, as cloned images and common names would otherwise make
-//! one device of many.
+//! id). A run ([`Dai::find_duplicate_candidates`]) finds them by their names.
+//! The processing of an endpoint raises those the endpoint tells are one
+//! machine, but which do not meet the conditions of a merge without an operator
+//! (see `auto_merge`). Any candidate is merged by an operator only, as cloned
+//! images and common names would otherwise make one device of many. A run first
+//! queues the pairs of endpoints that meet all conditions by then, each in its
+//! own transaction, which are candidates no more.
 //!
 //! # Concurrency
 //!
@@ -27,7 +31,8 @@
 //! transaction of a customer deletion do before they scan the pairs, so a
 //! pair it adds after such a scan makes the scanning transaction conflict.
 //! Every other write of the devices changes no pair, so it might as well have
-//! come after the run.
+//! come after the run, and so might the processing of an endpoint that raises a
+//! pair after the run read them.
 //!
 //! No device name or identifier value is stored here or part of an error.
 
@@ -54,6 +59,7 @@ use super::{
         NameSource, Verdict, change_key, decode_device_key, device_key,
     },
     device_read::page,
+    host_mac::REPORTED_AGE,
     observed::{ObservedRow, fingerprint_prefix},
     unknown_fingerprints::identity,
 };
@@ -86,6 +92,10 @@ pub enum DaiDuplicateEvidence {
     SameName,
     /// They share a DHCP fingerprint too; it never makes a candidate alone.
     SameFingerprint,
+    /// An endpoint on one of them reported a MAC address the other one holds,
+    /// but the two may not be merged without an operator.
+    // Last: the rows are stored by position.
+    SameEndpoint,
 }
 
 /// A page key of the duplicate candidates: the time first raised, latest
@@ -104,8 +114,8 @@ pub struct DaiDuplicateCandidate {
     /// The device with the larger id.
     pub second: DaiDuplicateDevice,
     pub evidence: BTreeSet<DaiDuplicateEvidence>,
-    /// The time of the run that first raised the pair, in nanoseconds since
-    /// the UNIX epoch.
+    /// The time of the run, or of the processing of the endpoint, that first
+    /// raised the pair, in nanoseconds since the UNIX epoch.
     pub first_raised: i64,
     pub state: DaiDuplicateCandidateState,
     /// The time of the first dismissal, in nanoseconds since the UNIX epoch.
@@ -196,7 +206,7 @@ pub(super) fn set_before_commit_hook(hook: super::TestHook) {
 
 /// Two different devices, the smaller id first.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct DevicePair {
+pub(super) struct DevicePair {
     smaller: Uuid,
     larger: Uuid,
 }
@@ -204,18 +214,44 @@ struct DevicePair {
 impl DevicePair {
     /// Returns the pair of `a` and `b` in either order, or `None` if they are
     /// one device.
-    fn new(a: Uuid, b: Uuid) -> Option<Self> {
+    pub(super) fn new(a: Uuid, b: Uuid) -> Option<Self> {
         (a != b).then(|| Self {
             smaller: a.min(b),
             larger: a.max(b),
         })
     }
 
-    fn devices(self) -> [Uuid; 2] {
+    pub(super) fn devices(self) -> [Uuid; 2] {
         [self.smaller, self.larger]
     }
 
-    fn key(self, customer: u32) -> Vec<u8> {
+    /// Returns the other device than `device`, or `None` if that is neither.
+    pub(super) fn other(self, device: Uuid) -> Option<Uuid> {
+        if device == self.smaller {
+            Some(self.larger)
+        } else {
+            (device == self.larger).then_some(self.smaller)
+        }
+    }
+
+    pub(super) fn names_any(self, devices: &BTreeSet<Uuid>) -> bool {
+        self.devices().iter().any(|device| devices.contains(device))
+    }
+
+    /// Returns the pair with `survivor` in place of each device of `absorbed`,
+    /// or `None` if that is one device.
+    pub(super) fn renamed(self, absorbed: &BTreeSet<Uuid>, survivor: Uuid) -> Option<Self> {
+        let [a, b] = self.devices().map(|device| {
+            if absorbed.contains(&device) {
+                survivor
+            } else {
+                device
+            }
+        });
+        Self::new(a, b)
+    }
+
+    pub(super) fn key(self, customer: u32) -> Vec<u8> {
         KeyWriter::default()
             .u32(customer)
             .uuid(self.smaller)
@@ -223,7 +259,7 @@ impl DevicePair {
             .finish()
     }
 
-    fn decode(key: &[u8]) -> Result<Self> {
+    pub(super) fn decode(key: &[u8]) -> Result<Self> {
         let mut reader = KeyReader::new(key);
         reader.u32()?;
         let (smaller, larger) = (reader.uuid()?, reader.uuid()?);
@@ -244,6 +280,10 @@ struct CandidateRow {
 impl CandidateRow {
     fn is_dismissed(&self) -> bool {
         self.state == DaiDuplicateCandidateState::Dismissed
+    }
+
+    fn is_open_by_endpoint(&self) -> bool {
+        !self.is_dismissed() && self.evidence.contains(&DaiDuplicateEvidence::SameEndpoint)
     }
 
     /// Returns the row that stands for both when a merge makes one pair of
@@ -302,7 +342,8 @@ fn compared_name(name: &DeviceName) -> Option<String> {
         | NameSource::DnsCanonical
         | NameSource::DnsPtr
         | NameSource::Llmnr
-        | NameSource::Operator => return None,
+        | NameSource::Operator
+        | NameSource::Host => return None,
     };
     if name.source == NameSource::Mdns && key.ends_with(MDNS_SUFFIX) {
         key.truncate(key.len() - MDNS_SUFFIX.len());
@@ -339,7 +380,98 @@ impl Dai<'_> {
     /// [`Store::find_dai_duplicate_candidates`](crate::Store::find_dai_duplicate_candidates)
     /// describes.
     pub(crate) fn find_duplicate_candidates(&self, customer: u32, now: i64) -> Result<()> {
+        self.queue_fitting_candidates(customer, now)?;
         while !self.try_duplicate_run(customer, now)? {}
+        Ok(())
+    }
+
+    /// Queues each open pair an endpoint raised that meets all conditions of a
+    /// merge by now (see `auto_merge`), deleting the candidate, each in its own
+    /// transaction.
+    fn queue_fitting_candidates(&self, customer: u32, now: i64) -> Result<()> {
+        for (pair, row) in self.duplicate_rows(&self.db.snapshot(), customer)? {
+            if !row.is_open_by_endpoint() {
+                continue;
+            }
+            self.write_if(|txn| {
+                let on = self
+                    .host_settings(txn, customer)?
+                    .device_account_identification;
+                let row: Option<CandidateRow> =
+                    Self::get_row(txn, &self.duplicate_candidates, &pair.key(customer))?;
+                if !on || !row.is_some_and(|row| row.is_open_by_endpoint()) {
+                    return Ok(((), false));
+                }
+                let mut endpoints = BTreeSet::new();
+                for device in pair.devices() {
+                    if let Some(row) = self.device_in(txn, customer, device)? {
+                        endpoints.extend(row.endpoints()?);
+                    }
+                }
+                let queued = self.queue_if_it_fits(txn, customer, pair, &endpoints, now)?;
+                Ok(((), queued))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Returns whether an operator dismissed `pair`, whose row is read for
+    /// update within `txn`.
+    pub(super) fn is_dismissed_pair(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        pair: DevicePair,
+    ) -> Result<bool> {
+        let row: Option<CandidateRow> =
+            Self::get_row(txn, &self.duplicate_candidates, &pair.key(customer))?;
+        Ok(row.is_some_and(|row| row.is_dismissed()))
+    }
+
+    /// Deletes `pair` within `txn` if it is an open candidate.
+    pub(super) fn drop_open_candidate(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        pair: DevicePair,
+    ) -> Result<()> {
+        let key = pair.key(customer);
+        let row: Option<CandidateRow> = Self::get_row(txn, &self.duplicate_candidates, &key)?;
+        if row.is_some_and(|row| !row.is_dismissed()) {
+            Self::delete_row(txn, &self.duplicate_candidates, &key)?;
+        }
+        Ok(())
+    }
+
+    /// Makes `pair` an open candidate raised at `now` within `txn` because of an
+    /// endpoint, or adds that to its evidence. One that was dismissed stays as
+    /// it is.
+    pub(super) fn raise_same_endpoint(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        pair: DevicePair,
+        now: i64,
+    ) -> Result<()> {
+        let key = pair.key(customer);
+        let stored: Option<CandidateRow> = Self::get_row(txn, &self.duplicate_candidates, &key)?;
+        let new = stored.is_none();
+        let mut row = stored.unwrap_or_else(|| CandidateRow {
+            evidence: BTreeSet::new(),
+            first_raised: now,
+            state: DaiDuplicateCandidateState::Open,
+            dismissed_at: None,
+        });
+        if row.is_dismissed() || !row.evidence.insert(DaiDuplicateEvidence::SameEndpoint) {
+            return Ok(());
+        }
+        Self::put_row(txn, &self.duplicate_candidates, &key, &row)?;
+        if new {
+            // A merge finds the pairs of a device by an untracked scan.
+            for device in pair.devices() {
+                self.lock_device(txn, customer, device)?;
+            }
+        }
         Ok(())
     }
 
@@ -422,8 +554,11 @@ impl Dai<'_> {
             return Ok(version.is_some() || row.is_some());
         };
         for version in before.saturating_add(1)..=row.version {
-            let entry: Option<ChangeEntry> =
-                Self::value_in(txn, &self.changes, &change_key(customer, device, version))?;
+            let entry = txn
+                .value(&self.changes, &change_key(customer, device, version))
+                .context("cannot read DAI tables")?
+                .map(|value| ChangeEntry::decode(&value))
+                .transpose()?;
             if entry.is_none_or(|entry| entry.kind == ChangeKind::Merged) {
                 return Ok(true);
             }
@@ -446,7 +581,7 @@ impl Dai<'_> {
             .partition(|(_, row)| row.is_dismissed());
 
         let mut families: HashMap<Uuid, Option<DaiOsFamily>> = HashMap::new();
-        let mut candidates = Vec::new();
+        let mut found: BTreeMap<DevicePair, BTreeSet<DaiDuplicateEvidence>> = BTreeMap::new();
         for pair in named {
             // A dismissed pair is neither raised again nor counted.
             if dismissed.contains_key(&pair) {
@@ -468,12 +603,22 @@ impl Dai<'_> {
             if smaller.is_some() && larger.is_some() && smaller != larger {
                 continue;
             }
+            found.insert(pair, BTreeSet::from([DaiDuplicateEvidence::SameName]));
+        }
+        for pair in self.pairs_of_endpoints(snapshot, customer, &devices, &open, now)? {
+            found
+                .entry(pair)
+                .or_default()
+                .insert(DaiDuplicateEvidence::SameEndpoint);
+        }
+        let mut candidates = Vec::with_capacity(found.len());
+        for (pair, evidence) in found {
             let last_seen = pair
                 .devices()
                 .iter()
                 .filter_map(|device| devices.get(device)?.last_seen)
                 .max();
-            candidates.push((Reverse(last_seen), pair));
+            candidates.push((Reverse(last_seen), pair, evidence));
         }
         candidates.sort_unstable();
         candidates.truncate(MAX_OPEN_PAIRS);
@@ -484,8 +629,9 @@ impl Dai<'_> {
             rows: Vec::new(),
             versions: BTreeMap::new(),
         };
-        for (_, pair) in candidates {
-            for device in pair.devices() {
+        for (_, pair, mut evidence) in candidates {
+            let named = evidence.contains(&DaiDuplicateEvidence::SameName);
+            for device in pair.devices().into_iter().filter(|_| named) {
                 if let hash_map::Entry::Vacant(entry) = fingerprints.entry(device) {
                     let row: Option<DeviceRow> =
                         Self::value_in(snapshot, &self.devices, &device_key(customer, device))?;
@@ -496,11 +642,12 @@ impl Dai<'_> {
                     entry.insert(held.into_keys().collect());
                 }
             }
-            let mut evidence = BTreeSet::from([DaiDuplicateEvidence::SameName]);
-            if let (Some(a), Some(b)) = (
-                fingerprints.get(&pair.smaller),
-                fingerprints.get(&pair.larger),
-            ) && !a.is_disjoint(b)
+            if named
+                && let (Some(a), Some(b)) = (
+                    fingerprints.get(&pair.smaller),
+                    fingerprints.get(&pair.larger),
+                )
+                && !a.is_disjoint(b)
             {
                 evidence.insert(DaiDuplicateEvidence::SameFingerprint);
             }
@@ -527,6 +674,72 @@ impl Dai<'_> {
             }
         }
         Ok(changes)
+    }
+
+    /// Returns those of `open`, the open pairs, that an endpoint raised and whose
+    /// reason still lasts at `now`, neither of their devices, among `devices`,
+    /// being ignored or hidden.
+    fn pairs_of_endpoints(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        devices: &HashMap<Uuid, Scanned>,
+        open: &BTreeMap<DevicePair, CandidateRow>,
+        now: i64,
+    ) -> Result<Vec<DevicePair>> {
+        let mut lasting = Vec::new();
+        for (&pair, row) in open {
+            let eligible = pair
+                .devices()
+                .iter()
+                .all(|device| devices.get(device).is_some_and(|scanned| scanned.eligible));
+            if eligible
+                && row.is_open_by_endpoint()
+                && self.is_still_same_endpoint(snapshot, customer, pair, now)?
+            {
+                lasting.push(pair);
+            }
+        }
+        Ok(lasting)
+    }
+
+    /// Returns whether one device of `pair` still holds a MAC that an endpoint
+    /// of the other lately reported at `now`, and no endpoint of a third one.
+    fn is_still_same_endpoint(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        pair: DevicePair,
+        now: i64,
+    ) -> Result<bool> {
+        let oldest = now.saturating_sub(REPORTED_AGE);
+        let row = |device| -> Result<Option<DeviceRow>> {
+            Self::value_in(snapshot, &self.devices, &device_key(customer, device))
+        };
+        let (Some(smaller), Some(larger)) = (row(pair.smaller)?, row(pair.larger)?) else {
+            return Ok(false);
+        };
+        for (holder, other) in [(&smaller, &larger), (&larger, &smaller)] {
+            let own = other.endpoints()?;
+            if own.is_empty() {
+                continue;
+            }
+            for id in &holder.identifiers {
+                if id.kind != IdentifierKind::Mac {
+                    continue;
+                }
+                let mac = &id.value;
+                let reporters = self.mac_reporters(snapshot, customer, mac)?;
+                for &endpoint in &own {
+                    if reporters.get(&endpoint).is_some_and(|last| *last >= oldest)
+                        && self.is_sole_reporter(snapshot, customer, mac, endpoint, &own, now)?
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Returns every device of the customer, and the pairs of eligible ones
@@ -662,11 +875,7 @@ impl Dai<'_> {
         survivor: Uuid,
     ) -> Result<()> {
         for pair in self.duplicate_rows(txn, customer)?.into_keys() {
-            if !pair
-                .devices()
-                .iter()
-                .any(|device| absorbed.contains(device))
-            {
+            if !pair.names_any(absorbed) {
                 continue;
             }
             let key = pair.key(customer);
@@ -675,14 +884,7 @@ impl Dai<'_> {
                 continue;
             };
             Self::delete_row(txn, &self.duplicate_candidates, &key)?;
-            let current = |device| {
-                if absorbed.contains(&device) {
-                    survivor
-                } else {
-                    device
-                }
-            };
-            let Some(target) = DevicePair::new(current(pair.smaller), current(pair.larger)) else {
+            let Some(target) = pair.renamed(absorbed, survivor) else {
                 continue;
             };
             let key = target.key(customer);

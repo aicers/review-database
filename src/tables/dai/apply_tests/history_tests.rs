@@ -258,6 +258,7 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
                 fields: Vec::new(),
                 time,
                 source: ChangeSource::Operator,
+                reason: None,
             })
             .unwrap(),
         ),

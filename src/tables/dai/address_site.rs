@@ -157,7 +157,7 @@ impl SiteRules {
 
 /// Returns the MAC of the host that has the address of an evidence row of
 /// `body`, if the body carries a valid one.
-fn evidence_mac(body: &DaiObservationBody) -> Option<String> {
+pub(super) fn evidence_mac(body: &DaiObservationBody) -> Option<String> {
     match body {
         DaiObservationBody::DhcpLease { chaddr, .. } => valid_mac(chaddr),
         DaiObservationBody::ArpPair { mac, .. } => Some(mac_text(*mac)),
