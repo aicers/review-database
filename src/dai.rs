@@ -37,7 +37,8 @@
 //! at a time, the *extractor*, sends for each customer. An endpoint is no DAI
 //! sensor: host evidence has no cursor, configuration epoch or resolver
 //! point, never causes an evidence gap, and changes nothing that
-//! [`Store::dai_resolve`] and [`Store::dai_collection_status`] answer.
+//! [`Store::dai_resolve`] and [`Store::dai_collection_status`] answer. Nor
+//! does an endpoint have a site; see "The sites of endpoint addresses" below.
 //!
 //! The *host kinds* are `DcLog` (O13, domain controller logs), `WindowsLogon`
 //! (O14), `LinuxLogon` (O15) and `HostState` (O16, host state tables; see
@@ -123,6 +124,61 @@
 //! limit and stays when `HostState` or device identification is turned off;
 //! only `confirmed_at` then stands still. Whoever reads a table decides from it
 //! whether the table is recent enough.
+//!
+//! # The sites of endpoint addresses
+//!
+//! One private address can exist at several sites of a customer. A sensor
+//! belongs to a site, so what it observes has one. An endpoint does not: a
+//! laptop moves between sites, and a server's log names clients of other
+//! sites. For a customer with several sites an operator therefore keeps the
+//! *network-to-site table*, `dai network sites`, with rows of a CIDR network,
+//! an optional `server`, which is an endpoint id, and a site token.
+//! [`Store::dai_network_sites`] reads it and
+//! [`Store::replace_dai_network_sites`] replaces it as a whole. It has no
+//! history: what an endpoint reported long ago is decided by the table as it
+//! is now. It has no age limit, stays when device identification is turned
+//! off, and changes no sensor's configuration epoch, because sensors do not
+//! use it.
+//!
+//! The *lookup* of an address for an endpoint takes, among the rows whose
+//! `server` is the endpoint, the one with the longest matching prefix, and
+//! only if none matches, the same among the rows without a `server`. A row of
+//! one endpoint never decides an address of another.
+//!
+//! Only an address in one of the customer's internal networks is evidence.
+//! Two rules decide its site. *The one site in use* is that of a customer who
+//! is not multi-site, as [`Store::dai_resolve`] determines it.
+//!
+//! - **An address in a server's record**, such as the client of a logon, given
+//!   the endpoint that produced the record: the one site in use, else the
+//!   lookup.
+//! - **An endpoint's own address**, given its MAC addresses and the time `t`
+//!   of the report, by the first of these that gives a site:
+//!   1. the site where a sensor just saw it: sensor evidence at the address
+//!      that carries one of the MACs, first seen at or before `t` and last seen
+//!      at or after `t` minus 1 hour, if all of it is at one site. Evidence
+//!      that led to no binding, such as an INFORM ACK or an excluded or capped
+//!      ARP pair, counts too;
+//!   2. the one site in use;
+//!   3. the site of the bindings of the address that are in effect at `t` and
+//!      that one of the MACs started, if all of them are at one site. An O1
+//!      or O31 binding counts up to its lease end, and not at all without one,
+//!      an O27 (`RadiusSession`) binding always, and any other never;
+//!   4. the lookup.
+//!
+//! An address no step gives a site is *unknown*: it is not used as evidence
+//! but recorded, in `dai unknown site addresses`, and
+//! [`Store::dai_host_collection_status`] shows the networks with the most such
+//! addresses of the last 24 hours, so that the operator can add them to the
+//! table. Adding them removes no recorded address; each leaves the counts 24
+//! hours after it was last recorded.
+//!
+//! Host evidence is not applied to devices yet, so nothing records an address.
+//! What uses the table so far is [`Store::dai_resolve`], when an item's
+//! sensors name an endpoint id.
+//!
+//! An online restore refuses an older backup lacking either table, without a
+//! format-version change or migration.
 //!
 //! # Unregistered ranges
 //!
@@ -548,11 +604,11 @@ use crate::{
     DaiDuplicateCandidatePageKey, DaiFeedPage, DaiFeedRequest, DaiHostBacklog,
     DaiHostCollectionStatus, DaiHostGap, DaiHostSnapshotOutcome, DaiHostState, DaiIdentifier,
     DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
-    DaiNames, DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage,
-    DaiPageRequest, DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites,
-    DaiResolveAnswer, DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult,
-    DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome,
-    DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
+    DaiNames, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites,
+    DaiOperatorClassification, DaiPage, DaiPageRequest, DaiPendingHead, DaiRecomputeState,
+    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
+    DaiResolveOptions, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry,
+    DaiSharedIps, DaiSite, DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -600,8 +656,9 @@ impl Store {
     /// Writes the settable DAI settings of the customer, given the expected
     /// settings revision, and returns the stored settings.
     ///
-    /// The settings revision is incremented and the relay site table and
-    /// `NetBIOS` realm table revisions are left as they are. Turning
+    /// The settings revision is incremented and the relay site table,
+    /// network-to-site table and `NetBIOS` realm table revisions are left as
+    /// they are. Turning
     /// `device_account_identification` on sets the last-enabled time to the
     /// time of the write; turning it off, or a write that leaves it on,
     /// keeps it. The first write that turns it on while the first-enabled
@@ -792,6 +849,7 @@ impl Store {
     /// changing nothing: `SiteNotFound` if the customer has no such site;
     /// `DefaultSiteFixed` if it is the default site; `SiteHasSensors` while
     /// it lists sensors; `SiteInRelayTable` while the relay site table names
+    /// it; `SiteInNetworkTable` while a row of the network-to-site table names
     /// it; `SiteHasSharedIps` while a shared IP declaration names it;
     /// `SiteStillAssigned` while the assignment in effect, or one
     /// scheduled, still puts a sensor in it. Returns an error if the
@@ -957,6 +1015,82 @@ impl Store {
     ) -> Result<u64> {
         self.dai()
             .replace_relay_sites(customer_id, expected_revision, entries)
+    }
+
+    /// Returns the customer's network-to-site table and its revision, both of
+    /// the same replacement.
+    ///
+    /// An endpoint has no site, as a sensor has. The table gives the addresses
+    /// that endpoints report one. The *lookup* of an address for an endpoint
+    /// takes, among the rows whose `server` is the endpoint, the one with the
+    /// longest matching prefix, and only if none matches, the same among the
+    /// rows without a `server`. The table has no history and no age limit, and
+    /// it stays when device identification is turned off. A customer without
+    /// one has no row and revision 0.
+    ///
+    /// Two rules use it, for an address in one of the customer's internal
+    /// networks; any other address is not evidence:
+    ///
+    /// - an address in a server's record, such as the client of a logon, is at
+    ///   the one site in use of a customer who is not multi-site, else at the
+    ///   site of the lookup for the endpoint that produced the record;
+    /// - an endpoint's own address, reported at `t`, is at the site where a
+    ///   sensor saw it with one of the endpoint's MAC addresses in the hour
+    ///   before `t`; else at the one site in use; else at the site of the
+    ///   DHCP or `DHCPv6` binding within its lease, or RADIUS binding, in effect
+    ///   at `t` that one of the MAC addresses started; else at the site of the
+    ///   lookup. Evidence or bindings at two sites decide nothing.
+    ///
+    /// An address without a site by its rule is not used as evidence but
+    /// counted in
+    /// [`dai_host_collection_status`](Self::dai_host_collection_status).
+    /// [`dai_resolve`](Self::dai_resolve) uses the lookup for an endpoint id
+    /// among an item's sensors. Nothing applies the rules to what endpoints
+    /// report yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_network_sites(&self, customer_id: u32) -> Result<DaiNetworkSites> {
+        self.dai().network_sites(customer_id)
+    }
+
+    /// Replaces the customer's network-to-site table with `rows`, given its
+    /// expected revision, and returns the new revision.
+    ///
+    /// The host bits of each network are cleared before the rows are compared
+    /// and stored: `10.1.2.3/24` is `10.1.2.0/24`. The same network can be in
+    /// a row without a `server` and in one row for each `server`.
+    ///
+    /// The revision is the table's own: only a replacement changes it, and a
+    /// settings write keeps it. No other revision and no sensor's configuration
+    /// epoch changes. The next [`dai_resolve`](Self::dai_resolve) call uses the
+    /// new table, whatever time its items ask about.
+    ///
+    /// The method reads and increments the customer's `dai site policy guard`
+    /// row, as does [`remove_dai_site`](Self::remove_dai_site), so of the two
+    /// racing each other the later is checked again, and no row ever names a
+    /// site that is not stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DaiConfigError`](crate::DaiConfigError) inside the error,
+    /// changing nothing: `StaleRevision` if `expected_revision` is not the
+    /// stored revision; `TooManyNetworkSites` if there are more than
+    /// [`DAI_NETWORK_SITES_MAX_ROWS`](crate::DAI_NETWORK_SITES_MAX_ROWS) rows;
+    /// `DuplicateNetworkSite` if two rows have the same network and `server`;
+    /// `UnknownNetworkSite` if a row names a token that is not one of the
+    /// customer's stored sites, the default site included;
+    /// `NotEndpointOfCustomer` if a `server` is not an endpoint of the
+    /// customer. Returns an error if the database operation fails.
+    pub fn replace_dai_network_sites(
+        &self,
+        customer_id: u32,
+        expected_revision: u64,
+        rows: &[DaiNetworkSite],
+    ) -> Result<u64> {
+        self.dai()
+            .replace_network_sites(customer_id, expected_revision, rows)
     }
 
     /// Returns the customer's `NetBIOS` realm table, every `NetBIOS` domain and
@@ -1143,19 +1277,20 @@ impl Store {
     /// not created with its counters); then the customer's active query
     /// settings, site settings, IP state, answers and daily counts; its daily
     /// coverage counts and coverage alerts; then, in one transaction, its
-    /// settings, check settings, sites, relay site table, shared IPs with
-    /// their candidates, duplicate candidates, site policy guard and recompute
-    /// progress, with any coverage or change feed row an evaluation of the
-    /// coverage ([`evaluate_dai_coverage`](Self::evaluate_dai_coverage)) or
-    /// of the checks ([`evaluate_dai_checks`](Self::evaluate_dai_checks))
-    /// wrote meanwhile; then its host observations, in every state, its host
-    /// status, its host gaps, its host state tables and the held parts of host
-    /// snapshots, which nothing adds to once the settings are gone; and last
-    /// the matches and states of its checks. An evaluation racing the
-    /// transaction that deletes the settings conflicts with it, and then finds
-    /// device identification off.
-    /// Every customer-keyed row is deleted after every sensor-keyed one, so
-    /// an application racing the deletion conflicts on the pending
+    /// settings, check settings, sites, relay site table, network-to-site table
+    /// with its revision, shared IPs with their candidates, duplicate
+    /// candidates, site policy guard and recompute progress, with any
+    /// coverage or change feed row an evaluation of the coverage
+    /// ([`evaluate_dai_coverage`](Self::evaluate_dai_coverage)) or of the
+    /// checks ([`evaluate_dai_checks`](Self::evaluate_dai_checks)) wrote
+    /// meanwhile; then its host observations, in every state, its recorded
+    /// addresses without a site, its host status, its host gaps, its host
+    /// state tables and the held parts of host snapshots, which nothing adds
+    /// to once the settings and sites are gone; and last the matches and
+    /// states of its checks. An evaluation racing the transaction that deletes
+    /// the settings conflicts with it, and then finds device identification
+    /// off. Every customer-keyed row is deleted after every sensor-keyed one,
+    /// so an application racing the deletion conflicts on the pending
     /// observations it reads. The restore generation, the global active query
     /// range guard, the classification packs and the rest of the recompute,
     /// which belong to no customer, stay. An interrupted call repeated with
@@ -1342,8 +1477,9 @@ impl Store {
     /// than the history period. No host observation is folded into a summary,
     /// and deleting an unapplied one counts nowhere. It also deletes the held
     /// parts of the host snapshots that were not complete 10 minutes after
-    /// their first part arrived. The host status and the stored host state
-    /// tables have no age limit.
+    /// their first part arrived, and the addresses without a site last
+    /// recorded more than 24 hours ago. The host status, the stored host state
+    /// tables and the network-to-site table have no age limit.
     ///
     /// Active query answers last seen and IP states last queried longer ago
     /// than the history period, and active query daily counts dated more than
@@ -2560,6 +2696,27 @@ impl Store {
     /// A window with equal endpoints is treated as that time; `from > to`
     /// gives `InvertedWindow`.
     ///
+    /// **Endpoint ids.** An entry of the sensors that has the form of a UUID and
+    /// is not a sensor of the customer, neither one it has now nor one with site
+    /// history, is an endpoint id. An endpoint has no site, so for an IP in one
+    /// of the customer's Intranet or Gateway networks it does not count as a
+    /// sensor without history:
+    ///
+    /// - if the customer has one site in use (see below), the endpoint id gives
+    ///   that site, even if the endpoint is unknown;
+    /// - otherwise it gives the site of the row of the network-to-site table
+    ///   ([`dai_network_sites`](Self::dai_network_sites)) with the longest
+    ///   prefix matching the IP among those of the endpoint, or, only if none
+    ///   matches, among those without a `server`. The table is the current one,
+    ///   whatever time the item asks about;
+    /// - if no row matches, or the endpoint is unknown or another customer's,
+    ///   the item gets `NoSite`, whatever its other sensors give. It is never
+    ///   answered from the default site, which could name the wrong device.
+    ///
+    /// If every entry has a site, and the sites of the sensors and endpoints
+    /// differ, the item gets `SiteAmbiguous`. For any other IP an endpoint id
+    /// counts as a sensor without history.
+    ///
     /// With no sensors, the token chooses the site if supplied. Otherwise a
     /// multi-site customer gets `SiteRequired` (its sensors fall in two or more
     /// sites under the current site table, an unassigned sensor counting in
@@ -3628,6 +3785,17 @@ impl Store {
     /// state. For `HostState` it is the number of distinct endpoints with a
     /// stored table whose `confirmed_at` is within the 24 hours before `now` or
     /// later, however many tables of an endpoint are.
+    ///
+    /// It also holds the addresses whose site was unknown by the rules of
+    /// [`dai_network_sites`](Self::dai_network_sites), apart for the endpoints'
+    /// own addresses and for those in the records of servers: the number of
+    /// distinct addresses recorded in the 24 hours up to `now` in each /24,
+    /// or /64 for `IPv6`, those with the most addresses first and then in
+    /// network order, for at most
+    /// [`DAI_UNKNOWN_SITE_MAX_NETWORKS`](crate::DAI_UNKNOWN_SITE_MAX_NETWORKS)
+    /// networks each. An operator gives them a site with
+    /// [`replace_dai_network_sites`](Self::replace_dai_network_sites), which
+    /// removes none of them: they leave the counts after 24 hours.
     ///
     /// # Errors
     ///

@@ -50,8 +50,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Dai, DaiRead, DaiSettings, DaiTimeRange, HOST_KINDS, KeyReader, KeyWriter,
-    ROWS_PER_TRANSACTION, Txn,
+    Dai, DaiRead, DaiSettings, DaiTimeRange, DaiUnknownSiteNetwork, HOST_KINDS, KeyReader,
+    KeyWriter, ROWS_PER_TRANSACTION, Txn,
+    address_site::AddressSource,
     cursor::DAY,
     customer_key,
     hash::host_body_hash,
@@ -59,7 +60,7 @@ use super::{
     observation::{DaiBatchError, IdHash, MAX_STRING_LEN, check_part, check_slot_start},
     retention::HistoryStarts,
 };
-use crate::{EXCLUSIVE, SentaEndpoint, Table, tables::senta_endpoint::trust};
+use crate::{EXCLUSIVE, SentaEndpoint, tables::senta_endpoint::trust, types::FromKeyValue};
 
 /// The default number of observations one
 /// [`Store::apply_dai_host_observations`](crate::Store::apply_dai_host_observations)
@@ -136,6 +137,14 @@ pub struct DaiHostCollectionStatus {
     /// The number of endpoints of each of `DcLog` (O13), `WindowsLogon`
     /// (O14), `LinuxLogon` (O15) and `HostState` (O16), in this order.
     pub endpoints: Vec<DaiHostEndpointCount>,
+    /// The networks of the endpoints' own addresses whose site was unknown in
+    /// the 24 hours before "now", those with the most addresses first, at most
+    /// [`DAI_UNKNOWN_SITE_MAX_NETWORKS`](crate::DAI_UNKNOWN_SITE_MAX_NETWORKS).
+    /// A row of the network-to-site table gives such a network a site.
+    pub unknown_site_endpoint_networks: Vec<DaiUnknownSiteNetwork>,
+    /// The same of the addresses in the records of servers, such as the
+    /// client of a logon.
+    pub unknown_site_record_networks: Vec<DaiUnknownSiteNetwork>,
 }
 
 /// Why the host records of a time range may be missing.
@@ -559,6 +568,27 @@ impl Dai<'_> {
         Ok((refused, written))
     }
 
+    /// Returns whether `endpoint` is an enrolled endpoint of the customer as
+    /// `reader` sees it.
+    ///
+    /// Its row is not read for update: it is rewritten whenever the endpoint
+    /// connects.
+    pub(super) fn is_endpoint_of(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        customer: u32,
+        endpoint: Uuid,
+    ) -> Result<bool> {
+        let key = trust::keys::endpoint(endpoint);
+        let Some(value) = reader
+            .value(&self.endpoints, &key)
+            .context("cannot read the senta endpoints")?
+        else {
+            return Ok(false);
+        };
+        Ok(SentaEndpoint::from_key_value(&key, &value)?.customer_id == customer)
+    }
+
     /// Returns the customer's settings within `txn`, reading its guard,
     /// without incrementing it, and the settings for update, so that a
     /// settings save or a customer's deletion racing `txn` conflicts with it.
@@ -566,23 +596,6 @@ impl Dai<'_> {
         txn.get_for_update_cf(self.guard.cf, customer_key(customer), EXCLUSIVE)
             .context("cannot read the DAI site policy guard")?;
         Ok(self.stored_settings(txn, customer)?.unwrap_or_default())
-    }
-
-    /// Returns whether `endpoint` is a known endpoint of `customer` as `txn`
-    /// sees it.
-    ///
-    /// Its row is not read for update: it is rewritten whenever the endpoint
-    /// connects.
-    pub(super) fn is_endpoint_of(
-        &self,
-        txn: &Txn<'_>,
-        customer: u32,
-        endpoint: Uuid,
-    ) -> Result<bool> {
-        Ok(Table::<SentaEndpoint>::open_senta_endpoint(self.db)
-            .context("senta endpoint table must be present")?
-            .row_in_transaction(txn, &trust::keys::endpoint(endpoint))?
-            .is_some_and(|row| row.customer_id == customer))
     }
 
     // ---- States ----
@@ -930,6 +943,18 @@ impl Dai<'_> {
             extractor,
             earliest_unapplied,
             endpoints: counts,
+            unknown_site_endpoint_networks: self.unknown_site_networks(
+                &snapshot,
+                customer,
+                AddressSource::Endpoint,
+                now,
+            )?,
+            unknown_site_record_networks: self.unknown_site_networks(
+                &snapshot,
+                customer,
+                AddressSource::ServerRecord,
+                now,
+            )?,
         })
     }
 
@@ -1009,24 +1034,28 @@ impl Dai<'_> {
 
     /// Deletes the observations received more than 7 days before `now`, in
     /// any state, the sets of held snapshot parts that can no longer be
-    /// completed, and the gaps that ended before their customer's history
+    /// completed, the addresses without a site recorded more than 24 hours
+    /// before it, and the gaps that ended before their customer's history
     /// period.
     pub(super) fn apply_host_retention(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
         let oldest = now.saturating_sub(OBSERVATION_AGE);
         self.delete_host_observations(&[], |row| row.received_at < oldest)?;
         self.expire_host_snapshots(now)?;
+        self.expire_unknown_site_addresses(now)?;
         self.delete_expired(&self.host_gaps, starts, |value| {
             Ok(super::super::deserialize::<GapRow>(value)?.end)
         })
     }
 
-    /// Deletes the customer's rows of the host evidence tables.
+    /// Deletes the customer's rows of the host evidence tables, and its
+    /// recorded addresses without a site.
     ///
-    /// The customer's settings are gone by now, so nothing stores another
-    /// observation, status, gap or snapshot of it.
+    /// The customer's settings and sites are gone by now, so nothing stores
+    /// another observation, status, gap, snapshot or such address of it.
     pub(super) fn delete_customer_host_rows(&self, customer: u32) -> Result<()> {
         let prefix = customer_key(customer);
         self.delete_host_observations(&prefix, |_| true)?;
+        self.delete_prefix(&self.unknown_site_addresses, &prefix)?;
         self.delete_prefix(&self.host_status, &prefix)?;
         self.delete_prefix(&self.host_gaps, &prefix)?;
         self.delete_customer_host_state(customer)

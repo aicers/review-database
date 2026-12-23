@@ -198,6 +198,21 @@ impl CustomerView {
         })
     }
 
+    /// Returns the endpoint id `name`, an entry of a resolve item's sensors,
+    /// is, or `None` if it does not have the form of a UUID or names a sensor
+    /// of the customer: one it has now, or one with site history.
+    ///
+    /// The history of `name` has been
+    /// [included](Dai::include_sensor_history).
+    pub(super) fn endpoint_named(&self, name: &str) -> Option<Uuid> {
+        let sensor = self.sensors.contains(name)
+            || self
+                .histories
+                .get(name)
+                .is_some_and(|rows| !rows.is_empty());
+        (!sensor).then(|| Uuid::parse_str(name).ok()).flatten()
+    }
+
     /// Returns whether `ip` lies in one of the customer's internal networks.
     pub(super) fn is_internal(&self, ip: IpAddr) -> bool {
         self.internal.iter().any(|group| group.contains(ip))
@@ -359,22 +374,7 @@ impl Dai<'_> {
             .map(|(name, _)| name.to_string())
             .chain(listed)
             .collect();
-        let assignment = Assignment::new(&sites);
-        let in_use: BTreeSet<&str> = all_named
-            .iter()
-            .map(|sensor| assignment.site(sensor))
-            .collect();
-        let multi_site = in_use.len() > 1;
-        let single_site = if multi_site {
-            None
-        } else {
-            in_use
-                .into_iter()
-                .next()
-                .filter(|site| !site.is_empty())
-                .map(str::to_string)
-                .or_else(|| default_site.clone())
-        };
+        let (multi_site, single_site) = sites_in_use(&sites, &all_named);
         let internal = OwnedNetworkTable::open(self.db)
             .context("customer network table must be present")?
             .get_with(snapshot, customer)?
@@ -667,6 +667,31 @@ impl Dai<'_> {
             })
             .collect()
     }
+}
+
+/// Returns whether a customer whose sites are `sites` and whose sensors are
+/// `sensors` is multi-site, and, if it is not, its one site in use: the site
+/// holding its sensors, or the default site if it has none.
+pub(super) fn sites_in_use(
+    sites: &[DaiSite],
+    sensors: &BTreeSet<String>,
+) -> (bool, Option<String>) {
+    let assignment = Assignment::new(sites);
+    let in_use: BTreeSet<&str> = sensors
+        .iter()
+        .map(|sensor| assignment.site(sensor))
+        .collect();
+    if in_use.len() > 1 {
+        return (true, None);
+    }
+    // The default site's token is empty if the customer has none.
+    let single_site = in_use.first().copied().unwrap_or(&assignment.default);
+    (
+        false,
+        Some(single_site)
+            .filter(|site| !site.is_empty())
+            .map(str::to_string),
+    )
 }
 
 /// Returns whether `binding`, starting at `start`, is in effect at `time`:

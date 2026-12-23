@@ -88,48 +88,51 @@ pub use self::dai::{
     DAI_COVERAGE_MAX_SUBNETS, DAI_DEVICE_MAX_TAGS, DAI_DEVICES_BY_ID_MAX_IDS,
     DAI_ENDPOINT_MISSING_MAX_DAYS, DAI_ENDPOINT_MISSING_MIN_DAYS, DAI_EXPLANATION_EVIDENCE_ROWS,
     DAI_HOST_APPLY_DEFAULT_MAX_COUNT, DAI_IMPORT_MAX_ROWS, DAI_NAMES_BY_ID_MAX_IDS,
-    DAI_OWNER_MAX_CHARS, DAI_RESOLVE_MAX_ITEMS, DAI_SEARCH_MAX_ACCOUNTS, DAI_SEARCH_MAX_MATCHES,
-    DAI_SERVER_RANGES_MAX, DAI_STATE_CHANGE_MAX_DEVICES, DAI_TAG_MAX_CHARS, DaiAccountBinding,
-    DaiAccountDetail, DaiAccountDeviceSession, DaiAccountError, DaiAccountEvidenceSource,
-    DaiAccountFilter, DaiAccountKind, DaiAccountKindSource, DaiAccountListRow,
-    DaiAccountsByIdError, DaiActiveAnswer, DaiActiveQueryEnabledSite, DaiActiveQueryError,
-    DaiActiveQueryKind, DaiActiveQueryKindCounts, DaiActiveQueryMdns, DaiActiveQueryNbns,
-    DaiActiveQueryResult, DaiActiveQueryRound, DaiActiveQuerySettings, DaiActiveQuerySite,
-    DaiActiveQuerySiteState, DaiActiveQuerySsdp, DaiActiveQueryStatus, DaiActiveQueryValue,
-    DaiActivity, DaiActivityChange, DaiAliasReason, DaiBatchError, DaiBindingSpan,
-    DaiBulkContextEdit, DaiCatchupGap, DaiCertainty, DaiChangeKind, DaiChangeOp, DaiChangeSource,
-    DaiCheckError, DaiCheckEvaluation, DaiCheckMatch, DaiCheckMatchKey, DaiCheckReason,
-    DaiCheckSettings, DaiCheckStatus, DaiChecks, DaiCollectionStatus, DaiComparedValue,
-    DaiConfigError, DaiConflict, DaiConflictKey, DaiConflictState, DaiCoverage, DaiCoverageCounts,
-    DaiCoverageDay, DaiCriticalWithoutOwnerSettings, DaiCriticality, DaiCurrentIp, DaiCursorLag,
-    DaiCustomerChecks, DaiDailyCount, DaiDecidingBinding, DaiDeviceAlias, DaiDeviceBinding,
-    DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit, DaiDeviceDetail,
-    DaiDeviceError, DaiDeviceFilter, DaiDeviceIdentifier, DaiDeviceListRow, DaiDeviceName,
-    DaiDeviceTag, DaiDevicesByIdError, DaiDhcpFingerprint, DaiDuplicateCandidate,
-    DaiDuplicateCandidateError, DaiDuplicateCandidatePageKey, DaiDuplicateCandidateState,
-    DaiDuplicateDevice, DaiDuplicateEvidence, DaiEarlierIdentifier, DaiEarlierOwner,
-    DaiEndpointMissingSettings, DaiEolOsSettings, DaiEvidenceRef, DaiEvidenceSource,
-    DaiExplanation, DaiFeedAccount, DaiFeedChange, DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry,
-    DaiFeedError, DaiFeedOrder, DaiFeedPage, DaiFeedRequest, DaiFieldChange, DaiFingerprintExport,
-    DaiFingerprintExportRow, DaiFingerprintKind, DaiFingerprintLabel, DaiFingerprintLabelError,
-    DaiFingerprintLabelFields, DaiFingerprintPageKey, DaiGapCause, DaiGradeFloor, DaiHostBacklog,
-    DaiHostCollectionStatus, DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause,
-    DaiHostSnapshotOutcome, DaiHostState, DaiIdentifier, DaiIdentifierKind, DaiIgnoredRange,
-    DaiImportOutcome, DaiImportRow, DaiImportRowError, DaiIpActiveKind, DaiIpActiveQuery,
-    DaiIpDeviceFilter, DaiIpDeviceRow, DaiKindReceipt, DaiLogon, DaiLogonKey, DaiMergeValue,
+    DAI_NETWORK_SITES_MAX_ROWS, DAI_OWNER_MAX_CHARS, DAI_RESOLVE_MAX_ITEMS,
+    DAI_SEARCH_MAX_ACCOUNTS, DAI_SEARCH_MAX_MATCHES, DAI_SERVER_RANGES_MAX,
+    DAI_STATE_CHANGE_MAX_DEVICES, DAI_TAG_MAX_CHARS, DAI_UNKNOWN_SITE_MAX_NETWORKS,
+    DaiAccountBinding, DaiAccountDetail, DaiAccountDeviceSession, DaiAccountError,
+    DaiAccountEvidenceSource, DaiAccountFilter, DaiAccountKind, DaiAccountKindSource,
+    DaiAccountListRow, DaiAccountsByIdError, DaiActiveAnswer, DaiActiveQueryEnabledSite,
+    DaiActiveQueryError, DaiActiveQueryKind, DaiActiveQueryKindCounts, DaiActiveQueryMdns,
+    DaiActiveQueryNbns, DaiActiveQueryResult, DaiActiveQueryRound, DaiActiveQuerySettings,
+    DaiActiveQuerySite, DaiActiveQuerySiteState, DaiActiveQuerySsdp, DaiActiveQueryStatus,
+    DaiActiveQueryValue, DaiActivity, DaiActivityChange, DaiAliasReason, DaiBatchError,
+    DaiBindingSpan, DaiBulkContextEdit, DaiCatchupGap, DaiCertainty, DaiChangeKind, DaiChangeOp,
+    DaiChangeSource, DaiCheckError, DaiCheckEvaluation, DaiCheckMatch, DaiCheckMatchKey,
+    DaiCheckReason, DaiCheckSettings, DaiCheckStatus, DaiChecks, DaiCollectionStatus,
+    DaiComparedValue, DaiConfigError, DaiConflict, DaiConflictKey, DaiConflictState, DaiCoverage,
+    DaiCoverageCounts, DaiCoverageDay, DaiCriticalWithoutOwnerSettings, DaiCriticality,
+    DaiCurrentIp, DaiCursorLag, DaiCustomerChecks, DaiDailyCount, DaiDecidingBinding,
+    DaiDeviceAlias, DaiDeviceBinding, DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceCheck,
+    DaiDeviceContextEdit, DaiDeviceDetail, DaiDeviceError, DaiDeviceFilter, DaiDeviceIdentifier,
+    DaiDeviceListRow, DaiDeviceName, DaiDeviceTag, DaiDevicesByIdError, DaiDhcpFingerprint,
+    DaiDuplicateCandidate, DaiDuplicateCandidateError, DaiDuplicateCandidatePageKey,
+    DaiDuplicateCandidateState, DaiDuplicateDevice, DaiDuplicateEvidence, DaiEarlierIdentifier,
+    DaiEarlierOwner, DaiEndpointMissingSettings, DaiEolOsSettings, DaiEvidenceRef,
+    DaiEvidenceSource, DaiExplanation, DaiFeedAccount, DaiFeedChange, DaiFeedChangeKind,
+    DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage, DaiFeedRequest,
+    DaiFieldChange, DaiFingerprintExport, DaiFingerprintExportRow, DaiFingerprintKind,
+    DaiFingerprintLabel, DaiFingerprintLabelError, DaiFingerprintLabelFields,
+    DaiFingerprintPageKey, DaiGapCause, DaiGradeFloor, DaiHostBacklog, DaiHostCollectionStatus,
+    DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause, DaiHostSnapshotOutcome,
+    DaiHostState, DaiIdentifier, DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome,
+    DaiImportRow, DaiImportRowError, DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter,
+    DaiIpDeviceRow, DaiKindReceipt, DaiLogon, DaiLogonKey, DaiMergeValue,
     DaiMobileInServerRangeSettings, DaiNameById, DaiNameSource, DaiNames, DaiNamesByIdError,
-    DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworks, DaiNotJudgedReason,
-    DaiObservationKindSetting, DaiObservedAttribute, DaiOrigin, DaiPage, DaiPageDirection,
-    DaiPageRequest, DaiPastIp, DaiPendingHead, DaiRangeCandidate, DaiRangeError, DaiRecomputeState,
-    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveError, DaiResolveItem,
-    DaiResolveItemError, DaiResolveOptions, DaiResolveWhen, DaiResolvedAccount, DaiSearchMatch,
-    DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount,
-    DaiServerRange, DaiService, DaiSettings, DaiSettingsUpdate, DaiSharedFingerprint, DaiSharedIp,
-    DaiSharedIpCandidate, DaiSharedIpCandidateError, DaiSharedIpCandidateState, DaiSharedIpEntry,
-    DaiSharedIps, DaiSharedName, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSiteCoverage,
-    DaiSoftware, DaiSoftwareProduct, DaiSoftwareProductVersion, DaiStoreOutcome, DaiSubjectKind,
-    DaiSubnetCoverage, DaiTimeRange, DaiUnknownFingerprint, DaiValueChange, DaiVerdict,
-    dai_network_digest,
+    DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites,
+    DaiNetworks, DaiNotJudgedReason, DaiObservationKindSetting, DaiObservedAttribute, DaiOrigin,
+    DaiPage, DaiPageDirection, DaiPageRequest, DaiPastIp, DaiPendingHead, DaiRangeCandidate,
+    DaiRangeError, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
+    DaiResolveError, DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiResolveWhen,
+    DaiResolvedAccount, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget,
+    DaiSensorCollection, DaiServerDailyCount, DaiServerRange, DaiService, DaiSettings,
+    DaiSettingsUpdate, DaiSharedFingerprint, DaiSharedIp, DaiSharedIpCandidate,
+    DaiSharedIpCandidateError, DaiSharedIpCandidateState, DaiSharedIpEntry, DaiSharedIps,
+    DaiSharedName, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSiteCoverage, DaiSoftware,
+    DaiSoftwareProduct, DaiSoftwareProductVersion, DaiStoreOutcome, DaiSubjectKind,
+    DaiSubnetCoverage, DaiTimeRange, DaiUnknownFingerprint, DaiUnknownSiteNetwork, DaiValueChange,
+    DaiVerdict, dai_network_digest,
 };
 pub(crate) use self::engine_instance::{
     DetectorIdMarks, EngineExclusionCounts, EngineInstances, Row as EngineInstanceRow,
@@ -437,6 +440,11 @@ pub(super) const DAI_HOST_STATE: &str = "dai host state";
 pub(super) const DAI_HOST_SNAPSHOTS: &str = "dai host snapshots";
 /// The held parts of those snapshots, keyed as they are and by part number.
 pub(super) const DAI_HOST_SNAPSHOT_PARTS: &str = "dai host snapshot parts";
+/// The network-to-site table with its revision, keyed by customer.
+pub(super) const DAI_NETWORK_SITES: &str = "dai network sites";
+/// When the site of an address an endpoint reported was last unknown, keyed by
+/// customer, source and address.
+pub(super) const DAI_UNKNOWN_SITE_ADDRESSES: &str = "dai unknown site addresses";
 
 /// The arrival-order index of the detection events: one empty row per
 /// stored record, keyed by its arrival time and its key; see
@@ -583,7 +591,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 177] = [
+pub(crate) const MAP_NAMES: [&str; 179] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -761,6 +769,8 @@ pub(crate) const MAP_NAMES: [&str; 177] = [
     DAI_HOST_STATE,
     DAI_HOST_SNAPSHOTS,
     DAI_HOST_SNAPSHOT_PARTS,
+    DAI_NETWORK_SITES,
+    DAI_UNKNOWN_SITE_ADDRESSES,
 ];
 
 // Keys for the meta map.

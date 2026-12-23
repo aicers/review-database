@@ -1368,7 +1368,7 @@ mod tests {
                                       \"dai earliest pending\", \"dai evidence\", \
                                       \"dai fingerprint labels\", \"dai fixed ips\", \"dai host gaps\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip activity\", \"dai ip os families\", \"dai ip state\", \
                                       \"dai logons\", \"dai meta\", \"dai netbios pending\", \
-                                      \"dai netbios realms\", \"dai observation summaries\", \
+                                      \"dai netbios realms\", \"dai network sites\", \"dai observation summaries\", \
                                       \"dai observations\", \"dai pending\", \"dai radius sessions\", \
                                       \"dai range blocks\", \"dai range days\", \
                                       \"dai range ignores\", \"dai range subnets\", \
@@ -1379,7 +1379,7 @@ mod tests {
                                       \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \
                                       \"dai site policy guard\", \"dai sites\", \
                                       \"dai slot sends\", \"dai software products\", \"dai software strings\", \
-                                      \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"detection event arrival\", \
+                                      \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection event arrival\", \
                                       \"endpoint pack bytes\", \"endpoint pack guard\", \"endpoint pack markers\", \"endpoint packs\", \"endpoint target revision\", \"engine exclusion counts\", \
                                       \"format 0.63\", \"indicator list archives\", \
                                       \"indicator list definitions\", \
@@ -1476,6 +1476,9 @@ mod tests {
         "dai host state",
         "dai host status",
     ];
+    /// The families of the sites of the addresses endpoints report, which
+    /// every backup of the `0.98.0` release and earlier lacks.
+    const ADDRESS_SITE_FAMILIES: [&str; 2] = ["dai network sites", "dai unknown site addresses"];
 
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
@@ -1493,6 +1496,7 @@ mod tests {
         names.extend(CHECK_FAMILIES.map(|name| format!("\"{name}\"")));
         names.push(format!("\"{DUPLICATE_FAMILY}\""));
         names.extend(HOST_FAMILIES.map(|name| format!("\"{name}\"")));
+        names.extend(ADDRESS_SITE_FAMILIES.map(|name| format!("\"{name}\"")));
         // As the names sort, not the quoted ones: one can start another.
         names.sort_unstable_by(|a, b| a.trim_matches('"').cmp(b.trim_matches('"')));
         names.join(", ")
@@ -1978,6 +1982,8 @@ mod tests {
             HOST_FAMILIES[3],
             HOST_FAMILIES[4],
             HOST_FAMILIES[5],
+            ADDRESS_SITE_FAMILIES[0],
+            ADDRESS_SITE_FAMILIES[1],
         ] {
             let data_dir = tempfile::tempdir().unwrap();
             let backup_dir = tempfile::tempdir().unwrap();
@@ -2023,9 +2029,10 @@ mod tests {
     /// refused by id and as the latest, naming the missing families as
     /// missing, and nothing is restored.
     #[test]
+    #[allow(clippy::too_many_lines)] // Lists the families the release lacked.
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 177);
+        assert_eq!(MAP_NAMES.len(), 179);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2041,6 +2048,7 @@ mod tests {
                     || CHECK_FAMILIES.contains(name)
                     || *name == DUPLICATE_FAMILY
                     || HOST_FAMILIES.contains(name)
+                    || ADDRESS_SITE_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2084,6 +2092,7 @@ mod tests {
         missing.extend(CHECK_FAMILIES);
         missing.push(DUPLICATE_FAMILY);
         missing.extend(HOST_FAMILIES);
+        missing.extend(ADDRESS_SITE_FAMILIES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2133,7 +2142,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 177);
+        assert_eq!(MAP_NAMES.len(), 179);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2149,6 +2158,7 @@ mod tests {
                     || CHECK_FAMILIES.contains(name)
                     || *name == DUPLICATE_FAMILY
                     || HOST_FAMILIES.contains(name)
+                    || ADDRESS_SITE_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2190,6 +2200,7 @@ mod tests {
         missing.extend(CHECK_FAMILIES);
         missing.push(DUPLICATE_FAMILY);
         missing.extend(HOST_FAMILIES);
+        missing.extend(ADDRESS_SITE_FAMILIES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2239,7 +2250,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 177);
+        assert_eq!(MAP_NAMES.len(), 179);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2250,6 +2261,7 @@ mod tests {
                     || CHECK_FAMILIES.contains(name)
                     || *name == DUPLICATE_FAMILY
                     || HOST_FAMILIES.contains(name)
+                    || ADDRESS_SITE_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2316,7 +2328,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 177);
+        assert_eq!(MAP_NAMES.len(), 179);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2327,6 +2339,7 @@ mod tests {
                     || CHECK_FAMILIES.contains(name)
                     || *name == DUPLICATE_FAMILY
                     || HOST_FAMILIES.contains(name)
+                    || ADDRESS_SITE_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2402,6 +2415,7 @@ mod tests {
                     || CHECK_FAMILIES.contains(name)
                     || *name == DUPLICATE_FAMILY
                     || HOST_FAMILIES.contains(name)
+                    || ADDRESS_SITE_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2433,7 +2447,7 @@ mod tests {
              \"dai classification recompute\", \"dai coverage daily\", \
              \"dai coverage state\", \"dai device accounts\", \"dai device classification\", \
              \"dai duplicate candidates\", \
-             \"dai fingerprint labels\", \"dai host gaps\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing \
+             \"dai fingerprint labels\", \"dai host gaps\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2464,6 +2478,7 @@ mod tests {
                     || CHECK_FAMILIES.contains(name)
                     || *name == DUPLICATE_FAMILY
                     || HOST_FAMILIES.contains(name)
+                    || ADDRESS_SITE_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2494,7 +2509,7 @@ mod tests {
              \"dai check matches\", \"dai check settings\", \"dai check state\", \
              \"dai coverage daily\", \"dai coverage state\", \"dai device accounts\", \
              \"dai duplicate candidates\", \
-             \"dai fingerprint labels\", \"dai host gaps\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai netbios pending\", \"dai netbios realms\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\"]; nothing was restored"
+             \"dai fingerprint labels\", \"dai host gaps\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);

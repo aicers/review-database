@@ -2628,6 +2628,7 @@ fn customer_deletion_deletes_an_address_over_several_transactions() {
 }
 
 mod account_tests;
+mod address_site_tests;
 mod arp_tests;
 mod classify_tests;
 mod coverage_tests;
