@@ -193,11 +193,13 @@
 //!   ([`SentaEndpointIpHistoryTable`](crate::SentaEndpointIpHistoryTable)): a
 //!   gap of more than 15 minutes starts a new one. That history is read by
 //!   address, this table by endpoint;
-//! - `dai endpoints`: per endpoint, the time of its first report, the hardware
-//!   last taken over, whether it is a virtual desktop (VDI), its audit policy
-//!   and OS family, until when its key counts as duplicated, whether an
-//!   operator placed it on its device, and whether it was found alive at the
-//!   same time as another while it had no device;
+//! - `dai endpoints`: per endpoint, the time of its first report and of the one
+//!   processed last, the hardware last taken over, whether it is a virtual
+//!   desktop (VDI), its audit policy and OS family, until when its key counts
+//!   as duplicated, whether an operator placed it on its device, and whether it
+//!   was found alive at the same time as another while it had no device. A row
+//!   an approval wrote with release 0.99.0, which lacks the time of the report
+//!   processed last, is read as one without any;
 //! - `dai endpoint hardware`: the endpoints that have each hardware identifier
 //!   now.
 //!
@@ -215,11 +217,13 @@
 //!    those whose report it has not processed yet to
 //!    [`Store::process_dai_endpoints`], at most
 //!    [`DAI_PROCESS_MAX_ENDPOINTS`](crate::DAI_PROCESS_MAX_ENDPOINTS) at a
-//!    time. It remembers in memory which reports it has processed, and so
-//!    processes every endpoint once after a restart, which changes nothing
-//!    that was processed before. It keeps one
-//!    [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) for all of
+//!    time. It remembers in memory which reports it has processed, by their
+//!    times, and so passes every endpoint once after a restart, in any order.
+//!    That processes what was left and writes nothing for the others. It keeps
+//!    one [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) for all of
 //!    these calls.
+//! 5. It passes an endpoint there also after a re-approval that changed whether
+//!    it is a VDI, if that is to count before the next report of the endpoint.
 //!
 //! With device identification off nothing but the VDI state is written.
 //!
@@ -254,7 +258,19 @@
 //! ## Rules
 //!
 //! [`Store::process_dai_endpoints`] applies them to the latest report of each
-//! endpoint. "Report time" is when that was received.
+//! endpoint. "Report time" is when that was received, and tells it from the
+//! other reports of the endpoint.
+//!
+//! They are applied to a report **once**. Processing it again writes nothing,
+//! with the same [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) or an
+//! empty one, whatever happened meanwhile to other endpoints, to devices and to
+//! conflicts: an endpoint left without a device stays so when another one with
+//! its hardware gets a device, or when the conflict that kept it off one is
+//! dismissed or deleted, and no conflict is widened or recorded again. The next
+//! report of the endpoint has all rules applied anew, also with the same
+//! hardware. The one exception is the endpoint's own VDI state: after a
+//! re-approval that changed it, the rules are applied once more to the report
+//! processed before.
 //!
 //! - **Changed hardware.** The device follows the endpoint id, so the endpoint
 //!   stays on its device. A hardware identifier it no longer has leaves the
@@ -262,7 +278,8 @@
 //!   A new one is added if no device holds it. If another device holds it, it
 //!   stays there, and if an endpoint of that device has the same hardware, a
 //!   conflict over the identifier the two share is recorded. A VDI state
-//!   changed by a re-approval counts as changed hardware.
+//!   changed by a re-approval counts as changed hardware when the endpoint is
+//!   processed next, with or without a newer report.
 //! - **Reinstallation.** An endpoint without a device is put on the device of
 //!   another endpoint with the same hardware, that of the one that reported
 //!   last if there are several. It is not if it is alive at the same time as
@@ -4204,8 +4221,22 @@ impl Store {
     /// only delays finding that two endpoints are alive at the same time, and
     /// undoes nothing found before.
     ///
+    /// Each report is processed once. For an endpoint whose latest report was
+    /// processed before, only the time of that is added to `times`, and nothing
+    /// is written, whatever changed meanwhile about other endpoints, devices and
+    /// conflicts, and whether `times` was kept or is empty. Its next report is
+    /// processed in full, also if it reports the same hardware. A report is told
+    /// from the others of its endpoint by the time it was received.
+    ///
+    /// The exception is a re-approval that changed whether the endpoint itself
+    /// is a VDI
+    /// ([`reapprove_senta_endpoint_enrollment`](Self::reapprove_senta_endpoint_enrollment)):
+    /// the first call with the endpoint after it processes the latest report
+    /// once more, by the new state. A caller that does not pass the endpoint
+    /// then has the change count from its next report on.
+    ///
     /// The module documentation of `dai` states the rules; in this order, for
-    /// all of `endpoints` one step after the other, it:
+    /// all of `endpoints` with a report to process one step after the other, it:
     ///
     /// 1. takes over the time of the first report, the audit policy, the OS
     ///    family and the hardware, and moves the hardware identifiers of the
@@ -4225,11 +4256,10 @@ impl Store {
     /// creates the first device of an endpoint.
     ///
     /// An endpoint without a stored report of the customer is skipped, and one
-    /// given twice is processed once. Processing the same report again leaves
-    /// the same result and writes nothing. For a customer with device
-    /// identification off it does nothing. A call that races a merge, a split, a
-    /// re-approval, a settings write or the deletion of the customer conflicts
-    /// with it and is run again.
+    /// given twice is processed once. For a customer with device identification
+    /// off it writes nothing, and forgets the times of its reports in `times`.
+    /// A call that races a merge, a split, a re-approval, a settings write or
+    /// the deletion of the customer conflicts with it and is run again.
     ///
     /// # Errors
     ///

@@ -720,8 +720,9 @@ impl Store {
     /// what [`Self::approve_senta_endpoint_enrollment`] or an earlier
     /// re-approval stored for device identification (DAI), in the same
     /// transaction and also when the customer has that off. A changed state
-    /// counts as changed hardware when
-    /// [`Store::process_dai_endpoints`] next processes the endpoint.
+    /// counts as changed hardware the next time the endpoint is passed to
+    /// [`Store::process_dai_endpoints`], even if its latest report was processed
+    /// before.
     ///
     /// The row of the endpoint's customer is read for update and written back
     /// unchanged, as [`Self::approve_senta_endpoint_enrollment`] does, so that
@@ -3112,6 +3113,108 @@ mod tests {
                 reapprove(2, second).unwrap();
                 assert_eq!(stored_vdi(&store), state(second));
             }
+        }
+    }
+
+    /// Every row of `dai endpoints`.
+    fn stored_dai_endpoints(store: &Store) -> Vec<RawRow> {
+        let mut families = dump(store);
+        families.retain(|(name, _)| *name == crate::tables::DAI_ENDPOINTS);
+        families.remove(0).1
+    }
+
+    #[test]
+    fn a_dai_endpoint_row_of_release_0_99_0_is_read_and_goes_on_as_a_new_one() {
+        use crate::DaiVdiState::{No, Yes};
+
+        for (vdi, second) in [(false, false), (false, true), (true, false), (true, true)] {
+            // The same with the row the release wrote at the approval, and with
+            // that of a new endpoint.
+            let [old, new] = [true, false].map(|old| {
+                let (_permit, _db, _backup, store) = setup_store();
+                let update = crate::DaiSettingsUpdate {
+                    device_account_identification: true,
+                    observation_kinds: Vec::new(),
+                    inactivity_multiplier: 1,
+                    no_lease_inactivity_secs: 1,
+                    evidence_aging_secs: 1,
+                    kerberos_preauth_realms: Vec::new(),
+                    coverage_alert_percent: None,
+                    history_retention_days: None,
+                    host_kinds: None,
+                };
+                store.set_dai_settings(CUSTOMER, 0, &update).unwrap();
+                setup_approval(&store);
+                let id = Uuid::from_u128(10);
+                store
+                    .approve_senta_endpoint_enrollment(
+                        &SPKI,
+                        Uuid::from_u128(1),
+                        "ok",
+                        &endpoint(10, CUSTOMER),
+                        vdi,
+                    )
+                    .unwrap();
+                // No first report, neither hardware identifier, the VDI state
+                // by position, no audit policy, OS family or duplicated key,
+                // not placed by an operator, and no mark.
+                let released = [0, 0, 0, if vdi { 1 } else { 2 }, 0, 0, 0, 0, 0];
+                let rows = stored_dai_endpoints(&store);
+                assert_eq!(rows.len(), 1);
+                let (key, value) = &rows[0];
+                // The form since then has one more field at the end.
+                assert_eq!(**value, *[released.as_slice(), &[0]].concat());
+                if old {
+                    let db = store.states.db();
+                    let cf = db.cf_handle(crate::tables::DAI_ENDPOINTS).unwrap();
+                    db.put_cf(cf, key, released).unwrap();
+                }
+                assert_eq!(stored_vdi(&store), Some(if vdi { Yes } else { No }));
+                store.apply_dai_retention(1).unwrap();
+
+                store
+                    .senta_endpoint_enrollment_attempt_map()
+                    .insert(&attempt(2, CUSTOMER))
+                    .unwrap();
+                store
+                    .reapprove_senta_endpoint_enrollment(
+                        &SPKI,
+                        Uuid::from_u128(2),
+                        "again",
+                        &reenrolled(),
+                        second,
+                    )
+                    .unwrap();
+                assert_eq!(stored_vdi(&store), Some(if second { Yes } else { No }));
+
+                store
+                    .store_dai_endpoint_report(&crate::DaiEndpointReport {
+                        endpoint: id,
+                        received_at: 7,
+                        hardware: crate::DaiEndpointHardware {
+                            machine_id_hash: [1; 32],
+                            smbios_uuid: None,
+                            smbios_serial: None,
+                        },
+                        audit_policy: crate::DaiAuditPolicyState::Applied,
+                        os_family: review_protocol::types::DaiHostOsFamily::Linux,
+                        addresses: Vec::new(),
+                    })
+                    .unwrap();
+                let process = || {
+                    let mut times = crate::DaiEndpointReportTimes::default();
+                    store
+                        .process_dai_endpoints(CUSTOMER, &[id], &mut times, 8)
+                        .unwrap();
+                    store.dai().endpoint_row(CUSTOMER, id).unwrap()
+                };
+                let row = process();
+                let written = store.states.db().latest_sequence_number();
+                assert_eq!(process(), row);
+                assert_eq!(store.states.db().latest_sequence_number(), written);
+                row.unwrap()
+            });
+            assert_eq!(old, new, "{vdi} {second}");
         }
     }
 

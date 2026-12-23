@@ -1476,6 +1476,63 @@ fn a_split_takes_the_hardware_no_other_endpoint_has_along() {
 }
 
 #[test]
+fn a_split_deletes_the_conflicts_of_the_hardware_it_moves_only() {
+    let own = hw(2, Some(2));
+    // The hardware of endpoint 2, which is on the device of endpoint 1, whose
+    // hardware is (1, 1); what is chosen; and the hardware that moves.
+    let cases = [
+        // An endpoint takes its hardware along.
+        (
+            own.clone(),
+            vec![endpoint_id(2)],
+            vec![machine(2), smbios(2)],
+        ),
+        // Hardware alone, with and without an endpoint that stays and has it.
+        (own.clone(), vec![machine(2)], vec![machine(2)]),
+        (own.clone(), vec![smbios(2)], vec![smbios(2)]),
+        (
+            own,
+            vec![machine(1), smbios(2)],
+            vec![machine(1), smbios(2)],
+        ),
+        (hw(2, Some(1)), vec![smbios(1)], vec![smbios(1)]),
+        // What endpoint 1 has too stays with it.
+        (hw(2, Some(1)), vec![endpoint_id(2)], vec![machine(2)]),
+        (hw(1, None), vec![endpoint_id(2)], vec![]),
+    ];
+    for (hardware, chosen, moved) in cases {
+        for state in [Open, Acknowledged, Dismissed] {
+            for named in [1, 2] {
+                let mut w = world();
+                let devices = [1, 2].map(|n| w.device_of_mac(n));
+                let device = devices[0];
+                w.on_device(1, hw(1, Some(1)), device);
+                w.reported(2, hardware.clone(), m(2));
+                if w.device_of(2).is_none() {
+                    w.put_on(2, device, m(2));
+                }
+                assert_eq!(w.device_of(2), Some(device));
+                for id in [machine(1), machine(2), smbios(1), smbios(2)] {
+                    w.put_dispute(&id, &devices[..named], state);
+                }
+                let mut left = w.disputes();
+                left.retain(|id, _| !moved.contains(id));
+
+                let new = split_in(&w.dai(), device, &chosen).unwrap();
+                let context = format!("{chosen:?} {state:?} {named}");
+                assert_eq!(w.disputes(), left, "{context}");
+                assert_eq!(
+                    w.ids(new),
+                    chosen.iter().chain(&moved).cloned().collect(),
+                    "{context}"
+                );
+                assert!(w.ids(new).is_disjoint(&w.ids(device)), "{context}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_split_that_leaves_nothing_is_refused_and_writes_nothing() {
     let mut w = world();
     let device = w.device_of_mac(1);
@@ -1895,3 +1952,5 @@ fn a_backup_keeps_the_endpoint_tables() {
         .collect();
     assert_eq!(after, before);
 }
+
+mod replay_tests;
