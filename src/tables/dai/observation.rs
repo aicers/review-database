@@ -80,9 +80,10 @@ pub enum DaiStoreOutcome {
 /// A refusal of an invalid part of a send of observations.
 ///
 /// It is returned inside the `anyhow::Error` of
-/// [`Store::store_dai_observations`](crate::Store::store_dai_observations)
-/// and
-/// [`Store::store_dai_host_observations`](crate::Store::store_dai_host_observations),
+/// [`Store::store_dai_observations`](crate::Store::store_dai_observations),
+/// [`Store::store_dai_host_observations`](crate::Store::store_dai_host_observations)
+/// and, for the part numbers of a host snapshot,
+/// [`Store::store_dai_host_snapshot`](crate::Store::store_dai_host_snapshot),
 /// so a caller can `downcast_ref` it. A refused part writes nothing.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum DaiBatchError {

@@ -149,10 +149,11 @@
 //! - `dai account aliases`: the current account of each account id merged
 //!   away, keyed by (customer, old account id).
 //!
-//! Three more hold the evidence taken from the records endpoints produce,
+//! Six more hold the evidence taken from the records endpoints produce,
 //! which one agent at a time, the *extractor*, sends for each customer; see
-//! `host`. An endpoint is no DAI sensor: these rows have no cursor, config
-//! epoch, staged part or resolver point, and take no part in an evidence gap:
+//! `host` and, for the last three, `host_state`. An endpoint is no DAI sensor:
+//! these rows have no cursor, config epoch or resolver point, and take no part
+//! in an evidence gap:
 //!
 //! - `dai host observations`: each observation of a domain controller log
 //!   (O13) or of a Windows (O14) or Linux (O15) logon, keyed by (customer,
@@ -161,7 +162,25 @@
 //! - `dai host status`: the agent that is or last was the extractor, and its
 //!   last status, keyed by customer;
 //! - `dai host gaps`: the end and the cause of each time range whose records
-//!   may be missing, keyed by (customer, start).
+//!   may be missing, keyed by (customer, start);
+//! - `dai host state`: the latest state of each table the endpoints report of
+//!   themselves (O16), keyed by (customer, section, endpoint, table), where one
+//!   section holds the rows of the table and the other the rest: when the
+//!   snapshot was taken and last confirmed, its host name and content hash, and
+//!   whether it is partial;
+//! - `dai host snapshots` and `dai host snapshot parts`: the snapshots of
+//!   which parts are still missing and the parts held of them, keyed by
+//!   (customer, endpoint, table, time taken[, part]).
+//!
+//! A host state table is *complete* if it is not partial: what it does not
+//! hold is not on the host. A partial snapshot replaces only the stored rows
+//! whose key it contains, which is the single row of the os and hardware
+//! tables, (`name`, `address`) of an interface, (`protocol`, `address`,
+//! `port`) of a listening port, (`name`, `publisher`) of software, and the
+//! `sid`, else the `uid` or `gid`, else the `name` of a user or group. A table
+//! holds at most 5,000 rows and texts of at most 512 bytes, and is partial if
+//! it lost any to these limits. It is *confirmed* as of the latest time its
+//! endpoint is known to have had this content.
 //!
 //! Six more hold active query settings and display-only results; see `active_query`:
 //!
@@ -229,6 +248,7 @@ mod device_retention;
 mod duplicate_candidate;
 mod hash;
 mod host;
+mod host_state;
 mod netbios;
 mod observation;
 mod observed;
@@ -311,6 +331,7 @@ pub use self::host::{
     DAI_HOST_APPLY_DEFAULT_MAX_COUNT, DaiHostBacklog, DaiHostCollectionStatus,
     DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause,
 };
+pub use self::host_state::{DaiHostSnapshotOutcome, DaiHostState};
 pub use self::netbios::{DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms};
 pub use self::observation::{DaiBatchError, DaiStoreOutcome};
 pub use self::observed::{DaiDhcpFingerprint, DaiObservedAttribute};
@@ -998,6 +1019,7 @@ thread_local! {
     /// that stages or finishes it, the next range day send that stores its
     /// counts, the next coverage evaluation that writes, the next store of
     /// host observations or of an extractor status that writes, the next
+    /// store of a part or confirmation of host snapshots that writes, the next
     /// application of host observations, or the last transaction of the next
     /// customer deletion that deletes its settings, commits.
     static BEFORE_COMMIT: std::cell::RefCell<Option<TestHook>> =
@@ -1349,6 +1371,9 @@ pub(crate) struct Dai<'d> {
     host_observations: Map<'d>,
     host_status: Map<'d>,
     host_gaps: Map<'d>,
+    host_state: Map<'d>,
+    host_snapshots: Map<'d>,
+    host_snapshot_parts: Map<'d>,
 }
 
 impl<'d> Dai<'d> {
@@ -1438,6 +1463,9 @@ impl<'d> Dai<'d> {
             host_observations: Map::open(db, super::DAI_HOST_OBSERVATIONS)?,
             host_status: Map::open(db, super::DAI_HOST_STATUS)?,
             host_gaps: Map::open(db, super::DAI_HOST_GAPS)?,
+            host_state: Map::open(db, super::DAI_HOST_STATE)?,
+            host_snapshots: Map::open(db, super::DAI_HOST_SNAPSHOTS)?,
+            host_snapshot_parts: Map::open(db, super::DAI_HOST_SNAPSHOT_PARTS)?,
         })
     }
 
@@ -1505,8 +1533,13 @@ impl<'d> Dai<'d> {
     /// Returns the keys of the rows of `map` whose key starts with `prefix`,
     /// read outside any transaction, in key order.
     fn scan_keys(&self, map: &Map<'_>, prefix: &[u8]) -> Result<Vec<Box<[u8]>>> {
-        self.scan_rows(map, prefix, |_, _| Ok(true))
-            .map(|rows| rows.into_iter().map(|(key, _)| key).collect())
+        // The values, which can be large, are not kept.
+        let mut keys = Vec::new();
+        self.scan_rows(map, prefix, |key, _| {
+            keys.push(key.into());
+            Ok(false)
+        })?;
+        Ok(keys)
     }
 
     /// Returns the rows of `map` whose key starts with `prefix` and that

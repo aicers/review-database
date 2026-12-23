@@ -35,13 +35,13 @@
 //!
 //! Evidence also comes from the records endpoints produce, which one agent
 //! at a time, the *extractor*, sends for each customer. An endpoint is no DAI
-//! sensor: host evidence has no cursor, configuration epoch, staged part or
-//! resolver point, never causes an evidence gap, and changes nothing that
+//! sensor: host evidence has no cursor, configuration epoch or resolver
+//! point, never causes an evidence gap, and changes nothing that
 //! [`Store::dai_resolve`] and [`Store::dai_collection_status`] answer.
 //!
 //! The *host kinds* are `DcLog` (O13, domain controller logs), `WindowsLogon`
-//! (O14), `LinuxLogon` (O15) and `HostState` (O16, host state tables, which
-//! are not stored yet). A customer turns each on or off in
+//! (O14), `LinuxLogon` (O15) and `HostState` (O16, host state tables; see
+//! below). A customer turns each on or off in
 //! [`DaiSettings::host_kinds`]; all are on by default. `EndpointReport` (O23)
 //! only names a source of evidence: it has no switch and no observations.
 //!
@@ -71,8 +71,58 @@
 //! no status row, so that the time spent off never becomes a gap. The time
 //! lost when a backup is restored is not recorded as one.
 //!
-//! An online restore refuses an older backup lacking the three tables,
-//! without a format-version change or migration.
+//! An online restore refuses an older backup lacking a table of the host
+//! evidence, without a format-version change or migration.
+//!
+//! # Host state tables
+//!
+//! Endpoints report their own state as seven tables: operating system,
+//! hardware, network interfaces, listening ports, installed software, users
+//! and groups. The extractor sends a table as a whole *snapshot*, in one or
+//! more parts, and only a *confirmation* when the endpoint says that the table
+//! has not changed. `dai host state` holds the latest state of each (customer,
+//! endpoint, table), a [`DaiHostState`](crate::DaiHostState):
+//!
+//! - [`Store::store_dai_host_snapshot`] stores a snapshot once all of its
+//!   parts arrived. Until then `dai host snapshots` and
+//!   `dai host snapshot parts` hold them, for 10 minutes from the first;
+//! - [`Store::confirm_dai_host_snapshots`] compares content hashes and
+//!   returns the tables to be sent in full;
+//! - [`Store::dai_host_state`] reads one table.
+//!
+//! A table is *complete* if its `partial` is false: what it does not hold is
+//! not on the host, and one without rows is empty, which is not the same as a
+//! table never received. In a *partial* table rows or text may be missing. A
+//! snapshot sent as complete replaces all rows. One sent as partial replaces
+//! the stored rows whose *row key* it contains, adds its other rows, keeps the
+//! rest and leaves the table partial:
+//!
+//! | Table | Row key |
+//! | --- | --- |
+//! | os, hardware | the single row |
+//! | interface | `name`, `address` |
+//! | listening port | `protocol`, `address`, `port` |
+//! | software | `name`, `publisher` |
+//! | user | `sid`, else `uid`, else `name` |
+//! | group | `sid`, else `gid`, else `name` |
+//!
+//! An absent key column equals only an absent one. The key serves nothing
+//! else: rows of one snapshot with the same key are all stored.
+//!
+//! A table holds at most 5,000 rows, and a text, the host name included, at
+//! most 512 bytes. Rows beyond the limit are left out, those kept from earlier
+//! snapshots first, and a longer text is cut at a character boundary, before
+//! row keys are compared. The content hash is never cut. A table that lost
+//! rows or text this way is partial, even if its snapshot was sent as
+//! complete.
+//!
+//! A table is *confirmed* as of the latest time its endpoint is known to have
+//! had this content, `confirmed_at`: that of the snapshot, or of a later
+//! confirmation. A complete table confirmed at a time counts as a complete
+//! table received then; a partial one stays partial. A stored table has no age
+//! limit and stays when `HostState` or device identification is turned off;
+//! only `confirmed_at` then stands still. Whoever reads a table decides from it
+//! whether the table is recent enough.
 //!
 //! # Unregistered ranges
 //!
@@ -481,7 +531,8 @@ use std::net::IpAddr;
 
 use anyhow::Result;
 use review_protocol::types::{
-    DaiCursors, DaiHostObservationBatch, DaiHostStatus, DaiObservationBatch,
+    DaiCursors, DaiHostConfirmation, DaiHostObservationBatch, DaiHostSnapshot, DaiHostStatus,
+    DaiHostTable, DaiHostTableId, DaiObservationBatch,
 };
 use uuid::Uuid;
 
@@ -492,12 +543,13 @@ use crate::{
     DaiCustomerChecks, DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit,
     DaiDeviceDetail, DaiDeviceFilter, DaiDeviceListRow, DaiDeviceTag, DaiDuplicateCandidate,
     DaiDuplicateCandidatePageKey, DaiFeedPage, DaiFeedRequest, DaiHostBacklog,
-    DaiHostCollectionStatus, DaiHostGap, DaiIdentifier, DaiImportOutcome, DaiImportRow,
-    DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey, DaiNetbiosRealm, DaiNetbiosRealms,
-    DaiOperatorClassification, DaiPage, DaiPageRequest, DaiPendingHead, DaiRecomputeState,
-    DaiRelaySite, DaiRelaySites, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
-    DaiResolveOptions, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry,
-    DaiSharedIps, DaiSite, DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
+    DaiHostCollectionStatus, DaiHostGap, DaiHostSnapshotOutcome, DaiHostState, DaiIdentifier,
+    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
+    DaiNetbiosRealm, DaiNetbiosRealms, DaiOperatorClassification, DaiPage, DaiPageRequest,
+    DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiResolveAnswer,
+    DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult, DaiSettings,
+    DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSite, DaiStoreOutcome, DaiSubnetCoverage,
+    DaiTimeRange, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -1094,10 +1146,11 @@ impl Store {
     /// coverage ([`evaluate_dai_coverage`](Self::evaluate_dai_coverage)) or
     /// of the checks ([`evaluate_dai_checks`](Self::evaluate_dai_checks))
     /// wrote meanwhile; then its host observations, in every state, its host
-    /// status and its host gaps, which nothing adds to once the settings are
-    /// gone; and last the matches and states of its checks. An
-    /// evaluation racing the transaction that deletes the settings conflicts
-    /// with it, and then finds device identification off.
+    /// status, its host gaps, its host state tables and the held parts of host
+    /// snapshots, which nothing adds to once the settings are gone; and last
+    /// the matches and states of its checks. An evaluation racing the
+    /// transaction that deletes the settings conflicts with it, and then finds
+    /// device identification off.
     /// Every customer-keyed row is deleted after every sensor-keyed one, so
     /// an application racing the deletion conflicts on the pending
     /// observations it reads. The restore generation, the global active query
@@ -1284,8 +1337,10 @@ impl Store {
     /// It deletes the host observations received more than 7 days ago, in any
     /// state and whatever their slot, and the host gaps that ended longer ago
     /// than the history period. No host observation is folded into a summary,
-    /// and deleting an unapplied one counts nowhere. The host status has no age
-    /// limit.
+    /// and deleting an unapplied one counts nowhere. It also deletes the held
+    /// parts of the host snapshots that were not complete 10 minutes after
+    /// their first part arrived. The host status and the stored host state
+    /// tables have no age limit.
     ///
     /// Active query answers last seen and IP states last queried longer ago
     /// than the history period, and active query daily counts dated more than
@@ -3546,7 +3601,9 @@ impl Store {
     /// the customer's unapplied observations, and, for each of `DcLog`,
     /// `WindowsLogon` and `LinuxLogon`, the number of distinct endpoints whose
     /// stored observations were received in the 24 hours up to `now`, in any
-    /// state.
+    /// state. For `HostState` it is the number of distinct endpoints with a
+    /// stored table whose `confirmed_at` is within the 24 hours before `now` or
+    /// later, however many tables of an endpoint are.
     ///
     /// # Errors
     ///
@@ -3570,6 +3627,133 @@ impl Store {
     /// Returns an error if the database operation fails.
     pub fn dai_host_gaps(&self, customer_id: u32, range: DaiTimeRange) -> Result<Vec<DaiHostGap>> {
         self.dai().host_gaps(customer_id, range)
+    }
+
+    /// Stores one part of a snapshot of a host state table received at `now`,
+    /// in one optimistic transaction.
+    ///
+    /// It answers:
+    ///
+    /// - `Refused`, writing nothing, if the customer has device identification
+    ///   or `HostState` off, if the endpoint is unknown or belongs to another
+    ///   customer, or if `taken_at` is earlier than that of the stored table;
+    /// - `Stored`, writing nothing, if the stored table has the same `taken_at`
+    ///   and the same content hash: the snapshot was sent again;
+    /// - `Staged` if other parts are still missing. The part is held, and the
+    ///   stored table stays as it is;
+    /// - `Stored` if this was the last missing part. The table is replaced in
+    ///   the same transaction.
+    ///
+    /// Parts belong together if they agree on the customer, the endpoint, the
+    /// table and `taken_at`; they can come in any order, and the store can be
+    /// reopened between them. A repeated part replaces the held one. A part
+    /// whose host name, content hash, `partial` or part count differs from that
+    /// of the held ones discards them and is the first of a new set. So is one
+    /// that arrives more than 10 minutes after the first part of its set.
+    ///
+    /// A snapshot sent with `partial` false replaces all rows of the table. One
+    /// sent with `partial` true replaces the stored rows whose row key it
+    /// contains, adds its other rows, keeps the stored rows whose key it does
+    /// not contain, and leaves the table partial. The row keys are:
+    ///
+    /// - os and hardware: the single row;
+    /// - interface: `name` and `address`;
+    /// - listening port: `protocol`, `address` and `port`;
+    /// - software: `name` and `publisher`;
+    /// - user: `sid`, else `uid`, else `name`;
+    /// - group: `sid`, else `gid`, else `name`.
+    ///
+    /// An absent key column equals only an absent one, and rows of one snapshot
+    /// with the same key are all stored.
+    ///
+    /// The table keeps at most 5,000 rows, those of the snapshot before those
+    /// kept from earlier ones, and at most 512 bytes of each text, the host
+    /// name included and the content hash excepted. A longer text is cut at a
+    /// character boundary, before row keys are compared. A table that lost rows
+    /// or text to these limits is stored as partial. Whether a snapshot keeps
+    /// earlier rows depends only on the `partial` it was sent with.
+    ///
+    /// `confirmed_at` becomes `taken_at`, but does not go back if the content
+    /// hash is the stored one. A later snapshot is stored even if its content
+    /// hash is the stored one, since the hash leaves out `last_boot` of the os
+    /// table.
+    ///
+    /// The warnings logged for a refusal and for a table over a limit name the
+    /// customer, the endpoint and the table, never a value of a row or the host
+    /// name.
+    ///
+    /// The method reads the customer's `dai site policy guard` row and its
+    /// settings for update, so a store racing a settings write or the deletion
+    /// of the customer conflicts with it and is checked again.
+    ///
+    /// # Errors
+    ///
+    /// Returns, inside the error and writing nothing, a
+    /// [`DaiBatchError`](crate::DaiBatchError) if `part_count` is 0 or `part`
+    /// is not below `part_count`. Returns an error if the database operation
+    /// fails.
+    pub fn store_dai_host_snapshot(
+        &self,
+        snapshot: &DaiHostSnapshot,
+        now: i64,
+    ) -> Result<DaiHostSnapshotOutcome> {
+        self.dai().store_host_snapshot(snapshot, now)
+    }
+
+    /// Compares the snapshots `confirmation` lists, whose tables their
+    /// endpoints say have not changed, with the stored tables, in one
+    /// optimistic transaction, and returns the tables that must be sent in
+    /// full, each once, in the order they are first listed.
+    ///
+    /// For each entry, in the order given:
+    ///
+    /// - one of an endpoint that is unknown or belongs to another customer is
+    ///   ignored, as is every entry while the customer has device
+    ///   identification or `HostState` off: the snapshot would be refused;
+    /// - one whose table is not stored is returned;
+    /// - one whose `taken_at` is earlier than that of the stored table is
+    ///   ignored;
+    /// - one whose content hash is not the stored one is returned;
+    /// - one whose content hash is the stored one confirms the table:
+    ///   `confirmed_at` moves to the entry's `taken_at`, but only if that is
+    ///   more than 1 hour later than the stored value.
+    ///
+    /// A complete table confirmed this way counts as a complete table received
+    /// at that time. A partial one stays partial.
+    ///
+    /// The method reads the customer's `dai site policy guard` row and its
+    /// settings for update, so a confirmation racing a settings write or the
+    /// deletion of the customer conflicts with it and is checked again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn confirm_dai_host_snapshots(
+        &self,
+        confirmation: &DaiHostConfirmation,
+    ) -> Result<Vec<DaiHostTableId>> {
+        self.dai().confirm_host_snapshots(confirmation)
+    }
+
+    /// Returns the stored `table` of the customer's `endpoint`, as one database
+    /// snapshot holds it, or `None` if it was never received.
+    ///
+    /// A complete table without rows is returned as such. The table is returned
+    /// however old it is, also while the customer has device identification or
+    /// `HostState` off: the caller decides from
+    /// [`confirmed_at`](DaiHostState::confirmed_at) whether it is recent
+    /// enough.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_host_state(
+        &self,
+        customer_id: u32,
+        endpoint: Uuid,
+        table: DaiHostTable,
+    ) -> Result<Option<DaiHostState>> {
+        self.dai().host_state(customer_id, endpoint, table)
     }
 }
 

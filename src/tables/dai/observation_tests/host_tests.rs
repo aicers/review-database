@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use review_protocol::types::{
     DaiHostLogonPhase, DaiHostLogonWay, DaiHostObservation, DaiHostObservationBatch,
     DaiHostObservationBody as Body, DaiHostOsFamily, DaiHostRecordTime, DaiHostSession,
-    DaiHostStatus, DaiHostTicket, DaiHostTimeRange, HostAccountName,
+    DaiHostSnapshot, DaiHostStatus, DaiHostTable, DaiHostTicket, DaiHostTimeRange, HostAccountName,
 };
 use uuid::Uuid;
 
@@ -18,6 +18,9 @@ use crate::{
     DaiHostGapCause, DaiTimeRange, SentaEndpoint,
 };
 
+mod state_tests;
+use state_tests::{confirm, snapshot, software, split};
+
 /// The endpoints of [`CUSTOMER`].
 const E1: Uuid = Uuid::from_u128(1);
 const E2: Uuid = Uuid::from_u128(2);
@@ -27,10 +30,13 @@ const E3: Uuid = Uuid::from_u128(3);
 const UNKNOWN: Uuid = Uuid::from_u128(9);
 /// A text longer than a body may hold.
 const TOO_LONG: usize = 513;
-const HOST_FAMILIES: [&str; 3] = [
+const HOST_FAMILIES: [&str; 6] = [
     super::super::super::DAI_HOST_OBSERVATIONS,
     super::super::super::DAI_HOST_STATUS,
     super::super::super::DAI_HOST_GAPS,
+    super::super::super::DAI_HOST_STATE,
+    super::super::super::DAI_HOST_SNAPSHOTS,
+    super::super::super::DAI_HOST_SNAPSHOT_PARTS,
 ];
 const BATCH_KINDS: [Kind; 3] = [Kind::DcLog, Kind::WindowsLogon, Kind::LinuxLogon];
 
@@ -307,7 +313,7 @@ impl Fixture {
             .extractor
     }
 
-    /// Returns the numbers of endpoints of O13 to O15 at `now`.
+    /// Returns the numbers of endpoints of O13 to O16 at `now`.
     fn endpoint_counts(&self, now: i64) -> Vec<usize> {
         let status = self
             .store
@@ -315,7 +321,7 @@ impl Fixture {
             .unwrap();
         assert_eq!(
             status.endpoints.iter().map(|c| c.kind).collect::<Vec<_>>(),
-            BATCH_KINDS
+            HOST_KINDS
         );
         status.endpoints.iter().map(|c| c.endpoints).collect()
     }
@@ -1323,7 +1329,7 @@ fn the_collection_status_counts_the_endpoints_of_the_last_24_hours() {
     let f = host_setup();
     let empty = f.store.dai_host_collection_status(CUSTOMER, at(0)).unwrap();
     assert_eq!((empty.extractor, empty.earliest_unapplied), (None, None));
-    assert_eq!(f.endpoint_counts(at(0)), [0, 0, 0]);
+    assert_eq!(f.endpoint_counts(at(0)), [0, 0, 0, 0]);
 
     let now = NOON + 10 * DAY;
     let edge = now - DAY;
@@ -1339,23 +1345,23 @@ fn the_collection_status_counts_the_endpoints_of_the_last_24_hours() {
     ] {
         f.store_host(&one(kind, slot, 1, endpoint, name), received);
     }
-    assert_eq!(f.endpoint_counts(now), [1, 2, 0]);
+    assert_eq!(f.endpoint_counts(now), [1, 2, 0, 0]);
     // The same in every state, and an endpoint in two is counted once.
     assert!(f.apply_host(1));
-    assert_eq!(f.endpoint_counts(now), [1, 2, 0]);
+    assert_eq!(f.endpoint_counts(now), [1, 2, 0, 0]);
     assert!(f.wait_host("d", now));
     assert!(f.wait_host("b", now));
-    assert_eq!(f.endpoint_counts(now), [1, 2, 0]);
+    assert_eq!(f.endpoint_counts(now), [1, 2, 0, 0]);
     assert!(!f.apply_host(100));
-    assert_eq!(f.endpoint_counts(now), [1, 2, 0]);
+    assert_eq!(f.endpoint_counts(now), [1, 2, 0, 0]);
     for name in ["b", "d"] {
         assert!(f.resume_host(name));
     }
     assert!(!f.apply_host(100));
-    assert_eq!(f.endpoint_counts(now), [1, 2, 0]);
-    assert_eq!(f.endpoint_counts(now + 1), [0, 2, 1]);
-    assert_eq!(f.endpoint_counts(now + DAY), [0, 2, 1]);
-    assert_eq!(f.endpoint_counts(now + DAY + 1), [0, 0, 1]);
+    assert_eq!(f.endpoint_counts(now), [1, 2, 0, 0]);
+    assert_eq!(f.endpoint_counts(now + 1), [0, 2, 1, 0]);
+    assert_eq!(f.endpoint_counts(now + DAY), [0, 2, 1, 0]);
+    assert_eq!(f.endpoint_counts(now + DAY + 1), [0, 0, 1, 0]);
     // Another customer's are its own.
     let other = f.store.dai_host_collection_status(OTHER, now).unwrap();
     assert!(other.endpoints.iter().all(|count| count.endpoints == 0));
@@ -1518,8 +1524,8 @@ fn a_gap_is_deleted_by_the_history_period_of_its_customer() {
     assert!(f.extractor().is_some());
 }
 
-/// Stores rows of all three tables for both customers, the observations of
-/// [`CUSTOMER`] in every state.
+/// Stores rows of every host evidence table for both customers, the
+/// observations of [`CUSTOMER`] in every state.
 fn fill(f: &Fixture) {
     for (n, name) in ["applied", "waiting", "unapplied"].iter().enumerate() {
         let slot = at(5 * i64::try_from(n).unwrap());
@@ -1534,10 +1540,24 @@ fn fill(f: &Fixture) {
         let mut dropped = status(Some(at(0)), at(0), &[(at(1), at(2))]);
         dropped.customer_id = customer;
         f.store_status("x", &dropped, at(3));
+
+        // A stored table, and a later snapshot of it that lacks a part.
+        let mut stored = snapshot(at(0), "h1", false, software(&[("a", "1")]));
+        stored.customer_id = customer;
+        stored.endpoint = if customer == CUSTOMER { E1 } else { E3 };
+        f.store_snapshot(&stored, at(3));
+        let later = DaiHostSnapshot {
+            taken_at: at(2),
+            ..stored
+        };
+        for part in split(&later, 3).iter().take(2) {
+            f.store_snapshot(part, at(3));
+        }
     }
 }
 
-/// Returns the rows of the three tables whose key starts with `customer`.
+/// Returns the rows of the host evidence tables whose key starts with
+/// `customer`.
 fn host_rows_of(f: &Fixture, customer: u32) -> Vec<Vec<RawRow>> {
     let mut dump = f.host_dump();
     for rows in &mut dump {
@@ -1553,7 +1573,10 @@ fn deleting_a_customer_removes_its_host_rows_only() {
     let others = host_rows_of(&f, OTHER);
     assert!(others.iter().all(|rows| !rows.is_empty()));
     let mine = host_rows_of(&f, CUSTOMER);
-    assert_eq!(mine.iter().map(Vec::len).collect::<Vec<_>>(), [3, 1, 1]);
+    assert_eq!(
+        mine.iter().map(Vec::len).collect::<Vec<_>>(),
+        [3, 1, 1, 2, 1, 2]
+    );
     f.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
     assert!(host_rows_of(&f, CUSTOMER).iter().all(Vec::is_empty));
     assert_eq!(host_rows_of(&f, OTHER), others);
@@ -1572,6 +1595,19 @@ fn a_deletion_leaves_nothing_of_what_arrives_during_it() {
         )
         .unwrap();
         dai.record_host_extractor(CUSTOMER, "y").unwrap();
+        // The last part of the held snapshot, one of a new one, one that is
+        // whole, and a confirmation of the stored table.
+        let table = |taken_at| snapshot(taken_at, "h1", false, software(&[("a", "1")]));
+        for part in split(&table(at(2)), 3).iter().skip(2) {
+            dai.store_host_snapshot(part, at(4)).unwrap();
+        }
+        dai.store_host_snapshot(&split(&table(at(9)), 2)[0], at(9))
+            .unwrap();
+        let mut whole = table(at(9));
+        whole.endpoint = E2;
+        dai.store_host_snapshot(&whole, at(9)).unwrap();
+        dai.confirm_host_snapshots(&confirm(&[(E1, DaiHostTable::Software, at(200), "h1")]))
+            .unwrap();
     };
     let f = host_setup();
     fill(&f);
