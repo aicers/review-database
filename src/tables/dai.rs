@@ -1105,9 +1105,10 @@ thread_local! {
     /// host observations or of an extractor status that writes, the next
     /// store of a part or confirmation of host snapshots that writes, the next
     /// application of host observations, the next store of an endpoint's
-    /// report that writes, the next processing of endpoints, or the last
-    /// transaction of the next customer deletion that deletes its settings,
-    /// commits.
+    /// report that writes, the next processing of endpoints, the next
+    /// transaction of the retention that takes VDI endpoints off their devices,
+    /// or the last transaction of the next customer deletion that deletes its
+    /// settings, commits.
     static BEFORE_COMMIT: std::cell::RefCell<Option<TestHook>> =
         const { std::cell::RefCell::new(None) };
     /// A hook the tests run once, in the thread that set it, in the next

@@ -195,8 +195,9 @@
 //!   address, this table by endpoint;
 //! - `dai endpoints`: per endpoint, the time of its first report, the hardware
 //!   last taken over, whether it is a virtual desktop (VDI), its audit policy
-//!   and OS family, until when its key counts as duplicated, and whether an
-//!   operator placed it on its device;
+//!   and OS family, until when its key counts as duplicated, whether an
+//!   operator placed it on its device, and whether it was found alive at the
+//!   same time as another while it had no device;
 //! - `dai endpoint hardware`: the endpoints that have each hardware identifier
 //!   now.
 //!
@@ -276,8 +277,11 @@
 //!   both are on one device, the one enrolled later is *detached*, unless an
 //!   operator placed it, and a conflict over the identifier they share names
 //!   the devices the two are on afterwards, which is one device if an operator
-//!   placed the endpoint there. Nothing is recorded while one of the two has no
-//!   device.
+//!   placed the endpoint there. While one of the two has no device there is no
+//!   conflict. That one is only marked, so that a lost
+//!   [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) does not link it:
+//!   its reports up to then never do, and later ones not before the 30 minutes
+//!   are over. The mark ends when the hardware of the endpoint changes.
 //! - **Detaching** creates a device that holds the endpoint id from "now" on.
 //!   An open binding of the old device whose evidence identifier moves with it
 //!   ends at "now", as if its end had been observed, and the next evidence
@@ -1665,7 +1669,9 @@ impl Store {
     ///    latest report is older than the history period off its device, with
     ///    one change entry of source expiry, and forgets that an operator
     ///    placed it: a VDI that is reset at each start leaves a new endpoint id
-    ///    behind every time;
+    ///    behind every time. For this the history period is read when the
+    ///    endpoint is taken off, so a save of the settings during the call
+    ///    counts;
     /// 4. deletes, when their time is longer ago than the history period: the
     ///    ended bindings (by end) with their reverse index rows; the evidence
     ///    (by last seen), except binding evidence and "ARP exclusion end" rows
@@ -4192,7 +4198,8 @@ impl Store {
     /// A caller runs this about once a minute for the endpoints whose latest
     /// report it has not processed, and for every endpoint once after a restart.
     /// `times` is one record the caller keeps for all of these calls; losing it
-    /// only delays finding that two endpoints are alive at the same time.
+    /// only delays finding that two endpoints are alive at the same time, and
+    /// undoes nothing found before.
     ///
     /// The module documentation of `dai` states the rules; in this order, for
     /// all of `endpoints` one step after the other, it:

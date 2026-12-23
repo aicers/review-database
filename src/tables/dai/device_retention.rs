@@ -133,7 +133,7 @@ impl Dai<'_> {
         self.apply_arp_retention(now)?;
         self.estimate_binding_ends(now)?;
         self.expire_activity(now)?;
-        self.apply_endpoint_retention(now, starts)?;
+        self.apply_endpoint_retention(now)?;
         self.delete_ended_bindings(starts)?;
         self.delete_old_evidence(starts)?;
         self.delete_expired(&self.aliases, starts, |value| {

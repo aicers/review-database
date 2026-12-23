@@ -694,8 +694,55 @@ fn an_endpoint_alive_with_its_hardware_is_not_linked_and_nothing_is_recorded() {
     assert_eq!(w.device_of(2), None);
     assert_eq!(w.disputes(), BTreeMap::new());
     // Endpoint 3 is alive with neither.
-    w.reported(3, same, m(6));
+    w.reported(3, same.clone(), m(6));
     assert_eq!(w.device_of(3), Some(device));
+
+    // After a restart the same reports change nothing, however late.
+    let before = w.written();
+    for now in [m(6), m(600)] {
+        w.times = DaiEndpointReportTimes::default();
+        w.process(&[1, 2, 3], now);
+        w.process(&[2], now);
+        assert_eq!(w.written(), before);
+    }
+    assert_eq!(w.device_of(2), None);
+    // The first of the four turns was at minute 1. A new report counts after
+    // the 30 minutes only, as with the record kept.
+    w.reported(2, same.clone(), m(31));
+    assert_eq!(w.device_of(2), None);
+    w.times = DaiEndpointReportTimes::default();
+    w.reported(2, same, m(31) + 1);
+    assert_eq!(w.device_of(2), Some(device));
+    assert_eq!(w.disputes(), BTreeMap::new());
+}
+
+#[test]
+fn a_clone_found_by_the_report_of_the_other_is_not_linked_after_a_restart() {
+    for changed in [false, true] {
+        let mut w = world();
+        let same = hw(1, Some(1));
+        let device = w.device_of_mac(1);
+        w.on_device(1, same.clone(), device);
+        // An open conflict keeps endpoint 2 off the device, and the last turn
+        // is of endpoint 1.
+        w.put_dispute(&smbios(1), &[device], Open);
+        w.take_turns(&[2, 1, 2, 1], &same, 2);
+        assert_eq!(w.device_of(2), None);
+        w.dismiss(&smbios(1));
+        w.times = DaiEndpointReportTimes::default();
+        w.process(&[1, 2], m(6));
+        assert_eq!(w.device_of(2), None);
+        // It was found on the hardware the endpoint had: another one counts
+        // at once.
+        if changed {
+            w.on_device(3, hw(3, Some(3)), device);
+            w.reported(2, hw(2, Some(3)), m(7));
+            assert_eq!(w.device_of(2), Some(device));
+        } else {
+            w.reported(2, same, m(7));
+            assert_eq!(w.device_of(2), None);
+        }
+    }
 }
 
 #[test]
@@ -1654,10 +1701,8 @@ fn retention_takes_a_vdi_off_its_device_after_the_history_period() {
         w.identifier(&endpoint_id(2)).unwrap().owner_at(now - 1),
         Some(device)
     );
-    let dai = w.dai();
-    let starts = dai.history_starts(now).unwrap();
     let before = w.written();
-    dai.apply_endpoint_retention(now, &starts).unwrap();
+    w.dai().apply_endpoint_retention(now).unwrap();
     assert_eq!(w.written(), before);
 
     // It reports again: it has no device, as any new one.
@@ -1671,6 +1716,40 @@ fn retention_takes_a_vdi_off_its_device_after_the_history_period() {
         (held.owner_at(now - 1), held.owner_at(now + HOUR)),
         (Some(device), Some(other))
     );
+}
+
+#[test]
+fn a_longer_history_period_saved_during_the_retention_keeps_a_vdi() {
+    let save: fn(&rocksdb::OptimisticTransactionDB) = |db| {
+        let dai = open_dai(db);
+        let mut stored = dai.settings(CUSTOMER).unwrap();
+        stored.history_retention_days = 180;
+        dai.write(|txn| {
+            dai.lock_customer(txn, CUSTOMER)?;
+            dai.put_settings(txn, CUSTOMER, &stored)
+        })
+        .unwrap();
+    };
+    // Saved before the endpoint is taken off, after its settings were read.
+    let mut w = world();
+    w.update_settings(|update| update.history_retention_days = Some(90));
+    let device = w.device_of_mac(1);
+    w.on_device(2, hw(2, Some(2)), device);
+    w.place(2);
+    set_vdi_in(&w.dai(), 2, true);
+    set_before_commit_hook(Box::new(save));
+    w.dai().apply_endpoint_retention(m(1) + 100 * DAY).unwrap();
+    assert_eq!(
+        w.dai().settings(CUSTOMER).unwrap().history_retention_days,
+        180
+    );
+    assert_eq!(w.device_of(2), Some(device));
+    assert!(w.placed(2));
+    w.dai()
+        .apply_endpoint_retention(m(1) + 180 * DAY + 1)
+        .unwrap();
+    assert_eq!(w.device_of(2), None);
+    assert!(!w.placed(2));
 }
 
 #[test]

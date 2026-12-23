@@ -48,6 +48,17 @@
 //! hardware table: only another processing of the customer adds rows to that,
 //! and two at the same time only find later what they missed of each other.
 //!
+//! The retention that takes a VDI off its device reads the settings the same way
+//! in the transaction that does so, so a longer history period saved meanwhile
+//! keeps the endpoint where it is.
+//!
+//! # Losing the report times
+//!
+//! The report times that tell clones apart are in memory only. A clone without
+//! a device leaves no conflict and no device behind, so its row keeps what was
+//! found ([`AliveMark`]). Otherwise the same stored reports, processed again
+//! after a restart, would no longer show the turns and would link it.
+//!
 //! No error message or log line here holds a hardware identifier.
 
 use std::{
@@ -76,7 +87,6 @@ use super::{
     },
     device_retention::NOT_SEEN_AGE,
     kind_number,
-    retention::HistoryStarts,
 };
 use crate::{
     SentaEndpoint,
@@ -265,14 +275,19 @@ impl DaiEndpointReportTimes {
         self.0.remove(&customer);
     }
 
-    /// Returns whether the reports of `a` and `b` in the 30 minutes up to
-    /// `now`, that long ago included, came in the order A, B, A, B, or B, A,
-    /// B, A, possibly with more in between. Two of one time count in the order
-    /// of the endpoint ids.
-    fn alive_together(&self, customer: u32, a: Uuid, b: Uuid, now: i64) -> bool {
-        let Some(endpoints) = self.0.get(&customer) else {
-            return false;
-        };
+    /// Returns the time of the latest report of `endpoint` of `customer`.
+    fn latest(&self, customer: u32, endpoint: Uuid) -> Option<i64> {
+        self.0.get(&customer)?.get(&endpoint)?.last().copied()
+    }
+
+    /// Returns until when, itself included, `a` and `b` count as alive at the
+    /// same time if neither reports again, or `None` if they do not at `now`.
+    ///
+    /// They do if their reports in the 30 minutes up to `now`, that long ago
+    /// included, came in the order A, B, A, B, or B, A, B, A, possibly with
+    /// more in between. Two of one time count in the order of the endpoint ids.
+    fn alive_together(&self, customer: u32, a: Uuid, b: Uuid, now: i64) -> Option<i64> {
+        let endpoints = self.0.get(&customer)?;
         let oldest = now.saturating_sub(ALIVE_WINDOW);
         let mut reports: Vec<(i64, Uuid)> = [a, b]
             .into_iter()
@@ -280,9 +295,16 @@ impl DaiEndpointReportTimes {
             .flat_map(|(endpoint, times)| times.range(oldest..).map(move |time| (*time, endpoint)))
             .collect();
         reports.sort_unstable();
-        let mut endpoints: Vec<Uuid> = reports.into_iter().map(|(_, endpoint)| endpoint).collect();
-        endpoints.dedup();
-        endpoints.len() >= ALIVE_TURNS
+        // The time of the last report of each turn.
+        let mut turns: Vec<(Uuid, i64)> = Vec::new();
+        for (time, endpoint) in reports {
+            match turns.last_mut() {
+                Some((last, end)) if *last == endpoint => *end = time,
+                _ => turns.push((endpoint, time)),
+            }
+        }
+        let (_, end) = turns.iter().rev().nth(ALIVE_TURNS - 1)?;
+        Some(end.saturating_add(ALIVE_WINDOW))
     }
 }
 
@@ -384,6 +406,18 @@ fn usable_serial(serial: &str) -> Option<&str> {
     usable.then_some(serial)
 }
 
+/// That an endpoint without a device was found alive at the same time as
+/// another one with the same hardware.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct AliveMark {
+    /// When the latest report of the endpoint was received by then. Neither it
+    /// nor an earlier one puts the endpoint on a device any more.
+    pub(super) report: i64,
+    /// Until when, itself included, the reports found show it, whatever is
+    /// received later.
+    pub(super) until: i64,
+}
+
 /// The stored value of a `dai endpoints` row.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct EndpointRow {
@@ -400,6 +434,9 @@ pub(crate) struct EndpointRow {
     /// Whether an operator placed the endpoint on its device, by a merge or a
     /// split: no rule moves it then.
     pub(super) placed_by_operator: bool,
+    /// The last time the endpoint was found alive at the same time as another
+    /// while it had no device, on the hardware it has now.
+    pub(super) alive_mark: Option<AliveMark>,
 }
 
 impl EndpointRow {
@@ -431,6 +468,14 @@ impl EndpointRow {
     fn may_be_of_another(&self, received_at: i64, now: i64) -> bool {
         self.key_duplicated_until
             .is_some_and(|until| received_at.min(now) < until)
+    }
+
+    /// Returns whether the endpoint, whose report received at `received_at` is
+    /// processed at `now`, was found alive at the same time as another before,
+    /// by reports that still tell so.
+    fn was_alive_with_another(&self, received_at: i64, now: i64) -> bool {
+        self.alive_mark
+            .is_some_and(|mark| received_at <= mark.report || now <= mark.until)
     }
 }
 
@@ -775,6 +820,7 @@ impl Dai<'_> {
             let hardware = Hardware::of(&report.hardware, row.vdi);
             if !row.may_be_of_another(report.received_at, now) && row.hardware != hardware {
                 let old = std::mem::replace(&mut row.hardware, hardware.clone());
+                row.alive_mark = None;
                 changed = Some((old, hardware));
             }
         })?;
@@ -950,7 +996,8 @@ impl Dai<'_> {
     /// gave it a new id. Its report is of `time`.
     ///
     /// It stays without a device if it is alive at the same time as any
-    /// endpoint with the same hardware, if an operator placed it, or if its key
+    /// endpoint with the same hardware, also by what was found before `times`
+    /// was lost, if an operator placed it, or if its key
     /// counted as duplicated when the report was received. An endpoint with
     /// which it shares an identifier under an open or acknowledged conflict does
     /// not count. Of several devices, that of the endpoint that reported last is
@@ -968,14 +1015,18 @@ impl Dai<'_> {
             return Ok(());
         }
         let row = self.endpoint_in(txn, customer, endpoint)?;
-        if row.placed_by_operator || row.may_be_of_another(time, now) {
+        if row.placed_by_operator
+            || row.may_be_of_another(time, now)
+            || row.was_alive_with_another(time, now)
+        {
             return Ok(());
         }
         let same = self.same_hardware_in(txn, customer, endpoint, &row)?;
-        if same
-            .iter()
-            .any(|other| times.alive_together(customer, endpoint, other.endpoint, now))
-        {
+        if same.iter().any(|other| {
+            times
+                .alive_together(customer, endpoint, other.endpoint, now)
+                .is_some()
+        }) {
             return Ok(());
         }
         let mut latest: Option<(Option<i64>, Uuid, Uuid)> = None;
@@ -1042,7 +1093,8 @@ impl Dai<'_> {
     ///
     /// Of two on one device the one enrolled later is detached, unless an
     /// operator placed it. A conflict over the identifier they share then names
-    /// the devices the two are on. Nothing is recorded while one has none.
+    /// the devices the two are on. While one has none there is no conflict, and
+    /// only the row of that one keeps what was found.
     fn separate_clones(
         &self,
         txn: &Txn<'_>,
@@ -1054,13 +1106,19 @@ impl Dai<'_> {
     ) -> Result<()> {
         let row = self.endpoint_in(txn, customer, endpoint)?;
         for other in self.same_hardware_in(txn, customer, endpoint, &row)? {
-            if !times.alive_together(customer, endpoint, other.endpoint, now) {
+            let Some(until) = times.alive_together(customer, endpoint, other.endpoint, now) else {
                 continue;
-            }
-            let (Some(mut mine), Some(mut theirs)) = (
-                self.device_of_endpoint(txn, customer, endpoint)?,
-                self.device_of_endpoint(txn, customer, other.endpoint)?,
-            ) else {
+            };
+            let mine = self.device_of_endpoint(txn, customer, endpoint)?;
+            let theirs = self.device_of_endpoint(txn, customer, other.endpoint)?;
+            let (Some(mut mine), Some(mut theirs)) = (mine, theirs) else {
+                for (endpoint, device) in [(endpoint, mine), (other.endpoint, theirs)] {
+                    if device.is_none()
+                        && let Some(report) = times.latest(customer, endpoint)
+                    {
+                        self.mark_alive(txn, customer, endpoint, AliveMark { report, until })?;
+                    }
+                }
                 continue;
             };
             if mine == theirs {
@@ -1079,6 +1137,27 @@ impl Dai<'_> {
             self.dispute_hardware(txn, customer, &other.shared, [mine, theirs], time, now)?;
         }
         Ok(())
+    }
+
+    /// Stores `mark` within `txn` for `endpoint`, which has no device, unless one
+    /// of the same report or a later one is stored: one write per report is
+    /// enough, however many clones there are.
+    fn mark_alive(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        endpoint: Uuid,
+        mark: AliveMark,
+    ) -> Result<()> {
+        self.change_endpoint(txn, customer, endpoint, |row| {
+            if row
+                .alive_mark
+                .is_none_or(|stored| stored.report < mark.report)
+            {
+                row.alive_mark = Some(mark);
+            }
+        })
+        .map(|_| ())
     }
 
     /// Moves `endpoint` from `original` to a new device at `now` within `txn`,
@@ -1389,7 +1468,10 @@ impl Dai<'_> {
     /// before `now`, and takes the VDI endpoints whose latest report is older
     /// than their customer's history off their devices. The other rows stay as
     /// long as their endpoint.
-    pub(super) fn apply_endpoint_retention(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
+    ///
+    /// Taking one off reads the settings in its own transaction, not those the
+    /// retention run started with, so it conflicts with a save of them.
+    pub(super) fn apply_endpoint_retention(&self, now: i64) -> Result<()> {
         let oldest = now.saturating_sub(ADDRESS_AGE);
         self.delete_where(&self.endpoint_addresses, |_, value| {
             Ok(super::super::deserialize::<i64>(value)? < oldest)
@@ -1414,8 +1496,10 @@ impl Dai<'_> {
         for chunk in expired.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
                 for &(customer, endpoint) in chunk {
-                    self.expire_vdi(txn, customer, endpoint, starts.of(customer), now)?;
+                    self.expire_vdi(txn, customer, endpoint, now)?;
                 }
+                #[cfg(test)]
+                super::run_before_commit_hook(self.db);
                 Ok(())
             })?;
         }
@@ -1423,16 +1507,10 @@ impl Dai<'_> {
     }
 
     /// Takes the endpoint `endpoint` off its device at `now`, within `txn`, if
-    /// it is a VDI whose latest report was received before `long_ago`, and
-    /// forgets that an operator placed it.
-    fn expire_vdi(
-        &self,
-        txn: &Txn<'_>,
-        customer: u32,
-        endpoint: Uuid,
-        long_ago: i64,
-        now: i64,
-    ) -> Result<()> {
+    /// it is a VDI whose latest report was received before its customer's
+    /// history, and forgets that an operator placed it.
+    fn expire_vdi(&self, txn: &Txn<'_>, customer: u32, endpoint: Uuid, now: i64) -> Result<()> {
+        let long_ago = self.host_settings(txn, customer)?.history_start(now);
         if self.endpoint_in(txn, customer, endpoint)?.vdi != DaiVdiState::Yes {
             return Ok(());
         }
@@ -1652,6 +1730,11 @@ mod tests {
     /// Returns whether endpoints 1 and 2 are alive together at minute `now`
     /// after reports of (endpoint, minute).
     fn together(reports: &[(u128, i64)], now: i64) -> bool {
+        together_until(reports, now).is_some()
+    }
+
+    /// Returns the minute until which they are.
+    fn together_until(reports: &[(u128, i64)], now: i64) -> Option<i64> {
         let mut times = DaiEndpointReportTimes::default();
         for (endpoint, minute) in reports {
             times.add(1, Uuid::from_u128(*endpoint), minute * MINUTE);
@@ -1659,11 +1742,11 @@ mod tests {
         let [a, b] = [1, 2].map(Uuid::from_u128);
         let found = times.alive_together(1, a, b, now * MINUTE);
         assert_eq!(times.alive_together(1, b, a, now * MINUTE), found);
-        assert!(!times.alive_together(2, a, b, now * MINUTE));
+        assert_eq!(times.alive_together(2, a, b, now * MINUTE), None);
         // What is forgotten does not count anyway.
         times.forget_old(1, now * MINUTE);
         assert_eq!(times.alive_together(1, a, b, now * MINUTE), found);
-        found
+        found.map(|until| until / MINUTE)
     }
 
     #[test]
@@ -1682,5 +1765,9 @@ mod tests {
         let turns = [(1, 0), (2, 5), (1, 10), (2, 30)];
         assert!(together(&turns, 30));
         assert!(!together(&turns, 31));
+        // The last report of the first of the last four turns decides.
+        assert_eq!(together_until(&turns, 30), Some(30));
+        let turns = [(1, 0), (2, 5), (2, 7), (1, 10), (2, 15), (1, 20)];
+        assert_eq!(together_until(&turns, 20), Some(37));
     }
 }
