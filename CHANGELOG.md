@@ -5,6 +5,33 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.98.0](https://github.com/aicers/review-database/compare/0.97.0...0.98.0) - 2026-12-23
+
+### Upgrading
+
+- The stored forms of `dai conflicts` rows and of `dai customer settings` rows
+  change without a migration, and `DATABASE_FORMAT_VERSION` stays as it is.
+  Rows in the earlier forms are not converted, and reading one is an error.
+  While one is left, merging devices and the conflict list fail for its
+  customer, and `Store::apply_dai_retention` fails for every customer. When
+  updating, delete the earlier rows of both tables once, then save each
+  customer's DAI settings again.
+- The online restore refuses backups made before the tables added in this
+  release existed.
+
+### Added
+
+- [**breaking**] store DAI host observations, extractor status and gaps, and let each customer switch the host kinds ([#1380](https://github.com/aicers/review-database/pull/1380))
+- [**breaking**] let each customer set how long DAI keeps device and account history ([#1379](https://github.com/aicers/review-database/pull/1379))
+- [**breaking**] check DAI devices and report new matches ([#1375](https://github.com/aicers/review-database/pull/1375))
+- suggest DAI devices that may be duplicates ([#1374](https://github.com/aicers/review-database/pull/1374))
+- [**breaking**] let operators list and settle DAI identifier conflicts, and page a device's change history across merges ([#1373](https://github.com/aicers/review-database/pull/1373))
+- [**breaking**] report new services, SSH server versions and accounts' first use of a device in the DAI change feed ([#1370](https://github.com/aicers/review-database/pull/1370))
+
+### Other
+
+- check that a DAI conflict recreated after a machine account is set or removed gets a new id ([#1378](https://github.com/aicers/review-database/pull/1378))
+
 ## [0.97.0](https://github.com/aicers/review-database/compare/0.96.0...0.97.0) - 2026-12-23
 
 ### Added
