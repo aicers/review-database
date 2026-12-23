@@ -1,0 +1,361 @@
+//! The accounts that the logons of applied host observations name: which
+//! account it is, local to the endpoint or of a domain, and its creation.
+//!
+//! The rules are those
+//! [`Store::apply_dai_host_observations`](crate::Store::apply_dai_host_observations)
+//! describes. They are decided once, when an observation is applied, from what
+//! is stored of its endpoint then. That is read once per endpoint and
+//! application, not per observation, from one snapshot, so that the head and
+//! the rows of a table replaced meanwhile are of one state.
+//!
+//! No error message or log line here holds an account name or a host name.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use anyhow::Result;
+use review_protocol::types::{
+    DaiHostLogonPhase, DaiHostLogonWay, DaiHostObservationBody, DaiHostOsFamily, DaiHostRows,
+    DaiHostTable, DaiHostTableId, HostAccountName,
+};
+use uuid::Uuid;
+
+use super::{
+    Dai, DaiSettings, Snapshot, Txn,
+    account::{CanonicalName, TextSource, canonical_name, caps_account_creation, local_name},
+    cursor::{DAY, date_of},
+    host::ObservationRow,
+    host_state::TableHead,
+};
+
+/// The time after its last confirmation a host state table is usable: 30 days.
+const TABLE_AGE: i64 = 30 * DAY;
+/// The domains, in uppercase, of the accounts of a Microsoft service.
+const SERVICE_DOMAINS: [&str; 2] = ["AZUREAD", "MICROSOFTACCOUNT"];
+/// The role a domain controller gives as its `domain_role`.
+const DOMAIN_CONTROLLER: &str = "domain_controller";
+/// What a Windows record holds in place of a domain it lacks.
+const NO_DOMAIN: &str = "-";
+/// The most characters of a host name that count, those of a `NetBIOS` name.
+const HOST_NAME_CHARS: usize = 15;
+/// The characters that separate a name from its domain or realm.
+const SEPARATORS: [char; 2] = ['\\', '@'];
+
+/// The account an observation names.
+#[derive(Debug, Eq, PartialEq)]
+enum Named {
+    /// This one, which exists.
+    Existing(Uuid),
+    /// The domain account of the canonical name, mapped to its realm.
+    Domain(CanonicalName),
+    /// The local account of the endpoint with this NAME.
+    Local(String),
+}
+
+/// What decides whether an account a Windows endpoint reports is local.
+struct WindowsHost {
+    is_domain_controller: bool,
+    /// The host names of the endpoint as they are compared.
+    names: BTreeSet<String>,
+}
+
+/// The names, in uppercase, of the users of a Linux endpoint; `None` without a
+/// usable, complete user table.
+type LinuxUsers = Option<HashSet<String>>;
+
+/// The accounts one application of a customer's host observations finds and
+/// creates, with what it has read for that.
+pub(super) struct HostAccounts<'a> {
+    dai: &'a Dai<'a>,
+    txn: &'a Txn<'a>,
+    snapshot: Snapshot<'a>,
+    customer: u32,
+    settings: DaiSettings,
+    now: i64,
+    windows: HashMap<Uuid, WindowsHost>,
+    linux: HashMap<Uuid, LinuxUsers>,
+}
+
+impl<'a> HostAccounts<'a> {
+    /// Reads the customer's guard and settings for update within `txn`, for an
+    /// application at `now`.
+    ///
+    /// Returns `None` if the customer has no settings. It has observations only
+    /// while its deletion, which deletes the settings first, is unfinished, and
+    /// an account created then would be left.
+    pub(super) fn new(
+        dai: &'a Dai<'a>,
+        txn: &'a Txn<'a>,
+        customer: u32,
+        now: i64,
+    ) -> Result<Option<Self>> {
+        let Some(settings) = dai.stored_host_settings(txn, customer)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            dai,
+            txn,
+            snapshot: dai.db.snapshot(),
+            customer,
+            settings,
+            now,
+            windows: HashMap::new(),
+            linux: HashMap::new(),
+        }))
+    }
+
+    /// Applies the observation `row` of `endpoint`: a logon that started, or one
+    /// over the network, finds the account it names, or creates it unless the
+    /// daily cap of the endpoint refuses that. Any other changes nothing.
+    pub(super) fn apply(&mut self, endpoint: Uuid, row: &ObservationRow) -> Result<()> {
+        let DaiHostObservationBody::Logon {
+            os,
+            way,
+            phase,
+            account: reported,
+            ..
+        } = &row.body
+        else {
+            return Ok(());
+        };
+        if *phase != DaiHostLogonPhase::Start && *way != DaiHostLogonWay::Network {
+            return Ok(());
+        }
+        let named = match os {
+            DaiHostOsFamily::Windows => self.named_by_windows(endpoint, reported)?,
+            DaiHostOsFamily::Linux => self.named_by_linux(endpoint, reported)?,
+        };
+        let Some(named) = named else {
+            return Ok(());
+        };
+
+        let (dai, txn, customer) = (self.dai, self.txn, self.customer);
+        let existing = match &named {
+            Named::Existing(account) => Some(*account),
+            Named::Domain(canonical) => dai.account_named(txn, customer, &canonical.name)?,
+            Named::Local(name) => dai.local_account_named(txn, customer, endpoint, name)?,
+        };
+        let form = reported.name.trim();
+        let (first, last) = (row.first_seen, row.last_seen);
+        if let Some(account) = existing {
+            return dai.widen_account(txn, customer, account, form, first, last);
+        }
+        if caps_account_creation(&self.settings, self.now)
+            && !dai.take_endpoint_account_creation(txn, customer, endpoint, date_of(self.now)?)?
+        {
+            return Ok(());
+        }
+        match named {
+            Named::Existing(_) => {}
+            Named::Domain(canonical) => {
+                dai.create_account(txn, customer, &canonical, first, last)?;
+            }
+            Named::Local(name) => {
+                dai.create_local_account(txn, customer, endpoint, (name, form), (first, last))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the account a Windows endpoint reports as `reported`, by the
+    /// first rule that applies, or `None` if the name names none.
+    fn named_by_windows(
+        &mut self,
+        endpoint: Uuid,
+        reported: &HostAccountName,
+    ) -> Result<Option<Named>> {
+        let name = reported.name.as_str();
+        let domain = reported
+            .domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|domain| *domain != NO_DOMAIN)
+            .unwrap_or_default();
+        let compared = domain.to_ascii_uppercase();
+        if SERVICE_DOMAINS.contains(&compared.as_str()) {
+            return self.domain_account(CanonicalName::of_domain(domain, name));
+        }
+        let host = self.windows_host(endpoint)?;
+        let is_local = !host.is_domain_controller
+            && if domain.is_empty() {
+                !name.contains(SEPARATORS)
+            } else {
+                host.names.contains(&compared)
+            };
+        if is_local {
+            return Ok(local_name(name).map(Named::Local));
+        }
+        self.domain_account(canonical_name(name, TextSource::Ntlm { domain }))
+    }
+
+    /// Returns the account a Linux endpoint reports as `reported`, by the first
+    /// rule that applies, or `None` if the name names none.
+    fn named_by_linux(
+        &mut self,
+        endpoint: Uuid,
+        reported: &HostAccountName,
+    ) -> Result<Option<Named>> {
+        let name = reported.name.as_str();
+        let domain = reported.domain.as_deref().map_or("", str::trim);
+        if !domain.is_empty() || name.contains(SEPARATORS) {
+            return self.domain_account(canonical_name(name, TextSource::Ntlm { domain }));
+        }
+        let Some(local) = local_name(name) else {
+            return Ok(None);
+        };
+        let is_no_user = self
+            .linux_users(endpoint)?
+            .as_ref()
+            .is_some_and(|users| !users.contains(&local));
+        if is_no_user
+            && let Some(canonical) = canonical_name(name, TextSource::AccountString)
+            && let Some(account) =
+                self.dai
+                    .account_of_string(self.txn, self.customer, &canonical)?
+        {
+            return Ok(Some(Named::Existing(account)));
+        }
+        Ok(Some(Named::Local(local)))
+    }
+
+    /// Returns the domain account of `unmapped`, a canonical name before any
+    /// `NetBIOS` mapping, which is applied last.
+    fn domain_account(&self, unmapped: Option<CanonicalName>) -> Result<Option<Named>> {
+        unmapped
+            .map(|unmapped| {
+                self.dai
+                    .mapped_name(self.txn, self.customer, unmapped)
+                    .map(Named::Domain)
+            })
+            .transpose()
+    }
+
+    // ---- What is stored of an endpoint ----
+
+    /// Returns what decides about the accounts of the Windows `endpoint`, read
+    /// the first time.
+    fn windows_host(&mut self, endpoint: Uuid) -> Result<&WindowsHost> {
+        if !self.windows.contains_key(&endpoint) {
+            let host = self.read_windows_host(endpoint)?;
+            self.windows.insert(endpoint, host);
+        }
+        Ok(self
+            .windows
+            .get(&endpoint)
+            .expect("the endpoint was inserted above"))
+    }
+
+    fn read_windows_host(&self, endpoint: Uuid) -> Result<WindowsHost> {
+        let (dai, customer) = (self.dai, self.customer);
+        let heads = self.usable_tables(endpoint)?;
+        let is_domain_controller = heads.iter().any(|head| head.table == DaiHostTable::Os)
+            && match self.rows(endpoint, DaiHostTable::Os)? {
+                DaiHostRows::Os(rows) => rows
+                    .iter()
+                    .any(|row| row.domain_role.as_deref() == Some(DOMAIN_CONTROLLER)),
+                _ => false,
+            };
+        let enrolled = dai
+            .senta_endpoint_in(&self.snapshot, endpoint)?
+            .filter(|row| row.customer_id == customer)
+            .map(|row| row.host_name);
+        let sent = heads
+            .into_iter()
+            .max_by_key(|head| head.taken_at)
+            .map(|head| head.host_name);
+        Ok(WindowsHost {
+            is_domain_controller,
+            names: [enrolled, sent]
+                .into_iter()
+                .flatten()
+                .map(|name| compared_host_name(&name))
+                .filter(|name| !name.is_empty())
+                .collect(),
+        })
+    }
+
+    /// Returns the users of the Linux `endpoint`, read the first time.
+    fn linux_users(&mut self, endpoint: Uuid) -> Result<&LinuxUsers> {
+        if !self.linux.contains_key(&endpoint) {
+            let users = self.read_linux_users(endpoint)?;
+            self.linux.insert(endpoint, users);
+        }
+        Ok(self
+            .linux
+            .get(&endpoint)
+            .expect("the endpoint was inserted above"))
+    }
+
+    fn read_linux_users(&self, endpoint: Uuid) -> Result<LinuxUsers> {
+        let is_complete = self
+            .usable_tables(endpoint)?
+            .iter()
+            .any(|head| head.table == DaiHostTable::User && !head.partial);
+        if !is_complete {
+            return Ok(None);
+        }
+        Ok(match self.rows(endpoint, DaiHostTable::User)? {
+            DaiHostRows::User(rows) => Some(
+                rows.iter()
+                    .filter_map(|row| local_name(&row.name))
+                    .collect(),
+            ),
+            _ => None,
+        })
+    }
+
+    /// Returns the heads of the tables of `endpoint` that are usable: confirmed
+    /// within the last [`TABLE_AGE`], and later than the time until which the
+    /// endpoint's key last counted as duplicated.
+    fn usable_tables(&self, endpoint: Uuid) -> Result<Vec<TableHead>> {
+        let oldest = self.now.saturating_sub(TABLE_AGE);
+        let duplicated_until =
+            self.dai
+                .key_duplicated_until(&self.snapshot, self.customer, endpoint)?;
+        let mut heads = self
+            .dai
+            .host_table_heads(&self.snapshot, self.customer, endpoint)?;
+        heads.retain(|head| {
+            head.confirmed_at >= oldest
+                && duplicated_until.is_none_or(|until| head.confirmed_at > until)
+        });
+        Ok(heads)
+    }
+
+    /// Returns the rows of the stored table `table` of `endpoint`.
+    fn rows(&self, endpoint: Uuid, table: DaiHostTable) -> Result<DaiHostRows> {
+        let id = DaiHostTableId { endpoint, table };
+        self.dai.host_table_rows(&self.snapshot, self.customer, id)
+    }
+}
+
+/// Returns what of a host name counts: at most [`HOST_NAME_CHARS`] characters
+/// before the first dot, in uppercase.
+fn compared_host_name(name: &str) -> String {
+    name.trim()
+        .chars()
+        .take_while(|c| *c != '.')
+        .take(HOST_NAME_CHARS)
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_name_counts_up_to_its_first_dot_and_15_characters() {
+        for (name, compared) in [
+            ("pc01", "PC01"),
+            (" Pc01.corp.example ", "PC01"),
+            ("abcdefghijklmno", "ABCDEFGHIJKLMNO"),
+            ("abcdefghijklmnop", "ABCDEFGHIJKLMNO"),
+            ("abcdefghijklmnop.corp", "ABCDEFGHIJKLMNO"),
+            ("é1", "é1"),
+            (".corp", ""),
+            ("", ""),
+        ] {
+            assert_eq!(compared_host_name(name), compared, "{name:?}");
+        }
+    }
+}

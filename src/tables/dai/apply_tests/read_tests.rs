@@ -3222,7 +3222,11 @@ fn host_evidence_changes_no_answer_and_no_collection_status() {
             refused
         );
     }
-    assert!(f.store.apply_dai_host_observations(CUSTOMER, 1).unwrap());
+    assert!(
+        f.store
+            .apply_dai_host_observations(CUSTOMER, 1, NOON)
+            .unwrap()
+    );
     for since in [t(0), m(30)] {
         let status = DaiHostStatus {
             customer_id: CUSTOMER,

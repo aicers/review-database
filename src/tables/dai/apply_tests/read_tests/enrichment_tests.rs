@@ -1,8 +1,8 @@
 use super::*;
 use crate::tables::dai::{
     account::{
-        AccountEvidenceSource, AccountKind, AccountRow, KindSource, account_evidence_key,
-        account_key,
+        AccountEvidenceSource, AccountKind, AccountRow, AccountScope, KindSource,
+        account_evidence_key, account_key,
     },
     netbios::AccountAliasRow,
     radius::{RadiusAccountRow, device_account_key},
@@ -40,6 +40,7 @@ fn account(f: &Fixture, n: u128) -> Uuid {
             first_seen: NOON,
             last_seen: NOON,
             revision: 1,
+            scope: AccountScope::Domain,
         },
     );
     id

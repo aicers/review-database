@@ -32,6 +32,11 @@
 //! account writes the realms row of DOMAIN, and every logon, account
 //! evidence, used device or evidence row naming an account writes that
 //! account's row.
+//!
+//! An application of host observations does the same: it reads the guard for
+//! update first, maps the domain accounts it names, and creates them as above.
+//! It teaches no mapping. The local accounts of endpoints have no domain, so no
+//! mapping changes one, also one of a domain equal to an endpoint's host name.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -544,8 +549,13 @@ impl Dai<'_> {
             else {
                 continue;
             };
-            // Only a `DOMAIN\NAME`: an LDAP DN holding `\` is a bare NAME.
-            if row.name != name || row.realm_form || row.name == row.name_part {
+            // Only a `DOMAIN\NAME`: an LDAP DN holding `\` is a bare NAME, and
+            // the account of an endpoint has no domain.
+            if row.local_endpoint().is_some()
+                || row.name != name
+                || row.realm_form
+                || row.name == row.name_part
+            {
                 continue;
             }
             let renamed = format!("{}@{realm}", row.name_part);

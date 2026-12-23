@@ -2871,7 +2871,7 @@ fn observation_keys_read_back_and_order_by_their_components() {
     let counter = super::observation::counter_key(1, 4, -1);
     assert_eq!(
         super::observation::decode_counter_key(&counter).unwrap(),
-        (1, 4, -1)
+        (1, 4, -1, super::observation::CounterSubject::Customer)
     );
     assert!(super::observation::counter_key(1, 4, -1) < super::observation::counter_key(1, 4, 0));
     for kind in KINDS {

@@ -156,7 +156,28 @@ impl HeldSet {
     }
 }
 
+/// What the head of a stored table tells of it, for a reader that needs no
+/// rows.
+pub(super) struct TableHead {
+    pub(super) table: DaiHostTable,
+    pub(super) taken_at: i64,
+    pub(super) confirmed_at: i64,
+    pub(super) host_name: String,
+    pub(super) partial: bool,
+}
+
 // ---- Keys ----
+
+/// Every host state table.
+const TABLES: [DaiHostTable; 7] = [
+    DaiHostTable::Os,
+    DaiHostTable::Hardware,
+    DaiHostTable::Interface,
+    DaiHostTable::ListeningPort,
+    DaiHostTable::Software,
+    DaiHostTable::User,
+    DaiHostTable::Group,
+];
 
 /// Which of the two rows of a stored table a `dai host state` key is of.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -804,16 +825,7 @@ impl Dai<'_> {
         else {
             return Ok(None);
         };
-        let rows = Self::value_in(
-            &snapshot,
-            &self.host_state,
-            &state_key(customer, Section::Rows, id),
-        )?
-        .ok_or_else(|| {
-            anyhow!(
-                "table {table:?} of endpoint {endpoint} of customer {customer} has no rows entry"
-            )
-        })?;
+        let rows = self.host_table_rows(&snapshot, customer, id)?;
         Ok(Some(DaiHostState {
             taken_at: head.taken_at,
             confirmed_at: head.confirmed_at,
@@ -822,6 +834,48 @@ impl Dai<'_> {
             partial: head.partial,
             rows,
         }))
+    }
+
+    /// Returns the heads of the stored tables of the customer's `endpoint` as
+    /// `reader` sees them.
+    pub(super) fn host_table_heads(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+        endpoint: Uuid,
+    ) -> Result<Vec<TableHead>> {
+        let mut heads = Vec::new();
+        for table in TABLES {
+            let key = state_key(customer, Section::Head, DaiHostTableId { endpoint, table });
+            if let Some(head) = Self::value_in::<HeadRow>(reader, &self.host_state, &key)? {
+                heads.push(TableHead {
+                    table,
+                    taken_at: head.taken_at,
+                    confirmed_at: head.confirmed_at,
+                    host_name: head.host_name,
+                    partial: head.partial,
+                });
+            }
+        }
+        Ok(heads)
+    }
+
+    /// Returns the rows of the table `id`, whose head `reader` sees, as
+    /// `reader` sees them.
+    pub(super) fn host_table_rows(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+        id: DaiHostTableId,
+    ) -> Result<DaiHostRows> {
+        let key = state_key(customer, Section::Rows, id);
+        Self::value_in(reader, &self.host_state, &key)?.ok_or_else(|| {
+            anyhow!(
+                "table {:?} of endpoint {} of customer {customer} has no rows entry",
+                id.table,
+                id.endpoint
+            )
+        })
     }
 
     /// Returns the number of the customer's endpoints with a table confirmed

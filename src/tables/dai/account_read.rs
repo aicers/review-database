@@ -74,13 +74,25 @@ pub struct DaiAccountFilter {
     /// A case-insensitive substring of NAME only, excluding domain and realm.
     pub name_part: Option<String>,
 }
+/// The endpoint a local account exists on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DaiLocalAccount {
+    /// The endpoint, which never changes.
+    pub endpoint: Uuid,
+    /// The current device of the endpoint, or `None` if it has none.
+    pub device: Option<Uuid>,
+}
 /// An account list row from one snapshot, with times in nanoseconds since the UNIX epoch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiAccountListRow {
     pub account: Uuid,
     /// All old ids leading here, ordered by change time then id.
     pub alias_ids: Vec<Uuid>,
+    /// The canonical name; of a local account only NAME, without its endpoint.
     pub name: String,
+    /// The endpoint and its device, if the account is local to one; `None` for
+    /// a domain account.
+    pub local: Option<DaiLocalAccount>,
     pub kind: DaiAccountKind,
     pub kind_source: DaiAccountKindSource,
     pub privileged: bool,
@@ -263,8 +275,18 @@ impl Dai<'_> {
             }
         }
         aliases.sort_unstable();
+        let local = row
+            .local_endpoint()
+            .map(|endpoint| {
+                anyhow::Ok(DaiLocalAccount {
+                    endpoint,
+                    device: self.endpoint_device_in(read, customer, endpoint)?,
+                })
+            })
+            .transpose()?;
         Ok(DaiAccountListRow {
             account,
+            local,
             alias_ids: aliases.into_iter().map(|(_, id)| id).collect(),
             name: row.name,
             kind: row.kind.into(),

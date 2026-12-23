@@ -93,10 +93,10 @@ impl Dai<'_> {
         let today = date_of(now)?;
         let oldest_counter = i64::from(today) - i64::from(RECENT_DAYS);
         // A per-day account creation tally is read only on its own day.
-        let tally = DaiCounterKind::AccountsCreated.number();
         self.delete_where(&self.counters, |key, _| {
-            let (_, counter, date) = decode_counter_key(key)?;
-            Ok(i64::from(date) < oldest_counter || (counter == tally && date < today))
+            let (_, counter, date, _) = decode_counter_key(key)?;
+            Ok(i64::from(date) < oldest_counter
+                || (DaiCounterKind::is_creation_tally(counter) && date < today))
         })?;
         self.expire_range_rows(now)?;
         self.apply_active_query_retention(now, &starts)?;
@@ -476,11 +476,10 @@ impl Dai<'_> {
         Ok(())
     }
 
-    /// Deletes the customer's counters, address activity, range blocks,
-    /// range subnets and ignored ranges.
+    /// Deletes the customer's address activity, range blocks, range subnets and
+    /// ignored ranges. Its counters go with its accounts.
     pub(super) fn delete_customer_observation_rows(&self, customer_id: u32) -> Result<()> {
         let prefix = customer_key(customer_id);
-        self.delete_prefix(&self.counters, &prefix)?;
         self.delete_prefix(&self.ip_activity, &prefix)?;
         self.delete_prefix(&self.range_blocks, &prefix)?;
         self.delete_prefix(&self.range_subnets, &prefix)?;

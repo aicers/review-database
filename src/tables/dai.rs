@@ -258,7 +258,7 @@ pub use account_read::{
     DAI_ACCOUNT_SEARCH_MIN_CHARS, DAI_ACCOUNTS_BY_ID_MAX_IDS, DAI_SEARCH_MAX_ACCOUNTS,
     DaiAccountBinding, DaiAccountDetail, DaiAccountDeviceSession, DaiAccountError,
     DaiAccountFilter, DaiAccountKind, DaiAccountKindSource, DaiAccountListRow,
-    DaiAccountsByIdError, DaiLogon, DaiLogonKey,
+    DaiAccountsByIdError, DaiLocalAccount, DaiLogon, DaiLogonKey,
 };
 mod active_query;
 mod address_site;
@@ -278,6 +278,7 @@ mod duplicate_candidate;
 mod endpoint;
 mod hash;
 mod host;
+mod host_account;
 mod host_state;
 mod name_read;
 mod netbios;
@@ -369,8 +370,8 @@ pub use self::endpoint::{
 };
 pub use self::hash::{DaiNetworks, dai_network_digest};
 pub use self::host::{
-    DAI_HOST_APPLY_DEFAULT_MAX_COUNT, DaiHostBacklog, DaiHostCollectionStatus,
-    DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause,
+    DAI_HOST_APPLY_DEFAULT_MAX_COUNT, DaiEndpointDailyCount, DaiHostBacklog,
+    DaiHostCollectionStatus, DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause,
 };
 pub use self::host_state::{DaiHostSnapshotOutcome, DaiHostState};
 pub use self::name_read::{DAI_NAMES_BY_ID_MAX_IDS, DaiNameById, DaiNames, DaiNamesByIdError};
@@ -2555,11 +2556,13 @@ impl<'d> Dai<'d> {
         self.delete_sensor_rows(customer_id, &names)?;
         self.delete_customer_observation_rows(customer_id)?;
         self.delete_customer_device_rows(customer_id)?;
-        self.delete_customer_account_rows(customer_id)?;
         self.delete_active_query_customer(customer_id)?;
         self.delete_prefix(&self.coverage_daily, &customer_key(customer_id))?;
         self.delete_prefix(&self.coverage_state, &customer_key(customer_id))?;
         self.delete_customer_rows(customer_id)?;
+        // Applying host observations creates no account once the DAI settings
+        // are gone.
+        self.delete_customer_account_rows(customer_id)?;
         // Nothing stores host evidence once the DAI settings are gone.
         self.delete_customer_host_rows(customer_id)?;
         // Nor does anything store or process an endpoint's report then. An
