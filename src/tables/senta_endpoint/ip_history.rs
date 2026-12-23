@@ -11,6 +11,21 @@ use super::{KeyReader, KeyWriter, Row, Rows};
 const MERGE_GAP: i64 = 15 * 60 * 1_000_000_000;
 const LOOKUP_MARGIN: i64 = 5 * 60 * 1_000_000_000;
 
+/// Returns the period to store, as its first and last seen times, for an
+/// address reported at `seen_at` whose period with the greatest last seen is
+/// `latest`: that one extended if `seen_at` is at most fifteen minutes later,
+/// else a new one; `None` if `seen_at` is not after its last seen.
+pub(in crate::tables) fn next_period(
+    latest: Option<(i64, i64)>,
+    seen_at: i64,
+) -> Option<(i64, i64)> {
+    match latest {
+        Some((_, last)) if seen_at <= last => None,
+        Some((first, last)) if seen_at <= last.saturating_add(MERGE_GAP) => Some((first, seen_at)),
+        _ => Some((seen_at, seen_at)),
+    }
+}
+
 /// A period during which an endpoint reported an IP address without a gap
 /// longer than fifteen minutes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,8 +56,14 @@ impl SentaEndpointIpHistory {
     /// Returns whether the period, with a five-minute margin on both sides,
     /// shares a time with the one from `first` to `last`, both included.
     pub(crate) fn overlaps(&self, first: i64, last: i64) -> bool {
-        self.first_seen.saturating_sub(LOOKUP_MARGIN) <= last
-            && first <= self.last_seen.saturating_add(LOOKUP_MARGIN)
+        self.overlaps_with_margin(first, last, LOOKUP_MARGIN)
+    }
+
+    /// Returns whether the period, with `margin` nanoseconds on both sides,
+    /// shares a time with the one from `first` to `last`, both included.
+    fn overlaps_with_margin(&self, first: i64, last: i64, margin: i64) -> bool {
+        self.first_seen.saturating_sub(margin) <= last
+            && first <= self.last_seen.saturating_add(margin)
     }
 }
 
@@ -129,21 +150,16 @@ impl<'d> SentaEndpointIpHistoryTable<'d> {
                     latest = Some(row);
                 }
             }
-            let row = match latest {
-                Some(mut row) if seen_at <= row.last_seen.saturating_add(MERGE_GAP) => {
-                    if seen_at <= row.last_seen {
-                        continue;
-                    }
-                    row.last_seen = seen_at;
-                    row
-                }
-                _ => SentaEndpointIpHistory {
-                    customer_id,
-                    endpoint_id,
-                    ip,
-                    first_seen: seen_at,
-                    last_seen: seen_at,
-                },
+            let latest = latest.map(|row| (row.first_seen, row.last_seen));
+            let Some((first_seen, last_seen)) = next_period(latest, seen_at) else {
+                continue;
+            };
+            let row = SentaEndpointIpHistory {
+                customer_id,
+                endpoint_id,
+                ip,
+                first_seen,
+                last_seen,
             };
             batch.put_cf(self.rows.map.cf, row.key(), row.value()?);
         }
@@ -173,6 +189,38 @@ impl<'d> SentaEndpointIpHistoryTable<'d> {
             }
         }
         Ok(endpoints.into_iter().collect())
+    }
+
+    /// Returns each period of `customer_id` in which an endpoint used `ip` at
+    /// `at`, with a margin of `margin` nanoseconds on both sides, in the order
+    /// of endpoint id and then first seen.
+    ///
+    /// An endpoint is returned with its period, and once per period if the
+    /// margin reaches several of its periods, which are more than fifteen
+    /// minutes apart. A `margin` of 0 matches the periods that hold `at`
+    /// themselves; it is not to be negative. Reads only rows of this customer
+    /// and IP. Times are nanoseconds since the Unix epoch; margin arithmetic
+    /// saturates at the `i64` bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or decoding the matching history fails.
+    pub fn periods_by_ip(
+        &self,
+        customer_id: u32,
+        ip: IpAddr,
+        at: i64,
+        margin: i64,
+    ) -> Result<Vec<SentaEndpointIpHistory>> {
+        let prefix = SentaEndpointIpHistory::address_prefix(customer_id, ip);
+        let mut periods = Vec::new();
+        for row in self.rows.iter(&prefix) {
+            let row = row?;
+            if row.overlaps_with_margin(at, at, margin) {
+                periods.push(row);
+            }
+        }
+        Ok(periods)
     }
 
     /// Deletes periods whose last seen is strictly earlier than `cutoff`,
@@ -349,6 +397,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn periods_by_ip_takes_the_margin_and_returns_each_period() {
+        let store = TestStore::new();
+        let table = store.store.senta_endpoint_ip_history_map();
+        let rows = [
+            period(1, 1, V4, 0, 100),
+            period(1, 1, V4, 100 + 2 * MERGE_GAP, 100 + 2 * MERGE_GAP),
+            period(1, 2, V4, 50, 60),
+        ];
+        for row in &rows {
+            table.rows.put(row).unwrap();
+        }
+        for row in [period(1, 3, V6, 0, 100), period(2, 3, V4, 0, 100)] {
+            table.rows.put(&row).unwrap();
+        }
+        let found = |at, margin| table.periods_by_ip(1, V4, at, margin).unwrap();
+        // Both ends of a period are in it, and of the margin around it.
+        for (margin, inside, outside) in [
+            (0, [0, 100], [-1, 101]),
+            (7, [-7, 107], [-8, 108]),
+            (
+                LOOKUP_MARGIN,
+                [-LOOKUP_MARGIN, 100 + LOOKUP_MARGIN],
+                [-LOOKUP_MARGIN - 1, 101 + LOOKUP_MARGIN],
+            ),
+        ] {
+            for at in inside {
+                assert!(found(at, margin).contains(&rows[0]), "{at} {margin}");
+            }
+            for at in outside {
+                assert_eq!(found(at, margin), [], "{at} {margin}");
+            }
+        }
+        assert_eq!(found(55, 0), [rows[0].clone(), rows[2].clone()]);
+        assert_eq!(found(49, 0), [rows[0].clone()]);
+        // A margin that reaches several periods returns them all, in order.
+        assert_eq!(found(100 + MERGE_GAP, MERGE_GAP + 40), rows);
+        assert_eq!(found(i64::MAX, i64::MAX), rows);
     }
 
     #[test]

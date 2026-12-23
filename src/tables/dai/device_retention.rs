@@ -41,9 +41,10 @@ use super::{
     retention::HistoryStarts,
 };
 
-/// The time after which a device holding a MAC or an operator asset id that
-/// was not seen, or, if it never was, created, becomes "not seen": 90 days.
-const NOT_SEEN_AGE: i64 = 90 * DAY;
+/// The time after which a device holding a MAC, an operator asset id, an
+/// endpoint id or a hardware identifier of an endpoint that was not seen, or,
+/// if it never was, created, becomes "not seen": 90 days.
+pub(super) const NOT_SEEN_AGE: i64 = 90 * DAY;
 
 #[cfg(test)]
 thread_local! {
@@ -132,6 +133,7 @@ impl Dai<'_> {
         self.apply_arp_retention(now)?;
         self.estimate_binding_ends(now)?;
         self.expire_activity(now)?;
+        self.apply_endpoint_retention(now)?;
         self.delete_ended_bindings(starts)?;
         self.delete_old_evidence(starts)?;
         self.delete_expired(&self.aliases, starts, |value| {
@@ -395,9 +397,10 @@ impl Dai<'_> {
         Ok(())
     }
 
-    /// Makes every active device holding a MAC or an operator asset id last
-    /// seen more than 90 days before `now` "not seen"; a device no
-    /// observation has applied to yet counts from its creation.
+    /// Makes every active device holding a MAC, an operator asset id, an
+    /// endpoint id or a hardware identifier of an endpoint last seen more than
+    /// 90 days before `now` "not seen"; a device no observation has applied to
+    /// yet counts from its creation.
     fn expire_activity(&self, now: i64) -> Result<()> {
         let oldest = now.saturating_sub(NOT_SEEN_AGE);
         self.change_devices(

@@ -1365,7 +1365,7 @@ mod tests {
                                       \"dai device classification\", \
                                       \"dai device identifiers\", \"dai devices\", \"dai dhcp fingerprints\", \
                                       \"dai duplicate candidates\", \
-                                      \"dai earliest pending\", \"dai evidence\", \
+                                      \"dai earliest pending\", \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \"dai evidence\", \
                                       \"dai fingerprint labels\", \"dai fixed ips\", \"dai host gaps\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip activity\", \"dai ip os families\", \"dai ip state\", \
                                       \"dai logons\", \"dai meta\", \"dai netbios pending\", \
                                       \"dai netbios realms\", \"dai network sites\", \"dai observation summaries\", \
@@ -1479,6 +1479,14 @@ mod tests {
     /// The families of the sites of the addresses endpoints report, which
     /// every backup of the `0.98.0` release and earlier lacks.
     const ADDRESS_SITE_FAMILIES: [&str; 2] = ["dai network sites", "dai unknown site addresses"];
+    /// The families that tie endpoints to DAI devices, which every backup of
+    /// the `0.98.0` release and earlier lacks.
+    const DAI_ENDPOINT_FAMILIES: [&str; 4] = [
+        "dai endpoint addresses",
+        "dai endpoint hardware",
+        "dai endpoint reports",
+        "dai endpoints",
+    ];
 
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
@@ -1497,6 +1505,7 @@ mod tests {
         names.push(format!("\"{DUPLICATE_FAMILY}\""));
         names.extend(HOST_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(ADDRESS_SITE_FAMILIES.map(|name| format!("\"{name}\"")));
+        names.extend(DAI_ENDPOINT_FAMILIES.map(|name| format!("\"{name}\"")));
         // As the names sort, not the quoted ones: one can start another.
         names.sort_unstable_by(|a, b| a.trim_matches('"').cmp(b.trim_matches('"')));
         names.join(", ")
@@ -1984,6 +1993,10 @@ mod tests {
             HOST_FAMILIES[5],
             ADDRESS_SITE_FAMILIES[0],
             ADDRESS_SITE_FAMILIES[1],
+            DAI_ENDPOINT_FAMILIES[0],
+            DAI_ENDPOINT_FAMILIES[1],
+            DAI_ENDPOINT_FAMILIES[2],
+            DAI_ENDPOINT_FAMILIES[3],
         ] {
             let data_dir = tempfile::tempdir().unwrap();
             let backup_dir = tempfile::tempdir().unwrap();
@@ -2028,11 +2041,11 @@ mod tests {
     /// the current ones without the signature and active query families, is
     /// refused by id and as the latest, naming the missing families as
     /// missing, and nothing is restored.
+    #[allow(clippy::too_many_lines)] // Every family group, one after the other.
     #[test]
-    #[allow(clippy::too_many_lines)] // Lists the families the release lacked.
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 179);
+        assert_eq!(MAP_NAMES.len(), 183);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2049,6 +2062,7 @@ mod tests {
                     || *name == DUPLICATE_FAMILY
                     || HOST_FAMILIES.contains(name)
                     || ADDRESS_SITE_FAMILIES.contains(name)
+                    || DAI_ENDPOINT_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2093,6 +2107,7 @@ mod tests {
         missing.push(DUPLICATE_FAMILY);
         missing.extend(HOST_FAMILIES);
         missing.extend(ADDRESS_SITE_FAMILIES);
+        missing.extend(DAI_ENDPOINT_FAMILIES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2140,9 +2155,10 @@ mod tests {
     /// A 0.73.0 backup lacks active query, training report and IP history families and is refused
     /// by id and as the latest, without restoring anything.
     #[test]
+    #[allow(clippy::too_many_lines)] // Every family group, one after the other.
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 179);
+        assert_eq!(MAP_NAMES.len(), 183);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2159,6 +2175,7 @@ mod tests {
                     || *name == DUPLICATE_FAMILY
                     || HOST_FAMILIES.contains(name)
                     || ADDRESS_SITE_FAMILIES.contains(name)
+                    || DAI_ENDPOINT_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2201,6 +2218,7 @@ mod tests {
         missing.push(DUPLICATE_FAMILY);
         missing.extend(HOST_FAMILIES);
         missing.extend(ADDRESS_SITE_FAMILIES);
+        missing.extend(DAI_ENDPOINT_FAMILIES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2250,7 +2268,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 179);
+        assert_eq!(MAP_NAMES.len(), 183);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2262,6 +2280,7 @@ mod tests {
                     || *name == DUPLICATE_FAMILY
                     || HOST_FAMILIES.contains(name)
                     || ADDRESS_SITE_FAMILIES.contains(name)
+                    || DAI_ENDPOINT_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2328,7 +2347,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 179);
+        assert_eq!(MAP_NAMES.len(), 183);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2340,6 +2359,7 @@ mod tests {
                     || *name == DUPLICATE_FAMILY
                     || HOST_FAMILIES.contains(name)
                     || ADDRESS_SITE_FAMILIES.contains(name)
+                    || DAI_ENDPOINT_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2416,6 +2436,7 @@ mod tests {
                     || *name == DUPLICATE_FAMILY
                     || HOST_FAMILIES.contains(name)
                     || ADDRESS_SITE_FAMILIES.contains(name)
+                    || DAI_ENDPOINT_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2447,6 +2468,7 @@ mod tests {
              \"dai classification recompute\", \"dai coverage daily\", \
              \"dai coverage state\", \"dai device accounts\", \"dai device classification\", \
              \"dai duplicate candidates\", \
+             \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
              \"dai fingerprint labels\", \"dai host gaps\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai logons\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing \
              was restored"
         );
@@ -2479,6 +2501,7 @@ mod tests {
                     || *name == DUPLICATE_FAMILY
                     || HOST_FAMILIES.contains(name)
                     || ADDRESS_SITE_FAMILIES.contains(name)
+                    || DAI_ENDPOINT_FAMILIES.contains(name)
                 {
                     return false;
                 }
@@ -2509,6 +2532,7 @@ mod tests {
              \"dai check matches\", \"dai check settings\", \"dai check state\", \
              \"dai coverage daily\", \"dai coverage state\", \"dai device accounts\", \
              \"dai duplicate candidates\", \
+             \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
              \"dai fingerprint labels\", \"dai host gaps\", \"dai host observations\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();

@@ -618,6 +618,14 @@ impl Store {
     /// enrollment-result JWS `enrollment_result` and writes the new endpoint
     /// row.
     ///
+    /// `vdi` tells whether the endpoint is a virtual desktop (VDI), as the
+    /// enrollment request says. It is stored for device identification (DAI)
+    /// in the same transaction, also when the customer has that off, because
+    /// the request is gone when it is turned on later. See
+    /// [`Store::process_dai_endpoints`] for what it decides. The VDI state of
+    /// an endpoint approved before this was stored is unknown until it is
+    /// approved again.
+    ///
     /// The row of the endpoint's customer is read for update and written back
     /// unchanged, so that a deletion job created concurrently either lists the
     /// endpoint or refuses this approval.
@@ -646,6 +654,7 @@ impl Store {
         attempt_id: Uuid,
         enrollment_result: &str,
         endpoint: &SentaEndpoint,
+        vdi: bool,
     ) -> Result<(), SentaEndpointError> {
         if endpoint.spki_hash != *spki_hash {
             return Err(SentaEndpointError::AttemptMismatch { attempt_id });
@@ -654,6 +663,7 @@ impl Store {
         let customers = self.senta_endpoint_customer_map();
         let attempts = self.senta_endpoint_enrollment_attempt_map();
         let endpoints = self.senta_endpoint_map();
+        let dai = self.dai();
         self.write_senta_endpoint(Method::ApproveEnrollment, |txn| {
             self.check_deletion_job(txn, customer_id)?;
             let Some(customer) = customers.row_for_update(txn, &keys::customer(customer_id))?
@@ -684,6 +694,7 @@ impl Store {
             };
             attempts.write_row(txn, &attempt)?;
             endpoints.write_row(txn, endpoint)?;
+            dai.set_endpoint_vdi(txn, customer_id, endpoint_id, vdi)?;
             Ok(())
         })
     }
@@ -701,8 +712,16 @@ impl Store {
     /// but `host_name`, `os` and `senta_version`, which are taken from
     /// `endpoint`; the other columns of `endpoint` are ignored. So the
     /// endpoint keeps its identity, standing, bundle, first enrollment time
-    /// and connection state. The endpoint's other enrollment attempts and
-    /// every other row bound to the endpoint ID are left as they are.
+    /// and connection state. The endpoint's other enrollment attempts are left
+    /// as they are, and so is every other row bound to the endpoint ID except
+    /// that of its VDI state.
+    ///
+    /// `vdi` tells whether the endpoint is a virtual desktop (VDI) and replaces
+    /// what [`Self::approve_senta_endpoint_enrollment`] or an earlier
+    /// re-approval stored for device identification (DAI), in the same
+    /// transaction and also when the customer has that off. A changed state
+    /// counts as changed hardware when
+    /// [`Store::process_dai_endpoints`] next processes the endpoint.
     ///
     /// The row of the endpoint's customer is read for update and written back
     /// unchanged, as [`Self::approve_senta_endpoint_enrollment`] does, so that
@@ -738,6 +757,7 @@ impl Store {
         attempt_id: Uuid,
         enrollment_result: &str,
         endpoint: &SentaEndpoint,
+        vdi: bool,
     ) -> Result<SentaEndpoint, SentaEndpointError> {
         if endpoint.spki_hash != *spki_hash {
             return Err(SentaEndpointError::AttemptMismatch { attempt_id });
@@ -747,6 +767,7 @@ impl Store {
         let customers = self.senta_endpoint_customer_map();
         let attempts = self.senta_endpoint_enrollment_attempt_map();
         let endpoints = self.senta_endpoint_map();
+        let dai = self.dai();
         self.write_senta_endpoint(Method::ReapproveEnrollment, |txn| {
             self.check_deletion_job(txn, customer_id)?;
             let Some(customer) = customers.row_for_update(txn, &keys::customer(customer_id))?
@@ -789,6 +810,7 @@ impl Store {
             endpoint.os.clone_into(&mut stored.os);
             endpoint.senta_version.clone_into(&mut stored.senta_version);
             endpoints.write_row(txn, &stored)?;
+            dai.set_endpoint_vdi(txn, customer_id, endpoint_id, vdi)?;
             Ok(stored)
         })
     }
@@ -1873,6 +1895,7 @@ mod tests {
                 Uuid::from_u128(1),
                 "ok",
                 &endpoint(10, CUSTOMER),
+                false,
             )
             .unwrap();
 
@@ -1937,6 +1960,7 @@ mod tests {
                     Uuid::from_u128(1),
                     "ok",
                     &endpoint(10, CUSTOMER),
+                    false,
                 )
                 .unwrap();
             store
@@ -2005,6 +2029,7 @@ mod tests {
                     Uuid::from_u128(2),
                     "ok",
                     &endpoint(11, CUSTOMER),
+                    false,
                 ),
                 CUSTOMER,
                 state,
@@ -2025,6 +2050,7 @@ mod tests {
                     Uuid::from_u128(2),
                     "ok",
                     &endpoint(10, CUSTOMER),
+                    false,
                 ),
                 CUSTOMER,
                 state,
@@ -2252,7 +2278,8 @@ mod tests {
                 &SPKI,
                 Uuid::from_u128(9),
                 "ok",
-                &endpoint(10, CUSTOMER)
+                &endpoint(10, CUSTOMER),
+                false
             ),
             Err(SentaEndpointError::AttemptNotFound { .. })
         ));
@@ -2261,7 +2288,8 @@ mod tests {
                 &SPKI,
                 Uuid::from_u128(2),
                 "ok",
-                &endpoint(10, 2)
+                &endpoint(10, 2),
+                false
             ),
             Err(SentaEndpointError::CustomerNotFound { customer_id: 2 })
         ));
@@ -2270,7 +2298,8 @@ mod tests {
                 &SPKI,
                 Uuid::from_u128(2),
                 "ok",
-                &endpoint(10, CUSTOMER)
+                &endpoint(10, CUSTOMER),
+                false
             ),
             Err(SentaEndpointError::AttemptMismatch { .. })
         ));
@@ -2279,7 +2308,8 @@ mod tests {
                 &[8; 32],
                 Uuid::from_u128(1),
                 "ok",
-                &endpoint(10, CUSTOMER)
+                &endpoint(10, CUSTOMER),
+                false
             ),
             Err(SentaEndpointError::AttemptMismatch { .. })
         ));
@@ -2291,6 +2321,7 @@ mod tests {
                 Uuid::from_u128(1),
                 "ok",
                 &endpoint(10, CUSTOMER),
+                false,
             )
             .unwrap();
         assert_eq!(
@@ -2314,7 +2345,8 @@ mod tests {
                 &SPKI,
                 Uuid::from_u128(1),
                 "again",
-                &endpoint(11, CUSTOMER)
+                &endpoint(11, CUSTOMER),
+                false
             ),
             Err(SentaEndpointError::AttemptApproved { .. })
         ));
@@ -2325,7 +2357,8 @@ mod tests {
                 &SPKI,
                 Uuid::from_u128(3),
                 "ok",
-                &endpoint(10, CUSTOMER)
+                &endpoint(10, CUSTOMER),
+                false
             ),
             Err(SentaEndpointError::EndpointExists { .. })
         ));
@@ -2351,6 +2384,7 @@ mod tests {
                     Uuid::from_u128(attempt_id),
                     "ok",
                     &endpoint(endpoint_id, customer_id),
+                    false,
                 )
                 .unwrap();
         }
@@ -2406,6 +2440,7 @@ mod tests {
             Uuid::from_u128(1),
             "ok",
             &endpoint(10, CUSTOMER),
+            false,
         )
     }
 
@@ -2579,7 +2614,8 @@ mod tests {
                 &SPKI,
                 Uuid::from_u128(1),
                 "again",
-                &endpoint(11, CUSTOMER)
+                &endpoint(11, CUSTOMER),
+                false
             ),
             Err(SentaEndpointError::AttemptApproved { .. })
         ));
@@ -2632,6 +2668,7 @@ mod tests {
                     spki_hash: other_spki,
                     ..endpoint(20, CUSTOMER)
                 },
+                false,
             )
             .unwrap();
         store
@@ -2639,7 +2676,13 @@ mod tests {
             .unwrap();
         attempts.insert(&attempt(5, 2)).unwrap();
         store
-            .approve_senta_endpoint_enrollment(&SPKI, Uuid::from_u128(5), "ok", &endpoint(30, 2))
+            .approve_senta_endpoint_enrollment(
+                &SPKI,
+                Uuid::from_u128(5),
+                "ok",
+                &endpoint(30, 2),
+                false,
+            )
             .unwrap();
 
         let before = dump(&store);
@@ -2840,7 +2883,13 @@ mod tests {
         jws: &str,
         endpoint: &SentaEndpoint,
     ) -> Result<SentaEndpoint, SentaEndpointError> {
-        store.reapprove_senta_endpoint_enrollment(&SPKI, Uuid::from_u128(attempt_id), jws, endpoint)
+        store.reapprove_senta_endpoint_enrollment(
+            &SPKI,
+            Uuid::from_u128(attempt_id),
+            jws,
+            endpoint,
+            false,
+        )
     }
 
     fn attempt_result(store: &Store, attempt_id: u128) -> SentaEndpointEnrollmentResult {
@@ -2988,11 +3037,82 @@ mod tests {
                 &SPKI,
                 Uuid::from_u128(4),
                 "ok",
-                &endpoint(10, CUSTOMER)
-            ),
+                &endpoint(10, CUSTOMER), false),
             Err(SentaEndpointError::EndpointExists { endpoint_id }) if endpoint_id == Uuid::from_u128(10)
         ));
         assert_eq!(dump(&store), before);
+    }
+
+    /// Returns the VDI state stored for endpoint 10, or `None` if nothing is
+    /// stored of it.
+    fn stored_vdi(store: &Store) -> Option<crate::DaiVdiState> {
+        store
+            .dai()
+            .endpoint_row(CUSTOMER, Uuid::from_u128(10))
+            .unwrap()
+            .map(|row| row.vdi)
+    }
+
+    #[test]
+    fn approvals_store_the_vdi_state_with_dai_on_and_off() {
+        use crate::DaiVdiState::{No, Yes};
+
+        for dai_on in [false, true] {
+            for (first, second) in [(false, false), (false, true), (true, false), (true, true)] {
+                let state = |vdi| Some(if vdi { Yes } else { No });
+                let (_permit, _db, _backup, store) = setup_store();
+                if dai_on {
+                    let update = crate::DaiSettingsUpdate {
+                        device_account_identification: true,
+                        observation_kinds: Vec::new(),
+                        inactivity_multiplier: 1,
+                        no_lease_inactivity_secs: 1,
+                        evidence_aging_secs: 1,
+                        kerberos_preauth_realms: Vec::new(),
+                        coverage_alert_percent: None,
+                        history_retention_days: None,
+                        host_kinds: None,
+                    };
+                    store.set_dai_settings(CUSTOMER, 0, &update).unwrap();
+                }
+                setup_approval(&store);
+                let approve = |attempt_id, vdi| {
+                    store.approve_senta_endpoint_enrollment(
+                        &SPKI,
+                        Uuid::from_u128(attempt_id),
+                        "ok",
+                        &endpoint(10, CUSTOMER),
+                        vdi,
+                    )
+                };
+                let reapprove = |attempt_id, vdi| {
+                    store.reapprove_senta_endpoint_enrollment(
+                        &SPKI,
+                        Uuid::from_u128(attempt_id),
+                        "again",
+                        &reenrolled(),
+                        vdi,
+                    )
+                };
+                // Refused: there is no such attempt, and no endpoint yet.
+                approve(9, first).unwrap_err();
+                reapprove(1, first).unwrap_err();
+                assert_eq!(stored_vdi(&store), None);
+                approve(1, first).unwrap();
+                assert_eq!(stored_vdi(&store), state(first));
+
+                store
+                    .senta_endpoint_enrollment_attempt_map()
+                    .insert(&attempt(2, CUSTOMER))
+                    .unwrap();
+                // Refused: the endpoint exists, and the attempt is approved.
+                approve(2, !first).unwrap_err();
+                reapprove(1, !first).unwrap_err();
+                assert_eq!(stored_vdi(&store), state(first));
+                reapprove(2, second).unwrap();
+                assert_eq!(stored_vdi(&store), state(second));
+            }
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3018,6 +3138,7 @@ mod tests {
                     spki_hash: other_spki,
                     ..endpoint(20, CUSTOMER)
                 },
+                false,
             )
             .unwrap();
         // Customer 2 has endpoint 30 and a pending attempt 6 under `SPKI`.
@@ -3026,7 +3147,13 @@ mod tests {
             .unwrap();
         attempts.insert(&attempt(5, 2)).unwrap();
         store
-            .approve_senta_endpoint_enrollment(&SPKI, Uuid::from_u128(5), "ok", &endpoint(30, 2))
+            .approve_senta_endpoint_enrollment(
+                &SPKI,
+                Uuid::from_u128(5),
+                "ok",
+                &endpoint(30, 2),
+                false,
+            )
             .unwrap();
         attempts.insert(&attempt(6, 2)).unwrap();
 
@@ -3034,7 +3161,7 @@ mod tests {
         let id = Uuid::from_u128;
         // The given row's SPKI hash is not the attempt key's.
         assert!(matches!(
-            store.reapprove_senta_endpoint_enrollment(&other_spki, id(2), "new", &reenrolled()),
+            store.reapprove_senta_endpoint_enrollment(&other_spki, id(2), "new", &reenrolled(), false),
             Err(SentaEndpointError::AttemptMismatch { attempt_id }) if attempt_id == id(2)
         ));
         // No attempt row.
