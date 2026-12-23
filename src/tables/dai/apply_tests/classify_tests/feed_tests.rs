@@ -61,25 +61,6 @@ fn feed_pack(pack: &mut ClassificationPack) {
     .unwrap();
 }
 
-/// Turns device identification of [`CUSTOMER`] off and on again at `time`.
-pub(super) fn enable_at(f: &Fixture, time: i64) {
-    for on in [false, true] {
-        let stored = f.dai().settings(CUSTOMER).unwrap();
-        let update = DaiSettingsUpdate {
-            device_account_identification: on,
-            observation_kinds: stored.enabled_observation_kinds(),
-            inactivity_multiplier: stored.inactivity_multiplier,
-            no_lease_inactivity_secs: stored.no_lease_inactivity_secs,
-            evidence_aging_secs: stored.evidence_aging_secs,
-            kerberos_preauth_realms: stored.kerberos_preauth_realms,
-            coverage_alert_percent: None,
-        };
-        f.dai()
-            .set_settings(CUSTOMER, stored.revision, &update, &time)
-            .unwrap();
-    }
-}
-
 /// Returns a fixture with [`feed_pack`] applied whose customer's learning
 /// period ended long before [`NOON`].
 fn learned() -> Fixture {
@@ -197,12 +178,6 @@ impl Fixture {
             .into_iter()
             .map(|(_, row)| row.change)
             .collect()
-    }
-
-    pub(super) fn clear_feed(&self) {
-        let dai = self.dai();
-        dai.delete_prefix(&dai.change_feed, &customer_key(CUSTOMER))
-            .unwrap();
     }
 
     /// Returns what applying `body`, seen at `time`, writes to the feed.

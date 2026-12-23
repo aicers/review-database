@@ -460,7 +460,7 @@ impl Fixture {
     }
 
     /// Binds `addr` at `site` to `device` from `start` to `end`.
-    fn bind(&self, device: Uuid, site: &str, addr: &str, start: i64, end: Option<i64>) {
+    fn bind_on(&self, device: Uuid, site: &str, addr: &str, start: i64, end: Option<i64>) {
         let row = BindingRow {
             end,
             device,

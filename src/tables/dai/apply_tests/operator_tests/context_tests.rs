@@ -1197,7 +1197,7 @@ fn the_reads_return_the_context_and_the_memo_in_the_detail_only() {
         (detail.tags, detail.owner, detail.criticality, detail.memo),
         (tags, owner, criticality, memo)
     );
-    let entry = detail.changes.last().unwrap();
+    let entry = f.history(device).remove(0);
     assert_eq!(entry.fields[2].path, "criticality");
     assert_eq!(entry.fields[2].after, r#""low""#);
 }

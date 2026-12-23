@@ -832,21 +832,16 @@ fn merges_re_point_aliases_and_conflicts_and_accept_old_ids() {
     f.put(
         super::super::super::DAI_CONFLICTS,
         &conflict_key,
-        &ConflictRow {
-            devices: [first, fourth].into(),
-            first: m(0),
-            last: m(1),
-        },
+        &conflict_row(&[first, fourth], m(0), m(1)),
     );
-    let conflict = || -> ConflictRow {
+    let conflict = || -> Option<ConflictRow> {
         let dai = f.dai();
         dai.read(|txn| Dai::get_row(txn, &dai.conflicts, &conflict_key))
-            .unwrap()
             .unwrap()
     };
 
     assert_eq!(f.merge(second, &[first]).unwrap(), second);
-    assert_eq!(conflict().devices, [second, fourth].into());
+    assert_eq!(conflict().unwrap().devices, [second, fourth].into());
     // The old id of the absorbed device names the survivor.
     let later = NOW + MINUTE;
     assert_eq!(
@@ -861,9 +856,9 @@ fn merges_re_point_aliases_and_conflicts_and_accept_old_ids() {
             .unwrap(),
         third
     );
-    assert_eq!(conflict().devices, [third, fourth].into());
+    assert_eq!(conflict().unwrap().devices, [third, fourth].into());
     assert_eq!(f.merge(first, &[fourth]).unwrap(), third);
-    assert_eq!(conflict().devices, [third].into());
+    assert_eq!(conflict(), None);
     let merged = AliasReason::Merged;
     assert_eq!(
         f.aliases()

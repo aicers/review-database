@@ -28,14 +28,15 @@ use uuid::Uuid;
 use super::{
     Dai, ROWS_PER_TRANSACTION, Txn,
     classify::{Classifier, InputOwner, InputTable},
+    conflict::ConflictRow,
     cursor::DAY,
     customer_key,
     device::{
-        Activity, AliasRow, BindingRow, ChangeEntry, ChangeSource, ConflictRow, DeviceEdits,
-        DeviceRow, EvidenceRow, Identifier, IdentifierRow, IpStateLock, NameSource, OrderKey,
-        address_key, binding_key, decode_address_key, decode_binding_key,
-        decode_device_binding_key, decode_device_key, decode_evidence_key, decode_identifier_key,
-        device_binding_key, resolver_point_key,
+        Activity, AliasRow, BindingRow, ChangeEntry, ChangeSource, DeviceEdits, DeviceRow,
+        EvidenceRow, Identifier, IdentifierRow, IpStateLock, NameSource, OrderKey, address_key,
+        binding_key, decode_address_key, decode_binding_key, decode_device_binding_key,
+        decode_device_key, decode_evidence_key, decode_identifier_key, device_binding_key,
+        resolver_point_key,
     },
 };
 
@@ -128,6 +129,7 @@ impl Dai<'_> {
     /// Applies the retention rules of the device tables at the time `now`.
     pub(super) fn apply_device_retention(&self, now: i64) -> Result<()> {
         self.retain_shared_candidates(now)?;
+        self.retain_duplicate_candidates(now)?;
         self.apply_arp_retention(now)?;
         self.estimate_binding_ends(now)?;
         self.expire_activity(now)?;

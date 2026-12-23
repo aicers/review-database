@@ -84,7 +84,7 @@ impl Fixture {
             .unwrap()
     }
 
-    fn filtered(&self, filter: &DaiDeviceFilter) -> Vec<Uuid> {
+    fn filtered_by(&self, filter: &DaiDeviceFilter) -> Vec<Uuid> {
         let all = DaiPageRequest {
             from: None,
             direction: DaiPageDirection::Forward,
@@ -816,7 +816,7 @@ fn a_check_that_is_off_is_in_no_read() {
         let by_id = f.store.dai_devices_by_id(CUSTOMER, &[device], NOW).unwrap();
         let checks = &by_id[0].1.as_ref().unwrap().checks;
         assert_eq!(*checks, detail.checks);
-        let listed = f.filtered(&filter).len();
+        let listed = f.filtered_by(&filter).len();
         assert_eq!(listed, checks.len());
         let page = f.page_of(CRITICAL, None, DaiPageDirection::Forward, 10);
         assert_eq!((page.total, page.rows.len()), (listed, listed));
@@ -886,7 +886,7 @@ fn matches_are_paged_latest_first_and_then_by_device() {
     f.evaluate_checks(NOW);
     let site = f.first_site();
     f.add_critical([4, 1]);
-    f.bind(uuid(1), &site, ADDR, NOON, None);
+    f.bind_on(uuid(1), &site, ADDR, NOON, None);
     f.alter(uuid(1), |row| {
         row.names = vec![DeviceName {
             value: "printer".to_string(),
@@ -955,14 +955,14 @@ fn devices_are_filtered_by_the_checks_they_match() {
         ..DaiDeviceFilter::default()
     };
     for check in Check::ALL {
-        assert_eq!(f.filtered(&by(&[check])), f.matching(check));
+        assert_eq!(f.filtered_by(&by(&[check])), f.matching(check));
     }
     let either = by(&[Check::EolOs, CRITICAL]);
-    assert_eq!(f.filtered(&either), [critical[0], critical[1], old]);
-    assert_eq!(f.filtered(&by(&[])), Vec::<Uuid>::new());
-    assert_eq!(f.filtered(&DaiDeviceFilter::default()).len(), 4);
+    assert_eq!(f.filtered_by(&either), [critical[0], critical[1], old]);
+    assert_eq!(f.filtered_by(&by(&[])), Vec::<Uuid>::new());
+    assert_eq!(f.filtered_by(&DaiDeviceFilter::default()).len(), 4);
     assert_eq!(
-        f.filtered(&DaiDeviceFilter {
+        f.filtered_by(&DaiDeviceFilter {
             verdicts: Some(vec![crate::DaiVerdict::Confirmed]),
             ..either.clone()
         }),
@@ -979,7 +979,7 @@ fn devices_are_filtered_by_the_checks_they_match() {
         .collect();
     assert_eq!(checks, [Check::EolOs, CRITICAL]);
     configure(&f.store, |c| c.critical_without_owner.enabled = false).unwrap();
-    assert_eq!(f.filtered(&either), [critical[1], old]);
+    assert_eq!(f.filtered_by(&either), [critical[1], old]);
 }
 
 #[test]

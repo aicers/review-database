@@ -1,7 +1,9 @@
 //! The device reads of device identification: the device list, the IP
-//! device rows, the device detail and search.
+//! device rows, the device detail, the change history of a device and
+//! search.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
 };
@@ -20,10 +22,10 @@ use super::{
     customer_key,
     device::{
         Activity, AliasReason, AliasRow, BindingRow, ChangeEntry, ChangeKind, ChangeOp,
-        ChangeSource, DeviceRow, FixedIpRow, Identifier, IdentifierKind, IdentifierRow, NameSource,
-        Origin, SeenTimes, ServiceRow, Verdict, address_key, binding_key, decode_address_key,
-        decode_device_binding_key, decode_device_key, decode_service_key, decode_software_key,
-        device_key, device_prefix, identifier_key,
+        ChangeSource, DeviceName, DeviceRow, FixedIpRow, Identifier, IdentifierKind, IdentifierRow,
+        NameSource, Origin, SeenTimes, ServiceRow, Verdict, address_key, binding_key,
+        decode_address_key, decode_device_binding_key, decode_device_key, decode_service_key,
+        decode_software_key, device_key, device_prefix, identifier_key,
     },
     kind_from_number,
     observation::ActivityRow,
@@ -339,6 +341,10 @@ pub struct DaiDeviceFilter {
     /// `true` matches the devices whose type is empty or in conflict,
     /// `false` the others.
     pub type_unknown: Option<bool>,
+    /// `true` matches the devices named in at least one identifier conflict
+    /// in the state [`Open`](crate::DaiConflictState::Open), as the holder
+    /// of the identifier or as one that claimed it, `false` the others.
+    pub open_conflict: Option<bool>,
     /// Matches a device with at least one of the tags, ignoring case and
     /// surrounding whitespace.
     pub tags: Option<Vec<String>>,
@@ -445,6 +451,16 @@ pub struct DaiDeviceName {
     pub last_seen: i64,
 }
 
+impl From<&DeviceName> for DaiDeviceName {
+    fn from(name: &DeviceName) -> Self {
+        Self {
+            value: name.value.clone(),
+            source: name.source.into(),
+            last_seen: name.last_seen,
+        }
+    }
+}
+
 /// A binding in a device's IP history.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiDeviceBinding {
@@ -538,7 +554,10 @@ pub struct DaiFieldChange {
 /// An entry of a device's change history.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiDeviceChange {
-    /// The device version the change made.
+    /// The id of the device the entry was recorded under: an old id of the
+    /// current device for an entry of a device merged into it.
+    pub device: Uuid,
+    /// The version the change gave the device it was recorded under.
     pub version: u64,
     pub kind: DaiChangeKind,
     /// The other device of the change, as its current device id. A merge
@@ -548,6 +567,47 @@ pub struct DaiDeviceChange {
     pub fields: Vec<DaiFieldChange>,
     pub time: i64,
     pub source: DaiChangeSource,
+}
+
+impl DaiDeviceChange {
+    /// Returns the entry's position in the change history, to page from.
+    #[must_use]
+    pub fn key(&self) -> DaiDeviceChangeKey {
+        DaiDeviceChangeKey {
+            time: self.time,
+            device: self.device,
+            version: self.version,
+        }
+    }
+}
+
+/// The position of an entry in a device's change history, which it orders:
+/// the newest time first, then the id the entry was recorded under, then the
+/// highest version first.
+///
+/// It never changes, also when the device is merged into another.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DaiDeviceChangeKey {
+    pub time: i64,
+    /// The id of the device the entry was recorded under.
+    pub device: Uuid,
+    pub version: u64,
+}
+
+impl Ord for DaiDeviceChangeKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (Reverse(self.time), self.device, Reverse(self.version)).cmp(&(
+            Reverse(other.time),
+            other.device,
+            Reverse(other.version),
+        ))
+    }
+}
+
+impl PartialOrd for DaiDeviceChangeKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// An old device id that now names the device.
@@ -614,8 +674,6 @@ pub struct DaiDeviceDetail {
     /// What an operator set of the classification, as it is stored: with a
     /// set OS name, its family is set too.
     pub operator_classification: DaiOperatorClassification,
-    /// In version order.
-    pub changes: Vec<DaiDeviceChange>,
     /// The old ids aliased to it, ordered by time and then id.
     pub aliases: Vec<DaiDeviceAlias>,
 }
@@ -841,6 +899,10 @@ impl Dai<'_> {
             limit: request.limit,
         };
         let aliases = self.alias_ids_in(&snapshot, customer)?;
+        let conflicting = match filter.open_conflict {
+            Some(named) => Some((named, self.openly_conflicting_devices(&snapshot, customer)?)),
+            None => None,
+        };
         let sites = filter.sites.as_deref();
         let network = filter.network.as_ref();
         let context = ContextFilter::new(filter);
@@ -849,6 +911,11 @@ impl Dai<'_> {
         for (device, row) in self.devices_in(&snapshot, customer)? {
             if let Some((kind, hash)) = &filter.fingerprint
                 && !self.fingerprint_has_device(&snapshot, customer, *kind, hash, device)?
+            {
+                continue;
+            }
+            if let Some((named, devices)) = &conflicting
+                && devices.contains(&device) != *named
             {
                 continue;
             }
@@ -1161,22 +1228,14 @@ impl Dai<'_> {
         let (dhcp_fingerprints, observed_attributes) =
             self.device_observed(&snapshot, customer, &prefix, &row.identifiers)?;
         let check_settings = self.check_settings_in(&snapshot, customer)?;
-        let (changes, aliases) = self.device_history(&snapshot, customer, current, &prefix)?;
+        let aliases = self.device_aliases(&snapshot, customer, current)?;
 
         Ok(Some(DaiDeviceDetail {
             requested: device,
             device: current,
             alias_followed: current != device,
             identifiers,
-            names: row
-                .names
-                .iter()
-                .map(|name| DaiDeviceName {
-                    value: name.value.clone(),
-                    source: name.source.into(),
-                    last_seen: name.last_seen,
-                })
-                .collect(),
+            names: row.names.iter().map(DaiDeviceName::from).collect(),
             representative_name: row.representative_name().map(str::to_string),
             was_dhcp_server: row.was_dhcp_server,
             verdict: row.verdict.into(),
@@ -1200,7 +1259,6 @@ impl Dai<'_> {
             observed_attributes,
             classification: self.classification_in(&snapshot, customer, current)?,
             operator_classification: row.operator_classification,
-            changes,
             aliases,
         }))
     }
@@ -1292,45 +1350,82 @@ impl Dai<'_> {
         Ok((services, software))
     }
 
-    /// Returns the change history of `current`, whose rows have the key
-    /// prefix `prefix`, and the old ids aliased to it.
-    fn device_history(
+    /// Returns the page `request` selects of the change history of the
+    /// device `device` names, as
+    /// [`Store::dai_device_changes`](crate::Store::dai_device_changes)
+    /// describes.
+    pub(crate) fn device_changes(
+        &self,
+        customer: u32,
+        device: Uuid,
+        request: &DaiPageRequest<DaiDeviceChangeKey>,
+    ) -> Result<DaiPage<DaiDeviceChange>> {
+        let snapshot = self.db.snapshot();
+        let mut rows = Vec::new();
+        if let Some(current) = self.current_device_in(&snapshot, customer, device)? {
+            let old = self.device_aliases(&snapshot, customer, current)?;
+            for recorded in old.iter().map(|alias| alias.device).chain([current]) {
+                let prefix = device_prefix(customer, recorded);
+                for (key, value) in Self::scan(&self.changes, &snapshot, &prefix)? {
+                    let mut reader = KeyReader::new(&key);
+                    reader.u32()?;
+                    let device = reader.uuid()?;
+                    let version = reader.u64()?;
+                    reader.finish()?;
+                    let entry: ChangeEntry = super::super::deserialize(&value)?;
+                    let position = DaiDeviceChangeKey {
+                        time: entry.time,
+                        device,
+                        version,
+                    };
+                    rows.push((position, (position, entry)));
+                }
+            }
+        }
+        rows.sort_unstable_by_key(|(position, _)| *position);
+        let selected = page(rows, request);
+        let rows = selected
+            .rows
+            .into_iter()
+            .map(|(position, entry)| {
+                Ok(DaiDeviceChange {
+                    device: position.device,
+                    version: position.version,
+                    kind: entry.kind.into(),
+                    related_device: entry
+                        .related_device
+                        .map(|device| self.current_or_same(&snapshot, customer, device))
+                        .transpose()?,
+                    fields: entry
+                        .fields
+                        .into_iter()
+                        .map(|field| DaiFieldChange {
+                            path: field.path,
+                            op: field.op.into(),
+                            before: field.before,
+                            after: field.after,
+                        })
+                        .collect(),
+                    time: entry.time,
+                    source: entry.source.into(),
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(DaiPage {
+            rows,
+            has_more: selected.has_more,
+            total: selected.total,
+        })
+    }
+
+    /// Returns the old ids aliased to `current`, ordered by time and then
+    /// id.
+    fn device_aliases(
         &self,
         snapshot: &Snapshot<'_>,
         customer: u32,
         current: Uuid,
-        prefix: &[u8],
-    ) -> Result<(Vec<DaiDeviceChange>, Vec<DaiDeviceAlias>)> {
-        let mut changes = Vec::new();
-        for (key, value) in Self::scan(&self.changes, snapshot, prefix)? {
-            let mut reader = KeyReader::new(&key);
-            reader.u32()?;
-            reader.uuid()?;
-            let version = reader.u64()?;
-            reader.finish()?;
-            let entry: ChangeEntry = super::super::deserialize(&value)?;
-            let related_device = entry
-                .related_device
-                .map(|device| self.current_or_same(snapshot, customer, device))
-                .transpose()?;
-            changes.push(DaiDeviceChange {
-                version,
-                kind: entry.kind.into(),
-                related_device,
-                fields: entry
-                    .fields
-                    .into_iter()
-                    .map(|field| DaiFieldChange {
-                        path: field.path,
-                        op: field.op.into(),
-                        before: field.before,
-                        after: field.after,
-                    })
-                    .collect(),
-                time: entry.time,
-                source: entry.source.into(),
-            });
-        }
+    ) -> Result<Vec<DaiDeviceAlias>> {
         let mut aliases = Vec::new();
         for (key, value) in Self::scan(&self.aliases, snapshot, &customer_key(customer))? {
             let alias: AliasRow = super::super::deserialize(&value)?;
@@ -1344,7 +1439,7 @@ impl Dai<'_> {
             }
         }
         aliases.sort_unstable_by_key(|alias| (alias.time, alias.device));
-        Ok((changes, aliases))
+        Ok(aliases)
     }
 
     /// Searches the customer's devices and IP device rows for `text`, as

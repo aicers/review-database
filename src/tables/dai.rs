@@ -75,7 +75,8 @@
 //! - `dai fixed ips`: the device an operator fixed at a (customer, site,
 //!   IP);
 //! - `dai conflicts`: the devices that claimed a strong identifier another
-//!   device holds;
+//!   device holds, with the state operators gave the conflict (see
+//!   `conflict`);
 //! - `dai services`, `dai software strings` and `dai device changes`: the
 //!   services, software strings and change history of each device;
 //! - `dai dhcp fingerprints`: observed bodies keyed by customer, MAC and hash;
@@ -118,6 +119,10 @@
 //! - `dai check state`: what the last finished evaluation of each check
 //!   found, and the baselines of it that have not finished, keyed by
 //!   (customer, check).
+//!
+//! One more, `dai duplicate candidates`, holds the pairs of devices that may
+//! be the same one, keyed by (customer, smaller device id, larger device id);
+//! see `duplicate_candidate`.
 //!
 //! One more, `dai classification recompute`, holds a single row: how far
 //! bringing the devices of every customer to the applied classification pack
@@ -200,12 +205,14 @@ mod binding;
 mod change_feed;
 mod check;
 mod classify;
+mod conflict;
 mod context;
 mod coverage;
 mod cursor;
 mod device;
 mod device_read;
 mod device_retention;
+mod duplicate_candidate;
 mod hash;
 mod netbios;
 mod observation;
@@ -259,6 +266,7 @@ pub use self::check::{
     DaiCustomerChecks, DaiEndpointMissingSettings, DaiEolOsSettings, DaiGradeFloor,
     DaiMobileInServerRangeSettings, DaiNotJudgedReason, DaiServerRange,
 };
+pub use self::conflict::{DaiConflict, DaiConflictKey, DaiConflictState};
 pub use self::context::{
     DAI_CONTEXT_EDIT_MAX_DEVICES, DAI_DEVICE_MAX_TAGS, DAI_OWNER_MAX_CHARS, DAI_TAG_MAX_CHARS,
     DaiBulkContextEdit, DaiCriticality, DaiDeviceContextEdit, DaiDeviceTag, DaiMergeValue,
@@ -272,11 +280,16 @@ pub(crate) use self::cursor::{is_marked_restored, mark_restored};
 pub use self::device_read::{
     DAI_DEVICES_BY_ID_MAX_IDS, DAI_SEARCH_MAX_MATCHES, DaiActivity, DaiAliasReason, DaiBindingSpan,
     DaiChangeKind, DaiChangeOp, DaiChangeSource, DaiCurrentIp, DaiDeviceAlias, DaiDeviceBinding,
-    DaiDeviceChange, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceIdentifier, DaiDeviceListRow,
-    DaiDeviceName, DaiDevicesByIdError, DaiFieldChange, DaiIpDeviceFilter, DaiIpDeviceRow,
-    DaiNameSource, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiSearchMatch,
-    DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware,
+    DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceDetail, DaiDeviceFilter, DaiDeviceIdentifier,
+    DaiDeviceListRow, DaiDeviceName, DaiDevicesByIdError, DaiFieldChange, DaiIpDeviceFilter,
+    DaiIpDeviceRow, DaiNameSource, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest,
+    DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware,
     DaiSoftwareProduct, DaiSoftwareProductVersion, DaiTimeRange,
+};
+pub use self::duplicate_candidate::{
+    DaiDuplicateCandidate, DaiDuplicateCandidateError, DaiDuplicateCandidatePageKey,
+    DaiDuplicateCandidateState, DaiDuplicateDevice, DaiDuplicateEvidence, DaiSharedFingerprint,
+    DaiSharedName,
 };
 pub use self::hash::{DaiNetworks, dai_network_digest};
 pub use self::netbios::{DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms};
@@ -1147,6 +1160,7 @@ pub(crate) struct Dai<'d> {
     sites: Map<'d>,
     ip_os_families: Map<'d>,
     shared_ip_candidates: Map<'d>,
+    duplicate_candidates: Map<'d>,
     shared_ips: Map<'d>,
     shared_ip_history: Map<'d>,
     relay_sites: Map<'d>,
@@ -1234,6 +1248,7 @@ impl<'d> Dai<'d> {
             sites: Map::open(db, super::DAI_SITES)?,
             ip_os_families: Map::open(db, super::DAI_IP_OS_FAMILIES)?,
             shared_ip_candidates: Map::open(db, super::DAI_SHARED_IP_CANDIDATES)?,
+            duplicate_candidates: Map::open(db, super::DAI_DUPLICATE_CANDIDATES)?,
             shared_ips: Map::open(db, super::DAI_SHARED_IPS)?,
             shared_ip_history: Map::open(db, super::DAI_SHARED_IP_HISTORY)?,
             relay_sites: Map::open(db, super::DAI_RELAY_SITES)?,
@@ -1455,8 +1470,9 @@ impl<'d> Dai<'d> {
     /// save that checks the site condition, calls this before it reads any
     /// site, sensor site, relay entry or policy its checks use, so two of
     /// them for one customer conflict whichever commits first.
-    /// Device merges also take this guard before scanning shared declarations,
-    /// so a concurrent replacement cannot add an absorbed owner's address
+    /// Device merges also take this guard before scanning shared declarations
+    /// and duplicate candidates, so a concurrent replacement cannot add an
+    /// absorbed owner's address, nor a run a pair of an absorbed device,
     /// without forcing the merge to retry. A coverage evaluation takes it so
     /// that a write that removes alert states never leaves one behind.
     pub(crate) fn lock_customer(&self, txn: &Txn<'_>, customer_id: u32) -> Result<()> {
@@ -2314,15 +2330,17 @@ impl<'d> Dai<'d> {
     }
 
     /// Deletes, in one transaction, the customer's settings, check settings,
-    /// sites, relay site table, site policy guard and recompute progress, and
-    /// the coverage and change feed rows an evaluation wrote since the earlier
-    /// transactions of the deletion removed them.
+    /// sites, relay site table, shared IPs with their candidates, duplicate
+    /// candidates, site policy guard and recompute progress, and the coverage
+    /// and change feed rows an evaluation wrote since the earlier transactions
+    /// of the deletion removed them.
     ///
-    /// A coverage evaluation increments the guard this reads for update, so
-    /// one that commits during this transaction makes it conflict, and one
-    /// that would commit after it finds the guard changed and then no
-    /// settings. An evaluation of the checks reports a match only of a device
-    /// whose row it reads for update, and those rows are gone by now.
+    /// A coverage evaluation, like a run that finds duplicate candidates,
+    /// increments the guard this reads for update, so one that commits during
+    /// this transaction makes it conflict, and one that would commit after it
+    /// finds the guard changed and then no settings. An evaluation of the
+    /// checks reports a match only of a device whose row it reads for update,
+    /// and those rows are gone by now.
     fn delete_customer_rows(&self, customer_id: u32) -> Result<()> {
         self.write(|txn| {
             let key = customer_key(customer_id);
@@ -2333,6 +2351,7 @@ impl<'d> Dai<'d> {
                 &self.relay_sites,
                 &self.ip_os_families,
                 &self.shared_ip_candidates,
+                &self.duplicate_candidates,
                 &self.shared_ips,
                 &self.shared_ip_history,
                 &self.coverage_daily,

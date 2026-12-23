@@ -126,7 +126,7 @@ fn a_field_in_conflict_counts_as_absent() {
             source: DaiSoftwareSource::Ssh,
             text: banner,
         };
-        f.bind(device, &f.first_site(), ADDR, NOON - DAY, None);
+        f.bind_on(device, &f.first_site(), ADDR, NOON - DAY, None);
         observe(&f.store, &body, NOON, NOON);
     }
     assert_eq!(f.stored(device).unwrap().os_name.conflict.len(), 2);
@@ -599,7 +599,7 @@ fn an_endpoint_counts_while_the_device_held_its_address() {
         f.clear_bindings();
         f.clear_reports();
         f.report("192.0.2.200", NOW);
-        f.bind(device, &site, ADDR, start, end);
+        f.bind_on(device, &site, ADDR, start, end);
         f.report(ADDR, reported);
         f.verdict(check, NOW)
     };
@@ -649,7 +649,7 @@ fn an_address_active_at_two_sites_is_ambiguous() {
     let (f, device) = with_workstation();
     let check = Check::EndpointMissing;
     let (site, other) = (f.first_site(), f.other_site());
-    f.bind(device, &site, ADDR, FROM, None);
+    f.bind_on(device, &site, ADDR, FROM, None);
     f.report(ADDR, NOW);
     // Active nowhere, at one site, and at two.
     assert_eq!(f.verdict(check, NOW), "none");
@@ -661,7 +661,7 @@ fn an_address_active_at_two_sites_is_ambiguous() {
     assert_eq!(f.verdict(check, NOW), "site_ambiguous");
     // Another address of the device that is not ambiguous decides, once an
     // endpoint reported it.
-    f.bind(device, &site, "10.0.0.2", FROM, None);
+    f.bind_on(device, &site, "10.0.0.2", FROM, None);
     assert_eq!(f.verdict(check, NOW), "site_ambiguous");
     f.report("10.0.0.2", NOW);
     assert_eq!(f.verdict(check, NOW), "none");
@@ -738,7 +738,7 @@ fn a_mobile_device_matches_in_a_range_of_its_site() {
         network: network.parse().unwrap(),
     };
     let stored = || f.stored_matches(check).remove(&device).map(|r| r.reason);
-    f.bind(device, &site, "10.0.0.5", NOW - DAY, None);
+    f.bind_on(device, &site, "10.0.0.5", NOW - DAY, None);
     // No range, the same network at another site, and at the device's.
     ranges(&[]);
     assert_eq!(f.verdict(check, NOW), "none");
@@ -752,12 +752,12 @@ fn a_mobile_device_matches_in_a_range_of_its_site() {
     assert_eq!(f.verdict(check, NOW), "none");
     ranges(&[range(&site, "10.0.0.0/24")]);
     f.clear_bindings();
-    f.bind(device, &site, "10.0.0.5", NOW - DAY, Some(NOW));
+    f.bind_on(device, &site, "10.0.0.5", NOW - DAY, Some(NOW));
     assert_eq!(f.verdict(check, NOW), "none");
     assert_eq!(f.first_verdict(check, NOW - 1), "match");
     // Another type, or one below the floor.
     f.clear_bindings();
-    f.bind(device, &site, "10.0.0.5", NOW - DAY, None);
+    f.bind_on(device, &site, "10.0.0.5", NOW - DAY, None);
     for (values, expected) in [
         (mobile(LOW), "none"),
         (mobile(HIGH), "match"),
@@ -771,7 +771,7 @@ fn a_mobile_device_matches_in_a_range_of_its_site() {
     // IPv6.
     f.classify_as(device, mobile(MEDIUM));
     f.clear_bindings();
-    f.bind(device, &site, "2001:db8::5", NOW - DAY, None);
+    f.bind_on(device, &site, "2001:db8::5", NOW - DAY, None);
     assert_eq!(f.verdict(check, NOW), "none");
     ranges(&[range(&site, "10.0.0.0/24"), range(&site, "2001:db8::/64")]);
     assert_eq!(f.verdict(check, NOW), "match");
@@ -810,11 +810,11 @@ fn the_address_and_range_change_only_when_they_no_longer_match() {
         }
     };
     let pair = |ip: &str, network: &str| (ip.to_string(), network.to_string());
-    f.bind(device, &site, "10.0.5.9", NOW - DAY, Some(NOW + 100));
+    f.bind_on(device, &site, "10.0.5.9", NOW - DAY, Some(NOW + 100));
     assert_eq!(f.verdict(check, NOW), "match");
     assert_eq!(stored(), pair("10.0.5.9", "10.0.0.0/16"));
     // An address that sorts before the stored one does not replace it.
-    f.bind(device, &site, "10.0.5.1", NOW - DAY, None);
+    f.bind_on(device, &site, "10.0.5.1", NOW - DAY, None);
     assert_eq!(f.verdict(check, NOW + 1), "match");
     assert_eq!(stored(), pair("10.0.5.9", "10.0.0.0/16"));
     f.clear_feed();
@@ -838,7 +838,7 @@ fn a_range_of_a_removed_site_matches_nothing() {
     let site = f.other_site();
     let device = f.add(1, |_| {});
     f.classify_as(device, mobile(MEDIUM));
-    f.bind(device, &site, "10.0.0.5", NOW - DAY, None);
+    f.bind_on(device, &site, "10.0.0.5", NOW - DAY, None);
     configure(&f.store, |checks| {
         checks.mobile_in_server_range.enabled = true;
         checks.mobile_in_server_range.ranges = vec![range(&site, "10.0.0.0/24")];
