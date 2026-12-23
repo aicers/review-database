@@ -7,6 +7,12 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.99.1](https://github.com/aicers/review-database/compare/0.99.0...0.99.1) - 2026-12-23
 
+### Upgrading
+
+- Rows that 0.99.0 wrote to `dai endpoints` are read as they are; no migration
+  is needed. With this release, the two endpoint report functions may be
+  called, including again for stored reports after a restart.
+
 ### Fixed
 
 - keep DAI devices and conflicts unchanged when an endpoint report is processed again ([#1391](https://github.com/aicers/review-database/pull/1391))
