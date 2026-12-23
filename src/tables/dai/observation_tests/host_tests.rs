@@ -535,6 +535,45 @@ fn each_reason_refuses_its_observation_alone() {
 }
 
 #[test]
+fn a_refusal_is_logged_without_a_value_of_the_body() {
+    let f = host_setup();
+    let marker = "secret";
+    let long = marker.repeat(TOO_LONG);
+    let batch = host_batch(
+        Kind::DcLog,
+        NOON,
+        1,
+        vec![
+            seen(E1, dc_kerberos(&long), NOON, NOON),
+            seen(E1, sudo(marker, marker), NOON, NOON),
+            seen(E2, dc_kerberos(marker), NOON - 1, NOON),
+            seen(UNKNOWN, dc_kerberos(marker), NOON, NOON),
+            seen(UNKNOWN, dc_kerberos("secret2"), NOON, NOON),
+        ],
+    );
+    let (refused, warnings) = crate::test::capture_warnings(|| f.store_host(&batch, at(1)));
+    assert_eq!(refused, 5);
+    // One line per endpoint and reason, not per observation.
+    assert_eq!(warnings.len(), 4, "{warnings:?}");
+    for warning in &warnings {
+        assert!(
+            warning.contains(&format!("customer {CUSTOMER}, kind 13, slot {NOON}")),
+            "{warning}"
+        );
+        for value in [marker, "10.0.0.1"] {
+            assert!(!warning.contains(value), "{warning}");
+        }
+    }
+    for (endpoint, lines) in [(E1, 2), (E2, 1), (UNKNOWN, 1)] {
+        let named = format!("endpoint {endpoint}");
+        assert_eq!(
+            warnings.iter().filter(|w| w.contains(&named)).count(),
+            lines
+        );
+    }
+}
+
+#[test]
 fn a_mixed_part_counts_only_what_is_refused() {
     let f = host_setup();
     let mut observations = refused_contents();
@@ -633,6 +672,36 @@ fn a_host_store_racing_a_settings_save_is_decided_again() {
     }));
     assert_eq!(f.store_host(&one(Kind::DcLog, NOON, 1, E1, "a"), at(1)), 1);
     assert_eq!(f.host_rows(), Vec::new());
+}
+
+#[test]
+fn a_sensor_batch_of_a_kind_that_is_not_a_sensors_writes_nothing() {
+    let f = host_setup();
+    f.cursors(&[A], at(0));
+    let before = f.dump();
+    // The host kinds are on for the customer, but not for its sensors.
+    for kind in [
+        Kind::DcLog,
+        Kind::WindowsLogon,
+        Kind::LinuxLogon,
+        Kind::HostState,
+        Kind::EndpointReport,
+    ] {
+        let of_kind = f.batch(A, kind, NOON, Vec::new());
+        let mut with_late_slot = f.batch(A, Kind::DnsName, NOON, Vec::new());
+        with_late_slot.late_slots = vec![late(kind, at(-5), 0)];
+        for batch in [of_kind, with_late_slot] {
+            assert_eq!(
+                f.store(&batch, at(6)),
+                DaiStoreOutcome::Resync {
+                    restore_generation: f.generation()
+                },
+                "{batch:?}"
+            );
+        }
+        assert_eq!(f.row(A, kind), None);
+    }
+    assert_eq!(f.dump(), before);
 }
 
 // ---- Applying ----

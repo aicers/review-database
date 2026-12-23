@@ -234,10 +234,11 @@
 //!   longer.
 //!
 //! Settings stored before the period, or the host kinds, were among them are
-//! not converted, and reading them is an error. While a customer has such a row, whatever reads
-//! its settings fails, and so does [`Store::apply_dai_retention`], for every
-//! customer. Deleting those rows of the `dai customer settings` table once,
-//! when updating, and saving the settings again resolves this.
+//! not converted, and reading them is an error. While a customer has such a
+//! row, whatever reads its settings fails, and so does
+//! [`Store::apply_dai_retention`], for every customer. Deleting those rows of
+//! the `dai customer settings` table once, when updating, and saving the
+//! settings again resolves this.
 //!
 //! # The change feed
 //!
