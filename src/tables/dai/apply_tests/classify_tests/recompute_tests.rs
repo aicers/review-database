@@ -62,6 +62,7 @@ fn switch_of(store: &Store, customer: u32, on: bool) {
         no_lease_inactivity_secs: stored.no_lease_inactivity_secs,
         evidence_aging_secs: stored.evidence_aging_secs,
         kerberos_preauth_realms: stored.kerberos_preauth_realms,
+        coverage_alert_percent: None,
     };
     store
         .set_dai_settings(customer, stored.revision, &update)

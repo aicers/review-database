@@ -72,6 +72,7 @@ fn enable_at(f: &Fixture, time: i64) {
             no_lease_inactivity_secs: stored.no_lease_inactivity_secs,
             evidence_aging_secs: stored.evidence_aging_secs,
             kerberos_preauth_realms: stored.kerberos_preauth_realms,
+            coverage_alert_percent: None,
         };
         f.dai()
             .set_settings(CUSTOMER, stored.revision, &update, &time)

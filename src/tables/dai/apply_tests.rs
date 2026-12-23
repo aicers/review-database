@@ -310,6 +310,7 @@ impl Fixture {
             no_lease_inactivity_secs: 3600,
             evidence_aging_secs: 180 * 86_400,
             kerberos_preauth_realms: vec![REALM.to_string()],
+            coverage_alert_percent: None,
         };
         let stored = self.dai().settings(CUSTOMER).unwrap();
         if stored.revision > 0 {
@@ -786,6 +787,7 @@ fn a_configuration_write_racing_an_apply_is_read_by_the_retry() {
             no_lease_inactivity_secs: stored.no_lease_inactivity_secs,
             evidence_aging_secs: stored.evidence_aging_secs,
             kerberos_preauth_realms: stored.kerberos_preauth_realms,
+            coverage_alert_percent: None,
         };
         dai.set_settings(CUSTOMER, stored.revision, &update, &NOON)
             .unwrap();
@@ -2574,6 +2576,7 @@ fn customer_deletion_deletes_an_address_over_several_transactions() {
 mod account_tests;
 mod arp_tests;
 mod classify_tests;
+mod coverage_tests;
 mod dhcpv6_tests;
 mod kind_tests;
 mod operator_tests;

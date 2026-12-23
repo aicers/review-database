@@ -1,5 +1,6 @@
 //! The change feed of device identification (DAI): one list per customer of
-//! the changes observations make, numbered in the order they are written.
+//! the changes observations make and of the coverage alerts of its sites,
+//! numbered in the order they are written.
 //!
 //! Two column families hold it:
 //!
@@ -27,19 +28,21 @@
 //! Rows are stored with `bincode`, which writes the position of a variant
 //! and no field names. Adding, removing, reordering or changing a variant or
 //! a field of [`FeedChange`] or of an enum it holds can make stored rows
-//! unreadable, so all twelve kinds are defined although only eight are
-//! written yet: the four of [`push_created`] and [`push_classification`], a
-//! new service, a new version of SSH server software, and the first use of a
-//! device by an account, privileged or not. No device name, account name or
-//! identifier value is stored.
+//! unreadable, so all twelve kinds are defined although only ten are written
+//! yet: the four of [`push_created`] and [`push_classification`], a new
+//! service, a new version of SSH server software, the first use of a device
+//! by an account, privileged or not, and the two of a coverage evaluation
+//! (see `coverage`). No device name, account name or identifier value is
+//! stored.
 //!
 //! # Learning periods
 //!
-//! Three periods of 7 days hold back a change, never the rows it is about,
-//! so what is first seen in one is not reported afterwards: that of the
-//! customer, from its last-enabled time, for every kind; that of the device,
-//! from its creation, for services and software; and that of the account,
-//! from its first seen time, for the devices it uses.
+//! Three periods of 7 days hold back a change an observation makes, never the
+//! rows it is about, so what is first seen in one is not reported afterwards:
+//! that of the customer, from its last-enabled time, for every kind; that of
+//! the device, from its creation, for services and software; and that of the
+//! account, from its first seen time, for the devices it uses. A coverage
+//! evaluation heeds only the customer's; see `coverage`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -135,7 +138,8 @@ pub struct DaiFeedEntry {
     /// UNIX epoch.
     pub recorded_at: i64,
     /// The time of the observation that made the change, in nanoseconds
-    /// since the UNIX epoch; a late observation has an old one.
+    /// since the UNIX epoch; a late observation has an old one. A change of
+    /// a coverage evaluation has its recorded time.
     pub observed_at: i64,
     pub change: DaiFeedChange,
 }
@@ -227,7 +231,8 @@ pub enum DaiFeedChange {
         check: DaiDeviceCheck,
         device: DaiFeedDevice,
     },
-    /// The coverage of a site fell below its threshold.
+    /// The coverage of a site was below the threshold in three evaluations
+    /// in a row.
     CoverageLow {
         /// The site token.
         site: String,
@@ -236,7 +241,8 @@ pub enum DaiFeedChange {
         /// The threshold, a whole percent from 0 to 100.
         threshold: u8,
     },
-    /// The coverage of a site is no longer below its threshold.
+    /// The coverage of a site reported low is at least 5 points above the
+    /// threshold again, or 100 percent.
     CoverageRecovered {
         /// The site token.
         site: String,
@@ -287,7 +293,7 @@ pub(super) struct FeedRow {
     /// The "now" of the operation that wrote the change.
     pub(super) recorded_at: i64,
     /// The time the device's change entry gets: the observation's order-key
-    /// time.
+    /// time. That of a coverage evaluation is its "now".
     pub(super) observed_at: i64,
     pub(super) change: FeedChange,
 }
@@ -393,9 +399,10 @@ fn decode_feed_key(key: &[u8]) -> Result<u64> {
     Ok(number)
 }
 
-/// Returns whether an observation at `observed_at` falls before the end of
-/// the learning period of a customer with `settings`: 7 days from its
-/// last-enabled time. That of a customer never enabled has not ended.
+/// Returns whether an observation, or a coverage evaluation, at
+/// `observed_at` falls before the end of the learning period of a customer
+/// with `settings`: 7 days from its last-enabled time. That of a customer
+/// never enabled has not ended.
 pub(super) fn is_learning(settings: &DaiSettings, observed_at: i64) -> bool {
     settings
         .last_enabled_time
