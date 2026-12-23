@@ -617,6 +617,8 @@ fn a_linux_name_with_a_separator_or_a_domain_is_of_a_domain() {
             (None, "corp\\alice", Some("CORP\\ALICE")),
             (Some("corp"), "alice", Some("CORP\\ALICE")),
             (Some(HOST), "alice", Some("PC01\\ALICE")),
+            // Only for Windows does this stand for no domain.
+            (Some("-"), "alice", Some("-\\ALICE")),
             (Some("corp"), "alice@x", Some("ALICE@X")),
             (None, "@", None),
             (None, "\\", None),

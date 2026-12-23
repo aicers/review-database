@@ -190,10 +190,11 @@
 //!    be missing from it and must not be taken for a domain account.
 //!
 //! Where no rule gives the name, a domain account has the canonical name of an
-//! O5 with this user and domain, for which a domain of `-` counts as empty. A
-//! name without one, such as an empty one, `@` or `corp\`, names no account. For
-//! every domain account the `NetBIOS` realm mapping comes last, as with O5. Host
-//! observations teach no such mapping.
+//! O5 with this user and domain. For Windows a domain of `-` counts as empty
+//! there; for Linux it is a domain like any other, so `alice` with it names
+//! `-\ALICE`. A name without a canonical name, such as an empty one, `@` or
+//! `corp\`, names no account. For every domain account the `NetBIOS` realm
+//! mapping comes last, as with O5. Host observations teach no such mapping.
 //!
 //! ## Creating accounts
 //!
