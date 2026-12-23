@@ -25,8 +25,9 @@
 //!
 //! A baseline in the learning period has a state that would not make the
 //! next evaluation one. It therefore clears the baseline number of that
-//! state in the first transaction that adds a match, or a stop halfway would
-//! have the next evaluation report what the baseline was to keep silent.
+//! state in its first transaction, whether that adds matches or only ends
+//! some, or a stop halfway would have the next evaluation report what the
+//! baseline was to keep silent.
 //!
 //! # Concurrency
 //!
@@ -418,8 +419,8 @@ pub(super) struct MatchRow {
 /// The stored value of a `dai check state` row.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct StateRow {
-    /// The baseline number the evaluation used; `None` once a baseline in a
-    /// learning period added matches after it.
+    /// The baseline number the evaluation used; `None` once a later baseline
+    /// began to write matches.
     pub(super) baseline: Option<u64>,
     pub(super) evaluation: DaiCheckEvaluation,
 }
@@ -868,9 +869,7 @@ impl Dai<'_> {
             }
             if !baseline {
                 self.append_changes(txn, customer, run.now, run.now, added)?;
-            } else if !added.is_empty()
-                && let Some(state) = state.filter(|state| state.baseline.is_some())
-            {
+            } else if let Some(state) = state.filter(|state| state.baseline.is_some()) {
                 let state = StateRow {
                     baseline: None,
                     ..state

@@ -250,6 +250,27 @@ fn a_learning_baseline_that_stopped_halfway_is_one_after_the_period() {
     assert_eq!(f.reported(), []);
 }
 
+#[test]
+fn a_learning_baseline_that_stopped_after_ending_matches_is_one_again() {
+    let f = evaluated();
+    let ended = f.add_critical(1..=100);
+    f.evaluate_checks(NOW);
+    f.clear_feed();
+    enable(&f.store, NOW);
+    for device in ended {
+        f.alter(device, |row| row.owner = Some("Kim".to_string()));
+    }
+    let new = f.add_critical(101..=150);
+    let end = NOW + LEARNING;
+    // The first transaction only deletes matches.
+    fail_at(CheckPoint::Written);
+    f.store.evaluate_dai_checks(CUSTOMER, end - 1).unwrap_err();
+    assert_eq!(f.rows(MATCHES), []);
+    f.evaluate_checks(end);
+    assert_eq!(f.matching(CRITICAL), new);
+    assert_eq!(f.reported(), []);
+}
+
 // ---- Races ----
 
 #[test]
