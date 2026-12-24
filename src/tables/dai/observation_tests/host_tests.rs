@@ -268,11 +268,14 @@ impl Fixture {
             .unwrap()
     }
 
-    fn resume_host(&self, name: &str) -> bool {
+    /// Marks the waiting observation of `name` as applied.
+    fn mark_host(&self, name: &str) {
         let id = self.host_id(name);
+        let mut rows = self.host_rows().into_iter();
+        let row = rows.find(|(held, _, _)| *held == id).unwrap().2;
         let dai = self.dai();
-        dai.write(|txn| dai.resume_host_observation(txn, &id))
-            .unwrap()
+        dai.write(|txn| dai.mark_host_observation(txn, &id, State::Waiting, row.clone()))
+            .unwrap();
     }
 
     fn apply_host(&self, max_count: usize) -> bool {
@@ -884,7 +887,7 @@ fn parts_stored_while_others_are_applied_are_all_applied_once() {
 // ---- Waiting ----
 
 #[test]
-fn a_waiting_observation_is_out_of_the_backlog_until_it_is_unapplied_again() {
+fn a_waiting_observation_is_out_of_the_backlog_until_it_is_applied() {
     let f = host_setup();
     for (slot, name) in [(NOON, "a"), (at(5), "b")] {
         f.store_host(&one(Kind::DcLog, slot, 1, E1, name), at(6));
@@ -912,13 +915,10 @@ fn a_waiting_observation_is_out_of_the_backlog_until_it_is_unapplied_again() {
     assert!(!f.wait_host("a", at(9)));
     assert_eq!(since(&f)[&NOON], Some(at(7)));
 
-    assert!(f.resume_host("a"));
-    assert!(!f.resume_host("a"), "it no longer waits");
+    f.mark_host("a");
     assert_eq!(since(&f)[&NOON], None);
-    assert_eq!(f.backlog(), [(CUSTOMER, NOON)]);
-    assert!(!f.apply_host(10));
+    assert_eq!(f.backlog(), []);
     assert_eq!(f.names_in(State::Applied), ["a"]);
-    assert!(!f.resume_host("a"), "an applied one does not wait");
     assert_eq!(f.names_in(State::Waiting), ["b"]);
     assert_eq!(f.host_rows().len(), 2);
 }
@@ -960,20 +960,19 @@ fn the_waiting_observations_of_an_endpoint_are_looked_up_alone() {
 }
 
 #[test]
-fn an_observation_that_is_not_stored_neither_waits_nor_resumes() {
+fn an_observation_that_is_not_stored_neither_waits_nor_is_marked() {
     let f = host_setup();
     f.store_host(&one(Kind::DcLog, NOON, 1, E1, "a"), at(1));
     let mut id = f.host_id("a");
     id.send_id = 2;
+    let row = f.host_rows().remove(0).2;
     let dai = f.dai();
     assert!(
         !dai.write(|txn| dai.wait_host_observation(txn, &id, at(2)))
             .unwrap()
     );
-    assert!(
-        !dai.write(|txn| dai.resume_host_observation(txn, &id))
-            .unwrap()
-    );
+    dai.write(|txn| dai.mark_host_observation(txn, &id, State::Waiting, row.clone()))
+        .unwrap();
     assert_eq!(f.host_rows().len(), 1);
 }
 
@@ -1365,9 +1364,8 @@ fn the_collection_status_counts_the_endpoints_of_the_last_24_hours() {
     assert!(!f.apply_host(100));
     assert_eq!(f.endpoint_counts(now), [1, 2, 0, 0]);
     for name in ["b", "d"] {
-        assert!(f.resume_host(name));
+        f.mark_host(name);
     }
-    assert!(!f.apply_host(100));
     assert_eq!(f.endpoint_counts(now), [1, 2, 0, 0]);
     assert_eq!(f.endpoint_counts(now + 1), [0, 2, 1, 0]);
     assert_eq!(f.endpoint_counts(now + DAY), [0, 2, 1, 0]);
@@ -1432,24 +1430,14 @@ fn an_observation_is_deleted_7_days_after_its_receipt_in_any_state() {
     let f = host_setup();
     let received = NOON + 40 * DAY;
     // The slot is much older than the receipt.
-    for (name, late) in [
-        ("u", 0),
-        ("w", 0),
-        ("a", 0),
-        ("u1", 1),
-        ("w1", 1),
-        ("a1", 1),
-    ] {
+    for (name, late) in [("w", 0), ("a", 0), ("w1", 1), ("a1", 1)] {
         f.store_host(&one(Kind::DcLog, NOON, 1, E1, name), received + late);
     }
     f.wait_host("w", received);
     f.wait_host("w1", received);
-    for name in ["u", "u1"] {
-        f.wait_host(name, received);
-    }
     f.apply_host(10);
-    for name in ["u", "u1"] {
-        f.resume_host(name);
+    for (name, late) in [("u", 0), ("u1", 1)] {
+        f.store_host(&one(Kind::DcLog, NOON, 1, E1, name), received + late);
     }
     let counters = f.rows(super::super::super::DAI_COUNTERS);
     f.store.apply_dai_retention(received + 7 * DAY).unwrap();
@@ -1466,6 +1454,17 @@ fn an_observation_is_deleted_7_days_after_its_receipt_in_any_state() {
     assert_eq!(f.host_rows(), Vec::new());
     assert_eq!(f.rows(super::super::super::DAI_COUNTERS), counters);
     assert_eq!(f.summaries(), Vec::new());
+}
+
+#[test]
+fn an_observation_that_began_to_wait_late_is_kept_until_it_has_waited() {
+    let f = host_setup();
+    f.store_host(&one(Kind::DcLog, NOON, 1, E1, "w"), NOON);
+    f.wait_host("w", NOON + 7 * DAY);
+    f.store.apply_dai_retention(NOON + 8 * DAY).unwrap();
+    assert_eq!(f.names_in(State::Waiting), ["w"]);
+    f.store.apply_dai_retention(NOON + 8 * DAY + 1).unwrap();
+    assert_eq!(f.host_rows(), []);
 }
 
 #[test]

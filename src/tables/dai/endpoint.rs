@@ -101,6 +101,7 @@ use super::{
     device_retention::NOT_SEEN_AGE,
     endpoint_link::TablesSeen,
     kind_number,
+    logon_session::RebootSeen,
 };
 use crate::{
     SentaEndpoint,
@@ -264,7 +265,7 @@ pub struct DaiDeviceEndpoint {
 /// keeps in memory between its calls: the times of the reports of the last 30
 /// minutes, by which it tells that two endpoints are alive at the same time, and
 /// the interface, os and hardware tables it last went by of each endpoint, with
-/// its device then.
+/// its device then and the last boot its sessions were ended by.
 ///
 /// The caller starts with an empty one, keeps it, and passes the same one to
 /// every call, for all customers. It need not be stored. Losing it only delays
@@ -276,6 +277,7 @@ pub struct DaiDeviceEndpoint {
 pub struct DaiEndpointReportTimes {
     reports: HashMap<u32, HashMap<Uuid, BTreeSet<i64>>>,
     tables: HashMap<u32, HashMap<Uuid, TablesSeen>>,
+    reboots: HashMap<u32, HashMap<Uuid, RebootSeen>>,
 }
 
 impl DaiEndpointReportTimes {
@@ -304,6 +306,13 @@ impl DaiEndpointReportTimes {
     fn forget_customer(&mut self, customer: u32) {
         self.reports.remove(&customer);
         self.tables.remove(&customer);
+        self.reboots.remove(&customer);
+    }
+
+    /// Returns the os table of `endpoint` of `customer` that its sessions last
+    /// went by.
+    pub(super) fn reboot_seen(&self, customer: u32, endpoint: Uuid) -> Option<&RebootSeen> {
+        self.reboots.get(&customer)?.get(&endpoint)
     }
 
     /// Returns what the tables of `endpoint` of `customer` last gone by were, and
@@ -743,6 +752,27 @@ impl Dai<'_> {
             .transpose()
     }
 
+    /// Writes, within `txn`, the endpoint row of `endpoint` as it is, so that
+    /// whoever read it for update conflicts: deleting it again where there is
+    /// none, since a delete is a write too and leaves no row behind.
+    pub(super) fn touch_endpoint(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        endpoint: Uuid,
+    ) -> Result<()> {
+        let key = endpoint_key(customer, endpoint);
+        let value = txn
+            .get_for_update_cf(self.endpoints.cf, &key, super::EXCLUSIVE)
+            .context("cannot read DAI tables")?;
+        match value {
+            Some(value) => txn
+                .put_cf(self.endpoints.cf, key, value)
+                .context("cannot write DAI tables"),
+            None => Self::delete_row(txn, &self.endpoints, &key),
+        }
+    }
+
     /// Changes, within `txn`, the endpoint row of `endpoint` as `change` says,
     /// writing it only if that changes a value, and returns whether it did.
     fn change_endpoint(
@@ -897,9 +927,11 @@ impl Dai<'_> {
     ///
     /// Only the reports not processed yet go through the steps, and only the
     /// endpoints whose tables or device changed through those of
-    /// `endpoint_link`; without any nothing is committed. The steps run one after
-    /// the other over all of them, so that an endpoint is linked and separated by what the others
-    /// report now, in whatever order they are given.
+    /// `endpoint_link`. The last boot of a new os table ends the sessions from
+    /// before it, also of an endpoint without a report. If nothing of this is to
+    /// do, nothing is committed. The steps run one after the other over all of
+    /// them, so that an endpoint is linked and separated by what the others report
+    /// now, in whatever order they are given.
     pub(crate) fn process_endpoints(
         &self,
         customer: u32,
@@ -913,13 +945,13 @@ impl Dai<'_> {
                 endpoints.len()
             );
         }
-        let seen = self.write_if(|txn| {
+        let (seen, reboots) = self.write_if(|txn| {
             if !self
                 .host_settings(txn, customer)?
                 .device_account_identification
             {
                 times.forget_customer(customer);
-                return Ok((Vec::new(), false));
+                return Ok(((Vec::new(), Vec::new()), false));
             }
             let mut reports = BTreeMap::new();
             let mut reported = BTreeMap::new();
@@ -949,10 +981,12 @@ impl Dai<'_> {
                 self.see_device(txn, customer, endpoint, report.received_at, now)?;
             }
             let seen = self.follow_host_tables(txn, customer, &reported, times, now)?;
+            let (reboots, ended) =
+                self.end_sessions_by_reboot(txn, customer, endpoints, times, now)?;
             #[cfg(test)]
             super::run_before_commit_hook(self.db);
-            let any = !reports.is_empty() || !seen.is_empty();
-            Ok((seen, any))
+            let any = !reports.is_empty() || !seen.is_empty() || ended;
+            Ok(((seen, reboots), any))
         })?;
         // Only what was committed counts as done.
         for (endpoint, tables) in seen {
@@ -961,6 +995,13 @@ impl Dai<'_> {
                 .entry(customer)
                 .or_default()
                 .insert(endpoint, tables);
+        }
+        for (endpoint, reboot) in reboots {
+            times
+                .reboots
+                .entry(customer)
+                .or_default()
+                .insert(endpoint, reboot);
         }
         Ok(())
     }

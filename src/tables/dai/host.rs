@@ -33,8 +33,10 @@
 //! settings for update, as does a store of observations, so a settings save
 //! or a customer's deletion racing it conflicts.
 //!
-//! The state tables endpoints report of themselves are in `host_state`, and the
-//! accounts the applied logons name in `host_account`.
+//! The state tables endpoints report of themselves are in `host_state`. What the
+//! applied logons do is in `host_logon`, the accounts they name in
+//! `host_account`, and their sessions, which make an observation wait, in
+//! `logon_session`.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -57,13 +59,14 @@ use super::{
     cursor::DAY,
     customer_key,
     hash::host_body_hash,
-    host_account::HostAccounts,
+    host_logon::HostLogons,
     kind_from_number, kind_number,
     observation::{
         CounterSubject, DaiBatchError, DaiCounterKind, IdHash, MAX_STRING_LEN, check_part,
         check_slot_start, decode_counter_key,
     },
     retention::HistoryStarts,
+    status::DaiDailyCount,
 };
 use crate::EXCLUSIVE;
 
@@ -78,7 +81,8 @@ const BATCH_KINDS: [DaiObservationKind; 3] = [
     DaiObservationKind::WindowsLogon,
     DaiObservationKind::LinuxLogon,
 ];
-/// The time after its receipt an observation is kept, in any state: 7 days.
+/// The time after its receipt an observation is kept, in any state: 7 days. One
+/// that began to wait late is kept until it has waited.
 const OBSERVATION_AGE: i64 = 7 * DAY;
 /// The time before "now" in which an endpoint whose observations were
 /// received, or whose host state was confirmed, is counted: 24 hours.
@@ -168,6 +172,9 @@ pub struct DaiHostCollectionStatus {
     /// The account creations refused by the daily cap of 200 new accounts per
     /// endpoint, per date and endpoint, in date and then endpoint id order.
     pub account_cap_exceeded: Vec<DaiEndpointDailyCount>,
+    /// The logons that are in no logon count, because their endpoint had no device
+    /// when they were applied, per UTC date of the application, in date order.
+    pub logons_without_device: Vec<DaiDailyCount>,
     /// The number of pairs of devices waiting to be merged by
     /// [`Store::merge_dai_queued_devices`](crate::Store::merge_dai_queued_devices).
     pub queued_merges: usize,
@@ -205,7 +212,7 @@ pub struct DaiHostGap {
 pub(super) enum State {
     /// Not yet applied; the backlog.
     Unapplied,
-    /// Not to be applied before something else arrives.
+    /// The end of a logon that closes no session yet.
     Waiting,
     /// Applied.
     Applied,
@@ -367,7 +374,7 @@ fn gap_key(customer: u32, start: i64) -> Vec<u8> {
 
 /// Returns the first key after every key that starts with `prefix`, or `None`
 /// if no key is.
-fn after_prefix(mut prefix: Vec<u8>) -> Option<Vec<u8>> {
+pub(super) fn after_prefix(mut prefix: Vec<u8>) -> Option<Vec<u8>> {
     while let Some(last) = prefix.pop() {
         if let Some(next) = last.checked_add(1) {
             prefix.push(next);
@@ -671,9 +678,6 @@ impl Dai<'_> {
     /// Makes the unapplied or applied observation `id` wait from `now` on,
     /// within `txn`, and returns whether it did: `false` if the observation is
     /// not stored or waits already, which keeps the time it began to.
-    // Only the application of the bodies, which later changes add, makes an
-    // observation wait.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn wait_host_observation(
         &self,
         txn: &Txn<'_>,
@@ -691,21 +695,22 @@ impl Dai<'_> {
         Ok(true)
     }
 
-    /// Makes the waiting observation `id` unapplied again, within `txn`, and
-    /// returns whether it did: `false` if the observation does not wait.
-    // See `wait_host_observation`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn resume_host_observation(
+    /// Marks, within `txn`, the observation `id`, read as `row` in the state
+    /// `from`, as applied, unless it was deleted since.
+    pub(super) fn mark_host_observation(
         &self,
         txn: &Txn<'_>,
         id: &ObservationId,
-    ) -> Result<bool> {
-        let Some((State::Waiting, mut row)) = self.host_observation_in(txn, id)? else {
-            return Ok(false);
-        };
+        from: State,
+        mut row: ObservationRow,
+    ) -> Result<()> {
+        let stored: Option<ObservationRow> =
+            Self::get_row(txn, &self.host_observations, &id.key(from))?;
+        if stored.is_none() {
+            return Ok(());
+        }
         row.waiting_since = None;
-        self.move_host_observation(txn, id, (State::Waiting, State::Unapplied), &row)?;
-        Ok(true)
+        self.move_host_observation(txn, id, (from, State::Applied), &row)
     }
 
     /// Returns the waiting observations of the customer's `endpoint` as `txn`
@@ -713,8 +718,6 @@ impl Dai<'_> {
     ///
     /// The scan is not tracked; the functions that change the state of an
     /// observation read it for update.
-    // See `wait_host_observation`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn waiting_host_observations(
         &self,
         txn: &Txn<'_>,
@@ -773,22 +776,30 @@ impl Dai<'_> {
                 return Ok((left, false));
             }
 
-            // Before anything is applied: it reads the customer's guard.
-            let mut accounts = HostAccounts::new(self, txn, customer, now)?;
-            let mut applied = false;
+            let mut observations = Vec::with_capacity(keys.len());
             for key in keys {
                 // The scan is not tracked, and this read is: of two
                 // applications that scanned one row, the later to commit
                 // conflicts.
-                let Some(row) = Self::get_row(txn, &self.host_observations, &key)? else {
-                    continue;
-                };
-                let (id, state) = ObservationId::decode(&key)?;
-                if let Some(accounts) = &mut accounts {
-                    accounts.apply(id.endpoint, &row)?;
+                if let Some(row) = Self::get_row(txn, &self.host_observations, &key)? {
+                    observations.push((ObservationId::decode(&key)?.0, row));
                 }
-                self.move_host_observation(txn, &id, (state, State::Applied), &row)?;
-                applied = true;
+            }
+            // Before anything is applied: it reads the customer's guard.
+            let mut logons = HostLogons::new(self, txn, customer, &observations, now)?;
+            let applied = !observations.is_empty();
+            for (id, row) in observations {
+                let done = match &mut logons {
+                    Some(logons) => logons.apply(&id, &row)?,
+                    None => true,
+                };
+                if done {
+                    let states = (State::Unapplied, State::Applied);
+                    self.move_host_observation(txn, &id, states, &row)?;
+                }
+            }
+            if let Some(logons) = logons {
+                logons.finish()?;
             }
             #[cfg(test)]
             super::run_before_commit_hook(self.db);
@@ -1012,6 +1023,7 @@ impl Dai<'_> {
                 now.saturating_sub(ENDPOINT_COUNT_AGE)..=now,
             )?,
             account_cap_exceeded: self.refused_host_accounts(&snapshot, customer)?,
+            logons_without_device: self.logons_without_device(&snapshot, customer)?,
             queued_merges: self.count_queued_pairs(&snapshot, customer)?,
             endpoints_without_interfaces: self.count_without_interfaces(
                 &snapshot,
@@ -1044,6 +1056,27 @@ impl Dai<'_> {
         }
         counts.sort_unstable_by_key(|count| (count.date, count.endpoint));
         Ok(counts)
+    }
+
+    /// Returns the customer's logons that were not counted because their endpoint
+    /// had no device, in date order.
+    fn logons_without_device(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+    ) -> Result<Vec<DaiDailyCount>> {
+        let prefix = KeyWriter::default()
+            .u32(customer)
+            .byte(DaiCounterKind::LogonsWithoutDevice.number())
+            .finish();
+        Self::scan(&self.counters, reader, &prefix)?
+            .into_iter()
+            .map(|(key, value)| {
+                let (_, _, date, _) = decode_counter_key(&key)?;
+                let count = super::super::deserialize(&value)?;
+                Ok(DaiDailyCount { date, count })
+            })
+            .collect()
     }
 
     /// Adds to `endpoints` each endpoint of the customer with an applied
@@ -1121,13 +1154,15 @@ impl Dai<'_> {
     // ---- Retention and deletion ----
 
     /// Deletes the observations received more than 7 days before `now`, in
-    /// any state, the sets of held snapshot parts that can no longer be
-    /// completed, the addresses without a site recorded more than 24 hours
-    /// before it, and the gaps that ended before their customer's history
-    /// period.
+    /// any state unless they still wait, the sets of held snapshot parts that
+    /// can no longer be completed, the addresses without a site recorded more
+    /// than 24 hours before it, and the gaps that ended before their customer's
+    /// history period.
     pub(super) fn apply_host_retention(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
         let oldest = now.saturating_sub(OBSERVATION_AGE);
-        self.delete_host_observations(&[], |row| row.received_at < oldest)?;
+        self.delete_host_observations(&[], |row| {
+            row.received_at < oldest && !row.is_waiting_at(now)
+        })?;
         self.expire_host_snapshots(now)?;
         self.expire_unknown_site_addresses(now)?;
         self.delete_expired(&self.host_gaps, starts, |value| {

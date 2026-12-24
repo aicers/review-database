@@ -107,16 +107,19 @@ pub(super) struct SiteRules {
     customer: u32,
     /// The tokens of the stored sites.
     sites: Vec<String>,
+    multi_site: bool,
     /// The one site in use of a customer that is not multi-site.
     single_site: Option<String>,
     internal: Vec<HostNetworkGroup>,
     table: DaiNetworkSites,
 }
 
-// Only the application of endpoint evidence, which later changes add, decides
-// sites and records addresses.
-#[cfg_attr(not(test), allow(dead_code))]
 impl SiteRules {
+    /// Returns whether the customer is multi-site.
+    pub(super) fn is_multi_site(&self) -> bool {
+        self.multi_site
+    }
+
     fn is_internal(&self, ip: IpAddr) -> bool {
         self.internal.iter().any(|group| group.contains(ip))
     }
@@ -141,6 +144,8 @@ impl SiteRules {
 
     /// Returns the one stored site `selected` selects, or `None` if it selects
     /// none or more than one.
+    // Only `own_address_site` uses it.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn only_site(&self, mut selected: impl FnMut(&str) -> Result<bool>) -> Result<Option<&str>> {
         let mut only = None;
         for site in &self.sites {
@@ -217,14 +222,12 @@ impl Dai<'_> {
     /// It reads the customer's guard for update, without incrementing it, so
     /// `txn` conflicts with a change of the sites or the network-to-site table
     /// and with the customer's deletion.
-    // See `SiteRules`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn site_rules_in(&self, txn: &Txn<'_>, customer: u32) -> Result<SiteRules> {
         txn.get_for_update_cf(self.guard.cf, customer_key(customer), EXCLUSIVE)
             .context("cannot read the DAI site policy guard")?;
         let sites = self.sites_in(txn, customer)?;
         let sensors = self.customer_sensors(txn, customer, &sites, &[])?;
-        let (_, single_site) = sites_in_use(&sites, &sensors);
+        let (multi_site, single_site) = sites_in_use(&sites, &sensors);
         let internal = OwnedNetworkTable::open(self.db)
             .context("customer network table must be present")?
             .get_with(txn, customer)?
@@ -232,6 +235,7 @@ impl Dai<'_> {
         Ok(SiteRules {
             customer,
             sites: sites.into_iter().map(|site| site.token).collect(),
+            multi_site,
             single_site,
             internal,
             table: self.network_sites_in(txn, customer)?,
@@ -260,7 +264,8 @@ impl Dai<'_> {
     /// It reads the IP state of `ip` at each site for update, so `txn`
     /// conflicts with a change of the evidence or the bindings it decides
     /// from.
-    // See `SiteRules`.
+    // Only the bindings of endpoints, which later changes add, need the site of an
+    // endpoint's own address.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn own_address_site(
         &self,
@@ -340,8 +345,6 @@ impl Dai<'_> {
     /// customer without a stored site: one whose DAI was never configured, or
     /// whose deletion removed the sites and removes the recorded addresses
     /// after them.
-    // See `SiteRules`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn record_unknown_site(
         &self,
         txn: &Txn<'_>,

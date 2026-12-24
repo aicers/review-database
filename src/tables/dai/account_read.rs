@@ -140,7 +140,9 @@ pub struct DaiLogonKey {
     pub date: i32,
     pub source: String,
     pub target: String,
-    /// Protocol number: Kerberos 0, NTLM 1, RDP 2, LDAP 3, HTTP 4, FTP 5.
+    /// Protocol number. Seen by sensors: Kerberos 0, NTLM 1, RDP 2, LDAP 3, HTTP 4, FTP 5.
+    /// Reported by endpoints: `WindowsConsole` 6, `WindowsRemote` 7, `WindowsNetwork` 8, `Ssh` 9,
+    /// `LinuxConsole` 10, `Sudo` 11.
     pub protocol: u8,
 }
 impl Ord for DaiLogonKey {

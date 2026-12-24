@@ -136,6 +136,8 @@ pub(crate) enum DaiCounterKind {
     /// Accounts created under the per-endpoint daily cap, per endpoint; kept
     /// only for the day it counts.
     HostAccountsCreated,
+    /// Logons of endpoints without a device, which are in no logon count.
+    LogonsWithoutDevice,
 }
 
 /// What the key of a counter holds after its date.
@@ -162,6 +164,7 @@ impl DaiCounterKind {
             Self::ArpDeviceCapExceeded => 7,
             Self::HostAccountCapExceeded => 8,
             Self::HostAccountsCreated => 9,
+            Self::LogonsWithoutDevice => 10,
         }
     }
 

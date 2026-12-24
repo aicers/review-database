@@ -7,7 +7,9 @@
 //! which holds the intervals of RADIUS sessions and is derived again
 //! whenever one is recomputed. Only the observation being applied adds or
 //! widens a row, never a replay; merges, splits and retention keep the rows
-//! in step with the devices and accounts they name.
+//! in step with the devices and accounts they name. A row is narrowed or
+//! deleted if the start of a session that is in it turns out to be the second
+//! one of another session (see `host_logon::taken_back`).
 //!
 //! # Concurrency
 //!
@@ -27,6 +29,7 @@ use uuid::Uuid;
 use super::{
     Dai, KeyReader, KeyWriter, Txn,
     account::{AccountKind, AccountRow, account_key},
+    change_feed::{FeedChange, is_learning_since},
     cursor::date_of,
     customer_key,
     retention::HistoryStarts,
@@ -87,6 +90,23 @@ pub(super) fn decode_account_device_key(key: &[u8]) -> Result<(u32, Uuid, Uuid)>
 }
 
 impl Dai<'_> {
+    /// Records, within `txn`, that `account` used `device` from `first` to
+    /// `last`, as an observation at `observed_at` shows, and returns the change it
+    /// is that it had not before. That is none in the account's learning period.
+    pub(super) fn use_account_device(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        (account, device): (Uuid, Uuid),
+        (first, last): (i64, i64),
+        observed_at: i64,
+    ) -> Result<Option<FeedChange>> {
+        let new = self.record_account_device(txn, customer, account, device, (first, last))?;
+        Ok(new
+            .filter(|row| !is_learning_since(row.first_seen, observed_at))
+            .map(|row| FeedChange::first_use(&row, account, device)))
+    }
+
     /// Records, within `txn`, that `account` used `device` from `first` to
     /// `last`, and returns the account's row if it had not before. A machine
     /// account is not recorded.
@@ -198,7 +218,11 @@ impl Dai<'_> {
 
     /// Returns the keys under `prefix` with the account and device of each,
     /// as `txn` sees them. The scan is not tracked.
-    fn account_device_keys(&self, txn: &Txn<'_>, prefix: &[u8]) -> Result<Vec<AccountDeviceKey>> {
+    pub(super) fn account_device_keys(
+        &self,
+        txn: &Txn<'_>,
+        prefix: &[u8],
+    ) -> Result<Vec<AccountDeviceKey>> {
         let rows = Self::scan(&self.account_devices, txn, prefix)?;
         #[cfg(test)]
         run_account_devices_scanned_hook(self.db);

@@ -974,6 +974,24 @@ impl Dai<'_> {
         })
     }
 
+    /// Returns the last boot the os table of `endpoint`, whose head `reader` sees,
+    /// gives, or `None` if it gives none.
+    pub(super) fn host_last_boot(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+        endpoint: Uuid,
+    ) -> Result<Option<i64>> {
+        let id = DaiHostTableId {
+            endpoint,
+            table: DaiHostTable::Os,
+        };
+        Ok(match self.host_table_rows(reader, customer, id)? {
+            DaiHostRows::Os(rows) => rows.first().and_then(|row| row.last_boot),
+            _ => None,
+        })
+    }
+
     /// Returns the number of the customer's endpoints with a table confirmed
     /// in the 24 hours before `now` or later. It reads the heads only.
     pub(super) fn count_host_state_endpoints(

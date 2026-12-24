@@ -24,6 +24,11 @@
 //! commits later numbers above the other. The part of "now" keeps a store
 //! restored from a backup above the numbers it gave after that backup.
 //!
+//! A change keeps its number and what it says until retention deletes it, but for
+//! the first use of a device by a logon session: if that turns out to be no
+//! session of its own, its change gets the time of another use or is deleted (see
+//! `host_logon::taken_back`).
+//!
 //! # Stored rows
 //!
 //! Rows are stored with `bincode`, which writes the position of a variant
@@ -414,6 +419,16 @@ pub(super) enum FeedChange {
 }
 
 impl FeedChange {
+    /// Returns the change that `account`, whose row is `row`, used `device` for the
+    /// first time.
+    pub(super) fn first_use(row: &AccountRow, account: Uuid, device: Uuid) -> Self {
+        if row.privileged {
+            Self::PrivilegedAccountFirstDevice { account, device }
+        } else {
+            Self::AccountFirstDevice { account, device }
+        }
+    }
+
     fn kind(&self) -> DaiFeedChangeKind {
         match self {
             Self::NewDevice { .. } => DaiFeedChangeKind::NewDevice,
@@ -613,6 +628,51 @@ impl Dai<'_> {
             )?;
         }
         Self::put_row(txn, &self.change_feed_heads, &head, &last)
+    }
+
+    /// Returns the changes of the first use of a device by an account in the
+    /// customer's change feed, with their sequence numbers, as `txn` sees them.
+    /// The scan is not tracked.
+    pub(super) fn first_uses_in(&self, txn: &Txn<'_>, customer: u32) -> Result<NumberedRows> {
+        let mut opts = rocksdb::ReadOptions::default();
+        opts.set_iterate_range(rocksdb::PrefixRange(customer_key(customer)));
+        let mut rows = Vec::new();
+        for entry in txn.iter_rows(&self.change_feed, opts, IteratorMode::Start) {
+            let (key, value) = entry.context("cannot read the DAI change feed")?;
+            let row: FeedRow = super::super::deserialize(&value)?;
+            if matches!(
+                row.change,
+                FeedChange::AccountFirstDevice { .. }
+                    | FeedChange::PrivilegedAccountFirstDevice { .. }
+            ) {
+                rows.push((decode_feed_key(&key)?, row));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Gives, within `txn`, the change `number` of the customer's change feed the
+    /// observed time `observed_at`, or deletes it if that is `None`. It does
+    /// nothing if retention has deleted the change.
+    pub(super) fn move_change(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        number: u64,
+        observed_at: Option<i64>,
+    ) -> Result<()> {
+        let key = feed_key(customer, number);
+        let Some(row) = Self::get_row::<FeedRow>(txn, &self.change_feed, &key)? else {
+            return Ok(());
+        };
+        match observed_at {
+            Some(observed_at) if observed_at == row.observed_at => Ok(()),
+            Some(observed_at) => {
+                let row = FeedRow { observed_at, ..row };
+                Self::put_row(txn, &self.change_feed, &key, &row)
+            }
+            None => Self::delete_row(txn, &self.change_feed, &key),
+        }
     }
 
     /// Returns the page `request` selects of the customer's change feed, at

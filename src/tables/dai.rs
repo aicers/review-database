@@ -186,6 +186,15 @@
 //! it lost any to these limits. It is *confirmed* as of the latest time its
 //! endpoint is known to have had this content.
 //!
+//! Two more hold the sessions the logons in those observations make; see
+//! `host_logon` and `logon_session`:
+//!
+//! - `dai logon sessions`: the account, the way, the number, the remote IP with
+//!   its subject and the end of each session, keyed by (customer, endpoint,
+//!   start, hash of the session number);
+//! - `dai account sessions`: an empty row for each session, keyed by (customer,
+//!   account id, start, endpoint, hash of the session number).
+//!
 //! Two more hold what gives the addresses endpoints report a site, which an
 //! endpoint, unlike a sensor, does not have:
 //!
@@ -298,9 +307,12 @@ mod endpoint_link;
 mod hash;
 mod host;
 mod host_account;
+mod host_logon;
 mod host_mac;
 mod host_read;
 mod host_state;
+mod logon_session;
+mod logon_session_read;
 mod name_read;
 mod netbios;
 mod network_site;
@@ -402,6 +414,11 @@ pub use self::host_read::{
     DaiHostSoftware, DaiHostTableRows, DaiHostTableSource,
 };
 pub use self::host_state::{DaiHostSnapshotOutcome, DaiHostState};
+pub use self::logon_session::DaiLogonEndReason;
+pub use self::logon_session_read::{
+    DAI_LOGON_SESSION_MAX_ROWS, DaiDeviceLogon, DaiDeviceLogonKey, DaiLogonSession,
+    DaiLogonSessionKey,
+};
 pub use self::name_read::{DAI_NAMES_BY_ID_MAX_IDS, DaiNameById, DaiNames, DaiNamesByIdError};
 pub use self::netbios::{DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms};
 pub use self::network_site::{DAI_NETWORK_SITES_MAX_ROWS, DaiNetworkSite, DaiNetworkSites};
@@ -1514,6 +1531,8 @@ pub(crate) struct Dai<'d> {
     account_evidence: Map<'d>,
     account_devices: Map<'d>,
     logons: Map<'d>,
+    logon_sessions: Map<'d>,
+    account_sessions: Map<'d>,
     netbios_pending: Map<'d>,
     netbios_realms: Map<'d>,
     radius_sessions: Map<'d>,
@@ -1618,6 +1637,8 @@ impl<'d> Dai<'d> {
             account_evidence: Map::open(db, super::DAI_ACCOUNT_EVIDENCE)?,
             account_devices: Map::open(db, super::DAI_ACCOUNT_DEVICES)?,
             logons: Map::open(db, super::DAI_LOGONS)?,
+            logon_sessions: Map::open(db, super::DAI_LOGON_SESSIONS)?,
+            account_sessions: Map::open(db, super::DAI_ACCOUNT_SESSIONS)?,
             netbios_pending: Map::open(db, super::DAI_NETBIOS_PENDING)?,
             netbios_realms: Map::open(db, super::DAI_NETBIOS_REALMS)?,
             radius_sessions: Map::open(db, super::DAI_RADIUS_SESSIONS)?,
@@ -2652,8 +2673,8 @@ impl<'d> Dai<'d> {
         // left. This ends that, so it comes before the other tables a split or
         // a merge writes.
         self.delete_remaining_device_rows(customer_id)?;
-        // Applying host observations creates no account once the DAI settings
-        // are gone.
+        // Applying host observations creates no account and no session once the DAI
+        // settings are gone.
         self.delete_customer_account_rows(customer_id)?;
         // Nothing stores host evidence once the DAI settings are gone.
         self.delete_customer_host_rows(customer_id)?;
