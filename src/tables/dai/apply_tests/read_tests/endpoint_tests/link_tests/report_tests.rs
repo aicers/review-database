@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod answer_tests;
+mod duid_tests;
 mod late_tests;
 mod shared_tests;
 mod step_tests;

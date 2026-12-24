@@ -240,6 +240,7 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
                 arp: None,
                 exclusion_end: None,
                 choice: None,
+                duid_endpoint: None,
             })
             .unwrap(),
         ),

@@ -53,9 +53,12 @@
 //! see `endpoint_binding`. It looks at all endpoints given, whether or not their
 //! report was processed before, since reports apply 15 minutes late.
 //!
-//! The step before it chooses again which endpoint was using a MAC that several
+//! A step before it chooses again which endpoint was using a MAC that several
 //! devices share, for the evidence of the last hour (see `apply::choice`). It
-//! comes first so that a report is applied to the bindings that follow.
+//! comes first so that a report is applied to the bindings that follow. The one in
+//! between links the DUIDs of `DHCPv6` leases of these addresses to the endpoints
+//! (see `duid_link`), once the devices of the endpoints and MACs and the endpoints
+//! chosen for shared MACs are as this processing leaves them.
 //!
 //! # Transactions
 //!
@@ -110,6 +113,7 @@ use super::{
         identifier_key,
     },
     device_retention::NOT_SEEN_AGE,
+    duid_link::LinksSeen,
     endpoint_binding::APPLY_DELAY,
     endpoint_link::TablesSeen,
     kind_number,
@@ -278,15 +282,24 @@ pub struct DaiDeviceEndpoint {
 /// minutes, by which it tells that two endpoints are alive at the same time, and
 /// the interface, os and hardware tables it last went by of each endpoint, with
 /// its device then, the last boot its sessions were ended by, up to when it
-/// bound the addresses of each, and the MACs, periods and device of each when it
-/// last looked whether evidence is of another endpoint than chosen.
+/// bound the addresses of each, the MACs, periods and device of each when it
+/// last looked whether evidence is of another endpoint than chosen, and up to when it
+/// looked at the reports of each address of each for the `DHCPv6` client ids (DUIDs)
+/// that are its own, with the sign of late Replies there was then.
 ///
 /// The caller starts with an empty one, keeps it, and passes the same one to
 /// every call, for all customers. It need not be stored. Losing it only delays
 /// what the report times show until the reports have come in that order again,
 /// and has the tables and the addresses of every endpoint gone by once more, which
 /// changes nothing. Only evidence that a MAC or a period first seen more than an
-/// hour before could decide otherwise is not looked at again then. Reports processed
+/// hour before could decide otherwise is not looked at again then. For the links of
+/// DUIDs, it has all stored reports of every endpoint, those of up to 30 days, looked
+/// at once more. That gives the links there were already, so that later leases go to
+/// the same devices as with the record kept, with one exception: if endpoints that
+/// reported an address at the same time came to be on one device after their reports
+/// were handled, as by a merge, a DUID that was not linked before can be linked then.
+/// That and the other cases in which the time of processing matters are in "When the
+/// time of processing matters" in the module documentation of `dai`. Reports processed
 /// before are added to it without being processed again.
 #[derive(Clone, Debug, Default)]
 pub struct DaiEndpointReportTimes {
@@ -296,6 +309,7 @@ pub struct DaiEndpointReportTimes {
     /// The time up to which the reports of each endpoint were applied.
     bound: HashMap<u32, HashMap<Uuid, i64>>,
     choices: HashMap<u32, HashMap<Uuid, ChoiceSeen>>,
+    links: HashMap<u32, HashMap<Uuid, LinksSeen>>,
 }
 
 impl DaiEndpointReportTimes {
@@ -327,6 +341,13 @@ impl DaiEndpointReportTimes {
         self.reboots.remove(&customer);
         self.bound.remove(&customer);
         self.choices.remove(&customer);
+        self.links.remove(&customer);
+    }
+
+    /// Returns which reports of `endpoint` of `customer` were looked at for the DUIDs
+    /// it supports.
+    pub(super) fn links_seen(&self, customer: u32, endpoint: Uuid) -> Option<&LinksSeen> {
+        self.links.get(&customer)?.get(&endpoint)
     }
 
     /// Returns what was known of `endpoint` of `customer` when the processing last
@@ -950,7 +971,8 @@ impl Dai<'_> {
     /// `endpoint_link`. The last boot of a new os table ends the sessions from
     /// before it, also of an endpoint without a report. Then the endpoints using
     /// shared MACs are chosen again where something new of those that reported can
-    /// change it, and their addresses go through the step of `endpoint_binding`.
+    /// change it, the DUIDs they show to be their own are linked to them (see
+    /// `duid_link`), and their addresses go through the step of `endpoint_binding`.
     /// Without anything to write nothing is committed. The steps run one after the
     /// other over all of them, so that an endpoint is linked and separated by what
     /// the others report now, in whatever order they are given.
@@ -1015,13 +1037,15 @@ impl Dai<'_> {
                 self.choose_again(txn, customer, &devices_before, &followed, times, now)?;
             let bound: Vec<Uuid> = reported.into_keys().collect();
             let reporting = bound.iter().copied();
+            let (links, linked) = self.link_duids(txn, customer, reporting.clone(), times, now)?;
             let wrote = self.bind_reported_addresses(txn, customer, reporting, times, now)?;
             #[cfg(test)]
             super::run_before_commit_hook(self.db);
-            let any = !reports.is_empty() || !seen.is_empty() || ended || chose || wrote;
-            Ok((Some((seen, reboots, bound, choices)), any))
+            let changed = ended || chose || linked || wrote;
+            let any = !reports.is_empty() || !seen.is_empty() || changed;
+            Ok((Some((seen, reboots, bound, choices, links)), any))
         })?;
-        let Some((seen, reboots, bound, choices)) = done else {
+        let Some((seen, reboots, bound, choices, links)) = done else {
             // The records wait whether device identification is on or off, and are
             // deleted at the same age.
             return self.release_dc_log(customer, endpoints, now);
@@ -1047,6 +1071,13 @@ impl Dai<'_> {
                 .entry(customer)
                 .or_default()
                 .insert(endpoint, choice);
+        }
+        for (endpoint, link) in links {
+            times
+                .links
+                .entry(customer)
+                .or_default()
+                .insert(endpoint, link);
         }
         for endpoint in bound {
             times
@@ -1921,13 +1952,15 @@ impl Dai<'_> {
     }
 
     /// Deletes the customer's rows of the four tables, of the reported MACs, of
-    /// the queued and blocked pairs and of the duplicate candidates.
+    /// the queued and blocked pairs, of the duplicate candidates, of the linked DUIDs
+    /// and of the signs of late `DHCPv6` Replies.
     ///
     /// The customer's settings and devices are gone by now, so nothing stores
     /// or processes another report or table of it, and nothing merges or splits
     /// its devices, which would add a blocked pair or move one to another key.
     /// Before that, the processing may have committed a candidate that the
-    /// deletion of the settings did not see.
+    /// deletion of the settings did not see, or a link. The sites are gone too, so no
+    /// Reply is applied any more, which would leave a sign.
     pub(super) fn delete_customer_endpoint_rows(&self, customer: u32) -> Result<()> {
         let prefix = customer_key(customer);
         for map in [
@@ -1939,6 +1972,8 @@ impl Dai<'_> {
             &self.merge_queue,
             &self.merge_blocks,
             &self.duplicate_candidates,
+            &self.duid_devices,
+            &self.late_dhcpv6_replies,
         ] {
             self.delete_prefix(map, &prefix)?;
         }

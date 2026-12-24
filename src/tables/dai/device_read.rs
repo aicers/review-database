@@ -512,7 +512,9 @@ pub struct DaiDeviceBinding {
     /// The identifier that observation bound. It is the MAC also where endpoints
     /// of several devices reported that and one of them was chosen, so that the
     /// device need not hold it; see "MACs several devices share" in the module
-    /// documentation of `dai`.
+    /// documentation of `dai`. It is the `EndpointId` of an endpoint for a `DHCPv6`
+    /// lease whose client id (DUID) was linked to that; see "DUIDs of endpoints"
+    /// there.
     pub evidence_identifier: DaiIdentifier,
 }
 

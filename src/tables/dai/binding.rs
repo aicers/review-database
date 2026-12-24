@@ -29,6 +29,10 @@
 //! be chosen (see `mac_choice`). Evidence that carries a MAC extends a binding of
 //! its device only if both are marked or neither is, and otherwise replaces it,
 //! so that such evidence does not make the time before and after it uncertain.
+//!
+//! An O31 that goes to the device of the endpoint its DUID was linked to (see
+//! `duid_link`) does what one with a MAC of that device does. A binding it starts
+//! has the endpoint as its evidence identifier and is never marked.
 
 use std::{collections::BTreeMap, net::IpAddr};
 
@@ -82,11 +86,31 @@ pub(crate) struct Bindings(
     pub(crate) Vec<(i64, Option<i64>)>,
 );
 
-/// Whom evidence that carries a MAC binds its address to, and by what.
+/// By what identifier evidence binds its address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClaimId<'a> {
+    /// The MAC it carries.
+    Mac(&'a str),
+    /// The endpoint its DUID was linked to, whether or not that holds a MAC (see
+    /// `duid_link`).
+    Endpoint(Uuid),
+}
+
+impl ClaimId<'_> {
+    fn identifier(self) -> Identifier {
+        match self {
+            Self::Mac(mac) => Identifier::mac(mac),
+            Self::Endpoint(endpoint) => Identifier::endpoint(endpoint),
+        }
+    }
+}
+
+/// Whom evidence that carries a MAC, or an O31 whose DUID was linked to an
+/// endpoint, binds its address to, and by what.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Claim<'a> {
     pub(crate) device: Uuid,
-    pub(crate) mac: &'a str,
+    pub(crate) id: ClaimId<'a>,
     /// The endpoint chosen as the one that was using the MAC, if it was shared.
     pub(crate) endpoint: Option<Uuid>,
     /// Whether the MAC was shared and no endpoint could be chosen.
@@ -111,7 +135,7 @@ impl Claim<'_> {
             end: None,
             device: self.device,
             evidence_kind: kind_number(kind),
-            evidence_identifier: Identifier::mac(self.mac),
+            evidence_identifier: self.id.identifier(),
             endpoint: self.endpoint,
             shared_mac: self.shared_mac,
             server_id: None,
@@ -561,7 +585,7 @@ mod tests {
     fn claim(n: u8, mac: &str) -> Claim<'_> {
         Claim {
             device: device(n),
-            mac,
+            id: ClaimId::Mac(mac),
             endpoint: None,
             shared_mac: false,
         }

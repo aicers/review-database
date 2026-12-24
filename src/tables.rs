@@ -493,6 +493,12 @@ pub(super) const DAI_DOMAINS: &str = "dai domains";
 /// The unregistered addresses endpoints report, keyed by customer, UTC date,
 /// evidence and range; see `dai::host_range`.
 pub(super) const DAI_HOST_RANGES: &str = "dai host ranges";
+/// The endpoint each `DHCPv6` client id (DUID) was linked to, keyed by customer
+/// and DUID; see `dai::duid_link`.
+pub(super) const DAI_DUID_DEVICES: &str = "dai duid devices";
+/// A sign that a `DHCPv6` Reply without a device arrived late, keyed by customer
+/// and address; see `dai::duid_link`.
+pub(super) const DAI_LATE_DHCPV6_REPLIES: &str = "dai late dhcpv6 replies";
 /// The pairs of devices to be merged without an operator, keyed by customer
 /// and the two device ids, the smaller first; see `dai::auto_merge`.
 pub(super) const DAI_MERGE_QUEUE: &str = "dai merge queue";
@@ -645,7 +651,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 195] = [
+pub(crate) const MAP_NAMES: [&str; 197] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -841,6 +847,8 @@ pub(crate) const MAP_NAMES: [&str; 195] = [
     DAI_ACCOUNT_CHANGES,
     DAI_PRIVILEGED_MEMBERS,
     DAI_PRIVILEGED_BASELINES,
+    DAI_DUID_DEVICES,
+    DAI_LATE_DHCPV6_REPLIES,
 ];
 
 // Keys for the meta map.
