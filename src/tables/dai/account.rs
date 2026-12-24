@@ -43,7 +43,9 @@ use std::{
 };
 
 use anyhow::Result;
-use review_protocol::types::{DaiAccountSource, DaiObservationBody};
+use review_protocol::types::{
+    DaiAccountSource, DaiHostLogonWay, DaiHostOsFamily, DaiObservationBody,
+};
 use rocksdb::IteratorMode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -425,6 +427,12 @@ pub(super) enum LogonProtocol {
     Ldap,
     Http,
     Ftp,
+    WindowsConsole,
+    WindowsRemote,
+    WindowsNetwork,
+    Ssh,
+    LinuxConsole,
+    Sudo,
 }
 
 impl LogonProtocol {
@@ -437,6 +445,12 @@ impl LogonProtocol {
             Self::Ldap => 3,
             Self::Http => 4,
             Self::Ftp => 5,
+            Self::WindowsConsole => 6,
+            Self::WindowsRemote => 7,
+            Self::WindowsNetwork => 8,
+            Self::Ssh => 9,
+            Self::LinuxConsole => 10,
+            Self::Sudo => 11,
         }
     }
 
@@ -447,6 +461,20 @@ impl LogonProtocol {
             DaiAccountSource::Ldap => Self::Ldap,
             DaiAccountSource::Http => Self::Http,
             DaiAccountSource::Ftp => Self::Ftp,
+        }
+    }
+
+    /// Returns the protocol of a logon an endpoint of the system `os` reports of
+    /// the way `way`, or `None` for a combination that is not counted.
+    pub(super) fn of_host(os: DaiHostOsFamily, way: DaiHostLogonWay) -> Option<Self> {
+        match (os, way) {
+            (DaiHostOsFamily::Windows, DaiHostLogonWay::Console) => Some(Self::WindowsConsole),
+            (DaiHostOsFamily::Windows, DaiHostLogonWay::Remote) => Some(Self::WindowsRemote),
+            (DaiHostOsFamily::Windows, DaiHostLogonWay::Network) => Some(Self::WindowsNetwork),
+            (DaiHostOsFamily::Linux, DaiHostLogonWay::Ssh) => Some(Self::Ssh),
+            (DaiHostOsFamily::Linux, DaiHostLogonWay::Console) => Some(Self::LinuxConsole),
+            (DaiHostOsFamily::Windows, DaiHostLogonWay::Ssh)
+            | (DaiHostOsFamily::Linux, DaiHostLogonWay::Remote | DaiHostLogonWay::Network) => None,
         }
     }
 }
@@ -818,21 +846,22 @@ impl Dai<'_> {
         Ok(true)
     }
 
-    /// Adds, within `txn`, one logon of `outcome` seen from `first` to
-    /// `last` to the logon row of `key`, creating it if need be; with no
-    /// outcome, only widens the times of the row if there is one.
+    /// Adds, within `txn`, the logons `counted`, an outcome with the number of
+    /// logons that had it, seen from `first` to `last` to the logon row of `key`,
+    /// creating it if need be; with none, only widens the times of the row if
+    /// there is one.
     pub(super) fn put_logon(
         &self,
         txn: &Txn<'_>,
         customer: u32,
         key: &LogonKey,
-        outcome: Option<LogonOutcome>,
+        counted: Option<(LogonOutcome, u64)>,
         first: i64,
         last: i64,
     ) -> Result<()> {
         let key = logon_key(customer, key);
         let stored: Option<LogonRow> = Self::get_row(txn, &self.logons, &key)?;
-        let mut row = match (stored, outcome) {
+        let mut row = match (stored, counted) {
             (Some(stored), _) => LogonRow {
                 first_seen: stored.first_seen.min(first),
                 last_seen: stored.last_seen.max(last),
@@ -845,11 +874,13 @@ impl Dai<'_> {
             },
             (None, None) => return Ok(()),
         };
-        match outcome {
-            Some(LogonOutcome::Success) => row.success = row.success.saturating_add(1),
-            Some(LogonOutcome::Failure) => row.failure = row.failure.saturating_add(1),
-            Some(LogonOutcome::Unknown) => row.unknown = row.unknown.saturating_add(1),
-            None => {}
+        if let Some((outcome, logons)) = counted {
+            let count = match outcome {
+                LogonOutcome::Success => &mut row.success,
+                LogonOutcome::Failure => &mut row.failure,
+                LogonOutcome::Unknown => &mut row.unknown,
+            };
+            *count = count.saturating_add(logons);
         }
         Self::put_row(txn, &self.logons, &key, &row)
     }
@@ -973,11 +1004,11 @@ impl Dai<'_> {
     /// Applies the retention rules of the account tables, each customer's
     /// history from its start in `starts` on being kept: deletes the logons
     /// dated before the date of the start, the account evidence whose time is
-    /// before the start, each alias changed before it whose account was last
-    /// seen before it, each device an account last used before it, and then
-    /// each account last seen before it that no logon, account evidence row,
-    /// alias, used device or RADIUS account product refers to, with its name
-    /// index entries. The per-day creation tallies go with the counters.
+    /// before the start, each logon session that started before it, each alias
+    /// changed before it whose account was last seen before it, each device an
+    /// account last used before it, and then each account last seen before it
+    /// that no logon, logon session, account evidence row, alias, used device or
+    /// RADIUS account product refers to, with its name index entries. The per-day creation tallies go with the counters.
     pub(super) fn apply_account_retention(&self, starts: &HistoryStarts) -> Result<()> {
         self.delete_where(&self.logons, |key, _| {
             let (customer, logon) = decode_logon_key(key)?;
@@ -987,14 +1018,15 @@ impl Dai<'_> {
             let (customer, _, _, time, _) = decode_account_evidence_key(key)?;
             Ok(time < starts.of(customer))
         })?;
+        self.expire_logon_sessions(starts)?;
         self.expire_account_aliases(starts)?;
         self.expire_account_devices(starts)?;
         self.expire_accounts(starts)
     }
 
     /// Deletes each account last seen before its customer's history in
-    /// `starts` that no logon, account evidence row, alias, used device or
-    /// RADIUS account product refers to, with its name index entries.
+    /// `starts` that no logon, logon session, account evidence row, alias, used
+    /// device or RADIUS account product refers to, with its name index entries.
     ///
     /// An account evidence row is written with the account, which is last
     /// seen no earlier than the row's time, and a merge moving one to its
@@ -1003,9 +1035,10 @@ impl Dai<'_> {
     /// logon may be of a date later than its account's last seen time, and
     /// a merge writes an alias to a survivor it may leave last seen before
     /// that history, so in the transaction that deletes them the accounts of a
-    /// chunk are read for update first, and every logon or used device added
-    /// and every merge into one of them rewrites its row; their logons, their
-    /// used devices and the aliases of their customers are read after that,
+    /// chunk are read for update first, and every logon, session or used device
+    /// added and every merge into one of them rewrites its row; their logons,
+    /// sessions and used devices and the aliases of their customers are read
+    /// after that,
     /// so a write committed before those reads is seen by them and one
     /// committed after conflicts.
     fn expire_accounts(&self, starts: &HistoryStarts) -> Result<()> {
@@ -1053,6 +1086,7 @@ impl Dai<'_> {
                 for (customer, account, row) in expired {
                     if aliased.contains(&(customer, account))
                         || Self::has_rows_of(txn, &self.logons, customer, account)?
+                        || Self::has_rows_of(txn, &self.account_sessions, customer, account)?
                         || Self::has_rows_of(txn, &self.account_devices, customer, account)?
                         || self.radius_account_referenced(txn, customer, account)?
                     {
@@ -1109,15 +1143,15 @@ impl Dai<'_> {
 
     // ---- Customer deletion ----
 
-    /// Deletes the customer's rows of every account table, the devices its
-    /// accounts used, its pending `NetBIOS` logons, its `NetBIOS` realm table
+    /// Deletes the customer's rows of every account table, its logon sessions,
+    /// the devices its accounts used, its pending `NetBIOS` logons, its `NetBIOS` realm table
     /// and learned realms, its account aliases, and its counters, which hold the
     /// per-server and per-endpoint counts of account creations.
     ///
     /// The customer's settings are gone by now. An application of host
     /// observations reads them, and the guard deleted with them, for update, so
-    /// one that created an account committed before that, and none creates one
-    /// after it.
+    /// one that created an account or a session committed before that, and none
+    /// creates one after it.
     pub(super) fn delete_customer_account_rows(&self, customer_id: u32) -> Result<()> {
         let prefix = customer_key(customer_id);
         for map in [
@@ -1128,6 +1162,8 @@ impl Dai<'_> {
             &self.netbios_realms,
             &self.account_aliases,
             &self.logons,
+            &self.logon_sessions,
+            &self.account_sessions,
             &self.account_evidence,
             &self.account_devices,
             &self.account_bare_names,

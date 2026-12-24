@@ -1,0 +1,383 @@
+//! What the logons in applied host observations do beyond naming an account: the
+//! sessions they start and end, the logon counts and the first use of a device.
+//!
+//! The rules are those
+//! [`Store::apply_dai_host_observations`](crate::Store::apply_dai_host_observations)
+//! describes. The accounts are found by `host_account`, and when a session ends
+//! is decided by `logon_session`, for each endpoint once, after all observations
+//! of the application.
+//!
+//! # Concurrency
+//!
+//! For each endpoint with a logon, its row in `dai endpoints`, its identifier and
+//! the head of its os table are read for update, and only then the snapshot is
+//! taken that what is stored of an endpoint is read from. So an application
+//! racing the storage of an os table, a processing of the endpoint that changes
+//! its device or its sessions, or another application of its observations
+//! conflicts with it, unless it saw what that wrote. The bindings that give the
+//! remote subjects are of the same snapshot.
+//!
+//! No error message or log line here holds an account name, a host name or a
+//! remote IP.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    net::IpAddr,
+};
+
+use anyhow::{Context, Result};
+use review_protocol::types::{
+    DaiHostLogonPhase, DaiHostLogonWay, DaiHostObservationBody, DaiHostOsFamily, DaiHostTable,
+    DaiHostTableId,
+};
+use uuid::Uuid;
+
+use super::{
+    Dai, Txn,
+    account::{LogonKey, LogonOutcome, LogonProtocol},
+    address_site::{AddressSite, AddressSource, SiteRules},
+    binding::Bindings,
+    change_feed::is_learning,
+    cursor::date_of,
+    device::{Identifier, device_key},
+    host::{ObservationId, ObservationRow},
+    host_account::{HostAccount, HostAccounts},
+    logon_session::{EndpointSessions, SessionRow, session_record},
+    observation::DaiCounterKind,
+    resolve::site_ip_subject,
+};
+
+/// Logons to be counted.
+struct Counted {
+    protocol: LogonProtocol,
+    /// The remote subject; empty without a remote IP.
+    source: String,
+    logons: u64,
+    first: i64,
+    last: i64,
+}
+
+/// One application of a customer's host observations to accounts, sessions and
+/// counts, with what it has read for that.
+pub(super) struct HostLogons<'a> {
+    dai: &'a Dai<'a>,
+    txn: &'a Txn<'a>,
+    customer: u32,
+    now: i64,
+    accounts: HostAccounts<'a>,
+    /// The current device of each endpoint with a logon, if it has one.
+    devices: HashMap<Uuid, Option<Uuid>>,
+    /// The times of the starts and ends of sessions of each endpoint.
+    times: HashMap<Uuid, Vec<i64>>,
+    sessions: BTreeMap<Uuid, EndpointSessions<'a>>,
+    site_rules: Option<SiteRules>,
+}
+
+impl<'a> HostLogons<'a> {
+    /// Reads within `txn` what applying `observations` at `now` needs first.
+    ///
+    /// Returns `None` if the customer has no settings, as [`HostAccounts::new`]
+    /// does.
+    pub(super) fn new(
+        dai: &'a Dai<'a>,
+        txn: &'a Txn<'a>,
+        customer: u32,
+        observations: &[(ObservationId, ObservationRow)],
+        now: i64,
+    ) -> Result<Option<Self>> {
+        let mut endpoints = BTreeSet::new();
+        let mut times: HashMap<Uuid, Vec<i64>> = HashMap::new();
+        for (id, row) in observations {
+            if !matches!(
+                row.body,
+                DaiHostObservationBody::Logon { .. } | DaiHostObservationBody::Sudo { .. }
+            ) {
+                continue;
+            }
+            endpoints.insert(id.endpoint);
+            let record = session_record(&row.body, DaiHostLogonPhase::Start)
+                .or_else(|| session_record(&row.body, DaiHostLogonPhase::End));
+            if let Some((_, time)) = record {
+                times.entry(id.endpoint).or_default().push(time);
+            }
+        }
+        // All of these before the snapshot of the accounts.
+        let mut held = HashMap::new();
+        for &endpoint in &endpoints {
+            dai.endpoint_in(txn, customer, endpoint)?;
+            let table = DaiHostTable::Os;
+            dai.host_table_head_in(txn, customer, DaiHostTableId { endpoint, table })?;
+            let row = dai.identifier_in(txn, customer, &Identifier::endpoint(endpoint))?;
+            held.insert(endpoint, row.and_then(|row| row.device));
+        }
+        let Some(accounts) = HostAccounts::new(dai, txn, customer, now)? else {
+            return Ok(None);
+        };
+        let mut devices = HashMap::with_capacity(held.len());
+        for (endpoint, device) in held {
+            let device = match device {
+                // A deletion of the customer in progress deletes the devices
+                // first.
+                Some(device) if accounts.exists(&dai.devices, &device_key(customer, device))? => {
+                    Some(device)
+                }
+                _ => None,
+            };
+            devices.insert(endpoint, device);
+        }
+        Ok(Some(Self {
+            dai,
+            txn,
+            customer,
+            now,
+            accounts,
+            devices,
+            times,
+            sessions: BTreeMap::new(),
+            site_rules: None,
+        }))
+    }
+
+    /// Applies the observation `id`, stored as `row`, and returns whether that is
+    /// done. If not, it is the end of a session, whose state
+    /// [`finish`](Self::finish) decides.
+    pub(super) fn apply(&mut self, id: &ObservationId, row: &ObservationRow) -> Result<bool> {
+        let endpoint = id.endpoint;
+        let account = self.accounts.apply(endpoint, row)?;
+        if let Some(record) = session_record(&row.body, DaiHostLogonPhase::End) {
+            self.sessions(endpoint)?
+                .add_end(id.clone(), row.clone(), record);
+            return Ok(false);
+        }
+        match &row.body {
+            DaiHostObservationBody::Logon {
+                os: DaiHostOsFamily::Windows,
+                way: DaiHostLogonWay::Network,
+                remote_ip,
+                ..
+            } => {
+                if let Some(account) = account {
+                    let (first, last) = (row.first_seen, row.last_seen);
+                    let source = self.remote_subject(endpoint, *remote_ip, first, last)?;
+                    let counted = Counted {
+                        protocol: LogonProtocol::WindowsNetwork,
+                        source: source.unwrap_or_default(),
+                        logons: u64::from(row.count),
+                        first,
+                        last,
+                    };
+                    self.count(endpoint, account.id, counted)?;
+                }
+            }
+            DaiHostObservationBody::Logon { .. } => {
+                if let Some(account) = account {
+                    self.start_session(endpoint, &row.body, account)?;
+                }
+            }
+            DaiHostObservationBody::Sudo {
+                account: reported, ..
+            } => {
+                let account = self.accounts.find_linux(endpoint, reported)?;
+                if let Some(account) = account
+                    && self
+                        .dai
+                        .touch_existing_account(self.txn, self.customer, account.id)?
+                {
+                    let counted = Counted {
+                        protocol: LogonProtocol::Sudo,
+                        source: String::new(),
+                        logons: u64::from(row.count),
+                        first: row.first_seen,
+                        last: row.last_seen,
+                    };
+                    self.count(endpoint, account.id, counted)?;
+                }
+            }
+            DaiHostObservationBody::DcKerberos { .. }
+            | DaiHostObservationBody::DcGroupMember { .. } => {}
+        }
+        Ok(true)
+    }
+
+    /// Decides the ends of the sessions of every endpoint with a start or an end
+    /// among the observations, and writes them with the states of the `end`s.
+    pub(super) fn finish(self) -> Result<()> {
+        for (endpoint, sessions) in self.sessions {
+            sessions.finish()?;
+            self.dai.touch_endpoint(self.txn, self.customer, endpoint)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the sessions of `endpoint`, read the first time.
+    fn sessions(&mut self, endpoint: Uuid) -> Result<&mut EndpointSessions<'a>> {
+        if !self.sessions.contains_key(&endpoint) {
+            let read = EndpointSessions::around(
+                self.dai,
+                self.txn,
+                (self.customer, endpoint),
+                self.times.remove(&endpoint).unwrap_or_default(),
+                self.accounts.last_boot(endpoint)?,
+                self.now,
+            )?;
+            self.sessions.insert(endpoint, read);
+        }
+        self.sessions
+            .get_mut(&endpoint)
+            .context("the sessions of an endpoint were not read")
+    }
+
+    /// Makes the session whose start `body` tells, of `account` on `endpoint`,
+    /// and counts it, unless it is no start of a session, the session is stored
+    /// already, or the start is the second one of a logon.
+    fn start_session(
+        &mut self,
+        endpoint: Uuid,
+        body: &DaiHostObservationBody,
+        account: HostAccount,
+    ) -> Result<()> {
+        let DaiHostObservationBody::Logon {
+            os,
+            way,
+            linked_session,
+            remote_ip,
+            ..
+        } = body
+        else {
+            return Ok(());
+        };
+        let Some((number, start)) = session_record(body, DaiHostLogonPhase::Start) else {
+            return Ok(());
+        };
+        let Some(protocol) = LogonProtocol::of_host(*os, *way) else {
+            return Ok(());
+        };
+        if self
+            .sessions(endpoint)?
+            .takes_start(number, *linked_session, start)
+        {
+            return Ok(());
+        }
+        let remote_subject = self.remote_subject(endpoint, *remote_ip, start, start)?;
+        let row = SessionRow {
+            account: account.id,
+            system: *os,
+            way: *way,
+            number,
+            linked: *linked_session,
+            second: None,
+            remote_ip: *remote_ip,
+            remote_subject: remote_subject.clone(),
+            end: None,
+        };
+        self.sessions(endpoint)?.add_session(start, row)?;
+        let counted = Counted {
+            protocol,
+            source: remote_subject.unwrap_or_default(),
+            logons: 1,
+            first: start,
+            last: start,
+        };
+        self.count(endpoint, account.id, counted)?;
+        if !account.is_local
+            && let Some(device) = self.device(endpoint)
+        {
+            self.use_device(account.id, device, start)?;
+        }
+        Ok(())
+    }
+
+    fn device(&self, endpoint: Uuid) -> Option<Uuid> {
+        self.devices.get(&endpoint).copied().flatten()
+    }
+
+    /// Counts the logons `counted` of `account` to `endpoint` on the UTC date of
+    /// the first: on its device, or, if it has none, among those left out.
+    ///
+    /// The row of the account is written by now, so that its expiry or a merge
+    /// of it conflicts.
+    fn count(&self, endpoint: Uuid, account: Uuid, counted: Counted) -> Result<()> {
+        if counted.logons == 0 {
+            return Ok(());
+        }
+        let Some(device) = self.device(endpoint) else {
+            return self.dai.add_counter(
+                self.txn,
+                self.customer,
+                DaiCounterKind::LogonsWithoutDevice,
+                self.now,
+                counted.logons,
+            );
+        };
+        let key = LogonKey {
+            account,
+            date: date_of(counted.first)?,
+            source: counted.source,
+            target: format!("dev:{device}"),
+            protocol: counted.protocol.number(),
+        };
+        self.dai.put_logon(
+            self.txn,
+            self.customer,
+            &key,
+            Some((LogonOutcome::Success, counted.logons)),
+            counted.first,
+            counted.last,
+        )
+    }
+
+    /// Records that `account` used `device` at `time`, with the change that is if
+    /// it had not before, unless the customer or the account is in its learning
+    /// period then.
+    fn use_device(&self, account: Uuid, device: Uuid, time: i64) -> Result<()> {
+        let (dai, txn, customer) = (self.dai, self.txn, self.customer);
+        let change =
+            dai.use_account_device(txn, customer, (account, device), (time, time), time)?;
+        if is_learning(self.accounts.settings(), time) {
+            return Ok(());
+        }
+        dai.append_changes(txn, customer, self.now, time, change.into_iter().collect())
+    }
+
+    /// Returns the subject of `ip`, which `endpoint` names as the source of a
+    /// logon seen from `first` to `last`, or `None` without an address: the
+    /// device of the binding that covers the logon at the site of the address,
+    /// else the IP subject id there. An address whose site is unknown is
+    /// recorded.
+    fn remote_subject(
+        &mut self,
+        endpoint: Uuid,
+        ip: Option<IpAddr>,
+        first: i64,
+        last: i64,
+    ) -> Result<Option<String>> {
+        let Some(ip) = ip else {
+            return Ok(None);
+        };
+        let (dai, txn, customer) = (self.dai, self.txn, self.customer);
+        let rules = match &mut self.site_rules {
+            Some(rules) => rules,
+            none => none.insert(dai.site_rules_in(txn, customer)?),
+        };
+        let site = match rules.record_site(endpoint, ip) {
+            AddressSite::Site(site) => site,
+            AddressSite::Unknown => {
+                let source = AddressSource::ServerRecord;
+                dai.record_unknown_site(txn, rules, source, ip, self.now)?;
+                return Ok(Some(format!("ip:{ip}")));
+            }
+            AddressSite::NotInternal => return Ok(Some(format!("ip:{ip}"))),
+        };
+        let bindings = dai.address_bindings(self.accounts.snapshot(), customer, &site, ip)?;
+        let bindings = Bindings(bindings.into_iter().collect(), Vec::new());
+        let covering = bindings
+            .covering(first, last)
+            .and_then(|start| bindings.get(start));
+        if let Some(binding) = covering {
+            return Ok(Some(format!("dev:{}", binding.device)));
+        }
+        let scoped =
+            rules.is_multi_site() && self.accounts.settings().device_account_identification;
+        Ok(Some(site_ip_subject(scoped, &site, ip)))
+    }
+}

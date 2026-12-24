@@ -559,22 +559,13 @@ impl<'e> Env<'e> {
         (first, last): (i64, i64),
         observed_at: i64,
     ) -> Result<Option<FeedChange>> {
-        let new = self.dai.record_account_device(
+        self.dai.use_account_device(
             self.txn,
             self.customer,
-            account,
-            device,
+            (account, device),
             (first, last),
-        )?;
-        Ok(new
-            .filter(|row| !is_learning_since(row.first_seen, observed_at))
-            .map(|row| {
-                if row.privileged {
-                    FeedChange::PrivilegedAccountFirstDevice { account, device }
-                } else {
-                    FeedChange::AccountFirstDevice { account, device }
-                }
-            }))
+            observed_at,
+        )
     }
 
     /// Returns whether an observation at `observed_at` falls in the learning

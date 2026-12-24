@@ -7,7 +7,7 @@
 use anyhow::{Context, Result};
 use aws_lc_rs::digest;
 use review_protocol::types::{
-    DaiHostObservationBody, DaiObservationBody, HostNetworkGroup as ProtocolGroup,
+    DaiHostObservationBody, DaiHostSession, DaiObservationBody, HostNetworkGroup as ProtocolGroup,
 };
 use serde::Serialize;
 
@@ -328,6 +328,18 @@ pub(super) fn host_body_hash(body: &DaiHostObservationBody) -> Result<[u8; IDENT
         .first_chunk::<IDENTIFIER_HASH_LEN>()
         .copied()
         .context("a SHA-256 digest is shorter than the hash of a host observation body")
+}
+
+/// Returns the hash that stands for the number of a logon session in its key:
+/// the first 16 bytes of SHA-256 over the bincode 2 `config::standard()` serde
+/// encoding of the number.
+pub(super) fn session_hash(number: &DaiHostSession) -> Result<[u8; IDENTIFIER_HASH_LEN]> {
+    let encoded = encode(number)?;
+    digest::digest(&digest::SHA256, &encoded)
+        .as_ref()
+        .first_chunk::<IDENTIFIER_HASH_LEN>()
+        .copied()
+        .context("a SHA-256 digest is shorter than the hash of a session number")
 }
 
 /// Returns the bincode 2 `config::standard()` serde encoding of `value`.

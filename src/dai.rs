@@ -54,14 +54,16 @@
 //!   the order of slot start. [`Store::dai_host_backlog`] lists the customers
 //!   that have such rows;
 //! - *applied*;
-//! - *waiting*: it needs another record first, such as a logoff its logon. It
-//!   is not in the backlog and is not applied until it is made unapplied
-//!   again, and its row keeps the time it began to wait.
+//! - *waiting*: it is the end of a logon that closes no session yet. It is not
+//!   in the backlog, and its row keeps the time it began to wait. It becomes
+//!   applied once it closes a session or has waited for too long.
 //!
 //! Applying an observation marks it. A logon that started, or one over the
 //! network, also finds or creates the account it names; see "The accounts of
-//! endpoints" below. Nothing else has an effect yet: no device and no binding
-//! changes, no logon is counted, and nothing makes an observation wait.
+//! endpoints" below. Logons and `sudo` use make and end sessions and are counted,
+//! and the end of a logon can wait; see "Logon sessions" below. The observations
+//! of domain controllers (O13) have no effect yet, and none changes a device or a
+//! binding.
 //!
 //! `dai host status` holds, per customer, the agent that is or last was the
 //! extractor and its last status, and `dai host gaps` the time ranges whose
@@ -233,6 +235,136 @@
 //!   long as no domain account with that name is known. An account created that
 //!   way stays when the domain account is found later.
 //!
+//! # Logon sessions
+//!
+//! `dai logon sessions` holds who was logged on to a host, from when to when: one
+//! row per session, keyed by (customer, endpoint, start, hash of the session
+//! number). `dai account sessions`, keyed by (customer, account, start, endpoint,
+//! hash of the session number), finds those of an account.
+//! [`Store::dai_device_sessions`] and [`Store::dai_account_sessions`] read them.
+//!
+//! A `Logon` whose phase is `Start` makes a session if it is one of the
+//! combinations of system and way that have a protocol number below, other than
+//! `Network`. It has the account, the system, the way, the *session number* (the
+//! `session` of the observation: a Windows logon ID, or a Linux boot ID with a
+//! process ID), the `linked_session` of the observation, the remote IP and its
+//! subject, and the end with its reason once one is known.
+//!
+//! - A `start` whose session is stored already changes nothing. One that names no
+//!   account, as when the daily cap refuses it, or that lacks its `session` or its
+//!   `time`, or whose `session` is of the other system, makes no session and ends
+//!   none. An `end` that lacks one of the two has no effect.
+//! - A session belongs to the endpoint and not to its device. A merge, a split or a
+//!   detachment changes none, and the sessions of a device are those of the
+//!   endpoints it has now.
+//! - The **remote subject** is decided once, when the `start` is applied. The site
+//!   of the remote IP is that of an address in a server's record; see "The sites of
+//!   endpoint addresses" below. The subject is `dev:<device id>` of the binding that
+//!   covers the start there, else the IP subject id that [`Store::dai_resolve`]
+//!   gives there. It is `ip:<IP>` if the address is not internal, and also if its
+//!   site is unknown, which is then recorded.
+//!
+//! ## How a session ends
+//!
+//! It ends at the earliest of these times. At the same time, the reason listed
+//! first applies ([`DaiLogonEndReason`](crate::DaiLogonEndReason)).
+//!
+//! | Reason | Time |
+//! | --- | --- |
+//! | `Logoff` | that of the earliest `end` that belongs to the session |
+//! | `Reboot`, Windows | `last_boot` of the endpoint's usable os table, if it is more than 2 minutes after the start |
+//! | `Reboot`, Linux | that of the earliest `start` or `end` with another boot ID that the endpoint has after the session's start |
+//! | `Reused` | that of the next `start` of the endpoint with the session's number |
+//! | `Expired` | 30 days after the start, once that has passed |
+//!
+//! All but `Logoff` are estimates. A session without any of these is open.
+//!
+//! - An `end` *belongs* to the latest session of the endpoint that has its number
+//!   and started before it, at most 30 days earlier. One at the time of the next
+//!   `start` with the number still belongs to the earlier session.
+//! - An os table is usable as for "Which account a logon names". For Linux its
+//!   `last_boot` is never used.
+//! - A reboot that ended a session keeps that effect when the os table later gives
+//!   a newer `last_boot` or is no longer usable. A closed session gets an earlier
+//!   end if one becomes known, and an `Expired` end, which is not stored but told by
+//!   the reads, gives way to one found later.
+//! - [`Store::apply_dai_host_observations`] has this hold for the sessions its
+//!   starts and ends concern, and [`Store::process_dai_endpoints`] for all sessions
+//!   of the endpoint when it finds a new os table.
+//!
+//! An `end` that closes no session, because it belongs to none or to one that ends
+//! earlier, *waits*, and counts like any other meanwhile. One that closed a session
+//! and is displaced by an earlier end waits again, if its observation is still
+//! stored. An `end` that has waited for more than 24 hours since the application or
+//! the displacement is dropped: it is marked as applied and counts no longer. What
+//! it ended before stays ended.
+//!
+//! So the sessions and their ends do not depend on the order in which the records
+//! arrive, unless an `end` waits for longer than that.
+//!
+//! ## Two sessions of one logon
+//!
+//! When an administrator logs on, Windows makes two sessions, one with normal and
+//! one with elevated rights. Two starts of an endpoint are one logon if they are at
+//! most 1 minute apart and the `linked_session` of each is the `session` of the
+//! other.
+//!
+//! - The session applied first stays, with its own start, and gets the number and
+//!   the time of the other as its second. The other makes no session, is not counted
+//!   and records no use of a device. A session takes one second number at most.
+//! - The session then has both numbers in all rules above, and an `end` with either
+//!   closes it. Only what is later than both starts ends it, and the 2 minutes and
+//!   the 30 days count from the later one. An end it had before is decided again.
+//!
+//! ## Logon counts
+//!
+//! The logons of endpoints are counted in `dai logons` per account, UTC date,
+//! source, target and protocol, all as successes. The protocols are, after
+//! Kerberos 0, NTLM 1, RDP 2, LDAP 3, HTTP 4 and FTP 5 of the sensors:
+//!
+//! | Number | Protocol | Counted from |
+//! | --- | --- | --- |
+//! | 6 | `WindowsConsole` | Windows sessions of the way `Console` |
+//! | 7 | `WindowsRemote` | Windows sessions of the way `Remote` |
+//! | 8 | `WindowsNetwork` | Windows logons of the way `Network` |
+//! | 9 | `Ssh` | Linux sessions of the way `Ssh` |
+//! | 10 | `LinuxConsole` | Linux sessions of the way `Console` |
+//! | 11 | `Sudo` | `Sudo` |
+//!
+//! - A new session counts one, on the date of its start. A `Network` logon and a
+//!   `Sudo` count as many as the `count` of the observation, on the date of its
+//!   first seen time. Any other combination of system and way counts nothing.
+//! - The target is the device the endpoint is on when the observation is applied.
+//!   The source is the remote subject, or empty without a remote IP. For a `Network`
+//!   logon the binding must cover the whole range from its first to its last seen
+//!   time.
+//! - A `Sudo` counts on the account it names by the rules of "The accounts of
+//!   endpoints", if there is one, and changes neither the times nor the forms of it.
+//! - The logons of an endpoint **without a device** are not counted, also not once
+//!   it has one. [`Store::dai_host_collection_status`] gives their number per UTC
+//!   date of the application. Its sessions are kept like any others.
+//! - [`Store::dai_device_network_logons`] reads the `Network` logons to a device.
+//!
+//! A new session of a domain account on an endpoint with a device also records the
+//! use of the device in `dai account devices`, at the start of the session, and
+//! writes the change of a first use to the change feed, by the rules for the logons
+//! sensors see. Local accounts, `Network` logons and `Sudo` record none.
+//!
+//! ## Limits of the sessions
+//!
+//! - A Windows reboot is known only once the endpoint sends its whole os table
+//!   again, up to a day later. Of several reboots in between only the last is known,
+//!   so the estimated end of a logon that arrives late can depend on the order.
+//! - A session that started in the 2 minutes before a Windows reboot is not closed
+//!   by it.
+//! - When host records of a customer arrive for the first time, the first session
+//!   of an account on a device that no earlier logon recorded is reported as a first
+//!   use.
+//! - No session is made from observations applied before there were sessions.
+//!
+//! An online restore refuses an older backup lacking either table, without a
+//! format-version change or migration.
+//!
 //! # The sites of endpoint addresses
 //!
 //! One private address can exist at several sites of a customer. A sensor
@@ -281,9 +413,9 @@
 //! table. Adding them removes no recorded address; each leaves the counts 24
 //! hours after it was last recorded.
 //!
-//! No binding is made from host evidence yet, so nothing records an address.
-//! What uses the table so far is [`Store::dai_resolve`], when an item's
-//! sensors name an endpoint id.
+//! No binding is made from host evidence yet, so no endpoint's own address is
+//! recorded. What uses the table so far is the remote subject of a logon, and
+//! [`Store::dai_resolve`], when an item's sensors name an endpoint id.
 //!
 //! An online restore refuses an older backup lacking either table, without a
 //! format-version change or migration.
@@ -338,9 +470,10 @@
 //! 5. It passes an endpoint there also after a re-approval that changed whether
 //!    it is a VDI, if that is to count before the next report of the endpoint.
 //! 6. It passes an endpoint there also when it stored or confirmed the
-//!    endpoint's interface, os or hardware table, and every endpoint at least once
-//!    an hour, reported meanwhile or not, so that a wait for the first device ends
-//!    in time. Passing one for which there is nothing to do costs a few reads.
+//!    endpoint's interface, os or hardware table, of which the os table's last
+//!    boot also ends logon sessions, and every endpoint at least once an hour,
+//!    reported meanwhile or not, so that a wait for the first device ends in
+//!    time. Passing one for which there is nothing to do costs a few reads.
 //! 7. About once a minute, for each customer with device identification on, it
 //!    calls [`Store::merge_dai_queued_devices`] with
 //!    [`DAI_MERGE_DEFAULT_MAX_COUNT`](crate::DAI_MERGE_DEFAULT_MAX_COUNT).
@@ -828,7 +961,8 @@
 //! written by [`Store::apply_dai_slot`]: a new device, a change of a device's
 //! type, OS family or roles, a new service, a new version of SSH server
 //! software, the first use of a device by an account, one kind for
-//! privileged accounts and one for the others, and `ConflictOpened`, a
+//! privileged accounts and one for the others, which
+//! [`Store::apply_dai_host_observations`] writes too, and `ConflictOpened`, a
 //! conflict created or joined by another device.
 //! [`Store::process_dai_endpoints`] writes `ConflictOpened` and the changes of
 //! the type, the OS family and the roles too. Two, `CoverageLow` and
@@ -857,8 +991,8 @@
 //!
 //! The first use of a device by an account is known from a table of its own,
 //! `dai account devices`, which holds the first and last time each account
-//! used each device. It starts empty too and is not filled from the logons
-//! and RADIUS sessions stored before, so the next use of a device an account
+//! used each device, by the logons sensors and endpoints report. It starts empty
+//! too and is not filled from the logons and RADIUS sessions stored before, so the next use of a device an account
 //! already used is reported once.
 //!
 //! # Checks
@@ -1124,16 +1258,17 @@ use crate::{
     DaiCollectionStatus, DaiConflict, DaiConflictKey, DaiConflictState, DaiCoverage,
     DaiCustomerChecks, DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit,
     DaiDeviceDetail, DaiDeviceEndpoint, DaiDeviceFilter, DaiDeviceHost, DaiDeviceListRow,
-    DaiDeviceTag, DaiDuplicateCandidate, DaiDuplicateCandidatePageKey, DaiEndpointAddress,
-    DaiEndpointReport, DaiEndpointReportTimes, DaiFeedPage, DaiFeedRequest, DaiHostBacklog,
-    DaiHostCollectionStatus, DaiHostGap, DaiHostPage, DaiHostPort, DaiHostSnapshotOutcome,
-    DaiHostSoftware, DaiHostState, DaiIdentifier, DaiImportOutcome, DaiImportRow,
-    DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey, DaiMergeRun, DaiNames,
-    DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites, DaiOperatorClassification,
-    DaiPage, DaiPageRequest, DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites,
-    DaiReportedEndpoint, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError, DaiResolveOptions,
-    DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSharedMac,
-    DaiSite, DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
+    DaiDeviceLogon, DaiDeviceLogonKey, DaiDeviceTag, DaiDuplicateCandidate,
+    DaiDuplicateCandidatePageKey, DaiEndpointAddress, DaiEndpointReport, DaiEndpointReportTimes,
+    DaiFeedPage, DaiFeedRequest, DaiHostBacklog, DaiHostCollectionStatus, DaiHostGap, DaiHostPage,
+    DaiHostPort, DaiHostSnapshotOutcome, DaiHostSoftware, DaiHostState, DaiIdentifier,
+    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
+    DaiLogonSession, DaiLogonSessionKey, DaiMergeRun, DaiNames, DaiNetbiosRealm, DaiNetbiosRealms,
+    DaiNetworkSite, DaiNetworkSites, DaiOperatorClassification, DaiPage, DaiPageRequest,
+    DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiReportedEndpoint,
+    DaiResolveAnswer, DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult,
+    DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSharedMac, DaiSite,
+    DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -1703,7 +1838,8 @@ impl Store {
     ///   last seen time), its account evidence rows move to the survivor
     ///   (keeping one row of a key both have), the devices it used count as
     ///   used by the survivor (from the earlier first to the later last time
-    ///   where both used one), every evidence row that recorded counting on
+    ///   where both used one), its logon sessions become the survivor's, every
+    ///   evidence row that recorded counting on
     ///   it records the survivor's row instead, so a repeat of an
     ///   observation counted before the merge widens the survivor's logon
     ///   row; its name index and bare-name index entries
@@ -1818,10 +1954,11 @@ impl Store {
     /// them every other row of the device tables above and the site policy
     /// guard again, which a split or a merge racing the deletion wrote; then
     /// its pending `NetBIOS` logons, `NetBIOS` realm table with its learned
-    /// realms, account aliases, logons, account evidence, the devices its
-    /// accounts used, account bare-name and name index entries, accounts and
-    /// counters (its per-server and per-endpoint account cap counts and
-    /// creation tallies included), with any account that
+    /// realms, account aliases, logons, logon sessions in both tables, account
+    /// evidence, the devices its accounts used, account bare-name and name
+    /// index entries, accounts and counters (its per-server and per-endpoint
+    /// account cap counts and creation tallies included), with any account and
+    /// session that
     /// [`apply_dai_host_observations`](Self::apply_dai_host_observations)
     /// created meanwhile, which creates none once the settings are gone; then
     /// its host observations, in every state, its recorded addresses without a
@@ -2018,13 +2155,15 @@ impl Store {
     /// than 30 days ago; and deletes the summaries and address activity last
     /// seen, and the catch-up gaps that ended, longer ago than the history
     /// period, and the counters (the per-server and per-endpoint refused
-    /// account creations included), range blocks, range subnets and range days
+    /// account creations and the logons not counted for want of a device
+    /// included), range blocks, range subnets and range days
     /// dated more than 30 days before the date of `now`, and the per-server and
     /// per-endpoint account creation tallies of the days before it. Ignored
     /// ranges stay.
     ///
     /// It deletes the host observations received more than 7 days ago, in any
-    /// state and whatever their slot, and the host gaps that ended longer ago
+    /// state and whatever their slot, except the ends of logons that have waited
+    /// for no more than 24 hours, and the host gaps that ended longer ago
     /// than the history period. No host observation is folded into a summary,
     /// and deleting an unapplied one counts nowhere. It also deletes the held
     /// parts of the host snapshots that were not complete 10 minutes after
@@ -2131,15 +2270,16 @@ impl Store {
     ///
     /// Then, for the account tables, it deletes the logons dated more days than
     /// the history period before the date of `now`, the account evidence whose
-    /// time is longer ago than the period, each account alias that both was
+    /// time is longer ago than the period, each logon session, in both tables, that
+    /// started longer ago than it, each account alias that both was
     /// changed longer ago than the period and points at an account last seen
     /// longer ago than it (or at none), so an alias lasts at least the period
     /// after the merge that made it and as long as later evidence keeps its
     /// account seen, each `dai account devices` row whose last time is longer
     /// ago than the period, so that the account's next use of the device is a
     /// first use again, and then each account last seen longer ago than the
-    /// period that no logon, account evidence row, alias, `dai account devices`
-    /// row, account binding or device account session refers to, with its
+    /// period that no logon, logon session, account evidence row, alias,
+    /// `dai account devices` row, account binding or device account session refers to, with its
     /// canonical name and bare-name index entries; an account a row still
     /// refers to stays, and one whose alias this run deleted goes in the same
     /// run when nothing else refers to it. A step that changes a binding or
@@ -4439,8 +4579,38 @@ impl Store {
     /// endpoint or of a domain, or creates it: the account gets the reported
     /// name, trimmed and without the domain, as a form, up to 16, and its first
     /// and last seen times widen by those of the observation. Any other
-    /// observation changes no account, and none changes a device, a binding or
-    /// a logon count.
+    /// observation changes no account, and none changes a device or a binding.
+    ///
+    /// A start makes a *session*, an end closes one or waits, and logons and `sudo`
+    /// are counted. The rules are those of "Logon sessions" in the documentation of
+    /// the DAI module, which also has the numbers of the protocols and the limits.
+    /// In short:
+    ///
+    /// - **Sessions.** A session ends at the earliest of its logoff, the next
+    ///   reboot, the reuse of its number and 30 days, whatever arrives first. The
+    ///   call reads the sessions of an endpoint once, and only those that started
+    ///   within 30 days of the starts and ends it applies; the 30 days count from
+    ///   the later start of a logon that made two sessions, whose starts are up to a
+    ///   minute apart.
+    /// - **Waiting.** An `end` that closes no session, also one displaced by an
+    ///   earlier end, waits for 24 hours from `now`. A later call that applies a
+    ///   start or an end of the endpoint uses it, and drops it once it waited longer.
+    /// - **Counts.** A new session, a Windows logon over the network and a `sudo`
+    ///   of a known account are counted in `dai logons` on the current device of the
+    ///   endpoint, or, if it has none, only in
+    ///   [`dai_host_collection_status`](Self::dai_host_collection_status).
+    /// - **First use.** A new session of a domain account on an endpoint with a
+    ///   device records that in `dai account devices`, and the first writes
+    ///   `AccountFirstDevice`, or `PrivilegedAccountFirstDevice` for a privileged
+    ///   account, to the change feed, unless the start is within 7 days of the first
+    ///   seen time of the account or of when device identification was last turned
+    ///   on.
+    /// - **Remote subject.** A remote IP is given the site of an address in a
+    ///   server's record and the device bound there. One whose site is unknown is
+    ///   recorded for
+    ///   [`dai_host_collection_status`](Self::dai_host_collection_status).
+    ///
+    /// About the accounts:
     ///
     /// - **Which account.** The rules are those of "The accounts of endpoints"
     ///   in the documentation of the DAI module. In short, for Windows a domain
@@ -4472,10 +4642,13 @@ impl Store {
     ///
     /// What is stored is applied after its kind or device identification is
     /// turned off, too. Only without any settings, as while the customer is
-    /// being deleted, no account is found or created. The method reads the
+    /// being deleted, no account is found or created, no session made and nothing
+    /// counted. The method reads the
     /// customer's `dai site policy guard` row and its settings for update, so a
     /// call racing the replacement of the `NetBIOS` realm table or the deletion
-    /// of the customer conflicts with it. Of two calls at the same time
+    /// of the customer conflicts with it, as does one racing the storage of an os
+    /// table of an endpoint it applies a logon of, or a processing that changes the
+    /// device or the sessions of one. Of two calls at the same time
     /// for one customer the later conflicts with the earlier and applies what
     /// follows. An observation stored during the call may be left without the
     /// answer telling so; [`dai_host_backlog`](Self::dai_host_backlog) then
@@ -4600,7 +4773,9 @@ impl Store {
     /// is off, the account creations refused by the daily cap of an endpoint
     /// ([`apply_dai_host_observations`](Self::apply_dai_host_observations)), per
     /// date and endpoint, in date and then endpoint id order, for the dates
-    /// retention keeps, the number of pairs of devices queued for
+    /// retention keeps, the logons that are in no logon count because their
+    /// endpoint had no device when they were applied, per date of the application,
+    /// for the same dates, the number of pairs of devices queued for
     /// [`merge_dai_queued_devices`](Self::merge_dai_queued_devices), and the number
     /// of endpoints whose latest status report was received in the 24 hours up to
     /// `now` and that have no device because they never sent an interface table.
@@ -4882,6 +5057,15 @@ impl Store {
     ///    for [`merge_dai_queued_devices`](Self::merge_dai_queued_devices), makes
     ///    it a duplicate candidate, or leaves it alone. It merges nothing itself.
     ///
+    /// Last, for those of `endpoints` whose os table was stored or confirmed since
+    /// `times` last had it, or that `times` does not know, with or without a stored
+    /// report:
+    ///
+    /// 8. ends the logon sessions that started more than 2 minutes before the
+    ///    `last_boot` of the table, if it is usable, at that time, unless they ended
+    ///    earlier, by the rules of "Logon sessions" in the module documentation of
+    ///    `dai`. The `end` of a logon this displaces waits for 24 hours from `now`.
+    ///
     /// Going by the same tables again changes nothing, and so `times` may be lost
     /// here too.
     ///
@@ -4897,8 +5081,8 @@ impl Store {
     /// queues nothing for it. Steps 5 to 7 go by no table confirmed before the end
     /// of the time the key counted as duplicated.
     ///
-    /// An endpoint without a stored report of the customer is skipped, and one
-    /// given twice is processed once. For a customer with device identification
+    /// An endpoint without a stored report of the customer goes through step 8
+    /// only, and one given twice is processed once. For a customer with device identification
     /// off it writes nothing, and forgets the times of its reports in `times`.
     /// A call that races a merge, a split, an import, a dismissal, an observation
     /// of a MAC it decides from, a re-approval, a settings write or the deletion of
@@ -5333,6 +5517,8 @@ impl Store {
     /// Returns logons for the 30 UTC days ending today from one snapshot, following aliases.
     /// Returns none for an unknown account. Pages hold at most 100 rows, newest date first,
     /// then source, target and protocol ascending; the cursor is exclusive.
+    /// The logons are those sensors saw and those endpoints reported; "Logon counts" in the
+    /// documentation of the DAI module has their protocol numbers.
     /// # Errors
     /// Returns an error if the timestamp or database read fails.
     pub fn dai_account_logons(
@@ -5344,6 +5530,86 @@ impl Store {
     ) -> Result<Option<DaiPage<DaiLogon>>> {
         self.dai().account_logons(customer_id, account, page, now)
     }
+    /// Returns the logon sessions of the account `account` names that overlap the
+    /// closed range `range`, as one database snapshot holds them at `now`, or
+    /// `None` if it names no account of the customer.
+    ///
+    /// They are those that started at or before the end of `range` and are open
+    /// or ended at or after its start, on whatever endpoint, newest start first
+    /// and then by endpoint and session. A page holds at most
+    /// [`DAI_LOGON_SESSION_MAX_ROWS`](crate::DAI_LOGON_SESSION_MAX_ROWS) rows; the
+    /// cursor is exclusive. `total` counts the sessions of all pages.
+    ///
+    /// "Logon sessions" in the documentation of the DAI module tells what a
+    /// session is and how it ends. One that nothing ended is given as expired from
+    /// 30 days after its start on, and as open before. An old account id is
+    /// followed to the current account, and an old device id, in the remote
+    /// subject too, to the current device.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_account_sessions(
+        &self,
+        customer_id: u32,
+        account: Uuid,
+        range: DaiTimeRange,
+        page: &DaiPageRequest<DaiLogonSessionKey>,
+        now: i64,
+    ) -> Result<Option<DaiPage<DaiLogonSession>>> {
+        self.dai()
+            .account_sessions(customer_id, account, range, page, now)
+    }
+
+    /// Returns the logon sessions of the device `device` names that overlap the
+    /// closed range `range`, as [`dai_account_sessions`](Self::dai_account_sessions)
+    /// does those of an account, or `None` if it names no device of the customer.
+    ///
+    /// They are the sessions of the endpoints that are on the device now, whatever
+    /// device those were on when somebody logged on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_device_sessions(
+        &self,
+        customer_id: u32,
+        device: Uuid,
+        range: DaiTimeRange,
+        page: &DaiPageRequest<DaiLogonSessionKey>,
+        now: i64,
+    ) -> Result<Option<DaiPage<DaiLogonSession>>> {
+        self.dai()
+            .device_sessions(customer_id, device, range, page, now)
+    }
+
+    /// Returns the logons over the network (`WindowsNetwork`, 8) to the device
+    /// `device` names for the 30 UTC days ending today, each with its account, as
+    /// one database snapshot holds them, or `None` if it names no device of the
+    /// customer.
+    ///
+    /// They are those counted on the device or on one that was merged into it
+    /// since. Unlike the sessions, they stay with the device they were counted on
+    /// when an endpoint leaves it. A page holds at most 100 rows, newest date
+    /// first, then source, target, protocol and account ascending; the cursor is
+    /// exclusive. Subjects are given as they were counted. The method reads the
+    /// logons of every account of the customer on these days.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the date of `now` is out of range or the database
+    /// operation fails.
+    pub fn dai_device_network_logons(
+        &self,
+        customer_id: u32,
+        device: Uuid,
+        page: &DaiPageRequest<DaiDeviceLogonKey>,
+        now: i64,
+    ) -> Result<Option<DaiPage<DaiDeviceLogon>>> {
+        self.dai()
+            .device_network_logons(customer_id, device, page, now)
+    }
+
     /// Returns accounts from one snapshot, preserving input order and duplicates and following aliases.
     /// Unknown ids return none; at most 1,000 ids are accepted.
     /// # Errors

@@ -201,7 +201,7 @@ impl Env<'_> {
             self.txn,
             self.customer,
             &key,
-            Some(observation.outcome),
+            Some((observation.outcome, 1)),
             first,
             last,
         )?;

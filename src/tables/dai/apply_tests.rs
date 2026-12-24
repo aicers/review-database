@@ -51,7 +51,7 @@ const SERVER: &str = "10.0.0.254";
 /// The confirmed Kerberos realm of [`CUSTOMER`].
 const REALM: &str = "CORP.EXAMPLE";
 /// The DAI device column families.
-const DEVICE_FAMILIES: [&str; 28] = [
+const DEVICE_FAMILIES: [&str; 30] = [
     super::super::DAI_RESOLVER_POINTS,
     super::super::DAI_DEVICES,
     super::super::DAI_DEVICE_IDENTIFIERS,
@@ -77,6 +77,8 @@ const DEVICE_FAMILIES: [&str; 28] = [
     super::super::DAI_ACCOUNT_EVIDENCE,
     super::super::DAI_ACCOUNT_DEVICES,
     super::super::DAI_LOGONS,
+    super::super::DAI_LOGON_SESSIONS,
+    super::super::DAI_ACCOUNT_SESSIONS,
     super::super::DAI_ARP_MACS,
     super::super::DAI_ARP_IPS,
     super::super::DAI_ARP_CREATIONS,
@@ -2341,6 +2343,12 @@ fn customer_deletion_removes_the_device_rows_of_the_customer_only() {
             &identifier_key(customer, &mac_id(1)),
             &conflict_row(&[Uuid::nil()], NOON, NOON),
         );
+        for family in [
+            super::super::DAI_LOGON_SESSIONS,
+            super::super::DAI_ACCOUNT_SESSIONS,
+        ] {
+            f.put(family, &device_key(customer, Uuid::nil()), &());
+        }
         // The applications above fall in the learning period.
         let created = FeedChange::NewDevice {
             device: Uuid::nil(),
@@ -2638,6 +2646,7 @@ mod history_tests;
 mod kind_tests;
 mod operator_tests;
 mod read_tests;
+mod session_tests;
 
 mod radius_tests;
 

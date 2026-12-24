@@ -27,6 +27,7 @@ use uuid::Uuid;
 use super::{
     Dai, KeyReader, KeyWriter, Txn,
     account::{AccountKind, AccountRow, account_key},
+    change_feed::{FeedChange, is_learning_since},
     cursor::date_of,
     customer_key,
     retention::HistoryStarts,
@@ -87,6 +88,29 @@ pub(super) fn decode_account_device_key(key: &[u8]) -> Result<(u32, Uuid, Uuid)>
 }
 
 impl Dai<'_> {
+    /// Records, within `txn`, that `account` used `device` from `first` to
+    /// `last`, as an observation at `observed_at` shows, and returns the change it
+    /// is that it had not before. That is none in the account's learning period.
+    pub(super) fn use_account_device(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        (account, device): (Uuid, Uuid),
+        (first, last): (i64, i64),
+        observed_at: i64,
+    ) -> Result<Option<FeedChange>> {
+        let new = self.record_account_device(txn, customer, account, device, (first, last))?;
+        Ok(new
+            .filter(|row| !is_learning_since(row.first_seen, observed_at))
+            .map(|row| {
+                if row.privileged {
+                    FeedChange::PrivilegedAccountFirstDevice { account, device }
+                } else {
+                    FeedChange::AccountFirstDevice { account, device }
+                }
+            }))
+    }
+
     /// Records, within `txn`, that `account` used `device` from `first` to
     /// `last`, and returns the account's row if it had not before. A machine
     /// account is not recorded.

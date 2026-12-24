@@ -35,7 +35,8 @@
 //!
 //! An application of host observations does the same: it reads the guard for
 //! update first, maps the domain accounts it names, and creates them as above.
-//! It teaches no mapping. The local accounts of endpoints have no domain, so no
+//! It teaches no mapping. A session it adds writes the row of its account, like
+//! a logon. The local accounts of endpoints have no domain, so no
 //! mapping changes one, also one of a domain equal to an endpoint's host name.
 
 use std::{
@@ -599,8 +600,8 @@ impl Dai<'_> {
     }
 
     /// Merges, within `txn`, the account `account` of the row `row` into the
-    /// account `survivor` at the time `now`: moves its logons and the devices
-    /// it used, widens and writes the survivor, deletes the account with its
+    /// account `survivor` at the time `now`: moves its logons, its
+    /// sessions and the devices it used, widens and writes the survivor, deletes the account with its
     /// name index entries and writes its alias. Its account evidence, the
     /// evidence rows naming it and the aliases pointing at it are moved by
     /// [`repoint_account_references`](Self::repoint_account_references).
@@ -654,6 +655,7 @@ impl Dai<'_> {
         }
 
         self.repoint_account_devices(txn, customer, account, survivor)?;
+        self.repoint_account_sessions(txn, customer, account, survivor)?;
 
         self.delete_account(txn, customer, account, row)?;
         Self::put_row(

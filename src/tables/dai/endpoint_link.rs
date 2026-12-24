@@ -59,9 +59,9 @@ const DOMAIN_ROLES: [&str; 3] = ["member_workstation", "member_server", "domain_
 
 /// What tells the state of a stored table from the others it had.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct TableStamp {
+pub(super) struct TableStamp {
     taken_at: i64,
-    confirmed_at: i64,
+    pub(super) confirmed_at: i64,
     content_hash: String,
 }
 

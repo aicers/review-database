@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use review_protocol::types::{
     DaiHostLogonPhase, DaiHostLogonWay, DaiHostObservationBody, DaiHostOsFamily, DaiHostRows,
     DaiHostTable, DaiHostTableId, HostAccountName,
@@ -20,12 +20,13 @@ use review_protocol::types::{
 use uuid::Uuid;
 
 use super::{
-    Dai, DaiSettings, Snapshot, Txn,
+    Dai, DaiRead, DaiSettings, Snapshot, Txn,
     account::{CanonicalName, TextSource, canonical_name, caps_account_creation, local_name},
     cursor::{DAY, date_of},
     host::ObservationRow,
     host_state::TableHead,
 };
+use crate::Map;
 
 /// The time after its last confirmation a host state table is usable: 30 days.
 const TABLE_AGE: i64 = 30 * DAY;
@@ -49,6 +50,14 @@ enum Named {
     Domain(CanonicalName),
     /// The local account of the endpoint with this NAME.
     Local(String),
+}
+
+/// The account of a logon.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct HostAccount {
+    pub(super) id: Uuid,
+    /// Whether it is local to the endpoint.
+    pub(super) is_local: bool,
 }
 
 /// What decides whether an account a Windows endpoint reports is local.
@@ -105,8 +114,13 @@ impl<'a> HostAccounts<'a> {
 
     /// Applies the observation `row` of `endpoint`: a logon that started, or one
     /// over the network, finds the account it names, or creates it unless the
-    /// daily cap of the endpoint refuses that. Any other changes nothing.
-    pub(super) fn apply(&mut self, endpoint: Uuid, row: &ObservationRow) -> Result<()> {
+    /// daily cap of the endpoint refuses that. Any other changes nothing. Returns
+    /// the account, whose row is written.
+    pub(super) fn apply(
+        &mut self,
+        endpoint: Uuid,
+        row: &ObservationRow,
+    ) -> Result<Option<HostAccount>> {
         let DaiHostObservationBody::Logon {
             os,
             way,
@@ -115,45 +129,101 @@ impl<'a> HostAccounts<'a> {
             ..
         } = &row.body
         else {
-            return Ok(());
+            return Ok(None);
         };
         if *phase != DaiHostLogonPhase::Start && *way != DaiHostLogonWay::Network {
-            return Ok(());
+            return Ok(None);
         }
         let named = match os {
             DaiHostOsFamily::Windows => self.named_by_windows(endpoint, reported)?,
             DaiHostOsFamily::Linux => self.named_by_linux(endpoint, reported)?,
         };
         let Some(named) = named else {
-            return Ok(());
+            return Ok(None);
         };
 
         let (dai, txn, customer) = (self.dai, self.txn, self.customer);
-        let existing = match &named {
-            Named::Existing(account) => Some(*account),
-            Named::Domain(canonical) => dai.account_named(txn, customer, &canonical.name)?,
-            Named::Local(name) => dai.local_account_named(txn, customer, endpoint, name)?,
-        };
         let form = reported.name.trim();
         let (first, last) = (row.first_seen, row.last_seen);
-        if let Some(account) = existing {
-            return dai.widen_account(txn, customer, account, form, first, last);
+        if let Some(account) = self.existing(endpoint, &named)? {
+            dai.widen_account(txn, customer, account.id, form, first, last)?;
+            return Ok(Some(account));
         }
         if caps_account_creation(&self.settings, self.now)
             && !dai.take_endpoint_account_creation(txn, customer, endpoint, date_of(self.now)?)?
         {
-            return Ok(());
+            return Ok(None);
         }
-        match named {
-            Named::Existing(_) => {}
+        let is_local = matches!(named, Named::Local(_));
+        let id = match named {
+            Named::Existing(account) => account,
             Named::Domain(canonical) => {
-                dai.create_account(txn, customer, &canonical, first, last)?;
+                dai.create_account(txn, customer, &canonical, first, last)?
             }
             Named::Local(name) => {
-                dai.create_local_account(txn, customer, endpoint, (name, form), (first, last))?;
+                dai.create_local_account(txn, customer, endpoint, (name, form), (first, last))?
             }
+        };
+        Ok(Some(HostAccount { id, is_local }))
+    }
+
+    /// Returns the account the Linux `endpoint` reports as `reported`, if it
+    /// exists, changing nothing.
+    pub(super) fn find_linux(
+        &mut self,
+        endpoint: Uuid,
+        reported: &HostAccountName,
+    ) -> Result<Option<HostAccount>> {
+        match self.named_by_linux(endpoint, reported)? {
+            Some(named) => self.existing(endpoint, &named),
+            None => Ok(None),
         }
-        Ok(())
+    }
+
+    /// Returns the account `named`, which an observation of `endpoint` names, if
+    /// it exists.
+    fn existing(&self, endpoint: Uuid, named: &Named) -> Result<Option<HostAccount>> {
+        let (dai, txn, customer) = (self.dai, self.txn, self.customer);
+        let id = match named {
+            Named::Existing(account) => Some(*account),
+            Named::Domain(canonical) => dai.account_named(txn, customer, &canonical.name)?,
+            Named::Local(name) => dai.local_account_named(txn, customer, endpoint, name)?,
+        };
+        let is_local = matches!(named, Named::Local(_));
+        Ok(id.map(|id| HostAccount { id, is_local }))
+    }
+
+    /// Returns the customer's settings.
+    pub(super) fn settings(&self) -> &DaiSettings {
+        &self.settings
+    }
+
+    /// Returns the snapshot that what is stored of an endpoint is read from.
+    pub(super) fn snapshot(&self) -> &Snapshot<'a> {
+        &self.snapshot
+    }
+
+    /// Returns whether `map` has a row under `key`.
+    pub(super) fn exists(&self, map: &Map<'_>, key: &[u8]) -> Result<bool> {
+        Ok(self
+            .snapshot
+            .value(map, key)
+            .context("cannot read DAI tables")?
+            .is_some())
+    }
+
+    /// Returns the last boot of `endpoint` by its os table, or `None` if it has
+    /// no usable one.
+    pub(super) fn last_boot(&self, endpoint: Uuid) -> Result<Option<i64>> {
+        let is_usable = self
+            .usable_tables(endpoint)?
+            .iter()
+            .any(|head| head.table == DaiHostTable::Os);
+        if !is_usable {
+            return Ok(None);
+        }
+        self.dai
+            .host_last_boot(&self.snapshot, self.customer, endpoint)
     }
 
     /// Returns the account a Windows endpoint reports as `reported`, by the
