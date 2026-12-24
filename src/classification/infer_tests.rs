@@ -33,7 +33,7 @@ fn classify_set(
     ));
     let mut inputs = matcher.inputs();
     add(&mut inputs);
-    inputs.classify(set, NOW)
+    inputs.classify(set, None, NOW)
 }
 
 /// Returns the value and grade of each field that has a value, the conflicts
@@ -710,7 +710,7 @@ fn without_a_pack_a_computed_device_is_empty() {
         "SSH-2.0-AcmeSwitch",
     );
     assert_eq!(
-        inputs.classify(&DaiOperatorClassification::default(), NOW),
+        inputs.classify(&DaiOperatorClassification::default(), None, NOW),
         DaiDeviceClassification {
             computed_at: Some(NOW),
             ..DaiDeviceClassification::default()
@@ -1268,7 +1268,7 @@ fn role_type_candidates_keep_all_grades_and_respect_existing_types() {
         add_roles: [DaiDeviceRole::Printer].into(),
         ..Default::default()
     };
-    let result = matcher.inputs().classify(&set, NOW);
+    let result = matcher.inputs().classify(&set, None, NOW);
     assert_eq!(result.roles[0].origin, DaiInferenceOrigin::DeviceOperator);
     assert_eq!(result.device_type.value(), Some(&DaiDeviceType::Printer));
     assert_eq!(

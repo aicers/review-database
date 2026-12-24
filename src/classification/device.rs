@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::{
     DaiConfidence, DaiDeviceRole, DaiDeviceType, DaiInferenceOrigin, DaiInputKind, DaiOsFamily,
@@ -11,8 +12,9 @@ use super::{
 };
 
 /// The classification of a device: the type, OS and vendor an operator set on
-/// it or, where none is set, inferred from its observations with the applied
-/// classification pack.
+/// it or, where none is set, what an endpoint on it reports of its host or
+/// else what is inferred from its observations with the applied classification
+/// pack.
 ///
 /// It is stored apart from the observations, which it never changes, and is
 /// empty, as [`default`](Self::default) is, for a device never computed.
@@ -91,14 +93,15 @@ use super::{
 /// advertised name, DHCP server evidence `true` or `false`, and vendor class evidence the
 /// matching text. Operator-added roles replace these with origin
 /// `DeviceOperator`, no grade and no evidence; removed roles never appear.
-/// Without an applied pack only added roles appear.
+/// Without an applied pack only added and self-reported roles appear.
 ///
 /// Only a type with no operator value and no pack candidate is filled from
 /// roles. Domain controller, DNS server and DHCP server yield `Server`;
 /// printer yields `Printer`; `iot_candidate` and shared IP owner yield no type.
 /// Each yielding rule contributes a candidate capped at `Medium`; an added
 /// role contributes one at `Medium` without a rule id. Evidence has kind
-/// `Role` and the role name. One resulting type takes the highest grade and
+/// `Role` and the role name. A self-reported type prevents it, like one an
+/// operator set. One resulting type takes the highest grade and
 /// origin `Pack`, including for an added role. Both types cause conflict
 /// regardless of grade. The same order and limit of 16 apply, with absent
 /// rule ids first. Any existing pack candidate, including a low-grade one
@@ -116,16 +119,65 @@ use super::{
 /// no candidate left such a field is empty.
 ///
 /// Fingerprint labels form another operator layer after the device override
-/// and before the pack. Type and vendor each use the first label setting the
+/// and before the self-report and the pack. Type and vendor each use the first label setting the
 /// field; OS uses one label only, when the override sets neither family nor
 /// name. Labels are ordered DHCP before SYN, later set time, then smaller
 /// hash. Their values have origin `FingerprintOperator`, without grade,
-/// evidence or conflict candidates. Open OS fields use pack candidates of
-/// the selected family and name as above; operator layers never mix OS values.
+/// evidence or conflict candidates. Open OS fields use the self-report and pack
+/// candidates of the selected family and name; operator layers never mix OS values.
 /// A labelled type also takes precedence over a type inferred from roles.
 ///
-/// The same inputs, pack, labels and operator's classification always give the same
-/// classification, apart from [`computed_at`](Self::computed_at).
+/// # The self-report
+///
+/// Between what an operator set, on the device or on a fingerprint, and the
+/// pack comes what an endpoint on the device reports of its host. It is taken
+/// from its os and hardware tables, never from its software or port table, and
+/// only as long as a table is *usable*: confirmed within the last 30 days and
+/// later than the time until which the key of the endpoint last counted as
+/// duplicated. Turning the kind `HostState` off does not end it before the 30
+/// days are over.
+///
+/// The *self-report* is that of the endpoint whose usable os table was
+/// confirmed last, of several at the same time the one with the smallest id.
+/// Without a usable os table there is none. It gives
+///
+/// - the OS family of the endpoint's enrollment;
+/// - the OS name and version by the row of `host_os.jsonl` that matches its os
+///   table ([`PackHostOsRule`](crate::PackHostOsRule));
+/// - for a Windows endpoint the type by its `domain_role`: `Server` for
+///   `server`, `member_server` and `domain_controller`, `Workstation` for
+///   `workstation` and `member_workstation`;
+/// - for a Windows endpoint with the `domain_role` `domain_controller` the role
+///   of that name;
+/// - the vendor by the row of `host_vendor.jsonl` that equals the vendor text
+///   of its hardware table, if that is usable.
+///
+/// A text no row matches gives no value. Without an applied pack, or with one
+/// of format 2, the family, the type and the role are still given.
+///
+/// The order holds for each field on its own: a field neither an operator set
+/// nor the self-report gives is chosen from the candidates. A self-reported
+/// value has the origin `SelfReport` and the grade `High`, and neither evidence
+/// nor conflict candidates, whatever the pack yields. The OS is still chosen in
+/// the order family, name, version, and a self-reported name counts only if the
+/// chosen family is the self-reported one, a self-reported version only if the
+/// chosen name is. So below a self-reported name without a version a version of
+/// the pack counts, if a rule yields it with that name.
+///
+/// The roles are those of the self-report and of the pack together. One that
+/// both give has the origin `SelfReport`. The roles an operator adds and
+/// removes apply to all.
+///
+/// [`self_report`](Self::self_report) says which endpoint's self-report was
+/// used, even if values an operator set hide all of it.
+///
+/// **A limit:** a device with several endpoints, such as a PC with two
+/// operating systems, takes over the values of the one confirmed last whenever
+/// it is computed, and can report a change of the OS each time.
+///
+/// The same inputs, pack, labels, self-report and operator's classification
+/// always give the same classification, apart from
+/// [`computed_at`](Self::computed_at).
 ///
 /// # When it is computed
 ///
@@ -140,6 +192,18 @@ use super::{
 /// observation that only widens the seen times of rows computes nothing. A
 /// DHCP fingerprint of a MAC no device holds counts once one does.
 ///
+/// A device is also computed again when an endpoint is put on it or leaves it,
+/// and after an os or hardware table of one of its endpoints was stored or
+/// became usable, at the latest when
+/// [`Store::process_dai_endpoints`](crate::Store::process_dai_endpoints)
+/// processes the endpoint next. A confirmation that only makes another endpoint
+/// the one confirmed last computes nothing; the next computation, whatever
+/// causes it, uses that endpoint. Nothing is stored when a table stops being
+/// usable, so a caller looks for such devices once a day with
+/// [`Store::dai_expired_self_reports`](crate::Store::dai_expired_self_reports)
+/// and has them computed with
+/// [`Store::recompute_dai_self_reports`](crate::Store::recompute_dai_self_reports).
+///
 /// Applying another classification pack, a rollback included, computes
 /// nothing itself but starts a recompute of every device:
 /// [`Store::recompute_dai_customer`](crate::Store::recompute_dai_customer),
@@ -148,7 +212,8 @@ use super::{
 /// turn comes, or one of its inputs changes, a device keeps the
 /// classification of the earlier pack. A result of a pack that is no longer
 /// applied is never written after the apply that replaced the pack. With no
-/// pack applied only operator values and types filled from added roles remain.
+/// pack applied only operator values, types filled from added roles and what
+/// the self-report gives without a pack remain.
 ///
 /// # Version and change history
 ///
@@ -159,8 +224,8 @@ use super::{
 /// `classification.os_version` or `classification.vendor`, with
 /// `{ value, grade, origin }` as JSON, the grade being `null` for a value an
 /// operator set, or `null` for no value, before and after. A change of only
-/// the evidence, the conflict candidates, the pack version or the computation
-/// time is stored without a version step. Role value, grade or origin
+/// the evidence, the conflict candidates, the pack version, the endpoint of the
+/// self-report or the computation time is stored without a version step. Role value, grade or origin
 /// changes are recorded under `classification.roles` as arrays of
 /// `{ value, grade, origin }` in vocabulary order, or `null` for no roles,
 /// in the same version step and entry. Role evidence alone changes no version.
@@ -189,14 +254,18 @@ pub struct DaiDeviceClassification {
     /// When it was computed, in nanoseconds since the UNIX epoch; `None` if
     /// it never was.
     pub computed_at: Option<i64>,
+    /// The endpoint whose self-report was used, also if values an operator set
+    /// hide all of it; `None` if there was none.
+    // The last field: a stored classification of release 0.99.1 ends before it.
+    pub self_report: Option<Uuid>,
 }
 
 /// The value of a field with its grade and origin.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaiInferredValue<T> {
     pub value: T,
-    /// How sure the pack's rules make the value; `None` for a value an
-    /// operator set.
+    /// How sure the pack's rules make the value, `High` for a self-reported
+    /// one; `None` for a value an operator set.
     pub grade: Option<DaiConfidence>,
     pub origin: DaiInferenceOrigin,
 }
@@ -267,7 +336,8 @@ impl DaiOperatorClassification {
 pub struct DaiInferredField<T> {
     /// The value; `None` if the field is empty or in conflict.
     pub inferred: Option<DaiInferredValue<T>>,
-    /// The candidates that gave the value; none for a value an operator set.
+    /// The candidates that gave the value; none for a value an operator set or
+    /// an endpoint reported.
     pub evidence: Vec<DaiInferenceEvidence>,
     /// The candidates of the values that share the highest grade, if the
     /// field is in conflict; otherwise empty. A value whose candidates are
@@ -296,7 +366,7 @@ pub struct DaiConflictCandidate<T> {
     pub evidence: DaiInferenceEvidence,
 }
 
-/// A role inferred for a device.
+/// A role of a device.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaiInferredRole {
     pub role: DaiDeviceRole,
@@ -384,11 +454,28 @@ impl DaiDeviceClassification {
 impl<T> DaiInferredField<T> {
     /// Returns the field with the value an operator set on the device.
     pub(super) fn set_by_operator(value: T) -> Self {
+        Self::without_evidence(value, None, DaiInferenceOrigin::DeviceOperator)
+    }
+
+    /// Returns the field with the value an endpoint on the device reported.
+    pub(super) fn reported(value: T) -> Self {
+        Self::without_evidence(
+            value,
+            Some(DaiConfidence::High),
+            DaiInferenceOrigin::SelfReport,
+        )
+    }
+
+    fn without_evidence(
+        value: T,
+        grade: Option<DaiConfidence>,
+        origin: DaiInferenceOrigin,
+    ) -> Self {
         Self {
             inferred: Some(DaiInferredValue {
                 value,
-                grade: None,
-                origin: DaiInferenceOrigin::DeviceOperator,
+                grade,
+                origin,
             }),
             evidence: Vec::new(),
             conflict: Vec::new(),

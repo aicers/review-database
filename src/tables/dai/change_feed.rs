@@ -37,10 +37,18 @@
 //! checks appends (see `check`). No device name, account name or identifier
 //! value is stored.
 //!
+//! # Self-reports
+//!
+//! The kinds of [`push_classification`] are written for an observation and for
+//! a host state table (see `self_report`), whose observed time is that of the
+//! change. What only an endpoint starting or ceasing to report on a device
+//! changes is written by neither.
+//!
 //! # Learning periods
 //!
-//! Three periods of 7 days hold back a change an observation makes, never the
-//! rows it is about, so what is first seen in one is not reported afterwards:
+//! Three periods of 7 days hold back a change an observation or a table makes,
+//! never the rows it is about, so what is first seen in one is not reported
+//! afterwards:
 //! that of the customer, from its last-enabled time, for every kind but an
 //! opened conflict; that of the device, from its creation, for services and
 //! software; and that of the account, from its first seen time, for the
@@ -67,8 +75,8 @@ use super::{
     retention::HistoryStarts,
 };
 use crate::classification::{
-    DaiConfidence, DaiDeviceClassification, DaiDeviceRole, DaiDeviceType, DaiInferredField,
-    DaiOsFamily,
+    DaiConfidence, DaiDeviceClassification, DaiDeviceRole, DaiDeviceType, DaiInferenceOrigin,
+    DaiInferredField, DaiInferredRole, DaiOsFamily,
 };
 
 /// The most changes one
@@ -177,19 +185,24 @@ pub enum DaiFeedChange {
     /// An observation created a device, also when it did because the
     /// identifier's evidence aged out on another device.
     NewDevice { device: DaiFeedDevice },
-    /// The type of a device changed from one value to another.
+    /// The type of a device changed from one value to another. Not reported if
+    /// an endpoint reported exactly one of the two, as when an endpoint is
+    /// installed: that is no change of the device.
     DeviceTypeChanged {
         device: DaiFeedDevice,
         before: DaiDeviceType,
         after: DaiDeviceType,
     },
-    /// The OS family of a device changed from one value to another.
+    /// The OS family of a device changed from one value to another, with the
+    /// same exception.
     OsChanged {
         device: DaiFeedDevice,
         before: DaiOsFamily,
         after: DaiOsFamily,
     },
-    /// The roles of a device changed.
+    /// The roles of a device changed. A role an endpoint reports is left out if
+    /// the device had no self-report before, one it reported if it has none
+    /// after.
     RolesChanged {
         device: DaiFeedDevice,
         added: BTreeSet<DaiDeviceRole>,
@@ -297,7 +310,9 @@ pub enum DaiDeviceCheck {
     /// value the row was found by, an input seen within the last 30 days has
     /// to give it, and user agents alone do not count beside a recent one of
     /// Windows 10. A match by the same name and version stays without a
-    /// recent input.
+    /// recent input. A value an endpoint reported needs no input, only that
+    /// the os table it came from is usable, and a match by the same name and
+    /// version stays without that too.
     EolOs,
     /// The network sees the device, but no endpoint was seen on it for the
     /// number of days set.
@@ -459,7 +474,11 @@ fn is_sure(grade: Option<DaiConfidence>) -> bool {
 }
 
 /// Returns the values of `before` and `after` if both have one of grade
-/// medium or higher and the two differ. A field in conflict has no value.
+/// medium or higher, the two differ, and both or neither is self-reported. A
+/// field in conflict has no value.
+///
+/// A value an endpoint reports in the place of one inferred before, or the other
+/// way round, tells of the endpoint and not of a change of the device.
 fn changed_value<T: Copy + PartialEq>(
     before: &DaiInferredField<T>,
     after: &DaiInferredField<T>,
@@ -469,10 +488,40 @@ fn changed_value<T: Copy + PartialEq>(
             .inferred
             .as_ref()
             .filter(|inferred| is_sure(inferred.grade))
-            .map(|inferred| inferred.value)
+            .map(|inferred| (inferred.value, is_self_reported(inferred.origin)))
     };
-    let (before, after) = (sure(before)?, sure(after)?);
-    (before != after).then_some((before, after))
+    let ((before, was_reported), (after, is_reported)) = (sure(before)?, sure(after)?);
+    (before != after && was_reported == is_reported).then_some((before, after))
+}
+
+fn is_self_reported(origin: DaiInferenceOrigin) -> bool {
+    origin == DaiInferenceOrigin::SelfReport
+}
+
+/// Returns the roles of `classification` of grade medium or higher that
+/// `other`, the classification it replaces or that replaces it, has not.
+///
+/// A self-reported one is left out if `other` used no self-report: the endpoint
+/// told of it when it came, or no longer does.
+fn roles_missing_in(
+    classification: &DaiDeviceClassification,
+    other: &DaiDeviceClassification,
+) -> BTreeSet<DaiDeviceRole> {
+    let sure = |entry: &&DaiInferredRole| is_sure(entry.grade);
+    let others: BTreeSet<_> = other
+        .roles
+        .iter()
+        .filter(sure)
+        .map(|entry| entry.role)
+        .collect();
+    classification
+        .roles
+        .iter()
+        .filter(sure)
+        .filter(|entry| !others.contains(&entry.role))
+        .filter(|entry| other.self_report.is_some() || !is_self_reported(entry.origin))
+        .map(|entry| entry.role)
+        .collect()
 }
 
 /// Adds to `changes` that an observation created `device`.
@@ -480,9 +529,12 @@ pub(super) fn push_created(changes: &mut Vec<FeedChange>, device: Uuid) {
     changes.push(FeedChange::NewDevice { device });
 }
 
-/// Adds to `changes` what an observation changed of the type, the OS family
-/// and the roles of `device`, whose stored classification `before` it
-/// replaces by `after`.
+/// Adds to `changes` what an observation, or a host state table, changed of
+/// the type, the OS family and the roles of `device`, whose stored
+/// classification `before` it replaces by `after`.
+///
+/// A change that comes only from an endpoint starting or ceasing to report on
+/// the device is none: see [`changed_value`] and [`roles_missing_in`].
 ///
 /// It adds nothing if `before` was computed with another pack version, or
 /// with none or never while a pack is applied now, since the difference may
@@ -512,20 +564,13 @@ pub(super) fn push_classification(
             after,
         });
     }
-    let sure_roles = |classification: &DaiDeviceClassification| -> BTreeSet<DaiDeviceRole> {
-        classification
-            .roles
-            .iter()
-            .filter(|entry| is_sure(entry.grade))
-            .map(|entry| entry.role)
-            .collect()
-    };
-    let (before, after) = (sure_roles(before), sure_roles(after));
-    if before != after {
+    let added = roles_missing_in(after, before);
+    let removed = roles_missing_in(before, after);
+    if !added.is_empty() || !removed.is_empty() {
         changes.push(FeedChange::RolesChanged {
             device,
-            added: after.difference(&before).copied().collect(),
-            removed: before.difference(&after).copied().collect(),
+            added,
+            removed,
         });
     }
 }

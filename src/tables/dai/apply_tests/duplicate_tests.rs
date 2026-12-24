@@ -7,6 +7,7 @@ use super::super::conflict::ConflictRow;
 use super::super::duplicate_candidate::{set_before_commit_hook, set_computed_hook};
 use super::super::observed::{ObservedRow, mac_text};
 use super::super::operator::set_before_operation_commit_hook;
+use super::super::self_report::ClassificationRow;
 use super::super::unknown_fingerprints::set_after_read_snapshot_hook;
 use super::*;
 use crate::{
@@ -188,7 +189,10 @@ impl Fixture {
         self.put(
             super::super::super::DAI_DEVICE_CLASSIFICATION,
             &device_key(CUSTOMER, dev(n)),
-            &classification,
+            &ClassificationRow {
+                result: classification,
+                ..ClassificationRow::default()
+            },
         );
     }
 

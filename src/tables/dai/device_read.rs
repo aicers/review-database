@@ -341,8 +341,8 @@ pub struct DaiDeviceFilter {
     /// Matches a device whose `[first seen, last seen]` overlaps it; a
     /// device with no seen times never matches.
     pub seen: Option<DaiTimeRange>,
-    /// The device types, inferred or set by an operator. Like OS family and
-    /// vendor filters, it matches no empty or conflicting field.
+    /// The device types, of any origin. Like OS family and vendor filters, it
+    /// matches no empty or conflicting field.
     pub device_types: Option<Vec<DaiDeviceType>>,
     /// Matches at least one stored role, of any grade or origin.
     pub roles: Option<Vec<DaiDeviceRole>>,
@@ -546,6 +546,9 @@ pub struct DaiSoftware {
 /// pack version used for the device computation, matching that computation's
 /// classification pack version; this type does not expose it as a field.
 ///
+/// The software installed on the hosts of the device makes no product; see
+/// [`Store::dai_device_software`](crate::Store::dai_device_software).
+///
 /// Product rows do not store seen times. Version times are derived from source
 /// strings in the same snapshot as the rest of the device detail, so sightings
 /// that only widen times are reflected without rebuilding products. See
@@ -556,6 +559,11 @@ pub struct DaiSoftwareProduct {
     pub name: String,
     /// The applied pack's display name, falling back to the canonical name.
     pub display: String,
+    /// The distinct versions the hosts of the device report for the product, in
+    /// text order: those of the rows of its endpoints' usable software tables
+    /// whose name equals the display name the pack gives, ignoring case. Empty
+    /// if the pack gives none. They come before the observed `versions`.
+    pub host_versions: Vec<String>,
     /// Distinct versions, newest last seen first, then version text with absent
     /// text last. An absent version is represented by `None` and occurs at most
     /// once.
@@ -1307,7 +1315,13 @@ impl Dai<'_> {
             fixed_ips: row.fixed_ips.iter().cloned().collect(),
             ip_history,
             services,
-            software_products: self.device_software_products(&snapshot, &prefix, &tables)?,
+            software_products: self.device_software_products(
+                &snapshot,
+                (customer, &prefix),
+                &row.endpoints()?,
+                &tables,
+                now,
+            )?,
             software,
             dhcp_fingerprints,
             observed_attributes,

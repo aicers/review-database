@@ -270,8 +270,8 @@ pub struct DaiResolveAnswer {
     pub owner_device: Option<Uuid>,
     /// The owner's representative name, absent when unnamed or unowned.
     pub owner_device_name: Option<String>,
-    /// The type, OS, vendor and roles, inferred or set by an operator, the device
-    /// has now, when `subject` names one.
+    /// The type, OS, vendor and roles, of any origin, the device has now, when
+    /// `subject` names one.
     pub classification: Option<DaiClassificationSummary>,
     /// The criticality an operator set of the device `subject` names, as it
     /// is now; `None` if it is not set, which is not the same as normal, or

@@ -122,7 +122,7 @@ pub(super) struct HeadRow {
     pub(super) confirmed_at: i64,
     pub(super) host_name: String,
     pub(super) content_hash: String,
-    partial: bool,
+    pub(super) partial: bool,
 }
 
 /// The stored value of a `dai host snapshots` row: a set of held parts.
@@ -798,6 +798,21 @@ impl Dai<'_> {
         )
     }
 
+    /// Returns the head of the table `id` of the customer as `reader` sees it,
+    /// not read for update, or `None` if none was received.
+    pub(super) fn host_table_head_seen_by(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        customer: u32,
+        id: DaiHostTableId,
+    ) -> Result<Option<HeadRow>> {
+        Self::value_in(
+            reader,
+            &self.host_state,
+            &state_key(customer, Section::Head, id),
+        )
+    }
+
     /// Returns whether an interface table of the customer's `endpoint` was ever
     /// received.
     pub(super) fn has_interface_table(
@@ -903,12 +918,7 @@ impl Dai<'_> {
     ) -> Result<Option<DaiHostState>> {
         let id = DaiHostTableId { endpoint, table };
         let snapshot = self.db.snapshot();
-        let Some(head) = Self::value_in::<HeadRow>(
-            &snapshot,
-            &self.host_state,
-            &state_key(customer, Section::Head, id),
-        )?
-        else {
+        let Some(head) = self.host_table_head_seen_by(&snapshot, customer, id)? else {
             return Ok(None);
         };
         let rows = self.host_table_rows(&snapshot, customer, id)?;
@@ -950,7 +960,7 @@ impl Dai<'_> {
     /// `reader` sees them.
     pub(super) fn host_table_rows(
         &self,
-        reader: &impl DaiRead,
+        reader: &(impl DaiRead + ?Sized),
         customer: u32,
         id: DaiHostTableId,
     ) -> Result<DaiHostRows> {

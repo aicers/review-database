@@ -1,25 +1,30 @@
 //! What the tables an endpoint sends of itself make of its device: its first
-//! one, the MACs, the machine account and the host name, and which other
-//! devices are the same machine.
+//! one, the MACs, the machine account, the host name and the classification,
+//! and which other devices are the same machine.
 //!
 //! [`Dai::follow_host_tables`] is the last step of the processing of endpoints
-//! (see `endpoint`) and part of its transaction. It goes by the interface and
-//! os tables as they are stored (see `host_state`), and only for an endpoint
-//! one of whose tables was stored or confirmed since it last did, that is on
-//! another device since, as after a detachment, whose wait for its first device
-//! is over, or that the record in memory does not know, as after a restart. Going
-//! by the same tables again changes nothing.
+//! (see `endpoint`) and part of its transaction. It goes by the interface, os
+//! and hardware tables as they are stored (see `host_state`), and only for an
+//! endpoint one of whose tables was stored or confirmed since it last did, that
+//! is on another device since, as after a detachment, whose wait for its first
+//! device is over, or that the record in memory does not know, as after a restart.
+//! Going by the same tables again changes nothing.
 //!
 //! For all endpoints one after the other, it
 //!
-//! 1. gives an endpoint without a device one ([`Dai::first_device`]), and the
-//!    device what no other one holds ([`Dai::attach`]);
+//! 1. gives an endpoint without a device one ([`Dai::first_device`]), has the
+//!    device computed again if the os and hardware tables of its endpoints are
+//!    not those it was computed with ([`Dai::follow_state_tables`]), and gives
+//!    it what no other one holds ([`Dai::attach`]);
 //! 2. records a conflict over each machine account another device holds;
 //! 3. decides what follows from each MAC another device holds (see
 //!    `auto_merge`).
 //!
 //! The changes have the source `HostState` at the time the tables were
-//! confirmed. Nothing but the conflicts is written to the change feed.
+//! confirmed: those of the second part of step 1 when the later one of the os
+//! and hardware tables used was, the others when the later one of the interface
+//! and os tables was. Only the conflicts and the changes of the type, the OS
+//! family and the roles of a device are written to the change feed.
 //!
 //! No error message or log line here holds a MAC, a host name or an account.
 
@@ -27,21 +32,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use review_protocol::types::{
-    DaiHostOsFamily, DaiHostOsRow, DaiHostRows, DaiHostTable, DaiHostTableId, DaiObservationKind,
+    DaiHostOsFamily, DaiHostOsRow, DaiHostRows, DaiHostTable, DaiHostTableId,
 };
 use uuid::Uuid;
 
 use super::{
     Dai, DaiEndpointReportTimes, DaiVdiState, Txn,
     auto_merge::{Claimant, Fit},
-    classify::Classifier,
     cursor::DAY,
-    device::{ChangeSource, DeviceEdits, Identifier, IdentifierKind, NameSource},
+    device::{DeviceEdits, Identifier, IdentifierKind, NameSource},
     duplicate_candidate::DevicePair,
     endpoint::{EndpointRow, ReportRow, endpoint_key},
     host_mac::{Adapter, table_macs},
     host_state::HeadRow,
-    kind_number,
     operator::normalize_machine_account,
 };
 
@@ -77,6 +80,7 @@ impl From<&HeadRow> for TableStamp {
 pub(super) struct TablesSeen {
     interface: Option<TableStamp>,
     os: Option<TableStamp>,
+    hardware: Option<TableStamp>,
     device: Option<Uuid>,
     /// Until when the endpoint waits for its first device, itself excluded.
     waits_until: Option<i64>,
@@ -133,8 +137,10 @@ impl Subject {
 
 /// What becomes of an endpoint without a device.
 enum First {
-    /// It is on this device now.
+    /// It is on this device now, which was there before.
     On(Uuid),
+    /// It is on this device, which was created for it.
+    Created(Uuid),
     /// It waits until this time, itself excluded.
     Waits(i64),
     /// It has no usable interface table.
@@ -165,11 +171,6 @@ fn machine_account(host_name: &str, os: &DaiHostOsRow) -> Option<String> {
     normalize_machine_account(&format!("{name}$@{domain}")).ok()
 }
 
-/// The source of the changes a table makes to a device.
-fn table_source() -> ChangeSource {
-    ChangeSource::Observation(kind_number(DaiObservationKind::HostState))
-}
-
 impl Dai<'_> {
     /// Goes, within `txn` at `now`, by the tables of those of `reported`, the
     /// endpoints to process with the time of the latest report of each, that
@@ -189,14 +190,18 @@ impl Dai<'_> {
             let head =
                 |table| self.host_table_head_in(txn, customer, DaiHostTableId { endpoint, table });
             let (interface, os) = (head(DaiHostTable::Interface)?, head(DaiHostTable::Os)?);
+            let hardware = head(DaiHostTable::Hardware)?;
+            let has_state = os.is_some() || hardware.is_some();
             let mut tables = TablesSeen {
                 interface: interface.as_ref().map(TableStamp::from),
                 os: os.as_ref().map(TableStamp::from),
+                hardware: hardware.as_ref().map(TableStamp::from),
                 device: self.device_of_endpoint(txn, customer, endpoint)?,
                 waits_until: None,
             };
             if let Some(before) = seen.tables_seen(customer, endpoint)
                 && (&before.interface, &before.os) == (&tables.interface, &tables.os)
+                && before.hardware == tables.hardware
                 && before.device == tables.device
                 && before.waits_until.is_none_or(|until| now < until)
             {
@@ -205,9 +210,21 @@ impl Dai<'_> {
             let reported = (endpoint, last_report);
             let subject = self.subject(txn, customer, reported, (interface, os), now)?;
             let mut edits = DeviceEdits::default();
-            if tables.device.is_none() {
+            if let Some(device) = tables.device {
+                self.follow_state_tables(txn, customer, device, now)?;
+            } else {
                 match self.first_device(txn, customer, &subject, now, &mut edits)? {
-                    First::On(device) => tables.device = Some(device),
+                    First::On(device) => {
+                        if has_state && let Some(time) = subject.confirmed_at() {
+                            // Written first, so that what the tables change
+                            // of the classification has its own time.
+                            let edits = std::mem::take(&mut edits);
+                            self.flush_table_changes(txn, customer, edits, time, now)?;
+                            self.follow_state_tables(txn, customer, device, now)?;
+                        }
+                        tables.device = Some(device);
+                    }
+                    First::Created(device) => tables.device = Some(device),
                     First::Waits(until) => tables.waits_until = Some(until),
                     First::None => {}
                 }
@@ -380,15 +397,23 @@ impl Dai<'_> {
                 }
             }
         }
-        let device = match found {
-            Some(device) => device,
-            None => edits.create(&Identifier::endpoint(endpoint), time).0,
+        let device = if let Some(device) = found {
+            device
+        } else {
+            let (device, edit) = edits.create(&Identifier::endpoint(endpoint), time);
+            // Also without a MAC: the entry of its creation has all values.
+            edit.mark_inputs_changed();
+            device
         };
         self.put_endpoint_on(txn, customer, endpoint, device, time, edits)?;
         edits
             .existing(self, txn, customer, device)?
             .touch(time, time.max(subject.last_report));
-        Ok(First::On(device))
+        Ok(if found.is_some() {
+            First::On(device)
+        } else {
+            First::Created(device)
+        })
     }
 
     /// Returns the device of the virtual desktop (VDI) that the endpoint of
@@ -513,8 +538,7 @@ impl Dai<'_> {
             self.record_host_name(txn, customer, subject.endpoint, name)?;
         }
         if let Some(time) = confirmed_at {
-            let classifier = Classifier::new(now);
-            edits.flush(self, txn, customer, table_source(), time, &classifier)?;
+            self.flush_table_changes(txn, customer, edits, time, now)?;
         }
         Ok(Linked {
             claimant: Claimant {

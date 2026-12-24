@@ -3,10 +3,13 @@
 //!
 //! A pack is a versioned archive of rule tables that tell a device's type,
 //! operating system, vendor and roles from what was observed of it, and of
-//! the dates operating systems stop getting security updates. Only packs of
-//! format 2 are taken. The caller verifies the archive's signature, unpacks
-//! it and checks its size and file hashes; this module checks the parsed
-//! [`ClassificationPack`] and stores it with the original archive.
+//! the dates operating systems stop getting security updates. Packs of format
+//! 2 and 3 are taken. Format 3 added two files, `host_vendor.jsonl` and
+//! `host_os.jsonl`, which translate the texts an endpoint reports of its host
+//! into the pack's names; a pack of format 2 counts as having neither. The
+//! caller verifies the archive's signature, unpacks it and checks its size and
+//! file hashes; this module checks the parsed [`ClassificationPack`] and stores
+//! it with the original archive.
 //!
 //! Two column families hold the versions, both keyed by version: `dai
 //! classification packs` holds their records and `dai classification pack
@@ -24,13 +27,18 @@
 //! the lock, so the tables always end as those of the version applied last.
 //!
 //! [`infer`](self::infer) matches the inputs of a device against the tables;
-//! the DAI tables read the inputs and store the result. A transaction that
+//! the DAI tables read the inputs and store the result. What an endpoint
+//! reports of its host goes before what the pack infers; [`host`](self::host)
+//! makes the values of it. A transaction that
 //! stores one takes the tables with [`Classification::tables_for`], which
 //! keeps it from committing after an apply that replaced them.
 
 mod device;
+mod host;
 mod infer;
 pub(crate) use infer::{class_id_text, raised_ttl};
+#[cfg(test)]
+mod host_tests;
 #[cfg(test)]
 mod infer_tests;
 mod pack;
@@ -51,7 +59,6 @@ use rocksdb::{ColumnFamily, IteratorMode, OptimisticTransactionDB, Transaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub(crate) use self::infer::{DeviceInputs, Matcher};
 pub use self::{
     device::{
         DaiClassificationSummary, DaiConflictCandidate, DaiDeviceClassification,
@@ -59,10 +66,11 @@ pub use self::{
         DaiInferredValue, DaiOperatorClassification,
     },
     pack::{
-        ClassificationPack, PackChanges, PackDhcpRule, PackEolRow, PackManifest, PackMdnsRule,
-        PackNormalizeKind, PackNormalizeRow, PackOuiRule, PackPatternRule, PackProductRow,
-        PackProtocol, PackResult, PackRoleRule, PackRuleChanges, PackService, PackSource,
-        PackSourceChange, PackSourceFile, PackSshRule, PackSynRule, PackUaField, PackUaMapRule,
+        ClassificationPack, PackChanges, PackDhcpRule, PackEolRow, PackHostOsRule,
+        PackHostVendorRule, PackManifest, PackMdnsRule, PackNormalizeKind, PackNormalizeRow,
+        PackOuiRule, PackPatternRule, PackProductRow, PackProtocol, PackResult, PackRoleRule,
+        PackRuleChanges, PackService, PackSource, PackSourceChange, PackSourceFile, PackSshRule,
+        PackSynRule, PackUaField, PackUaMapRule,
     },
     tables::{
         ClassificationOsFamily, ClassificationOsName, ClassificationProduct, ClassificationTables,
@@ -71,6 +79,10 @@ pub use self::{
         DaiConfidence, DaiDeviceRole, DaiDeviceType, DaiInferenceOrigin, DaiInputKind, DaiOsFamily,
         PackVersion, PackVersionError,
     },
+};
+pub(crate) use self::{
+    host::SelfReport,
+    infer::{DeviceInputs, Matcher},
 };
 use crate::{
     EXCLUSIVE, Store,
@@ -826,7 +838,8 @@ impl Store {
     ///
     /// Each device is classified with the staged pack and what an operator
     /// set on it, and compared with its stored classification, every field of
-    /// a device never computed counting as empty. All devices are read from
+    /// a device never computed counting as empty. What its endpoints report of
+    /// their hosts counts as it is usable at `now`. All devices are read from
     /// one database snapshot, and nothing is written: the caller stores the
     /// counts of the customers with
     /// [`set_classification_pack_preview`](Self::set_classification_pack_preview),
@@ -835,8 +848,10 @@ impl Store {
     ///
     /// For a customer whose recompute to the applied version is finished, it
     /// is the number of devices the recompute to the staged version changes,
-    /// if nothing else changes its devices in between. Before that the two
-    /// can differ.
+    /// if it runs at `now` and nothing else changes its devices in between.
+    /// Before that the two can differ.
+    ///
+    /// `now` is in nanoseconds since the UNIX epoch.
     ///
     /// The staged pack is read and compiled in each call, without blocking
     /// the operations on packs.
@@ -854,12 +869,13 @@ impl Store {
         &self,
         version: PackVersion,
         customer_id: u32,
+        now: i64,
     ) -> Result<u64> {
         let f = self.classification_families();
         f.record_in(version, &[ClassificationPackState::Staged])?;
         let tables = f.compile(version)?;
         self.dai()
-            .count_changed_devices(customer_id, Arc::new(tables))
+            .count_changed_devices(customer_id, Arc::new(tables), now)
     }
 
     /// Returns the records of every classification pack version ever staged,

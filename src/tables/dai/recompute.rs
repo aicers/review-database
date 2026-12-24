@@ -310,11 +310,13 @@ impl Dai<'_> {
 
     /// Returns how many devices of the customer `tables` would give a
     /// classification with another value, grade or origin than the stored
-    /// one, as one snapshot holds them.
+    /// one, as one snapshot holds them, with the host state tables usable at
+    /// `now`.
     pub(crate) fn count_changed_devices(
         &self,
         customer: u32,
         tables: Arc<ClassificationTables>,
+        now: i64,
     ) -> Result<u64> {
         let matcher = Matcher::new(tables);
         let snapshot = self.db.snapshot();
@@ -326,8 +328,8 @@ impl Dai<'_> {
             let (_, device) = decode_device_key(&key)?;
             let row: DeviceRow = super::super::deserialize(&value)?;
             let stored = self.classification_in(&snapshot, customer, device)?;
-            let staged = self.classify_with(&matcher, &snapshot, customer, device, &row, 0)?;
-            changed += u64::from(!staged.has_values_of(&stored));
+            let staged = self.classify_with(&matcher, &snapshot, customer, device, &row, now)?;
+            changed += u64::from(!staged.result.has_values_of(&stored));
         }
         Ok(changed)
     }

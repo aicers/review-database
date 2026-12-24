@@ -15,7 +15,7 @@ use review_protocol::types::{DaiDhcpClientMsg, DaiObservationBody as Body};
 
 use super::super::{
     device::device_prefix, device_retention::set_inputs_deleted_hook,
-    operator::set_before_operation_commit_hook,
+    operator::set_before_operation_commit_hook, self_report::ClassificationRow,
 };
 use super::*;
 use crate::{
@@ -200,7 +200,7 @@ impl Fixture {
         self.rows(FAMILY)
             .into_iter()
             .find(|(stored, _)| **stored == *key)
-            .map(|(_, value)| super::super::super::deserialize(&value).unwrap())
+            .map(|(_, value)| ClassificationRow::decode(&value).unwrap().result)
     }
 
     /// Returns the stored values of `device` as [`text`] shows them.
@@ -267,7 +267,7 @@ impl Fixture {
             stored,
             DaiDeviceClassification {
                 computed_at: stored.computed_at,
-                ..computed
+                ..computed.result
             }
         );
     }

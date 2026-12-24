@@ -19,6 +19,10 @@
 //!   A transaction adding or deleting one writes the MAC's identifier row
 //!   back, or deletes its key if there is none; a transaction attaching the
 //!   MAC to a device reads that row for update before it computes.
+//!
+//! What the endpoints of a device report of their hosts is no such input: a
+//! table is stored without computing a device. See `self_report` for how a
+//! computation missing one is found.
 
 use std::cell::OnceCell;
 
@@ -33,9 +37,10 @@ use super::{
     },
     device_read::{side_from_number, source_from_number},
     observed::{AttributeRow, ObservedRow, fingerprint_prefix},
+    self_report::ClassificationRow,
 };
 use crate::{
-    Map,
+    EXCLUSIVE, Map,
     classification::{
         ClassificationTables, DaiClassificationSummary, DaiDeviceClassification, Matcher,
     },
@@ -144,11 +149,32 @@ impl Dai<'_> {
         customer: u32,
         device: Uuid,
     ) -> Result<Option<DaiDeviceClassification>> {
-        Self::get_row(txn, &self.classifications, &device_key(customer, device))
+        Ok(self
+            .lock_classification_row(txn, customer, device)?
+            .map(|row| row.result))
+    }
+
+    /// Returns the stored row of the classification of `device`, read for
+    /// update within `txn`, or `None` if it was never computed.
+    pub(super) fn lock_classification_row(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        device: Uuid,
+    ) -> Result<Option<ClassificationRow>> {
+        txn.get_for_update_cf(
+            self.classifications.cf,
+            device_key(customer, device),
+            EXCLUSIVE,
+        )
+        .context("cannot read DAI tables")?
+        .map(|value| ClassificationRow::decode(&value))
+        .transpose()
     }
 
     /// Computes the classification of `device`, whose row is `row`, from the
-    /// inputs `txn` sees and what an operator set on it.
+    /// inputs `txn` sees, what an operator set on it and what its endpoints
+    /// report.
     ///
     /// The caller has read the stored classification for update and writes
     /// the result back, even an equal one. It has rebuilt fingerprint memberships
@@ -160,14 +186,15 @@ impl Dai<'_> {
         device: Uuid,
         row: &DeviceRow,
         classifier: &Classifier,
-    ) -> Result<DaiDeviceClassification> {
+    ) -> Result<ClassificationRow> {
         let matcher = classifier.matcher(self, txn)?;
         self.rebuild_software_products(txn, customer, device, matcher)?;
         self.classify_with(matcher, txn, customer, device, row, classifier.now)
     }
 
     /// Returns the classification `matcher` gives `device`, whose row is
-    /// `row`, from the inputs `reader` sees, as computed at `now`.
+    /// `row`, from the inputs `reader` sees, as computed at `now`, with the
+    /// host state tables it saw.
     pub(super) fn classify_with(
         &self,
         matcher: &Matcher,
@@ -176,7 +203,7 @@ impl Dai<'_> {
         device: Uuid,
         row: &DeviceRow,
         now: i64,
-    ) -> Result<DaiDeviceClassification> {
+    ) -> Result<ClassificationRow> {
         let mut inputs = matcher.inputs();
         inputs.set_dhcp_server(row.was_dhcp_server);
         if matcher.has_rules() {
@@ -209,7 +236,10 @@ impl Dai<'_> {
             }
         }
         let (set, origins) = self.fingerprint_operator_layers(reader, customer, device, row)?;
-        let mut result = inputs.classify(&set, now);
+        // Without a pack too: some of what a host reports needs none.
+        let state = self.state_tables(reader, customer, row, now)?;
+        let report = self.self_report(reader, customer, &state, matcher.tables())?;
+        let mut result = inputs.classify(&set, report.as_ref(), now);
         if origins.0
             && let Some(value) = &mut result.device_type.inferred
         {
@@ -238,7 +268,10 @@ impl Dai<'_> {
             }
         }
         set_shared_ip_owner(&mut result, self.owns_shared_ip(reader, customer, device)?);
-        Ok(result)
+        Ok(ClassificationRow {
+            result,
+            seen: state.into_seen(),
+        })
     }
 
     /// Returns the device a DHCP fingerprint of `mac` that `txn` adds or
@@ -272,10 +305,14 @@ impl Dai<'_> {
         customer: u32,
         device: Uuid,
     ) -> Result<DaiDeviceClassification> {
-        Ok(
-            Self::value_in(reader, &self.classifications, &device_key(customer, device))?
-                .unwrap_or_default(),
-        )
+        let stored = reader
+            .value(&self.classifications, &device_key(customer, device))
+            .context("cannot read DAI tables")?;
+        Ok(stored
+            .map(|value| ClassificationRow::decode(&value))
+            .transpose()?
+            .unwrap_or_default()
+            .result)
     }
 
     /// Returns the values of [`classification_in`](Self::classification_in).
@@ -289,7 +326,8 @@ impl Dai<'_> {
     }
 }
 
-/// Updates only the operator-owned shared-IP role, preserving all pack results.
+/// Updates only the operator-owned shared-IP role, preserving all other
+/// results.
 pub(super) fn set_shared_ip_owner(result: &mut DaiDeviceClassification, owns: bool) {
     use crate::classification::{DaiDeviceRole, DaiInferenceOrigin, DaiInferredRole};
 

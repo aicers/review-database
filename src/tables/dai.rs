@@ -84,8 +84,9 @@
 //! - `dai device attributes`: observed bodies keyed by customer, device, kind
 //!   and hash, with their latest attachment address;
 //! - `dai device classification`: the type, OS and vendor of each device, set
-//!   by an operator or inferred with a classification pack, keyed by customer
-//!   and device;
+//!   by an operator, reported by an endpoint on it (see `self_report`) or
+//!   inferred with a classification pack, with the os and hardware tables it was
+//!   computed with, keyed by customer and device;
 //! - `dai arp macs`, `dai arp ips` and `dai arp creations`: the state O20
 //!   (ARP) binding evidence decides from: the IP addresses each (customer,
 //!   site, MAC, VLAN) was last seen with, the switch candidate of each
@@ -259,7 +260,8 @@
 //! customer's deletion removes never cross; see `coverage`.
 //!
 //! The reads that answer operators and lookups (`resolve`, `device_read`
-//! and `status`, on the state `view` loads, `name_read` and `coverage`) read
+//! and `status`, on the state `view` loads, `host_read`, `name_read` and
+//! `coverage`) read
 //! through one database [`Snapshot`] each instead of a transaction, so each
 //! answers from one consistent state. Active query operations instead use optimistic transaction
 //! snapshots. Their site writes also take the customer policy guard and a global
@@ -297,6 +299,7 @@ mod hash;
 mod host;
 mod host_account;
 mod host_mac;
+mod host_read;
 mod host_state;
 mod name_read;
 mod netbios;
@@ -309,6 +312,7 @@ mod range;
 mod recompute;
 mod resolve;
 mod retention;
+mod self_report;
 mod shared_candidate;
 mod shared_ip;
 mod software_products;
@@ -393,6 +397,10 @@ pub use self::host::{
     DaiHostCollectionStatus, DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause,
 };
 pub use self::host_mac::{DaiMacEndpoint, DaiSharedMac};
+pub use self::host_read::{
+    DAI_HOST_READ_MAX_LIMIT, DaiDeviceHost, DaiHostPage, DaiHostPort, DaiHostReadError,
+    DaiHostSoftware, DaiHostTableRows, DaiHostTableSource,
+};
 pub use self::host_state::{DaiHostSnapshotOutcome, DaiHostState};
 pub use self::name_read::{DAI_NAMES_BY_ID_MAX_IDS, DaiNameById, DaiNames, DaiNamesByIdError};
 pub use self::netbios::{DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms};
@@ -414,6 +422,7 @@ pub use self::resolve::{
     DaiResolveAnswer, DaiResolveError, DaiResolveItem, DaiResolveItemError, DaiResolveOptions,
     DaiResolveWhen, DaiResolvedAccount, DaiSubjectKind,
 };
+pub use self::self_report::DAI_SELF_REPORT_MAX_DEVICES;
 pub use self::shared_candidate::{
     DaiSharedIpCandidate, DaiSharedIpCandidateError, DaiSharedIpCandidateState,
 };

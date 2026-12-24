@@ -91,7 +91,17 @@
 //!   `dai host snapshot parts` hold them, for 10 minutes from the first;
 //! - [`Store::confirm_dai_host_snapshots`] compares content hashes and
 //!   returns the tables to be sent in full;
-//! - [`Store::dai_host_state`] reads one table.
+//! - [`Store::dai_host_state`] reads one table of an endpoint;
+//! - [`Store::dai_device_hosts`], [`Store::dai_device_software`] and
+//!   [`Store::dai_device_ports`] read the os and hardware tables, the software
+//!   tables and the listening port tables of the endpoints on a device.
+//!
+//! The software and listening port tables are only read. Installed software
+//! makes no product or software string of a device, and open ports make no
+//! service and are no input of the role rules. [`Store::dai_device`] adds only
+//! the versions they give of the products the device has. What the interface, os
+//! and hardware tables make of a device is said under "Endpoints and MACs" and
+//! "Classification".
 //!
 //! A table is *complete* if its `partial` is false: what it does not hold is
 //! not on the host, and one without rows is empty, which is not the same as a
@@ -328,12 +338,17 @@
 //! 5. It passes an endpoint there also after a re-approval that changed whether
 //!    it is a VDI, if that is to count before the next report of the endpoint.
 //! 6. It passes an endpoint there also when it stored or confirmed the
-//!    endpoint's interface or os table, and every endpoint at least once an
-//!    hour, reported meanwhile or not, so that a wait for the first device ends
+//!    endpoint's interface, os or hardware table, and every endpoint at least once
+//!    an hour, reported meanwhile or not, so that a wait for the first device ends
 //!    in time. Passing one for which there is nothing to do costs a few reads.
 //! 7. About once a minute, for each customer with device identification on, it
 //!    calls [`Store::merge_dai_queued_devices`] with
 //!    [`DAI_MERGE_DEFAULT_MAX_COUNT`](crate::DAI_MERGE_DEFAULT_MAX_COUNT).
+//! 8. Once a day, for each customer with device identification on, it lists the
+//!    devices of [`Store::dai_expired_self_reports`] and passes them to
+//!    [`Store::recompute_dai_self_reports`], at most
+//!    [`DAI_SELF_REPORT_MAX_DEVICES`](crate::DAI_SELF_REPORT_MAX_DEVICES) at a
+//!    time; see "Classification".
 //!
 //! With device identification off nothing but the VDI state is written.
 //!
@@ -452,7 +467,9 @@
 //! its adapters, and so tells that both are one machine. By its interface and os
 //! tables (see "Host state tables" above) an endpoint gets its first device, the
 //! device gets the MACs, the machine account and the host name of the endpoint,
-//! and other devices with its MACs are merged into it or it into them.
+//! and other devices with its MACs are merged into it or it into them. The os and
+//! hardware tables also decide the classification of the device; see
+//! "Classification".
 //!
 //! A docking station that is passed around, or an endpoint that reports MACs of
 //! others, must not make one device of many. So two devices are merged without
@@ -493,9 +510,10 @@
 //! ## When the rules run
 //!
 //! [`Store::process_dai_endpoints`] applies them to an endpoint with a stored
-//! status report if its interface or os table was stored or confirmed since it
-//! last did, if the endpoint is on another device since, as after a detachment, a
-//! split or a merge, if a wait of it is over, and once after a restart.
+//! status report if its interface, os or hardware table was stored or confirmed
+//! since it last did, if the endpoint is on another device since, as after a
+//! detachment, a split or a merge, if a wait of it is over, and once after a
+//! restart.
 //! [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) keeps track of this
 //! in memory. A confirmation that is not recorded, as it is at most 1 hour later
 //! than the last, is none here. Applying the rules again to the same tables
@@ -503,9 +521,10 @@
 //!
 //! The changes have the source `HostState`
 //! ([`DaiChangeSource::Observation`](crate::DaiChangeSource::Observation)) at the
-//! `confirmed_at` of the tables. They are not in the change feed, except
-//! `ConflictOpened`: a new device is not reported there, as an operator approved
-//! its endpoint.
+//! `confirmed_at` of the tables. In the change feed are `ConflictOpened` and the
+//! changes of the type, the OS family and the roles, by the rules in "The change
+//! feed"; a new device is not reported there, as an operator approved its
+//! endpoint.
 //!
 //! ## The first device
 //!
@@ -810,18 +829,31 @@
 //! type, OS family or roles, a new service, a new version of SSH server
 //! software, the first use of a device by an account, one kind for
 //! privileged accounts and one for the others, and `ConflictOpened`, a
-//! conflict created or joined by another device, which
-//! [`Store::process_dai_endpoints`] writes too. Two, `CoverageLow` and
+//! conflict created or joined by another device.
+//! [`Store::process_dai_endpoints`] writes `ConflictOpened` and the changes of
+//! the type, the OS family and the roles too. Two, `CoverageLow` and
 //! `CoverageRecovered`, are written by [`Store::evaluate_dai_coverage`], and
 //! the last one, `CheckMatched`, by [`Store::evaluate_dai_checks`]. The
 //! functions say when. A change made by an operator, an import, a merge, a
-//! split, retention or the recompute after a pack change is not in the feed,
-//! although a check a device matches because of one is. Nothing is in it of
-//! the customer's first 7 days after device identification was last turned
-//! on, except `ConflictOpened`, which is written then too. The feed starts
+//! split, retention, the recompute after a pack change or that of expired
+//! self-reports is not in the feed, although a check a device matches because of
+//! one is. Nothing is in it of the customer's first 7 days after device
+//! identification was last turned on, except `ConflictOpened`, which is written
+//! then too. The feed starts
 //! empty and is not filled from the change histories. It keeps a change for
 //! the customer's history period after it was recorded, and the last number
 //! for as long as the customer exists.
+//!
+//! A device whose classification an endpoint starts or ceases to report did not
+//! change. So, whatever caused the computation, a change of the type or the OS
+//! family is not in the feed if exactly one of the values before and after has
+//! the origin `SelfReport`. The roles are judged one by one: a role is left out
+//! if the self-report adds it and no self-report was used before, or if the
+//! self-report gave it and none is used after. A server that becomes a domain
+//! controller is reported, and an endpoint installed on an existing domain
+//! controller is not. The change history of the device has all of these changes.
+//! A change a stored table causes has as its observed time when the later one of
+//! the os and hardware tables used was confirmed.
 //!
 //! The first use of a device by an account is known from a table of its own,
 //! `dai account devices`, which holds the first and last time each account
@@ -855,7 +887,8 @@
 //! `OsUnknown`, and one no row is found for as `VersionUnknown`. So that a
 //! device that was upgraded, or runs an app sending an old user agent, does
 //! not match, the value the row was found by must also be backed by what was
-//! observed, unless an operator set it on the device or on a fingerprint:
+//! observed, unless an operator set it on the device or on a fingerprint or an
+//! endpoint reported it:
 //!
 //! - For a new match, or one by another row than before, software, an
 //!   attribute or a DHCP fingerprint last seen within 30 days must give the
@@ -865,6 +898,11 @@
 //! - A match by the same OS name and version stays however old the evidence
 //!   is, unless only user agents, of any age, give the name and one of the
 //!   last 30 days is of Windows 10.
+//! - A value of the origin `SelfReport` needs no such evidence, recent user
+//!   agents included. For a new match, or one by another row, the os table it
+//!   came from must still be usable; otherwise the device is counted as
+//!   `VersionUnknown` until it is computed again. A match by the same OS name and
+//!   version stays until then.
 //!
 //! `EndpointMissing` judges Windows, Linux and macOS devices of no known
 //! type, workstations and servers, that were created at least N days ago and
@@ -990,8 +1028,38 @@
 //! tables of the applied classification pack. A change of one of its values
 //! is a change of the device like the others.
 //!
-//! What an operator sets with [`Store::set_dai_device_classification`] always
-//! wins over the pack, field by field.
+//! The values come from three layers, field by field: what an operator sets with
+//! [`Store::set_dai_device_classification`] or on a fingerprint always wins, then
+//! comes the *self-report*, what an endpoint on the device reports of its host in
+//! its os and hardware tables, then the pack. The roles are those of the
+//! self-report and of the pack together, with those the operator adds and
+//! without those the operator removes.
+//!
+//! A device is computed again for a table when the endpoint is processed, not
+//! when the table is stored: [`Store::process_dai_endpoints`] does so if an os or
+//! hardware table of an endpoint on the device was stored or became usable since
+//! the last computation, or an endpoint came or left. It goes by what the stored
+//! classification says it was computed with, so it does nothing again after a
+//! restart. A table that was only confirmed computes nothing. The changes have
+//! the source `HostState` and the time when the later one of the two tables used
+//! was confirmed, or "now" if none is used any more. If another operation is the
+//! first to compute the device with a new table, that operation's source and
+//! time stay.
+//!
+//! Nothing is written when a table stops being usable, because 30 days have
+//! passed or the key of the endpoint began to count as duplicated. The caller
+//! asks for these devices once a day with [`Store::dai_expired_self_reports`] and
+//! has them computed with [`Store::recompute_dai_self_reports`].
+//!
+//! **A limit:** a device with several endpoints, such as a PC with two operating
+//! systems, takes over the values of the one whose os table was confirmed last
+//! when it is computed. If the endpoints take turns, it can report a change of
+//! the OS each time.
+//!
+//! A classification stored by release 0.99.1 or earlier is read as one computed
+//! without a self-report, and is not converted: the next computation replaces it,
+//! at the latest when an endpoint with an os or hardware table on the device is
+//! processed.
 //!
 //! Applying another pack version, a rollback included, leaves the devices as
 //! they are and starts a *recompute*, which a caller carries out: it calls
@@ -1017,8 +1085,10 @@
 //!
 //! [`Store::dai_resolve`], [`Store::dai_devices`],
 //! [`Store::dai_devices_by_id`], [`Store::dai_ip_only_devices`], [`Store::dai_device`],
-//! [`Store::dai_device_changes`], [`Store::dai_conflicts`],
-//! [`Store::dai_search`], [`Store::dai_names_by_id`], [`Store::dai_coverage`],
+//! [`Store::dai_device_changes`], [`Store::dai_device_hosts`],
+//! [`Store::dai_device_software`], [`Store::dai_device_ports`],
+//! [`Store::dai_conflicts`], [`Store::dai_search`],
+//! [`Store::dai_names_by_id`], [`Store::dai_coverage`],
 //! [`Store::dai_coverage_subnets`] and [`Store::dai_collection_status`] read
 //! one customer's devices, bindings and collection state, each from one
 //! database snapshot taken as it starts, and write nothing. A device id given to one,
@@ -1053,11 +1123,12 @@ use crate::{
     DaiBulkContextEdit, DaiCheckMatch, DaiCheckMatchKey, DaiCheckSettings, DaiChecks,
     DaiCollectionStatus, DaiConflict, DaiConflictKey, DaiConflictState, DaiCoverage,
     DaiCustomerChecks, DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit,
-    DaiDeviceDetail, DaiDeviceEndpoint, DaiDeviceFilter, DaiDeviceListRow, DaiDeviceTag,
-    DaiDuplicateCandidate, DaiDuplicateCandidatePageKey, DaiEndpointAddress, DaiEndpointReport,
-    DaiEndpointReportTimes, DaiFeedPage, DaiFeedRequest, DaiHostBacklog, DaiHostCollectionStatus,
-    DaiHostGap, DaiHostSnapshotOutcome, DaiHostState, DaiIdentifier, DaiImportOutcome,
-    DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey, DaiMergeRun, DaiNames,
+    DaiDeviceDetail, DaiDeviceEndpoint, DaiDeviceFilter, DaiDeviceHost, DaiDeviceListRow,
+    DaiDeviceTag, DaiDuplicateCandidate, DaiDuplicateCandidatePageKey, DaiEndpointAddress,
+    DaiEndpointReport, DaiEndpointReportTimes, DaiFeedPage, DaiFeedRequest, DaiHostBacklog,
+    DaiHostCollectionStatus, DaiHostGap, DaiHostPage, DaiHostPort, DaiHostSnapshotOutcome,
+    DaiHostSoftware, DaiHostState, DaiIdentifier, DaiImportOutcome, DaiImportRow,
+    DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey, DaiMergeRun, DaiNames,
     DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites, DaiOperatorClassification,
     DaiPage, DaiPageRequest, DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites,
     DaiReportedEndpoint, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError, DaiResolveOptions,
@@ -3189,6 +3260,60 @@ impl Store {
         self.dai().recompute_step(customer_id, now)
     }
 
+    /// Returns, in id order, the customer's devices whose stored classification
+    /// was computed with an os or hardware table that is not usable at `now`, as
+    /// one database snapshot holds them.
+    ///
+    /// A table stops being usable 30 days after it was last confirmed, and when
+    /// the key of its endpoint begins to count as duplicated. Neither writes
+    /// anything, so a caller looks for these devices once a day and passes them
+    /// to [`recompute_dai_self_reports`](Self::recompute_dai_self_reports). A
+    /// table replaced or confirmed since the computation counts as it is stored
+    /// now.
+    ///
+    /// The devices are listed also while the customer has device identification
+    /// off, when nothing computes them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_expired_self_reports(&self, customer_id: u32, now: i64) -> Result<Vec<Uuid>> {
+        self.dai().expired_self_reports(customer_id, now)
+    }
+
+    /// Computes the classification of `devices`, devices of the customer, again
+    /// at `now`, with the host state tables usable then.
+    ///
+    /// Each device is one transaction: its classification, version and change
+    /// history change together or not at all. A change has the source
+    /// `HostState`
+    /// ([`DaiChangeSource::Observation`](crate::DaiChangeSource::Observation))
+    /// and the time when the later one of the os and hardware tables used was
+    /// confirmed, or `now` if none is used any more. Nothing is written to the
+    /// change feed.
+    ///
+    /// Every device given is computed, whether or not a table of it stopped being
+    /// usable, so one whose table was confirmed after
+    /// [`dai_expired_self_reports`](Self::dai_expired_self_reports) listed it
+    /// keeps its values. An id that is not that of a current device is passed
+    /// over: the merge of a device computed the one it is now. For a customer
+    /// with device identification off nothing is done.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, computing nothing, if `devices` has more than
+    /// [`DAI_SELF_REPORT_MAX_DEVICES`](crate::DAI_SELF_REPORT_MAX_DEVICES)
+    /// entries. Returns an error if a database operation fails; the devices
+    /// computed before stay computed.
+    pub fn recompute_dai_self_reports(
+        &self,
+        customer_id: u32,
+        devices: &[Uuid],
+        now: i64,
+    ) -> Result<()> {
+        self.dai().recompute_self_reports(customer_id, devices, now)
+    }
+
     /// Returns, ordered by sensor name, every sensor with pending DAI
     /// observations and its earliest pending slot start, of any kind.
     ///
@@ -3948,6 +4073,13 @@ impl Store {
     /// are represented by `None`. No other software source yields products.
     /// All current strings count, without an age window.
     ///
+    /// The software installed on the hosts of the device yields none either, but
+    /// a product the device has also gives the versions the hosts report for it
+    /// ([`host_versions`](crate::DaiSoftwareProduct::host_versions)): those of
+    /// the rows whose name equals the display name the applied pack gives the
+    /// product, ignoring case, in the software tables that are usable at `now`.
+    /// They are read with the detail and stored nowhere.
+    ///
     /// Storage holds one row per device and canonical product. Each distinct
     /// version, including no version, occurs once; equal product/version
     /// results from multiple software strings coalesce. Each version retains
@@ -3986,6 +4118,86 @@ impl Store {
         now: i64,
     ) -> Result<Option<DaiDeviceDetail>> {
         self.dai().device_detail(customer_id, device, now)
+    }
+
+    /// Returns the hosts of the device `device` names, the endpoints on it in id
+    /// order, each with its host name and the rows of its os and hardware tables
+    /// as it reported them, or `None` if `device` names no device of the
+    /// customer.
+    ///
+    /// An old id is followed to the current device. Everything is read from one
+    /// database snapshot and is what is stored, however old: each table comes
+    /// with the time it was confirmed and whether it is partial, and one that was
+    /// never received is `None`. A host also says whether its self-report is the
+    /// one the stored classification of the device was computed with.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, which holds no text of a table, if the database
+    /// operation fails.
+    pub fn dai_device_hosts(
+        &self,
+        customer_id: u32,
+        device: Uuid,
+    ) -> Result<Option<Vec<DaiDeviceHost>>> {
+        self.dai().device_hosts(customer_id, device)
+    }
+
+    /// Returns the page `page` selects of the software installed on the hosts of
+    /// the device `device` names, or `None` if it names no device of the
+    /// customer.
+    ///
+    /// An old id is followed to the current device. The rows are those of the
+    /// stored software tables of the endpoints on the device, usable or not, read
+    /// from one database snapshot; with `name_part` only those whose name
+    /// contains it, ignoring case. They are ordered by name ignoring case, then as
+    /// [`DaiHostSoftware`] says. Equal rows of one endpoint are returned once,
+    /// and the total counts them once.
+    ///
+    /// The place to continue from is a row, which is excluded. To read on, pass
+    /// the last row of a page. The place is the content of the row and stays valid
+    /// when a table is replaced between two pages, also if it no longer has the
+    /// row.
+    ///
+    /// Each page also lists every endpoint of the device whose software table is
+    /// stored, with the time it was confirmed and whether it is partial, also if
+    /// the table has no rows or none that match.
+    ///
+    /// # Errors
+    ///
+    /// Returns
+    /// [`DaiHostReadError::InvalidLimit`](crate::DaiHostReadError::InvalidLimit)
+    /// inside the error if the limit is not 1 to
+    /// [`DAI_HOST_READ_MAX_LIMIT`](crate::DAI_HOST_READ_MAX_LIMIT), or an error,
+    /// which holds no text of a table, if the database operation fails.
+    pub fn dai_device_software(
+        &self,
+        customer_id: u32,
+        device: Uuid,
+        name_part: Option<&str>,
+        page: &DaiPageRequest<DaiHostSoftware>,
+    ) -> Result<Option<DaiHostPage<DaiHostSoftware>>> {
+        self.dai()
+            .device_software(customer_id, device, name_part, page)
+    }
+
+    /// Returns the page `page` selects of the ports the hosts of the device
+    /// `device` names listen on, or `None` if it names no device of the customer.
+    ///
+    /// The rows are those of the stored listening port tables, ordered by port,
+    /// then as [`DaiHostPort`] says. For the rest it is as
+    /// [`dai_device_software`](Self::dai_device_software).
+    ///
+    /// # Errors
+    ///
+    /// The same as those of [`dai_device_software`](Self::dai_device_software).
+    pub fn dai_device_ports(
+        &self,
+        customer_id: u32,
+        device: Uuid,
+        page: &DaiPageRequest<DaiHostPort>,
+    ) -> Result<Option<DaiHostPage<DaiHostPort>>> {
+        self.dai().device_ports(customer_id, device, page)
     }
 
     /// Returns the page `page` selects of the change history of the device
@@ -4618,9 +4830,9 @@ impl Store {
     /// at `now`, in one optimistic transaction.
     ///
     /// A caller runs this about once a minute for the endpoints whose latest
-    /// report it has not processed or whose interface or os table it stored or
-    /// confirmed meanwhile, and for every endpoint once after a restart and at
-    /// least once an hour. `times` is one record the caller keeps for all of these
+    /// report it has not processed or whose interface, os or hardware table it
+    /// stored or confirmed meanwhile, and for every endpoint once after a restart
+    /// and at least once an hour. `times` is one record the caller keeps for all of these
     /// calls; losing it only delays finding that two endpoints are alive at the
     /// same time, and undoes nothing found before.
     ///
@@ -4652,14 +4864,17 @@ impl Store {
     /// 4. moves the last seen time of the endpoint's device to the time of the
     ///    report, at most once a day, and makes one that is "not seen" active.
     ///
-    /// Then, for those of `endpoints` with a stored report whose interface or os
-    /// table was stored or confirmed since `times` last had it, that are on another
-    /// device since, whose wait for a device is over, or that `times` does not
+    /// Then, for those of `endpoints` with a stored report whose interface, os or
+    /// hardware table was stored or confirmed since `times` last had it, that are
+    /// on another device since, whose wait for a device is over, or that `times` does not
     /// know, as after a restart, it goes by these tables, by the rules of
     /// "Endpoints and MACs" in the module documentation of `dai`:
     ///
     /// 5. puts an endpoint without a device on its first one, an existing or a new
-    ///    one, or has it wait for up to 24 hours;
+    ///    one, or has it wait for up to 24 hours, and computes the classification
+    ///    of the device again if an os or hardware table of its endpoints was
+    ///    stored or became usable since the last computation, or an endpoint came
+    ///    or left; see "Classification" in the module documentation of `dai`;
     /// 6. gives the device the MACs and the machine account of the endpoint that no
     ///    device holds, and its host name, and records a conflict over an account
     ///    another device holds;
@@ -4669,6 +4884,11 @@ impl Store {
     ///
     /// Going by the same tables again changes nothing, and so `times` may be lost
     /// here too.
+    ///
+    /// What step 5 and 6 change of the type, the OS family and the roles of a
+    /// device goes to the change feed as after an observation, except a change
+    /// that only comes from an endpoint starting or ceasing to report; see "The
+    /// change feed" there.
     ///
     /// Step 1 leaves the hardware as it is, and step 2 is left out, for a report
     /// received while the key of the endpoint counted as duplicated
