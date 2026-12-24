@@ -1804,15 +1804,14 @@ impl Dai<'_> {
         )
     }
 
-    /// Deletes the customer's rows of the four tables, of the reported MACs and
-    /// of the queued and blocked pairs, and those the processing left in the
-    /// device tables.
+    /// Deletes the customer's rows of the four tables, of the reported MACs, of
+    /// the queued and blocked pairs and of the duplicate candidates.
     ///
-    /// The customer's settings are gone by now, so nothing stores or processes
-    /// another report or table of it, nor merges its devices. Before that, the
-    /// processing may have committed after the devices were listed for their
-    /// deletion, and a device it created is then still there, with the
-    /// candidates and conflicts that name it.
+    /// The customer's settings and devices are gone by now, so nothing stores
+    /// or processes another report or table of it, and nothing merges or splits
+    /// its devices, which would add a blocked pair or move one to another key.
+    /// Before that, the processing may have committed a candidate that the
+    /// deletion of the settings did not see.
     pub(super) fn delete_customer_endpoint_rows(&self, customer: u32) -> Result<()> {
         let prefix = customer_key(customer);
         for map in [
@@ -1824,15 +1823,6 @@ impl Dai<'_> {
             &self.merge_queue,
             &self.merge_blocks,
             &self.duplicate_candidates,
-            &self.devices,
-            &self.identifiers,
-            &self.classifications,
-            &self.unknown_fingerprints,
-            &self.unknown_fingerprint_devices,
-            &self.conflicts,
-            &self.changes,
-            &self.change_feed,
-            &self.change_feed_heads,
         ] {
             self.delete_prefix(map, &prefix)?;
         }

@@ -1107,6 +1107,21 @@ fn spanned_sites(
 #[cfg(test)]
 type TestHook = Box<dyn FnOnce(&OptimisticTransactionDB)>;
 
+/// The point of [`Dai::delete_prefix`] a [`PrefixHook`] is run at.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PrefixStep {
+    /// The keys are listed, and none is deleted.
+    Listed,
+    /// The rows of the listed keys are deleted.
+    Deleted,
+}
+
+/// A hook the tests run at each step of each deletion by prefix, given the
+/// table, until it returns `true`.
+#[cfg(test)]
+type PrefixHook = Box<dyn FnMut(&OptimisticTransactionDB, &Map<'_>, PrefixStep) -> bool>;
+
 #[cfg(test)]
 thread_local! {
     /// A hook the tests run once, in the thread that set it, right after the
@@ -1143,6 +1158,35 @@ thread_local! {
     /// its tracked reads of them.
     static GAPS_SCANNED: std::cell::RefCell<Option<TestHook>> =
         const { std::cell::RefCell::new(None) };
+    /// A hook the tests run, in the thread that set it, at each step of the
+    /// deletions by prefix, until it returns `true`.
+    static PREFIX_DELETION: std::cell::RefCell<Option<PrefixHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the hook the deletions by prefix in this thread run.
+#[cfg(test)]
+fn set_prefix_hook(hook: PrefixHook) {
+    PREFIX_DELETION.with(|cell| *cell.borrow_mut() = Some(hook));
+}
+
+/// Clears the hook of the deletions by prefix set in this thread, and returns
+/// whether there was one, which had not returned `true` then.
+#[cfg(test)]
+fn clear_prefix_hook() -> bool {
+    PREFIX_DELETION.with(|cell| cell.borrow_mut().take().is_some())
+}
+
+/// Runs the hook of the deletions by prefix set in this thread, if any, and
+/// clears it if it returns `true`.
+#[cfg(test)]
+fn run_prefix_hook(db: &OptimisticTransactionDB, map: &Map<'_>, step: PrefixStep) {
+    // Not borrowed while it runs, as it may delete by prefix itself.
+    if let Some(mut hook) = PREFIX_DELETION.with(|cell| cell.borrow_mut().take())
+        && !hook(db, map, step)
+    {
+        set_prefix_hook(hook);
+    }
 }
 
 /// Sets the hook the next recomputation of an earliest pending slot in this
@@ -1701,8 +1745,14 @@ impl<'d> Dai<'d> {
 
     /// Deletes every row of `map` whose key starts with `prefix`, in
     /// transactions of at most [`ROWS_PER_TRANSACTION`] rows.
+    ///
+    /// The keys are listed first, so a row added meanwhile under another key
+    /// is left.
     fn delete_prefix(&self, map: &Map<'_>, prefix: &[u8]) -> Result<()> {
-        for chunk in self.scan_keys(map, prefix)?.chunks(ROWS_PER_TRANSACTION) {
+        let keys = self.scan_keys(map, prefix)?;
+        #[cfg(test)]
+        run_prefix_hook(self.db, map, PrefixStep::Listed);
+        for chunk in keys.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
                 for key in chunk {
                     txn.delete_cf(map.cf, key)
@@ -1711,6 +1761,8 @@ impl<'d> Dai<'d> {
                 Ok(())
             })?;
         }
+        #[cfg(test)]
+        run_prefix_hook(self.db, map, PrefixStep::Deleted);
         Ok(())
     }
 
@@ -2586,6 +2638,11 @@ impl<'d> Dai<'d> {
         self.delete_prefix(&self.coverage_daily, &customer_key(customer_id))?;
         self.delete_prefix(&self.coverage_state, &customer_key(customer_id))?;
         self.delete_customer_rows(customer_id)?;
+        // Nothing but an import creates a device from nothing once the DAI
+        // settings are gone, but an operator can still split and merge those
+        // left. This ends that, so it comes before the other tables a split or
+        // a merge writes.
+        self.delete_remaining_device_rows(customer_id)?;
         // Applying host observations creates no account once the DAI settings
         // are gone.
         self.delete_customer_account_rows(customer_id)?;

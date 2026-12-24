@@ -2,19 +2,26 @@
 //! from each, the queue, the blocked pairs, the duplicate candidates of an
 //! endpoint, and the races and the deletion of the three tables.
 
+use std::cell::RefCell;
+
 use review_protocol::types::{DaiAcctStatus, DaiDhcpv6Msg};
 
 use super::super::super::super::super::{
-    device::{ArpExclusionEnd, EvidenceRow, decode_evidence_key, evidence_key_prefix},
+    PrefixStep, clear_prefix_hook,
+    device::{
+        AliasReason, AliasRow, ArpExclusionEnd, EvidenceRow, alias_key, decode_evidence_key,
+        evidence_key_prefix,
+    },
     device_retention::set_address_read_hook,
     host_mac::{Adapter, host_mac_key},
     operator::set_before_operation_commit_hook,
+    set_prefix_hook,
 };
 use super::*;
 use crate::{
     DAI_DEVICE_MAX_TAGS, DAI_MERGE_DEFAULT_MAX_COUNT, DaiChangeKind, DaiCriticality,
     DaiDuplicateCandidateState as State, DaiOperatorClassification, DaiOsFamily, DaiVerdict,
-    tables::DAI_EVIDENCE,
+    tables::{DAI_CUSTOMER_SETTINGS, DAI_DEVICE_ALIASES, DAI_EVIDENCE, DAI_SITE_POLICY_GUARD},
 };
 
 /// When the endpoint of [`ready`] is processed with its second table.
@@ -1310,6 +1317,58 @@ fn devices_an_operator_split_are_never_merged_again() {
     }
 }
 
+#[test]
+fn splits_and_merges_need_no_settings() {
+    let (mut w, own, _) = ready(true);
+    let own = own.unwrap();
+    w.process(&[1], T);
+    assert_eq!(w.merge(1, T), (1, 0));
+    let settings = w.dai().settings(CUSTOMER).unwrap();
+    let forget = |w: &World| {
+        let dai = w.dai();
+        dai.write(|txn| Dai::delete_row(txn, &dai.settings, &customer_key(CUSTOMER)))
+            .unwrap();
+        assert_eq!(w.rows_of(DAI_CUSTOMER_SETTINGS, CUSTOMER), Vec::new());
+    };
+    forget(&w);
+    let [first, second] = [("first", &[5, 6][..]), ("second", &[7])].map(|(asset, macs)| {
+        let row = import_row(asset, macs, &[]);
+        w.dai().import_devices(CUSTOMER, &[row], &T).unwrap();
+        w.holder(&mac_id(macs[0])).unwrap()
+    });
+    // The asset id stays, so the device of the other asset can absorb the rest.
+    let imported = split_in(&w.dai(), first, &[mac_id(6)]).unwrap();
+    let split = split_in(&w.dai(), own, &[mac_id(1)]).unwrap();
+    let kept = set(&[own, split]);
+    let blocks = BTreeSet::from([set(&[first, imported]), kept.clone()]);
+    assert_eq!(w.blocks(), blocks);
+    // One of the pair is absorbed by a third device.
+    assert_eq!(
+        merge_in(&w.dai(), second, &[imported]).unwrap(),
+        second,
+        "the survivor"
+    );
+    let blocks = BTreeSet::from([set(&[first, second]), kept]);
+    assert_eq!(w.blocks(), blocks);
+    assert_eq!(w.merge(10, T), (0, 0));
+
+    // With settings again, only the block prevents a merge.
+    let dai = w.dai();
+    dai.write(|txn| dai.put_settings(txn, CUSTOMER, &settings))
+        .unwrap();
+    w.confirmed(1, DaiHostTable::Interface, T + HOUR + 1);
+    w.process(&[1], T + 2 * HOUR);
+    assert_eq!(w.merge(10, T + 2 * HOUR), (0, 0));
+    assert_eq!(effect_of(&w, own, split), Effect::Nothing);
+    assert_eq!(w.blocks(), blocks);
+
+    // An operator may merge them.
+    forget(&w);
+    merge_in(&w.dai(), own, &[split]).unwrap();
+    assert_eq!(w.blocks(), BTreeSet::from([set(&[first, second])]));
+    w.assert_consistent();
+}
+
 // ---- Races ----
 
 #[test]
@@ -1591,6 +1650,226 @@ fn deleting_a_customer_leaves_none_of_the_three_tables() {
             }
             assert_eq!(LINK_FAMILIES.map(|f| w.rows_of(f, OTHER)).to_vec(), theirs);
         }
+    }
+}
+
+/// The tables a split or a merge racing a customer deletion writes, whose rows
+/// of another customer it leaves as they are.
+const RACED_FAMILIES: [&str; 5] = [
+    DAI_HOST_MACS,
+    DAI_MERGE_QUEUE,
+    DAI_MERGE_BLOCKS,
+    DAI_DEVICE_ALIASES,
+    DAI_SITE_POLICY_GUARD,
+];
+
+/// Gives [`OTHER`] a row of each of [`RACED_FAMILIES`] and returns them.
+fn raced_rows_of_the_other(w: &World) -> Vec<Vec<RawRow>> {
+    rows_of_the_other(w);
+    let alias = AliasRow {
+        current: id(2),
+        time: T,
+        reason: AliasReason::Merged,
+    };
+    w.put(DAI_DEVICE_ALIASES, &alias_key(OTHER, id(1)), &alias);
+    w.put(DAI_SITE_POLICY_GUARD, &customer_key(OTHER), &7_u64);
+    let rows = RACED_FAMILIES.map(|family| w.rows_of(family, OTHER));
+    assert!(rows.iter().all(|rows| !rows.is_empty()));
+    rows.into()
+}
+
+/// Asserts that a deletion left no row of [`CUSTOMER`] that a split or a merge
+/// writes, and the rows `theirs` of [`OTHER`].
+fn assert_deleted(w: &World, theirs: &[Vec<RawRow>], name: &str) {
+    for family in RACED_FAMILIES.into_iter().chain(DEVICE_FAMILIES).chain([
+        DAI_ENDPOINTS,
+        crate::tables::DAI_DUPLICATE_CANDIDATES,
+        crate::tables::DAI_UNKNOWN_FINGERPRINT_DEVICES,
+    ]) {
+        if family != crate::tables::DAI_RESOLVER_POINTS {
+            assert_eq!(w.rows_of(family, CUSTOMER), Vec::new(), "{name}: {family}");
+        }
+    }
+    let left = RACED_FAMILIES.map(|family| w.rows_of(family, OTHER));
+    assert_eq!(left.as_slice(), theirs, "{name}");
+}
+
+fn assert_unknown_device(result: &anyhow::Result<Uuid>, name: &str) {
+    let error = result.as_ref().expect_err(name);
+    assert!(
+        matches!(
+            error.downcast_ref(),
+            Some(DaiDeviceError::UnknownDevice { .. })
+        ),
+        "{name}: {error:?}"
+    );
+}
+
+/// The devices [`recreate`] creates: `own` of endpoint 1, which an operator
+/// split another one from, and the imported `third`.
+#[derive(Clone, Copy)]
+struct Recreated {
+    own: Uuid,
+    third: Uuid,
+}
+
+/// Creates devices by the processing of endpoint 1 and by an import, and a
+/// blocked pair by a split.
+fn recreate(dai: &Dai<'_>) -> Recreated {
+    let snapshot = table_of(1, nics(&[(WLAN, wlan(9)), (LAN, lan(1))]), "pc", T);
+    dai.store_host_snapshot(&snapshot, T).unwrap();
+    dai.store_endpoint_report(&report_of(1, own_hw(1), T))
+        .unwrap();
+    process_in(dai, &[1], T);
+    let row = import_row("asset", &[5], &[]);
+    dai.import_devices(CUSTOMER, &[row], &T).unwrap();
+    let holder = |id: &Identifier| {
+        let row = dai.read(|txn| dai.identifier_in(txn, CUSTOMER, id));
+        row.unwrap().and_then(|row| row.device).unwrap()
+    };
+    let own = holder(&endpoint_id(1));
+    assert_eq!(holder(&mac_id(1)), own);
+    split_in(dai, own, &[wlan_id(9)]).unwrap();
+    Recreated {
+        own,
+        third: holder(&mac_id(5)),
+    }
+}
+
+/// An operation of an operator on [`Recreated`] devices.
+type Operation = fn(&Dai<'_>, Recreated) -> anyhow::Result<Uuid>;
+
+/// Splits a device, which adds a device and a blocked pair.
+const SPLIT: Operation = |dai, devices| split_in(dai, devices.own, &[mac_id(1)]);
+/// Merges a device of a blocked pair into a third one, which moves the pair to
+/// another key and adds an alias.
+const MERGE: Operation = |dai, devices| merge_in(dai, devices.third, &[devices.own]);
+
+#[test]
+fn a_split_or_a_merge_during_the_final_cleanup_leaves_nothing() {
+    // The table, or the first one, and the step of its deletion at which the
+    // operation runs, after the settings are gone; and whether it still finds
+    // the devices.
+    let cases = [
+        (
+            "split after the blocks were deleted",
+            Some(DAI_MERGE_BLOCKS),
+            PrefixStep::Deleted,
+            SPLIT,
+            false,
+        ),
+        (
+            "split after the devices were listed",
+            Some(DAI_DEVICES),
+            PrefixStep::Listed,
+            SPLIT,
+            true,
+        ),
+        (
+            "merge after the blocks were listed",
+            Some(DAI_MERGE_BLOCKS),
+            PrefixStep::Listed,
+            MERGE,
+            false,
+        ),
+        (
+            "merge after the settings were deleted",
+            None,
+            PrefixStep::Listed,
+            MERGE,
+            true,
+        ),
+        (
+            "merge after the devices were listed",
+            Some(DAI_DEVICES),
+            PrefixStep::Listed,
+            MERGE,
+            true,
+        ),
+    ];
+    for (name, table, step, operation, found) in cases {
+        let (mut w, _, _) = ready(true);
+        w.process(&[1], T);
+        let theirs = raced_rows_of_the_other(&w);
+        let result = Rc::new(RefCell::new(None));
+        let sink = Rc::clone(&result);
+        // Right before the settings go, after the devices were deleted.
+        set_before_commit_hook(Box::new(move |db| {
+            let devices = recreate(&open_dai(db));
+            set_prefix_hook(Box::new(move |db, map, at| {
+                let here = at == step
+                    && table.is_none_or(|table| std::ptr::eq(map.cf, db.cf_handle(table).unwrap()));
+                if here {
+                    let dai = open_dai(db);
+                    let settings = dai.read(|txn| dai.stored_settings(txn, CUSTOMER));
+                    assert_eq!(settings.unwrap(), None);
+                    *sink.borrow_mut() = Some(operation(&dai, devices));
+                }
+                here
+            }));
+        }));
+        w.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
+        assert!(!clear_prefix_hook(), "{name}: the operation did not run");
+        assert_deleted(&w, &theirs, name);
+        let result = result.borrow_mut().take().unwrap();
+        if found {
+            result.unwrap();
+        } else {
+            assert_unknown_device(&result, name);
+        }
+    }
+}
+
+#[test]
+fn splits_during_every_deletion_of_the_devices_leave_nothing() {
+    let (w, _, _) = ready(true);
+    let theirs = raced_rows_of_the_other(&w);
+    let splits = Rc::new(RefCell::new(0));
+    let sink = Rc::clone(&splits);
+    set_before_commit_hook(Box::new(move |db| {
+        let dai = open_dai(db);
+        let row = import_row("asset", &[5, 6, 7, 8], &[]);
+        dai.import_devices(CUSTOMER, &[row], &T).unwrap();
+        let holder = dai.read(|txn| dai.identifier_in(txn, CUSTOMER, &mac_id(5)));
+        let mut device = holder.unwrap().unwrap().device.unwrap();
+        // Each splits the device the one before it created.
+        let mut chosen = vec![mac_id(6), mac_id(7), mac_id(8)];
+        set_prefix_hook(Box::new(move |db, map, step| {
+            let devices = db.cf_handle(DAI_DEVICES).unwrap();
+            if step == PrefixStep::Listed && std::ptr::eq(map.cf, devices) {
+                device = split_in(&open_dai(db), device, &chosen).unwrap();
+                chosen.remove(0);
+                *sink.borrow_mut() += 1;
+            }
+            chosen.is_empty()
+        }));
+    }));
+    w.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
+    assert!(!clear_prefix_hook());
+    assert_eq!(*splits.borrow(), 3);
+    assert_deleted(&w, &theirs, "splits");
+}
+
+#[test]
+fn a_split_or_a_merge_under_way_during_a_deletion_is_refused() {
+    for (name, operation) in [("split", SPLIT), ("merge", MERGE)] {
+        let (w, _, _) = ready(true);
+        w.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
+        // The devices are those of a customer with settings again.
+        let dai = w.dai();
+        let settings = DaiSettings {
+            device_account_identification: true,
+            ..DaiSettings::default()
+        };
+        dai.write(|txn| dai.put_settings(txn, CUSTOMER, &settings))
+            .unwrap();
+        let devices = recreate(&dai);
+        let theirs = raced_rows_of_the_other(&w);
+        set_before_operation_commit_hook(Box::new(|db| {
+            open_dai(db).delete_customer(CUSTOMER, &[]).unwrap();
+        }));
+        assert_unknown_device(&operation(&dai, devices), name);
+        assert_deleted(&w, &theirs, name);
     }
 }
 
