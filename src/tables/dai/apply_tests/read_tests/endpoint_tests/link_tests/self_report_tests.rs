@@ -58,6 +58,10 @@ fn host_rules(pack: &mut ClassificationPack) {
             "windows-10-21h2",
             serde_json::json!({"os_name": "Windows 10", "os_version": "21H2"}),
         ),
+        (
+            "windows-server-2012",
+            serde_json::json!({"os_name": "Windows Server 2012"}),
+        ),
     ] {
         pack.ssdp.push(PackPatternRule {
             id: format!("ssdp-{id}"),
@@ -593,6 +597,201 @@ fn endpoints_confirmed_for_long_do_not_take_turns() {
     w.confirmed(2, DaiHostTable::Os, time);
     w.process(&[2], time);
     assert_eq!(w.classified(device).self_report, Some(id(2)));
+}
+
+/// Returns a world with the endpoints 1 and 2, whose values differ, on one
+/// device, both with an os and a hardware table of [`START`], and that device,
+/// computed with the self-report of endpoint 1.
+fn with_two_endpoints() -> (World, Uuid) {
+    let mut w = ruled();
+    let device = w.with_endpoint();
+    w.reported(2, own_hw(2), m(1));
+    w.put_on(2, device, m(1));
+    for (n, role, vendor) in [
+        (1, "server", "Dell Inc."),
+        (2, "workstation", "GLOBEX CORP"),
+    ] {
+        w.store_rows(n, windows_10(role), START);
+        w.store_rows(n, made_by(vendor), START);
+    }
+    w.process(&[1, 2], START);
+    w.clear_feed();
+    assert_eq!(w.values(device), VALUES_OF_1);
+    (w, device)
+}
+
+/// When the tables of [`with_two_endpoints`] were taken.
+const START: i64 = NOON + 2 * MINUTE;
+const VALUES_OF_1: &str = "s:server s:windows s:Windows 10 s:22H2 s:Dell";
+const VALUES_OF_2: &str = "s:workstation s:windows s:Windows 10 s:22H2 s:Globex";
+
+impl World {
+    /// Has both endpoints confirm `table` at `time`, endpoint 2 a nanosecond
+    /// later, so that its values are those of the next computation.
+    fn both_confirmed(&self, table: DaiHostTable, time: i64) {
+        for (n, time) in [(1, time), (2, time + 1)] {
+            self.confirmed(n, table, time);
+        }
+    }
+
+    /// Has both endpoints confirm the table that is not `table` every 10 days
+    /// after [`START`] until `end` and processes them each time.
+    fn other_confirmed_until(&mut self, table: DaiHostTable, end: i64) {
+        let other = match table {
+            DaiHostTable::Os => DaiHostTable::Hardware,
+            _ => DaiHostTable::Os,
+        };
+        let mut time = START + 10 * DAY;
+        while time < end {
+            self.both_confirmed(other, time);
+            self.process(&[1, 2], time + 1);
+            time += 10 * DAY;
+        }
+    }
+
+    /// Returns everything a computation of `device` can change.
+    fn state_of(&self, device: Uuid) -> (ClassificationRow, u64, usize, Vec<(i64, FeedChange)>) {
+        (
+            self.row_of(device),
+            self.version(device),
+            self.changes(device).len(),
+            self.feed_rows(),
+        )
+    }
+}
+
+#[test]
+fn a_confirmation_after_no_gap_computes_nothing_however_old_the_computation_is() {
+    for table in [DaiHostTable::Os, DaiHostTable::Hardware] {
+        for (last, computes) in [
+            (30 * DAY + 12 * HOUR, false),
+            (23 * HOUR + AGE, false),
+            // More than 30 days after the one before it.
+            (23 * HOUR + AGE + 1, true),
+        ] {
+            for processed in [false, true] {
+                let case = format!("{table:?} {last} {processed}");
+                let (mut w, device) = with_two_endpoints();
+                let before = w.state_of(device);
+                w.both_confirmed(table, START + 23 * HOUR);
+                if processed {
+                    w.process(&[1, 2], START + 23 * HOUR + 1);
+                }
+                w.other_confirmed_until(table, START + last);
+                assert_eq!(w.state_of(device), before, "{case}");
+
+                w.both_confirmed(table, START + last);
+                let now = START + last + 1;
+                w.process(&[1, 2], now);
+                if computes {
+                    assert_eq!(w.classified(device).computed_at, Some(now), "{case}");
+                    assert_eq!(w.values(device), VALUES_OF_2, "{case}");
+                    assert_eq!(w.version(device), before.1 + 1, "{case}");
+                } else {
+                    assert_eq!(w.state_of(device), before, "{case}");
+                }
+                // Also with nothing in memory.
+                w.assert_replays_write_nothing(now);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_table_confirmed_after_a_lapse_computes_the_device() {
+    for table in [DaiHostTable::Os, DaiHostTable::Hardware] {
+        for recomputed in [false, true] {
+            // One confirmation after the gap, or two before the processing.
+            for again in [false, true] {
+                let case = format!("{table:?} {recomputed} {again}");
+                let (mut w, device) = with_two_endpoints();
+                let lapsed = START + AGE + DAY;
+                w.other_confirmed_until(table, lapsed);
+                if recomputed {
+                    assert_eq!(w.expired(lapsed), [device], "{case}");
+                    w.recompute(&[device], lapsed);
+                    let expected = match table {
+                        DaiHostTable::Os => "- - - - -",
+                        _ => "s:workstation s:windows s:Windows 10 s:22H2 -",
+                    };
+                    assert_eq!(w.values(device), expected, "{case}");
+                }
+                w.both_confirmed(table, lapsed + HOUR);
+                let mut now = lapsed + HOUR + 1;
+                if again {
+                    now += 2 * HOUR;
+                    w.both_confirmed(table, now - 1);
+                }
+                w.times = DaiEndpointReportTimes::default();
+                w.process(&[1, 2], now);
+                assert_eq!(w.classified(device).computed_at, Some(now), "{case}");
+                assert_eq!(w.values(device), VALUES_OF_2, "{case}");
+                w.assert_replays_write_nothing(now);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_time_in_which_the_key_counted_as_duplicated_is_a_gap() {
+    for table in [DaiHostTable::Os, DaiHostTable::Hardware] {
+        // Confirmed in that time too, or only after it.
+        for meanwhile in [false, true] {
+            let case = format!("{table:?} {meanwhile}");
+            let (mut w, device) = with_two_endpoints();
+            let before = w.state_of(device);
+            let mark = START + 2 * DAY;
+            w.duplicate_key(1, mark);
+            if meanwhile {
+                w.confirmed(1, table, mark + DAY);
+                w.process(&[1, 2], mark + DAY);
+            }
+            // Of the endpoint whose key it is not, nothing had a gap.
+            w.confirmed(2, table, mark + DAY + 1);
+            w.process(&[1, 2], mark + DAY + 1);
+            assert_eq!(w.state_of(device), before, "{case}");
+
+            let now = mark + DAY + 2;
+            w.confirmed(1, table, now + HOUR);
+            w.process(&[1, 2], now + HOUR);
+            let computed = w.classified(device).computed_at;
+            assert_eq!(computed, Some(now + HOUR), "{case}");
+            w.assert_replays_write_nothing(now + HOUR);
+            // The next one follows without a gap.
+            let after = w.state_of(device);
+            w.confirmed(1, table, now + 2 * DAY);
+            w.process(&[1, 2], now + 2 * DAY);
+            assert_eq!(w.state_of(device), after, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_confirmation_that_is_not_stored_closes_no_gap() {
+    let (mut w, device) = with_two_endpoints();
+    w.both_confirmed(DaiHostTable::Os, START + HOUR - 1);
+    w.other_confirmed_until(DaiHostTable::Os, START + AGE);
+    let now = START + AGE + 2;
+    w.both_confirmed(DaiHostTable::Os, now - 1);
+    w.process(&[1, 2], now);
+    assert_eq!(w.classified(device).computed_at, Some(now));
+}
+
+#[test]
+fn a_confirmation_does_not_write_the_classification() {
+    let (mut w, device) = with_two_endpoints();
+    let before = w.row_of(device);
+    // Several within a day, and then one every other day.
+    let hours = (2..=22).step_by(4).chain((48..=1_200).step_by(48));
+    for hour in hours {
+        let time = START + hour * HOUR;
+        w.both_confirmed(DaiHostTable::Os, time);
+        w.both_confirmed(DaiHostTable::Hardware, time);
+        let written = w.written();
+        w.process(&[1, 2], time + 1);
+        assert_eq!(w.written(), written, "{hour}");
+    }
+    assert_eq!(w.row_of(device), before);
 }
 
 // ---- What computes a device ----
@@ -1365,34 +1564,6 @@ fn the_order_of_what_happens_to_a_device_makes_no_difference() {
 }
 
 #[test]
-fn a_classification_of_the_previous_release_is_read_and_replaced() {
-    let mut w = ruled();
-    let device = w.with_endpoint();
-    w.observed(A, &ssdp("linux-printer"), m(1), m(1));
-    w.store_rows(1, windows_10("server"), m(2));
-    let row = w.row_of(device);
-    assert_eq!(row.result.self_report, None);
-    // The former row had neither of the last two fields.
-    let key = device_key(CUSTOMER, device);
-    let bytes = crate::tables::serialize(&(&row.result,)).unwrap();
-    let former = &bytes[..bytes.len() - 1];
-    let put = |w: &World, bytes: &[u8]| {
-        let cf = w.db().cf_handle(DAI_DEVICE_CLASSIFICATION).unwrap();
-        w.db().put_cf(cf, &key, bytes).unwrap();
-    };
-    put(&w, former);
-    assert_eq!(w.classified(device), row.result);
-    let detail = w.store.dai_device(CUSTOMER, device, NOW).unwrap().unwrap();
-    assert_eq!(detail.classification, row.result);
-    assert_eq!(w.expired(m(3) + 2 * AGE), NO_DEVICE);
-    w.process(&[1], m(3));
-    assert_eq!(w.classified(device).self_report, Some(id(1)));
-    // What cannot be read stays an error.
-    put(&w, &former[..former.len() - 1]);
-    w.store.dai_device(CUSTOMER, device, NOW).unwrap_err();
-}
-
-#[test]
 fn a_preview_counts_the_devices_the_apply_changes() {
     let mut w = ruled();
     let device = w.with_endpoint();
@@ -1441,23 +1612,30 @@ fn a_preview_counts_the_devices_the_apply_changes() {
 // ---- The end of support ----
 
 impl World {
-    /// Evaluates the checks at `now` and returns what `eol_os` says of
-    /// `device`: the OS and version it matches by, or `-`.
-    fn eol(&self, device: Uuid, now: i64) -> String {
-        self.store.evaluate_dai_checks(CUSTOMER, now).unwrap();
+    /// Returns the OS and version the stored `eol_os` match of `device` is by.
+    fn stored_eol(&self, device: Uuid) -> Option<String> {
         let dai = self.dai();
         let matches = dai
             .read(|txn| dai.matches_in(txn, CUSTOMER, DaiDeviceCheck::EolOs))
             .unwrap();
-        let checks = self.store.dai_checks(CUSTOMER, now).unwrap();
-        let evaluation = checks.statuses[0].last_evaluation.clone().unwrap();
-        match matches.get(&device).map(|row| &row.reason) {
-            Some(DaiCheckReason::EolOs {
+        matches.get(&device).map(|row| match &row.reason {
+            DaiCheckReason::EolOs {
                 os_name,
                 os_version,
                 ..
-            }) => format!("{os_name}/{}", os_version.as_deref().unwrap_or("-")),
-            Some(other) => panic!("{other:?}"),
+            } => format!("{os_name}/{}", os_version.as_deref().unwrap_or("-")),
+            other => panic!("{other:?}"),
+        })
+    }
+
+    /// Evaluates the checks at `now` and returns what `eol_os` says of
+    /// `device`: the OS and version it matches by, or `-`.
+    fn eol(&self, device: Uuid, now: i64) -> String {
+        self.store.evaluate_dai_checks(CUSTOMER, now).unwrap();
+        let checks = self.store.dai_checks(CUSTOMER, now).unwrap();
+        let evaluation = checks.statuses[0].last_evaluation.clone().unwrap();
+        match self.stored_eol(device) {
+            Some(matched) => matched,
             None => match evaluation.not_judged.into_iter().next() {
                 Some((DaiNotJudgedReason::VersionUnknown, _)) => "version_unknown".to_string(),
                 Some((DaiNotJudgedReason::OsUnknown, _)) => "os_unknown".to_string(),
@@ -1505,6 +1683,70 @@ fn a_reported_os_out_of_support_matches_without_evidence() {
         // The user agent still gives the family and a name without a date.
         assert_eq!(w.values(device), "- p:windows p:Windows - -");
         assert_eq!(w.eol(device, late), "version_unknown");
+    }
+}
+
+#[test]
+fn a_reported_match_is_judged_by_the_inputs_once_the_expired_table_is_gone() {
+    /// The row of a name and the one of a version: the match by it, the server
+    /// that gives it and the values of the pack with that.
+    const BY_NAME: (&str, &str, &str) = (
+        "Windows Server 2012/-",
+        "windows-server-2012",
+        "- p:windows p:Windows Server 2012 - -",
+    );
+    const BY_VERSION: (&str, &str, &str) = (
+        "Windows 10/21H2",
+        "windows-10-21h2",
+        "- p:windows p:Windows 10 p:21H2 -",
+    );
+    let table_time = m(2);
+    let late = table_time + AGE + 1;
+    for (name, build, reported, own, other) in [
+        (
+            "Windows Server 2012 Standard",
+            "9200",
+            "s:server s:windows s:Windows Server 2012 - -",
+            BY_NAME,
+            BY_VERSION,
+        ),
+        (
+            "Windows 10 Pro",
+            "19044",
+            "s:server s:windows s:Windows 10 s:21H2 -",
+            BY_VERSION,
+            BY_NAME,
+        ),
+    ] {
+        for (row, is_same) in [(own, true), (other, false)] {
+            // Exactly 30 days before the evaluation, and just beyond.
+            for (seen, is_recent) in [(late - AGE, true), (late - AGE - 1, false)] {
+                let case = format!("{name}, {}, recent: {is_recent}", row.0);
+                let mut w = ruled();
+                let device = w.with_endpoint();
+                w.observed(A, &ssdp(row.1), seen, seen);
+                w.store_rows(1, windows("server", name, build), table_time);
+                w.process(&[1], m(3));
+                assert_eq!(w.values(device), reported, "{case}");
+                assert_eq!(w.eol(device, m(4)), own.0, "{case}");
+
+                // The match stays until the first evaluation after the
+                // recompute, which gives the values of the pack.
+                assert_eq!(w.expired(late - 1), NO_DEVICE, "{case}");
+                assert_eq!(w.expired(late), [device], "{case}");
+                assert_eq!(w.eol(device, late), own.0, "{case}");
+                w.recompute(&[device], late);
+                assert_eq!(w.classified(device).self_report, None, "{case}");
+                assert_eq!(w.values(device), row.2, "{case}");
+                assert_eq!(w.stored_eol(device).as_deref(), Some(own.0), "{case}");
+
+                let stays = is_same || is_recent;
+                let expected = if stays { row.0 } else { "version_unknown" };
+                assert_eq!(w.eol(device, late), expected, "{case}");
+                let stored = w.stored_eol(device);
+                assert_eq!(stored.as_deref(), stays.then_some(row.0), "{case}");
+            }
+        }
     }
 }
 

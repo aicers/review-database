@@ -40,7 +40,7 @@ use super::{
     self_report::ClassificationRow,
 };
 use crate::{
-    EXCLUSIVE, Map,
+    Map,
     classification::{
         ClassificationTables, DaiClassificationSummary, DaiDeviceClassification, Matcher,
     },
@@ -162,14 +162,7 @@ impl Dai<'_> {
         customer: u32,
         device: Uuid,
     ) -> Result<Option<ClassificationRow>> {
-        txn.get_for_update_cf(
-            self.classifications.cf,
-            device_key(customer, device),
-            EXCLUSIVE,
-        )
-        .context("cannot read DAI tables")?
-        .map(|value| ClassificationRow::decode(&value))
-        .transpose()
+        Self::get_row(txn, &self.classifications, &device_key(customer, device))
     }
 
     /// Computes the classification of `device`, whose row is `row`, from the
@@ -305,14 +298,10 @@ impl Dai<'_> {
         customer: u32,
         device: Uuid,
     ) -> Result<DaiDeviceClassification> {
-        let stored = reader
-            .value(&self.classifications, &device_key(customer, device))
-            .context("cannot read DAI tables")?;
-        Ok(stored
-            .map(|value| ClassificationRow::decode(&value))
-            .transpose()?
-            .unwrap_or_default()
-            .result)
+        let key = device_key(customer, device);
+        let stored: Option<ClassificationRow> =
+            Self::value_in(reader, &self.classifications, &key)?;
+        Ok(stored.unwrap_or_default().result)
     }
 
     /// Returns the values of [`classification_in`](Self::classification_in).

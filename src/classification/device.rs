@@ -141,7 +141,9 @@ use super::{
 /// confirmed last, of several at the same time the one with the smallest id.
 /// Without a usable os table there is none. It gives
 ///
-/// - the OS family of the endpoint's enrollment;
+/// - the OS family of the endpoint's enrollment or, if there is no enrollment
+///   or it names neither Windows nor Linux, that of the endpoint's status
+///   reports;
 /// - the OS name and version by the row of `host_os.jsonl` that matches its os
 ///   table ([`PackHostOsRule`](crate::PackHostOsRule));
 /// - for a Windows endpoint the type by its `domain_role`: `Server` for
@@ -192,14 +194,18 @@ use super::{
 /// observation that only widens the seen times of rows computes nothing. A
 /// DHCP fingerprint of a MAC no device holds counts once one does.
 ///
-/// A device is also computed again when an endpoint is put on it or leaves it,
-/// and after an os or hardware table of one of its endpoints was stored or
-/// became usable, at the latest when
+/// A device is also computed again when an endpoint leaves it, when one that
+/// has a stored os or hardware table is put on it, and after an os or hardware
+/// table of one of its endpoints was stored or became usable, at the latest when
 /// [`Store::process_dai_endpoints`](crate::Store::process_dai_endpoints)
-/// processes the endpoint next. A confirmation that only makes another endpoint
-/// the one confirmed last computes nothing; the next computation, whatever
-/// causes it, uses that endpoint. Nothing is stored when a table stops being
-/// usable, so a caller looks for such devices once a day with
+/// processes the endpoint next. An endpoint without either table is no reason
+/// when it is put on an existing device. Nor is the confirmation of a table that
+/// was usable without a gap, even if it makes another endpoint the one
+/// confirmed last; the next computation, whatever causes it, uses that endpoint.
+/// A table confirmed more than 30 days after it was before, or for the first
+/// time after the endpoint's key counted as duplicated, became usable again.
+/// Nothing is stored when a table stops being usable, so a caller looks for such
+/// devices once a day with
 /// [`Store::dai_expired_self_reports`](crate::Store::dai_expired_self_reports)
 /// and has them computed with
 /// [`Store::recompute_dai_self_reports`](crate::Store::recompute_dai_self_reports).
@@ -256,7 +262,6 @@ pub struct DaiDeviceClassification {
     pub computed_at: Option<i64>,
     /// The endpoint whose self-report was used, also if values an operator set
     /// hide all of it; `None` if there was none.
-    // The last field: a stored classification of release 0.99.1 ends before it.
     pub self_report: Option<Uuid>,
 }
 
