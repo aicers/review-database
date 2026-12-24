@@ -1132,6 +1132,45 @@ fn a_linked_reply_is_evidence_of_the_device_of_its_endpoint_at_a_static_address(
     }
 }
 
+#[test]
+fn the_stored_endpoint_goes_before_any_result_for_a_shared_mac() {
+    // Endpoint 1 is the server at X. The result stored for the MAC of the DUID says
+    // the opposite of the endpoint stored with it.
+    for (choice, endpoint, expected) in [
+        (MacChoice::Undecided, 1, DaiCertainty::High),
+        (MacChoice::Endpoint(id(2)), 1, DaiCertainty::High),
+        (MacChoice::Endpoint(id(1)), 2, DaiCertainty::Low),
+    ] {
+        let mut w = office();
+        w.joins(2, &[wired(2, Y)], -300);
+        w.server(1, 1, -300);
+        for time in (-240..=240).step_by(60) {
+            w.same_nics(1, time);
+            w.told(1, X, -240, time);
+            w.apply_at(&[1], time);
+        }
+        w.put_link(1, (endpoint, false, 0));
+        let body = with_mac(1, LOST, X, -50);
+        w.gives(&with_lifetime(body, 60));
+        let (key, mut row) = w
+            .rows_of(DAI_EVIDENCE, CUSTOMER)
+            .into_iter()
+            .map(|(key, value)| (key, deserialize::<EvidenceRow>(&value).unwrap()))
+            .find(|(_, row)| row.time() == m(-50))
+            .unwrap();
+        row.choice = Some(choice);
+        w.put(DAI_EVIDENCE, &key, &row);
+
+        assert_eq!(w.sure_at(X, 0..=0, 300), Some(expected), "{choice:?}");
+        w.recompute_at(X);
+        let bound = w.binding(X, m(-50));
+        assert_eq!(Some(bound.device), w.device_of(endpoint), "{choice:?}");
+        assert_eq!(bound.evidence_identifier, endpoint_id(endpoint));
+        assert_eq!((bound.endpoint, bound.shared_mac), (None, false));
+        assert_eq!(w.sure_at(X, 0..=0, 300), Some(expected), "{choice:?}");
+    }
+}
+
 // ---- Merges, splits, detachments and retention ----
 
 #[test]
