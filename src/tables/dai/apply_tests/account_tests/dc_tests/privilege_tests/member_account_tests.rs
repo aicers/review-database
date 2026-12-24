@@ -592,12 +592,8 @@ fn a_survivor_that_is_merged_itself_takes_the_histories_it_has_along() {
 
     let changes = f.account_changes(c);
     // The merge made two entries: itself, and the group the account got by it.
-    let (made, before): (Vec<_>, Vec<_>) = changes
-        .iter()
-        .cloned()
-        .partition(|change| change.key.time == m(4));
-    let [groups, merge] = &made[..] else {
-        panic!("{made:?}");
+    let [groups, merge, before @ ..] = &changes[..] else {
+        panic!("{changes:?}");
     };
     for (change, number) in [(merge, 0), (groups, 1)] {
         let key = DaiAccountChangeKey {

@@ -1600,9 +1600,9 @@
 //!   processed before that, and not if all are first processed after it.
 //! - **An interface table is taken between two reports of the address.** If it has
 //!   neither the address nor one that counts in its /64, it tells that the address is
-//!   not the endpoint's own at the later report, but nothing of the earlier one. If the
-//!   earlier report is processed first, the DUID is linked, unless an endpoint of
-//!   another device reported the address then too, and stays so. If both are first
+//!   not the endpoint's own at the later report, but nothing of the earlier one, to
+//!   which the rule without a fresh table applies. If the earlier report is processed
+//!   first and counts by that rule, the DUID is linked, and stays so. If both are first
 //!   processed together, only the later one is asked, and the DUID is not linked.
 //! - **The key is marked as duplicated after the reports.** The mark counts as it is
 //!   stored when the reports are processed. The DUID is linked if they were processed
@@ -6074,8 +6074,9 @@ impl Store {
     /// report it has not processed or whose interface, os or hardware table it
     /// stored or confirmed meanwhile, and for every endpoint once after a restart
     /// and at least once an hour. `times` is one record the caller keeps for all of these
-    /// calls; losing it only delays finding that two endpoints are alive at the
-    /// same time, and undoes nothing found before.
+    /// calls; losing it delays finding that two endpoints are alive at the same time,
+    /// can have step 10 link a DUID that it would not otherwise, as described below, and
+    /// undoes nothing found before.
     ///
     /// Each report is processed once. For an endpoint whose latest report was
     /// processed before, only the time of that is added to `times`, and the report
@@ -6164,13 +6165,27 @@ impl Store {
     ///     end of a period that had ended before the reports are applied.
     ///
     /// Processing an endpoint again at the same `now`, with nothing else written in
-    /// between, changes nothing in steps 9 to 11 either, whether `times` was kept or is
-    /// empty. What `times` holds only saves looking again at reports handled and periods
-    /// that ended long ago, and has step 9 look at evidence that a MAC or a period first
-    /// seen more than an hour ago could decide. Only if the endpoints that reported an
-    /// address came to be on one device since, as by a merge, can step 10 link a DUID
-    /// with an empty one that it does not with the one kept; see "When the time of
-    /// processing matters" there.
+    /// between, changes nothing in steps 9 and 11 either, whether `times` was kept or is
+    /// empty, nor in step 10 if it was kept. What `times` holds mostly saves looking again
+    /// at reports handled and periods that ended long ago, and has step 9 look at evidence
+    /// that a MAC or a period first seen more than an hour ago could decide.
+    ///
+    /// With an empty one, step 10 looks at all stored reports again, by what is stored
+    /// now. The links there were already stay. Whether that gives the same links depends on
+    /// whether the address periods and the evidence are still stored, the interface table
+    /// still says the same of the address, and no device got the MAC in the DUID since the
+    /// reports were handled. An empty one can have step 10 link a DUID that it does not
+    /// with the one kept, for example:
+    ///
+    /// - if the endpoints that reported an address at the same time came to be on one
+    ///   device after their reports were handled, as by a merge; see "When the time of
+    ///   processing matters" there;
+    /// - if a report was handled and rejected by the interface table, as one that lists
+    ///   the address on an interface that does not count, and a table taken after the
+    ///   report replaced that one, which has neither the address nor one that counts in
+    ///   its /64. The new table decides nothing about the report, so that it links the
+    ///   DUID if no endpoint of another device, or of none, reported the address at that
+    ///   time.
     ///
     /// After that transaction, for each of `endpoints` that has a usable os table, or if
     /// `HostState` is off, it makes the records of its domain controller log that wait
