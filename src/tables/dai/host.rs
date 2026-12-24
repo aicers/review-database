@@ -1154,10 +1154,10 @@ impl Dai<'_> {
     // ---- Retention and deletion ----
 
     /// Deletes the observations received more than 7 days before `now`, in
-    /// any state unless they still wait, the sets of held snapshot parts that can
-    /// no longer be completed, the addresses without a site recorded more than 24 hours
-    /// before it, and the gaps that ended before their customer's history
-    /// period.
+    /// any state unless they still wait, the sets of held snapshot parts that
+    /// can no longer be completed, the addresses without a site recorded more
+    /// than 24 hours before it, and the gaps that ended before their customer's
+    /// history period.
     pub(super) fn apply_host_retention(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
         let oldest = now.saturating_sub(OBSERVATION_AGE);
         self.delete_host_observations(&[], |row| {

@@ -600,10 +600,10 @@ impl Dai<'_> {
     }
 
     /// Merges, within `txn`, the account `account` of the row `row` into the
-    /// account `survivor` at the time `now`: moves its logons, its
-    /// sessions and the devices it used, widens and writes the survivor, deletes the account with its
-    /// name index entries and writes its alias. Its account evidence, the
-    /// evidence rows naming it and the aliases pointing at it are moved by
+    /// account `survivor` at the time `now`: moves its logons, its sessions and
+    /// the devices it used, widens and writes the survivor, deletes the account
+    /// with its name index entries and writes its alias. Its account evidence,
+    /// the evidence rows naming it and the aliases pointing at it are moved by
     /// [`repoint_account_references`](Self::repoint_account_references).
     fn merge_account(
         &self,

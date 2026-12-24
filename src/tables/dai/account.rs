@@ -1008,7 +1008,8 @@ impl Dai<'_> {
     /// changed before it whose account was last seen before it, each device an
     /// account last used before it, and then each account last seen before it
     /// that no logon, logon session, account evidence row, alias, used device or
-    /// RADIUS account product refers to, with its name index entries. The per-day creation tallies go with the counters.
+    /// RADIUS account product refers to, with its name index entries. The
+    /// per-day creation tallies go with the counters.
     pub(super) fn apply_account_retention(&self, starts: &HistoryStarts) -> Result<()> {
         self.delete_where(&self.logons, |key, _| {
             let (customer, logon) = decode_logon_key(key)?;
@@ -1144,9 +1145,10 @@ impl Dai<'_> {
     // ---- Customer deletion ----
 
     /// Deletes the customer's rows of every account table, its logon sessions,
-    /// the devices its accounts used, its pending `NetBIOS` logons, its `NetBIOS` realm table
-    /// and learned realms, its account aliases, and its counters, which hold the
-    /// per-server and per-endpoint counts of account creations.
+    /// the devices its accounts used, its pending `NetBIOS` logons, its
+    /// `NetBIOS` realm table and learned realms, its account aliases, and its
+    /// counters, which hold the per-server and per-endpoint counts of account
+    /// creations.
     ///
     /// The customer's settings are gone by now. An application of host
     /// observations reads them, and the guard deleted with them, for update, so
@@ -1162,8 +1164,10 @@ impl Dai<'_> {
             &self.netbios_realms,
             &self.account_aliases,
             &self.logons,
-            &self.logon_sessions,
+            // The index first: a read of an account's sessions meanwhile fails on
+            // an index row without its session.
             &self.account_sessions,
+            &self.logon_sessions,
             &self.account_evidence,
             &self.account_devices,
             &self.account_bare_names,

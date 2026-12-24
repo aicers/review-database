@@ -992,8 +992,8 @@
 //! The first use of a device by an account is known from a table of its own,
 //! `dai account devices`, which holds the first and last time each account
 //! used each device, by the logons sensors and endpoints report. It starts empty
-//! too and is not filled from the logons and RADIUS sessions stored before, so the next use of a device an account
-//! already used is reported once.
+//! too and is not filled from the logons and RADIUS sessions stored before, so
+//! the next use of a device an account already used is reported once.
 //!
 //! # Checks
 //!
