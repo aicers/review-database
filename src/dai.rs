@@ -257,6 +257,9 @@
 //! session whose second start, but not the session, names the account; the reads
 //! leave that out.
 //! [`Store::dai_device_sessions`] and [`Store::dai_account_sessions`] read them.
+//! [`Store::dai_resolve`] and [`Store::dai_resolve_endpoints`] list the accounts of
+//! the open ones first, and there one counts as open for 10 hours if its logoff is
+//! not known; see "Resolving an endpoint" below.
 //!
 //! A `Logon` whose phase is `Start` makes a session if it is one of the
 //! combinations of system and way that have a protocol number below, other than
@@ -613,7 +616,8 @@
 //!
 //! The operator value decides if it is set, and otherwise whether there is any group.
 //! This *effective* privilege is what the account list with its filter, the accounts of
-//! [`Store::dai_resolve`] and the first use of a device in the change feed go by.
+//! [`Store::dai_resolve`] and [`Store::dai_resolve_endpoints`], and the first use of a
+//! device in the change feed go by.
 //!
 //! Three tables hold what is known. An online restore refuses an older backup lacking one
 //! of them, without a format-version change or migration:
@@ -1620,6 +1624,87 @@
 //!   split does the reverse: the DUID is linked if the reports were processed before it,
 //!   and stays so, and is not if they are first processed after it.
 //!
+//! # Resolving an endpoint
+//!
+//! A detection made on an enrolled endpoint knows the endpoint id, and its addresses
+//! can be private ones of any network. [`Store::dai_resolve_endpoints`] therefore
+//! answers which device an endpoint was on, and who was logged on to it, by its id and
+//! a time or a closed window. An *asked time* is the time, or any time in the window.
+//!
+//! **The device** is the one that held the `EndpointId` at the time or at the end of
+//! the window, by the stored ownership history, followed to the current device:
+//!
+//! - a time before the endpoint first got a device gives that first device, also one at
+//!   which it still waited for it;
+//! - after a merge every time gives the survivor. A split moves past ownership, so past
+//!   times give the new device. A detachment does not: times before it give the old one;
+//! - once retention took a VDI off its device, times before that give the device as long
+//!   as the earlier owner is stored, and later ones none;
+//! - a window in which the device changed gives the one at its end and is never
+//!   ambiguous.
+//!
+//! If there is none, the endpoint is **unknown**. It does not exist, is another
+//! customer's or has no device, which the answer does not tell apart.
+//!
+//! **The site** is that of the *endpoint's bindings*, if there are any and all are at
+//! one site. The default site is never put in its place. They are the bindings of the
+//! answered device in effect at an asked time at which one of these holds:
+//!
+//! - the binding goes with the endpoint: its evidence identifier is the `EndpointId`, or
+//!   the endpoint was chosen for a shared MAC;
+//! - its evidence identifier is a MAC the endpoint *has* then, as "MACs several devices
+//!   share" defines it. This does not hold if another endpoint was chosen for the MAC or
+//!   none could be;
+//! - the endpoint reported the address at that site: a row of its reports in `dai host
+//!   evidence` covers any of the 60 minutes up to then. So a reinstalled PC has the
+//!   binding that its former endpoint id started.
+//!
+//! **The certainty** is high, whatever the sensors and that of the endpoint's bindings
+//! are, unless
+//!
+//! - the endpoint's key counts as duplicated at "now", or an asked time lies in the last
+//!   24 hours before the stored end of that mark; or
+//! - an open or acknowledged conflict exists on a hardware identifier the endpoint has
+//!   now, or on the machine account its usable os table gives, whichever device holds it.
+//!   A VDI has none of the former, and only a Windows endpoint has the latter.
+//!
+//! ## Who was logged on
+//!
+//! The accounts of open logon sessions come first in the account lists of both
+//! [`Store::dai_resolve`], if its subject is a device, and
+//! [`Store::dai_resolve_endpoints`]. For this purpose a session is open from its start,
+//! the one in its key, until, itself excluded,
+//!
+//! - its end, if that is by `Logoff`;
+//! - 10 hours after its start, or its estimated end if that is earlier, in every other
+//!   case, also without an end. A missed logoff would otherwise name somebody who left
+//!   days ago. An estimated end that becomes known later never adds an account.
+//!
+//! A session *counts* if it is open at an asked time. The sessions are those of the
+//! endpoints the device has now. In the answer for an endpoint that is no longer among
+//! them, its own are added.
+//!
+//! - The accounts of sessions are ordered by the start of their latest session that
+//!   counts, newest first, then by id. The others follow in the order of their latest
+//!   evidence. At most 16 are listed in all.
+//! - An account is listed once with all its sources, among the first if it has a
+//!   session. It is the current one of the account the session itself names, not that of
+//!   its second start.
+//! - The others in the answer for an endpoint are those of the RADIUS sessions of the
+//!   device. Evidence that only names an address is not used, because the answer rests on
+//!   none.
+//! - Each account tells whether it is local to an endpoint, and which device that has
+//!   now. Local accounts of one name on two endpoints are two. The privilege is the
+//!   effective one; whether the account is an administrator of the host is not told.
+//!
+//! ## Limits
+//!
+//! - Once the mark of a duplicated key is over, only its last 24 hours still give low
+//!   certainty, because its start is not stored.
+//! - An endpoint that was detached from a device is no longer among the endpoints of that
+//!   device, so its earlier sessions are missing from the answers of
+//!   [`Store::dai_resolve`] for the old device.
+//!
 //! # Unregistered ranges
 //!
 //! Per sensor and per UTC date, an agent also sends the counts of the
@@ -2093,7 +2178,7 @@
 //!
 //! # Reads
 //!
-//! [`Store::dai_resolve`], [`Store::dai_devices`],
+//! [`Store::dai_resolve`], [`Store::dai_resolve_endpoints`], [`Store::dai_devices`],
 //! [`Store::dai_devices_by_id`], [`Store::dai_ip_only_devices`], [`Store::dai_device`],
 //! [`Store::dai_device_changes`], [`Store::dai_device_hosts`],
 //! [`Store::dai_device_software`], [`Store::dai_device_ports`],
@@ -2138,16 +2223,17 @@ use crate::{
     DaiDeviceCheck, DaiDeviceContextEdit, DaiDeviceDetail, DaiDeviceEndpoint, DaiDeviceFilter,
     DaiDeviceHost, DaiDeviceListRow, DaiDeviceLogon, DaiDeviceLogonKey, DaiDeviceTag,
     DaiDuplicateCandidate, DaiDuplicateCandidatePageKey, DaiEndpointAddress, DaiEndpointReport,
-    DaiEndpointReportTimes, DaiFeedPage, DaiFeedRequest, DaiHostAdministrators, DaiHostBacklog,
-    DaiHostCollectionStatus, DaiHostGap, DaiHostPage, DaiHostPort, DaiHostSnapshotOutcome,
-    DaiHostSoftware, DaiHostState, DaiIdentifier, DaiImportOutcome, DaiImportRow,
-    DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey, DaiLogonSession, DaiLogonSessionKey,
-    DaiMergeRun, DaiNames, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites,
-    DaiOperatorClassification, DaiOperatorPrivilege, DaiPage, DaiPageRequest, DaiPendingHead,
-    DaiPrivilegedDomain, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiReportedEndpoint,
-    DaiResolveAnswer, DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult,
-    DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSharedMac, DaiSite,
-    DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
+    DaiEndpointReportTimes, DaiEndpointResolveAnswer, DaiEndpointResolveItem, DaiFeedPage,
+    DaiFeedRequest, DaiHostAdministrators, DaiHostBacklog, DaiHostCollectionStatus, DaiHostGap,
+    DaiHostPage, DaiHostPort, DaiHostSnapshotOutcome, DaiHostSoftware, DaiHostState, DaiIdentifier,
+    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
+    DaiLogonSession, DaiLogonSessionKey, DaiMergeRun, DaiNames, DaiNetbiosRealm, DaiNetbiosRealms,
+    DaiNetworkSite, DaiNetworkSites, DaiOperatorClassification, DaiOperatorPrivilege, DaiPage,
+    DaiPageRequest, DaiPendingHead, DaiPrivilegedDomain, DaiRecomputeState, DaiRelaySite,
+    DaiRelaySites, DaiReportedEndpoint, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
+    DaiResolveOptions, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry,
+    DaiSharedIps, DaiSharedMac, DaiSite, DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange,
+    DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -4589,12 +4675,26 @@ impl Store {
     ///
     /// `options` applies to every item. `with_explanation` includes the
     /// explanation above. With `with_accounts`, `accounts` is present and
-    /// contains at most 16 current accounts, with canonical names, kinds,
-    /// effective privilege and distinct sources in enum order. Without it the
-    /// field is absent and no account data is read. Accounts come from RADIUS
-    /// bindings at the address, RADIUS sessions of the answered device, and
-    /// accepted Kerberos or successful NTLM account evidence at the address, and
-    /// tickets in the logs of domain controllers for a client there
+    /// contains at most 16 current accounts, with canonical names, whether they
+    /// are local to an endpoint, kinds, effective privilege and distinct sources
+    /// in enum order. Without it the field is absent and no session or account
+    /// is read.
+    ///
+    /// An answer whose subject is a device, evidence gaps and fixed IPs included,
+    /// starts with the accounts logged on to it: those of the logon sessions of
+    /// all endpoints the device has now that were open at the time, or at any
+    /// time of the window. A session is open from its start until its logoff or,
+    /// if that is not known, until 10 hours after the start or its earlier
+    /// estimated end, the end itself excluded. These accounts sort by the start of
+    /// their latest such session descending, then current id ascending. No other
+    /// answer has them, nor one of an address declared shared. The sessions of an
+    /// endpoint that was detached from the device are missing. "Who was logged on"
+    /// in the module documentation of `dai` has the rules.
+    ///
+    /// The other accounts come from RADIUS bindings at the address, RADIUS
+    /// sessions of the answered device, and accepted Kerberos or successful NTLM
+    /// account evidence at the address, and tickets in the logs of domain
+    /// controllers for a client there
     /// ([`DcKerberos`](crate::DaiAccountEvidenceSource::DcKerberos)). Of the last
     /// account read, all sources at its latest time are given.
     /// RADIUS rows must overlap the time or closed window, using their
@@ -4606,9 +4706,12 @@ impl Store {
     /// IP subjects accept only times with no device binding. Every binding at
     /// the address participates in this check. Declared shared addresses use
     /// account bindings alone. Missing accounts are skipped, aliases are
-    /// followed, and sources are combined. Accounts sort by latest evidence
-    /// time descending, then current id ascending, before the 16-account cut.
-    /// Repeated address/time ranges read the index once per call.
+    /// followed, and sources are combined: an account with an open session is
+    /// listed once, among the first, with its other sources too, of the index as
+    /// far as it is read. The accounts without a session sort by latest evidence
+    /// time descending, then current id ascending, and the 16-account cut is that
+    /// of the whole list. Repeated address/time ranges read the index once per
+    /// call, and items about one device at one time or window its sessions.
     ///
     /// With `with_past_ips`, `past_ips` is present and lists at most 64 other
     /// bindings of the answered device, across all sites, overlapping
@@ -4646,6 +4749,66 @@ impl Store {
         now: i64,
     ) -> Result<Vec<Result<DaiResolveAnswer, DaiResolveItemError>>> {
         self.dai().resolve(customer_id, items, options, now)
+    }
+
+    /// Resolves each of `items`, an endpoint id at a time or over a closed window, for
+    /// the customer at `now` to the device the endpoint was on, with the accounts
+    /// logged on to it if `with_accounts`.
+    ///
+    /// The whole call reads one database snapshot, and each item gets its own result, in
+    /// the order given. A window with equal ends is that time, and one that starts after
+    /// its end gives [`DaiResolveItemError::InvertedWindow`], the only error an item can
+    /// have. Turning device identification off changes nothing about what is read.
+    /// "Resolving an endpoint" in the module documentation of `dai` has all rules.
+    ///
+    /// The device is the one that held the endpoint id at the time, or at the end of the
+    /// window, followed to the current one if it was merged away. A time before the
+    /// endpoint first got a device gives that one. An operator's split moves past
+    /// ownership, so past times give the new device, and an automatic detachment does
+    /// not. An endpoint for which no device is found is unknown: it does not exist, is
+    /// another customer's or has no device, which the answer does not tell apart.
+    ///
+    /// - There is no evidence gap and no ambiguous answer, whatever the state of the
+    ///   sensors.
+    /// - The site is that of the bindings of the device that are the endpoint's at a time
+    ///   asked about: those that go with it, that a MAC it had then started, unless
+    ///   several devices shared that and another endpoint or none was chosen, or whose
+    ///   address it reported in the 60 minutes before. Without one, or with some at two
+    ///   sites, there is no site, and never the default one instead. The site name is that
+    ///   [`dai_resolve`](Self::dai_resolve) gives.
+    /// - The certainty is high, unless the key of the endpoint counts as duplicated at
+    ///   `now`, a time asked about lies in the last 24 hours before that ended, or an open
+    ///   or acknowledged conflict exists on a hardware identifier the endpoint has now or
+    ///   on the machine account its usable os table gives, whichever device holds it. Of a
+    ///   mark that is over, more than its last 24 hours cannot be told, because its start
+    ///   is not stored.
+    /// - The name, classification, criticality and checks are those the device has now,
+    ///   as [`dai_resolve`](Self::dai_resolve) gives them.
+    /// - The accounts are at most 16. First come those of the logon sessions open at a
+    ///   time asked about, of all endpoints the device has now and of this one, by the
+    ///   rules and in the order of [`dai_resolve`](Self::dai_resolve). Those of the RADIUS
+    ///   sessions of the device follow. Evidence that only names an address, such as
+    ///   RADIUS account bindings and authentications seen there, is not used. Without
+    ///   `with_accounts` no session or account is read.
+    ///
+    /// # Errors
+    ///
+    /// Returns, inside the error, [`DaiResolveError::TooManyItems`] if there are more
+    /// than [`DAI_RESOLVE_MAX_ITEMS`] items. Returns an error if the database operation
+    /// fails.
+    ///
+    /// [`DaiResolveItemError::InvertedWindow`]: crate::DaiResolveItemError::InvertedWindow
+    /// [`DaiResolveError::TooManyItems`]: crate::DaiResolveError::TooManyItems
+    /// [`DAI_RESOLVE_MAX_ITEMS`]: crate::DAI_RESOLVE_MAX_ITEMS
+    pub fn dai_resolve_endpoints(
+        &self,
+        customer_id: u32,
+        items: &[DaiEndpointResolveItem],
+        with_accounts: bool,
+        now: i64,
+    ) -> Result<Vec<Result<DaiEndpointResolveAnswer, DaiResolveItemError>>> {
+        self.dai()
+            .resolve_endpoints(customer_id, items, with_accounts, now)
     }
 
     /// Returns the page `page` selects of the customer's devices that match
@@ -6325,7 +6488,8 @@ impl Store {
     }
 
     /// Returns the current device of the customer's endpoint `endpoint`, or
-    /// `None` if it has none.
+    /// `None` if it has none. [`dai_resolve_endpoints`](Self::dai_resolve_endpoints)
+    /// gives the one it was on at a time.
     ///
     /// # Errors
     ///

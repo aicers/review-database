@@ -79,6 +79,9 @@ const MINUTE: i64 = 60 * 1_000_000_000;
 pub(super) const SESSION_AGE: i64 = 30 * DAY;
 /// How far from a record a session it concerns can have started.
 pub(super) const READ_AGE: i64 = SESSION_AGE + MINUTE;
+/// How long after its start a session whose logoff is not known counts as open to
+/// a resolve: 10 hours.
+const PRESENT_AGE: i64 = 10 * 60 * MINUTE;
 /// How long an `end` that closes no session waits: 24 hours.
 const WAITING_AGE: i64 = DAY;
 
@@ -187,6 +190,21 @@ impl SessionRow {
         }
         let expiry = self.later_start(start).saturating_add(SESSION_AGE);
         (expiry <= now).then_some((expiry, DaiLogonEndReason::Expired))
+    }
+
+    /// Returns until when, itself excluded, a resolve takes the account of the
+    /// session, whose key has `start`, for logged on: its logoff, or 10 hours after
+    /// its start, or its estimated end if that is earlier.
+    ///
+    /// A missed logoff would otherwise name somebody who left days ago. An
+    /// estimated end that becomes known only shortens the time.
+    pub(super) fn present_until(&self, start: i64) -> i64 {
+        let limit = start.saturating_add(PRESENT_AGE);
+        match &self.end {
+            Some(end) if end.reason.is_estimate() => end.time.min(limit),
+            Some(end) => end.time,
+            None => limit,
+        }
     }
 }
 

@@ -2,7 +2,6 @@
 //! window, with the evidence gap and its explanation.
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
 };
@@ -13,7 +12,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
-    Dai, DaiActiveAnswer, DaiCriticality, DaiDeviceCheck, DaiNetworkSites, Snapshot,
+    Dai, DaiActiveAnswer, DaiCriticality, DaiDeviceCheck, DaiLocalAccount, DaiNetworkSites,
+    Snapshot,
     check::CheckSettingsRow,
     conflict::ConflictRow,
     device::{
@@ -27,13 +27,16 @@ use super::{
 };
 use crate::classification::DaiClassificationSummary;
 
+mod endpoint;
 mod enrichment;
 
+pub use endpoint::{DaiEndpointResolveAnswer, DaiEndpointResolveItem, DaiResolvedEndpoint};
+use enrichment::AccountReads;
 #[cfg(test)]
 pub(super) use enrichment::set_index_read_hook;
 
-/// The most items one [`Store::dai_resolve`](crate::Store::dai_resolve)
-/// call takes.
+/// The most items one [`Store::dai_resolve`](crate::Store::dai_resolve) or
+/// [`Store::dai_resolve_endpoints`](crate::Store::dai_resolve_endpoints) call takes.
 pub const DAI_RESOLVE_MAX_ITEMS: usize = 1_000;
 /// The most evidence rows an explanation lists per binding.
 pub const DAI_EXPLANATION_EVIDENCE_ROWS: usize = 10;
@@ -45,6 +48,19 @@ pub enum DaiResolveWhen {
     At(i64),
     /// The closed window `[from, to]`; `from` must not be after `to`.
     Window { from: i64, to: i64 },
+}
+
+impl DaiResolveWhen {
+    /// Returns the first and the last time asked about.
+    fn bounds(self) -> Result<(i64, i64), DaiResolveItemError> {
+        match self {
+            Self::At(time) => Ok((time, time)),
+            Self::Window { from, to } if from > to => {
+                Err(DaiResolveItemError::InvertedWindow { from, to })
+            }
+            Self::Window { from, to } => Ok((from, to)),
+        }
+    }
 }
 
 /// One item of a resolve call.
@@ -69,8 +85,9 @@ pub struct DaiResolveItem {
 /// A refusal of a whole resolve call.
 ///
 /// It is returned inside the `anyhow::Error` of
-/// [`Store::dai_resolve`](crate::Store::dai_resolve), so a caller can
-/// `downcast_ref` it.
+/// [`Store::dai_resolve`](crate::Store::dai_resolve) and
+/// [`Store::dai_resolve_endpoints`](crate::Store::dai_resolve_endpoints), so a caller
+/// can `downcast_ref` it.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum DaiResolveError {
     /// The call has more than [`DAI_RESOLVE_MAX_ITEMS`] items.
@@ -79,6 +96,10 @@ pub enum DaiResolveError {
 }
 
 /// Why one resolve item has no answer.
+///
+/// An item of
+/// [`Store::dai_resolve_endpoints`](crate::Store::dai_resolve_endpoints) names no site,
+/// so [`InvertedWindow`](Self::InvertedWindow) is the only one it can get.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum DaiResolveItemError {
     /// The item supplies both a site token and sensors.
@@ -209,7 +230,8 @@ pub enum DaiCertainty {
 pub struct DaiResolveOptions {
     /// Includes the deciding evidence explanation.
     pub with_explanation: bool,
-    /// Includes up to 16 current accounts and their sources.
+    /// Includes up to 16 current accounts and their sources, those logged on to an
+    /// answered device first.
     pub with_accounts: bool,
     /// Includes up to 64 other device bindings in the preceding 14 days.
     pub with_past_ips: bool,
@@ -226,13 +248,19 @@ pub enum DaiAccountEvidenceSource {
     Ntlm,
     /// A Kerberos ticket in the log of a domain controller.
     DcKerberos,
+    /// A logon session of an endpoint of the device that was open.
+    LogonSession,
 }
 
 /// A current account seen for the resolved subject.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiResolvedAccount {
     pub account: Uuid,
+    /// The canonical name; of a local account only NAME, without its endpoint.
     pub name: String,
+    /// The endpoint and its current device, if the account is local to one; `None`
+    /// for a domain account.
+    pub local: Option<DaiLocalAccount>,
     pub kind: super::account_read::DaiAccountKind,
     /// The effective privilege, as [`DaiAccountListRow::privileged`](crate::DaiAccountListRow::privileged).
     pub privileged: bool,
@@ -327,7 +355,7 @@ struct ResolveContext<'a> {
     gaps: Vec<Gap>,
     options: DaiResolveOptions,
     check_settings: CheckSettingsRow,
-    accounts: RefCell<enrichment::AccountCache>,
+    accounts: AccountReads<'a>,
     now: i64,
 }
 
@@ -366,7 +394,7 @@ impl Dai<'_> {
             gaps,
             options,
             check_settings,
-            accounts: RefCell::default(),
+            accounts: AccountReads::new(&snapshot, customer),
             now,
         };
         items
@@ -418,18 +446,14 @@ impl Dai<'_> {
         item: &DaiResolveItem,
     ) -> Result<Result<DaiResolveAnswer, DaiResolveItemError>> {
         let view = &context.view;
-        let when = match item.when {
-            DaiResolveWhen::Window { from, to } if from == to => DaiResolveWhen::At(from),
-            when => when,
+        let (from, to) = match item.when.bounds() {
+            Ok(bounds) => bounds,
+            Err(error) => return Ok(Err(error)),
         };
-        let (from, to) = match when {
-            DaiResolveWhen::At(time) => (time, time),
-            DaiResolveWhen::Window { from, to } => {
-                if from > to {
-                    return Ok(Err(DaiResolveItemError::InvertedWindow { from, to }));
-                }
-                (from, to)
-            }
+        let when = if from == to {
+            DaiResolveWhen::At(from)
+        } else {
+            item.when
         };
         if item.site.is_some() && !item.sensors.is_empty() {
             return Ok(Err(DaiResolveItemError::SiteAndSensors));
@@ -567,15 +591,7 @@ impl Dai<'_> {
             ),
             None => (None, BTreeSet::new()),
         };
-        let site_name = view
-            .sites
-            .iter()
-            .find(|stored| {
-                view.multi_site
-                    && view.default_site.as_deref() != Some(site.as_str())
-                    && stored.token == site
-            })
-            .map(|stored| stored.name.clone());
+        let site_name = site_name(view, &site);
         let subject = match device {
             Some(device) => format!("dev:{device}"),
             None => ip_subject(view, &site, item.ip),
@@ -585,7 +601,17 @@ impl Dai<'_> {
             Some(if kind == DaiSubjectKind::Ambiguous {
                 Vec::new()
             } else {
-                self.resolve_accounts(context, &site, item.ip, (from, to), device, shared)?
+                let endpoints = match &device_row {
+                    Some(row) => row.endpoints()?,
+                    None => Vec::new(),
+                };
+                self.resolve_accounts(
+                    &context.accounts,
+                    (&site, item.ip),
+                    (from, to),
+                    device.map(|device| (device, endpoints.as_slice())),
+                    shared,
+                )?
             })
         } else {
             None
@@ -791,6 +817,17 @@ fn certainty(
     } else {
         DaiCertainty::Low
     })
+}
+
+/// Returns the display name of `site` for a multi-site customer at a non-default
+/// site, or `None` if that site is no longer stored.
+fn site_name(view: &CustomerView, site: &str) -> Option<String> {
+    view.sites
+        .iter()
+        .find(|stored| {
+            view.multi_site && view.default_site.as_deref() != Some(site) && stored.token == site
+        })
+        .map(|stored| stored.name.clone())
 }
 
 /// Returns the causes of an evidence gap of an item at `site` over

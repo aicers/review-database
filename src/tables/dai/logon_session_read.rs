@@ -3,7 +3,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     net::IpAddr,
 };
 
@@ -119,6 +119,18 @@ pub struct DaiDeviceLogon {
     pub logon: DaiLogon,
 }
 
+#[cfg(test)]
+thread_local! {
+    static PRESENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns how often the sessions of an endpoint were read for a resolve since the
+/// last call.
+#[cfg(test)]
+pub(super) fn take_present_reads() -> usize {
+    PRESENT_READS.with(std::cell::Cell::take)
+}
+
 /// A session with the device-independent part of what a read returns of it.
 type KeyedSession = (DaiLogonSessionKey, SessionRow);
 
@@ -144,20 +156,58 @@ impl Dai<'_> {
         };
         let mut sessions = Vec::new();
         for endpoint in row.endpoints()? {
-            let key = |start| session_start_key(customer, endpoint, start).finish();
             let bounds = start_bounds(range, now);
-            for (key, value) in Self::rows_between(
-                &snapshot,
-                &self.logon_sessions,
-                (&key(bounds.0), &key(bounds.1)),
-            )? {
-                let (_, _, start, session) = decode_session_key(&key)?;
-                let row: SessionRow = super::super::deserialize(&value)?;
+            for (start, session, row) in
+                self.sessions_started(&snapshot, customer, endpoint, bounds)?
+            {
                 push_overlapping(&mut sessions, (start, endpoint, session), row, range, now);
             }
         }
         self.session_page(&snapshot, customer, sessions, request, now)
             .map(Some)
+    }
+
+    /// Returns the sessions of `endpoint` that started in `[from, past)`, each as its
+    /// start, the hash of its session number and its row, in the order of start.
+    fn sessions_started(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        endpoint: Uuid,
+        (from, past): (i64, i64),
+    ) -> Result<Vec<(i64, IdHash, SessionRow)>> {
+        let key = |start| session_start_key(customer, endpoint, start).finish();
+        Self::rows_between(snapshot, &self.logon_sessions, (&key(from), &key(past)))?
+            .into_iter()
+            .map(|(key, value)| {
+                let (_, _, start, session) = decode_session_key(&key)?;
+                Ok((start, session, super::super::deserialize(&value)?))
+            })
+            .collect()
+    }
+
+    /// Returns the accounts that the sessions of `endpoint` tell were logged on at a
+    /// time of `[from, to]`, as stored, each with the start of the latest such
+    /// session; see [`SessionRow::present_until`].
+    pub(super) fn accounts_present(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        endpoint: Uuid,
+        (from, to): (i64, i64),
+    ) -> Result<BTreeMap<Uuid, i64>> {
+        #[cfg(test)]
+        PRESENT_READS.with(|reads| reads.set(reads.get() + 1));
+        // One that ended by a logoff can have lasted for 30 days.
+        let bounds = (from.saturating_sub(READ_AGE), to.saturating_add(1));
+        let mut accounts = BTreeMap::new();
+        for (start, _, row) in self.sessions_started(snapshot, customer, endpoint, bounds)? {
+            if start.max(from) < row.present_until(start) {
+                // They are in the order of start.
+                accounts.insert(row.account, start);
+            }
+        }
+        Ok(accounts)
     }
 
     /// Returns the sessions of the account `account` names, as

@@ -39,7 +39,7 @@ use review_protocol::types::{
 use uuid::Uuid;
 
 use super::{
-    Dai, DaiEndpointReportTimes, DaiVdiState, Txn,
+    Dai, DaiEndpointReportTimes, DaiRead, DaiVdiState, Txn,
     auto_merge::{Claimant, Fit},
     cursor::DAY,
     device::{DeviceEdits, Identifier, IdentifierKind, NameSource},
@@ -124,15 +124,8 @@ impl Subject {
     /// Returns the machine account the os table gives the endpoint, with when
     /// that was confirmed.
     fn machine_account(&self) -> Option<(Identifier, i64)> {
-        if self.row.os_family != Some(DaiHostOsFamily::Windows) {
-            return None;
-        }
         let os = self.os.as_ref()?;
-        let value = machine_account(&os.host_name, os.row.as_ref()?)?;
-        let id = Identifier {
-            kind: IdentifierKind::MachineAccount,
-            value,
-        };
+        let id = endpoint_machine_account(&self.row, &os.host_name, os.row.as_ref()?)?;
         Some((id, os.confirmed_at))
     }
 }
@@ -158,6 +151,23 @@ struct Linked {
     /// The machine account of the endpoint that another device holds, that
     /// device, and when the os table was confirmed.
     account: Option<(Identifier, Uuid, i64)>,
+}
+
+/// Returns the machine account that its usable os table, sent with `host_name`
+/// and holding `os`, gives the endpoint whose row is `row`; only a Windows one has
+/// any.
+fn endpoint_machine_account(
+    row: &EndpointRow,
+    host_name: &str,
+    os: &DaiHostOsRow,
+) -> Option<Identifier> {
+    if row.os_family != Some(DaiHostOsFamily::Windows) {
+        return None;
+    }
+    Some(Identifier {
+        kind: IdentifierKind::MachineAccount,
+        value: machine_account(host_name, os)?,
+    })
 }
 
 /// Returns the machine account of the host `host_name` in the domain `os`
@@ -313,6 +323,35 @@ impl Dai<'_> {
             host_name,
             last_report,
         })
+    }
+
+    /// Returns the machine account that the os table of `endpoint`, whose row is
+    /// `row`, gives it as `reader` sees them, or `None` if that is not usable at
+    /// `now` or gives none.
+    pub(super) fn machine_account_seen_by(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        customer: u32,
+        endpoint: Uuid,
+        row: &EndpointRow,
+        now: i64,
+    ) -> Result<Option<Identifier>> {
+        let id = DaiHostTableId {
+            endpoint,
+            table: DaiHostTable::Os,
+        };
+        let Some(head) = self
+            .host_table_head_seen_by(reader, customer, id)?
+            .filter(|head| row.is_usable(head.confirmed_at, now))
+        else {
+            return Ok(None);
+        };
+        let DaiHostRows::Os(rows) = self.host_table_rows(reader, customer, id)? else {
+            bail!("the os table of an endpoint has rows of another one");
+        };
+        Ok(rows
+            .first()
+            .and_then(|os| endpoint_machine_account(row, &head.host_name, os)))
     }
 
     /// Returns the MACs of the interface table of `endpoint`, whose row is
