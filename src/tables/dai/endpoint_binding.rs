@@ -58,10 +58,10 @@ const TABLE_FRESH_AGE: i64 = 3 * REPORTING_AGE;
 const COUNTED_TYPES: [&str; 4] = ["ethernet", "wifi", "ppp", "tunnel"];
 /// The type of an interface whose addresses count only on the default route,
 /// like those of a bond or a bridge, and not those of a container bridge.
-const TYPE_VIRTUAL: &str = "virtual";
-const TYPE_WIFI: &str = "wifi";
+pub(super) const TYPE_VIRTUAL: &str = "virtual";
+pub(super) const TYPE_WIFI: &str = "wifi";
 /// The roles of a server in its domain, as the endpoints send them.
-const SERVER_ROLES: [&str; 3] = ["server", "member_server", "domain_controller"];
+pub(super) const SERVER_ROLES: [&str; 3] = ["server", "member_server", "domain_controller"];
 /// The prefix length of the network the addresses of an `IPv6` interface share.
 const V6_SUBNET_LEN: u8 = 64;
 

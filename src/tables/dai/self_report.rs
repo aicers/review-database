@@ -296,7 +296,7 @@ impl Dai<'_> {
     /// Returns the OS family `endpoint` was enrolled with. If the enrollment is
     /// gone or names neither Windows nor Linux, it is that of its status
     /// reports.
-    fn enrolled_os_family(
+    pub(super) fn enrolled_os_family(
         &self,
         reader: &(impl DaiRead + ?Sized),
         customer: u32,

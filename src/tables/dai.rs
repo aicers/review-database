@@ -34,7 +34,8 @@
 //! - `dai sensor kind state`: when each (sensor, kind) last stored an
 //!   observation;
 //! - `dai counters`: per customer, counter kind and date, and for the counts of
-//!   account creations also per responding server or endpoint;
+//!   account creations also per responding server or endpoint, and for those of
+//!   `dai host ranges` per evidence;
 //! - `dai earliest pending`: the earliest slot start among the `dai pending`
 //!   rows of each (sensor, kind);
 //! - `dai observations`, `dai observation summaries` and `dai pending`: the
@@ -253,6 +254,14 @@
 //! devices was using a MAC they share when a sensor saw it; see `mac_choice`. The
 //! rows of the evidence, of the bindings and of RADIUS hold what was decided.
 //!
+//! One more, `dai host ranges`, holds the addresses outside the customer's
+//! registered networks that endpoints report, per day: the distinct addresses, how
+//! often they were counted and the sites decided for them, keyed by (customer, UTC
+//! date, evidence, range), where the evidence is the log of a domain controller, a
+//! logon or a server's interface table. See `host_range` for what counts, and
+//! `range`, which proposes unregistered ranges from it together with the counts of
+//! the sensors.
+//!
 //! Six more hold active query settings and display-only results; see `active_query`:
 //!
 //! - `dai active query settings` and `dai active query sites`: customer and site settings;
@@ -331,6 +340,7 @@ mod host_account;
 mod host_evidence;
 mod host_logon;
 mod host_mac;
+mod host_range;
 mod host_read;
 mod host_state;
 mod logon_session;
@@ -453,7 +463,9 @@ pub use self::operator::{
     DaiIdentifier, DaiIdentifierKind, DaiImportOutcome, DaiImportRow, DaiImportRowError,
     DaiVerdict,
 };
-pub use self::range::{DaiIgnoredRange, DaiRangeCandidate, DaiRangeError};
+pub use self::range::{
+    DaiIgnoredRange, DaiRangeCandidate, DaiRangeCandidateEvidence, DaiRangeError,
+};
 pub(super) use self::range::{evidence_from_number, evidence_number};
 pub use self::recompute::DaiRecomputeState;
 pub(crate) use self::recompute::{RECOMPUTE_KEY, RecomputeRow};
@@ -1598,6 +1610,7 @@ pub(crate) struct Dai<'d> {
     merge_blocks: Map<'d>,
     host_evidence: Map<'d>,
     domains: Map<'d>,
+    host_ranges: Map<'d>,
 }
 
 impl<'d> Dai<'d> {
@@ -1706,6 +1719,7 @@ impl<'d> Dai<'d> {
             merge_blocks: Map::open(db, super::DAI_MERGE_BLOCKS)?,
             host_evidence: Map::open(db, super::DAI_HOST_EVIDENCE)?,
             domains: Map::open(db, super::DAI_DOMAINS)?,
+            host_ranges: Map::open(db, super::DAI_HOST_RANGES)?,
         })
     }
 

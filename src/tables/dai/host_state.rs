@@ -50,6 +50,12 @@
 //! Storing or confirming an os or group table of a domain controller also records
 //! what they state of its domain (see `domain_controller`).
 //!
+//! # Unregistered ranges
+//!
+//! Storing or confirming an interface table of a server, or an os table that makes
+//! a server of its endpoint, also counts the addresses in the interface table that
+//! are in no registered network (see `host_range`).
+//!
 //! Every write reads the customer's guard and settings for update, as the
 //! other writes of host evidence do, so a settings save or a customer's
 //! deletion racing it conflicts.
@@ -74,6 +80,7 @@ use super::{
     endpoint::EndpointRow,
     host::{ENDPOINT_COUNT_AGE, within},
     host_mac::table_macs,
+    host_range::HostTableRanges,
     observation::{MAX_STRING_LEN, check_part, part_key},
 };
 
@@ -710,7 +717,11 @@ impl Dai<'_> {
         if let Some(set) = &held {
             self.delete_held_set(txn, &key, set)?;
         }
+        let mut ranges = HostTableRanges::new(self, txn, customer, now)?;
+        let was_server = ranges.before(id)?;
         let lossy = self.replace_table(txn, id, stored.as_ref(), snapshot, rows, now)?;
+        ranges.after(id, was_server)?;
+        ranges.finish()?;
         if is_of_domain(id.table) {
             self.follow_dc_tables(txn, customer, id.endpoint, &settings, now)?;
         }
@@ -898,6 +909,7 @@ impl Dai<'_> {
             }
             let mut own_endpoints: HashMap<Uuid, bool> = HashMap::new();
             let mut listed: HashSet<DaiHostTableId> = HashSet::new();
+            let mut ranges = HostTableRanges::new(self, txn, customer, now)?;
             let mut written = false;
             for digest in &confirmation.snapshots {
                 let id = DaiHostTableId {
@@ -925,8 +937,10 @@ impl Dai<'_> {
                             let endpoint = self
                                 .endpoint_seen_by(txn, customer, id.endpoint)?
                                 .unwrap_or_default();
+                            let was_server = ranges.before(id)?;
                             head.confirm(&endpoint, digest.taken_at);
                             Self::put_row(txn, &self.host_state, &key, &head)?;
+                            ranges.after(id, was_server)?;
                             if id.table == DaiHostTable::Interface {
                                 let rows = self.host_table_rows(txn, customer, id)?;
                                 self.take_interfaces(
@@ -951,6 +965,7 @@ impl Dai<'_> {
                     }
                 }
             }
+            ranges.finish()?;
             #[cfg(test)]
             if written {
                 super::run_before_commit_hook(self.db);

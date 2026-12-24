@@ -1251,8 +1251,9 @@ impl Dai<'_> {
     /// Deletes the observations received more than 7 days before `now`, in
     /// any state unless they are the end of a logon that still waits, the sets of
     /// held snapshot parts that can no longer be completed, the addresses without a
-    /// site recorded more than 24 hours before it, and the gaps that ended and the
-    /// domains last stated before their customer's history period.
+    /// site recorded more than 24 hours before it, the addresses counted per range
+    /// more than 14 days before its date, and the gaps that ended and the domains
+    /// last stated before their customer's history period.
     pub(super) fn apply_host_retention(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
         let oldest = now.saturating_sub(OBSERVATION_AGE);
         self.delete_host_observations(&[], |row| {
@@ -1260,14 +1261,15 @@ impl Dai<'_> {
         })?;
         self.expire_host_snapshots(now)?;
         self.expire_unknown_site_addresses(now)?;
+        self.expire_host_ranges(now)?;
         self.expire_domains(starts)?;
         self.delete_expired(&self.host_gaps, starts, |value| {
             Ok(super::super::deserialize::<GapRow>(value)?.end)
         })
     }
 
-    /// Deletes the customer's rows of the host evidence tables, its domains, and its
-    /// recorded addresses without a site.
+    /// Deletes the customer's rows of the host evidence tables, its domains, its
+    /// recorded addresses without a site and the addresses counted per range.
     ///
     /// The customer's settings and sites are gone by now, so nothing stores
     /// another observation, status, gap, snapshot, domain or such address of it.
@@ -1275,6 +1277,7 @@ impl Dai<'_> {
         let prefix = customer_key(customer);
         self.delete_host_observations(&prefix, |_| true)?;
         self.delete_prefix(&self.unknown_site_addresses, &prefix)?;
+        self.delete_prefix(&self.host_ranges, &prefix)?;
         self.delete_prefix(&self.host_status, &prefix)?;
         self.delete_prefix(&self.host_gaps, &prefix)?;
         self.delete_prefix(&self.domains, &prefix)?;

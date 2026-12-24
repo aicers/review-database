@@ -1,6 +1,8 @@
 //! What the logons in applied host observations do beyond naming an account: the
 //! sessions they start and end, the logon counts and the first use of a device.
-//! What the records of domain controllers do is in `ticket`.
+//! What the records of domain controllers do is in `ticket`. The addresses both name
+//! also count as evidence of unregistered ranges, whatever else becomes of the
+//! observation; see `host_range`.
 //!
 //! The rules are those
 //! [`Store::apply_dai_host_observations`](crate::Store::apply_dai_host_observations)
@@ -49,6 +51,7 @@ use super::{
     device::{Identifier, device_key},
     host::{ObservationId, ObservationRow},
     host_account::HostAccounts,
+    host_range::{HostRangeEvidence, HostRanges, logon_address},
     logon_session::{EndpointSessions, Recount, SessionRow, session_record},
     observation::DaiCounterKind,
     resolve::site_ip_subject,
@@ -94,6 +97,7 @@ pub(super) struct HostLogons<'a> {
     times: HashMap<Uuid, Vec<i64>>,
     sessions: BTreeMap<Uuid, EndpointSessions<'a>>,
     site_rules: Option<SiteRules>,
+    ranges: HostRanges<'a>,
     taken_back: TakenBack,
     /// When the latest record of the domain controller log of each endpoint was last
     /// seen, and whether any was used unchecked.
@@ -156,6 +160,7 @@ impl<'a> HostLogons<'a> {
             times,
             sessions: BTreeMap::new(),
             site_rules: None,
+            ranges: HostRanges::new(dai, txn, customer, now)?,
             taken_back: TakenBack::default(),
             dc_logs: BTreeMap::new(),
         }))
@@ -169,6 +174,9 @@ impl<'a> HostLogons<'a> {
         let endpoint = id.endpoint;
         if id.kind == DaiObservationKind::DcLog {
             return self.apply_dc_record(id, row);
+        }
+        if let Some(ip) = logon_address(&row.body) {
+            self.count_address(endpoint, HostRangeEvidence::Logon, ip, row)?;
         }
         let account = self.accounts.apply(endpoint, row)?;
         if let Some(record) = session_record(&row.body, DaiHostLogonPhase::End) {
@@ -231,6 +239,7 @@ impl<'a> HostLogons<'a> {
     /// among the observations, and writes them with the states of the `end`s. Then
     /// it settles what sessions did that are none any longer.
     pub(super) fn finish(self) -> Result<()> {
+        self.ranges.finish()?;
         for (endpoint, sessions) in self.sessions {
             sessions.finish()?;
             self.dai.touch_endpoint(self.txn, self.customer, endpoint)?;
@@ -438,14 +447,27 @@ impl<'a> HostLogons<'a> {
         Ok(Some(self.subject(device, &site, ip)))
     }
 
+    /// Counts `ip`, which the observation `row` of `endpoint` names as `evidence`, if
+    /// it is evidence of an unregistered range.
+    fn count_address(
+        &mut self,
+        endpoint: Uuid,
+        evidence: HostRangeEvidence,
+        ip: IpAddr,
+        row: &ObservationRow,
+    ) -> Result<()> {
+        let rules = self
+            .dai
+            .site_rules_once(self.txn, self.customer, &mut self.site_rules)?;
+        self.ranges
+            .count_observed(rules, endpoint, evidence, ip, row)
+    }
+
     /// Returns the site of `ip`, which a record of `endpoint` names, or `None` if it
     /// is not internal or its site is unknown, which is recorded.
     fn record_site(&mut self, endpoint: Uuid, ip: IpAddr) -> Result<Option<String>> {
         let (dai, txn, customer) = (self.dai, self.txn, self.customer);
-        let rules = match &mut self.site_rules {
-            Some(rules) => rules,
-            none => none.insert(dai.site_rules_in(txn, customer)?),
-        };
+        let rules = dai.site_rules_once(txn, customer, &mut self.site_rules)?;
         match rules.record_site(endpoint, ip) {
             AddressSite::Site(site) => Ok(Some(site)),
             AddressSite::Unknown => {

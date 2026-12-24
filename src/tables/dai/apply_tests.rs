@@ -2643,6 +2643,7 @@ mod coverage_tests;
 mod dhcpv6_tests;
 mod duplicate_tests;
 mod history_tests;
+mod host_range_tests;
 mod kind_tests;
 mod operator_tests;
 mod read_tests;

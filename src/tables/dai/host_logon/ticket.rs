@@ -21,6 +21,7 @@ use crate::tables::dai::{
     domain_controller::DcBelief,
     host::{ObservationId, ObservationRow},
     host_evidence::DcMachine,
+    host_range::HostRangeEvidence,
 };
 
 /// A ticket of a domain controller log.
@@ -95,6 +96,8 @@ impl HostLogons<'_> {
             DcBelief::Ignored => {}
             DcBelief::Confirmed | DcBelief::Unchecked => {
                 if let Some(ticket) = ticket {
+                    let evidence = HostRangeEvidence::DcLog;
+                    self.count_address(id.endpoint, evidence, ticket.client, row)?;
                     self.apply_ticket(id.endpoint, &ticket, row, belief)?;
                 }
             }

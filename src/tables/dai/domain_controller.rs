@@ -270,6 +270,19 @@ impl Dai<'_> {
         Ok(Controller { row, os })
     }
 
+    /// Returns the `domain_role` that the os table of `endpoint` gives, if it gives
+    /// one and is usable at `now`, reading the endpoint's row and the head of the
+    /// table for update within `txn`.
+    pub(super) fn usable_domain_role(
+        &self,
+        txn: &Txn<'_>,
+        id: (u32, Uuid),
+        now: i64,
+    ) -> Result<Option<String>> {
+        let os = self.controller_in(txn, id, now)?.os;
+        Ok(os.and_then(|os| os.0).and_then(|row| row.domain_role))
+    }
+
     /// Returns the os table of `endpoint`, whose row is `row`, if it is usable at
     /// `now`.
     fn usable_os(

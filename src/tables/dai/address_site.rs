@@ -15,6 +15,9 @@
 //! so that the host collection status can show an operator which networks the
 //! table lacks. An address outside the customer's internal networks is not
 //! evidence either, but nothing is unknown about it, and it is not recorded.
+//! Whether it is evidence of an unregistered range is decided by `host_range`,
+//! which takes its site from the first rule without the check that it is internal
+//! ([`SiteRules::record_site_anywhere`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -112,6 +115,8 @@ pub(super) struct SiteRules {
     /// The one site in use of a customer that is not multi-site.
     single_site: Option<String>,
     internal: Vec<HostNetworkGroup>,
+    /// All networks of the customer, of whatever type.
+    registered: HostNetworkGroup,
     table: DaiNetworkSites,
 }
 
@@ -128,6 +133,13 @@ impl SiteRules {
 
     pub(super) fn is_internal(&self, ip: IpAddr) -> bool {
         self.internal.iter().any(|group| group.contains(ip))
+    }
+
+    /// Returns whether `ip` is in a network of the customer, an IP range of one or
+    /// one of its single hosts, of whatever type: in the `registered` group of
+    /// [`dai_network_digest`](super::dai_network_digest).
+    pub(super) fn is_registered(&self, ip: IpAddr) -> bool {
+        self.registered.contains(ip)
     }
 
     /// Decides the site of `ip`, an address in a record that `endpoint`
@@ -232,17 +244,35 @@ impl Dai<'_> {
         let sites = self.sites_in(txn, customer)?;
         let sensors = self.customer_sensors(txn, customer, &sites, &[])?;
         let (multi_site, single_site) = sites_in_use(&sites, &sensors);
-        let internal = OwnedNetworkTable::open(self.db)
+        let networks = OwnedNetworkTable::open(self.db)
             .context("customer network table must be present")?
-            .get_with(txn, customer)?
-            .map_or_else(Vec::new, |set| set.internal_groups());
+            .get_with(txn, customer)?;
+        let (internal, registered) = networks.map_or_else(
+            || (Vec::new(), HostNetworkGroup::default()),
+            |set| (set.internal_groups(), set.merged_group()),
+        );
         Ok(SiteRules {
             customer,
             sites: sites.into_iter().map(|site| site.token).collect(),
             multi_site,
             single_site,
             internal,
+            registered,
             table: self.network_sites_in(txn, customer)?,
+        })
+    }
+
+    /// Returns the rules in `read`, or, the first time, those that
+    /// [`site_rules_in`](Self::site_rules_in) reads.
+    pub(super) fn site_rules_once<'r>(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        read: &'r mut Option<SiteRules>,
+    ) -> Result<&'r SiteRules> {
+        Ok(match read {
+            Some(rules) => rules,
+            none => none.insert(self.site_rules_in(txn, customer)?),
         })
     }
 

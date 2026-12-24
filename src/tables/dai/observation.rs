@@ -26,6 +26,7 @@ use super::{
     cursor::{CursorRow, DAY, date_of, pair_key, slot_floor},
     customer_key, dai_network_digest,
     hash::{IDENTIFIER_HASH_LEN, identifier_hash},
+    host_range::HostRangeEvidence,
     kind_number,
 };
 use crate::{EXCLUSIVE, OwnedNetworkTable};
@@ -141,6 +142,11 @@ pub(crate) enum DaiCounterKind {
     /// Reports of endpoints not used because a sensor's binding gives the
     /// address to another device.
     ReportNotUsed,
+    /// The rows of `dai host ranges`, per evidence, on the date of the rows.
+    HostRanges,
+    /// How often an address was left out of `dai host ranges` because its date and
+    /// evidence had as many ranges as they can, per evidence, on that date.
+    HostRangeAddressesLeftOut,
 }
 
 /// What the key of a counter holds after its date.
@@ -152,6 +158,8 @@ pub(super) enum CounterSubject {
     Server(IpAddr),
     /// The endpoint.
     Endpoint(Uuid),
+    /// The evidence of the ranges.
+    RangeEvidence(HostRangeEvidence),
 }
 
 impl DaiCounterKind {
@@ -169,6 +177,8 @@ impl DaiCounterKind {
             Self::HostAccountsCreated => 9,
             Self::LogonsWithoutDevice => 10,
             Self::ReportNotUsed => 11,
+            Self::HostRanges => 12,
+            Self::HostRangeAddressesLeftOut => 13,
         }
     }
 
@@ -183,6 +193,12 @@ impl DaiCounterKind {
     fn is_per_endpoint(number: u8) -> bool {
         number == Self::HostAccountCapExceeded.number()
             || number == Self::HostAccountsCreated.number()
+    }
+
+    /// Returns whether the keys of the counter kind of `number` hold a range
+    /// evidence after the date.
+    fn is_per_range_evidence(number: u8) -> bool {
+        number == Self::HostRanges.number() || number == Self::HostRangeAddressesLeftOut.number()
     }
 
     /// Returns whether the counter kind of `number` is a tally of created
@@ -343,6 +359,21 @@ pub(super) fn endpoint_counter_key(
         .finish()
 }
 
+/// Returns the key of a `dai counters` row of a counter kind per range evidence.
+pub(super) fn range_counter_key(
+    customer_id: u32,
+    counter: DaiCounterKind,
+    date: i32,
+    evidence: HostRangeEvidence,
+) -> Vec<u8> {
+    KeyWriter::default()
+        .u32(customer_id)
+        .byte(counter.number())
+        .date(date)
+        .byte(evidence.number())
+        .finish()
+}
+
 /// Decodes the key of a `dai counters` row into its customer, counter kind
 /// number, date and what else the counter is of.
 pub(super) fn decode_counter_key(key: &[u8]) -> Result<(u32, u8, i32, CounterSubject)> {
@@ -354,6 +385,8 @@ pub(super) fn decode_counter_key(key: &[u8]) -> Result<(u32, u8, i32, CounterSub
         CounterSubject::Server(reader.ip()?)
     } else if DaiCounterKind::is_per_endpoint(counter) {
         CounterSubject::Endpoint(reader.uuid()?)
+    } else if DaiCounterKind::is_per_range_evidence(counter) {
+        CounterSubject::RangeEvidence(HostRangeEvidence::from_number(reader.byte()?)?)
     } else {
         CounterSubject::Customer
     };
