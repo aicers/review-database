@@ -636,6 +636,7 @@ fn retention_deletes_the_rows_beyond_the_history_but_not_what_a_replay_needs() {
         last: m(last),
         confirmed: false,
         end: None,
+        extends_after: None,
     };
     dai.write(|txn| {
         for (first, last) in [(0, 40), (50, 99), (100, 100), (90, 120)] {
@@ -740,6 +741,7 @@ fn half_a_year_of_reports_is_recomputed_in_a_moment() {
         last: m(last),
         confirmed: true,
         end: None,
+        extends_after: None,
     };
     dai.write(|txn| dai.put_report(txn, (CUSTOMER, &site, ip(X)), &report))
         .unwrap();

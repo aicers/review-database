@@ -192,6 +192,7 @@ impl World {
                     endpoint,
                     confirmed,
                     end,
+                    ..
                 } = row.body;
                 (at == ip(addr)).then(|| {
                     let n = endpoint.as_u128();

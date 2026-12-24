@@ -10,7 +10,10 @@
 //!
 //! A row stands for a report at its first time, every [`REPORT_STEP`] after it,
 //! and at its last time ([`Report::times`]). These are what a recomputation of
-//! the address applies, in order with the evidence of the sensors. A device
+//! the address applies, in order with the evidence of the sensors. A row that was
+//! extended to the end of a period that had ended says from when on its reports
+//! only extend what is open ([`Report::extends_after`]): opening or closing a
+//! binding there is no more up to a recomputation than to the step. A device
 //! *reports* an address at a time if a row of an endpoint that is on it then
 //! covers any of the [`REPORTING_AGE`] up to it, and reports it confirmed if the
 //! latest such row is ([`Reports::reporting_at`]).
@@ -85,6 +88,8 @@ pub(super) enum HostEvidenceBody {
         confirmed: bool,
         /// Why the row is not to be continued; `None` while it may be.
         end: Option<RowEnd>,
+        /// See [`Report::extends_after`].
+        extends_after: Option<i64>,
     },
 }
 
@@ -105,15 +110,57 @@ pub(super) struct Report {
     pub(super) last: i64,
     pub(super) confirmed: bool,
     pub(super) end: Option<RowEnd>,
+    /// The time after which its reports only extend what is open, because the row
+    /// was extended to the end of a period that had ended; `None` if there are
+    /// none such. It is before `first` if that holds for the whole row.
+    pub(super) extends_after: Option<i64>,
 }
 
 impl Report {
     /// Returns the times the row stands for a report at, in order.
+    ///
+    /// Of those that only extend what is open there is one, the last time.
     pub(super) fn times(&self) -> impl Iterator<Item = i64> + use<> {
-        let last = self.last;
-        std::iter::successors(Some(self.first), |time| time.checked_add(REPORT_STEP))
-            .take_while(move |time| *time < last)
-            .chain([last])
+        let (first, last) = (self.first, self.last);
+        let full = self.extends_after.unwrap_or(last);
+        std::iter::successors(Some(first), |time| time.checked_add(REPORT_STEP))
+            .take_while(move |time| *time < full)
+            .chain((first <= full).then_some(full))
+            .chain((full < last).then_some(last))
+    }
+
+    /// Returns whether its report at `time` only extends what is open.
+    pub(super) fn only_extends(&self, time: i64) -> bool {
+        self.extends_after.is_some_and(|after| after < time)
+    }
+
+    /// Adds the report at `time`, which only extends what is open or not, to the
+    /// row. One that does more may be among those that only extended so far.
+    pub(super) fn add(&mut self, time: i64, only_extends: bool) {
+        if only_extends {
+            self.extends_after.get_or_insert(self.last);
+        } else {
+            self.extends_after = (time < self.last).then_some(time);
+        }
+        self.last = self.last.max(time);
+    }
+
+    /// Returns the times a caller that ran in time would have applied reports at
+    /// between the last one of the row and the one at `time`, which continues it:
+    /// those the row then stands for, except in the 15 minutes before `time`.
+    ///
+    /// They include those that only extended what was open, as the end of a period
+    /// that was thought to be the last.
+    pub(super) fn missed(&self, time: i64) -> impl Iterator<Item = i64> + use<> {
+        let from = self.extends_after.unwrap_or(self.last).saturating_add(1);
+        let until = time.saturating_sub(REPORT_STEP);
+        Self {
+            last: time,
+            extends_after: None,
+            ..*self
+        }
+        .times()
+        .filter(move |at| (from..=until).contains(at))
     }
 
     /// Returns the rows `self` becomes once the reports from `from` to `to` are
@@ -132,12 +179,16 @@ impl Report {
                     last: time,
                     confirmed,
                     end: None,
+                    extends_after: None,
                     ..*self
                 }),
             }
         }
-        // Only the last one can be continued, or was left for another site.
-        parts.last_mut()?.end = self.end;
+        // Only the last one can be continued, or was left for another site, and
+        // holds the time that only extends what is open.
+        let part = parts.last_mut()?;
+        part.end = self.end;
+        part.extends_after = self.extends_after;
         parts.iter().any(|part| part.confirmed).then_some(parts)
     }
 }
@@ -329,6 +380,7 @@ fn decode_report(key: &[u8], value: &[u8]) -> Result<Report> {
         endpoint,
         confirmed,
         end,
+        extends_after,
     } = row.body;
     Ok(Report {
         endpoint,
@@ -336,6 +388,7 @@ fn decode_report(key: &[u8], value: &[u8]) -> Result<Report> {
         last: row.last,
         confirmed,
         end,
+        extends_after,
     })
 }
 
@@ -424,6 +477,7 @@ impl Dai<'_> {
                 endpoint: row.endpoint,
                 confirmed: row.confirmed,
                 end: row.end,
+                extends_after: row.extends_after,
             },
         };
         let key = report_key(customer, site, ip, row.first, &hash);
@@ -648,6 +702,7 @@ mod tests {
             last: last * MINUTE,
             confirmed,
             end: None,
+            extends_after: None,
         }
     }
 
@@ -682,6 +737,50 @@ mod tests {
         assert_eq!(times(0, 14), [0, 14]);
         assert_eq!(times(0, 15), [0, 15]);
         assert_eq!(times(0, 40), [0, 15, 30, 40]);
+    }
+
+    /// Returns the times of `row` in minutes, each with whether it only extends.
+    fn times_of(row: &Report) -> Vec<(i64, bool)> {
+        row.times()
+            .map(|time| (time / MINUTE, row.only_extends(time)))
+            .collect()
+    }
+
+    #[test]
+    fn a_row_extended_to_the_end_of_a_period_only_extends_there() {
+        let mut row = row(E1, 0, 20, false);
+        row.add(32 * MINUTE, true);
+        assert_eq!(
+            times_of(&row),
+            [(0, false), (15, false), (20, false), (32, true)],
+            "none at 30, at which nothing was applied"
+        );
+        // The endpoint is back: the row stands for a report at 30 like for others.
+        let missed: Vec<i64> = row.missed(60 * MINUTE).map(|at| at / MINUTE).collect();
+        assert_eq!(missed, [30, 45]);
+        row.add(30 * MINUTE, false);
+        assert_eq!(
+            (row.last, row.extends_after),
+            (32 * MINUTE, Some(30 * MINUTE))
+        );
+        row.add(45 * MINUTE, false);
+        assert_eq!((row.last, row.extends_after), (45 * MINUTE, None));
+    }
+
+    #[test]
+    fn the_end_of_a_period_only_extends_also_once_it_is_confirmed_alone() {
+        let mut whole = row(E1, 0, 20, false);
+        whole.add(32 * MINUTE, true);
+        let parts = whole.confirmed_within(25 * MINUTE, 90 * MINUTE).unwrap();
+        let times: Vec<_> = parts.iter().map(times_of).collect();
+        assert_eq!(
+            times,
+            [vec![(0, false), (15, false), (20, false)], vec![(32, true)]]
+        );
+        assert_eq!((parts[0].confirmed, parts[1].confirmed), (false, true));
+        // Continued, it is a report like others.
+        let missed: Vec<i64> = parts[1].missed(60 * MINUTE).map(|at| at / MINUTE).collect();
+        assert_eq!(missed, [32]);
     }
 
     #[test]

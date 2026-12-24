@@ -40,18 +40,21 @@ pub(in crate::tables::dai) enum ReportsApplied<'t> {
     Moved(i64),
 }
 
-/// Applies to `bindings` the report of `endpoint` at `time`, `confirmed` or not,
-/// one of `reports`.
+/// Applies to `bindings` the report `at` of `endpoint`, one of `reports`.
 pub(super) fn apply_report(
     bindings: &mut Bindings,
     reports: &Reports,
     endpoint: Uuid,
-    time: i64,
-    confirmed: bool,
+    at: ReportTime,
 ) {
-    if let Some(device) = reports.device_at(endpoint, time) {
-        let reporting = reports.reporting_at(time);
-        bindings.report(time, (device, endpoint), confirmed, &reporting);
+    let Some(device) = reports.device_at(endpoint, at.time) else {
+        return;
+    };
+    if at.extends_only {
+        bindings.extend_by_report(at.time, device, at.confirmed);
+    } else {
+        let reporting = reports.reporting_at(at.time);
+        bindings.report(at.time, (device, endpoint), at.confirmed, &reporting);
     }
 }
 
@@ -70,7 +73,7 @@ pub(super) fn apply_move(bindings: &mut Bindings, reports: &Reports, endpoint: U
 pub(super) fn replayed_reports(reports: &Reports, from: i64) -> Result<Vec<(OrderKey, Replayed)>> {
     let mut replayed = Vec::new();
     for row in reports.iter() {
-        let (endpoint, confirmed) = (row.endpoint, row.confirmed);
+        let endpoint = row.endpoint;
         let moved = match row.end {
             Some(RowEnd::Moved(time)) if time >= from => Some(time),
             _ => None,
@@ -80,10 +83,12 @@ pub(super) fn replayed_reports(reports: &Reports, from: i64) -> Result<Vec<(Orde
         }
         let order = report_order(endpoint, row.last)?;
         for time in row.times().skip_while(|time| *time < from) {
-            let event = Replayed::Report {
-                endpoint,
-                confirmed,
+            let at = ReportTime {
+                time,
+                confirmed: row.confirmed,
+                extends_only: row.only_extends(time),
             };
+            let event = Replayed::Report { endpoint, at };
             replayed.push((OrderKey { time, ..order }, event));
         }
         if let Some(time) = moved {
@@ -173,13 +178,8 @@ impl Env<'_> {
                 if let Some(time) = late {
                     self.recompute_address(address, site, ip, time, None)?;
                 } else {
-                    for at in times {
-                        let bindings = &mut address.bindings;
-                        if !at.extends_only {
-                            apply_report(bindings, &reports, endpoint, at.time, at.confirmed);
-                        } else if let Some(device) = reports.device_at(endpoint, at.time) {
-                            bindings.extend_by_report(at.time, device, at.confirmed);
-                        }
+                    for &at in times {
+                        apply_report(&mut address.bindings, &reports, endpoint, at);
                     }
                 }
                 let unused = times

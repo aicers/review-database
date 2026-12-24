@@ -382,6 +382,7 @@ fn a_recomputation_replays_a_move_after_the_last_report_of_its_time() {
             last: m(last),
             confirmed: false,
             end,
+            extends_after: None,
         };
         dai.write(|txn| {
             let address = (CUSTOMER, site.as_str(), ip(addr));
@@ -468,6 +469,81 @@ fn a_period_that_ended_only_extends_what_is_there() {
     w.nics(1, &[wired(1, X), wired(1, Y)], 40);
     w.apply_at(&[1], 60);
     assert_eq!((w.rows_at(Y), w.held(Y)), (vec![], vec![]));
+}
+
+/// Returns a world in which endpoint 1 reports [`X`] from minute 0 to `reported`
+/// and last at `end`, applied once it is over, while a sensor gives the address
+/// to device 2 until it releases it at `released`.
+fn ended_after_a_release(reported: i64, released: i64, end: i64) -> World {
+    let mut w = office();
+    w.joins(1, &[wired(1, X)], -30);
+    w.applied(A, &lease(2, X, -5, 3600));
+    for time in 0..=end {
+        if time == released {
+            let release = Lease {
+                msg: DaiDhcpMsg::Release,
+                ..lease(2, X, released, 3600)
+            };
+            w.applied(A, &release);
+        }
+        if time <= reported && time % 5 == 0 {
+            w.told(1, X, 0, time);
+            w.apply_at(&[1], time);
+        }
+    }
+    w.told(1, X, 0, end);
+    w.apply_at(&[1], end + 8);
+    w
+}
+
+#[test]
+fn a_recomputation_opens_nothing_for_the_end_of_a_period_either() {
+    // The sensor's binding ends between the last report applied and the end of the
+    // period, also with a quarter of an hour of the row in between.
+    for (reported, released, end) in [(0, 10, 12), (0, 5, 15), (20, 25, 32)] {
+        let w = ended_after_a_release(reported, released, end);
+        let context = format!("{reported} {released} {end}");
+        assert_eq!(w.rows_at(X), [(1, 0, end, false, None)], "{context}");
+        let expected = [(-5, released, Kind::DhcpLease, w.owner(2))];
+        assert_eq!(w.held(X), expected, "{context}");
+        w.recompute(X);
+        assert_eq!(w.held(X), expected, "{context}");
+
+        // Nor does one that late evidence causes, which confirms the end alone.
+        w.arp(1, X, released - 1);
+        let rows = [(1, 0, reported, false, None), (1, end, end, true, None)];
+        assert_eq!(w.rows_at(X), rows, "{context}");
+        assert_eq!(w.held(X), expected, "{context}");
+    }
+}
+
+#[test]
+fn a_recomputation_keeps_the_last_report_before_the_end_of_a_period() {
+    // The report at 20 opens a binding, which the end of the period extends.
+    let w = ended_after_a_release(20, 17, 32);
+    let expected = [
+        (-5, 17, Kind::DhcpLease, w.owner(2)),
+        (20, 92, SELF, w.device_of(1).unwrap()),
+    ];
+    assert_eq!(w.held(X), expected);
+    w.recompute(X);
+    assert_eq!(w.held(X), expected);
+}
+
+#[test]
+fn an_endpoint_that_is_back_after_the_end_of_a_period_reports_all_of_its_row() {
+    let mut w = ended_after_a_release(20, 25, 32);
+    let device = w.device_of(1).unwrap();
+    w.reports(1, X, 50, 60);
+    assert_eq!(w.rows_at(X), [(1, 0, 50, false, None)]);
+    let expected = [
+        (-5, 25, Kind::DhcpLease, w.owner(2)),
+        (30, 110, SELF, device),
+    ];
+    assert_eq!(w.held(X), expected);
+    w.assert_replays_write_nothing(m(60) + APPLY_DELAY);
+    w.recompute(X);
+    assert_eq!(w.held(X), expected);
 }
 
 #[test]

@@ -241,8 +241,8 @@ struct Found {
 enum Replayed {
     /// An evidence row with its last seen time.
     Evidence(i64, Box<EvidenceRow>),
-    /// A report of the endpoint, and whether it is confirmed.
-    Report { endpoint: Uuid, confirmed: bool },
+    /// A report of the endpoint.
+    Report { endpoint: Uuid, at: ReportTime },
     /// The endpoint had the address at another site from then on.
     Moved { endpoint: Uuid },
 }
@@ -1423,11 +1423,8 @@ impl<'e> Env<'e> {
             bindings.enforce_shared();
             let (last_seen, row) = match event {
                 Replayed::Evidence(last_seen, row) => (last_seen, row),
-                Replayed::Report {
-                    endpoint,
-                    confirmed,
-                } => {
-                    report::apply_report(bindings, &reports, endpoint, order.time, confirmed);
+                Replayed::Report { endpoint, at } => {
+                    report::apply_report(bindings, &reports, endpoint, at);
                     bindings.enforce_shared();
                     Self::radius_displaced(&mut radius, bindings, order.time);
                     continue;

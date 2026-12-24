@@ -13,7 +13,7 @@
 //! - a period that covers the apply time is a report then, and so are the times
 //!   since the last stored one, if the row continues ([`Stretch`]);
 //! - a period that ended before only has the row extended to its end, and what is
-//!   open then;
+//!   open then, which the row records for recomputations;
 //! - an address that does not count, or whose site is unknown, is left out, and
 //!   its row is not continued.
 //!
@@ -430,12 +430,12 @@ impl Step<'_> {
         }
         let from = continued.map_or(time, |row| row.last);
         let sightings = self.sightings(subject, site, ip, from)?;
-        let at = |time| ReportTime {
+        let confirmed = |time| self.is_confirmed(subject, ip, &sightings, time);
+        let report = ReportTime {
             time,
-            confirmed: self.is_confirmed(subject, ip, &sightings, time),
+            confirmed: confirmed(time),
             extends_only: false,
         };
-        let report = at(time);
         let mut times = Vec::new();
         if let Some(row) = continued {
             if time <= row.last
@@ -443,7 +443,7 @@ impl Step<'_> {
             {
                 return Ok(false);
             }
-            times.extend(missed(row, time).map(at));
+            times.extend(missed(row, time, confirmed));
         }
         times.push(report);
         self.store(subject.endpoint, (site, ip), continued, &times)?;
@@ -465,13 +465,7 @@ impl Step<'_> {
         let Current { site, row } = current;
         let sightings = self.sightings(subject, &site, ip, row.last)?;
         let confirmed = |time| self.is_confirmed(subject, ip, &sightings, time);
-        let mut times: Vec<ReportTime> = missed(row, end)
-            .map(|time| ReportTime {
-                time,
-                confirmed: confirmed(time),
-                extends_only: false,
-            })
-            .collect();
+        let mut times: Vec<ReportTime> = missed(row, end, confirmed).collect();
         let before = times.last().map_or(row.confirmed, |at| at.confirmed);
         if confirmed(end) == before {
             times.push(ReportTime {
@@ -501,13 +495,14 @@ impl Step<'_> {
         let mut rows: Vec<Report> = row.into_iter().collect();
         for at in times {
             match rows.last_mut() {
-                Some(row) if row.confirmed == at.confirmed => row.last = at.time,
+                Some(row) if row.confirmed == at.confirmed => row.add(at.time, at.extends_only),
                 _ => rows.push(Report {
                     endpoint,
                     first: at.time,
                     last: at.time,
                     confirmed: at.confirmed,
                     end: None,
+                    extends_after: None,
                 }),
             }
         }
@@ -702,12 +697,20 @@ fn covers(period: &DaiEndpointAddress, time: i64) -> bool {
     (period.first_seen..=period.last_seen).contains(&time)
 }
 
-/// Returns the times a caller that ran in time would have applied reports at
-/// between the last one of `row` and the one at `time`: those `row` stands for,
-/// except in the 15 minutes before `time`.
-fn missed(row: Report, time: i64) -> impl Iterator<Item = i64> {
-    let until = time.saturating_sub(REPORT_STEP);
-    Report { last: time, ..row }
-        .times()
-        .filter(move |at| (row.last.saturating_add(1)..=until).contains(at))
+/// Returns the reports [`Report::missed`] between `row` and the one at `time`.
+/// `confirmed` tells whether one later than `row` is; the others are as `row`.
+fn missed(
+    row: Report,
+    time: i64,
+    confirmed: impl Fn(i64) -> bool,
+) -> impl Iterator<Item = ReportTime> {
+    row.missed(time).map(move |time| ReportTime {
+        time,
+        confirmed: if time <= row.last {
+            row.confirmed
+        } else {
+            confirmed(time)
+        },
+        extends_only: false,
+    })
 }

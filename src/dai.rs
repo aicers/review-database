@@ -811,10 +811,12 @@
 //! One table holds them, `dai host evidence`, for binding evidence that does not
 //! come from sensors, keyed by (customer, site, IP, first time, kind, identifier
 //! hash). A row is a continuous stretch of the reports of one endpoint, with its
-//! last time, the endpoint, whether the reports are confirmed, and, once it is
-//! not to be continued, why. An online restore refuses an older backup lacking
-//! the table, without a format-version change or migration. It starts empty, and
-//! no binding is made from earlier reports.
+//! last time, the endpoint, whether the reports are confirmed, once it is not to
+//! be continued, why, and, if it was extended to the end of a period that had
+//! ended, the time after which its reports only extend what is open. An online
+//! restore refuses an older backup lacking the table, without a format-version
+//! change or migration. It starts empty, and no binding is made from earlier
+//! reports.
 //!
 //! ## Which addresses count
 //!
@@ -856,11 +858,12 @@
 //!   reported then.
 //! - If the period ended before, the row of the endpoint is extended to its end,
 //!   and so is the binding of its device in effect then, if a report extends it.
-//!   Nothing is opened or closed.
+//!   Nothing is opened or closed, also not by a later recomputation.
 //! - Nothing starts before the first apply time: neither at the start of the
 //!   period, nor before the device or the site was known.
 //! - After a late call the times in between are applied too, as long as the row
-//!   continues.
+//!   continues. So are those up to the end of a period, if the endpoint reports
+//!   the address again and continues the row.
 //!
 //! The last time of a row is written only if the apply time is more than 15
 //! minutes later. A new row starts if the site changes, if the reports become
@@ -956,9 +959,12 @@
 //! order of their times. A row stands for a report at its first time, every 15
 //! minutes after it, and at its last time, with the site and whether it is
 //! confirmed as stored, and is of the device that held the endpoint id at that
-//! time. So a merge or a split takes the reports along, and after a detachment
-//! those before it belong to the old device and those after it to the new one. The
-//! end a detachment or another site gave a binding stays.
+//! time. Where it was extended to the end of a period that had ended, it stands
+//! only for the last report applied before and for that end, which extends what is
+//! open and neither opens nor closes a binding. So a merge or a split takes the
+//! reports along, and after a detachment those before it belong to the old device
+//! and those after it to the new one. The end a detachment or another site gave a
+//! binding stays.
 //!
 //! Late evidence leads to the same bindings and certainty as in time, but for two
 //! accepted differences:
