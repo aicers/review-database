@@ -24,6 +24,10 @@ pub(crate) mod fixture;
 mod format_baseline;
 #[cfg(test)]
 mod key_baseline;
+#[cfg(test)]
+mod network_attr_tests;
+#[cfg(test)]
+mod network_fixture;
 
 use std::{collections::HashSet, sync::Arc};
 

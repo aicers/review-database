@@ -11,8 +11,8 @@ use review_protocol::types::{
     Detail, DetectionEvent, DetectionModel, EndpointRole, EventCategory, PortScanDetail,
     PrimarySubject, RawEventBody, RawEventKind, RelatedIp, Target, ThreatRole, TimeWindow,
     raw_event::{
-        self, AuditRecord, CollectionMode, EndpointHeader, EventData, LogField, LogValue,
-        NetStateSource, OsFamily,
+        self, AuditRecord, CaptureOrigin, CollectionMode, EndpointHeader, EventData, LogField,
+        LogValue, NetStateSource, OsFamily,
     },
 };
 use uuid::Uuid;
@@ -112,6 +112,10 @@ pub(crate) fn conn_body(orig: IpAddr, resp: IpAddr) -> RawEventBody {
         resp_pkts: 4,
         orig_l2_bytes: 200,
         resp_l2_bytes: 400,
+        continued: false,
+        orig_missed_bytes: 0,
+        resp_missed_bytes: 0,
+        origin: CaptureOrigin::default(),
     })
 }
 
@@ -154,6 +158,8 @@ pub(crate) fn http_body(orig: IpAddr, resp: IpAddr) -> RawEventBody {
         accept_encoding: String::new(),
         accept_language: String::new(),
         pragma: String::new(),
+        file_sha256: Vec::new(),
+        origin: CaptureOrigin::default(),
     })
 }
 
@@ -201,6 +207,7 @@ pub(crate) fn dns_body(orig: IpAddr, resp: IpAddr) -> RawEventBody {
         authorities: Vec::new(),
         additionals: Vec::new(),
         edns: None,
+        origin: CaptureOrigin::default(),
     })
 }
 
@@ -1000,7 +1007,8 @@ pub(crate) fn verdict_records() -> Vec<raw_event::EndpointVerdictRecord> {
     ]
 }
 
-/// Returns an ARP body with every optional field present.
+/// Returns an ARP body with every optional field and every part of the origin
+/// present.
 pub(crate) fn arp_body(sender_ip: IpAddr, target_ip: IpAddr) -> RawEventBody {
     RawEventBody::Arp(raw_event::Arp {
         start_time: -123,
@@ -1009,10 +1017,14 @@ pub(crate) fn arp_body(sender_ip: IpAddr, target_ip: IpAddr) -> RawEventBody {
         sender_ip,
         target_mac: [6, 7, 8, 9, 10, 254],
         target_ip,
-        vlan: Some(42),
         eth_src_mac: Some([12, 13, 14, 15, 16, 253]),
         eth_dst_mac: Some([18, 19, 20, 21, 22, 252]),
         gratuitous: true,
+        origin: CaptureOrigin {
+            input_port: "0000:3b:00.1".to_string(),
+            channel_vlan: Some(300),
+            vlan: Some(42),
+        },
     })
 }
 
@@ -1023,7 +1035,24 @@ pub(crate) fn kind_of(body: &RawEventBody) -> RawEventKind {
         RawEventBody::Arp(_) => RawEventKind::Arp,
         RawEventBody::Conn(_) => RawEventKind::Conn,
         RawEventBody::Dns(_) => RawEventKind::Dns,
+        RawEventBody::MalformedDns(_) => RawEventKind::MalformedDns,
         RawEventBody::Http(_) => RawEventKind::Http,
+        RawEventBody::Rdp(_) => RawEventKind::Rdp,
+        RawEventBody::Smtp(_) => RawEventKind::Smtp,
+        RawEventBody::Ntlm(_) => RawEventKind::Ntlm,
+        RawEventBody::Kerberos(_) => RawEventKind::Kerberos,
+        RawEventBody::Ssh(_) => RawEventKind::Ssh,
+        RawEventBody::DceRpc(_) => RawEventKind::DceRpc,
+        RawEventBody::Ftp(_) => RawEventKind::Ftp,
+        RawEventBody::Mqtt(_) => RawEventKind::Mqtt,
+        RawEventBody::Ldap(_) => RawEventKind::Ldap,
+        RawEventBody::Tls(_) => RawEventKind::Tls,
+        RawEventBody::Smb(_) => RawEventKind::Smb,
+        RawEventBody::Nfs(_) => RawEventKind::Nfs,
+        RawEventBody::Bootp(_) => RawEventKind::Bootp,
+        RawEventBody::Dhcp(_) => RawEventKind::Dhcp,
+        RawEventBody::Radius(_) => RawEventKind::Radius,
+        RawEventBody::Icmp(_) => RawEventKind::Icmp,
         RawEventBody::Netflow5(_) => RawEventKind::Netflow5,
         RawEventBody::Netflow9(_) => RawEventKind::Netflow9,
         RawEventBody::NetworkConnect(_) => RawEventKind::NetworkConnect,
@@ -1056,6 +1085,7 @@ pub(crate) fn raw_event_event(time: Timestamp, sensor: &str, body: RawEventBody)
         target: Target::RawEvent { time, body },
         score: 0.75,
         detail: Detail::NonBrowser,
+        origin: None,
     }
 }
 
@@ -1126,6 +1156,7 @@ pub(crate) fn subject_event(
             resp_ports: vec![22, 80],
             proto: 6,
         }),
+        origin: None,
     }
 }
 

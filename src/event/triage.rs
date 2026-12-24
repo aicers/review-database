@@ -254,8 +254,15 @@ fn list_strings<'a, T>(
     ))
 }
 
+/// Returns the 16 bytes of an SMB identifier in their order, as 32 lowercase
+/// hexadecimal digits without separators.
+fn smb_id_text<'a>(id: &[u8; 16]) -> AttrValue<'a> {
+    AttrValue::VecString(Cow::Owned(vec![data_encoding::HEXLOWER.encode(id)]))
+}
+
 /// Expands to a `match` over a network attribute enum, with the arms for the
-/// connection fields every network body shares followed by `$rest`.
+/// connection fields and the capture origin every network body shares followed
+/// by `$rest`.
 macro_rules! network_attr {
     ($attr:expr, $kind:ident, $body:ident, { $($rest:tt)* }) => {
         match $attr {
@@ -269,6 +276,9 @@ macro_rules! network_attr {
             $kind::RespPkts => AttrValue::UInt($body.resp_pkts),
             $kind::OrigL2Bytes => AttrValue::UInt($body.orig_l2_bytes),
             $kind::RespL2Bytes => AttrValue::UInt($body.resp_l2_bytes),
+            $kind::InputPort => AttrValue::String(&$body.origin.input_port),
+            $kind::ChannelVlan => AttrValue::UInt($body.origin.channel_vlan?.into()),
+            $kind::Vlan => AttrValue::UInt($body.origin.vlan?.into()),
             $($rest)*
         }
     };
@@ -984,7 +994,9 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 ArpAttr::SenderIp => AttrValue::Addr(b.sender_ip),
                 ArpAttr::TargetMac => AttrValue::VecRaw(&b.target_mac),
                 ArpAttr::TargetIp => AttrValue::Addr(b.target_ip),
-                ArpAttr::Vlan => AttrValue::UInt(b.vlan?.into()),
+                ArpAttr::InputPort => AttrValue::String(&b.origin.input_port),
+                ArpAttr::ChannelVlan => AttrValue::UInt(b.origin.channel_vlan?.into()),
+                ArpAttr::Vlan => AttrValue::UInt(b.origin.vlan?.into()),
                 ArpAttr::EthSrcMac => AttrValue::VecRaw(b.eth_src_mac.as_ref()?),
                 ArpAttr::EthDstMac => AttrValue::VecRaw(b.eth_dst_mac.as_ref()?),
                 ArpAttr::Gratuitous => AttrValue::Bool(b.gratuitous),
@@ -999,6 +1011,9 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 ConnAttr::Service => AttrValue::String(&b.service),
                 ConnAttr::OrigBytes => AttrValue::UInt(b.orig_bytes),
                 ConnAttr::RespBytes => AttrValue::UInt(b.resp_bytes),
+                ConnAttr::Continued => AttrValue::Bool(b.continued),
+                ConnAttr::OrigMissedBytes => AttrValue::UInt(b.orig_missed_bytes),
+                ConnAttr::RespMissedBytes => AttrValue::UInt(b.resp_missed_bytes),
             })
         }
         RawEventAttrKind::Dns(attr) => {
@@ -1047,6 +1062,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 HttpAttr::MimeTypes => AttrValue::VecString(Cow::Borrowed(&b.mime_types)),
                 HttpAttr::Body => AttrValue::VecRaw(&b.body),
                 HttpAttr::State => AttrValue::String(&b.state),
+                HttpAttr::FileSha256 => AttrValue::VecString(Cow::Borrowed(&b.file_sha256)),
             })
         }
         RawEventAttrKind::Rdp(attr) => {
@@ -1069,6 +1085,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 SmtpAttr::Subject => AttrValue::String(&b.subject),
                 SmtpAttr::Agent => AttrValue::String(&b.agent),
                 SmtpAttr::State => AttrValue::String(&b.state),
+                SmtpAttr::MessageSha256 => AttrValue::String(&b.message_sha256),
             })
         }
         RawEventAttrKind::Ntlm(attr) => {
@@ -1196,6 +1213,15 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 FtpAttr::FileId => AttrValue::VecString(Cow::Owned(
                     non_empty(&b.commands, |c| c.file_id.clone())?,
                 )),
+                FtpAttr::CommandTime => AttrValue::VecSInt(Cow::Owned(
+                    non_empty(&b.commands, |c| c.time)?,
+                )),
+                FtpAttr::FileSha256 => AttrValue::VecString(Cow::Owned(
+                    non_empty(&b.commands, |c| c.file_sha256.clone())?,
+                )),
+                FtpAttr::CommandUser => AttrValue::VecString(Cow::Owned(
+                    non_empty(&b.commands, |c| c.user.clone())?,
+                )),
             })
         }
         RawEventAttrKind::Mqtt(attr) => {
@@ -1225,6 +1251,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 }
                 LdapAttr::Object => AttrValue::VecString(Cow::Borrowed(&b.object)),
                 LdapAttr::Argument => AttrValue::VecString(Cow::Borrowed(&b.argument)),
+                LdapAttr::Times => AttrValue::VecSInt(Cow::Borrowed(&b.times)),
             })
         }
         RawEventAttrKind::Tls(attr) => {
@@ -1255,6 +1282,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 TlsAttr::IssuerOrgUnitName => AttrValue::String(&b.issuer_org_unit_name),
                 TlsAttr::IssuerCommonName => AttrValue::String(&b.issuer_common_name),
                 TlsAttr::LastAlert => AttrValue::UInt(b.last_alert.into()),
+                TlsAttr::Ja4 => AttrValue::String(&b.ja4),
             })
         }
         RawEventAttrKind::Smb(attr) => {
@@ -1268,11 +1296,28 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 SmbAttr::FileName => AttrValue::String(&b.file_name),
                 SmbAttr::FileSize => AttrValue::UInt(b.file_size),
                 SmbAttr::ResourceType => AttrValue::UInt(b.resource_type.into()),
-                SmbAttr::Fid => AttrValue::UInt(b.fid.into()),
+                SmbAttr::Fid => smb_id_text(&b.fid),
                 SmbAttr::CreateTime => AttrValue::SInt(b.create_time),
                 SmbAttr::AccessTime => AttrValue::SInt(b.access_time),
                 SmbAttr::WriteTime => AttrValue::SInt(b.write_time),
                 SmbAttr::ChangeTime => AttrValue::SInt(b.change_time),
+                SmbAttr::Dialect => AttrValue::UInt(b.dialect.into()),
+                SmbAttr::Status => AttrValue::UInt(b.status.into()),
+                SmbAttr::SessionId => AttrValue::UInt(b.session_id),
+                SmbAttr::TreeId => AttrValue::UInt(b.tree_id.into()),
+                SmbAttr::User => AttrValue::String(&b.user),
+                SmbAttr::Domain => AttrValue::String(&b.domain),
+                SmbAttr::DesiredAccess => AttrValue::UInt(b.desired_access.into()),
+                SmbAttr::CreateDisposition => AttrValue::UInt(b.create_disposition.into()),
+                SmbAttr::CreateAction => AttrValue::UInt(b.create_action.into()),
+                SmbAttr::ReadBytes => AttrValue::UInt(b.read_bytes),
+                SmbAttr::WriteBytes => AttrValue::UInt(b.write_bytes),
+                SmbAttr::NewFileName => AttrValue::String(&b.new_file_name),
+                SmbAttr::Deleted => AttrValue::Bool(b.deleted),
+                SmbAttr::Encrypted => AttrValue::Bool(b.encrypted),
+                SmbAttr::Continued => AttrValue::Bool(b.continued),
+                SmbAttr::PreviousSessionId => AttrValue::UInt(b.previous_session_id),
+                SmbAttr::ServerGuid => smb_id_text(&b.server_guid),
             })
         }
         RawEventAttrKind::Nfs(attr) => {
@@ -1400,6 +1445,9 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 IcmpAttr::SeqNum => AttrValue::UInt(b.seq_num.into()),
                 IcmpAttr::DataLen => AttrValue::UInt(b.data_len.into()),
                 IcmpAttr::Payload => AttrValue::VecRaw(&b.payload),
+                IcmpAttr::InputPort => AttrValue::String(&b.origin.input_port),
+                IcmpAttr::ChannelVlan => AttrValue::UInt(b.origin.channel_vlan?.into()),
+                IcmpAttr::Vlan => AttrValue::UInt(b.origin.vlan?.into()),
             }
         }
         RawEventAttrKind::ProcessCreate(attr) => {
@@ -1824,12 +1872,13 @@ mod tests {
     use std::{borrow::Cow, fmt::Display, net::IpAddr};
 
     use attrievent::attribute::{
-        AmsiAttr, ArpAttr, AuditdAttr, ConnAttr, CreateRemoteThreadAttr, DhcpAttr, DnsAttr,
-        DriverLoadAttr, EndpointVerdictAttr, EndpointVerdictRecordAttr, EtwAttr, HttpAttr,
-        JournaldAttr, Netflow5Attr, Netflow9Attr, NetworkConnectAttr, ProcessAccessAttr,
-        ProcessCreateAttr, RawAccessReadAttr, RawEventAttrKind, RegistryObjectAddDelAttr,
-        SysmonConfigChangeAttr, SysmonErrorAttr, SysmonServiceStateChangeAttr, TlsAttr,
-        WindowsEventLogAttr,
+        AmsiAttr, ArpAttr, AuditdAttr, BootpAttr, ConnAttr, CreateRemoteThreadAttr, DceRpcAttr,
+        DhcpAttr, DnsAttr, DriverLoadAttr, EndpointVerdictAttr, EndpointVerdictRecordAttr, EtwAttr,
+        FtpAttr, HttpAttr, IcmpAttr, JournaldAttr, KerberosAttr, LdapAttr, MalformedDnsAttr,
+        MqttAttr, Netflow5Attr, Netflow9Attr, NetworkConnectAttr, NfsAttr, NtlmAttr,
+        ProcessAccessAttr, ProcessCreateAttr, RadiusAttr, RawAccessReadAttr, RawEventAttrKind,
+        RdpAttr, RegistryObjectAddDelAttr, SmbAttr, SmtpAttr, SshAttr, SysmonConfigChangeAttr,
+        SysmonErrorAttr, SysmonServiceStateChangeAttr, TlsAttr, WindowsEventLogAttr,
     };
     use bincode::Options;
     use review_protocol::types::{
@@ -1856,6 +1905,7 @@ mod tests {
                 stored, subject_event, sysmon_config_change_body, sysmon_error_body,
                 sysmon_service_state_change_body, text_field, time, windows_event_log_body,
             },
+            network_fixture::network_bodies,
         },
     };
 
@@ -2578,6 +2628,16 @@ mod tests {
             ),
             (ArpAttr::Vlan, ValueKind::UInteger, serialize(&42_u64)),
             (
+                ArpAttr::ChannelVlan,
+                ValueKind::UInteger,
+                serialize(&300_u64),
+            ),
+            (
+                ArpAttr::InputPort,
+                ValueKind::String,
+                serialize(&"0000:3b:00.1"),
+            ),
+            (
                 ArpAttr::EthSrcMac,
                 ValueKind::Vector,
                 vec![12, 13, 14, 15, 16, 253],
@@ -2601,14 +2661,15 @@ mod tests {
             })
             .collect();
         let policy = policy(1, attrs, Vec::new(), 0.0);
-        assert_score(score_of(&on(body.clone()), policy.clone()), 10.0);
+        assert_score(score_of(&on(body.clone()), policy.clone()), 12.0);
         let RawEventBody::Arp(arp) = &mut body else {
             unreachable!()
         };
-        arp.vlan = None;
+        arp.origin.vlan = None;
+        arp.origin.channel_vlan = None;
         arp.eth_src_mac = None;
         arp.eth_dst_mac = None;
-        assert_score(score_of(&on(body), policy), 7.0);
+        assert_score(score_of(&on(body), policy), 8.0);
     }
 
     #[test]
@@ -2859,6 +2920,7 @@ mod tests {
     /// Every attribute of a kind attrievent names resolves and reads a value
     /// from a body of that kind, and none from a body of another kind.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn every_attribute_of_the_fixture_kinds_reads_its_body() {
         fn check<A: IntoEnumIterator + Display>(kind: RawEventKind, body: &RawEventBody) {
             for attr in A::iter() {
@@ -2876,11 +2938,34 @@ mod tests {
             }
         }
 
+        for body in network_bodies() {
+            let kind = kind_of(&body);
+            match kind {
+                RawEventKind::Conn => check::<ConnAttr>(kind, &body),
+                RawEventKind::Dns => check::<DnsAttr>(kind, &body),
+                RawEventKind::MalformedDns => check::<MalformedDnsAttr>(kind, &body),
+                RawEventKind::Http => check::<HttpAttr>(kind, &body),
+                RawEventKind::Rdp => check::<RdpAttr>(kind, &body),
+                RawEventKind::Smtp => check::<SmtpAttr>(kind, &body),
+                RawEventKind::Ntlm => check::<NtlmAttr>(kind, &body),
+                RawEventKind::Kerberos => check::<KerberosAttr>(kind, &body),
+                RawEventKind::Ssh => check::<SshAttr>(kind, &body),
+                RawEventKind::DceRpc => check::<DceRpcAttr>(kind, &body),
+                RawEventKind::Ftp => check::<FtpAttr>(kind, &body),
+                RawEventKind::Mqtt => check::<MqttAttr>(kind, &body),
+                RawEventKind::Ldap => check::<LdapAttr>(kind, &body),
+                RawEventKind::Tls => check::<TlsAttr>(kind, &body),
+                RawEventKind::Smb => check::<SmbAttr>(kind, &body),
+                RawEventKind::Nfs => check::<NfsAttr>(kind, &body),
+                RawEventKind::Bootp => check::<BootpAttr>(kind, &body),
+                RawEventKind::Dhcp => check::<DhcpAttr>(kind, &body),
+                RawEventKind::Radius => check::<RadiusAttr>(kind, &body),
+                RawEventKind::Icmp => check::<IcmpAttr>(kind, &body),
+                RawEventKind::Arp => check::<ArpAttr>(kind, &body),
+                other => panic!("{other:?} is not a network kind"),
+            }
+        }
         let (orig, resp) = (ip("192.0.2.1"), ip("198.51.100.1"));
-        check::<ArpAttr>(RawEventKind::Arp, &arp_body(orig, resp));
-        check::<ConnAttr>(RawEventKind::Conn, &conn_body(orig, resp));
-        check::<DnsAttr>(RawEventKind::Dns, &dns_body(orig, resp));
-        check::<HttpAttr>(RawEventKind::Http, &http_body(orig, resp));
         check::<Netflow5Attr>(RawEventKind::Netflow5, &netflow5_body(orig, resp));
         check::<Netflow9Attr>(RawEventKind::Netflow9, &netflow9_body(orig, resp));
         check::<NetworkConnectAttr>(
@@ -2906,15 +2991,20 @@ mod tests {
                 (ArpAttr::EthSrcMac, "[12, 13, 14, 15, 16, 253]"),
                 (ArpAttr::EthDstMac, "[18, 19, 20, 21, 22, 252]"),
                 (ArpAttr::Gratuitous, "true"),
+                (ArpAttr::InputPort, "0000:3b:00.1"),
+                (ArpAttr::ChannelVlan, "300"),
             ],
         );
-        assert_eq!(ArpAttr::iter().count(), 10);
+        assert_eq!(ArpAttr::iter().count(), 12);
         for attr in ArpAttr::iter() {
             let parsed = raw_event_attribute(RawEventKind::Arp, &attr.to_string()).unwrap();
             let value = attr_value(&body, parsed).unwrap();
             let correct_type = match attr {
                 ArpAttr::StartTime => matches!(value, AttrValue::SInt(_)),
-                ArpAttr::Op | ArpAttr::Vlan => matches!(value, AttrValue::UInt(_)),
+                ArpAttr::Op | ArpAttr::Vlan | ArpAttr::ChannelVlan => {
+                    matches!(value, AttrValue::UInt(_))
+                }
+                ArpAttr::InputPort => matches!(value, AttrValue::String(_)),
                 ArpAttr::SenderMac
                 | ArpAttr::TargetMac
                 | ArpAttr::EthSrcMac
@@ -2928,7 +3018,7 @@ mod tests {
         let RawEventBody::Arp(mut arp) = body else {
             unreachable!()
         };
-        arp.vlan = Some(0);
+        arp.origin.vlan = Some(0);
         arp.gratuitous = false;
         let body = RawEventBody::Arp(arp.clone());
         assert!(matches!(
@@ -2939,11 +3029,17 @@ mod tests {
             attr_value(&body, RawEventAttrKind::Arp(ArpAttr::Gratuitous)),
             Some(AttrValue::Bool(false))
         ));
-        arp.vlan = None;
+        arp.origin.vlan = None;
+        arp.origin.channel_vlan = None;
         arp.eth_src_mac = None;
         arp.eth_dst_mac = None;
         let body = RawEventBody::Arp(arp);
-        for attr in [ArpAttr::Vlan, ArpAttr::EthSrcMac, ArpAttr::EthDstMac] {
+        for attr in [
+            ArpAttr::Vlan,
+            ArpAttr::ChannelVlan,
+            ArpAttr::EthSrcMac,
+            ArpAttr::EthDstMac,
+        ] {
             assert!(attr_value(&body, RawEventAttrKind::Arp(attr)).is_none());
         }
     }
@@ -2983,6 +3079,8 @@ mod tests {
             issuer_org_unit_name: String::new(),
             issuer_common_name: String::new(),
             last_alert: 0,
+            ja4: String::new(),
+            origin: raw_event::CaptureOrigin::default(),
         });
         let Some(AttrValue::String(alpn)) =
             attr_value(&body, RawEventAttrKind::Tls(TlsAttr::AlpnProtocol))
@@ -3123,6 +3221,7 @@ mod tests {
             user: "anonymous".to_string(),
             password: "synthetic".to_string(),
             commands: Vec::new(),
+            origin: raw_event::CaptureOrigin::default(),
         });
         assert!(
             attr_value(

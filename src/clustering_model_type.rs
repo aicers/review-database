@@ -2636,6 +2636,34 @@ mod tests {
         names.0.expect("the type deserializes as a struct")
     }
 
+    /// Returns `fields`, the fields of the body of `kind`, without those
+    /// review-protocol 0.52.0 added, which no built-in type reads yet.
+    ///
+    /// Each of them is named here and must be in the body, so any other
+    /// difference between a type and its body still shows.
+    fn without_unread_fields(kind: RawEventKind, fields: &[&'static str]) -> Vec<&'static str> {
+        let unread: &[&str] = match kind {
+            RawEventKind::Conn => &[
+                "continued",
+                "orig_missed_bytes",
+                "resp_missed_bytes",
+                "origin",
+            ],
+            RawEventKind::Dns => &["origin"],
+            RawEventKind::Http => &["file_sha256", "origin"],
+            RawEventKind::Tls => &["ja4", "origin"],
+            other => panic!("no body struct for {other:?}"),
+        };
+        for name in unread {
+            assert!(fields.contains(name), "{kind:?} has no field {name}");
+        }
+        fields
+            .iter()
+            .copied()
+            .filter(|name| !unread.contains(name))
+            .collect()
+    }
+
     #[test]
     fn format_matches_the_body_struct() {
         for t in clustering_model_types() {
@@ -2664,6 +2692,7 @@ mod tests {
                 RawEventKind::Dns => serde_field_names::<raw_event::Dns>(),
                 other => panic!("{}: no body struct for {other:?}", t.id),
             };
+            let fields = without_unread_fields(t.raw_event_kind, fields);
             let names = column_names(t);
             assert_eq!(names.get(..2), Some(["time", "source"].as_slice()));
             let body = names
@@ -2675,16 +2704,20 @@ mod tests {
             assert_eq!(body.len(), read, "{}", t.id);
             assert_eq!(Some(body), fields.get(..read), "{}", t.id);
         }
-        let fields = serde_field_names::<raw_event::Conn>();
+        let fields =
+            without_unread_fields(RawEventKind::Conn, serde_field_names::<raw_event::Conn>());
         assert_eq!(fields.len(), 15);
-        assert_eq!(Some(fields), CONN_COLUMNS.get(2..));
-        let fields = serde_field_names::<raw_event::Dns>();
+        assert_eq!(Some(fields.as_slice()), CONN_COLUMNS.get(2..));
+        let fields =
+            without_unread_fields(RawEventKind::Dns, serde_field_names::<raw_event::Dns>());
         assert_eq!(fields.len(), 27);
-        assert_eq!(Some(fields), DNS_COLUMNS.get(2..));
-        let fields = serde_field_names::<raw_event::Tls>();
+        assert_eq!(Some(fields.as_slice()), DNS_COLUMNS.get(2..));
+        let fields =
+            without_unread_fields(RawEventKind::Tls, serde_field_names::<raw_event::Tls>());
         assert_eq!(fields.len(), 32);
-        assert_eq!(Some(fields), TLS_COLUMNS.get(2..));
-        let fields = serde_field_names::<raw_event::Http>();
+        assert_eq!(Some(fields.as_slice()), TLS_COLUMNS.get(2..));
+        let fields =
+            without_unread_fields(RawEventKind::Http, serde_field_names::<raw_event::Http>());
         assert_eq!(fields.len(), 37);
         assert_eq!(fields.get(30), Some(&"state"));
         assert_eq!(
