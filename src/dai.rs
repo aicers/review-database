@@ -668,7 +668,9 @@
 //! 5. **Remove.** A current member is removed, at the latest `confirmed_at` of the recent
 //!    tables that report the group, if there are any, none of them has it, and it was added,
 //!    or else first seen, before the `confirmed_at` of each. Without such a table nobody is
-//!    removed, however long that lasts.
+//!    removed, however long that lasts. This holds for a member that a partial table just
+//!    brought in too, so it does not matter whether a partial table and a later complete one
+//!    are looked at together or one after the other.
 //!
 //! So a DC that lags behind another one neither removes a new member nor brings back a
 //! removed one, and a domain whose DCs are cut off keeps its members. An evaluation that

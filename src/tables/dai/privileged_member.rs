@@ -350,6 +350,8 @@ fn evaluate_group(
             times.insert(member.to_string(), time);
         }
     }
+    // Last, so that it also decides on what a partial table just brought in. Otherwise the
+    // next evaluation of the same tables would remove a member that this one leaves.
     let told = || {
         recent
             .iter()
@@ -1284,6 +1286,29 @@ mod tests {
         assert_eq!(evaluated(&gone, &[], &late, false), gone);
         let there = of("x", MemberRow::from_table(1, None));
         assert_eq!(evaluated(&there, &[], &[report(9, &[])], false), there);
+    }
+
+    #[test]
+    fn a_partial_and_a_complete_table_decide_alike_together_and_in_turn() {
+        let none = BTreeMap::new();
+        let partial = [report(8, &["x"])];
+        let added = MemberRow::from_table(8, Some(8));
+        // Only a complete table confirmed after the partial one removes the member.
+        for (time, expected) in [
+            (7, added.clone()),
+            (8, added.clone()),
+            (9, removed(added.clone(), 9, Teller::Table)),
+        ] {
+            let recent = [report(time, &[])];
+            for sets_baseline in [true, false] {
+                let together = evaluated(&none, &recent, &partial, sets_baseline);
+                assert_eq!(together["x"], expected, "{time}");
+                let first = evaluated(&none, &[], &partial, false);
+                assert_eq!(first["x"], added);
+                let in_turn = evaluated(&first, &recent, &partial, sets_baseline);
+                assert_eq!(in_turn, together, "{time}");
+            }
+        }
     }
 
     #[test]
