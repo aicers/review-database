@@ -35,16 +35,36 @@ enum Effect {
 /// adapter, if `linked`, and reports the MAC 1 of D, which was leased an address
 /// it had, for the first time at [`T`]. Nothing has been processed since.
 fn ready(linked: bool) -> (World, Option<Uuid>, Uuid) {
-    let mut w = world();
+    ready_with(world(), linked, &own_hw(1))
+}
+
+/// Returns `w`, a new world, as [`ready`] does, with endpoint 1 reporting
+/// `hardware`.
+fn ready_with(
+    mut w: World,
+    linked: bool,
+    hardware: &DaiEndpointHardware,
+) -> (World, Option<Uuid>, Uuid) {
     let own = linked.then(|| {
         w.interfaces(1, &[(WLAN, wlan(9))], m(1));
-        w.alive(1, m(1));
+        w.reported(1, hardware.clone(), m(1));
         w.device_of(1).unwrap()
     });
     let other = w.leased(lan(1), "10.0.0.1", m(90));
     w.had(1, "10.0.0.1", m(90), m(95));
     w.interfaces(1, &[(WLAN, wlan(9)), (LAN, lan(1))], T);
-    w.report(1, own_hw(1), T);
+    w.report(1, hardware.clone(), T);
+    (w, own, other)
+}
+
+/// Returns the world of [`ready`] with the pair of E and D queued, after
+/// `prepare` changed it.
+fn queued(prepare: impl FnOnce(&World, Uuid, Uuid)) -> (World, Uuid, Uuid) {
+    let (mut w, own, other) = ready(true);
+    let own = own.unwrap();
+    prepare(&w, own, other);
+    w.process(&[1], T);
+    assert_eq!(effect_of(&w, own, other), Effect::Queued);
     (w, own, other)
 }
 
@@ -62,6 +82,27 @@ fn effect_of(w: &World, a: Uuid, b: Uuid) -> Effect {
             Effect::Candidate
         }
     }
+}
+
+/// Asserts that a merge at `now` takes the queued pair of `own` and `other` off
+/// the queue without merging it, and that it has the effect `expected` then.
+fn assert_not_merged(
+    w: &World,
+    (own, other): (Uuid, Uuid),
+    expected: Effect,
+    now: i64,
+    name: &str,
+) {
+    assert_eq!(effect_of(w, own, other), Effect::Queued, "{name}");
+    assert_eq!(w.merge(10, now), (0, 0), "{name}");
+    assert_eq!(effect_of(w, own, other), expected, "{name}");
+    let devices = w.devices();
+    assert!(
+        [own, other].iter().all(|d| devices.contains_key(d)),
+        "{name}"
+    );
+    assert_eq!(w.holder(&mac_id(1)), Some(other), "{name}");
+    w.assert_consistent();
 }
 
 /// Asserts that after `change` the pair of [`ready`] has the effect `expected`,
@@ -85,17 +126,12 @@ fn assert_effect(name: &str, change: Change, expected: Effect) {
     w.process(&[1, 2], T);
     assert_eq!(effect_of(&w, own, other), Effect::Queued, "{name}");
     change(&mut w, Some(own), other);
-    let merged = usize::from(expected == Effect::Queued);
-    assert_eq!(w.merge(10, T), (merged, 0), "{name}");
-    if merged == 0 {
-        assert_eq!(effect_of(&w, own, other), expected, "{name}");
-        assert!(
-            [own, other]
-                .iter()
-                .all(|device| w.devices().contains_key(device))
-        );
+    if expected == Effect::Queued {
+        assert_eq!(w.merge(10, T), (1, 0), "{name}");
+        w.assert_consistent();
+    } else {
+        assert_not_merged(&w, (own, other), expected, T, name);
     }
-    w.assert_consistent();
 }
 
 /// Asserts the same where the endpoint has no device: it goes to D only if
@@ -284,6 +320,12 @@ fn different_identifiers_of_the_same_kind_prevent_a_merge() {
         ("account of D", |w, _, d| {
             w.give(d, &account_id("TWO$@CORP.EXAMPLE"));
         }),
+        ("asset id of E", |w, e, _| {
+            w.edit(e.unwrap(), |edit| edit.set_asset_id(Some("one")));
+        }),
+        ("asset id of D", |w, _, d| {
+            w.edit(d, |edit| edit.set_asset_id(Some("two")));
+        }),
         ("the same asset id", |w, e, d| {
             for device in [e.unwrap(), d] {
                 w.edit(device, |edit| edit.set_asset_id(Some("one")));
@@ -291,6 +333,45 @@ fn different_identifiers_of_the_same_kind_prevent_a_merge() {
         }),
     ] {
         assert_effect(name, change, Effect::Queued);
+    }
+}
+
+#[test]
+fn hardware_that_the_device_of_the_endpoint_lacks_allows_a_merge() {
+    // An endpoint always reports a machine id, but not always an SMBIOS UUID, and
+    // brings them to its device only if it is known to be no VDI.
+    for (name, vdi, hardware, of_d) in [
+        ("machine id", true, own_hw(1), machine(55)),
+        ("SMBIOS", false, hw(101, None), smbios(55)),
+        ("SMBIOS of a VDI", true, own_hw(1), smbios(55)),
+    ] {
+        for on_d in [true, false] {
+            let w = world();
+            set_vdi_in(&w.dai(), 1, vdi);
+            let (mut w, own, other) = ready_with(w, true, &hardware);
+            let own = own.unwrap();
+            if on_d {
+                w.give(other, &of_d);
+            }
+            w.process(&[1], T);
+            assert_eq!(w.device_of(1), Some(own), "{name} {on_d}");
+            assert_eq!(effect_of(&w, own, other), Effect::Queued, "{name} {on_d}");
+            let of_kind = |device| -> Vec<Identifier> {
+                w.ids(device)
+                    .into_iter()
+                    .filter(|id| id.kind == of_d.kind)
+                    .collect()
+            };
+            let expected: Vec<_> = on_d.then(|| of_d.clone()).into_iter().collect();
+            assert_eq!(of_kind(own), [], "{name} {on_d}");
+            assert_eq!(of_kind(other), expected, "{name} {on_d}");
+
+            assert_eq!(w.merge(1, T), (1, 0), "{name} {on_d}");
+            assert_eq!(w.devices().into_keys().collect::<Vec<_>>(), [own]);
+            assert_eq!(of_kind(own), expected, "{name} {on_d}");
+            assert_eq!(w.disputes(), BTreeMap::new());
+            w.assert_consistent();
+        }
     }
 }
 
@@ -315,90 +396,94 @@ fn a_conflict_that_is_not_dismissed_prevents_a_merge() {
     assert_effect("of others", of_others, Effect::Queued);
 }
 
-#[allow(clippy::too_many_lines)] // Each value an operator sets, one after the other.
+/// Sets a value of an operator to one of two.
+type Set = fn(&mut DeviceEdit, bool);
+
+/// Each value an operator sets of which two devices of one machine have the same
+/// one, if both have any.
+const OPERATOR_VALUES: [(&str, Set); 11] = [
+    ("owner", |e, a| e.set_owner(Some(if a { "a" } else { "b" }))),
+    ("criticality", |e, a| {
+        let low = if a {
+            DaiCriticality::Low
+        } else {
+            DaiCriticality::Critical
+        };
+        e.set_criticality(Some(low)).unwrap();
+    }),
+    ("memo", |e, a| e.set_memo(if a { "a" } else { "b" })),
+    ("name", |e, a| {
+        e.set_operator_name(Some(if a { "a" } else { "b" }), 0);
+    }),
+    ("type", |e, a| {
+        let given = if a {
+            DaiDeviceType::Server
+        } else {
+            DaiDeviceType::Workstation
+        };
+        e.set_operator_classification(typed(given)).unwrap();
+    }),
+    ("OS family", |e, a| {
+        e.set_operator_classification(DaiOperatorClassification {
+            os_family: Some(if a {
+                DaiOsFamily::Linux
+            } else {
+                DaiOsFamily::Windows
+            }),
+            ..DaiOperatorClassification::default()
+        })
+        .unwrap();
+    }),
+    ("OS name", |e, a| {
+        e.set_operator_classification(DaiOperatorClassification {
+            os_name: Some(if a { "a" } else { "b" }.to_string()),
+            ..DaiOperatorClassification::default()
+        })
+        .unwrap();
+    }),
+    ("OS version", |e, a| {
+        e.set_operator_classification(DaiOperatorClassification {
+            os_version: Some(if a { "a" } else { "b" }.to_string()),
+            ..DaiOperatorClassification::default()
+        })
+        .unwrap();
+    }),
+    ("vendor", |e, a| {
+        e.set_operator_classification(DaiOperatorClassification {
+            vendor: Some(if a { "a" } else { "b" }.to_string()),
+            ..DaiOperatorClassification::default()
+        })
+        .unwrap();
+    }),
+    ("added roles", |e, a| {
+        let role = if a {
+            crate::DaiDeviceRole::DnsServer
+        } else {
+            crate::DaiDeviceRole::DhcpServer
+        };
+        e.set_operator_classification(DaiOperatorClassification {
+            add_roles: BTreeSet::from([role]),
+            ..DaiOperatorClassification::default()
+        })
+        .unwrap();
+    }),
+    ("removed roles", |e, a| {
+        let role = if a {
+            crate::DaiDeviceRole::DnsServer
+        } else {
+            crate::DaiDeviceRole::DhcpServer
+        };
+        e.set_operator_classification(DaiOperatorClassification {
+            remove_roles: BTreeSet::from([role]),
+            ..DaiOperatorClassification::default()
+        })
+        .unwrap();
+    }),
+];
+
 #[test]
 fn different_values_of_the_operator_prevent_a_merge() {
-    type Set = fn(&mut DeviceEdit, bool);
-    let sets: [(&str, Set); 11] = [
-        ("owner", |e, a| e.set_owner(Some(if a { "a" } else { "b" }))),
-        ("criticality", |e, a| {
-            let low = if a {
-                DaiCriticality::Low
-            } else {
-                DaiCriticality::Critical
-            };
-            e.set_criticality(Some(low)).unwrap();
-        }),
-        ("memo", |e, a| e.set_memo(if a { "a" } else { "b" })),
-        ("name", |e, a| {
-            e.set_operator_name(Some(if a { "a" } else { "b" }), 0);
-        }),
-        ("type", |e, a| {
-            let given = if a {
-                DaiDeviceType::Server
-            } else {
-                DaiDeviceType::Workstation
-            };
-            e.set_operator_classification(typed(given)).unwrap();
-        }),
-        ("OS family", |e, a| {
-            e.set_operator_classification(DaiOperatorClassification {
-                os_family: Some(if a {
-                    DaiOsFamily::Linux
-                } else {
-                    DaiOsFamily::Windows
-                }),
-                ..DaiOperatorClassification::default()
-            })
-            .unwrap();
-        }),
-        ("OS name", |e, a| {
-            e.set_operator_classification(DaiOperatorClassification {
-                os_name: Some(if a { "a" } else { "b" }.to_string()),
-                ..DaiOperatorClassification::default()
-            })
-            .unwrap();
-        }),
-        ("OS version", |e, a| {
-            e.set_operator_classification(DaiOperatorClassification {
-                os_version: Some(if a { "a" } else { "b" }.to_string()),
-                ..DaiOperatorClassification::default()
-            })
-            .unwrap();
-        }),
-        ("vendor", |e, a| {
-            e.set_operator_classification(DaiOperatorClassification {
-                vendor: Some(if a { "a" } else { "b" }.to_string()),
-                ..DaiOperatorClassification::default()
-            })
-            .unwrap();
-        }),
-        ("added roles", |e, a| {
-            let role = if a {
-                crate::DaiDeviceRole::DnsServer
-            } else {
-                crate::DaiDeviceRole::DhcpServer
-            };
-            e.set_operator_classification(DaiOperatorClassification {
-                add_roles: BTreeSet::from([role]),
-                ..DaiOperatorClassification::default()
-            })
-            .unwrap();
-        }),
-        ("removed roles", |e, a| {
-            let role = if a {
-                crate::DaiDeviceRole::DnsServer
-            } else {
-                crate::DaiDeviceRole::DhcpServer
-            };
-            e.set_operator_classification(DaiOperatorClassification {
-                remove_roles: BTreeSet::from([role]),
-                ..DaiOperatorClassification::default()
-            })
-            .unwrap();
-        }),
-    ];
-    for (name, change) in sets {
+    for (name, change) in OPERATOR_VALUES {
         for (of_e, of_d, expected) in [
             (Some(true), None, Effect::Queued),
             (None, Some(true), Effect::Queued),
@@ -425,14 +510,40 @@ fn different_values_of_the_operator_prevent_a_merge() {
 }
 
 #[test]
+fn values_of_the_operator_that_differ_once_queued_prevent_a_merge() {
+    for (name, change) in OPERATOR_VALUES {
+        // What E and D have when they are queued, and which one is changed then.
+        for (of_e, of_d, change_e) in [
+            (Some(true), None, false),
+            (None, Some(true), true),
+            (Some(true), Some(true), false),
+        ] {
+            let (w, own, other) = queued(|w, own, other| {
+                for (device, value) in [(own, of_e), (other, of_d)] {
+                    if let Some(value) = value {
+                        w.edit(device, |edit| change(edit, value));
+                    }
+                }
+            });
+            let changed = if change_e { own } else { other };
+            w.edit(changed, |edit| change(edit, false));
+            let name = format!("{name} {of_e:?} {of_d:?}");
+            assert_not_merged(&w, (own, other), Effect::Candidate, T, &name);
+        }
+    }
+}
+
+/// Returns `count` tags, those from the one numbered `from` on.
+fn tags(from: usize, count: usize) -> Vec<String> {
+    (from..from + count).map(|n| format!("t{n:02}")).collect()
+}
+
+#[test]
 fn a_device_gets_at_most_twenty_tags_by_a_merge() {
     for (shared, expected) in [(1, Effect::Queued), (0, Effect::Candidate)] {
         let (mut w, own, other) = ready(true);
         let own = own.unwrap();
         // 11 and 10 tags, of which one or none is on both.
-        let tags = |from: usize, count: usize| -> Vec<String> {
-            (from..from + count).map(|n| format!("t{n:02}")).collect()
-        };
         assert_eq!(DAI_DEVICE_MAX_TAGS, 20);
         w.edit(own, |edit| edit.set_tags(tags(0, 11)).unwrap());
         w.edit(other, |edit| edit.set_tags(tags(11 - shared, 10)).unwrap());
@@ -443,6 +554,14 @@ fn a_device_gets_at_most_twenty_tags_by_a_merge() {
             assert_eq!(w.device(own).tags.len(), 20);
         }
     }
+
+    // The 21st is added while the pair is queued.
+    let (w, own, other) = queued(|w, own, other| {
+        w.edit(own, |edit| edit.set_tags(tags(0, 11)).unwrap());
+        w.edit(other, |edit| edit.set_tags(tags(10, 10)).unwrap());
+    });
+    w.edit(other, |edit| edit.set_tags(tags(10, 11)).unwrap());
+    assert_not_merged(&w, (own, other), Effect::Candidate, T, "21 tags");
 }
 
 #[test]
@@ -800,6 +919,57 @@ fn a_contradiction_outweighs_a_match() {
         w.leased(lan(1), "10.0.0.1", m(50));
     };
     assert_eq!(seen(silent), Effect::Nothing);
+}
+
+#[test]
+fn a_contradiction_seen_once_queued_prevents_a_merge() {
+    // The MAC is seen at the address of the binding again, more than 10 minutes
+    // after the endpoint reported that, which has another one until `until`.
+    let time = m(110);
+    for (until, contradicted) in [(None, false), (Some(time - 1), false), (Some(time), true)] {
+        let (w, own, other) = queued(|_, _, _| {});
+        w.observed(A, &arp("10.0.0.1"), time, time);
+        if let Some(until) = until {
+            w.had(1, "192.168.0.7", m(106), until);
+        }
+        if contradicted {
+            assert_not_merged(&w, (own, other), Effect::Candidate, m(120), "contradicted");
+        } else {
+            // The match from before the pair was queued still counts, and the
+            // open binding is not compared.
+            assert_eq!(w.merge(1, m(120)), (1, 0), "{until:?}");
+        }
+    }
+}
+
+#[test]
+fn a_queued_pair_whose_match_is_too_old_is_not_merged() {
+    // The match is of minute 90.
+    let last = m(90) + 7 * DAY;
+    let (w, ..) = queued(|_, _, _| {});
+    assert_eq!(w.merge(1, last), (1, 0));
+    let (w, own, other) = queued(|_, _, _| {});
+    assert_not_merged(&w, (own, other), Effect::Nothing, last + 1, "too old");
+}
+
+#[test]
+fn a_queued_pair_whose_match_is_from_before_a_duplicated_key_is_not_merged() {
+    for seen_since in [true, false] {
+        let (w, own, other) = queued(|_, _, _| {});
+        // The mark ends at minute 110, and the interface table is confirmed
+        // after that.
+        w.store
+            .record_dai_duplicate_key(id(1), m(110) - DAY, T)
+            .unwrap();
+        w.confirmed(1, DaiHostTable::Interface, m(180));
+        if seen_since {
+            w.observed(A, &arp("10.0.0.1"), m(120), m(120));
+            w.had(1, "10.0.0.1", m(120), m(125));
+            assert_eq!(w.merge(1, m(181)), (1, 0));
+        } else {
+            assert_not_merged(&w, (own, other), Effect::Nothing, m(181), "duplicated");
+        }
+    }
 }
 
 #[test]
