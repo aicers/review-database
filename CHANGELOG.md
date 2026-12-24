@@ -5,6 +5,16 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.101.0](https://github.com/aicers/review-database/compare/0.100.0...0.101.0) - 2026-12-24
+
+### Added
+
+- [**breaking**] identify accounts and machine accounts in DAI from the Kerberos ticket logs of domain controllers ([#1412](https://github.com/aicers/review-database/pull/1412))
+
+### Fixed
+
+- [**breaking**] keep a DAI device's classification when its endpoints' os and hardware tables are only confirmed ([#1411](https://github.com/aicers/review-database/pull/1411))
+
 ## [0.100.0](https://github.com/aicers/review-database/compare/0.99.1...0.100.0) - 2026-12-24
 
 ### Added
