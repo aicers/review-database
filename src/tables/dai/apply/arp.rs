@@ -41,7 +41,7 @@ use uuid::Uuid;
 use super::{Address, Addresses, Claim, Env, Indexed, Pending, StoredEvidence};
 use crate::tables::dai::{
     Dai, DaiRead, KeyReader, KeyWriter, ROWS_PER_TRANSACTION,
-    binding::{ArpTarget, Bindings},
+    binding::{ArpTarget, Bindings, ClaimId},
     cursor::DAY,
     device::{
         ArpDecision, ArpExclusionEnd, DeviceEdits, EvidenceRow, Identifier, IdentifierRow,
@@ -110,7 +110,9 @@ fn seen_twice(
             if seen.device == bound {
                 Some(false)
             } else {
-                (seen.mac == claim.mac && seen.device == Some(claim.device) && seen.slot != slot)
+                (claim.id == ClaimId::Mac(&seen.mac)
+                    && seen.device == Some(claim.device)
+                    && seen.slot != slot)
                     .then_some(true)
             }
         })
@@ -584,6 +586,7 @@ impl Env<'_> {
                     crossing: crossing_key.to_vec(),
                 }),
                 choice: None,
+                duid_endpoint: None,
             };
             let order = row.order(&hash);
             Dai::put_row(
@@ -759,9 +762,11 @@ impl Env<'_> {
             ArpTarget::Other(start) => {
                 let switched = match switch {
                     ArpSwitch::Recorded(switched) => switched,
-                    ArpSwitch::Decide { site, ip, slot } => {
-                        self.switch_candidate(site, ip, claim.mac, slot, first)?
-                    }
+                    ArpSwitch::Decide { site, ip, slot } => match claim.id {
+                        ClaimId::Mac(mac) => self.switch_candidate(site, ip, mac, slot, first)?,
+                        // An O20 always binds by its MAC.
+                        ClaimId::Endpoint(_) => false,
+                    },
                     ArpSwitch::Sighted {
                         sightings,
                         order,

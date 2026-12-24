@@ -638,7 +638,8 @@ impl Dai<'_> {
     /// confirmed ones reach from 1 hour before to 1 hour after without a gap of
     /// more than 1 hour, and nothing shows another device there meanwhile: no
     /// confirmed report, and no evidence of a sensor that is of another one or that
-    /// carries a shared MAC without telling whose it is.
+    /// carries a shared MAC without telling whose it is. An O31 with a stored
+    /// endpoint its DUID was linked to is of the device of that.
     ///
     /// Unconfirmed reports of other devices show nothing: a PC at home can have
     /// the address of a server.
@@ -689,6 +690,13 @@ impl Dai<'_> {
                 let row: EvidenceRow = super::super::deserialize(value)?;
                 if row.exclusion_end.is_some() || row.first_seen > end {
                     return Ok(false);
+                }
+                // Of the device of the endpoint stored with it, whatever MAC it
+                // carries, if any.
+                if let Some(endpoint) = row.duid_endpoint {
+                    let held = holder(&Identifier::endpoint(endpoint))?;
+                    let of = held.and_then(|held| held.owner_at(row.time()));
+                    return Ok(of != Some(device));
                 }
                 let Some(mac) = evidence_mac(&row.body) else {
                     return Ok(false);

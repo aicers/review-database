@@ -908,29 +908,27 @@ impl<'e> Env<'e> {
         existing: Option<Found>,
     ) -> Result<Indexed> {
         let row = pending.row;
-        let (merged, last_seen) = match &existing {
-            Some(Found {
-                key,
-                last_seen,
-                row: stored,
-            }) => {
-                Dai::delete_row(self.txn, &self.dai.evidence, key)?;
-                (
-                    EvidenceRow {
-                        slot_start: pending.slot_start,
-                        sensor: pending.sensor.to_string(),
-                        body: merge_body(&stored.body, &row.body),
-                        first_seen: stored.first_seen.min(row.first_seen),
-                        verified: stored.verified || verified,
-                        logon: stored.logon.clone(),
-                        arp: stored.arp,
-                        exclusion_end: None,
-                        choice: stored.choice,
-                    },
-                    (*last_seen).max(row.last_seen),
-                )
-            }
-            None => (
+        let (merged, last_seen) = if let Some(found) = &existing {
+            let stored = &found.row;
+            Dai::delete_row(self.txn, &self.dai.evidence, &found.key)?;
+            (
+                EvidenceRow {
+                    slot_start: pending.slot_start,
+                    sensor: pending.sensor.to_string(),
+                    body: merge_body(&stored.body, &row.body),
+                    first_seen: stored.first_seen.min(row.first_seen),
+                    verified: stored.verified || verified,
+                    logon: stored.logon.clone(),
+                    arp: stored.arp,
+                    exclusion_end: None,
+                    choice: stored.choice,
+                    duid_endpoint: stored.duid_endpoint,
+                },
+                found.last_seen.max(row.last_seen),
+            )
+        } else {
+            let choice = self.choose(&row.body, row.first_seen)?;
+            (
                 EvidenceRow {
                     slot_start: pending.slot_start,
                     sensor: pending.sensor.to_string(),
@@ -940,10 +938,11 @@ impl<'e> Env<'e> {
                     logon: None,
                     arp: None,
                     exclusion_end: None,
-                    choice: self.choose(&row.body, row.first_seen)?,
+                    choice,
+                    duid_endpoint: self.linked_endpoint(&row.body, choice)?,
                 },
                 row.last_seen,
-            ),
+            )
         };
         let key = evidence_key(
             self.customer,
@@ -1397,7 +1396,9 @@ impl<'e> Env<'e> {
     /// retention removing that owner conflicts with it.
     ///
     /// Evidence that carries a MAC is of the device its stored result gives, see
-    /// `mac_choice`; the replay chooses no endpoint anew.
+    /// `mac_choice`; the replay chooses no endpoint anew. An O31 that has an endpoint
+    /// its DUID was linked to stored is of the device of that, see `duid_link`; the
+    /// replay reads no link and gives none to another.
     ///
     /// Whether an O20 switches a binding is replayed as recorded, unless a report
     /// of the address, evidence there with a MAC shared then, or `chosen_from`, if
@@ -1603,7 +1604,7 @@ impl<'e> Env<'e> {
                     }
                 }
                 DaiObservationBody::Dhcpv6Lease { time, .. } => {
-                    self.bind_dhcpv6(bindings, &row.body, row.choice, |device| {
+                    self.bind_dhcpv6(bindings, &row, |device| {
                         kept(*time, device, DaiObservationKind::Dhcpv6Lease)
                     })?;
                 }

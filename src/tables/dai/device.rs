@@ -560,6 +560,9 @@ pub(crate) struct BindingRow {
     ///
     /// It is the MAC also if an endpoint was chosen, see `endpoint`: a RELEASE,
     /// a DECLINE, an INFORM ACK and an ARP exclusion find the binding by it.
+    ///
+    /// Of an O31 whose DUID was linked to an endpoint (see `duid_link`) it is the
+    /// `EndpointId`, as for a report of the endpoint.
     pub(crate) evidence_identifier: Identifier,
     /// The endpoint chosen as the one that was using the MAC of that observation,
     /// if endpoints of several devices had it: the binding is of its device, not
@@ -709,6 +712,12 @@ pub(crate) struct EvidenceRow {
     /// it. `None` for any other observation, and for an O27 without an address,
     /// which goes by another record of its session.
     pub(crate) choice: Option<MacChoice>,
+    /// For an O31 Reply for an address whose MAC gave it no device when it was
+    /// first applied, the endpoint its DUID was linked to then: the evidence is of
+    /// the device that endpoint was on at its time, whatever `choice` is and
+    /// whatever became of the link and the MAC since (see `duid_link`). `None` for
+    /// any other observation.
+    pub(crate) duid_endpoint: Option<Uuid>,
 }
 
 /// What the first application of an O20 decided.
@@ -2374,6 +2383,7 @@ mod tests {
             arp: None,
             exclusion_end: None,
             choice: None,
+            duid_endpoint: None,
         };
         let end = EvidenceRow {
             exclusion_end: Some(ArpExclusionEnd {

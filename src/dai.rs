@@ -1297,6 +1297,12 @@
 //! every recomputation, and its row records the result, which counts once
 //! retention has deleted the reports and that evidence.
 //!
+//! An O20 is of the device that held its MAC at its time, or of that of the endpoint
+//! chosen for it. So if a MAC changes its holder between two of its O20s, by a
+//! detachment or by evidence aging, that of the earlier holder does not count for the
+//! new one, also for a customer without a shared MAC. The new holder gets the address
+//! with its next O20 from another slot.
+//!
 //! ## Recomputation
 //!
 //! A recomputation replays the reports with the evidence of the sensors, in the
@@ -1336,7 +1342,9 @@
 //!   count, so that a PC at home makes no server uncertain. Evidence with a MAC
 //!   several devices shared is of the device whose endpoint was chosen for it, and
 //!   if none could be, it is of another device for every device (see "MACs several
-//!   devices share").
+//!   devices share"). An O31 that was bound through its DUID (see "DUIDs of
+//!   endpoints") is of the device whose endpoint is stored with it, whatever MAC its
+//!   DUID holds, if any.
 //!
 //! Any other answer from a self-report binding is of low certainty.
 //!
@@ -1411,8 +1419,10 @@
 //! The *device of the evidence* is the device the chosen endpoint was on at the time
 //! of the evidence. If the result is *not shared* or *undecided*, it is the holder of
 //! the MAC then. The binding, the RADIUS accounts, the last seen time and the DHCP
-//! host name go to it, when the evidence is first applied, when it is applied again,
-//! and in every recomputation.
+//! host name go to it when the evidence is first applied and when it is applied again.
+//! A recomputation passes on only the bindings, the RADIUS accounts and the last seen
+//! times of RADIUS records. An O31 that has a stored endpoint its DUID was linked to
+//! goes by that and not by the result; see "DUIDs of endpoints" below.
 //!
 //! What evidence does to the MAC itself does not depend on the result: it creates a
 //! device for a MAC nobody holds, confirms the MAC, and moves it by evidence aging.
@@ -1456,7 +1466,8 @@
 //! evidence on, and whether the O20s there switch a binding is decided anew. For an
 //! O27, so are those of every address of its session, and the RADIUS accounts. An
 //! address where no result changed is not recomputed, and choosing again with the same
-//! rows changes nothing.
+//! rows changes nothing. An O31 that has a stored endpoint its DUID was linked to is
+//! left alone.
 //!
 //! ## Limits
 //!
@@ -1467,6 +1478,109 @@
 //!   account's first use of it.
 //! - If another PC that had the MAC reports the same private address elsewhere at that
 //!   time, the evidence is undecided.
+//!
+//! # DUIDs of endpoints
+//!
+//! A `DHCPv6` address is bound to the device that holds the MAC inside the client's
+//! DUID. Many clients send a DUID without a MAC, or with that of an adapter they no
+//! longer have. If an enrolled endpoint reports the address of such a lease soon after
+//! the lease was given, the DUID is its own, and later leases of the DUID are bound to
+//! the device of the endpoint. The DUID is no identifier of a device all the same: it
+//! is not among those of the device, makes no conflict and no duplicate candidate, and
+//! is shown nowhere.
+//!
+//! A *Reply* here is an O31 Reply for an address, not a prefix, with a positive valid
+//! lifetime. It is *without a device by MAC* if its DUID holds no MAC, or if no device
+//! held the MAC at the time of the Reply and no endpoint was chosen for it (see "MACs
+//! several devices share"). The first device to get a MAC counts for the time before
+//! too. A Reply that has a stored endpoint, see below, always is one, whatever became
+//! of the MAC.
+//!
+//! Two tables hold what this needs:
+//!
+//! - `dai duid devices`, by (customer, DUID): the endpoint that supports the DUID,
+//!   whether the DUID *overlaps*, and the time of last use;
+//! - `dai late dhcpv6 replies`, by (customer, IP): a sign that a Reply without a device
+//!   by MAC arrived late, with when the latest one did.
+//!
+//! An online restore refuses an older backup lacking the two tables, without a
+//! format-version change or migration. They start empty.
+//!
+//! ## Linking a DUID
+//!
+//! An endpoint *supports* the DUID of a Reply without a device by MAC if it reported
+//! the address at a time `p`, that is if one of its periods in `dai endpoint addresses`
+//! contains `p`, for which all of these hold:
+//!
+//! - `p` is not before the Reply and at most 2 hours after it. A renewal is a Reply
+//!   like any other.
+//! - No other O31 record of an address at that site and address, such as a Release or
+//!   the Reply of another client, is between the Reply and `p`, in the order in which
+//!   evidence is applied. One at `p` itself is.
+//! - The address counts as the endpoint's own at `p`, by the rules of "Which addresses
+//!   count" under "Addresses endpoints report", with one addition: an interface table
+//!   taken after `p` that has neither the address nor, for an `IPv6` address, one that
+//!   counts in its /64 decides nothing, as the endpoint may have changed networks since,
+//!   and the rule without a fresh table applies. There, each endpoint counts for the
+//!   device it was on at `p`. If several times qualify, the latest one decides. The site
+//!   plays no part: it can be unknown, and the address need not be internal.
+//! - `p` is later than the time until which the key of the endpoint last counted as
+//!   duplicated.
+//!
+//! If Replies at different sites would make an endpoint support different DUIDs by the
+//! report of one time, that supports none of them. An empty DUID is never supported.
+//!
+//! [`Store::process_dai_endpoints`] decides this for the endpoints that have a device,
+//! by their reports up to 15 minutes before "now", since the evidence of the sensors
+//! comes late. Later ones are left to the next call. Reports from before the endpoint
+//! had a device count too. A Reply that is applied when the reports of its time may have
+//! been handled, 15 minutes or more after it, leaves another sign for its address, by
+//! which the next call with each endpoint that reported the address looks at all of its
+//! reports again. [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) keeps in
+//! memory which reports were handled and with which sign. So it does not matter for the
+//! DUIDs an endpoint supports when it is processed, when a Reply arrives, or whether
+//! that record is lost, as long as the periods and the evidence are stored, the
+//! interface table says the same of the address, and no device got the MAC in the DUID.
+//!
+//! Support is never taken back, also if a Release or the Reply of another client that
+//! was before `p` arrives after `p` was handled. A DUID *overlaps* once a second
+//! endpoint supported it, also one of the same device, and does so as long as its row
+//! exists. The time of last use is the latest time at which an endpoint supported the
+//! DUID or a Reply was bound through it. It is written only if it moves by at least a
+//! day, while a second endpoint is recorded at once.
+//!
+//! ## Using the link
+//!
+//! The link only fills in where the MAC gives no device: a Reply whose MAC a device held
+//! goes by the MAC, whatever the row of its DUID says, and so does one of a shared MAC,
+//! whether an endpoint was chosen or not.
+//!
+//! When a Reply without a device by MAC is first applied and its DUID has a row and does
+//! not overlap, it belongs to the device the endpoint of the row was on at the time of
+//! the Reply. If that was on none, the Reply binds nothing. Otherwise it is applied like
+//! one whose MAC the device holds, and touches the device. A binding it opens has the
+//! `EndpointId` as its evidence identifier and is not one of a shared MAC, and so goes
+//! with the endpoint in a split and a detachment. It extends an open O31 binding of the
+//! device whichever identifier started that.
+//!
+//! The endpoint is *stored* with the evidence, and goes before the result for a shared
+//! MAC wherever the evidence is used: when the same observation is applied again and in
+//! every recomputation, also if the DUID overlaps by then, its row is gone or a device
+//! got the MAC. The device is each time the one the endpoint was on at the time of the
+//! Reply. A Reply stored without an endpoint never gets one, and keeps following its
+//! MAC. So the Reply that led to a link is not bound afterwards; until the next one,
+//! only the reports of the endpoint can bind the address.
+//!
+//! ## Limits of the links
+//!
+//! - An overlap is noticed only between enrolled endpoints. The leases of a machine
+//!   without one that has the same DUID, as after an installation from one image, go to
+//!   the linked device.
+//! - If the sensors miss the Reply of the next user of an address, or if it arrives more
+//!   than 15 minutes late, that user can support the DUID of the one before.
+//! - A PC that keeps its DUID over a reinstallation, or uses one DUID in two operating
+//!   systems, has two endpoints, so that its DUID overlaps.
+//! - Bindings made before an overlap was noticed are not corrected.
 //!
 //! # Unregistered ranges
 //!
@@ -2711,7 +2825,8 @@ impl Store {
     /// host gaps, its domains, its host state tables and the
     /// held parts of host snapshots, and its endpoints' reports, address
     /// periods, rows and hardware index, the MACs they reported, the queued
-    /// pairs and those never to be merged without an operator, with any
+    /// pairs and those never to be merged without an operator, the `DHCPv6` client
+    /// ids (DUIDs) linked to them and the signs of late Replies, with any
     /// duplicate candidate that the processing of endpoints made meanwhile,
     /// which no observation, snapshot or report adds to once the settings and
     /// sites are gone, nor a split or a merge once the devices are; and last
@@ -2922,7 +3037,10 @@ impl Store {
     ///
     /// It deletes the periods in which an endpoint reported an address 30 days
     /// after their last time, and the rows of the MACs an endpoint reported whose
-    /// last time is longer ago than the history period. The other rows of an
+    /// last time is longer ago than the history period. It also deletes the
+    /// `DHCPv6` client ids (DUIDs) linked to an endpoint whose time of last use is
+    /// longer ago than the history period, whether or not they overlap, and the signs
+    /// of late `DHCPv6` Replies 30 days after they were written. The other rows of an
     /// endpoint stay as long as the endpoint, also with device identification off.
     ///
     /// Active query answers last seen and IP states last queried longer ago
@@ -2970,7 +3088,8 @@ impl Store {
     ///    attributes (by last seen); the IP states (by the time of their order
     ///    key); and the earlier owners of an identifier (by the time the
     ///    identifier left them), except one whose device still has a stored
-    ///    binding with that identifier as its evidence identifier, or started by
+    ///    binding with that identifier as its evidence identifier, as one made through
+    ///    a DUID linked to an endpoint has the id of that, or started by
     ///    evidence for which the endpoint of that identifier was chosen;
     /// 5. removes the names of every source except operator last seen longer
     ///    ago than the history period, with one change entry of source expiry
@@ -3144,9 +3263,16 @@ impl Store {
     ///   evidence time plus inactivity time a binding counts as ended.
     /// - **O31 (`DHCPv6`).** The device is the existing holder of `duid_mac`
     ///   at body `time`; absent or unheld MACs create no device or identifier.
+    ///   A positive-lifetime Reply address record that this gives no device goes to
+    ///   the device of the endpoint its DUID is linked to, if there is one and the
+    ///   DUID does not overlap. That is decided when it is first applied, and the
+    ///   endpoint is stored with it. If it is applied 15 minutes or more after its
+    ///   time, it leaves a sign for the processing of endpoints. "DUIDs of
+    ///   endpoints" in the module documentation of `dai` has the rules.
     ///   A positive-lifetime Reply address record extends the device's open
     ///   O31 binding, otherwise closes any open binding and opens an O31
-    ///   binding by the MAC, with no `server_id` and inactivity computed as
+    ///   binding by the MAC or the endpoint, with no `server_id` and inactivity
+    ///   computed as
     ///   for an O1 ACK with lease length `valid_lifetime`. Each Reply stores
     ///   its DUID and IAID on that binding. A zero-lifetime Reply, Release or
     ///   Decline closes only an open O31 binding matching that latest DUID
@@ -3158,12 +3284,14 @@ impl Store {
     ///   Its key hashes (DUID, IAID, prefix IP, prefix length), keeping one row
     ///   per device and prefix across renewals and merges, widening seen
     ///   times and keeping the body and attachment of the latest body `time`.
-    ///   Prefix records never change bindings. Attributes retain the existing
+    ///   Prefix records never change bindings, and go by the MAC only.
+    ///   Attributes retain the existing
     ///   retention by the customer's history period, erase and split rules and
     ///   do not classify devices.
     ///   Late address records replay all binding evidence at their site and
     ///   IP in time order, as late O1 records do; every other recomputation
-    ///   replays O31 too. Replay resolves MAC ownership at body `time`, creates
+    ///   replays O31 too. Replay resolves the ownership of the MAC, or of the stored
+    ///   endpoint, at body `time`, creates
     ///   and touches no device, and keeps stored inactivity for a binding
     ///   with the same start, device and evidence kind, otherwise computing it
     ///   from `valid_lifetime`.
@@ -3245,7 +3373,8 @@ impl Store {
     ///   everything in order under the identifier ownership history. A late
     ///   O20 is decided in its place in that replay. The replay acts by the
     ///   decisions each O20 recorded, but for the switches the stored rows
-    ///   decide, and by the endpoints chosen for shared MACs, never deciding again from the current
+    ///   decide, and by the endpoints chosen for shared MACs and stored for DUIDs, never
+    ///   deciding again from the current
     ///   counting rows or switch candidates, binds with the device holding
     ///   the MAC at the O20's time, and changes no device and no O20 state;
     ///   each "ARP exclusion end" row closes, with an estimated end, the
@@ -4393,7 +4522,8 @@ impl Store {
     ///   to 1 hour after, or up to the last hour before `now` if that is not over,
     ///   without a gap of more than 1 hour, and in that period neither is sensor
     ///   evidence at the address of another device, by the holder of its MAC then or
-    ///   the endpoint chosen for a shared one, or of an undecided one, nor
+    ///   the endpoint chosen for a shared one or stored for its DUID, or of an
+    ///   undecided one, nor
     ///   does another device report it confirmed. The kind of the bindings does
     ///   not matter then. "Addresses endpoints report" in the module
     ///   documentation of `dai` has the rules and their limits.
@@ -5977,10 +6107,18 @@ impl Store {
     ///    the evidence of the last hour at the addresses the endpoint reported in it,
     ///    and has the bindings and RADIUS accounts derived again where that changed.
     ///
+    /// Then, for those of `endpoints` with a stored report and a device, by the rules of
+    /// "DUIDs of endpoints" in the module documentation of `dai`:
+    ///
+    /// 10. links the `DHCPv6` client ids (DUIDs) whose leases gave the endpoint an
+    ///     address it reported to the endpoint, by its reports up to 15 minutes before
+    ///     `now` that `times` does not have as handled, or by all of them at an address
+    ///     for which a Reply arrived late since.
+    ///
     /// Last, for all of `endpoints` with a stored report, by the rules of
     /// "Addresses endpoints report" in the module documentation of `dai`:
     ///
-    /// 10. stores and applies the reports of the addresses that count, 15 minutes
+    /// 11. stores and applies the reports of the addresses that count, 15 minutes
     ///     late, at the site each has now, which opens, extends or closes bindings
     ///     there, and records the addresses whose site is unknown. For an endpoint
     ///     whose reports do not change it writes at most every 15 minutes per
@@ -5988,10 +6126,11 @@ impl Store {
     ///     address to another device is counted for the date of `now`, unless it is the
     ///     end of a period that had ended before the reports are applied.
     ///
-    /// Processing an endpoint again at the same `now` changes nothing in steps 9 and 10
+    /// Processing an endpoint again at the same `now` changes nothing in steps 9 to 11
     /// either, whether `times` was kept or is empty. What `times` holds only saves
-    /// looking again at periods that ended long ago, and has step 9 look at evidence
-    /// that a MAC or a period first seen more than an hour ago could decide.
+    /// looking again at reports handled and periods that ended long ago, and has step 9
+    /// look at evidence that a MAC or a period first seen more than an hour ago could
+    /// decide.
     ///
     /// After that transaction, for each of `endpoints` that has a usable os table, or if
     /// `HostState` is off, it makes the records of its domain controller log that wait
@@ -6013,15 +6152,15 @@ impl Store {
     /// and 3 never move an endpoint an operator placed on its device, and step 7
     /// queues nothing for it. Steps 5 to 7 go by no table confirmed before the end
     /// of the time the key counted as duplicated, step 9 chooses the endpoint for no
-    /// evidence from before that, and step 10 uses neither such a table nor a report
-    /// from before that.
+    /// evidence from before that, and steps 10 and 11 use neither such a table nor a
+    /// report from before that.
     ///
     /// An endpoint without a stored report of the customer goes through step 8 and
     /// what concerns domain controllers only, and one given twice is processed once.
     /// For a customer with device identification off it only releases the records that
     /// wait, by the same rules, and forgets the times of its reports in `times`.
     /// A call that races a merge, a split, an import, a dismissal, an observation
-    /// of a MAC or an address it decides from, a declaration of shared addresses, a
+    /// of a MAC, an address or a DUID it decides from, a declaration of shared addresses, a
     /// re-approval, a settings write or the deletion of the customer conflicts with
     /// it and is run again.
     ///

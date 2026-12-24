@@ -21,6 +21,7 @@ use uuid::Uuid;
 use super::{Addresses, Claim, Env};
 use crate::tables::dai::{
     Dai, DaiEndpointReportTimes, DaiRead, FIVE_MINUTES, Txn,
+    binding::ClaimId,
     cursor::slot_floor,
     device::{
         EvidenceRow, Identifier, address_key, decode_evidence_key, evidence_key,
@@ -114,7 +115,7 @@ impl Env<'_> {
         };
         Ok(device.map(|device| Claim {
             device,
-            mac,
+            id: ClaimId::Mac(mac),
             endpoint,
             shared_mac: choice == Some(MacChoice::Undecided),
         }))
@@ -129,7 +130,7 @@ impl Env<'_> {
     /// the identifier row of an earlier owner it returns: retention keeps one only
     /// while it has a binding that goes by the identifier, so that its removal
     /// conflicts with evidence binding it.
-    fn owner_of(&self, id: &Identifier, time: i64) -> Result<Option<Uuid>> {
+    pub(super) fn owner_of(&self, id: &Identifier, time: i64) -> Result<Option<Uuid>> {
         let Some(row) = self.dai.identifier_in(self.txn, self.customer, id)? else {
             return Ok(None);
         };
@@ -195,7 +196,8 @@ impl Env<'_> {
     /// last seen time and its row with that.
     ///
     /// An O27 is stored at every address of its session, so one framed for another
-    /// address than `ip` can be among them: it is chosen for by its own address.
+    /// address than `ip` can be among them: it is chosen for by its own address. An
+    /// O31 whose DUID was linked to an endpoint goes by that, and is left out.
     ///
     /// The rows are keyed by their last seen time. That of an O1, an O27 or an O31
     /// can be before the time in its body, but is in the same slot, so those last
@@ -229,7 +231,7 @@ impl Env<'_> {
         }
         let mut found = Vec::new();
         for (hash, last_seen, row) in recent {
-            if row.exclusion_end.is_some() {
+            if row.exclusion_end.is_some() || row.duid_endpoint.is_some() {
                 continue;
             }
             let Some(subject) = Subject::of(&row.body, row.first_seen) else {

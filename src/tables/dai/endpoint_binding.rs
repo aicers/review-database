@@ -69,7 +69,7 @@ const V6_SUBNET_LEN: u8 = 64;
 type Periods = BTreeMap<IpAddr, Vec<DaiEndpointAddress>>;
 
 /// The interface table of an endpoint, if it is of the endpoint itself.
-struct Interfaces {
+pub(super) struct Interfaces {
     taken_at: i64,
     confirmed_at: i64,
     rows: Vec<DaiHostInterfaceRow>,
@@ -108,6 +108,22 @@ impl Interfaces {
             IpAddr::V4(_) if time < self.taken_at => None,
             IpAddr::V4(_) => Some(false),
         }
+    }
+
+    /// Returns whether `ip`, reported at `time`, counts by the table for linking a
+    /// DUID (see `duid_link`), or `None` if the table is not fresh then or does not
+    /// tell that of `time`.
+    ///
+    /// Unlike for a binding, `time` can be long ago: the endpoint may have changed
+    /// networks since, so that a table taken later without anything of the address
+    /// tells nothing for an `IPv6` one either.
+    pub(super) fn counts_for_link(&self, ip: IpAddr, time: i64) -> Option<bool> {
+        if !self.is_fresh(time) {
+            return None;
+        }
+        let has_address = || self.rows.iter().any(|row| row.address == Some(ip));
+        self.counts(ip, time)
+            .filter(|counts| *counts || self.taken_at <= time || has_address())
     }
 
     /// Returns whether `ip` is a static address on the default route.
@@ -163,6 +179,60 @@ struct Current {
     row: Report,
 }
 
+/// The periods in which any endpoint of a customer reported some addresses.
+///
+/// The table is by endpoint, so they are read by a scan of the customer's rows, once
+/// and only when first needed: if an endpoint has no fresh interface table.
+pub(super) struct Reporters {
+    customer: u32,
+    /// The addresses.
+    wanted: BTreeSet<IpAddr>,
+    periods: std::cell::OnceCell<BTreeMap<IpAddr, Vec<(Uuid, DaiEndpointAddress)>>>,
+}
+
+impl Reporters {
+    /// Returns those of the addresses `wanted`, reading nothing yet.
+    pub(super) fn new(customer: u32, wanted: BTreeSet<IpAddr>) -> Self {
+        Self {
+            customer,
+            wanted,
+            periods: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Returns the endpoints that reported `ip`, one of the addresses, at `time`.
+    pub(super) fn at(
+        &self,
+        dai: &Dai<'_>,
+        txn: &Txn<'_>,
+        ip: IpAddr,
+        time: i64,
+    ) -> Result<impl Iterator<Item = Uuid>> {
+        let periods = if let Some(periods) = self.periods.get() {
+            periods
+        } else {
+            let mut periods: BTreeMap<IpAddr, Vec<(Uuid, DaiEndpointAddress)>> = BTreeMap::new();
+            let prefix = customer_key(self.customer);
+            for (key, value) in Dai::scan(&dai.endpoint_addresses, txn, &prefix)? {
+                let (endpoint, period) = decode_address_of(&key, &value)?;
+                if self.wanted.contains(&period.ip) {
+                    periods
+                        .entry(period.ip)
+                        .or_default()
+                        .push((endpoint, period));
+                }
+            }
+            self.periods.get_or_init(|| periods)
+        };
+        Ok(periods
+            .get(&ip)
+            .into_iter()
+            .flatten()
+            .filter(move |(_, period)| covers(period, time))
+            .map(|(endpoint, _)| *endpoint))
+    }
+}
+
 /// What one run of the step reads once.
 struct Step<'s> {
     dai: &'s Dai<'s>,
@@ -171,11 +241,8 @@ struct Step<'s> {
     rules: SiteRules,
     /// The MACs of the endpoints whose addresses are bound.
     macs: BTreeMap<Uuid, Vec<(String, HostMacRow)>>,
-    /// The addresses the endpoints reported.
-    wanted: BTreeSet<IpAddr>,
-    /// The periods in which any endpoint of the customer reported those, read
-    /// when first needed.
-    reporters: std::cell::OnceCell<BTreeMap<IpAddr, Vec<(Uuid, DaiEndpointAddress)>>>,
+    /// Who reported the addresses the endpoints reported.
+    reporters: Reporters,
     now: i64,
 }
 
@@ -224,11 +291,13 @@ impl Dai<'_> {
             customer,
             rules: self.site_rules_in(txn, customer)?,
             macs: self.macs_of_endpoints(txn, customer, &ids)?,
-            wanted: reported
-                .iter()
-                .flat_map(|(_, periods)| periods.keys().copied())
-                .collect(),
-            reporters: std::cell::OnceCell::new(),
+            reporters: Reporters::new(
+                customer,
+                reported
+                    .iter()
+                    .flat_map(|(_, periods)| periods.keys().copied())
+                    .collect(),
+            ),
             now,
         };
         let mut wrote = false;
@@ -242,6 +311,47 @@ impl Dai<'_> {
             }
         }
         Ok(wrote)
+    }
+
+    /// Returns the interface table of `endpoint`, whose row is `row`, unless there is
+    /// none or it may be of another machine with the same key.
+    pub(super) fn own_interfaces(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        endpoint: Uuid,
+        row: &EndpointRow,
+    ) -> Result<Option<Interfaces>> {
+        match self.own_table(txn, customer, (endpoint, DaiHostTable::Interface), row)? {
+            Some((taken_at, confirmed_at, DaiHostRows::Interface(rows))) => Ok(Some(Interfaces {
+                taken_at,
+                confirmed_at,
+                rows,
+            })),
+            Some(_) => bail!("the interface table of an endpoint has rows of another one"),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns when the table `table` of `endpoint`, whose row is `row`, was taken and
+    /// last confirmed, and its rows, unless there is none or it may be of another
+    /// machine with the same key.
+    fn own_table(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        (endpoint, table): (Uuid, DaiHostTable),
+        row: &EndpointRow,
+    ) -> Result<Option<(i64, i64, DaiHostRows)>> {
+        let id = DaiHostTableId { endpoint, table };
+        let Some(head) = self
+            .host_table_head_in(txn, customer, id)?
+            .filter(|head| row.is_table_its_own(head.confirmed_at))
+        else {
+            return Ok(None);
+        };
+        let rows = self.host_table_rows(txn, customer, id)?;
+        Ok(Some((head.taken_at, head.confirmed_at, rows)))
     }
 }
 
@@ -266,18 +376,10 @@ impl Step<'_> {
         {
             return Ok(None);
         }
-        let interfaces = match self.own_table(&row, endpoint, DaiHostTable::Interface)? {
-            Some((taken_at, confirmed_at, DaiHostRows::Interface(rows))) => Some(Interfaces {
-                taken_at,
-                confirmed_at,
-                rows,
-            }),
-            Some(_) => bail!("the interface table of an endpoint has rows of another one"),
-            None => None,
-        };
+        let interfaces = dai.own_interfaces(txn, customer, endpoint, &row)?;
         let is_server = match row.os_family {
             Some(DaiHostOsFamily::Windows) => {
-                match self.own_table(&row, endpoint, DaiHostTable::Os)? {
+                match dai.own_table(txn, customer, (endpoint, DaiHostTable::Os), &row)? {
                     Some((_, _, DaiHostRows::Os(rows))) => rows
                         .first()
                         .and_then(|row| row.domain_role.as_deref())
@@ -297,27 +399,6 @@ impl Step<'_> {
             interfaces,
             is_server,
         }))
-    }
-
-    /// Returns when `table` of `endpoint`, whose row is `row`, was taken and last
-    /// confirmed, and its rows, unless there is none or it may be of another
-    /// machine with the same key.
-    fn own_table(
-        &self,
-        row: &EndpointRow,
-        endpoint: Uuid,
-        table: DaiHostTable,
-    ) -> Result<Option<(i64, i64, DaiHostRows)>> {
-        let id = DaiHostTableId { endpoint, table };
-        let Some(head) = self
-            .dai
-            .host_table_head_in(self.txn, self.customer, id)?
-            .filter(|head| row.is_table_its_own(head.confirmed_at))
-        else {
-            return Ok(None);
-        };
-        let rows = self.dai.host_table_rows(self.txn, self.customer, id)?;
-        Ok(Some((head.taken_at, head.confirmed_at, rows)))
     }
 
     /// Returns the row of `endpoint` at `ip` that its next report may continue,
@@ -585,44 +666,17 @@ impl Step<'_> {
             return Ok(counts);
         }
         // Nothing tells whose address it is but that no one else reports it.
-        for (endpoint, period) in self.reporters()?.get(&ip).into_iter().flatten() {
-            if *endpoint != subject.endpoint
-                && covers(period, time)
+        for endpoint in self.reporters.at(self.dai, self.txn, ip, time)? {
+            if endpoint != subject.endpoint
                 && self
                     .dai
-                    .device_of_endpoint(self.txn, self.customer, *endpoint)?
+                    .device_of_endpoint(self.txn, self.customer, endpoint)?
                     != Some(subject.device)
             {
                 return Ok(false);
             }
         }
         Ok(true)
-    }
-
-    /// Returns the periods in which any endpoint of the customer reported each
-    /// address of the endpoints of this run.
-    ///
-    /// The table is by endpoint, so this scans the customer's rows, once and only
-    /// if an endpoint has no fresh interface table.
-    fn reporters(&self) -> Result<&BTreeMap<IpAddr, Vec<(Uuid, DaiEndpointAddress)>>> {
-        if let Some(reporters) = self.reporters.get() {
-            return Ok(reporters);
-        }
-        let mut reporters: BTreeMap<IpAddr, Vec<(Uuid, DaiEndpointAddress)>> = BTreeMap::new();
-        for (key, value) in Dai::scan(
-            &self.dai.endpoint_addresses,
-            self.txn,
-            &customer_key(self.customer),
-        )? {
-            let (endpoint, period) = decode_address_of(&key, &value)?;
-            if self.wanted.contains(&period.ip) {
-                reporters
-                    .entry(period.ip)
-                    .or_default()
-                    .push((endpoint, period));
-            }
-        }
-        Ok(self.reporters.get_or_init(|| reporters))
     }
 
     /// Returns whether a report of `ip` by `subject` at `time` is confirmed, given
