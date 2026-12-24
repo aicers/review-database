@@ -755,8 +755,8 @@
 //!   "Which account a logon names", if it exists. On Windows a name without a domain whose
 //!   SID is of neither a known domain nor that of the users of the host names no account;
 //! - the accounts in one of the three privileged groups that a domain has of its own, if that
-//!   group is a member of such a local group, as Domain Admins usually are. The SID of one
-//!   is that by which the account is a member of the group.
+//!   group is a member of such a local group, as Domain Admins usually are. Each is
+//!   returned with the SID by which it is a member of that group.
 //!
 //! ## Limits of the privileged accounts
 //!
@@ -1598,12 +1598,13 @@
 //!   starts to report the address while the first still does, within the 2 hours and
 //!   before another O31 record there, the DUID is linked if the earlier reports were
 //!   processed before that, and not if all are first processed after it.
-//! - **An interface table is taken between two reports of the address.** If it has
-//!   neither the address nor one that counts in its /64, it tells that the address is
-//!   not the endpoint's own at the later report, but nothing of the earlier one, to
-//!   which the rule without a fresh table applies. If the earlier report is processed
-//!   first and counts by that rule, the DUID is linked, and stays so. If both are first
-//!   processed together, only the later one is asked, and the DUID is not linked.
+//! - **An interface table is taken between two reports of the address.** This concerns
+//!   two reports that both qualify for the same Reply. If the table has neither the
+//!   address nor one that counts in its /64, it tells that the address is not the
+//!   endpoint's own at the later report, but nothing of the earlier one, to which the
+//!   rule without a fresh table applies. If the earlier report is processed first and
+//!   counts by that rule, the DUID is linked, and stays so. If both are first processed
+//!   together, only the later one is asked, and the DUID is not linked.
 //! - **The key is marked as duplicated after the reports.** The mark counts as it is
 //!   stored when the reports are processed. The DUID is linked if they were processed
 //!   before the mark was stored, and stays so, and is not if they are first processed
@@ -6171,11 +6172,12 @@ impl Store {
     /// that a MAC or a period first seen more than an hour ago could decide.
     ///
     /// With an empty one, step 10 looks at all stored reports again, by what is stored
-    /// now. The links there were already stay. Whether that gives the same links depends on
-    /// whether the address periods and the evidence are still stored, the interface table
-    /// still says the same of the address, and no device got the MAC in the DUID since the
-    /// reports were handled. An empty one can have step 10 link a DUID that it does not
-    /// with the one kept, for example:
+    /// now. The links there were already stay, but a DUID that a second endpoint is found
+    /// to support then overlaps. Whether that gives the same links depends on whether the
+    /// address periods and the evidence are still stored, the interface table still says
+    /// the same of the address, and no device got the MAC in the DUID since the reports
+    /// were handled. An empty one can have step 10 link a DUID that it does not with the
+    /// one kept, for example:
     ///
     /// - if the endpoints that reported an address at the same time came to be on one
     ///   device after their reports were handled, as by a merge; see "When the time of
@@ -6183,7 +6185,7 @@ impl Store {
     /// - if a report was handled and rejected by the interface table, as one that lists
     ///   the address on an interface that does not count, and a table taken after the
     ///   report replaced that one, which has neither the address nor one that counts in
-    ///   its /64. The new table decides nothing about the report, so that it links the
+    ///   its /64. The new table decides nothing about the report, which then links the
     ///   DUID if no endpoint of another device, or of none, reported the address at that
     ///   time.
     ///

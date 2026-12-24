@@ -35,11 +35,11 @@
 //! - Another device starts to report the address too, and no fresh interface table tells
 //!   whose it is. A processing before that links by the earlier reports, while a first
 //!   one after it asks only the latest and links nothing.
-//! - An interface table is taken between two reports of the address, and has neither the
-//!   address nor one that counts in its /64. It tells nothing of the earlier report, so
-//!   that a processing of that alone links if no other device reported the address then,
-//!   while a first one of both asks only the later, for which the table says no, and
-//!   links nothing.
+//! - An interface table is taken between two reports of the address that both qualify for
+//!   one Reply, and has neither the address nor one that counts in its /64. It tells
+//!   nothing of the earlier report, so that a processing of that alone links if no other
+//!   device reported the address then, while a first one of both asks only the later, for
+//!   which the table says no, and links nothing.
 //! - The key is marked as duplicated after the reports. A processing before the mark
 //!   was stored links, while a first one after it leaves the reports out.
 //! - The devices of endpoints that reported the address at the same time change later,
