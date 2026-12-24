@@ -32,7 +32,8 @@ type Txn<'d> = Transaction<'d, OptimisticTransactionDB>;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Channel {
     /// The number the table assigned. No other channel, of this or any other
-    /// customer, is ever given the same one, even after this one is removed.
+    /// customer, is ever given the same one, even after this one is removed,
+    /// unless a backup is restored: see [`ChannelTable::add`].
     pub id: u32,
     /// The name, unique within the customer.
     pub name: String,
@@ -258,7 +259,7 @@ impl<'d> ChannelTable<'d> {
     /// Removes the channel `id` of the customer `customer_id` and returns it.
     ///
     /// Its name and members can then be used in another channel. Its ID is not
-    /// assigned again.
+    /// assigned again, unless a backup is restored: see [`ChannelTable::add`].
     ///
     /// # Errors
     ///
@@ -280,7 +281,8 @@ impl<'d> ChannelTable<'d> {
     /// that customer's data.
     ///
     /// It succeeds when there are none, so an interrupted deletion can run
-    /// again. The IDs of the removed channels are not assigned again.
+    /// again. The IDs of the removed channels are not assigned again, unless a
+    /// backup is restored: see [`ChannelTable::add`].
     ///
     /// # Errors
     ///
