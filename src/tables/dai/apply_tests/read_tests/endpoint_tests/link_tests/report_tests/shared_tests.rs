@@ -1128,6 +1128,60 @@ fn evidence_from_before_the_hour_is_not_chosen_again_if_seen_in_it() {
 }
 
 #[test]
+fn a_record_last_seen_before_the_hour_is_chosen_again_if_its_time_is_in_it() {
+    // A record of minute 3 that the sensor last saw at minute 1.
+    for kind in [Kind::DhcpLease, Kind::Dhcpv6Lease, Kind::RadiusSession] {
+        for (now, again) in [(62, true), (63, true), (64, false)] {
+            let (mut w, [a, b]) = dock();
+            w.told(1, X, -60, -2);
+            w.process(&[1, 2], m(-1));
+            w.observed(A, &evidence_of(kind, DOCK, 3), m(1), m(1));
+            assert_eq!((w.result_at(3), w.device_at(X, 3)), (chosen(1), Some(a)));
+            w.told(2, X, 5, 58);
+            w.process(&[2], m(now));
+            let expected = if again {
+                (chosen(2), Some(b))
+            } else {
+                (chosen(1), Some(a))
+            };
+            let context = format!("{kind:?} {now}");
+            assert_eq!((w.result_at(3), w.device_at(X, 3)), expected, "{context}");
+            let written = w.written();
+            w.process(&[2], m(now));
+            assert_eq!(w.written(), written, "{context}");
+        }
+    }
+}
+
+#[test]
+fn choosing_again_reads_before_the_hour_only_what_can_have_its_time_in_it() {
+    let (w, [_, b]) = dock();
+    w.told(2, X, 5, 58);
+    let dai = w.dai();
+    let site = w.site();
+    // Whether choosing again for the hour from minute 2 on reads a row of `kind`
+    // last seen at `last_seen`: one nothing can read fails whatever reads it.
+    let reads = |kind, last_seen| {
+        let key = evidence_key(CUSTOMER, &site, ip(X), last_seen, kind, &[0; 16]);
+        w.db().put_cf(dai.evidence.cf, &key, []).unwrap();
+        let chosen = dai.write(|txn| {
+            let endpoints = [(id(2), Some(b))].into();
+            let times = DaiEndpointReportTimes::default();
+            dai.choose_again(txn, CUSTOMER, &endpoints, &[].into(), &times, m(62))
+        });
+        dai.write(|txn| Dai::delete_row(txn, &dai.evidence, &key))
+            .unwrap();
+        chosen.is_err()
+    };
+    for kind in [Kind::DhcpLease, Kind::Dhcpv6Lease, Kind::RadiusSession] {
+        assert!(reads(kind, m(0)), "{kind:?}");
+        assert!(!reads(kind, m(0) - 1), "{kind:?}");
+    }
+    assert!(reads(Kind::ArpPair, m(2)));
+    assert!(!reads(Kind::ArpPair, m(2) - 1));
+}
+
+#[test]
 fn only_what_is_new_has_it_chosen_again() {
     // Whatever would be chosen, nothing is new: the period was known.
     let (mut w, [a, b]) = dock();

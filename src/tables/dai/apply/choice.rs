@@ -21,6 +21,7 @@ use uuid::Uuid;
 use super::{Addresses, Claim, Env};
 use crate::tables::dai::{
     Dai, DaiEndpointReportTimes, DaiRead, FIVE_MINUTES, Txn,
+    cursor::slot_floor,
     device::{
         EvidenceRow, Identifier, address_key, decode_evidence_key, evidence_key,
         evidence_key_prefix,
@@ -54,6 +55,17 @@ impl std::fmt::Debug for ChoiceSeen {
             .field("periods", &self.periods)
             .finish()
     }
+}
+
+/// Returns whether evidence of `kind` that can have a result has its time in its
+/// body, which can be after its last seen time.
+fn has_time_in_body(kind: DaiObservationKind) -> bool {
+    matches!(
+        kind,
+        DaiObservationKind::DhcpLease
+            | DaiObservationKind::RadiusSession
+            | DaiObservationKind::Dhcpv6Lease
+    )
 }
 
 /// The addresses to choose again at, each with the MACs whose evidence is looked at.
@@ -184,6 +196,11 @@ impl Env<'_> {
     ///
     /// An O27 is chosen for at its own address only, and not at the others of its
     /// session.
+    ///
+    /// The rows are keyed by their last seen time. That of an O1, an O27 or an O31
+    /// can be before the time in its body, but is in the same slot, so those last
+    /// seen from the start of the slot on that holds the start of the hour are read.
+    /// No other row last seen before the hour is.
     fn results_to_change(
         &self,
         site: &str,
@@ -197,15 +214,16 @@ impl Env<'_> {
         for entry in self.txn.iter_rows(
             &self.dai.evidence,
             within(&address_key(self.customer, site, ip)),
-            // Evidence is last seen at its time or later, but for a record whose
-            // sensor saw it before its own time, within one slot.
             IteratorMode::From(
-                &evidence_key_prefix(self.customer, site, ip, since),
+                &evidence_key_prefix(self.customer, site, ip, slot_floor(since)?),
                 Direction::Forward,
             ),
         ) {
             let (key, value) = entry.context("cannot read DAI evidence")?;
             let decoded = decode_evidence_key(&key)?;
+            if decoded.last_seen < since && !has_time_in_body(decoded.kind) {
+                continue;
+            }
             let row: EvidenceRow = crate::tables::deserialize(&value)?;
             recent.push((decoded.hash, decoded.last_seen, row));
         }
