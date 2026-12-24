@@ -176,6 +176,7 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
         inactivity: HOUR,
         device: Some(id(2)),
         mac: None,
+        endpoint: None,
         nas_id: String::new(),
         nas_port: 1,
         nas_port_id: String::new(),
@@ -216,6 +217,8 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
                 exclusion_close: false,
                 lease_end: None,
                 dhcpv6_client: None,
+                endpoint: None,
+                shared_mac: false,
             })
             .unwrap(),
         ),
@@ -236,6 +239,7 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
                 logon: None,
                 arp: None,
                 exclusion_end: None,
+                choice: None,
             })
             .unwrap(),
         ),

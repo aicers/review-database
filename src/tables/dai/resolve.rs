@@ -197,7 +197,8 @@ pub struct DaiExplanation {
 pub enum DaiCertainty {
     /// Continuous, unexpired lease or open RADIUS evidence, or continuous
     /// confirmed reports of an endpoint of the device while nothing shows another
-    /// device, without conflicts, dismissed ones aside.
+    /// device, without conflicts, dismissed ones aside, and without a binding
+    /// started by evidence of which it could not be told which device it is of.
     High,
     /// All other device answers, including device evidence gaps.
     Low,
@@ -751,6 +752,9 @@ impl Dai<'_> {
 
 /// Computes device certainty centrally. `static_ip` tells whether the reports of
 /// the device's endpoints make the answer certain, whatever started its bindings.
+///
+/// Neither makes an answer certain that rests on a binding started by evidence
+/// with a MAC endpoints of several devices had, if whose it was is not decided.
 fn certainty(
     kind: DaiSubjectKind,
     device_subject: bool,
@@ -763,7 +767,8 @@ fn certainty(
     if !device_subject || kind == DaiSubjectKind::Ambiguous {
         return None;
     }
-    if kind != DaiSubjectKind::Device || disputed || !covers(bindings, from, to) {
+    let undecided = bindings.iter().any(|(_, row)| row.shared_mac);
+    if kind != DaiSubjectKind::Device || disputed || undecided || !covers(bindings, from, to) {
         return Some(DaiCertainty::Low);
     }
     if static_ip {
@@ -878,6 +883,8 @@ mod certainty_tests {
             exclusion_close: false,
             lease_end: Some(50),
             dhcpv6_client: None,
+            endpoint: None,
+            shared_mac: false,
         }
     }
 

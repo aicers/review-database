@@ -1122,6 +1122,8 @@ fn binding_of(device: Uuid, evidence: Identifier, end: Option<i64>) -> BindingRo
         exclusion_close: false,
         lease_end: None,
         dhcpv6_client: None,
+        endpoint: None,
+        shared_mac: false,
     }
 }
 

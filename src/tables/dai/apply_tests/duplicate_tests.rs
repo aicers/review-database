@@ -224,6 +224,8 @@ impl Fixture {
                 exclusion_close: false,
                 lease_end: None,
                 dhcpv6_client: None,
+                endpoint: None,
+                shared_mac: false,
             },
         );
         self.put(

@@ -42,6 +42,7 @@ use super::{
     classify::Classifier,
     context::DaiCriticality,
     kind_number,
+    mac_choice::MacChoice,
     observation::IdHash,
     sensor_key,
 };
@@ -556,7 +557,18 @@ pub(crate) struct BindingRow {
     /// The kind number of the observation that started it.
     pub(crate) evidence_kind: u8,
     /// The identifier that observation bound.
+    ///
+    /// It is the MAC also if an endpoint was chosen, see `endpoint`: a RELEASE,
+    /// a DECLINE, an INFORM ACK and an ARP exclusion find the binding by it.
     pub(crate) evidence_identifier: Identifier,
+    /// The endpoint chosen as the one that was using the MAC of that observation,
+    /// if endpoints of several devices had it: the binding is of its device, not
+    /// of the holder of the MAC; see [`carrier`](Self::carrier).
+    pub(crate) endpoint: Option<Uuid>,
+    /// Whether that observation carried a MAC endpoints of several devices had,
+    /// none of which could be chosen: any answer that rests on the binding is of
+    /// low certainty.
+    pub(crate) shared_mac: bool,
     /// The `server_id` of the latest ACK applied to it.
     pub(crate) server_id: Option<IpAddr>,
     /// The latest time strong evidence extended it.
@@ -578,6 +590,14 @@ pub(crate) struct BindingRow {
 }
 
 impl BindingRow {
+    /// Returns the identifier the binding goes with when its device is split or
+    /// an endpoint is detached from it: the endpoint chosen when it started, else
+    /// the identifier that started it.
+    pub(crate) fn carrier(&self) -> Identifier {
+        self.endpoint
+            .map_or_else(|| self.evidence_identifier.clone(), Identifier::endpoint)
+    }
+
     /// Returns when the binding stops being in effect: its end, unless it is
     /// an estimate retention wrote, or `last_strong + inactivity`, whichever
     /// is earlier.
@@ -626,35 +646,33 @@ impl OrderKey {
         }
     }
 
+    /// Returns the time of an observation of `body` first seen at `first_seen`.
+    pub(crate) fn time_of(body: &DaiObservationBody, first_seen: i64) -> i64 {
+        match body {
+            DaiObservationBody::DhcpLease { time, .. }
+            | DaiObservationBody::Dhcpv6Lease { time, .. }
+            | DaiObservationBody::RadiusSession { time, .. } => *time,
+            _ => first_seen,
+        }
+    }
+
     /// Returns the order key of an observation of `body` first seen at
     /// `first_seen`, whose identifier hash is `hash`.
     pub(crate) fn of(body: &DaiObservationBody, first_seen: i64, hash: &IdHash) -> Self {
         use review_protocol::types::DaiDhcpMsg;
-        let (time, rank) = match body {
-            DaiObservationBody::DhcpLease { time, msg, .. } => (
-                *time,
-                match msg {
-                    DaiDhcpMsg::Decline => RANK_DECLINE,
-                    DaiDhcpMsg::Release => RANK_RELEASE,
-                    DaiDhcpMsg::Ack => RANK_ACK,
-                    DaiDhcpMsg::InformAck => RANK_INFORM_ACK,
-                },
-            ),
-            DaiObservationBody::Dhcpv6Lease { time, .. } => (
-                *time,
-                RANK_OTHER_KINDS.saturating_add(kind_number(DaiObservationKind::Dhcpv6Lease)),
-            ),
-            DaiObservationBody::RadiusSession { time, .. } => (
-                *time,
-                RANK_OTHER_KINDS.saturating_add(kind_number(DaiObservationKind::RadiusSession)),
-            ),
-            other => (
-                first_seen,
-                RANK_OTHER_KINDS.saturating_add(kind_number(super::observation::body_kind(other))),
-            ),
+        let rank = match body {
+            DaiObservationBody::DhcpLease { msg, .. } => match msg {
+                DaiDhcpMsg::Decline => RANK_DECLINE,
+                DaiDhcpMsg::Release => RANK_RELEASE,
+                DaiDhcpMsg::Ack => RANK_ACK,
+                DaiDhcpMsg::InformAck => RANK_INFORM_ACK,
+            },
+            other => {
+                RANK_OTHER_KINDS.saturating_add(kind_number(super::observation::body_kind(other)))
+            }
         };
         Self {
-            time,
+            time: Self::time_of(body, first_seen),
             rank,
             hash: *hash,
         }
@@ -686,6 +704,11 @@ pub(crate) struct EvidenceRow {
     /// that crossed the threshold as its `body` and that time as its
     /// `first_seen`.
     pub(crate) exclusion_end: Option<ArpExclusionEnd>,
+    /// For evidence that carries a MAC, whose it is, as decided when it was first
+    /// applied or chosen again: every later application and every replay goes by
+    /// it. `None` for any other observation, and for an O27 without an address,
+    /// which goes by another record of its session.
+    pub(crate) choice: Option<MacChoice>,
 }
 
 /// What the first application of an O20 decided.
@@ -733,6 +756,16 @@ impl EvidenceRow {
         } else {
             OrderKey::of(&self.body, self.first_seen, hash)
         }
+    }
+
+    /// Returns the time of its observation, or of its close.
+    pub(crate) fn time(&self) -> i64 {
+        OrderKey::time_of(&self.body, self.first_seen)
+    }
+
+    /// Returns whether it carries a MAC that was shared at its time.
+    pub(crate) fn has_shared_mac(&self) -> bool {
+        self.choice.is_some_and(MacChoice::is_shared)
     }
 
     /// Returns whether the row is binding evidence: an O1 ACK, RELEASE or
@@ -2340,6 +2373,7 @@ mod tests {
             logon: None,
             arp: None,
             exclusion_end: None,
+            choice: None,
         };
         let end = EvidenceRow {
             exclusion_end: Some(ArpExclusionEnd {

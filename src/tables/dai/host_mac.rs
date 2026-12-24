@@ -12,10 +12,12 @@
 //! MAC are found without reading any other, those of an endpoint only by its
 //! table or by a scan of the customer's.
 //!
-//! The reads here scan without tracking. A transaction that decides from the
-//! rows of a MAC and one that adds a row of another endpoint do not conflict:
-//! the second reads nothing the first writes, so it might as well have come
-//! after it.
+//! The reads here scan without tracking. A transaction that adds a row of an
+//! endpoint, or has one hold for a time it did not, writes the identifier row of
+//! the MAC, unchanged. The application of evidence reads that for update before it
+//! scans the rows of the MAC, and so conflicts (see `mac_choice`). Others that
+//! decide from the rows of a MAC do not: the transaction that adds one reads
+//! nothing they write, so it might as well have come after them.
 //!
 //! No error message or log line here holds a MAC.
 
@@ -180,8 +182,22 @@ impl Dai<'_> {
             if stored != Some(row) {
                 Self::put_row(txn, &self.host_macs, &key, &row)?;
             }
+            // Whether the endpoint has the MAC at a time it did not have it at.
+            if stored.is_none_or(|stored| row.last.saturating_sub(stored.last) > REPORTED_AGE) {
+                self.touch_identifier(txn, customer, &Identifier::mac(mac))?;
+            }
         }
         Ok(())
+    }
+
+    /// Writes, within `txn`, the row of `id` as it is, so that whoever read it for
+    /// update conflicts: deleting it again where there is none, since a delete is
+    /// a write too and leaves no row behind.
+    fn touch_identifier(&self, txn: &Txn<'_>, customer: u32, id: &Identifier) -> Result<()> {
+        match self.identifier_in(txn, customer, id)? {
+            Some(row) => self.put_identifier(txn, customer, id, &row),
+            None => Self::delete_row(txn, &self.identifiers, &identifier_key(customer, id)),
+        }
     }
 
     /// Returns the endpoints that ever reported `mac`, by the stored rows, each

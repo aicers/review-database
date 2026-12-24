@@ -197,7 +197,9 @@ pub struct DaiHostCollectionStatus {
     pub endpoints_without_interfaces: usize,
     /// The reports of endpoints of their own addresses that were not used
     /// because a sensor's binding gave the address to another device, per date,
-    /// in date order. One is counted per address about every 15 minutes.
+    /// in date order. One is counted per address about every 15 minutes. The report
+    /// at the end of a period that had already ended before the time reports are
+    /// applied at is not counted: it only extends what is open.
     pub reports_not_used: Vec<DaiDailyCount>,
     /// The endpoints that are or once were a confirmed domain controller, that an
     /// operator denied to be one, or whose ticket records were used while

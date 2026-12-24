@@ -46,13 +46,14 @@ use super::{
     Dai, DaiRead, FIVE_MINUTES, KeyReader, KeyWriter, ROWS_PER_TRANSACTION, Snapshot, Txn,
     address_site::evidence_mac,
     device::{
-        EvidenceRow, Identifier, IdentifierRow, OrderKey, address_key, evidence_key_prefix,
-        identifier_key,
+        EvidenceRow, Identifier, IdentifierRow, OrderKey, address_key, decode_evidence_key,
+        evidence_key_prefix, identifier_key,
     },
     device_retention::Locks,
     hash::{dc_machine_hash, endpoint_hash},
     host::within,
     host_mac::REPORTED_AGE,
+    mac_choice::MacChoice,
     observation::IdHash,
     retention::HistoryStarts,
 };
@@ -635,7 +636,9 @@ impl Dai<'_> {
     /// Returns whether the reports of `device`, a current device, make an answer
     /// that names it for `address` over `[from, to]` certain at `now`: its
     /// confirmed ones reach from 1 hour before to 1 hour after without a gap of
-    /// more than 1 hour, and nothing shows another device there meanwhile.
+    /// more than 1 hour, and nothing shows another device there meanwhile: no
+    /// confirmed report, and no evidence of a sensor that is of another one or that
+    /// carries a shared MAC without telling whose it is.
     ///
     /// Unconfirmed reports of other devices show nothing: a PC at home can have
     /// the address of a server.
@@ -682,7 +685,7 @@ impl Dai<'_> {
             (&low, &high),
             false,
             1,
-            |_, value| {
+            |key, value| {
                 let row: EvidenceRow = super::super::deserialize(value)?;
                 if row.exclusion_end.is_some() || row.first_seen > end {
                     return Ok(false);
@@ -690,8 +693,14 @@ impl Dai<'_> {
                 let Some(mac) = evidence_mac(&row.body) else {
                     return Ok(false);
                 };
-                let held = holder(&Identifier::mac(&mac))?;
-                Ok(held.and_then(|held| held.owner_at(row.first_seen)) != Some(device))
+                let hash = decode_evidence_key(key)?.hash;
+                let choice = self.choice_in(snapshot, (customer, site), &row, &hash)?;
+                if choice == Some(MacChoice::Undecided) {
+                    return Ok(true);
+                }
+                let times = (row.time(), row.first_seen);
+                let of = self.evidence_device_in(snapshot, customer, (choice, &mac), times)?;
+                Ok(of != Some(device))
             },
         )?;
         Ok(shown.is_empty())

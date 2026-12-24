@@ -249,6 +249,7 @@ fn detail_history_and_logon_windows_and_pages() {
             inactivity: 100,
             device: Some(device),
             mac: None,
+            endpoint: None,
             nas_id: "nas".into(),
             nas_port: 42,
             nas_port_id: "port".into(),

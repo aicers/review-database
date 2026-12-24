@@ -731,6 +731,8 @@ mod tests {
             exclusion_close: false,
             lease_end: None,
             dhcpv6_client: None,
+            endpoint: None,
+            shared_mac: false,
         }
     }
 

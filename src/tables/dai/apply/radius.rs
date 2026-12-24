@@ -9,31 +9,20 @@ use anyhow::Result;
 use review_protocol::types::{DaiAcctStatus, DaiObservationBody, DaiObservationKind};
 use uuid::Uuid;
 
-use super::{Addresses, Bindings, DeviceEdits, Env, Pending};
+use super::{Addresses, Bindings, Claim, DeviceEdits, Env, Pending};
 use crate::tables::dai::{
     Dai, KeyWriter,
     account::body_canonical_name,
     change_feed::FeedChange,
     device::{BindingRow, EvidenceRow, Identifier, OrderKey, address_key, evidence_key},
     kind_number,
+    mac_choice::MacChoice,
     observed::mac_text,
     radius::{
         RADIUS_TRANSITIONS, RadiusAccountRow, RadiusRecord, RadiusSession, device_account_key,
+        is_vpn, session_prefix,
     },
 };
-
-fn vpn(body: &DaiObservationBody) -> bool {
-    matches!(
-        body,
-        DaiObservationBody::RadiusSession {
-            nas_port_type: 5,
-            ..
-        } | DaiObservationBody::RadiusSession {
-            calling_mac: None,
-            ..
-        }
-    )
-}
 
 fn normalized(text: &str) -> String {
     text.trim()
@@ -73,6 +62,17 @@ fn fields(record: &RadiusRecord) -> (Option<[u8; 6]>, Option<IpAddr>, Option<Uui
     }
 }
 
+/// Returns the MAC of the device that the O27 `body` is evidence of, or `None` if
+/// it is of a VPN.
+fn device_mac(body: &DaiObservationBody) -> Option<String> {
+    match body {
+        DaiObservationBody::RadiusSession { calling_mac, .. } if !is_vpn(body) => {
+            calling_mac.map(mac_text)
+        }
+        _ => None,
+    }
+}
+
 fn status(record: &RadiusRecord) -> DaiAcctStatus {
     match &record.evidence.body {
         DaiObservationBody::RadiusSession { status, .. } => *status,
@@ -88,6 +88,8 @@ fn order(record: &RadiusRecord) -> OrderKey {
 pub(super) struct ReplayRecord {
     session: Vec<u8>,
     record: RadiusRecord,
+    /// The result the record goes by, its own or that of another one.
+    choice: Option<MacChoice>,
     start: i64,
     previous: Option<i64>,
     capped: bool,
@@ -168,13 +170,9 @@ impl Env<'_> {
         else {
             return Ok(None);
         };
-        let prefix = KeyWriter::default()
-            .u32(self.customer)
-            .str(site)
-            .ip(*nas_ip)
-            .str(nas_id)
-            .str(session_id)
-            .finish();
+        let Some(prefix) = session_prefix(self.customer, site, body) else {
+            return Ok(None);
+        };
         // Reading generation zero for update serializes changes to this session's partition.
         let lock = KeyWriter::default()
             .u32(self.customer)
@@ -218,7 +216,7 @@ impl Env<'_> {
         let mut applied_account = None;
         if let Some(record) = records
             .iter_mut()
-            .find(|r| r.hash == *pending.hash && r.evidence.slot_start == pending.slot_start)
+            .find(|r| r.is_of(pending.hash, pending.slot_start))
         {
             for ip in &ips {
                 let key = evidence_key(
@@ -246,38 +244,29 @@ impl Env<'_> {
                     logon: None,
                     arp: None,
                     exclusion_end: None,
+                    choice: self.choose(body, pending.row.first_seen)?,
                 },
                 hash: *pending.hash,
                 last_seen: pending.row.last_seen,
                 account,
             });
         }
-        if !vpn(body)
+        // The identifier steps, which concern the holder of the MAC. The device each
+        // record is of is touched where the products are derived below.
+        if !is_vpn(body)
+            && framed_ip.is_some()
             && let Some(mac) = calling_mac
         {
             let text = mac_text(*mac);
-            let owner = if framed_ip.is_some() && mac[0] & 2 == 0 {
-                Some(self.ack_identifier(edits, &text, *time)?)
-            } else {
-                let owner = self.mac_owner(&text, *time)?;
-                if owner.is_some()
-                    && framed_ip.is_some()
-                    && let Some(mut row) =
-                        self.dai
-                            .identifier_in(self.txn, self.customer, &Identifier::mac(&text))?
-                {
+            if mac[0] & 2 == 0 {
+                self.ack_identifier(edits, &text, *time)?;
+            } else if self.mac_owner(&text, *time)?.is_some() {
+                let id = Identifier::mac(&text);
+                if let Some(mut row) = self.dai.identifier_in(self.txn, self.customer, &id)? {
                     row.last_confirmed = row.last_confirmed.max(*time);
-                    self.dai.put_identifier(
-                        self.txn,
-                        self.customer,
-                        &Identifier::mac(&text),
-                        &row,
-                    )?;
+                    self.dai
+                        .put_identifier(self.txn, self.customer, &id, &row)?;
                 }
-                owner
-            };
-            if let Some(device) = owner {
-                self.touch(edits, device, *time, *time)?;
             }
         }
         records.sort_unstable_by_key(order);
@@ -362,7 +351,7 @@ impl Env<'_> {
                     Dai::put_row(self.txn, &self.dai.evidence, &key, &record.evidence)?;
                     self.confirm_reports(address, site, *ip, &record.evidence, record.last_seen)?;
                     address.lock.raise(order(record));
-                    address.written = true;
+                    address.wrote(&record.evidence);
                 }
             }
         }
@@ -373,13 +362,18 @@ impl Env<'_> {
         sessions.extend(peers);
         self.derive_radius_devices(edits, &sessions)?;
         match applied_account {
-            Some(account) => self.radius_first_use(body, account, *time),
+            Some(account) => {
+                let choice = generations
+                    .iter()
+                    .find_map(|row| row.choice_of(pending.hash, pending.slot_start));
+                self.radius_first_use(body, choice, account, *time)
+            }
             None => Ok(None),
         }
     }
 
-    /// Records that `account` used the device of the O27 `body` at its time
-    /// `time`, if one of the account's sessions on the device, as derived by
+    /// Records that `account` used the device of the O27 `body`, which goes by
+    /// `choice`, at its time `time`, if one of the account's sessions on the device, as derived by
     /// now, starts at, continues through or ends at it.
     ///
     /// The application of the record calls this once, after everything it
@@ -388,22 +382,15 @@ impl Env<'_> {
     fn radius_first_use(
         &self,
         body: &DaiObservationBody,
+        choice: Option<MacChoice>,
         account: Uuid,
         time: i64,
     ) -> Result<Option<FeedChange>> {
-        let DaiObservationBody::RadiusSession {
-            calling_mac: Some(mac),
-            ..
-        } = body
-        else {
+        let mac = device_mac(body);
+        let Some(claim) = self.radius_claim(choice, mac.as_deref(), time)? else {
             return Ok(None);
         };
-        if vpn(body) {
-            return Ok(None);
-        }
-        let Some(device) = self.mac_owner(&mac_text(*mac), time)? else {
-            return Ok(None);
-        };
+        let device = claim.device;
         if !self
             .dai
             .has_device_account_at(self.txn, self.customer, (device, account), time)?
@@ -411,6 +398,20 @@ impl Env<'_> {
             return Ok(None);
         }
         self.account_use(account, device, (time, time), time)
+    }
+
+    /// Returns whom an O27 at `time` with the MAC `mac` that goes by `choice` binds
+    /// its address to, or `None` without a MAC or a device.
+    fn radius_claim<'m>(
+        &self,
+        choice: Option<MacChoice>,
+        mac: Option<&'m str>,
+        time: i64,
+    ) -> Result<Option<Claim<'m>>> {
+        match mac {
+            Some(mac) => self.claim(choice, mac, time),
+            None => Ok(None),
+        }
     }
 
     fn radius_records(&self, sessions: &Sessions) -> Vec<ReplayRecord> {
@@ -423,7 +424,7 @@ impl Env<'_> {
             let stop_only = row.all_records().all(|r| status(r) == DaiAcctStatus::Stop);
             let mut previous = None;
             let mut previous_account = first.account;
-            for (i, record) in row.all_records().enumerate() {
+            for (i, (record, choice)) in row.all_records().zip(row.choices()).enumerate() {
                 let time = order(record).time;
                 if previous
                     .is_some_and(|last: i64| last.saturating_add(self.inactivity(None)) < time)
@@ -434,6 +435,7 @@ impl Env<'_> {
                 result.push(ReplayRecord {
                     session: key.clone(),
                     record: record.clone(),
+                    choice,
                     start,
                     previous,
                     capped: row.capped && i == row.records.len(),
@@ -564,7 +566,11 @@ impl Env<'_> {
         self.derive_radius_devices(edits, &replay.sessions.keys().cloned().collect())
     }
 
-    fn radius_row(&self, replay: &ReplayRecord, device: Option<Uuid>) -> Option<RadiusAccountRow> {
+    fn radius_row(
+        &self,
+        replay: &ReplayRecord,
+        claim: Option<Claim<'_>>,
+    ) -> Option<RadiusAccountRow> {
         let DaiObservationBody::RadiusSession {
             calling_mac,
             nas_id,
@@ -583,35 +589,35 @@ impl Env<'_> {
             session: replay.session.clone(),
             last: *time,
             inactivity: self.inactivity(None),
-            device,
+            device: claim.map(|claim| claim.device),
             mac: calling_mac.map(mac_text),
+            endpoint: claim.and_then(|claim| claim.endpoint),
             nas_id: nas_id.clone(),
             nas_port: *nas_port,
             nas_port_id: nas_port_id.clone(),
         })
     }
 
-    /// Replays an O27 on this address, with device ownership evaluated now at record time.
+    /// Replays an O27 on this address, the evidence row `evidence` with the order
+    /// key `order`, with device ownership evaluated now at record time, and returns
+    /// its device.
     #[allow(clippy::too_many_lines)] // Each independent product follows the same ordered record.
     pub(super) fn replay_radius(
         &self,
         state: &mut RadiusReplay,
         bindings: &mut Bindings,
         ip: IpAddr,
-        order: OrderKey,
-    ) -> Result<()> {
+        (order, evidence): (OrderKey, &EvidenceRow),
+    ) -> Result<Option<Uuid>> {
+        let mac = device_mac(&evidence.body);
         let Some(replay) = state.records.get(&order).cloned() else {
-            return Ok(());
+            // Its session has expired.
+            let claim = self.radius_claim(evidence.choice, mac.as_deref(), order.time)?;
+            return Ok(claim.map(|claim| claim.device));
         };
-        let body = &replay.record.evidence.body;
-        let (mac, framed_ip, account) = fields(&replay.record);
-        let device = if vpn(body) {
-            None
-        } else if let Some(mac) = mac {
-            self.mac_owner(&mac_text(mac), order.time)?
-        } else {
-            None
-        };
+        let (_, framed_ip, account) = fields(&replay.record);
+        let claim = self.radius_claim(replay.choice, mac.as_deref(), order.time)?;
+        let device = claim.map(|claim| claim.device);
         let closing = status(&replay.record) == DaiAcctStatus::Stop
             || replay.capped
             || replay.stop_only
@@ -635,7 +641,7 @@ impl Env<'_> {
                     || gap
                     || bindings
                         .get(start)
-                        .is_some_and(|r| Some(r.device) != device))
+                        .is_some_and(|r| !claim.is_some_and(|claim| claim.matches(r))))
             {
                 if gap {
                     bindings.close_estimated(
@@ -679,12 +685,12 @@ impl Env<'_> {
             }
         }
         if closing {
-            return Ok(());
+            return Ok(device);
         }
-        if let Some(device) = device.filter(|_| !bindings.suppressed(order.time)) {
+        if let Some(claim) = claim.filter(|_| !bindings.suppressed(order.time)) {
             let current = bindings.open_at(order.time);
             let strong_same = current.and_then(|s| bindings.get(s)).is_some_and(|r| {
-                r.device == device
+                r.device == claim.device
                     && [
                         DaiObservationKind::DhcpLease,
                         DaiObservationKind::Dhcpv6Lease,
@@ -702,7 +708,7 @@ impl Env<'_> {
                     .and_then(|(start, held_device)| {
                         bindings.get(*start).and_then(|row| {
                             (Some(row.device) == *held_device
-                                && row.device == device
+                                && claim.matches(row)
                                 && row.evidence_kind
                                     == kind_number(DaiObservationKind::RadiusSession)
                                 && row.end.is_none_or(|end| {
@@ -727,31 +733,21 @@ impl Env<'_> {
                         .push((replay.session.clone(), order.time));
                     bindings.0.insert(
                         order.time,
-                        BindingRow {
-                            end: None,
-                            device,
-                            evidence_kind: kind_number(DaiObservationKind::RadiusSession),
-                            evidence_identifier: Identifier::mac(&mac_text(
-                                mac.expect("a non-VPN device has a MAC"),
-                            )),
-                            server_id: None,
-                            last_strong: order.time,
-                            inactivity: self.inactivity(None),
-                            end_estimated: false,
-                            exclusion_close: false,
-                            lease_end: None,
-                            dhcpv6_client: None,
-                        },
+                        claim.binding(
+                            DaiObservationKind::RadiusSession,
+                            order.time,
+                            self.inactivity(None),
+                        ),
                     );
                     state
                         .held
-                        .insert(replay.session.clone(), (order.time, Some(device)));
+                        .insert(replay.session.clone(), (order.time, device));
                 }
             }
         }
         bindings.enforce_shared();
         if !state.active.contains_key(&replay.session)
-            && let Some(row) = self.radius_row(&replay, device)
+            && let Some(row) = self.radius_row(&replay, claim)
         {
             // The address/start key can hold only one session. Detach the
             // overwritten owner so its later records cannot mutate the winner.
@@ -760,7 +756,7 @@ impl Env<'_> {
             }
             state.active.insert(replay.session, order.time);
         }
-        Ok(())
+        Ok(device)
     }
 
     /// Closes an account interval when another device's binding displaced it.
@@ -903,14 +899,10 @@ impl Env<'_> {
         let mut stopped = BTreeSet::new();
         for replay in records {
             let time = order(&replay.record).time;
-            let (mac, _, account) = fields(&replay.record);
-            let device = if vpn(&replay.record.evidence.body) {
-                None
-            } else if let Some(mac) = mac {
-                self.mac_owner(&mac_text(mac), time)?
-            } else {
-                None
-            };
+            let account = replay.record.account;
+            let mac = device_mac(&replay.record.evidence.body);
+            let claim = self.radius_claim(replay.choice, mac.as_deref(), time)?;
+            let device = claim.map(|claim| claim.device);
             if let Some(device) = device {
                 self.touch(edits, device, time, time)?;
             }
@@ -946,8 +938,8 @@ impl Env<'_> {
                 if !replay.stop_only
                     && !replay.capped
                     && closes
-                    && let Some(device) = device
-                    && let Some(mut row) = self.radius_row(&replay, Some(device))
+                    && claim.is_some()
+                    && let Some(mut row) = self.radius_row(&replay, claim)
                 {
                     row.end = Some(time);
                     produced.insert(replay.session.clone());
@@ -955,8 +947,8 @@ impl Env<'_> {
                 }
             }
             if !closes
-                && let Some(device) = device
-                && let Some(row) = self.radius_row(&replay, Some(device))
+                && claim.is_some()
+                && let Some(row) = self.radius_row(&replay, claim)
             {
                 produced.insert(replay.session.clone());
                 active.insert(replay.session.clone(), (interval_start, row));

@@ -1,24 +1,36 @@
-//! `DHCPv6` links to existing MAC owners; DUIDs never identify devices.
+//! `DHCPv6` links to existing MAC owners, or to the endpoint using a shared MAC;
+//! DUIDs never identify devices.
 
 use anyhow::Result;
 use review_protocol::types::DaiDhcpv6Msg;
 use uuid::Uuid;
 
 use super::{Addresses, Bindings, DaiObservationBody, DeviceEdits, Env, NewBinding, Pending};
-use crate::tables::dai::observed::{AttributeRow, ObservedRow, mac_text};
+use crate::tables::dai::{
+    mac_choice::MacChoice,
+    observed::{AttributeRow, ObservedRow, mac_text},
+};
 
 impl Env<'_> {
-    fn dhcpv6_owner(&self, mac: Option<[u8; 6]>, time: i64) -> Result<Option<(Uuid, String)>> {
+    /// Returns the device of an O31 at `time` whose DUID holds `mac` and whose
+    /// result is `choice`, which that of a prefix has not.
+    fn dhcpv6_device(
+        &self,
+        choice: Option<MacChoice>,
+        mac: Option<[u8; 6]>,
+        time: i64,
+    ) -> Result<Option<Uuid>> {
         let Some(mac) = mac.map(mac_text) else {
             return Ok(None);
         };
-        Ok(self.mac_owner(&mac, time)?.map(|device| (device, mac)))
+        Ok(self.claim(choice, &mac, time)?.map(|claim| claim.device))
     }
 
     pub(super) fn bind_dhcpv6(
         &self,
         bindings: &mut Bindings,
         body: &DaiObservationBody,
+        choice: Option<MacChoice>,
         kept: impl FnOnce(Uuid) -> Option<i64>,
     ) -> Result<()> {
         let DaiObservationBody::Dhcpv6Lease {
@@ -35,19 +47,20 @@ impl Env<'_> {
             return Ok(());
         };
         if *msg == DaiDhcpv6Msg::Reply && *valid_lifetime > 0 {
-            if let Some((device, mac)) = self.dhcpv6_owner(*duid_mac, *time)? {
+            if let Some(mac) = duid_mac.map(mac_text)
+                && let Some(claim) = self.claim(choice, &mac, *time)?
+            {
                 bindings.reply_v6(
                     *time,
                     &NewBinding {
-                        device,
-                        mac: &mac,
+                        claim,
                         server_id: None,
                         lease_end: Some(time.saturating_add(
                             i64::from(*valid_lifetime).saturating_mul(1_000_000_000),
                         )),
                     },
                     (duid, *iaid),
-                    || kept(device).unwrap_or_else(|| self.inactivity(Some(*valid_lifetime))),
+                    || kept(claim.device).unwrap_or_else(|| self.inactivity(Some(*valid_lifetime))),
                 );
             }
         } else {
@@ -76,12 +89,12 @@ impl Env<'_> {
         else {
             return Ok(());
         };
+        let mut choice = None;
         if prefix_len.is_none() {
             let address = self.address(addresses, site, *ip)?;
-            let existed = self
-                .index_evidence(address, site, *ip, pending, false)?
-                .stored
-                .is_some();
+            let indexed = self.index_evidence(address, site, *ip, pending, false)?;
+            let existed = indexed.stored.is_some();
+            choice = indexed.row.choice;
             if address
                 .lock
                 .current
@@ -91,13 +104,13 @@ impl Env<'_> {
                     self.recompute_address(address, site, *ip, *time, None)?;
                 }
             } else {
-                self.bind_dhcpv6(&mut address.bindings, body, |_| None)?;
+                self.bind_dhcpv6(&mut address.bindings, body, choice, |_| None)?;
                 address.lock.raise(pending.order);
             }
         }
         if *msg == DaiDhcpv6Msg::Reply
             && (prefix_len.is_some() || *valid_lifetime > 0)
-            && let Some((device, _)) = self.dhcpv6_owner(*duid_mac, *time)?
+            && let Some(device) = self.dhcpv6_device(choice, *duid_mac, *time)?
         {
             if prefix_len.is_some() {
                 self.dai.write_attribute(

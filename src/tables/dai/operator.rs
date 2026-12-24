@@ -1371,13 +1371,12 @@ impl Dai<'_> {
             if row.device != Some(original) {
                 return None;
             }
-            row.mac
-                .as_ref()
-                .filter(|mac| chosen.contains(&Identifier::mac(mac)))
+            row.carrier()
+                .filter(|carrier| chosen.contains(carrier))
                 .map(|_| new)
         })?;
 
-        // The bindings whose evidence identifier moves, address by address.
+        // The bindings that go with an identifier that moves, address by address.
         // A binding one identifier started may have been extended by
         // another of the same device, so the bindings of each address the
         // original device holds are derived again from its earliest one on,
@@ -1408,7 +1407,7 @@ impl Dai<'_> {
             };
             let mut current = Bindings(stored.clone(), Vec::new());
             for row in current.0.values_mut() {
-                if row.device == original && chosen.contains(&row.evidence_identifier) {
+                if row.device == original && chosen.contains(&row.carrier()) {
                     row.device = new;
                 }
             }
