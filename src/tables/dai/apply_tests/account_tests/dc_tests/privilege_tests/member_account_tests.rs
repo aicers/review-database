@@ -117,6 +117,7 @@ fn a_member_and_a_sid_that_commit_at_the_same_time_find_each_other() {
         set_before_commit_hook(Box::new(move |db| store(db, after)));
         f.apply_dc_log(m(65));
         assert_eq!(f.groups_of(f.sid_account(RID)), groups);
+        drop(f);
 
         // The ticket is applied while a table is stored.
         let f = known(before);
