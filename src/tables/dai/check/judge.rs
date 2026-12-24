@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use jiff::tz::Offset;
-use review_protocol::types::{DaiSide, DaiSoftwareSource};
+use review_protocol::types::{DaiHostTable, DaiHostTableId, DaiSide, DaiSoftwareSource};
 use uuid::Uuid;
 
 use super::{
@@ -117,12 +117,6 @@ fn sure<T>(field: &DaiInferredField<T>, floor: DaiGradeFloor) -> Option<&DaiInfe
     })
 }
 
-/// Returns whether an operator set the value, on the device or on a
-/// fingerprint.
-fn is_set<T>(value: &DaiInferredValue<T>) -> bool {
-    value.origin != DaiInferenceOrigin::Pack
-}
-
 impl<'r, 'd, R: DaiRead + ?Sized> Judge<'r, 'd, R> {
     pub(super) fn new(dai: &'r Dai<'d>, reader: &'r R, run: &'r Run) -> Self {
         Self {
@@ -196,20 +190,25 @@ impl<'r, 'd, R: DaiRead + ?Sized> Judge<'r, 'd, R> {
         if row.eol > today {
             return Ok(Outcome::NoMatch);
         }
-        let set = match &row.os_version {
-            Some(_) => version.is_some_and(is_set),
-            None => is_set(name),
-        };
+        // The row found by a version has that of the device.
+        let deciding = version
+            .filter(|_| row.os_version.is_some())
+            .map_or(name.origin, |version| version.origin);
         let same_row = matches!(
             stored,
             Some(DaiCheckReason::EolOs { os_name, os_version, .. })
                 if *os_name == name.value && *os_version == row.os_version
         );
-        if !set
-            && !self
+        let suffices = match deciding {
+            DaiInferenceOrigin::DeviceOperator | DaiInferenceOrigin::FingerprintOperator => true,
+            DaiInferenceOrigin::SelfReport => {
+                same_row || self.is_self_report_usable(classification.self_report)?
+            }
+            DaiInferenceOrigin::Pack => self
                 .os_evidence(subject, &name.value, row.os_version.as_deref(), floor)?
-                .suffices(self.run.now.saturating_sub(RECENT), same_row)
-        {
+                .suffices(self.run.now.saturating_sub(RECENT), same_row),
+        };
+        if !suffices {
             return Ok(Outcome::NotJudged(DaiNotJudgedReason::VersionUnknown));
         }
         Ok(Outcome::Match(DaiCheckReason::EolOs {
@@ -217,6 +216,20 @@ impl<'r, 'd, R: DaiRead + ?Sized> Judge<'r, 'd, R> {
             os_version: row.os_version.clone(),
             eol: row.eol,
         }))
+    }
+
+    /// Returns whether the os table of `endpoint`, whose self-report a device
+    /// was computed with, is still usable.
+    fn is_self_report_usable(&self, endpoint: Option<Uuid>) -> Result<bool> {
+        let Some(endpoint) = endpoint else {
+            return Ok(false);
+        };
+        let id = DaiHostTableId {
+            endpoint,
+            table: DaiHostTable::Os,
+        };
+        self.dai
+            .is_table_usable(self.reader, self.run.customer, id, self.run.now)
     }
 
     /// Matches the input rows of `subject` against the applied pack again,

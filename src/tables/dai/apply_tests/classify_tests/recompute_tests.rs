@@ -333,7 +333,11 @@ fn a_step_cut_short_by_a_failure_is_gone_over_again() {
     f.db().put_cf(cf, &key, b"\xff").unwrap();
     f.store.recompute_dai_customer(CUSTOMER, THEN).unwrap_err();
     assert_eq!(f.progress(), (v("20261219.1"), 1, 0));
-    f.put(FAMILY, &key, &stored);
+    let row = ClassificationRow {
+        result: stored,
+        ..ClassificationRow::default()
+    };
+    f.put(FAMILY, &key, &row);
     assert_eq!(f.behind("20261219.1"), devices[2..]);
     f.finish_recompute();
     assert_eq!(f.behind("20261219.1"), NO_DEVICE);
@@ -757,7 +761,10 @@ fn the_preview_counts_the_entries_the_recompute_writes() {
         revendor(pack);
     });
     let before = f.everything();
-    let count = |version, customer| f.store.preview_classification_pack(v(version), customer);
+    let count = |version, customer| {
+        f.store
+            .preview_classification_pack(v(version), customer, NOW)
+    };
     assert_eq!(count("20261219.1", CUSTOMER).unwrap(), 4);
     assert_eq!(count("20261219.1", OTHER).unwrap(), 0);
     assert_eq!(f.everything(), before);
@@ -806,7 +813,7 @@ fn the_preview_of_a_first_pack_compares_with_empty_fields() {
     stage_pack(&f.store, "20261218.1", |_| {});
     let count = f
         .store
-        .preview_classification_pack(v("20261218.1"), CUSTOMER);
+        .preview_classification_pack(v("20261218.1"), CUSTOMER, NOW);
     assert_eq!(count.unwrap(), 3);
     apply_stored(&f.store, "20261218.1");
     f.finish_recompute();
@@ -864,7 +871,7 @@ fn role_only_pack_changes_are_counted_and_recomputed() {
     });
     let preview = f
         .store
-        .preview_classification_pack(v("20261219.1"), CUSTOMER)
+        .preview_classification_pack(v("20261219.1"), CUSTOMER, NOW)
         .unwrap();
     assert_eq!(preview, 1);
     let version = f.device(device).version;

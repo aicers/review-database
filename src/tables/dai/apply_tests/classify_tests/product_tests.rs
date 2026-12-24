@@ -144,7 +144,7 @@ fn product_only_pack_preview_and_recompute() {
         .unwrap();
     assert_eq!(
         f.store
-            .preview_classification_pack(pack.manifest.version, CUSTOMER)
+            .preview_classification_pack(pack.manifest.version, CUSTOMER, NOW)
             .unwrap(),
         0
     );

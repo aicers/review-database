@@ -1650,6 +1650,10 @@ impl DeviceEdit {
     }
 
     /// Adds `id` to the identifiers if the device does not hold it.
+    ///
+    /// The id of an endpoint does not have the classification computed: the
+    /// processing of the endpoint does so if it has a table that counts (see
+    /// `self_report`).
     pub(crate) fn add_identifier(&mut self, id: &Identifier) {
         if self.row.identifiers.contains(id) {
             return;
@@ -1669,7 +1673,9 @@ impl DeviceEdit {
         let before = self.row.identifiers.len();
         self.row.identifiers.retain(|held| held != id);
         if self.row.identifiers.len() != before {
-            self.inputs_changed |= id.kind == IdentifierKind::Mac;
+            // The tables of an endpoint that leaves count no more.
+            self.inputs_changed |=
+                matches!(id.kind, IdentifierKind::Mac | IdentifierKind::EndpointId);
             self.change(
                 "identifiers",
                 ChangeOp::Remove,
@@ -1797,14 +1803,14 @@ impl DeviceEdits {
             return Ok(());
         };
         let before = dai
-            .lock_classification(txn, customer, device)?
+            .lock_classification_row(txn, customer, device)?
             .unwrap_or_default();
         let mut after = before.clone();
         super::classify::set_shared_ip_owner(
-            &mut after,
+            &mut after.result,
             dai.owns_shared_ip(txn, customer, device)?,
         );
-        edit.change_classification(&before, &after)?;
+        edit.change_classification(&before.result, &after.result)?;
         Dai::put_row(
             txn,
             &dai.classifications,
@@ -1939,9 +1945,9 @@ impl DeviceEdits {
     /// they are to the customer's change feed: the devices created, and the
     /// changes of a device's type, OS family and roles.
     ///
-    /// Only the application of an observation puts them there. Every other
-    /// writer, the replay of an address's evidence included, calls
-    /// [`flush`](Self::flush).
+    /// Only the application of an observation and the processing of the host
+    /// state tables of an endpoint put them there. Every other writer, the
+    /// replay of an address's evidence included, calls [`flush`](Self::flush).
     pub(super) fn flush_collecting(
         self,
         dai: &Dai<'_>,
@@ -1988,8 +1994,8 @@ impl DeviceEdits {
                     dai.clear_software_products(txn, customer, device)?;
                 } else {
                     let after = dai.classify(txn, customer, device, &edit.row, classifier)?;
-                    edit.change_classification(before, &after)?;
-                    push_classification(&mut feed, device, created, before, &after);
+                    edit.change_classification(before, &after.result)?;
+                    push_classification(&mut feed, device, created, before, &after.result);
                     Dai::put_row(txn, &dai.classifications, &key, &after)?;
                 }
             }

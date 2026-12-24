@@ -17,7 +17,7 @@ use super::{
     ClassificationTables, DaiConfidence, DaiConflictCandidate, DaiDeviceClassification,
     DaiDeviceRole, DaiDeviceType, DaiInferenceEvidence, DaiInferenceOrigin, DaiInferredField,
     DaiInferredRole, DaiInferredValue, DaiInputKind, DaiOperatorClassification, DaiOsFamily,
-    PackDhcpRule, PackMdnsRule, PackProtocol, PackResult, PackSynRule, PackUaMapRule,
+    PackDhcpRule, PackMdnsRule, PackProtocol, PackResult, PackSynRule, PackUaMapRule, SelfReport,
     pack::{INITIAL_TTLS, OUI_BITS},
     tables::CompiledRules,
 };
@@ -587,10 +587,11 @@ impl<'m> DeviceInputs<'m> {
     }
 
     /// Returns the classification the inputs give a device on which an
-    /// operator set `set`, computed at `now`.
+    /// operator set `set` and whose self-report is `report`, computed at `now`.
     pub(crate) fn classify(
         mut self,
         set: &DaiOperatorClassification,
+        report: Option<&SelfReport>,
         now: i64,
     ) -> DaiDeviceClassification {
         self.matches
@@ -599,23 +600,31 @@ impl<'m> DeviceInputs<'m> {
         let matches = &self.matches;
 
         let role_matches = self.role_matches();
-        let roles = infer_roles(&role_matches, set);
-        let mut device_type = set_or(set.device_type, || {
+        let roles = infer_roles(&role_matches, set, report);
+        let reported_type = report.and_then(|report| report.device_type);
+        let mut device_type = set_or(set.device_type, reported_type, || {
             choose(matches.iter().filter_map(|m| Some((m.device_type?, m))))
         });
         if device_type.inferred.is_none() && device_type.conflict.is_empty() {
             device_type = type_from_roles(&roles, &role_matches);
         }
-        let vendor = set_or(set.vendor.clone(), || {
+        let reported_vendor = report.and_then(|report| report.vendor.clone());
+        let vendor = set_or(set.vendor.clone(), reported_vendor, || {
             choose(matches.iter().filter_map(|m| Some((m.vendor?, m))))
         });
         // A set name has its family set with it, so going down from the
-        // family keeps the open fields consistent with the set ones.
-        let os_family = set_or(set.os_family, || {
+        // family keeps the open fields consistent with those decided before.
+        let reported_family = report.and_then(|report| report.os_family);
+        let os_family = set_or(set.os_family, reported_family, || {
             choose(matches.iter().filter_map(|m| Some((m.os_family?, m))))
         });
         let family = os_family.value().copied();
-        let os_name = set_or(set.os_name.clone(), || {
+        // A reported name counts only under the reported family, and a
+        // reported version only under the reported name.
+        let reported_name = report
+            .filter(|report| family.is_some() && report.os_family == family)
+            .and_then(|report| report.os_name.clone());
+        let os_name = set_or(set.os_name.clone(), reported_name, || {
             choose(
                 matches
                     .iter()
@@ -624,7 +633,10 @@ impl<'m> DeviceInputs<'m> {
             )
         });
         let name = os_name.value().map(String::as_str);
-        let os_version = set_or(set.os_version.clone(), || {
+        let reported_version = report
+            .filter(|report| name.is_some() && report.os_name.as_deref() == name)
+            .and_then(|report| report.os_version.clone());
+        let os_version = set_or(set.os_version.clone(), reported_version, || {
             choose(
                 matches
                     .iter()
@@ -641,6 +653,7 @@ impl<'m> DeviceInputs<'m> {
             roles,
             pack_version: self.matcher.tables.version(),
             computed_at: Some(now),
+            self_report: report.map(|report| report.endpoint),
         }
     }
 }
@@ -658,10 +671,16 @@ fn evidence_order(
     )
 }
 
-fn infer_roles(matches: &RoleMatches, set: &DaiOperatorClassification) -> Vec<DaiInferredRole> {
+fn infer_roles(
+    matches: &RoleMatches,
+    set: &DaiOperatorClassification,
+    report: Option<&SelfReport>,
+) -> Vec<DaiInferredRole> {
+    let reported = report.and_then(|report| report.role);
     matches
         .keys()
         .chain(&set.add_roles)
+        .chain(&reported)
         .copied()
         .collect::<BTreeSet<_>>()
         .difference(&set.remove_roles)
@@ -671,6 +690,14 @@ fn infer_roles(matches: &RoleMatches, set: &DaiOperatorClassification) -> Vec<Da
                     role: *role,
                     grade: None,
                     origin: DaiInferenceOrigin::DeviceOperator,
+                    evidence: Vec::new(),
+                };
+            }
+            if reported == Some(*role) {
+                return DaiInferredRole {
+                    role: *role,
+                    grade: Some(DaiConfidence::High),
+                    origin: DaiInferenceOrigin::SelfReport,
                     evidence: Vec::new(),
                 };
             }
@@ -772,10 +799,19 @@ fn type_from_roles(
     }
 }
 
-/// Returns the field with the value an operator set, or the one `choose` gives
-/// if none is set.
-fn set_or<V>(set: Option<V>, choose: impl FnOnce() -> DaiInferredField<V>) -> DaiInferredField<V> {
-    set.map_or_else(choose, DaiInferredField::set_by_operator)
+/// Returns the field with the value an operator set, if none is set with the
+/// one an endpoint `reported`, and if there is none either the one `choose`
+/// gives.
+fn set_or<V>(
+    set: Option<V>,
+    reported: Option<V>,
+    choose: impl FnOnce() -> DaiInferredField<V>,
+) -> DaiInferredField<V> {
+    match (set, reported) {
+        (Some(value), _) => DaiInferredField::set_by_operator(value),
+        (None, Some(value)) => DaiInferredField::reported(value),
+        (None, None) => choose(),
+    }
 }
 
 /// Chooses the value of a field from its candidates, each a value and the

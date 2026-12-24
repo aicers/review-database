@@ -322,7 +322,11 @@ impl Fixture {
     }
 
     fn classify_as(&self, device: Uuid, values: impl Into<DaiDeviceClassification>) {
-        self.put(FAMILY, &device_key(CUSTOMER, device), &values.into());
+        let row = ClassificationRow {
+            result: values.into(),
+            ..ClassificationRow::default()
+        };
+        self.put(FAMILY, &device_key(CUSTOMER, device), &row);
     }
 
     /// Stores `input` of `device`, last seen at `last_seen`. A vendor class

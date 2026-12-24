@@ -8,6 +8,9 @@
 //! Its classification row is already read for update before scanning inputs,
 //! which serializes additions, retention and merges without a separate lock.
 //! The preview uses `classify_with` and never reaches this write path.
+//!
+//! The software tables endpoints report never add a product. A read gives the
+//! versions they have of the products that are there; nothing is stored of them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -142,11 +145,16 @@ impl Dai<'_> {
         Ok(new)
     }
 
+    /// Returns the products of the device whose rows have the key prefix
+    /// `prefix` and whose endpoints are `endpoints`, as `snapshot` holds them,
+    /// with the versions the software tables usable at `now` have of them.
     pub(super) fn device_software_products(
         &self,
         snapshot: &Snapshot<'_>,
-        prefix: &[u8],
+        (customer, prefix): (u32, &[u8]),
+        endpoints: &[Uuid],
         tables: &ClassificationTables,
+        now: i64,
     ) -> Result<Vec<DaiSoftwareProduct>> {
         let mut products = Vec::new();
         for (key, value) in Self::scan(&self.software_products, snapshot, prefix)? {
@@ -190,14 +198,29 @@ impl Dai<'_> {
                 .products()
                 .iter()
                 .find(|product| product.name == name)
-                .and_then(|product| product.display.clone())
-                .unwrap_or_else(|| name.clone());
-            products.push(DaiSoftwareProduct {
-                name,
-                display,
-                versions,
-            });
+                .and_then(|product| product.display.clone());
+            products.push((name, display, versions));
         }
+        let names = products
+            .iter()
+            .filter_map(|(_, display, _)| Some(display.as_ref()?.to_lowercase()))
+            .collect();
+        let reported = self.host_versions(snapshot, customer, endpoints, &names, now)?;
+        let mut products: Vec<_> = products
+            .into_iter()
+            .map(|(name, display, versions)| DaiSoftwareProduct {
+                host_versions: display
+                    .as_ref()
+                    .and_then(|display| reported.get(&display.to_lowercase()))
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect(),
+                display: display.unwrap_or_else(|| name.clone()),
+                name,
+                versions,
+            })
+            .collect();
         products.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(products)
     }

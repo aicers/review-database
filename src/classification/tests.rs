@@ -16,8 +16,8 @@ use tempfile::TempDir;
 use super::{
     ClassificationPackState::{Applied, Discarded, Kept, Staged},
     pack::{
-        DHCP, DHCP_VENDOR_CLASS, EOL, MANIFEST, MDNS, NORMALIZE, OUI, PRODUCTS, ROLES, SSDP, SSH,
-        SYN, UA_MAP, UA_REGEXES,
+        DHCP, DHCP_VENDOR_CLASS, EOL, HOST_OS, HOST_VENDOR, MANIFEST, MDNS, NORMALIZE, OUI,
+        PRODUCTS, ROLES, SSDP, SSH, SYN, UA_MAP, UA_REGEXES,
     },
     *,
 };
@@ -96,7 +96,7 @@ const FILES: [(&str, &str); 16] = [
     ),
 ];
 
-type Files = BTreeMap<&'static str, String>;
+pub(super) type Files = BTreeMap<&'static str, String>;
 
 /// A key and a value of a column family.
 type Row = (Box<[u8]>, Box<[u8]>);
@@ -108,12 +108,60 @@ fn files() -> Files {
         .collect()
 }
 
-fn parse(files: &Files) -> Result<ClassificationPack, ClassificationPackError> {
+pub(super) fn parse(files: &Files) -> Result<ClassificationPack, ClassificationPackError> {
     ClassificationPack::from_files(|path| files.get(path).map(String::as_bytes))
 }
 
 pub(crate) fn test_pack() -> ClassificationPack {
     parse(&files()).unwrap()
+}
+
+/// The rows of `host_vendor.jsonl` of [`host_pack`].
+const HOST_VENDOR_ROWS: &str = r#"{"id":"hv-1","match":"Dell Inc.","vendor":"Dell"}
+{"id":"hv-2","match":"GLOBEX CORP","vendor":"Globex"}
+"#;
+
+/// The rows of `host_os.jsonl` of [`host_pack`].
+const HOST_OS_ROWS: &str = r#"{"id":"ho-1","os_family":"windows","name":"Windows 10","build":19045,"os_name":"Windows 10","os_version":"22H2"}
+{"id":"ho-2","os_family":"windows","name":"Windows 10","build":19044,"os_name":"Windows 10","os_version":"21H2"}
+{"id":"ho-3","os_family":"windows","name":"Windows 10","build":19044,"editions":["Enterprise LTSC","IoT Enterprise LTSC"],"os_name":"Windows 10","os_version":"21H2 LTSC"}
+{"id":"ho-4","os_family":"windows","name":"Windows 10","os_name":"Windows 10"}
+{"id":"ho-5","os_family":"windows","name":"Windows Server 2012","os_name":"Windows Server 2012"}
+{"id":"ho-6","os_family":"windows","name":"Windows Server 2012 R2","os_name":"Windows Server 2012 R2"}
+{"id":"ho-7","os_family":"linux","name":"Ubuntu","version_parts":2,"os_name":"Ubuntu"}
+{"id":"ho-8","os_family":"linux","name":"Debian GNU/Linux","version_parts":1,"os_name":"Debian"}
+{"id":"ho-9","os_family":"linux","name":"Rolling Linux","os_name":"Rolling"}
+"#;
+
+/// The rows [`host_pack`] adds to `normalize.jsonl` of the test pack.
+const HOST_NAMES: &str = r#"{"kind":"os_name","value":"Windows 10","family":"windows"}
+{"kind":"os_version","value":"22H2","os_name":"Windows 10"}
+{"kind":"os_version","value":"21H2","os_name":"Windows 10"}
+{"kind":"os_version","value":"21H2 LTSC","os_name":"Windows 10"}
+{"kind":"os_name","value":"Windows Server 2012","family":"windows"}
+{"kind":"os_name","value":"Windows Server 2012 R2","family":"windows"}
+{"kind":"os_version","value":"22.04","os_name":"Ubuntu"}
+{"kind":"os_name","value":"Debian","family":"linux"}
+{"kind":"os_version","value":"12","os_name":"Debian"}
+{"kind":"os_name","value":"Rolling","family":"linux"}
+{"kind":"os_version","value":"12","os_name":"Rolling"}
+{"kind":"vendor","value":"Dell"}
+"#;
+
+/// The files of the test pack in format 3.
+pub(super) fn host_files() -> Files {
+    let mut files = files();
+    let manifest = files[MANIFEST].replace("\"format\": 2", "\"format\": 3");
+    files.insert(MANIFEST, manifest);
+    files.get_mut(NORMALIZE).unwrap().push_str(HOST_NAMES);
+    files.insert(HOST_VENDOR, HOST_VENDOR_ROWS.to_owned());
+    files.insert(HOST_OS, HOST_OS_ROWS.to_owned());
+    files
+}
+
+/// The test pack in format 3, with rows on what hosts report.
+pub(crate) fn host_pack() -> ClassificationPack {
+    parse(&host_files()).unwrap()
 }
 
 /// The test pack as `version`, defining the version's text as a vendor so
@@ -349,6 +397,7 @@ fn vocabulary_round_trips_through_its_text() {
             DaiInferenceOrigin::FingerprintOperator,
             "fingerprint_operator",
         ),
+        (DaiInferenceOrigin::SelfReport, "self_report"),
     ]);
     let kinds = [
         (DaiInputKind::Oui, "oui"),
@@ -1207,7 +1256,7 @@ fn an_eol_that_is_not_a_plain_calendar_date_is_refused() {
 #[test]
 fn another_format_is_its_own_refusal() {
     let test = TestStore::new();
-    for format in [0, 1, 3] {
+    for format in [0, 1, 4] {
         let refused = ClassificationPackError::UnsupportedFormat { format };
         // Whatever the rest of the pack looks like.
         for manifest in [
@@ -1223,6 +1272,76 @@ fn another_format_is_its_own_refusal() {
         assert_eq!(refusal(stage_pack(&test, &pack)), refused);
     }
     assert_eq!(test.rows(), Vec::<Row>::new());
+}
+
+#[test]
+fn packs_of_format_3_ask_for_two_more_files_which_may_be_empty() {
+    let files = host_files();
+    let mut asked = HashSet::new();
+    ClassificationPack::from_files(|path| {
+        asked.insert(path.to_owned());
+        files.get(path).map(String::as_bytes)
+    })
+    .unwrap();
+    assert_eq!(asked, files.keys().map(|path| (*path).to_owned()).collect());
+    for file in [HOST_VENDOR, HOST_OS] {
+        let mut files = files.clone();
+        files.insert(file, String::new());
+        parse(&files).unwrap().check().unwrap();
+        files.remove(file);
+        let error = parse(&files).unwrap_err();
+        assert!(
+            matches!(&error, ClassificationPackError::InvalidPack { file: named, .. } if *named == file),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn packs_of_both_formats_are_stored_applied_and_rolled_back_to() {
+    let mut test = TestStore::new();
+    let stored = |test: &TestStore, version: &str| -> ClassificationPack {
+        test.classification_families()
+            .archive_row(v(version), |row| Ok(serde_json::from_slice(row.pack)?))
+            .unwrap()
+            .unwrap()
+    };
+    let has_rows = |test: &TestStore| {
+        let tables = test.classification_tables();
+        let pack = &tables.rules.as_ref().unwrap().pack;
+        !pack.host_os.is_empty() && !pack.host_vendor.is_empty()
+    };
+    let old = test_pack();
+    assert_eq!(old.manifest.format, 2);
+    assert_eq!((&old.host_vendor[..], &old.host_os[..]), (&[][..], &[][..]));
+    stage_pack(&test, &old).unwrap();
+    // As the previous release stored it: without the two fields.
+    let mut json = serde_json::to_value(&old).unwrap();
+    for field in ["host_vendor", "host_os"] {
+        assert!(json.as_object_mut().unwrap().remove(field).is_some());
+    }
+    test.overwrite_pack("20261218.1", &serde_json::to_vec(&json).unwrap());
+    test.apply_classification_pack(v("20261218.1"), at(10))
+        .unwrap();
+    test.reopen().unwrap();
+    assert_eq!(test.state("20261218.1"), Some(Applied));
+    assert_eq!(stored(&test, "20261218.1"), old);
+    assert!(!has_rows(&test));
+
+    let mut new = host_pack();
+    new.manifest.version = v("20261219.1");
+    assert_eq!((new.host_vendor.len(), new.host_os.len()), (2, 9));
+    stage_pack(&test, &new).unwrap();
+    test.apply_classification_pack(v("20261219.1"), at(20))
+        .unwrap();
+    test.reopen().unwrap();
+    assert_eq!(stored(&test, "20261219.1"), new);
+    assert!(has_rows(&test));
+
+    test.apply_classification_pack(v("20261218.1"), at(30))
+        .unwrap();
+    assert_eq!(test.state("20261219.1"), Some(Kept));
+    assert!(!has_rows(&test));
 }
 
 #[test]

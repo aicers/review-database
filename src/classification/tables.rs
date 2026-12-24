@@ -9,6 +9,7 @@ use ua_parser::{Extractor, Regexes, device, os, user_agent};
 use super::{
     ClassificationPack, ClassificationPackError, DaiOsFamily, PackEolRow, PackNormalizeKind,
     PackNormalizeRow, PackUaField, PackVersion,
+    host::HostIndex,
     pack::{DHCP, DHCP_VENDOR_CLASS, MDNS, ROLES, SSDP, SSH, UA_REGEXES, invalid},
 };
 
@@ -252,6 +253,8 @@ pub(super) struct RuleIndex {
     pub(super) os_families: HashMap<String, DaiOsFamily>,
     /// The rows of `eol.jsonl` by OS name.
     eol: HashMap<String, Vec<usize>>,
+    /// The rows of `host_vendor.jsonl` and `host_os.jsonl`.
+    pub(super) host: HostIndex,
 }
 
 impl RuleIndex {
@@ -288,6 +291,7 @@ impl RuleIndex {
                 .filter_map(|row| Some((row.value.clone(), row.family?)))
                 .collect(),
             eol: by(pack.eol.iter().map(|row| Some(row.os_name.clone()))),
+            host: HostIndex::new(pack),
         }
     }
 }

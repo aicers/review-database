@@ -170,6 +170,9 @@ pub enum DaiInferenceOrigin {
     DeviceOperator,
     /// A value an operator set on a fingerprint.
     FingerprintOperator,
+    /// What an endpoint on the device reports of its host.
+    // Last: the classifications of devices are stored by position.
+    SelfReport,
 }
 
 /// A kind of input a value is inferred from.

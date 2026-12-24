@@ -777,7 +777,7 @@ fn preview_uses_labels_and_counts_only_classification_changes() {
     let before_preview = listed(&f);
     let count = f
         .store
-        .preview_classification_pack(pack.manifest.version, CUSTOMER)
+        .preview_classification_pack(pack.manifest.version, CUSTOMER, NOW)
         .unwrap();
     assert_eq!(listed(&f), before_preview);
     f.store

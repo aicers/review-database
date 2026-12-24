@@ -1118,7 +1118,7 @@ fn recompute_racing_owner_replacement_keeps_the_role_and_preview_counts_it() {
         .unwrap();
     assert_eq!(
         f.store
-            .preview_classification_pack("20261220.1".parse().unwrap(), CUSTOMER)
+            .preview_classification_pack("20261220.1".parse().unwrap(), CUSTOMER, NOW)
             .unwrap(),
         0
     );

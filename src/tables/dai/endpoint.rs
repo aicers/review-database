@@ -263,8 +263,8 @@ pub struct DaiDeviceEndpoint {
 /// What [`Store::process_dai_endpoints`](crate::Store::process_dai_endpoints)
 /// keeps in memory between its calls: the times of the reports of the last 30
 /// minutes, by which it tells that two endpoints are alive at the same time, and
-/// the interface and os tables it last went by of each endpoint, with its device
-/// then.
+/// the interface, os and hardware tables it last went by of each endpoint, with
+/// its device then.
 ///
 /// The caller starts with an empty one, keeps it, and passes the same one to
 /// every call, for all customers. It need not be stored. Losing it only delays
@@ -730,7 +730,7 @@ impl Dai<'_> {
 
     /// Returns the endpoint row of `endpoint` as `reader` sees it, not read for
     /// update, or `None` if there is none.
-    fn endpoint_seen_by(
+    pub(super) fn endpoint_seen_by(
         &self,
         reader: &(impl DaiRead + ?Sized),
         customer: u32,
