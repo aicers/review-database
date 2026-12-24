@@ -48,7 +48,8 @@
 //! # Domain controllers
 //!
 //! Storing or confirming an os or group table of a domain controller also records
-//! what they state of its domain (see `domain_controller`).
+//! what they state of its domain (see `domain_controller`) and who is in its privileged
+//! groups (see `privileged_member`).
 //!
 //! # Unregistered ranges
 //!
@@ -596,7 +597,7 @@ enum Attempt {
 }
 
 /// Returns whether host state tables are collected with `settings`.
-fn collects_host_state(settings: &DaiSettings) -> bool {
+pub(super) fn collects_host_state(settings: &DaiSettings) -> bool {
     settings.device_account_identification
         && settings.is_kind_enabled(DaiObservationKind::HostState)
 }

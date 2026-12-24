@@ -527,7 +527,7 @@ pub(crate) struct EndpointRow {
     /// one.
     pub(super) host_name: Option<String>,
     /// Whether an operator denied that the endpoint is a domain controller; see
-    /// `domain_controller` for this and the next three.
+    /// `domain_controller` for this and the next four.
     pub(super) dc_denied: bool,
     /// When the endpoint was first a confirmed domain controller.
     pub(super) dc_first_confirmed: Option<i64>,
@@ -536,6 +536,9 @@ pub(crate) struct EndpointRow {
     pub(super) dc_last_seen: Option<i64>,
     /// Whether ticket records of the endpoint were used while `HostState` was off.
     pub(super) dc_used_unchecked: bool,
+    /// The SIDs of the domains for which a group table or a record of the log of the
+    /// endpoint was used, the one used last at the end; see `privileged_member`.
+    pub(super) dc_domains: Vec<String>,
 }
 
 impl EndpointRow {

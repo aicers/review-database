@@ -52,11 +52,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Dai, DaiConfigError, KeyReader, KeyWriter, ROWS_PER_TRANSACTION, Txn,
+    Dai, DaiConfigError, DaiRead, KeyReader, KeyWriter, ROWS_PER_TRANSACTION, Txn,
     account::{
         AccountKind, AccountRow, LogonRow, MAX_FORMS, account_evidence_key, account_key,
         decode_account_evidence_key, decode_account_key, decode_logon_key, logon_key, name_key,
     },
+    account_change::{AccountChange, AccountEdits, ChangeOrigin},
     customer_key,
     device::{EvidenceRow, decode_evidence_key},
     retention::HistoryStarts,
@@ -305,10 +306,10 @@ fn normalize_entries(
 impl Dai<'_> {
     // ---- Learning, within slot application ----
 
-    /// Returns the operator's realm of the `NetBIOS` domain `domain` as `txn`
+    /// Returns the operator's realm of the `NetBIOS` domain `domain` as `reader`
     /// sees it.
     ///
-    /// The read is not tracked: the caller read the customer's site policy
+    /// The read is not tracked: a caller that writes read the customer's site policy
     /// guard for update first, which a replacement of the table increments,
     /// so a replacement committing after that read conflicts with the
     /// caller anyway. Tracking the row would also make every application
@@ -316,15 +317,13 @@ impl Dai<'_> {
     /// that learns a pair for it, which writes the same row.
     pub(super) fn netbios_mapping(
         &self,
-        txn: &Txn<'_>,
+        reader: &(impl DaiRead + ?Sized),
         customer: u32,
         domain: &str,
     ) -> Result<Option<String>> {
-        txn.get_cf(self.netbios_realms.cf, realms_key(customer, domain))
-            .context("cannot read DAI NetBIOS realms")?
-            .map(|value| super::super::deserialize::<RealmsRow>(&value))
-            .transpose()
-            .map(|row| row.and_then(|row| row.mapping))
+        let row: Option<RealmsRow> =
+            Self::value_in(reader, &self.netbios_realms, &realms_key(customer, domain))?;
+        Ok(row.and_then(|row| row.mapping))
     }
 
     /// Writes, within `txn`, the realms row of `domain` as it is, so a
@@ -534,6 +533,7 @@ impl Dai<'_> {
         if mappings.is_empty() {
             return Ok(());
         }
+        let mut edits = AccountEdits::new(customer, now, ChangeOrigin::Mapping);
         let mut merged = HashMap::new();
         for (key, value) in Self::scan(&self.account_names, txn, &customer_key(customer))? {
             let (_, name) = decode_name_key(&key)?;
@@ -560,13 +560,15 @@ impl Dai<'_> {
             }
             let renamed = format!("{}@{realm}", row.name_part);
             match self.account_named(txn, customer, &renamed)? {
-                None => self.rename_account(txn, customer, account, row, renamed)?,
+                None => self.rename_account(txn, customer, (account, row), renamed, &edits)?,
                 Some(survivor) => {
-                    self.merge_account(txn, customer, (account, &row), survivor, now)?;
+                    let merging = (account, &row);
+                    self.merge_account(txn, customer, merging, survivor, now, &mut edits)?;
                     merged.insert(account, survivor);
                 }
             }
         }
+        edits.finish(self, txn)?;
         if merged.is_empty() {
             return Ok(());
         }
@@ -580,9 +582,9 @@ impl Dai<'_> {
         &self,
         txn: &Txn<'_>,
         customer: u32,
-        account: Uuid,
-        mut row: AccountRow,
+        (account, mut row): (Uuid, AccountRow),
         name: String,
+        edits: &AccountEdits,
     ) -> Result<()> {
         Self::delete_row(txn, &self.account_names, &name_key(customer, &row.name))?;
         Self::put_row(
@@ -591,7 +593,11 @@ impl Dai<'_> {
             &name_key(customer, &name),
             &account,
         )?;
-        row.name = name;
+        let change = AccountChange::RenamedByMapping {
+            before: std::mem::replace(&mut row.name, name.clone()),
+            after: name,
+        };
+        edits.append(self, txn, (account, &mut row), change, None)?;
         row.realm_form = true;
         row.revision = row.revision.wrapping_add(1);
         row.machine_device = self.linked_device(txn, customer, &row)?;
@@ -599,9 +605,11 @@ impl Dai<'_> {
     }
 
     /// Merges, within `txn`, the account `account` of the row `row` into the
-    /// account `survivor` at the time `now`: moves its logons, its sessions and
-    /// the devices it used, widens and writes the survivor, deletes the account
-    /// with its name index entries and writes its alias. Its account evidence, its
+    /// account `survivor` at the time `now`: moves its logons, its sessions, its
+    /// privileged groups and the devices it used, widens and writes the survivor,
+    /// deletes the account with its name index entries and writes its alias. Its
+    /// changes stay under its own id. The survivor keeps its operator value, or takes
+    /// that of the account if it has none. Its account evidence, its
     /// SIDs, the evidence rows naming it and the aliases pointing at it are moved by
     /// [`repoint_account_references`](Self::repoint_account_references).
     fn merge_account(
@@ -611,6 +619,7 @@ impl Dai<'_> {
         (account, row): (Uuid, &AccountRow),
         survivor: Uuid,
         now: i64,
+        edits: &mut AccountEdits,
     ) -> Result<()> {
         let survivor_key = account_key(customer, survivor);
         let Some(mut kept) = Self::get_row::<AccountRow>(txn, &self.accounts, &survivor_key)?
@@ -627,7 +636,20 @@ impl Dai<'_> {
         }
         kept.first_seen = kept.first_seen.min(row.first_seen);
         kept.last_seen = kept.last_seen.max(row.last_seen);
-        kept.privileged |= row.privileged;
+        edits.note(survivor, &kept, None);
+        let discarded = if kept.operator_privilege.is_some() {
+            row.operator_privilege
+        } else {
+            kept.operator_privilege = row.operator_privilege;
+            None
+        };
+        kept.memberships.extend(row.memberships.iter().cloned());
+        let change = AccountChange::Merged {
+            account,
+            name: row.name.clone(),
+            discarded,
+        };
+        edits.append(self, txn, (survivor, &mut kept), change, None)?;
         kept.revision = kept.revision.wrapping_add(1);
         kept.machine_device = self.linked_device(txn, customer, &kept)?;
         Self::put_row(txn, &self.accounts, &survivor_key, &kept)?;

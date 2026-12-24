@@ -59,9 +59,9 @@ impl Dai<'_> {
                     time,
                     DaiResolvedAccount {
                         account: id,
-                        name: row.name,
                         kind: row.kind.into(),
-                        privileged: row.privileged,
+                        privileged: row.is_privileged(),
+                        name: row.name,
                         evidence_sources: vec![source],
                     },
                 ),

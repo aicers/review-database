@@ -635,7 +635,9 @@ fn an_expired_account_leaves_no_sid() {
                 .account_named(txn, CUSTOMER, "BOB@CORP.EXAMPLE.COM")?
                 .unwrap();
             dai.widen_account(txn, CUSTOMER, account, "bob", late, late)?;
-            dai.see_account_sid(txn, CUSTOMER, &sid(1105), account, late)
+            let mut edits = AccountEdits::new(CUSTOMER, late, ChangeOrigin::Observation);
+            dai.see_account_sid(txn, CUSTOMER, &sid(1105), account, late, &mut edits)?;
+            edits.finish(&dai, txn)
         })
         .unwrap();
     }));

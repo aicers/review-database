@@ -450,7 +450,9 @@ fn each_endpoint_has_its_own_local_accounts() {
             forms: vec!["root".to_string(), "Root".to_string()],
             kind: AccountKind::User,
             kind_source: KindSource::Name,
-            privileged: false,
+            operator_privilege: None,
+            memberships: BTreeSet::new(),
+            last_change: None,
             machine_device: None,
             first_seen: NOON,
             last_seen: NOON,
@@ -1165,7 +1167,7 @@ fn reads_give_the_name_the_endpoint_and_its_device() {
             first,
             0,
             Some(DaiAccountKind::Service),
-            Some(true),
+            Some(DaiOperatorPrivilege::Privileged),
         )
         .unwrap();
     assert_eq!(edited, f.list_row(first));

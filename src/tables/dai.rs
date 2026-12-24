@@ -131,10 +131,11 @@
 //! bringing the devices of every customer to the applied classification pack
 //! has come; see `recompute`.
 //!
-//! Ten more hold the accounts that slot application derives from O4, O5
+//! Eleven more hold the accounts that slot application derives from O4, O5
 //! and O6 and that the logons and tickets of endpoints name (see `host_account`),
 //! the devices they used, their SIDs, and the `NetBIOS` domains and realms it
-//! learns; see `account`, `account_device`, `account_sid` and `netbios`:
+//! learns; see `account`, `account_device`, `account_sid`, `account_change` and
+//! `netbios`:
 //!
 //! - `dai accounts`: each account, keyed by (customer, account id);
 //! - `dai account names` and `dai account bare names`: the account of each
@@ -149,6 +150,8 @@
 //!   account id, device);
 //! - `dai account sids`: the account that a confirmed domain controller last
 //!   named with each SID, and when, keyed by (customer, SID);
+//! - `dai account changes`: the change history of each account, keyed by (customer,
+//!   account id, time, sequence number);
 //! - `dai netbios pending`: the authenticated NTLM and Kerberos logons
 //!   awaiting a partner, keyed by (customer, site, IP, slot start, kind);
 //! - `dai netbios realms`: the operator's realm and the learned realms of
@@ -250,6 +253,15 @@
 //! confirmed domain controller last stated it, keyed by (customer, domain SID); see
 //! `domain_controller`.
 //!
+//! Two more hold what the domain controllers tell of the privileged groups of their
+//! domain; see `privileged_member`, `privileged_read` for their reads and
+//! `administrator` for the administrators of a single host, of whom nothing is stored:
+//!
+//! - `dai privileged members`: when each member was first seen, added, by whom, and
+//!   removed, keyed by (customer, domain SID, group SID, member SID);
+//! - `dai privileged baselines`: the time of the first recent group table of each
+//!   domain, keyed by (customer, domain SID).
+//!
 //! The MACs and the addresses endpoints reported also tell which of several
 //! devices was using a MAC they share when a sensor saw it; see `mac_choice`. The
 //! rows of the evidence, of the bindings and of RADIUS hold what was decided.
@@ -304,9 +316,14 @@
 //! range guard, so concurrent range writes recheck all sites after a conflict.
 
 mod account;
+mod account_change;
 mod account_device;
 mod account_read;
 mod account_sid;
+pub use account_change::{
+    DAI_ACCOUNT_CHANGE_MAX_ROWS, DaiAccountChange, DaiAccountChangeKey, DaiAccountChangeKind,
+    DaiAccountChangeOrigin, DaiAccountPrivilege, DaiOperatorPrivilege, DaiPrivilegedGroup,
+};
 pub use account_read::{
     DAI_ACCOUNT_HISTORY_MAX_ROWS, DAI_ACCOUNT_LOGON_DAYS, DAI_ACCOUNT_LOGON_MAX_ROWS,
     DAI_ACCOUNT_SEARCH_MIN_CHARS, DAI_ACCOUNTS_BY_ID_MAX_IDS, DAI_SEARCH_MAX_ACCOUNTS,
@@ -316,6 +333,7 @@ pub use account_read::{
 };
 mod active_query;
 mod address_site;
+mod administrator;
 mod apply;
 mod auto_merge;
 mod binding;
@@ -352,6 +370,8 @@ mod network_site;
 mod observation;
 mod observed;
 mod operator;
+mod privileged_member;
+mod privileged_read;
 mod radius;
 mod range;
 mod recompute;
@@ -391,6 +411,7 @@ pub use self::active_query::{
     DaiIpActiveQuery, DaiSiteActiveQuery,
 };
 pub use self::address_site::{DAI_UNKNOWN_SITE_MAX_NETWORKS, DaiUnknownSiteNetwork};
+pub use self::administrator::{DaiHostAdministrator, DaiHostAdministrators};
 pub use self::apply::{DAI_APPLY_DEFAULT_MAX_COUNT, DaiPendingHead};
 pub use self::auto_merge::{DAI_MERGE_DEFAULT_MAX_COUNT, DaiMergeRun};
 pub use self::change_feed::{
@@ -463,6 +484,7 @@ pub use self::operator::{
     DaiIdentifier, DaiIdentifierKind, DaiImportOutcome, DaiImportRow, DaiImportRowError,
     DaiVerdict,
 };
+pub use self::privileged_read::{DaiAccountGroup, DaiPrivilegedDomain};
 pub use self::range::{
     DaiIgnoredRange, DaiRangeCandidate, DaiRangeCandidateEvidence, DaiRangeError,
 };
@@ -1571,6 +1593,9 @@ pub(crate) struct Dai<'d> {
     account_evidence: Map<'d>,
     account_devices: Map<'d>,
     account_sids: Map<'d>,
+    account_changes: Map<'d>,
+    privileged_members: Map<'d>,
+    privileged_baselines: Map<'d>,
     logons: Map<'d>,
     logon_sessions: Map<'d>,
     account_sessions: Map<'d>,
@@ -1682,6 +1707,9 @@ impl<'d> Dai<'d> {
             account_evidence: Map::open(db, super::DAI_ACCOUNT_EVIDENCE)?,
             account_devices: Map::open(db, super::DAI_ACCOUNT_DEVICES)?,
             account_sids: Map::open(db, super::DAI_ACCOUNT_SIDS)?,
+            account_changes: Map::open(db, super::DAI_ACCOUNT_CHANGES)?,
+            privileged_members: Map::open(db, super::DAI_PRIVILEGED_MEMBERS)?,
+            privileged_baselines: Map::open(db, super::DAI_PRIVILEGED_BASELINES)?,
             logons: Map::open(db, super::DAI_LOGONS)?,
             logon_sessions: Map::open(db, super::DAI_LOGON_SESSIONS)?,
             account_sessions: Map::open(db, super::DAI_ACCOUNT_SESSIONS)?,
@@ -2035,6 +2063,7 @@ impl<'d> Dai<'d> {
             if settings.is_kind_enabled(host_state) && !stored.is_kind_enabled(host_state) {
                 self.confirm_controllers(txn, customer_id, &settings, now)?;
             }
+            self.forget_switched_off(txn, customer_id, &settings, now)?;
             Ok(settings)
         })
     }

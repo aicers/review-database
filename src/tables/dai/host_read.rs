@@ -163,7 +163,7 @@ impl Dai<'_> {
     /// Returns the current device `device` names and its endpoints, in id
     /// order, as `snapshot` holds them, or `None` if it names no device of the
     /// customer.
-    fn endpoints_of_device(
+    pub(super) fn endpoints_of_device(
         &self,
         snapshot: &Snapshot<'_>,
         customer: u32,

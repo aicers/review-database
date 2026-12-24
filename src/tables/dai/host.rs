@@ -30,7 +30,8 @@
 //! Two kinds of observations wait: the end of a logon that closes no session,
 //! for 24 hours (see `logon_session`), and a record of the log of an endpoint
 //! that is not known to be a domain controller or not, until it is (see
-//! `domain_controller`).
+//! `domain_controller`). At a domain controller a change of a group that every domain
+//! has also waits until its group table tells the domain (see `privileged_member`).
 //!
 //! # Status and gaps
 //!
@@ -64,7 +65,7 @@ use super::{
     address_site::AddressSource,
     cursor::DAY,
     customer_key,
-    domain_controller::DaiDomainController,
+    domain_controller::{DaiDomainController, Released},
     hash::host_body_hash,
     host_logon::HostLogons,
     kind_from_number, kind_number,
@@ -72,6 +73,7 @@ use super::{
         CounterSubject, DaiBatchError, DaiCounterKind, IdHash, MAX_STRING_LEN, check_part,
         check_slot_start, decode_counter_key,
     },
+    privileged_member::needs_group_table,
     retention::HistoryStarts,
     status::DaiDailyCount,
 };
@@ -236,7 +238,7 @@ pub(super) enum State {
     /// Not yet applied; the backlog.
     Unapplied,
     /// The end of a logon that closes no session yet, or a record of the log of a
-    /// domain controller not yet known to be one.
+    /// domain controller not yet known to be one, or whose domain is not known.
     Waiting,
     /// Applied.
     Applied,
@@ -764,26 +766,30 @@ impl Dai<'_> {
         Ok(waiting)
     }
 
-    /// Makes unapplied again, within `txn`, up to `max_count` of the records of the
-    /// log of `endpoint` that wait, the earliest slots first, if `released` says so,
-    /// which is asked only if there are any. Returns how many it did and whether
-    /// more wait.
+    /// Makes unapplied again, within `txn`, those of the records of the log of
+    /// `endpoint` that wait which `released` says, which is asked only if there are any.
+    /// It looks at up to `max_count` of them after the key `last`, the earliest slots
+    /// first. Returns how many it made unapplied, and the key of the last one it looked
+    /// at if there are more after it and any are to be released.
     ///
     /// The scan is not tracked. An application that has another one wait read the
-    /// os table of the endpoint and the settings for update, by which `released`
-    /// decides, so one that commits after them conflicts.
+    /// os table of the endpoint, its group table if it waits for that, and the settings
+    /// for update, by which `released` decides, so one that commits after them conflicts.
     pub(super) fn release_dc_records(
         &self,
         txn: &Txn<'_>,
         (customer, endpoint): (u32, Uuid),
+        last: Option<&[u8]>,
         max_count: usize,
-        released: impl FnOnce() -> Result<bool>,
-    ) -> Result<(usize, bool)> {
+        released: impl FnOnce() -> Result<Released>,
+    ) -> Result<(usize, Option<Box<[u8]>>)> {
         let prefix = waiting_prefix(customer, DaiObservationKind::DcLog, endpoint);
+        // The first key after `last` is that with a zero byte more.
+        let start = last.map_or_else(|| prefix.clone(), |last| [last, &[0]].concat());
         let mut rows = txn.iter_rows(
             &self.host_observations,
             within(&prefix),
-            IteratorMode::Start,
+            IteratorMode::From(&start, Direction::Forward),
         );
         let keys = rows
             .by_ref()
@@ -797,21 +803,30 @@ impl Dai<'_> {
             .context("cannot read DAI host observations")?
             .is_some();
         drop(rows);
-        if keys.is_empty() || !released()? {
-            return Ok((0, false));
+        if keys.is_empty() {
+            return Ok((0, None));
         }
+        let released = released()?;
+        if released == Released::None {
+            return Ok((0, None));
+        }
+        let mut count = 0;
         for key in &keys {
             let Some(mut row) = Self::get_row::<ObservationRow>(txn, &self.host_observations, key)?
             else {
                 // Retention deleted it since the scan.
                 continue;
             };
+            if released == Released::NeedingNoGroupTable && needs_group_table(&row) {
+                continue;
+            }
             row.waiting_since = None;
             let (id, _) = ObservationId::decode(key)?;
             let states = (State::Waiting, State::Unapplied);
             self.move_host_observation(txn, &id, states, &row)?;
+            count += 1;
         }
-        Ok((keys.len(), more))
+        Ok((count, keys.into_iter().next_back().filter(|_| more)))
     }
 
     // ---- Applying ----

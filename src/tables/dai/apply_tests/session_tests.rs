@@ -1487,6 +1487,7 @@ fn a_session_is_read_with_everything_it_has() {
             remote_subject: None,
             end: None,
             end_reason: None,
+            is_administrator: None,
         },
         DaiLogonSession {
             key: keys[1],
@@ -1498,6 +1499,7 @@ fn a_session_is_read_with_everything_it_has() {
             remote_subject: Some("ip:203.0.113.5".to_string()),
             end: Some(h(11, 0)),
             end_reason: Some(Logoff),
+            is_administrator: None,
         },
     ];
     assert_eq!(sessions, expected);

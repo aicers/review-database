@@ -234,6 +234,7 @@ pub struct DaiResolvedAccount {
     pub account: Uuid,
     pub name: String,
     pub kind: super::account_read::DaiAccountKind,
+    /// The effective privilege, as [`DaiAccountListRow::privileged`](crate::DaiAccountListRow::privileged).
     pub privileged: bool,
     pub evidence_sources: Vec<DaiAccountEvidenceSource>,
 }

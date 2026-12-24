@@ -24,6 +24,14 @@
 //! with a recent group table states it, so that one endpoint that poses as a DC
 //! does not rename all accounts of a company.
 //!
+//! # The domains of an endpoint
+//!
+//! The members of the privileged groups go by the group table alone
+//! ([`Dai::fresh_dc_tables`], [`DomainTable`]): there the os table does not have to name
+//! the domain. The row of an endpoint keeps the SID of each domain for which a table or
+//! a record of it was used that way ([`EndpointRow::dc_domains`]), so that a denial finds
+//! them whatever its table is by then. See `privileged_member`.
+//!
 //! # The first confirmation
 //!
 //! The row of an endpoint that is or ever was a confirmed DC says since when
@@ -63,7 +71,7 @@ use super::{
 /// The role a domain controller gives as its `domain_role`.
 pub(super) const DOMAIN_CONTROLLER: &str = "domain_controller";
 /// How long after it was last confirmed a group table is recent: 3 hours.
-const RECENT_AGE: i64 = 3 * HOUR;
+pub(super) const RECENT_AGE: i64 = 3 * HOUR;
 /// One hour, in nanoseconds.
 const HOUR: i64 = DAY / 24;
 /// The least time by which the seen time of the latest record of the log of an
@@ -72,7 +80,7 @@ const RECORD_STEP: i64 = HOUR;
 /// The least time by which a statement moves the time of a domain: one day.
 const STATED_STEP: i64 = DAY;
 /// What the SID of a group of a directory domain starts with.
-const DOMAIN_SID_START: &str = "S-1-5-21-";
+pub(super) const DOMAIN_SID_START: &str = "S-1-5-21-";
 /// What the SID of the group Domain Admins ends in.
 const DOMAIN_ADMINS_END: &str = "-512";
 /// The characters that no DNS name of a domain holds and that would make an
@@ -135,6 +143,17 @@ pub(super) enum DcBelief {
     Unchecked,
     /// It is not known yet: they wait.
     Undecided,
+}
+
+/// Which of the waiting records of the log of an endpoint are to be applied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Released {
+    /// None: it is not known yet what they are worth.
+    None,
+    /// All but the changes of groups that every domain has, which wait for the group
+    /// table that tells the domain of the endpoint.
+    NeedingNoGroupTable,
+    All,
 }
 
 /// What decides whether an endpoint is a domain controller.
@@ -212,6 +231,28 @@ struct Statement {
 /// its domain, and the groups.
 pub(super) type RecentGroups = (Uuid, String, Vec<DaiHostGroupRow>);
 
+/// The group table of an endpoint, if it gives a domain.
+pub(super) struct DomainTable {
+    pub(super) endpoint: Uuid,
+    /// The SID of the domain.
+    pub(super) domain: String,
+    pub(super) confirmed_at: i64,
+    pub(super) partial: bool,
+    pub(super) groups: Vec<DaiHostGroupRow>,
+}
+
+/// Returns the SID of the domain that a group table with `groups` gives: that of its
+/// group Domain Admins without the last part, or `None` if it has no such group or
+/// those of two domains.
+fn domain_sid(groups: &[DaiHostGroupRow]) -> Option<&str> {
+    let mut sids = groups.iter().filter_map(|group| {
+        let domain = group.sid.as_deref()?.strip_suffix(DOMAIN_ADMINS_END)?;
+        domain.starts_with(DOMAIN_SID_START).then_some(domain)
+    });
+    let sid = sids.next()?;
+    sids.all(|other| other == sid).then_some(sid)
+}
+
 /// Returns the domain that an os table with the domain `name` and a group table
 /// with `groups` state, or `None` if they state none: the group table has no group
 /// Domain Admins, or those of two domains, or the name is a `NetBIOS` one, without
@@ -221,13 +262,8 @@ fn stated_domain(name: Option<&str>, groups: &[DaiHostGroupRow]) -> Option<Domai
     if !name.contains('.') || name.contains(FORBIDDEN_NAME_CHARS) {
         return None;
     }
-    let mut sids = groups.iter().filter_map(|group| {
-        let domain = group.sid.as_deref()?.strip_suffix(DOMAIN_ADMINS_END)?;
-        domain.starts_with(DOMAIN_SID_START).then_some(domain)
-    });
-    let sid = sids.next()?;
-    sids.all(|other| other == sid).then(|| Domain {
-        sid: sid.to_string(),
+    Some(Domain {
+        sid: domain_sid(groups)?.to_string(),
         name: name.to_ascii_uppercase(),
     })
 }
@@ -366,34 +402,56 @@ impl Dai<'_> {
             let mut controller = self.controller_in(txn, (customer, endpoint), now)?;
             controller.row.dc_denied = denied;
             let is_confirmed = controller.is_confirmed(&settings);
-            let changed = self.change_endpoint(txn, customer, endpoint, |row| {
+            let mut changed = self.change_endpoint(txn, customer, endpoint, |row| {
                 row.dc_denied = denied;
                 if is_confirmed {
                     row.dc_first_confirmed.get_or_insert(now);
                 }
             })?;
+            if denied {
+                let domains = &controller.row.dc_domains;
+                changed |= self.forget_denied_domains(txn, customer, domains, now)?;
+            } else if changed && is_confirmed {
+                self.evaluate_domain_of(txn, (customer, endpoint), &settings, now)?;
+            }
             #[cfg(test)]
             super::run_before_commit_hook(self.db);
             Ok(((), changed))
         })
     }
 
-    /// Records within `txn` that `endpoint` is a confirmed DC at `now` under
-    /// `settings`, if it is one and never was before.
-    fn confirm_controller(
+    /// Evaluates, within `txn` at `now`, the members of the privileged groups of the
+    /// domain that the group table of `endpoint`, a confirmed DC, gives, if any.
+    fn evaluate_domain_of(
         &self,
         txn: &Txn<'_>,
         (customer, endpoint): (u32, Uuid),
         settings: &DaiSettings,
         now: i64,
     ) -> Result<()> {
+        match self.domain_table_in(txn, (customer, endpoint), now)? {
+            Some(table) => self.evaluate_domain(txn, customer, &table.domain, settings, now),
+            None => Ok(()),
+        }
+    }
+
+    /// Records within `txn` that `endpoint` is a confirmed DC at `now` under
+    /// `settings`, if it is one and never was before, and returns whether it is.
+    fn confirm_controller(
+        &self,
+        txn: &Txn<'_>,
+        (customer, endpoint): (u32, Uuid),
+        settings: &DaiSettings,
+        now: i64,
+    ) -> Result<bool> {
         let controller = self.controller_in(txn, (customer, endpoint), now)?;
-        if controller.is_confirmed(settings) {
+        let is_confirmed = controller.is_confirmed(settings);
+        if is_confirmed {
             self.change_endpoint(txn, customer, endpoint, |row| {
                 row.dc_first_confirmed.get_or_insert(now);
             })?;
         }
-        Ok(())
+        Ok(is_confirmed)
     }
 
     /// Records within `txn`, for each of the customer's endpoints that `settings`,
@@ -458,38 +516,64 @@ impl Dai<'_> {
 
     /// Makes unapplied again, at `now`, the records of the log of each of
     /// `endpoints` that wait, if it is no longer undecided what they are worth, in
-    /// transactions of at most [`ROWS_PER_TRANSACTION`] records, until none is left.
+    /// transactions of at most [`ROWS_PER_TRANSACTION`] records, until all were looked
+    /// at once.
     ///
     /// A denial releases none: it counts when a record is applied. Nor does it matter
     /// whether device identification is on.
     pub(super) fn release_dc_log(&self, customer: u32, endpoints: &[Uuid], now: i64) -> Result<()> {
         for &endpoint in endpoints {
+            let mut last: Option<Box<[u8]>> = None;
             loop {
-                let more = self.write_if(|txn| {
-                    let (count, more) = self.release_dc_records(
+                let next = self.write_if(|txn| {
+                    let (count, next) = self.release_dc_records(
                         txn,
                         (customer, endpoint),
+                        last.as_deref(),
                         ROWS_PER_TRANSACTION,
-                        || {
-                            let Some(settings) = self.stored_host_settings(txn, customer)? else {
-                                return Ok(false);
-                            };
-                            let controller = self.controller_in(txn, (customer, endpoint), now)?;
-                            Ok(controller.is_decided(&settings))
-                        },
+                        || self.released_in(txn, (customer, endpoint), now),
                     )?;
                     #[cfg(test)]
                     if count > 0 {
                         super::run_before_commit_hook(self.db);
                     }
-                    Ok((more, count > 0))
+                    Ok((next, count > 0))
                 })?;
-                if !more {
+                if next.is_none() {
                     break;
                 }
+                last = next;
             }
         }
         Ok(())
+    }
+
+    /// Returns which of the records of the log of `endpoint` that wait are to be applied
+    /// at `now`, with what decides that read for update within `txn`.
+    fn released_in(
+        &self,
+        txn: &Txn<'_>,
+        (customer, endpoint): (u32, Uuid),
+        now: i64,
+    ) -> Result<Released> {
+        let Some(settings) = self.stored_host_settings(txn, customer)? else {
+            return Ok(Released::None);
+        };
+        let controller = self.controller_in(txn, (customer, endpoint), now)?;
+        if !controller.is_decided(&settings) {
+            return Ok(Released::None);
+        }
+        // Applied before the group table is there, the others would only wait again.
+        let is_controller = settings.is_kind_enabled(DaiObservationKind::HostState)
+            && controller.os.as_ref().is_some_and(UsableOs::is_controller);
+        if is_controller
+            && self
+                .domain_table_in(txn, (customer, endpoint), now)?
+                .is_none()
+        {
+            return Ok(Released::NeedingNoGroupTable);
+        }
+        Ok(Released::All)
     }
 
     // ---- Domains ----
@@ -518,13 +602,99 @@ impl Dai<'_> {
         if !UsableOs(rows.into_iter().next()).is_controller() {
             return Ok(());
         }
-        self.confirm_controller(txn, (customer, endpoint), settings, now)?;
-        match self.statement_in(txn, (customer, endpoint), settings, now)? {
-            Some(statement) => {
-                self.state_domain(txn, (customer, endpoint), &statement.domain, settings, now)
-            }
-            None => Ok(()),
+        if !self.confirm_controller(txn, (customer, endpoint), settings, now)? {
+            return Ok(());
         }
+        if let Some(statement) = self.statement_in(txn, (customer, endpoint), settings, now)? {
+            self.state_domain(txn, (customer, endpoint), &statement.domain, settings, now)?;
+        }
+        self.evaluate_domain_of(txn, (customer, endpoint), settings, now)
+    }
+
+    /// Returns the group table of `endpoint` if it gives a domain, usable or not, as
+    /// `reader` sees it.
+    pub(super) fn domain_table(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        (customer, endpoint): (u32, Uuid),
+    ) -> Result<Option<DomainTable>> {
+        let id = groups_of(endpoint);
+        let Some(head) = self.host_table_head_seen_by(reader, customer, id)? else {
+            return Ok(None);
+        };
+        let DaiHostRows::Group(groups) = self.host_table_rows(reader, customer, id)? else {
+            bail!("the group table of an endpoint has rows of another one");
+        };
+        Ok(domain_sid(&groups)
+            .map(str::to_string)
+            .map(|domain| DomainTable {
+                endpoint,
+                domain,
+                confirmed_at: head.confirmed_at,
+                partial: head.partial,
+                groups,
+            }))
+    }
+
+    /// Returns the group table of `endpoint` if it is usable at `now` and gives a
+    /// domain, whatever its os table says, reading its row and the head of the table for
+    /// update within `txn`.
+    pub(super) fn domain_table_in(
+        &self,
+        txn: &Txn<'_>,
+        (customer, endpoint): (u32, Uuid),
+        now: i64,
+    ) -> Result<Option<DomainTable>> {
+        let row = self.endpoint_in(txn, customer, endpoint)?;
+        let is_usable = self
+            .host_table_head_in(txn, customer, groups_of(endpoint))?
+            .is_some_and(|head| row.is_usable(head.confirmed_at, now));
+        if !is_usable {
+            return Ok(None);
+        }
+        self.domain_table(txn, (customer, endpoint))
+    }
+
+    /// Returns the *fresh* group tables of the confirmed DCs under `settings`, in the
+    /// order of their endpoints, with what they are decided from read for update within
+    /// `txn`: those that are usable, give a domain, were confirmed at most
+    /// [`RECENT_AGE`] before `now`, and not before `HostState` and device identification
+    /// were last turned on. The complete ones are the recent ones for the members of
+    /// groups, for which the os table does not have to name a domain.
+    ///
+    /// The scan of the endpoints is not tracked, but whoever has one become a DC of a
+    /// domain meanwhile conflicts (see `privileged_member`).
+    pub(super) fn fresh_dc_tables(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        settings: &DaiSettings,
+        now: i64,
+    ) -> Result<Vec<DomainTable>> {
+        let enabled = settings.effective_enable_time(DaiObservationKind::HostState);
+        let oldest = now
+            .saturating_sub(RECENT_AGE)
+            .max(enabled.unwrap_or(i64::MIN));
+        self.lock_dc_domains(txn, customer)?;
+        let mut tables = Vec::new();
+        for (key, value) in Self::scan(&self.endpoints, txn, &customer_key(customer))? {
+            let row: EndpointRow = super::super::deserialize(&value)?;
+            // Most endpoints are no domain controller, and are not read for update.
+            if row.dc_first_confirmed.is_none() {
+                continue;
+            }
+            let (_, endpoint) = decode_endpoint_key(&key)?;
+            let id = (customer, endpoint);
+            if self.controller_in(txn, id, now)?.is_confirmed(settings)
+                && let Some(table) = self.domain_table_in(txn, id, now)?
+                && table.confirmed_at >= oldest
+            {
+                tables.push(table);
+            }
+        }
+        #[cfg(test)]
+        DC_TABLE_SCANS.with(|count| count.set(count.get() + 1));
+        Ok(tables)
     }
 
     /// Returns the statement of `endpoint` at `now`, with what it is decided from
@@ -714,6 +884,13 @@ impl Dai<'_> {
             Ok(super::super::deserialize::<DomainRow>(value)?.stated)
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often the fresh tables of a customer were looked for in this thread.
+    pub(super) static DC_TABLE_SCANS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 fn os_of(endpoint: Uuid) -> DaiHostTableId {

@@ -164,13 +164,25 @@ fn lists_aliases_filters_by_id_and_revision_edits() {
     );
     let updated = f
         .store
-        .update_dai_account(CUSTOMER, old, 0, None, Some(true))
+        .update_dai_account(
+            CUSTOMER,
+            old,
+            0,
+            None,
+            Some(DaiOperatorPrivilege::Privileged),
+        )
         .unwrap();
     assert_eq!(updated.revision, 1);
     assert_eq!(updated.kind_source, DaiAccountKindSource::Name);
     assert_eq!(
         f.store
-            .update_dai_account(CUSTOMER, alice, 0, None, Some(false))
+            .update_dai_account(
+                CUSTOMER,
+                alice,
+                0,
+                None,
+                Some(DaiOperatorPrivilege::NotPrivileged)
+            )
             .unwrap_err()
             .downcast::<DaiAccountError>()
             .unwrap(),
@@ -185,7 +197,13 @@ fn lists_aliases_filters_by_id_and_revision_edits() {
     let before = f.rows(super::super::super::super::DAI_ACCOUNTS);
     assert_eq!(
         f.store
-            .update_dai_account(CUSTOMER, alice, 2, Some(DaiAccountKind::User), Some(true))
+            .update_dai_account(
+                CUSTOMER,
+                alice,
+                2,
+                Some(DaiAccountKind::User),
+                Some(DaiOperatorPrivilege::Privileged)
+            )
             .unwrap(),
         updated
     );
@@ -209,7 +227,13 @@ fn lists_aliases_filters_by_id_and_revision_edits() {
     );
     assert!(
         f.store
-            .update_dai_account(CUSTOMER, machine, 0, None, Some(true))
+            .update_dai_account(
+                CUSTOMER,
+                machine,
+                0,
+                None,
+                Some(DaiOperatorPrivilege::Privileged)
+            )
             .unwrap()
             .privileged
     );
@@ -774,7 +798,13 @@ fn chained_alias_cursors_and_customer_isolation() {
     );
     assert_eq!(
         f.store
-            .update_dai_account(CUSTOMER + 1, account, 0, None, Some(true))
+            .update_dai_account(
+                CUSTOMER + 1,
+                account,
+                0,
+                None,
+                Some(DaiOperatorPrivilege::Privileged)
+            )
             .unwrap_err()
             .downcast::<DaiAccountError>()
             .unwrap(),

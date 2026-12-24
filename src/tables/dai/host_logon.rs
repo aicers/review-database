@@ -44,11 +44,13 @@ use taken_back::TakenBack;
 use super::{
     Dai, Txn,
     account::{LogonKey, LogonOutcome, LogonProtocol},
+    account_change::{AccountEdits, ChangeOrigin},
     address_site::{AddressSite, AddressSource, SiteRules},
     binding::Bindings,
     change_feed::is_learning,
     cursor::date_of,
     device::{Identifier, device_key},
+    domain_controller::DomainTable,
     host::{ObservationId, ObservationRow},
     host_account::HostAccounts,
     host_range::{HostRangeEvidence, HostRanges, logon_address},
@@ -102,6 +104,14 @@ pub(super) struct HostLogons<'a> {
     /// When the latest record of the domain controller log of each endpoint was last
     /// seen, and whether any was used unchecked.
     dc_logs: BTreeMap<Uuid, (i64, bool)>,
+    /// The SID of the domain that the usable group table of each domain controller
+    /// looked up gives, if it has one.
+    dc_domains: HashMap<Uuid, Option<String>>,
+    /// The fresh group tables of the domain controllers, once they were needed: finding
+    /// them reads all endpoints.
+    dc_tables: Option<Vec<DomainTable>>,
+    /// The changes of the privilege of accounts.
+    edits: AccountEdits,
 }
 
 impl<'a> HostLogons<'a> {
@@ -163,6 +173,9 @@ impl<'a> HostLogons<'a> {
             ranges: HostRanges::new(dai, txn, customer, now)?,
             taken_back: TakenBack::default(),
             dc_logs: BTreeMap::new(),
+            dc_domains: HashMap::new(),
+            dc_tables: None,
+            edits: AccountEdits::new(customer, now, ChangeOrigin::Observation),
         }))
     }
 
@@ -248,6 +261,7 @@ impl<'a> HostLogons<'a> {
             self.dai
                 .see_dc_log(self.txn, self.customer, endpoint, seen, unchecked)?;
         }
+        self.edits.finish(self.dai, self.txn)?;
         let settings = self.accounts.settings();
         self.taken_back
             .settle(self.dai, self.txn, self.customer, settings, self.now)

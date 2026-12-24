@@ -2,8 +2,9 @@
 //!
 //! A ticket is a successful authentication of an account at the address of the
 //! client. What it is worth, or whether it waits, is decided by `domain_controller`
-//! from what is known of the endpoint then, and never again. A change of a group's
-//! members goes by the same decision and does nothing yet.
+//! from what is known of the endpoint then, and never again. A change of the members of
+//! a privileged group goes by the same decision; what it does is in
+//! `privileged_member`. One of any other group does nothing.
 //!
 //! No error message or log line here holds an account name, a SID or the address
 //! of a client.
@@ -22,6 +23,7 @@ use crate::tables::dai::{
     host::{ObservationId, ObservationRow},
     host_evidence::DcMachine,
     host_range::HostRangeEvidence,
+    privileged_member::{MemberEvent, is_told_by_recent},
 };
 
 /// A ticket of a domain controller log.
@@ -61,8 +63,8 @@ fn is_machine_identifier(name: &CanonicalName) -> bool {
 
 impl HostLogons<'_> {
     /// Applies the record `id` of a domain controller log, stored as `row`, or has
-    /// it wait if nothing tells yet whether the endpoint is a domain controller.
-    /// Returns whether it was applied.
+    /// it wait if nothing tells yet whether the endpoint is a domain controller, or
+    /// which domain it is of if the record needs that. Returns whether it was applied.
     pub(super) fn apply_dc_record(
         &mut self,
         id: &ObservationId,
@@ -88,21 +90,88 @@ impl HostLogons<'_> {
             .or_insert((row.last_seen, false));
         *seen = row.last_seen.max(*seen);
         *unchecked |= is_unchecked;
-        match belief {
-            DcBelief::Undecided => {
-                self.dai.wait_host_observation(self.txn, id, self.now)?;
-                return Ok(false);
-            }
-            DcBelief::Ignored => {}
+        let event = MemberEvent::of(row);
+        if ticket.is_none() && event.is_none() {
+            // Whatever the endpoint is, a change of any other group does nothing.
+            return Ok(true);
+        }
+        let is_applied = match belief {
+            DcBelief::Undecided => false,
+            DcBelief::Ignored => true,
             DcBelief::Confirmed | DcBelief::Unchecked => {
                 if let Some(ticket) = ticket {
                     let evidence = HostRangeEvidence::DcLog;
                     self.count_address(id.endpoint, evidence, ticket.client, row)?;
                     self.apply_ticket(id.endpoint, &ticket, row, belief)?;
                 }
+                match event {
+                    Some(event) if belief == DcBelief::Confirmed => {
+                        self.apply_event(id.endpoint, &event)?
+                    }
+                    _ => true,
+                }
             }
+        };
+        if !is_applied {
+            self.dai.wait_host_observation(self.txn, id, self.now)?;
         }
+        Ok(is_applied)
+    }
+
+    /// Applies `event` of the log of `endpoint`, a confirmed domain controller, to its
+    /// domain. Returns `false`, having done nothing, if the event names no domain and no
+    /// usable group table of the endpoint gives one.
+    ///
+    /// Without such a table the endpoint is a domain controller of the domain it was
+    /// used for last, or, if there is none, of the one the event names. An event of a
+    /// group of another domain does nothing.
+    fn apply_event(&mut self, endpoint: Uuid, event: &MemberEvent<'_>) -> Result<bool> {
+        let (dai, txn, customer) = (self.dai, self.txn, self.customer);
+        let of_table = self.domain_of_table(endpoint)?;
+        let domain = if let Some(named) = event.domain() {
+            let own = match of_table {
+                Some(domain) => Some(domain),
+                None => dai
+                    .endpoint_in(txn, customer, endpoint)?
+                    .dc_domains
+                    .into_iter()
+                    .next_back(),
+            };
+            if own.is_some_and(|own| own != named) {
+                return Ok(true);
+            }
+            named.to_string()
+        } else {
+            let Some(domain) = of_table else {
+                return Ok(false);
+            };
+            domain
+        };
+        let settings = self.accounts.settings();
+        let (tables, now) = (&mut self.dc_tables, self.now);
+        let is_told = || {
+            let tables = match tables {
+                Some(tables) => tables,
+                none => none.insert(dai.fresh_dc_tables(txn, customer, settings, now)?),
+            };
+            Ok(is_told_by_recent(tables, &domain, event.group()))
+        };
+        let source = (customer, endpoint);
+        dai.apply_member_event(txn, source, &domain, event, is_told, &mut self.edits)?;
         Ok(true)
+    }
+
+    /// Returns the SID of the domain that the usable group table of `endpoint` gives, or
+    /// `None` without one, read the first time.
+    fn domain_of_table(&mut self, endpoint: Uuid) -> Result<Option<String>> {
+        if let Some(domain) = self.dc_domains.get(&endpoint) {
+            return Ok(domain.clone());
+        }
+        let source = (self.customer, endpoint);
+        let table = self.dai.domain_table_in(self.txn, source, self.now)?;
+        let domain = table.map(|table| table.domain);
+        self.dc_domains.insert(endpoint, domain.clone());
+        Ok(domain)
     }
 
     /// Applies `ticket` of the log of `endpoint`, stored as `row`: to the device and
@@ -167,7 +236,7 @@ impl HostLogons<'_> {
         if belief == DcBelief::Confirmed
             && let Some(sid) = ticket.proven_sid()
         {
-            dai.see_account_sid(txn, customer, sid, account, last)?;
+            dai.see_account_sid(txn, customer, sid, account, last, &mut self.edits)?;
         }
         Ok(())
     }

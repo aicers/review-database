@@ -60,7 +60,8 @@
 //!   controller. It is not in the backlog, and its row keeps the time it began to
 //!   wait. The end of a logon becomes applied once it closes a session or has
 //!   waited for too long; the other becomes unapplied again, see "Domain
-//!   controllers" below.
+//!   controllers" below. A change of a group can also wait for the group table of a
+//!   domain controller, see "Privileged accounts" below.
 //!
 //! Applying an observation marks it. A logon that started, or one over the
 //! network, also finds or creates the account it names; see "The accounts of
@@ -504,9 +505,12 @@
 //!   receipt.
 //! - [`Store::set_dai_domain_controller_denied`] denies an endpoint, or takes that
 //!   back. A denial releases no observation: it counts when one is applied. What the
-//!   endpoint led to before stays.
-//! - A change of the members of a group (`DcGroupMember`) goes by the same rules and
-//!   has no effect yet.
+//!   endpoint led to before stays, but for the members of the privileged groups of a
+//!   domain without another DC.
+//! - A change of the members of a privileged group (`DcGroupMember`) goes by the same
+//!   rules, but has an effect only at a confirmed DC, and may wait for its group table
+//!   too; see "Privileged accounts" below. One of any other group has none and does not
+//!   wait.
 //!
 //! ## The domains
 //!
@@ -582,6 +586,7 @@
 //!   not merged.
 //! - A SID follows its account when a `NetBIOS` mapping merges it, and goes with it when
 //!   it expires.
+//! - It is not deleted for its age while it is a current member of a privileged group.
 //!
 //! ## Limits of the records
 //!
@@ -593,6 +598,177 @@
 //!   policy it last reported.
 //! - A host logon with a SID of a known domain is named by that also for a customer
 //!   whose DCs send no `DcLog` observations, as long as they send their host state.
+//! - Observations applied by a release before this one are not applied again.
+//!
+//! # Privileged accounts
+//!
+//! A domain controller (DC) knows who is privileged: its group table lists the members
+//! of the privileged groups, and its log has each change of one. An account is
+//! **privileged** by two parts in its row:
+//!
+//! - the *operator value* ([`DaiOperatorPrivilege`](crate::DaiOperatorPrivilege)), which
+//!   [`Store::update_dai_account`] sets: privileged, not privileged, or not set;
+//! - its *groups*: the privileged groups in which a SID that `dai account sids` leads to
+//!   the account is a current member.
+//!
+//! The operator value decides if it is set, and otherwise whether there is any group.
+//! This *effective* privilege is what the account list with its filter, the accounts of
+//! [`Store::dai_resolve`] and the first use of a device in the change feed go by.
+//!
+//! Three tables hold what is known. An online restore refuses an older backup lacking one
+//! of them, without a format-version change or migration:
+//!
+//! - `dai privileged members`, keyed by (customer, domain SID, group SID, member SID):
+//!   when a member was first seen, when and by whom it was added, when it was removed and
+//!   whether by an event or a table, and which of the two brought it in. A member without
+//!   a removal is *current*. No account is created for a member or for who added it, and
+//!   an empty SID is skipped;
+//! - `dai privileged baselines`, keyed by (customer, domain SID): the time of the first
+//!   recent table of the domain;
+//! - `dai account changes`; see "The changes of an account" below.
+//!
+//! ## The groups and the domains
+//!
+//! The privileged groups of a domain are its Domain Admins (`<domain SID>-512`), Schema
+//! Admins (`-518`) and Enterprise Admins (`-519`), and the Administrators (`S-1-5-32-544`)
+//! and Backup Operators (`S-1-5-32-551`) of its DCs.
+//!
+//! The domain of a DC here is the SID that its usable group table, complete or partial,
+//! gives as under "The domains" above. Unlike there, the `domain` of the os table plays no
+//! part. A table with such groups of two domains, or with none, is not used.
+//!
+//! The row of an endpoint keeps each domain for which a table or an event of it was used
+//! here. Without a usable group table that gives a domain, the endpoint is a DC of the one
+//! used last.
+//!
+//! ## What the tables do
+//!
+//! A domain is *evaluated* when an os or group table of one of its confirmed DCs is stored
+//! or confirmed, and when the denial of one is taken back, but never while device
+//! identification or `HostState` is off. Only the group tables of confirmed DCs count that
+//! are usable, were confirmed at most 3 hours before "now", and not before device
+//! identification and `HostState` were last turned on. A complete one of these is
+//! *recent* here. A group whose `members` are absent was not reported: for it the table
+//! counts as neither having nor lacking anybody. A group without a row in a complete table
+//! has no members. In this order:
+//!
+//! 1. **Baseline.** If the domain has none and there is a recent table, this evaluation
+//!    sets it.
+//! 2. **Add.** A member in a recent table that has no row becomes current. Its time of
+//!    addition is the `confirmed_at` of the table, the earliest one of several, or absent
+//!    if this evaluation sets the baseline: such a member was there before.
+//! 3. **Bring back.** A removed member becomes current again only if a recent table
+//!    confirmed more than 3 hours after the removal has it. After a removal by an event its
+//!    time of addition stays as it was; after one by a table it is that of this table, or
+//!    absent if this evaluation sets the baseline.
+//! 4. **Add from partial tables.** A member in a partial table that still has no row
+//!    becomes current. Its time of addition is the `confirmed_at` of the table, also before
+//!    the domain has a baseline. A partial table does nothing else.
+//! 5. **Remove.** A current member is removed, at the latest `confirmed_at` of the recent
+//!    tables that report the group, if there are any, none of them has it, and it was added,
+//!    or else first seen, before the `confirmed_at` of each. Without such a table nobody is
+//!    removed, however long that lasts.
+//!
+//! So a DC that lags behind another one neither removes a new member nor brings back a
+//! removed one, and a domain whose DCs are cut off keeps its members. An evaluation that
+//! finds no difference writes nothing.
+//!
+//! ## What the events do
+//!
+//! A `DcGroupMember` has an effect only for a privileged group and at a confirmed DC. One of
+//! any other group never waits. One of a `-512`, `-518` or `-519` group of another domain
+//! than the DC's has none; if no domain is known of the DC, that of the group is taken. One
+//! of `S-1-5-32-544` or `S-1-5-32-551` names no domain: without a usable group table that
+//! gives one it *waits*, also when the endpoint is processed, until that table is there, the
+//! os table gives another role, or `HostState` is off. Like any observation it is deleted 7
+//! days after its receipt.
+//!
+//! The time of an event is its `time`, or the last seen time of the observation.
+//!
+//! - An event earlier than the stored time of addition or removal changes nothing. Of an
+//!   addition and a removal at one time the addition counts, whichever is applied first,
+//!   and of two additions at one time the actor stored first stays.
+//! - An addition makes the member current, with the time and the actor of the event, also if
+//!   it is current already.
+//! - A removal counts only if the domain has no recent table that reports the members of the
+//!   group. Then it takes effect at once, and is stored also of a member without a row, so
+//!   that an earlier addition applied later does not bring it in. Otherwise the tables
+//!   decide, and the event has no effect: forged removals must not hide a privileged
+//!   account.
+//!
+//! ## Switching off and denying
+//!
+//! - When device identification or `HostState` is turned off, the baselines are deleted and
+//!   the members stay. The first recent table after both are on again sets a new baseline.
+//! - When `DcLog` and `HostState` are both off, the members are deleted too, and no account
+//!   has groups. The operator values stay.
+//! - When an endpoint is denied as a DC, its tables and events no longer count. If every
+//!   endpoint for which the domain is recorded is denied then, the members and the baseline
+//!   of the domain are deleted. Otherwise the remaining DCs decide at the next evaluation.
+//!
+//! Each happens in the transaction of the settings save or the denial.
+//!
+//! ## The groups of an account
+//!
+//! They are right after every commit, whether the member, the SID or the account came first.
+//! When a SID moves to another account because the account was renamed in the directory,
+//! the groups that rest on it move along, those that another SID gives stay, and so do the
+//! operator values of both. When a `NetBIOS` mapping merges an account, the survivor has the
+//! groups of both, and keeps its operator value or, without one, takes that of the merged
+//! account. A change of the groups or the operator value increments the revision of the
+//! account.
+//!
+//! [`Store::dai_privileged_domains`] gives the domains with the numbers of their members.
+//!
+//! ## The changes of an account
+//!
+//! `dai account changes`, keyed by (customer, account, time, sequence number), holds:
+//!
+//! | Change | Content | Origin |
+//! | --- | --- | --- |
+//! | privilege | effective privilege, operator value and groups, before and after | `Observation` for tables, events and SIDs; `Operator` for an edit, a denial and a settings save; `Mapping` for a merge |
+//! | kind | kind before and after | `Operator` |
+//! | renamed in the directory | on both accounts: the other one, and which has the new name | `Observation` |
+//! | renamed by a mapping | canonical name before and after | `Mapping` |
+//! | merged | on the survivor: id and name of the merged account, and its operator value if it was discarded | `Mapping` |
+//!
+//! - One transaction writes at most one privilege change per account, from the state before
+//!   it to the state after it, and none if the two are equal.
+//! - The time is when the change was made here. If the "now" of its writer is not later than
+//!   the last change of the account, the change gets the time of that one and the next
+//!   sequence number, so each "before" is the previous "after". A change of the origin
+//!   `Observation` also has the time of its event, table or record, the latest of several.
+//! - [`Store::dai_account_changes`] reads them, those of the accounts merged into the account
+//!   included. They are kept for the history period.
+//!
+//! ## The administrators of a host
+//!
+//! An administrator of a single host is no privileged account, and nothing is stored of one.
+//! [`Store::dai_device_administrators`] reads them from the usable user and group tables of
+//! the endpoints of a device, and the logon sessions tell whether their account is one:
+//!
+//! - the users with `privileged` and the members of the groups with `privileged`. The account
+//!   of one is that of its SID in `dai account sids`, else that of its name by the rules of
+//!   "Which account a logon names", if it exists. On Windows a name without a domain whose
+//!   SID is of neither a known domain nor that of the users of the host names no account;
+//! - the accounts in one of the three privileged groups that a domain has of its own, if that
+//!   group is a member of such a local group, as Domain Admins usually are.
+//!
+//! ## Limits of the privileged accounts
+//!
+//! - Members that are groups are not expanded: an account that is privileged only through a
+//!   group within a group is not marked. A member SID that is known neither as an account
+//!   nor as a group cannot be told apart. The same goes for the administrators of a host,
+//!   but for the groups named above.
+//! - If the first table of a domain is partial, its members count as added at that time,
+//!   although they may have been members long before.
+//! - A partial table is stored with the rows it lacks kept from the table before. Until a
+//!   complete table arrives, a member of such a row counts although it may be gone, if it has
+//!   no row here.
+//! - If a table shows an addition before its event is applied, the time is that of the table
+//!   and the actor is not known.
+//! - Whether the account of a session is an administrator is judged by the present tables,
+//!   not by those of the time of the session.
 //! - Observations applied by a release before this one are not applied again.
 //!
 //! # Endpoints
@@ -1800,19 +1976,20 @@ use review_protocol::types::{
 use uuid::Uuid;
 
 use crate::{
-    DaiAccountDetail, DaiAccountFilter, DaiAccountKind, DaiAccountListRow, DaiActivityChange,
-    DaiBulkContextEdit, DaiCheckMatch, DaiCheckMatchKey, DaiCheckSettings, DaiChecks,
-    DaiCollectionStatus, DaiConflict, DaiConflictKey, DaiConflictState, DaiCoverage,
-    DaiCustomerChecks, DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit,
-    DaiDeviceDetail, DaiDeviceEndpoint, DaiDeviceFilter, DaiDeviceHost, DaiDeviceListRow,
-    DaiDeviceLogon, DaiDeviceLogonKey, DaiDeviceTag, DaiDuplicateCandidate,
-    DaiDuplicateCandidatePageKey, DaiEndpointAddress, DaiEndpointReport, DaiEndpointReportTimes,
-    DaiFeedPage, DaiFeedRequest, DaiHostBacklog, DaiHostCollectionStatus, DaiHostGap, DaiHostPage,
-    DaiHostPort, DaiHostSnapshotOutcome, DaiHostSoftware, DaiHostState, DaiIdentifier,
-    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
-    DaiLogonSession, DaiLogonSessionKey, DaiMergeRun, DaiNames, DaiNetbiosRealm, DaiNetbiosRealms,
-    DaiNetworkSite, DaiNetworkSites, DaiOperatorClassification, DaiPage, DaiPageRequest,
-    DaiPendingHead, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiReportedEndpoint,
+    DaiAccountChange, DaiAccountChangeKey, DaiAccountDetail, DaiAccountFilter, DaiAccountKind,
+    DaiAccountListRow, DaiActivityChange, DaiBulkContextEdit, DaiCheckMatch, DaiCheckMatchKey,
+    DaiCheckSettings, DaiChecks, DaiCollectionStatus, DaiConflict, DaiConflictKey,
+    DaiConflictState, DaiCoverage, DaiCustomerChecks, DaiDeviceChange, DaiDeviceChangeKey,
+    DaiDeviceCheck, DaiDeviceContextEdit, DaiDeviceDetail, DaiDeviceEndpoint, DaiDeviceFilter,
+    DaiDeviceHost, DaiDeviceListRow, DaiDeviceLogon, DaiDeviceLogonKey, DaiDeviceTag,
+    DaiDuplicateCandidate, DaiDuplicateCandidatePageKey, DaiEndpointAddress, DaiEndpointReport,
+    DaiEndpointReportTimes, DaiFeedPage, DaiFeedRequest, DaiHostAdministrators, DaiHostBacklog,
+    DaiHostCollectionStatus, DaiHostGap, DaiHostPage, DaiHostPort, DaiHostSnapshotOutcome,
+    DaiHostSoftware, DaiHostState, DaiIdentifier, DaiImportOutcome, DaiImportRow,
+    DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey, DaiLogonSession, DaiLogonSessionKey,
+    DaiMergeRun, DaiNames, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites,
+    DaiOperatorClassification, DaiOperatorPrivilege, DaiPage, DaiPageRequest, DaiPendingHead,
+    DaiPrivilegedDomain, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiReportedEndpoint,
     DaiResolveAnswer, DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult,
     DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSharedMac, DaiSite,
     DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
@@ -1889,7 +2066,11 @@ impl Store {
     /// [`store_dai_host_status`](Self::store_dai_host_status)). One that turns
     /// `HostState` on records, for each endpoint that is a confirmed domain
     /// controller by that for the first time, that it is one since the time of the
-    /// write; see "Domain controllers" in the module documentation of `dai`.
+    /// write; see "Domain controllers" in the module documentation of `dai`. One that
+    /// leaves `device_account_identification` or `HostState` off deletes the baselines of
+    /// the customer's privileged groups, and one that leaves both `DcLog` and `HostState`
+    /// off their members, so that no account has groups any more; see "Privileged
+    /// accounts" there.
     ///
     /// Turning `device_account_identification` on also moves, in the same
     /// transaction, every existing DAI cursor row of the customer's sensors
@@ -2397,8 +2578,9 @@ impl Store {
     ///   row; its name index and bare-name index entries
     ///   are removed; the survivor keeps its own forms first and adds the
     ///   merged account's, up to 16, widens its first and last seen times,
-    ///   is privileged if either was, keeps its kind and kind source and
-    ///   has its revision incremented; the merged account is deleted and
+    ///   has the privileged groups of both, keeps its operator value of the
+    ///   privilege or, if it has none, takes the merged account's, keeps its
+    ///   kind and kind source and has its revision incremented; the merged account is deleted and
     ///   its id becomes an *alias* of the survivor, changed at `now`, and
     ///   every alias that pointed at it points at the survivor.
     ///
@@ -2410,7 +2592,10 @@ impl Store {
     /// name, or none. A merge is never undone: changing a mapping to
     /// another realm or removing it leaves every account as it is, and
     /// later observations are named by the new mapping, or as `D\NAME`
-    /// again. No device version or change entry is written.
+    /// again. No device version or device change is written. Both a rename and a
+    /// merge are in the change history of the account that is left, where the merged
+    /// account's own changes are found too
+    /// ([`dai_account_changes`](Self::dai_account_changes)).
     ///
     /// The transaction reads and increments the customer's `dai site policy
     /// guard`, and writes the settings every slot application reads for
@@ -2509,9 +2694,9 @@ impl Store {
     /// guard again, which a split or a merge racing the deletion wrote; then
     /// its pending `NetBIOS` logons, `NetBIOS` realm table with its learned
     /// realms, account aliases, logons, logon sessions in both tables, account
-    /// evidence, the devices its accounts used, the accounts of its SIDs, account
-    /// bare-name and name
-    /// index entries, accounts and counters (its per-server and per-endpoint
+    /// evidence, the devices its accounts used, the members and baselines of its
+    /// privileged groups, the accounts of its SIDs, account bare-name and name
+    /// index entries, accounts, the changes of the accounts and counters (its per-server and per-endpoint
     /// account cap counts and creation tallies included), with any account and
     /// session that
     /// [`apply_dai_host_observations`](Self::apply_dai_host_observations)
@@ -2839,11 +3024,16 @@ impl Store {
     /// after the merge that made it and as long as later evidence keeps its
     /// account seen, each `dai account devices` row whose last time is longer
     /// ago than the period, so that the account's next use of the device is a
-    /// first use again, each row of `dai account sids` whose time is longer ago than
-    /// the period, and then each account last seen longer ago than the
-    /// period that no logon, logon session, account evidence row, alias,
+    /// first use again, each member of a privileged group removed more than 30 days ago
+    /// that no usable group table of a present or past domain controller of its domain,
+    /// not denied, still has, each account change whose time is longer ago than the
+    /// period, each row of `dai account sids` whose time is longer ago than
+    /// the period and whose SID is no current member of a privileged group, and then each
+    /// account last seen longer ago than the period that is in no privileged group and
+    /// that no logon, logon session, account evidence row, alias,
     /// `dai account devices` row, account binding or device account session refers to, with its
-    /// canonical name and bare-name index entries and its SIDs; an account a row still
+    /// canonical name and bare-name index entries, its SIDs and its changes. A current
+    /// member of a privileged group is never deleted. An account a row still
     /// refers to stays, and one whose alias this run deleted goes in the same
     /// run when nothing else refers to it. A step that changes a binding or
     /// evidence row reads the address's IP state for update first and writes it
@@ -3233,7 +3423,8 @@ impl Store {
     ///   `host/` prefix. An account whose name part ends in `$` is a
     ///   machine account, any other a user account, whatever the form
     ///   (`CORP\PC01$` and `PC01$` are machine accounts); its kind source
-    ///   is the name, and it is not privileged. It keeps the first 16
+    ///   is the name, and it is not privileged: it has no operator value, and only a
+    ///   SID gives it groups. It keeps the first 16
     ///   distinct texts it was seen as (the account text, trimmed, case as
     ///   received, as `corp\alice`, `alice@corp.local` or `alice`; the
     ///   source's realm or domain that rule 6 applies to the canonical name
@@ -3365,7 +3556,7 @@ impl Store {
     ///     string write none;
     ///   - `AccountFirstDevice`, if it is the first use of a device by an
     ///     account (see *Devices used*), or `PrivilegedAccountFirstDevice`
-    ///     instead if the account is marked privileged at that time;
+    ///     instead if the account is privileged at that time;
     ///   - `ConflictOpened`, if it creates a conflict or adds a device to
     ///     one, also to one that is open, with the conflict's id, the kind of
     ///     its identifier and all devices it has then.
@@ -4226,7 +4417,7 @@ impl Store {
     /// `options` applies to every item. `with_explanation` includes the
     /// explanation above. With `with_accounts`, `accounts` is present and
     /// contains at most 16 current accounts, with canonical names, kinds,
-    /// privilege flags and distinct sources in enum order. Without it the
+    /// effective privilege and distinct sources in enum order. Without it the
     /// field is absent and no account data is read. Accounts come from RADIUS
     /// bindings at the address, RADIUS sessions of the answered device, and
     /// accepted Kerberos or successful NTLM account evidence at the address, and
@@ -5208,7 +5399,9 @@ impl Store {
     /// account, counts logons on the device of the domain controller, is evidence of
     /// the account at the client's address, and, for a machine account, does to the
     /// bindings there what a verified O4 does. Only a confirmed domain controller also
-    /// tells the account of a SID. [`process_dai_endpoints`](Self::process_dai_endpoints)
+    /// tells the account of a SID and changes the members of the privileged groups of its
+    /// domain, by the rules of "Privileged accounts" there; such a change can wait for its
+    /// group table too. [`process_dai_endpoints`](Self::process_dai_endpoints)
     /// makes the records that wait unapplied again.
     ///
     /// A start makes a *session*, an end closes one or waits, and logons and `sudo`
@@ -5509,7 +5702,9 @@ impl Store {
     ///
     /// Storing an os or group table of a confirmed domain controller also records that
     /// it is one, if it is the first time, and updates the DNS name of the domain the
-    /// two tables state in `dai domains`; see "Domain controllers" there.
+    /// two tables state in `dai domains`; see "Domain controllers" there. It also brings
+    /// the members of the privileged groups of the domain, and the accounts they are, in
+    /// line with the tables of its domain controllers; see "Privileged accounts" there.
     ///
     /// Storing an interface table of a server, or an os table that makes a server of
     /// its endpoint, also counts the addresses in the interface table that are in no
@@ -5560,9 +5755,9 @@ impl Store {
     /// at that time. A partial one stays partial. A confirmed interface table also
     /// has the last times of its MACs in `dai host macs` moved and, if it is the
     /// first usable one of its endpoint, `now` recorded as when it was received. A
-    /// confirmed os or group table does what storing it does to `dai domains`, and a
-    /// confirmed interface or os table counts the addresses of a server as storing it
-    /// does.
+    /// confirmed os or group table does what storing it does to `dai domains` and to the
+    /// members of the privileged groups, and a confirmed interface or os table counts
+    /// the addresses of a server as storing it does.
     ///
     /// The method reads the customer's `dai site policy guard` row and its
     /// settings for update, so a confirmation racing a settings write or the
@@ -5652,12 +5847,17 @@ impl Store {
     ///
     /// From then on the endpoint is no confirmed domain controller, and none of its
     /// `DcLog` observations has an effect when it is applied. What they did before
-    /// stays: the accounts, their SIDs and the names of domains. A mark releases no
+    /// stays: the accounts, their SIDs and the names of domains. Only the members and the
+    /// baseline of the privileged groups of a domain are deleted, in the same transaction,
+    /// if every endpoint that is or once was a confirmed domain controller of it is denied
+    /// now; see "Privileged accounts" in the module documentation of `dai`. If the endpoint
+    /// is a confirmed domain controller once the mark is taken back, its tables count again
+    /// at once, unless device identification is off. A mark releases no
     /// observation that waits; one released later has no effect while the mark is
     /// there. Once it is taken back, the observations applied from then on count
     /// again, and those applied meanwhile do not. The mark can be set whatever the
     /// settings of the customer are. Setting it again changes nothing. See "Domain
-    /// controllers" in the module documentation of `dai`.
+    /// controllers" there.
     ///
     /// A call that races the application of observations, the storage of a table, a
     /// processing of the endpoint or a settings write has the result of one after
@@ -5791,8 +5991,9 @@ impl Store {
     /// After that transaction, for each of `endpoints` that has a usable os table, or if
     /// `HostState` is off, it makes the records of its domain controller log that wait
     /// unapplied again, by the rules of "Domain controllers" there. It does so in
-    /// transactions of at most 1,000 records, until none is left, whatever made the
-    /// endpoint known and whenever that was. So a call that fails in between leaves
+    /// transactions of at most 1,000 records, until it has looked at all, whatever made the
+    /// endpoint known and whenever that was. Those that wait for the group table of a
+    /// domain controller stay as they are until it is there. So a call that fails in between leaves
     /// only records that the next call with the endpoint releases.
     ///
     /// What step 5 and 6 change of the type, the OS family and the roles of a
@@ -6220,6 +6421,9 @@ impl Store {
     /// Starting ids follow aliases, and alias ids are ordered by change time then id.
     /// The row of an account local to an endpoint has NAME as its name, and gives the endpoint
     /// and the device that is on now, if any; so do the other reads and the edit of accounts.
+    /// `privileged`, in the filter too, is the effective privilege. Each privileged group of an
+    /// account is given with its name and when a table last had the member; "Privileged
+    /// accounts" in the documentation of the DAI module tells where the groups come from.
     /// # Errors
     /// Returns an error if reading the database fails.
     pub fn dai_accounts(
@@ -6275,7 +6479,10 @@ impl Store {
     /// session is and how it ends. One that nothing ended is given as expired from
     /// 30 days after its start on, and as open before. An old account id is
     /// followed to the current account, and an old device id, in the remote
-    /// subject too, to the current device.
+    /// subject too, to the current device. Whether the account is an administrator of the
+    /// host is told by the tables the endpoint has now, as
+    /// [`dai_device_administrators`](Self::dai_device_administrators) reads them, each once
+    /// per call.
     ///
     /// # Errors
     ///
@@ -6381,9 +6588,14 @@ impl Store {
     ) -> Result<DaiNames> {
         self.dai().names_by_id(customer_id, devices, accounts)
     }
-    /// Edits kind and privilege atomically, following aliases, without changing any device version.
-    /// Giving a kind sets its source to Operator. Only a change to kind, source or privilege
-    /// increments revision; equal edits write nothing. Privilege-only edits preserve kind source.
+    /// Edits kind and operator privilege atomically, following aliases, without changing any
+    /// device version. Leaving one out keeps it, so an edit of the kind alone never changes the
+    /// privilege. With [`DaiOperatorPrivilege::NotSet`] the groups of the account decide again.
+    /// Giving a kind sets its source to Operator. Only a change to kind, source or operator
+    /// privilege increments revision; equal edits write nothing. Privilege-only edits preserve
+    /// kind source. A change of the kind and one of the operator privilege are each in the
+    /// change history of the account
+    /// ([`dai_account_changes`](Self::dai_account_changes)), at the time of the write.
     /// An edit of an account local to an endpoint changes no account of another endpoint.
     /// # Errors
     /// Returns `DaiAccountError` for unknown ids, stale revisions (including stored revision),
@@ -6395,11 +6607,77 @@ impl Store {
         account: Uuid,
         expected_revision: u64,
         kind: Option<DaiAccountKind>,
-        privileged: Option<bool>,
+        privilege: Option<DaiOperatorPrivilege>,
     ) -> Result<DaiAccountListRow> {
-        self.dai()
-            .update_account(customer_id, account, expected_revision, kind, privileged)
+        self.dai().update_account(
+            customer_id,
+            account,
+            expected_revision,
+            kind,
+            privilege,
+            &now_nanos,
+        )
     }
+    /// Returns the changes of the account `account` names, or `None` if it names no
+    /// account of the customer, from one snapshot, following aliases.
+    ///
+    /// They are those of its privilege, its kind and its name, and the merges of others into
+    /// it; see "Privileged accounts" in the documentation of the DAI module. Those of the
+    /// accounts merged into it are included, each with the account it was recorded under. The
+    /// newest come first, those of one time by sequence number descending and then by that
+    /// account ascending. A page holds at most
+    /// [`DAI_ACCOUNT_CHANGE_MAX_ROWS`](crate::DAI_ACCOUNT_CHANGE_MAX_ROWS) rows; the cursor
+    /// is exclusive. `total` counts the changes of all pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_account_changes(
+        &self,
+        customer_id: u32,
+        account: Uuid,
+        page: &DaiPageRequest<DaiAccountChangeKey>,
+    ) -> Result<Option<DaiPage<DaiAccountChange>>> {
+        self.dai().account_changes_of(customer_id, account, page)
+    }
+
+    /// Returns the directory domains of the customer whose privileged groups are known, by
+    /// SID, from one snapshot: those with a baseline or a member, also a removed one.
+    ///
+    /// Each has the numbers of its current members and of those of them that are groups,
+    /// each member counted once however many groups have it. The five privileged groups of
+    /// the domain are in neither. A member counts as a group if no account has its SID, and
+    /// the SID is that of a group in a group table of a domain controller that is not
+    /// denied, or one that every domain uses for a group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_privileged_domains(&self, customer_id: u32) -> Result<Vec<DaiPrivilegedDomain>> {
+        self.dai().privileged_domains(customer_id)
+    }
+
+    /// Returns the administrators of the hosts of the device `device` names, one entry per
+    /// endpoint now on it in id order, from one snapshot, or `None` if it names no device of
+    /// the customer. An old device id is followed to the current device.
+    ///
+    /// They are read from the user and group tables of each endpoint that are usable at
+    /// `now`, by the rules of "The administrators of a host" in the documentation of the DAI
+    /// module. An endpoint without such a table has an entry without it, whose
+    /// administrators may be missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_device_administrators(
+        &self,
+        customer_id: u32,
+        device: Uuid,
+        now: i64,
+    ) -> Result<Option<Vec<DaiHostAdministrators>>> {
+        self.dai().device_administrators(customer_id, device, now)
+    }
+
     /// Sets the device's only machine account, following device aliases.
     /// Trims and ASCII-uppercases NAME$@REALM: exactly one @, a nonempty realm,
     /// and a single NAME component of at least two characters without slash or backslash.

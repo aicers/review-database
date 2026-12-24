@@ -104,7 +104,7 @@ impl Dai<'_> {
         self.apply_device_retention(now, &starts)?;
         self.apply_netbios_retention(now, &starts)?;
         self.apply_radius_retention(now, &starts)?;
-        self.apply_account_retention(&starts)
+        self.apply_account_retention(now, &starts)
     }
 
     /// Reads the start of the history period of every customer at `now`.

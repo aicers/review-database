@@ -227,13 +227,13 @@ pub enum DaiFeedChange {
         product: String,
         version: String,
     },
-    /// An account not marked privileged then was used on a device for the
+    /// An account not privileged then was used on a device for the
     /// first time.
     AccountFirstDevice {
         account: DaiFeedAccount,
         device: DaiFeedDevice,
     },
-    /// An account marked privileged then was used on a device for the first
+    /// An account privileged then was used on a device for the first
     /// time.
     PrivilegedAccountFirstDevice {
         account: DaiFeedAccount,
@@ -422,7 +422,7 @@ impl FeedChange {
     /// Returns the change that `account`, whose row is `row`, used `device` for the
     /// first time.
     pub(super) fn first_use(row: &AccountRow, account: Uuid, device: Uuid) -> Self {
-        if row.privileged {
+        if row.is_privileged() {
             Self::PrivilegedAccountFirstDevice { account, device }
         } else {
             Self::AccountFirstDevice { account, device }
