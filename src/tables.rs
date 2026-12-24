@@ -4,6 +4,7 @@ mod allocation_test;
 mod backup_config;
 mod batch_info;
 mod category;
+mod channel;
 mod cluster;
 mod column_stats;
 mod config;
@@ -60,6 +61,9 @@ use serde::{Deserialize, Serialize};
 
 pub use self::agent::{Agent, AgentKind};
 pub use self::backup_config::{BackupConfig, BackupConfigUpdate};
+pub use self::channel::{
+    Channel, ChannelError, ChannelFields, ChannelMember, ChannelSegment, ChannelTable,
+};
 pub use self::cluster::Cluster;
 pub use self::column_stats::{ColumnStats, TopColumnsOfCluster, TopMultimaps};
 pub use self::config::{
@@ -256,6 +260,8 @@ use crate::{
 pub(super) const AGENTS: &str = "agents";
 pub(super) const BATCH_INFO: &str = "batch_info";
 pub(super) const CATEGORY: &str = "category";
+/// The channels of each customer: its names for capture points.
+pub(super) const CHANNELS: &str = "channels";
 pub(super) const CLUSTER: &str = "cluster";
 pub(super) const COLUMN_STATS: &str = "column stats";
 pub(super) const CONFIGS: &str = "configs";
@@ -660,13 +666,14 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 199] = [
+pub(crate) const MAP_NAMES: [&str; 200] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
     AGENTS,
     BATCH_INFO,
     CATEGORY,
+    CHANNELS,
     CLUSTER,
     COLUMN_STATS,
     CONFIGS,
@@ -868,6 +875,10 @@ pub(super) const WORKFLOW_TAGS: &[u8] = b"workflow tags";
 /// The last allocated model run id, as a big-endian `u32`; absent before the
 /// first run.
 pub(super) const MODEL_RUN_ID_COUNTER: &[u8] = b"model run id counter";
+/// The last assigned channel ID, as a big-endian `u32`; absent before the first
+/// channel. IDs are never reused, so the counter is kept apart from the channels
+/// it numbers.
+pub(super) const CHANNEL_ID_COUNTER: &[u8] = b"channel id counter";
 /// The last arrival time stamped on a detection event, in epoch nanoseconds
 /// as a big-endian `i64`; absent before the first event a build with the
 /// arrival index stored. It is written with every index row, so arrival
@@ -1111,6 +1122,12 @@ impl StateDb {
             .expect("table access requires a successfully opened StateDb");
         NetworkListTable::open(inner)
             .expect("StateDb::open initializes the network lists column family")
+    }
+
+    #[must_use]
+    pub(crate) fn channels(&self) -> ChannelTable<'_> {
+        ChannelTable::open(self.db())
+            .expect("StateDb::open creates the channels and meta column families")
     }
 
     #[must_use]
