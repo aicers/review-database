@@ -109,7 +109,7 @@ pub use self::dai::{
     DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit, DaiDeviceDetail, DaiDeviceEndpoint,
     DaiDeviceError, DaiDeviceFilter, DaiDeviceHost, DaiDeviceIdentifier, DaiDeviceListRow,
     DaiDeviceLogon, DaiDeviceLogonKey, DaiDeviceName, DaiDeviceTag, DaiDevicesByIdError,
-    DaiDhcpFingerprint, DaiDuplicateCandidate, DaiDuplicateCandidateError,
+    DaiDhcpFingerprint, DaiDomainController, DaiDuplicateCandidate, DaiDuplicateCandidateError,
     DaiDuplicateCandidatePageKey, DaiDuplicateCandidateState, DaiDuplicateDevice,
     DaiDuplicateEvidence, DaiEarlierIdentifier, DaiEarlierOwner, DaiEndpointAddress,
     DaiEndpointDailyCount, DaiEndpointHardware, DaiEndpointMissingSettings, DaiEndpointReport,
@@ -135,9 +135,9 @@ pub use self::dai::{
     DaiServerRange, DaiService, DaiSettings, DaiSettingsUpdate, DaiSharedFingerprint, DaiSharedIp,
     DaiSharedIpCandidate, DaiSharedIpCandidateError, DaiSharedIpCandidateState, DaiSharedIpEntry,
     DaiSharedIps, DaiSharedMac, DaiSharedName, DaiSite, DaiSiteActiveQuery, DaiSiteCollection,
-    DaiSiteCoverage, DaiSoftware, DaiSoftwareProduct, DaiSoftwareProductVersion, DaiStoreOutcome,
-    DaiSubjectKind, DaiSubnetCoverage, DaiTimeRange, DaiUnknownFingerprint, DaiUnknownSiteNetwork,
-    DaiValueChange, DaiVdiState, DaiVerdict, dai_network_digest,
+    DaiSiteCoverage, DaiSoftware, DaiSoftwareProduct, DaiSoftwareProductVersion, DaiStatedDomain,
+    DaiStoreOutcome, DaiSubjectKind, DaiSubnetCoverage, DaiTimeRange, DaiUnknownFingerprint,
+    DaiUnknownSiteNetwork, DaiValueChange, DaiVdiState, DaiVerdict, dai_network_digest,
 };
 pub(crate) use self::engine_instance::{
     DetectorIdMarks, EngineExclusionCounts, EngineInstances, Row as EngineInstanceRow,
@@ -408,6 +408,8 @@ pub(super) const DAI_ACCOUNT_BARE_NAMES: &str = "dai account bare names";
 pub(super) const DAI_ACCOUNT_EVIDENCE: &str = "dai account evidence";
 /// The first and last time each account used each device.
 pub(super) const DAI_ACCOUNT_DEVICES: &str = "dai account devices";
+/// The account of each SID; see `dai::account_sid`.
+pub(super) const DAI_ACCOUNT_SIDS: &str = "dai account sids";
 /// The logon counts of each account.
 pub(super) const DAI_LOGONS: &str = "dai logons";
 /// The logon sessions of each endpoint; see `dai::logon_session`.
@@ -473,6 +475,9 @@ pub(super) const DAI_HOST_MACS: &str = "dai host macs";
 /// The binding evidence that does not come from sensors, keyed by customer,
 /// site, IP, first time, kind and identifier hash; see `dai::host_evidence`.
 pub(super) const DAI_HOST_EVIDENCE: &str = "dai host evidence";
+/// The DNS name of each directory domain, keyed by customer and domain SID; see
+/// `dai::domain_controller`.
+pub(super) const DAI_DOMAINS: &str = "dai domains";
 /// The pairs of devices to be merged without an operator, keyed by customer
 /// and the two device ids, the smaller first; see `dai::auto_merge`.
 pub(super) const DAI_MERGE_QUEUE: &str = "dai merge queue";
@@ -625,7 +630,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 189] = [
+pub(crate) const MAP_NAMES: [&str; 191] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -815,6 +820,8 @@ pub(crate) const MAP_NAMES: [&str; 189] = [
     DAI_MERGE_QUEUE,
     DAI_MERGE_BLOCKS,
     DAI_HOST_EVIDENCE,
+    DAI_ACCOUNT_SIDS,
+    DAI_DOMAINS,
 ];
 
 // Keys for the meta map.

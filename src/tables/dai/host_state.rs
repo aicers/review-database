@@ -45,6 +45,11 @@
 //! endpoints (see `endpoint_link`), which reads the interface and os tables
 //! here.
 //!
+//! # Domain controllers
+//!
+//! Storing or confirming an os or group table of a domain controller also records
+//! what they state of its domain (see `domain_controller`).
+//!
 //! Every write reads the customer's guard and settings for update, as the
 //! other writes of host evidence do, so a settings save or a customer's
 //! deletion racing it conflicts.
@@ -589,6 +594,12 @@ fn collects_host_state(settings: &DaiSettings) -> bool {
         && settings.is_kind_enabled(DaiObservationKind::HostState)
 }
 
+/// Returns whether `table` is one of the two that tell of a domain controller and
+/// its domain.
+fn is_of_domain(table: DaiHostTable) -> bool {
+    matches!(table, DaiHostTable::Os | DaiHostTable::Group)
+}
+
 impl Dai<'_> {
     /// Stores one part of a snapshot of a host state table received at `now`,
     /// as
@@ -648,7 +659,8 @@ impl Dai<'_> {
             endpoint: snapshot.endpoint,
             table: snapshot.rows.table(),
         };
-        if !collects_host_state(&self.host_settings(txn, customer)?) {
+        let settings = self.host_settings(txn, customer)?;
+        if !collects_host_state(&settings) {
             return Ok(Attempt::Refused(Refusal::Disabled));
         }
         if !self.is_endpoint_of(txn, customer, id.endpoint)? {
@@ -699,6 +711,9 @@ impl Dai<'_> {
             self.delete_held_set(txn, &key, set)?;
         }
         let lossy = self.replace_table(txn, id, stored.as_ref(), snapshot, rows, now)?;
+        if is_of_domain(id.table) {
+            self.follow_dc_tables(txn, customer, id.endpoint, &settings, now)?;
+        }
         Ok(Attempt::Replaced { lossy })
     }
 
@@ -877,7 +892,8 @@ impl Dai<'_> {
         let customer = confirmation.customer_id;
         self.write_if(|txn| {
             let mut need_full = Vec::new();
-            if !collects_host_state(&self.host_settings(txn, customer)?) {
+            let settings = self.host_settings(txn, customer)?;
+            if !collects_host_state(&settings) {
                 return Ok((need_full, false));
             }
             let mut own_endpoints: HashMap<Uuid, bool> = HashMap::new();
@@ -921,6 +937,9 @@ impl Dai<'_> {
                                     head.confirmed_at,
                                     now,
                                 )?;
+                            }
+                            if is_of_domain(id.table) {
+                                self.follow_dc_tables(txn, customer, id.endpoint, &settings, now)?;
                             }
                             written = true;
                         }

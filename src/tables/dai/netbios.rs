@@ -35,8 +35,8 @@
 //!
 //! An application of host observations does the same: it reads the guard for
 //! update first, maps the domain accounts it names, and creates them as above.
-//! It teaches no mapping. A session it adds writes the row of its account, like
-//! a logon. The local accounts of endpoints have no domain, so no
+//! It teaches no mapping. A session or a SID it adds writes the row of its account,
+//! like a logon. The local accounts of endpoints have no domain, so no
 //! mapping changes one, also one of a domain equal to an endpoint's host name.
 
 use std::{
@@ -54,9 +54,8 @@ use uuid::Uuid;
 use super::{
     Dai, DaiConfigError, KeyReader, KeyWriter, ROWS_PER_TRANSACTION, Txn,
     account::{
-        AccountEvidenceSource, AccountKind, AccountRow, LogonRow, MAX_FORMS, account_evidence_key,
-        account_key, decode_account_evidence_key, decode_account_key, decode_logon_key, logon_key,
-        name_key,
+        AccountKind, AccountRow, LogonRow, MAX_FORMS, account_evidence_key, account_key,
+        decode_account_evidence_key, decode_account_key, decode_logon_key, logon_key, name_key,
     },
     customer_key,
     device::{EvidenceRow, decode_evidence_key},
@@ -602,8 +601,8 @@ impl Dai<'_> {
     /// Merges, within `txn`, the account `account` of the row `row` into the
     /// account `survivor` at the time `now`: moves its logons, its sessions and
     /// the devices it used, widens and writes the survivor, deletes the account
-    /// with its name index entries and writes its alias. Its account evidence,
-    /// the evidence rows naming it and the aliases pointing at it are moved by
+    /// with its name index entries and writes its alias. Its account evidence, its
+    /// SIDs, the evidence rows naming it and the aliases pointing at it are moved by
     /// [`repoint_account_references`](Self::repoint_account_references).
     fn merge_account(
         &self,
@@ -669,7 +668,7 @@ impl Dai<'_> {
         )
     }
 
-    /// Moves, within `txn`, every account evidence row, evidence row logon
+    /// Moves, within `txn`, every account evidence row, SID, evidence row logon
     /// key and alias of the customer naming an account `merged` maps to the
     /// account it was merged into.
     ///
@@ -685,23 +684,19 @@ impl Dai<'_> {
         self.repoint_radius_accounts(txn, customer, merged)?;
         let prefix = customer_key(customer);
         for (key, _) in Self::scan(&self.account_evidence, txn, &prefix)? {
-            let (_, site, ip, time, account) = decode_account_evidence_key(&key)?;
-            let Some(survivor) = merged.get(&account) else {
+            let row = decode_account_evidence_key(&key)?;
+            let Some(survivor) = merged.get(&row.account) else {
                 continue;
             };
-            let Some(source) =
-                Self::get_row::<AccountEvidenceSource>(txn, &self.account_evidence, &key)?
-            else {
+            if Self::get_row::<()>(txn, &self.account_evidence, &key)?.is_none() {
                 continue;
-            };
-            let target = account_evidence_key(customer, &site, ip, time, *survivor);
-            if Self::get_row::<AccountEvidenceSource>(txn, &self.account_evidence, &target)?
-                .is_none()
-            {
-                Self::put_row(txn, &self.account_evidence, &target, &source)?;
             }
+            let address = (row.site.as_str(), row.ip);
+            let target = account_evidence_key(customer, address, row.time, *survivor, row.source);
+            Self::put_row(txn, &self.account_evidence, &target, &())?;
             Self::delete_row(txn, &self.account_evidence, &key)?;
         }
+        self.repoint_account_sids(txn, customer, merged)?;
 
         let names_account = |row: &EvidenceRow| {
             row.logon

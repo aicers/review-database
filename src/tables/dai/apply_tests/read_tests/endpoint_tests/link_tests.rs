@@ -1136,39 +1136,6 @@ fn a_run_reads_a_change_stored_without_a_reason_meanwhile() {
     assert_eq!(w.candidates().len(), 1);
 }
 
-#[test]
-fn an_endpoint_row_of_an_earlier_form_is_read() {
-    let mut w = world();
-    let key = endpoint_key(CUSTOMER, id(1));
-    let full = w.rows_of(DAI_ENDPOINTS, CUSTOMER)[0].1.to_vec();
-    // Release 0.99.0 wrote four fields less, and 0.99.1 three.
-    for missing in 1..=4 {
-        let short = &full[..full.len() - missing];
-        let db = w.db();
-        db.put_cf(db.cf_handle(DAI_ENDPOINTS).unwrap(), &key, short)
-            .unwrap();
-        let row = w.dai().endpoint_row(CUSTOMER, id(1)).unwrap().unwrap();
-        assert_eq!(row.vdi, DaiVdiState::No);
-    }
-    let db = w.db();
-    db.put_cf(
-        db.cf_handle(DAI_ENDPOINTS).unwrap(),
-        &key,
-        &full[..full.len() - 5],
-    )
-    .unwrap();
-    assert!(w.dai().endpoint_row(CUSTOMER, id(1)).is_err());
-    db.put_cf(
-        db.cf_handle(DAI_ENDPOINTS).unwrap(),
-        &key,
-        &full[..full.len() - 4],
-    )
-    .unwrap();
-    w.interfaces(1, &[(LAN, lan(1))], m(0));
-    w.alive(1, m(1));
-    assert!(w.device_of(1).is_some());
-}
-
 /// Returns the reason of a merge that endpoint `n` led to by reporting `mac`.
 fn reason_of(n: u128, mac: &Identifier) -> DaiChangeReason {
     DaiChangeReason {

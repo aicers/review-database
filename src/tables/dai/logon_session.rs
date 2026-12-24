@@ -363,7 +363,7 @@ impl<'a> EndpointSessions<'a> {
         }
         timeline.read = read;
         let mut dropped = Vec::new();
-        for (id, row) in dai.waiting_host_observations(txn, customer, endpoint)? {
+        for (id, row) in dai.waiting_logon_observations(txn, customer, endpoint)? {
             if !row.is_waiting_at(now) {
                 dropped.push((id, row));
             } else if let Some((number, time)) = session_record(&row.body, DaiHostLogonPhase::End) {
@@ -501,10 +501,14 @@ impl Closer {
 }
 
 impl ObservationRow {
-    /// Returns whether the waiting observation still counts at `now`.
+    /// Returns whether the observation is a logon `end` that waits and still counts
+    /// at `now`. A record of the log of a domain controller that waits does so
+    /// without a limit of its own.
     pub(super) fn is_waiting_at(&self, now: i64) -> bool {
-        self.waiting_since
-            .is_some_and(|since| now <= since.saturating_add(WAITING_AGE))
+        matches!(self.body, DaiHostObservationBody::Logon { .. })
+            && self
+                .waiting_since
+                .is_some_and(|since| now <= since.saturating_add(WAITING_AGE))
     }
 }
 

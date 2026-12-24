@@ -1,5 +1,10 @@
 //! Optional account and address history reads for resolve.
-use std::{cell::RefCell, cmp::Reverse, collections::BTreeMap, net::IpAddr};
+use std::{
+    cell::{Cell, RefCell},
+    cmp::Reverse,
+    collections::BTreeMap,
+    net::IpAddr,
+};
 
 use anyhow::Result;
 use uuid::Uuid;
@@ -8,7 +13,7 @@ use super::{DaiAccountEvidenceSource, DaiPastIp, DaiResolvedAccount, ResolveCont
 use crate::tables::dai::{
     Dai, KeyReader,
     account::{
-        AccountEvidenceSource, AccountRow, account_evidence_key, account_key,
+        AccountEvidenceSource, AccountRow, account_evidence_range, account_key,
         decode_account_evidence_key,
     },
     device::{address_key, device_prefix},
@@ -141,27 +146,26 @@ impl Dai<'_> {
                     Ok((start, row))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let low = account_evidence_key(
-                customer,
-                site,
-                ip,
-                from.saturating_sub(ACCOUNT_LOOKBACK),
-                Uuid::nil(),
-            );
-            // Append a byte beyond the largest UUID so the upper time is inclusive,
-            // including i64::MAX without incrementing the timestamp.
-            let mut high = account_evidence_key(customer, site, ip, to, Uuid::from_u128(u128::MAX));
-            high.push(0);
+            let since = from.saturating_sub(ACCOUNT_LOOKBACK);
+            let (low, high) = account_evidence_range(customer, (site, ip), (since, to));
             let entries = RefCell::new(&mut entries);
             let seen = RefCell::new(std::collections::BTreeSet::new());
+            // The time and account of the last new one, whose other sources at the
+            // same time follow it.
+            let last = Cell::new(None);
             Self::range_where(
                 snapshot,
                 &self.account_evidence,
                 (&low, &high),
                 true,
-                ACCOUNT_LIMIT,
-                |key, value| {
-                    let (_, _, _, time, account) = decode_account_evidence_key(key)?;
+                // One more, which only ends the read.
+                ACCOUNT_LIMIT + 1,
+                |key, _| {
+                    let row = decode_account_evidence_key(key)?;
+                    let (time, account) = (row.time, row.account);
+                    if seen.borrow().len() == ACCOUNT_LIMIT && last.get() != Some((time, account)) {
+                        return Ok(true);
+                    }
                     let matches = match device {
                         Some(device) => bindings.iter().any(|(start, row)| {
                             row.device == device && in_effect_at(*start, row, time)
@@ -173,11 +177,11 @@ impl Dai<'_> {
                     if !matches {
                         return Ok(false);
                     }
-                    let source =
-                        match super::super::super::deserialize::<AccountEvidenceSource>(value)? {
-                            AccountEvidenceSource::Kerberos => DaiAccountEvidenceSource::Kerberos,
-                            AccountEvidenceSource::Ntlm => DaiAccountEvidenceSource::Ntlm,
-                        };
+                    let source = match row.source {
+                        AccountEvidenceSource::Kerberos => DaiAccountEvidenceSource::Kerberos,
+                        AccountEvidenceSource::Ntlm => DaiAccountEvidenceSource::Ntlm,
+                        AccountEvidenceSource::DcKerberos => DaiAccountEvidenceSource::DcKerberos,
+                    };
                     let id = self.add_resolved_account(
                         context,
                         &mut entries.borrow_mut(),
@@ -185,7 +189,11 @@ impl Dai<'_> {
                         time,
                         source,
                     )?;
-                    Ok(id.is_some_and(|id| seen.borrow_mut().insert(id)))
+                    let is_new = id.is_some_and(|id| seen.borrow_mut().insert(id));
+                    if is_new {
+                        last.set(Some((time, account)));
+                    }
+                    Ok(is_new)
                 },
             )?;
         }

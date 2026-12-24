@@ -712,14 +712,15 @@ fn a_mapping_merges_an_account_into_the_realm_one() {
             ),
         ]
     );
-    // The two account evidence rows have one key now; the survivor's
-    // stays.
+    // The two account evidence rows are of one time and account now, and both
+    // sources stay.
+    let at = (site, ip(CLIENT), m(2), survivor);
     assert_eq!(
         f.account_evidence(),
-        [(
-            (site, ip(CLIENT), m(2), survivor),
-            AccountEvidenceSource::Kerberos
-        )]
+        [
+            (at.clone(), AccountEvidenceSource::Kerberos),
+            (at, AccountEvidenceSource::Ntlm)
+        ]
     );
     assert_eq!(f.names(), [("ALICE@CORP.LOCAL".to_string(), survivor)]);
     assert_eq!(f.bare_names(), [("ALICE".to_string(), vec![survivor])]);

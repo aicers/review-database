@@ -223,6 +223,8 @@ pub enum DaiAccountEvidenceSource {
     Kerberos,
     /// A successful NTLM logon.
     Ntlm,
+    /// A Kerberos ticket in the log of a domain controller.
+    DcKerberos,
 }
 
 /// A current account seen for the resolved subject.
