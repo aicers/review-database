@@ -29,16 +29,21 @@
 //!
 //! A `p` that Replies of different sites would give different DUIDs gives none.
 //!
-//! Support is never taken back, and is decided from what is stored, so that it does
-//! not matter when an endpoint is processed, but for three cases, the first and the
-//! third only without a fresh interface table that tells whose the address is:
+//! Support is never taken back, and is decided from what is stored, so that it mostly
+//! does not matter when an endpoint is processed. It can matter above all in these cases:
 //!
-//! - Another device starts to report the address too. A processing before that links
-//!   by the earlier reports, while a first one after it asks only the latest and links
-//!   nothing.
+//! - Another device starts to report the address too, and no fresh interface table tells
+//!   whose it is. A processing before that links by the earlier reports, while a first
+//!   one after it asks only the latest and links nothing.
+//! - An interface table is taken between two reports of the address, and has neither the
+//!   address nor one that counts in its /64. It tells nothing of the earlier report, so
+//!   that a processing of that alone links if no other device reported the address then,
+//!   while a first one of both asks only the later, for which the table says no, and
+//!   links nothing.
 //! - The key is marked as duplicated after the reports. A processing before the mark
 //!   was stored links, while a first one after it leaves the reports out.
-//! - The devices of endpoints that reported the address at the same time change later.
+//! - The devices of endpoints that reported the address at the same time change later,
+//!   and no fresh interface table tells whose it is.
 //!   [`IdentifierRow::owner_at`](super::device::IdentifierRow::owner_at) gives those
 //!   the rows tell now. After a merge, or once the other endpoint got its first device
 //!   and that is the same, a first processing links, and so does one with an emptied

@@ -161,7 +161,7 @@ fn a_windows_host_has_local_and_domain_administrators() {
         listed(Some("Administrator"), &unknown, None),
         (
             Some("BOSS@CORP.EXAMPLE.COM".to_string()),
-            None,
+            Some(sid(RID)),
             Some(boss),
             Some(admins.clone()),
         ),
@@ -213,6 +213,77 @@ fn a_windows_host_has_local_and_domain_administrators() {
     );
     let none = f.store.dai_device_administrators(CUSTOMER, id(77), m(6));
     assert_eq!(none.unwrap(), None);
+}
+
+#[test]
+fn an_administrator_through_a_group_has_the_sid_that_is_in_that_group() {
+    const RID3: u32 = 1106;
+    let f = directory();
+    f.dc_role(DC, NOON);
+    // One account with two SIDs, each in groups of its own and both in one, and another
+    // account.
+    let members = [
+        (512, Some(&[RID][..])),
+        (518, Some(&[RID2, RID3])),
+        (519, Some(&[RID, RID2])),
+    ];
+    f.groups_at(DC, &members, NOON, false);
+    let boss = f.sid_named("boss", RID, m(1));
+    assert_eq!(f.sid_named("boss", RID2, m(2)), boss);
+    let carol = f.sid_named("carol", RID3, m(2));
+    let device = f.host_on(DC2, 1, "10.0.0.7", NOON);
+    f.put_os(DC2, Some("workstation"), Some(DNS), NOON);
+    let through = |name: &str, rid, account, number| {
+        (
+            Some(format!("{name}@{DNS}")),
+            Some(sid(rid)),
+            Some(account),
+            Some(sid(number)),
+        )
+    };
+    // The groups of the domain that are administrators of the host, and the accounts that
+    // are through them.
+    let mut both = vec![
+        through("BOSS", RID2, boss, 518),
+        through("CAROL", RID3, carol, 518),
+    ];
+    both.sort_unstable_by_key(|row| row.2);
+    let cases = [
+        (&[512][..], vec![through("BOSS", RID, boss, 512)]),
+        (&[518], both),
+        (&[519], vec![through("BOSS", RID, boss, 519)]),
+        // By the first group, once, and the groups in order.
+        (
+            &[519, 518, 512],
+            vec![
+                through("BOSS", RID, boss, 512),
+                through("CAROL", RID3, carol, 518),
+            ],
+        ),
+    ];
+    let mut time = m(3);
+    let mut administrators = |rids: &[u32]| {
+        let sids: Vec<_> = rids.iter().map(|rid| sid(*rid)).collect();
+        let listed: Vec<_> = sids.iter().map(|sid| (sid.as_str(), None)).collect();
+        let group = windows_group("S-1-5-32-544", true, Some(&listed));
+        time += MINUTE;
+        f.rows_at(DC2, DaiHostRows::Group(vec![group]), time, false);
+        f.administrators(device, time)
+    };
+    for (numbers, expected) in cases {
+        let found = administrators(numbers);
+        let (listed, through) = found.split_at(numbers.len());
+        assert!(listed.iter().all(|row| row.3.is_none()), "{numbers:?}");
+        assert_eq!(through, expected, "{numbers:?}");
+    }
+    // One the table lists itself, by either SID, is not listed again.
+    assert_eq!(
+        administrators(&[512, RID2]),
+        [
+            (None, Some(sid(RID2)), Some(boss), None),
+            (None, Some(sid(512)), None, None),
+        ]
+    );
 }
 
 #[test]

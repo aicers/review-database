@@ -755,7 +755,8 @@
 //!   "Which account a logon names", if it exists. On Windows a name without a domain whose
 //!   SID is of neither a known domain nor that of the users of the host names no account;
 //! - the accounts in one of the three privileged groups that a domain has of its own, if that
-//!   group is a member of such a local group, as Domain Admins usually are.
+//!   group is a member of such a local group, as Domain Admins usually are. The SID of one
+//!   is that by which the account is a member of the group.
 //!
 //! ## Limits of the privileged accounts
 //!
@@ -1544,7 +1545,7 @@
 //! DUIDs an endpoint supports when it is processed, when a Reply arrives, or whether
 //! that record is lost, as long as the periods and the evidence are stored, the
 //! interface table says the same of the address, and no device got the MAC in the DUID.
-//! There are three exceptions, see "When the time of processing matters" below.
+//! For exceptions, see "When the time of processing matters" below.
 //!
 //! Support is never taken back, also if a Release or the Reply of another client that
 //! was before `p` arrives after `p` was handled. A DUID *overlaps* once a second
@@ -1588,28 +1589,35 @@
 //!
 //! ## When the time of processing matters
 //!
-//! Which DUIDs an endpoint supports depends on when its reports are processed in three
-//! cases. The first and the third concern only an endpoint without a fresh interface
-//! table that tells whether the address is its own.
+//! Which DUIDs an endpoint supports can depend on when its reports are processed, above
+//! all in these cases:
 //!
-//! - **Another device starts to report the address.** Only the latest report that
-//!   qualifies is asked whether the address is the endpoint's own. If an endpoint of
-//!   another device starts to report the address while the first still does, within the
-//!   2 hours and before another O31 record there, the DUID is linked if the earlier
-//!   reports were processed before that, and not if all are first processed after it.
+//! - **Another device starts to report the address.** This concerns only an endpoint
+//!   without a fresh interface table that tells whether the address is its own. Only the
+//!   latest report that qualifies is asked for that. If an endpoint of another device
+//!   starts to report the address while the first still does, within the 2 hours and
+//!   before another O31 record there, the DUID is linked if the earlier reports were
+//!   processed before that, and not if all are first processed after it.
+//! - **An interface table is taken between two reports of the address.** If it has
+//!   neither the address nor one that counts in its /64, it tells that the address is
+//!   not the endpoint's own at the later report, but nothing of the earlier one. If the
+//!   earlier report is processed first, the DUID is linked, unless an endpoint of
+//!   another device reported the address then too, and stays so. If both are first
+//!   processed together, only the later one is asked, and the DUID is not linked.
 //! - **The key is marked as duplicated after the reports.** The mark counts as it is
 //!   stored when the reports are processed. The DUID is linked if they were processed
 //!   before the mark was stored, and stays so, and is not if they are first processed
 //!   after it.
 //! - **The devices of endpoints that reported the address at the same time change
-//!   later.** Whether they were on one device then goes by the rows stored when the
-//!   reports are processed, and a merge changes those for the time before too. If the
-//!   reports were processed before the merge, the DUID is not linked, and stays so
-//!   while the record in memory is kept. If they are first processed after it, or once
-//!   more with an empty record, it is linked. The same holds if the other endpoint had
-//!   no device and its first one is that of this endpoint. A split does the reverse:
-//!   the DUID is linked if the reports were processed before it, and stays so, and is
-//!   not if they are first processed after it.
+//!   later.** This too concerns only an endpoint without a fresh interface table that
+//!   tells whether the address is its own. Whether they were on one device then goes by
+//!   the rows stored when the reports are processed, and a merge changes those for the
+//!   time before too. If the reports were processed before the merge, the DUID is not
+//!   linked, and stays so while the record in memory is kept. If they are first
+//!   processed after it, or once more with an empty record, it is linked. The same holds
+//!   if the other endpoint had no device and its first one is that of this endpoint. A
+//!   split does the reverse: the DUID is linked if the reports were processed before it,
+//!   and stays so, and is not if they are first processed after it.
 //!
 //! # Unregistered ranges
 //!
