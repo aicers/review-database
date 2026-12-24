@@ -1260,11 +1260,14 @@
 //! endpoint,
 //!
 //! - a MAC of the endpoint became shared, because the endpoint reported it for the
-//!   first time or got its device; or
+//!   first time;
+//! - the endpoint got its device or moved to another one, and has a shared MAC; or
 //! - a new period of an address started, and the endpoint has a shared MAC.
 //!
 //! It does so for the evidence of the hour before "now" with a MAC of the endpoint
 //! at every address the endpoint reported in that hour, at each site of the customer.
+//! An O27 is evidence at every address of its session: it is looked at if the
+//! endpoint reported any of them, and is still decided by its own `framed_ip`.
 //! [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) keeps in memory what it
 //! last ran with; with an empty one, a MAC or a period first seen in that hour counts
 //! as new. If a result changes, the bindings of the address are recomputed from that

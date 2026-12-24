@@ -194,8 +194,8 @@ impl Env<'_> {
     /// `macs` and whose result is another one now, with its identifier hash, its
     /// last seen time and its row with that.
     ///
-    /// An O27 is chosen for at its own address only, and not at the others of its
-    /// session.
+    /// An O27 is stored at every address of its session, so one framed for another
+    /// address than `ip` can be among them: it is chosen for by its own address.
     ///
     /// The rows are keyed by their last seen time. That of an O1, an O27 or an O31
     /// can be before the time in its body, but is in the same slot, so those last
@@ -235,7 +235,7 @@ impl Env<'_> {
             let Some(subject) = Subject::of(&row.body, row.first_seen) else {
                 continue;
             };
-            if subject.ip != ip || subject.time < since || !macs.contains(&subject.mac) {
+            if subject.time < since || !macs.contains(&subject.mac) {
                 continue;
             }
             let choice = self
@@ -309,8 +309,8 @@ impl Dai<'_> {
     ///
     /// New is, since `times` last had the endpoint:
     ///
-    /// - a MAC it reports for the first time, or every one if it got its device
-    ///   since, if that is shared now;
+    /// - a MAC it reports for the first time, or every one if its device is another
+    ///   than then, be it its first or not, if that is shared now;
     /// - a period of an address that started, if any MAC of it is shared.
     ///
     /// Without a record, a MAC or a period first seen in the last hour is new. The
@@ -337,7 +337,7 @@ impl Dai<'_> {
                 .filter(|period| period.last_seen >= since)
                 .map(|period| (period.ip, period.first_seen))
                 .collect();
-            let got_device =
+            let changed_device =
                 device.is_some() && device != known.map_or(device_before, |known| known.device);
             let has_new_period = periods.iter().any(|period| match known {
                 Some(known) => !known.periods.contains(period),
@@ -349,8 +349,8 @@ impl Dai<'_> {
                 periods,
             };
             // Its MACs are as before if nothing says otherwise.
-            if known.is_none() || followed.contains(&endpoint) || got_device || has_new_period {
-                news.push((endpoint, got_device || has_new_period, seen_now));
+            if known.is_none() || followed.contains(&endpoint) || changed_device || has_new_period {
+                news.push((endpoint, changed_device || has_new_period, seen_now));
             } else {
                 seen.push((endpoint, seen_now));
             }

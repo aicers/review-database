@@ -905,6 +905,50 @@ fn a_late_report_moves_a_session_with_two_addresses_and_its_accounts() {
     assert_eq!(w.sessions(), [(b, 0, 20)]);
 }
 
+#[test]
+fn a_record_is_chosen_again_if_only_another_address_of_its_session_was_reported() {
+    for empty in [false, true] {
+        let mut w = office();
+        let a = w.docks(1, -300);
+        // B never had the station before.
+        let b = w.joins(2, &[wired(2, OWN[1])], -290);
+        w.alive(1, m(-280));
+        w.process(&[1, 2], m(-1));
+        seen_by(&w, A, &session(DOCK, X, 0, DaiAcctStatus::Start), 0);
+        seen_by(&w, A, &session(DOCK, Y, 4, DaiAcctStatus::Interim), 4);
+        assert_eq!(w.held(X), [(0, 4, Kind::RadiusSession, a)]);
+        assert_eq!(w.certainty_at(1, 3, 9), Some(DaiCertainty::High));
+        // Its report of Y and its table arrive, and nothing tells who had X.
+        w.told(2, Y, 5, 8);
+        w.nics(2, &[wired(2, OWN[1]), wired(DOCK, Y)], 6);
+        if empty {
+            w.times = DaiEndpointReportTimes::default();
+        }
+        w.process(&[1, 2], m(9));
+        // Every copy of each record has the result for the record's own address.
+        let expected = [Some(Undecided), Some(chosen(2))];
+        for addr in [X, Y] {
+            let results: Vec<_> = w.results(addr).into_iter().map(|it| it.2).collect();
+            assert_eq!(results, expected, "{addr} {empty}");
+        }
+        for (_, value) in w.rows_of(DAI_RADIUS_SESSIONS, CUSTOMER) {
+            let row: RadiusSession = deserialize(&value).unwrap();
+            assert_eq!(row.choices(), expected, "{empty}");
+        }
+        assert_eq!(w.held(X), [(0, 4, Kind::RadiusSession, a)]);
+        assert!(w.row_at(0).shared_mac);
+        assert_eq!(w.certainty_at(1, 3, 9), Some(DaiCertainty::Low));
+        assert_eq!(w.device_at(Y, 4), Some(b));
+        let written = w.written();
+        w.process(&[1, 2], m(9));
+        w.times = DaiEndpointReportTimes::default();
+        w.process(&[1, 2], m(9));
+        assert_eq!(w.written(), written, "{empty}");
+        w.assert_keeps(X);
+        w.assert_keeps(Y);
+    }
+}
+
 // ---- O20 ----
 
 #[test]
@@ -1048,7 +1092,7 @@ fn an_excluded_arp_seen_earlier_than_known_has_the_rows_decide_from_then_on() {
 }
 
 #[test]
-fn a_recorded_switch_counts_once_its_evidence_is_gone() {
+fn a_switch_with_a_shared_mac_is_undone_once_its_first_sighting_is_gone() {
     let (w, [a, b]) = dock();
     w.told(1, X, -60, -2);
     w.told(2, X, 3, 40);
@@ -1081,6 +1125,58 @@ fn a_recorded_switch_counts_once_its_evidence_is_gone() {
     // The rows still decide the one at 6, by its own result.
     w.recompute_at(X);
     assert_eq!(w.switched(DOCK, X), [(-5, false), (6, false)]);
+}
+
+#[test]
+fn a_recorded_switch_counts_once_the_shared_evidence_and_the_first_sighting_are_gone() {
+    // Once with all that is older than the switch deleted by retention, and once
+    // with the O20 of the device that was bound before still there.
+    for by_retention in [true, false] {
+        let (w, _) = dock();
+        let [c, d] = [3, 4].map(|n| {
+            w.arp(n, Y, -30);
+            w.owner(n)
+        });
+        // Evidence with the shared MAC, which binds nothing.
+        w.told(2, X, -20, 20);
+        let inform = Lease {
+            msg: DaiDhcpMsg::InformAck,
+            ..lease(DOCK, X, -5, 300)
+        };
+        w.applied(A, &inform);
+        assert_eq!(w.result_at(-5), chosen(2));
+        // The rows decide the switch, whose MAC only one device has.
+        for (n, time) in [(3, 0), (4, 6), (4, 12)] {
+            w.arp(n, X, time);
+        }
+        assert_eq!(w.result_at(12), NotShared);
+        assert_eq!(w.switched(4, X), [(6, false), (12, true)]);
+        assert_eq!((w.device_at(X, 11), w.device_at(X, 12)), (Some(c), Some(d)));
+
+        if by_retention {
+            // The history starts at minute 13.
+            let history = m(13) - DaiSettings::default().history_start(m(13));
+            w.retention(m(13) + history);
+        } else {
+            let dai = w.dai();
+            for (key, value) in w.rows_of(DAI_EVIDENCE, CUSTOMER) {
+                let row: EvidenceRow = deserialize(&value).unwrap();
+                let at_x = decode_evidence_key(&key).unwrap().ip == ip(X);
+                if at_x && [-5, 6].contains(&minute(row.time())) {
+                    dai.write(|txn| Dai::delete_row(txn, &dai.evidence, &key))
+                        .unwrap();
+                }
+            }
+        }
+        let left: Vec<_> = w.results(X).into_iter().map(|it| it.0).collect();
+        let expected: &[i64] = if by_retention { &[12] } else { &[0, 12] };
+        assert_eq!(left, expected);
+        let held = w.held(X);
+        assert_eq!(held.last().map(|it| (it.0, it.3)), Some((12, d)));
+        w.recompute_at(X);
+        assert_eq!(w.held(X), held, "{by_retention}");
+        assert_eq!(w.switched(4, X), [(12, true)], "{by_retention}");
+    }
 }
 
 // ---- Choosing again ----
