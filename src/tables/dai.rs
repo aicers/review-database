@@ -502,9 +502,10 @@ pub use self::recompute::DaiRecomputeState;
 pub(crate) use self::recompute::{RECOMPUTE_KEY, RecomputeRow};
 pub use self::resolve::{
     DAI_EXPLANATION_EVIDENCE_ROWS, DAI_RESOLVE_MAX_ITEMS, DaiAccountEvidenceSource, DaiCertainty,
-    DaiDecidingBinding, DaiEvidenceRef, DaiEvidenceSource, DaiExplanation, DaiGapCause, DaiPastIp,
-    DaiResolveAnswer, DaiResolveError, DaiResolveItem, DaiResolveItemError, DaiResolveOptions,
-    DaiResolveWhen, DaiResolvedAccount, DaiSubjectKind,
+    DaiDecidingBinding, DaiEndpointResolveAnswer, DaiEndpointResolveItem, DaiEvidenceRef,
+    DaiEvidenceSource, DaiExplanation, DaiGapCause, DaiPastIp, DaiResolveAnswer, DaiResolveError,
+    DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiResolveWhen, DaiResolvedAccount,
+    DaiResolvedEndpoint, DaiSubjectKind,
 };
 pub use self::self_report::DAI_SELF_REPORT_MAX_DEVICES;
 pub use self::shared_candidate::{

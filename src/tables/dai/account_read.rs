@@ -291,6 +291,25 @@ impl Dai<'_> {
         aliases.sort_unstable();
         Ok(aliases.into_iter().map(|(_, id)| id).collect())
     }
+
+    /// Returns the endpoint of the account of `row` with its current device, or
+    /// `None` for a domain account.
+    pub(super) fn local_account_in(
+        &self,
+        read: &impl DaiRead,
+        customer: u32,
+        row: &AccountRow,
+    ) -> Result<Option<DaiLocalAccount>> {
+        row.local_endpoint()
+            .map(|endpoint| {
+                Ok(DaiLocalAccount {
+                    endpoint,
+                    device: self.endpoint_device_in(read, customer, endpoint)?,
+                })
+            })
+            .transpose()
+    }
+
     fn account_list_row<R: DaiRead>(
         &self,
         read: &R,
@@ -299,18 +318,9 @@ impl Dai<'_> {
         row: AccountRow,
         groups: &GroupReads<'_, R>,
     ) -> Result<DaiAccountListRow> {
-        let local = row
-            .local_endpoint()
-            .map(|endpoint| {
-                anyhow::Ok(DaiLocalAccount {
-                    endpoint,
-                    device: self.endpoint_device_in(read, customer, endpoint)?,
-                })
-            })
-            .transpose()?;
         Ok(DaiAccountListRow {
             account,
-            local,
+            local: self.local_account_in(read, customer, &row)?,
             alias_ids: self.aliases_of(read, customer, account)?,
             privileged: row.is_privileged(),
             operator_privilege: row.operator_privilege.into(),

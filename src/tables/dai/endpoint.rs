@@ -583,7 +583,7 @@ impl EndpointRow {
     }
 
     /// Returns the hardware identifiers the endpoint has now.
-    fn identifiers(&self) -> BTreeSet<Identifier> {
+    pub(super) fn identifiers(&self) -> BTreeSet<Identifier> {
         self.current_hardware()
             .map_or_else(BTreeSet::new, Hardware::identifiers)
     }

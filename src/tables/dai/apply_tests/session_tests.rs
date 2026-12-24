@@ -36,6 +36,7 @@ use crate::{
 };
 
 mod count_tests;
+mod resolve_tests;
 
 const SESSION_FAMILIES: [&str; 2] = [DAI_LOGON_SESSIONS, DAI_ACCOUNT_SESSIONS];
 const EVER: DaiTimeRange = DaiTimeRange {
