@@ -614,6 +614,36 @@ fn undecided_evidence_makes_a_static_address_uncertain() {
     }
 }
 
+#[test]
+fn undecided_evidence_of_a_mac_the_server_holds_makes_its_address_uncertain() {
+    for (reporting, expected) in [(Some(3), DaiCertainty::High), (None, DaiCertainty::Low)] {
+        let mut w = office();
+        w.os_table(3, "member_server", "corp.example", "srv", m(-300));
+        let server = w.joins(3, &[fixed(3, X), wired(DOCK, OWN[2])], -300);
+        w.docks(1, -290);
+        for time in (-240..=240).step_by(60) {
+            w.same_nics(3, time);
+            w.told(3, X, -240, time);
+            w.apply_at(&[3], time);
+        }
+        assert_eq!(w.holder(&mac_id(DOCK)), Some(server));
+        w.forget_addresses();
+        if let Some(n) = reporting {
+            w.told(n, X, -240, 240);
+        }
+        // It binds nothing, and so marks no binding.
+        let inform = Lease {
+            msg: DaiDhcpMsg::InformAck,
+            ..lease(DOCK, X, 5, 300)
+        };
+        w.applied(A, &inform);
+        assert_eq!(w.result_at(5), reporting.map_or(Undecided, chosen));
+        let row = w.row_at(5);
+        assert_eq!((row.device, row.shared_mac), (server, false));
+        assert_eq!(w.certainty_at(0, 0, 250), Some(expected));
+    }
+}
+
 // ---- Each kind ----
 
 #[test]
@@ -1079,6 +1109,21 @@ fn evidence_of_the_last_hour_is_chosen_again() {
             w.process(&[2], now);
             assert_eq!(w.written(), written, "{context}");
         }
+    }
+}
+
+#[test]
+fn evidence_from_before_the_hour_is_not_chosen_again_if_seen_in_it() {
+    // An O20 first seen at minute 0 and last at 3.
+    for (now, expected) in [(60, chosen(2)), (62, chosen(1))] {
+        let (mut w, _) = dock();
+        w.told(1, X, -60, -2);
+        w.process(&[1, 2], m(-1));
+        w.observed(A, &arp(DOCK, X), m(0), m(3));
+        assert_eq!(w.result_at(0), chosen(1));
+        w.told(2, X, 5, 58);
+        w.process(&[2], m(now));
+        assert_eq!(w.result_at(0), expected, "{now}");
     }
 }
 
