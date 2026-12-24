@@ -546,6 +546,124 @@ fn an_endpoint_that_is_back_after_the_end_of_a_period_reports_all_of_its_row() {
     assert_eq!(w.held(X), expected);
 }
 
+/// Returns the INFORM ACK of `mac` for [`X`] at minute `time`, which confirms
+/// reports and changes no binding.
+fn inform(mac: u8, time: i64) -> Lease {
+    Lease {
+        msg: DaiDhcpMsg::InformAck,
+        ..lease(mac, X, time, 60)
+    }
+}
+
+/// Has endpoint 1 report [`X`] from minute 10 to 50, confirmed by an INFORM ACK
+/// at 0, which confirms none after 60.
+fn reports_confirmed_until_an_hour(w: &mut World) {
+    w.applied(A, &inform(1, 0));
+    w.reports(1, X, 10, 50);
+    assert_eq!(w.rows_at(X), [(1, 10, 50, true, None)]);
+}
+
+#[test]
+fn the_end_of_a_period_that_is_no_longer_confirmed_extends_the_binding() {
+    let mut w = office();
+    let device = w.joins(1, &[wired(1, X)], -30);
+    reports_confirmed_until_an_hour(&mut w);
+    w.told(1, X, 10, 74);
+    w.apply_at(&[1], 90);
+    let rows = [(1, 10, 55, true, None), (1, 74, 74, false, None)];
+    assert_eq!(w.rows_at(X), rows);
+    assert_eq!(w.held(X), [(10, 134, SELF, device)]);
+    w.assert_replays_write_nothing(m(90) + APPLY_DELAY);
+    w.recompute(X);
+    assert_eq!(w.held(X), [(10, 134, SELF, device)]);
+
+    // Back within the hour, the endpoint continues the row of that end.
+    w.told(1, X, 95, 110);
+    w.apply_at(&[1], 110);
+    let rows = [(1, 10, 55, true, None), (1, 74, 110, false, None)];
+    assert_eq!(w.rows_at(X), rows);
+    assert_eq!(w.held(X), [(10, 170, SELF, device)]);
+    w.recompute(X);
+    assert_eq!(w.held(X), [(10, 170, SELF, device)]);
+}
+
+#[test]
+fn the_end_of_a_period_that_is_no_longer_confirmed_opens_nothing() {
+    // A sensor gives the address to device 2 until minute 60.
+    let mut w = office();
+    w.joins(1, &[wired(1, X)], -30);
+    w.applied(A, &lease(2, X, -5, 7200));
+    reports_confirmed_until_an_hour(&mut w);
+    let release = Lease {
+        msg: DaiDhcpMsg::Release,
+        ..lease(2, X, 60, 7200)
+    };
+    w.applied(A, &release);
+    w.told(1, X, 10, 74);
+    w.apply_at(&[1], 90);
+    let rows = [(1, 10, 55, true, None), (1, 74, 74, false, None)];
+    assert_eq!(w.rows_at(X), rows);
+    let expected = [(-5, 60, Kind::DhcpLease, w.owner(2))];
+    assert_eq!(w.held(X), expected);
+    w.recompute(X);
+    assert_eq!(w.held(X), expected);
+}
+
+#[test]
+fn the_end_of_a_period_that_became_confirmed_extends_the_binding_of_a_sensor() {
+    let mut w = office();
+    w.joins(1, &[wired(1, X)], -200);
+    w.applied(A, &lease(1, X, -100, 86_400));
+    w.reports(1, X, 0, 20);
+    assert_eq!(w.rows_at(X), [(1, 0, 20, false, None)]);
+    w.applied(A, &inform(1, 25));
+    assert_eq!(w.binding(X, m(-100)).last_strong, m(-100));
+    w.told(1, X, 0, 32);
+    w.apply_at(&[1], 40);
+    let rows = [(1, 0, 20, false, None), (1, 32, 32, true, None)];
+    assert_eq!(w.rows_at(X), rows);
+    assert_eq!(w.binding(X, m(-100)).last_strong, m(32));
+    let held = w.held(X);
+    assert_eq!(held.len(), 1);
+    w.recompute(X);
+    assert_eq!(w.held(X), held);
+    assert_eq!(w.binding(X, m(-100)).last_strong, m(32));
+}
+
+#[test]
+fn the_end_of_a_period_counts_alike_before_and_after_a_report_of_another_device() {
+    // At 78 device 1 reports the address no longer confirmed, as device 2, and at
+    // 112 both still report it.
+    for (confirmed, time) in [(true, 78), (false, 112)] {
+        for order in [[1, 2], [2, 1]] {
+            let context = format!("{confirmed} {order:?}");
+            let mut w = office();
+            let device = w.joins(1, &[wired(1, X)], -30);
+            w.joins(2, &[wired(2, X)], -30);
+            if confirmed {
+                w.applied(A, &inform(1, 0));
+            }
+            w.reports(1, X, 10, 50);
+            w.told(1, X, 10, 62);
+            w.told(2, X, time, time + 5);
+            for n in order {
+                w.apply_at(&[n], time);
+            }
+            let rows = if confirmed {
+                vec![(1, 10, 50, true, None), (1, 62, 62, false, None)]
+            } else {
+                vec![(1, 10, 62, false, None)]
+            };
+            let of_first: Vec<_> = w.rows_at(X).into_iter().filter(|r| r.0 == 1).collect();
+            assert_eq!(of_first, rows, "{context}");
+            let expected = [(10, time, SELF, device)];
+            assert_eq!(w.held(X), expected, "{context}");
+            w.recompute(X);
+            assert_eq!(w.held(X), expected, "{context}");
+        }
+    }
+}
+
 #[test]
 fn an_extension_ends_where_the_next_binding_starts() {
     let mut w = office();

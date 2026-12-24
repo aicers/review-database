@@ -858,7 +858,9 @@
 //!   reported then.
 //! - If the period ended before, the row of the endpoint is extended to its end,
 //!   and so is the binding of its device in effect then, if a report extends it.
-//!   Nothing is opened or closed, also not by a later recomputation.
+//!   Nothing is opened or closed, also not by a later recomputation. If the
+//!   reports became confirmed or no longer are by that end, it is a row of its
+//!   own, and extends all the same.
 //! - Nothing starts before the first apply time: neither at the start of the
 //!   period, nor before the device or the site was known.
 //! - After a late call the times in between are applied too, as long as the row
@@ -877,7 +879,8 @@
 //! A report orders after all sensor evidence of its time, and reports of several
 //! endpoints at one time have a fixed order, by the hash of the endpoint id. One
 //! that turns out to be earlier than what was applied before has the address
-//! recomputed.
+//! recomputed. The end of a period does so only if a report of another endpoint
+//! was applied before, and otherwise extends what is there.
 //!
 //! ## Confirmed reports
 //!

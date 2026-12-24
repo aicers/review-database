@@ -391,7 +391,8 @@ impl Step<'_> {
         if !self.counts(subject, ip, end)? {
             return self.leave_out(Some(current), ip);
         }
-        self.extend_to_end(subject, ip, current, end)
+        self.extend_to_end(subject, ip, current, end)?;
+        Ok(true)
     }
 
     /// Stores and applies the report of `ip` at `site` by `subject` at `time`,
@@ -450,35 +451,28 @@ impl Step<'_> {
         Ok(true)
     }
 
-    /// Extends `current`, a row of `subject` at `ip`, to `end`, the end of the
-    /// periods it holds, and what is open then, and returns whether it did.
+    /// Extends the reports of `current`, a row of `subject` at `ip`, to `end`, the
+    /// later end of the periods it holds, and what is open then.
     ///
-    /// It does not reach an end that is no longer confirmed as the row is, which
-    /// would take a new row.
+    /// If the report at the end is not confirmed as those before it are, it is a
+    /// row of its own, which like any such end only extends what is open.
     fn extend_to_end(
         &self,
         subject: &Subject,
         ip: IpAddr,
         current: Current,
         end: i64,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let Current { site, row } = current;
         let sightings = self.sightings(subject, &site, ip, row.last)?;
         let confirmed = |time| self.is_confirmed(subject, ip, &sightings, time);
         let mut times: Vec<ReportTime> = missed(row, end, confirmed).collect();
-        let before = times.last().map_or(row.confirmed, |at| at.confirmed);
-        if confirmed(end) == before {
-            times.push(ReportTime {
-                time: end,
-                confirmed: before,
-                extends_only: true,
-            });
-        }
-        if times.is_empty() {
-            return Ok(false);
-        }
-        self.store(subject.endpoint, (&site, ip), Some(row), &times)?;
-        Ok(true)
+        times.push(ReportTime {
+            time: end,
+            confirmed: confirmed(end),
+            extends_only: true,
+        });
+        self.store(subject.endpoint, (&site, ip), Some(row), &times)
     }
 
     /// Stores the reports `times` of `endpoint` at (`site`, `ip`), which continue
@@ -502,7 +496,7 @@ impl Step<'_> {
                     last: at.time,
                     confirmed: at.confirmed,
                     end: None,
-                    extends_after: None,
+                    extends_after: at.extends_only.then(|| at.time.saturating_sub(1)),
                 }),
             }
         }
