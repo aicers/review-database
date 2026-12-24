@@ -97,8 +97,8 @@
 //! Two more hold what changed across a customer, for a reader that follows
 //! it: new devices, changes of their type, OS family and roles, new services
 //! and SSH server software versions, the first use of a device by an account,
-//! the coverage alerts of its sites and the devices that came to match a
-//! check; see `change_feed`:
+//! the coverage alerts of its sites and the devices and members of privileged
+//! groups that came to match a check; see `change_feed`:
 //!
 //! - `dai change feed`: each change with the times it was recorded and
 //!   observed, keyed by (customer, sequence number);
@@ -112,8 +112,8 @@
 //! - `dai coverage state`: the alert of each site, keyed by (customer,
 //!   site).
 //!
-//! Three more hold the checks a customer turns on to be told which devices
-//! need attention, and the devices that match them; see `check`:
+//! Four more hold the checks a customer turns on to be told which devices and
+//! accounts need attention, and what matches them; see `check`:
 //!
 //! - `dai check settings`: the revision, and whether each check is on, its
 //!   thresholds and its baseline number, keyed by customer;
@@ -121,7 +121,14 @@
 //!   keyed by (customer, check, device);
 //! - `dai check state`: what the last finished evaluation of each check
 //!   found, and the baselines of it that have not finished, keyed by
-//!   (customer, check).
+//!   (customer, check);
+//! - `dai check account matches`: the first match time, the time of addition, who
+//!   made the change and the account of each member of a privileged group that
+//!   matches, keyed by (customer, check, domain SID, group SID, member SID).
+//!
+//! One more, `dai host port alerts`, holds an empty row for each detection of a
+//! newly opened port of an endpoint, keyed by (customer, endpoint, IP protocol
+//! number, port, time); see `port_alert`.
 //!
 //! One more, `dai duplicate candidates`, holds the pairs of devices that may
 //! be the same one, keyed by (customer, smaller device id, larger device id);
@@ -379,6 +386,7 @@ mod network_site;
 mod observation;
 mod observed;
 mod operator;
+mod port_alert;
 mod privileged_member;
 mod privileged_read;
 mod radius;
@@ -429,11 +437,13 @@ pub use self::change_feed::{
     DaiFeedPage, DaiFeedRequest,
 };
 pub use self::check::{
-    DAI_ENDPOINT_MISSING_MAX_DAYS, DAI_ENDPOINT_MISSING_MIN_DAYS, DAI_SERVER_RANGES_MAX,
-    DaiCheckError, DaiCheckEvaluation, DaiCheckMatch, DaiCheckMatchKey, DaiCheckReason,
-    DaiCheckSettings, DaiCheckStatus, DaiChecks, DaiCriticalWithoutOwnerSettings,
-    DaiCustomerChecks, DaiEndpointMissingSettings, DaiEolOsSettings, DaiGradeFloor,
-    DaiMobileInServerRangeSettings, DaiNotJudgedReason, DaiServerRange,
+    DAI_ENDPOINT_MISSING_MAX_DAYS, DAI_ENDPOINT_MISSING_MIN_DAYS,
+    DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS, DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS,
+    DAI_SERVER_RANGES_MAX, DaiAccountMatch, DaiAccountMatchKey, DaiCheckError, DaiCheckEvaluation,
+    DaiCheckMatch, DaiCheckMatchKey, DaiCheckReason, DaiCheckSettings, DaiCheckStatus, DaiChecks,
+    DaiCriticalWithoutOwnerSettings, DaiCustomerChecks, DaiEndpointMissingSettings,
+    DaiEolOsSettings, DaiGradeFloor, DaiMobileInServerRangeSettings, DaiNotJudgedReason,
+    DaiPrivilegedGroupAddedSettings, DaiServerRange,
 };
 pub use self::conflict::{DaiConflict, DaiConflictKey, DaiConflictState};
 pub use self::context::{
@@ -493,6 +503,7 @@ pub use self::operator::{
     DaiIdentifier, DaiIdentifierKind, DaiImportOutcome, DaiImportRow, DaiImportRowError,
     DaiVerdict,
 };
+pub(crate) use self::port_alert::PortAlert;
 pub use self::privileged_read::{DaiAccountGroup, DaiPrivilegedDomain};
 pub use self::range::{
     DaiIgnoredRange, DaiRangeCandidate, DaiRangeCandidateEvidence, DaiRangeError,
@@ -1594,6 +1605,8 @@ pub(crate) struct Dai<'d> {
     check_settings: Map<'d>,
     check_matches: Map<'d>,
     check_state: Map<'d>,
+    check_account_matches: Map<'d>,
+    host_port_alerts: Map<'d>,
     /// The addresses the endpoints reported, which `senta` status reports
     /// write; only read here.
     endpoint_ip_history: Map<'d>,
@@ -1712,6 +1725,8 @@ impl<'d> Dai<'d> {
             check_settings: Map::open(db, super::DAI_CHECK_SETTINGS)?,
             check_matches: Map::open(db, super::DAI_CHECK_MATCHES)?,
             check_state: Map::open(db, super::DAI_CHECK_STATE)?,
+            check_account_matches: Map::open(db, super::DAI_CHECK_ACCOUNT_MATCHES)?,
+            host_port_alerts: Map::open(db, super::DAI_HOST_PORT_ALERTS)?,
             endpoint_ip_history: Map::open(db, super::SENTA_ENDPOINT_IP_HISTORY)?,
             accounts: Map::open(db, super::DAI_ACCOUNTS)?,
             account_names: Map::open(db, super::DAI_ACCOUNT_NAMES)?,
@@ -2777,6 +2792,8 @@ impl<'d> Dai<'d> {
         // Nor does anything store or process an endpoint's report then. An
         // approval still stores a VDI state, but a deletion job refuses it.
         self.delete_customer_endpoint_rows(customer_id)?;
+        // Nor does the store of a detection event add a port once they are gone.
+        self.delete_prefix(&self.host_port_alerts, &customer_key(customer_id))?;
         // An evaluation of the checks stops once the DAI settings are gone,
         // so none adds a row after this.
         self.delete_customer_checks(customer_id)
@@ -2837,8 +2854,9 @@ impl<'d> Dai<'d> {
     /// increments the guard this reads for update, so one that commits during
     /// this transaction makes it conflict, and one that would commit after it
     /// finds the guard changed and then no settings. An evaluation of the
-    /// checks reports a match only of a device whose row it reads for update,
-    /// and those rows are gone by now.
+    /// checks does not take the guard: one that commits during this transaction can
+    /// leave a change, which the next step of the deletion removes with the rest of
+    /// the device tables, and one that would commit after it finds no settings.
     fn delete_customer_rows(&self, customer_id: u32) -> Result<()> {
         self.write(|txn| {
             let key = customer_key(customer_id);

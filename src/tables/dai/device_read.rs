@@ -370,7 +370,8 @@ pub struct DaiDeviceFilter {
     pub without_owner: Option<bool>,
     /// Matches a device that matches at least one of the checks, as
     /// [`Store::dai_check_matches`](crate::Store::dai_check_matches) lists
-    /// them; a check that is off is matched by none.
+    /// them; a check that is off is matched by none, and neither is
+    /// [`DaiDeviceCheck::PrivilegedGroupAdded`].
     pub checks: Option<Vec<DaiDeviceCheck>>,
 }
 

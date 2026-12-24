@@ -1217,8 +1217,8 @@ impl Dai<'_> {
 
     /// Deletes each account last seen before its customer's history in
     /// `starts` that no logon, logon session, account evidence row, alias, used
-    /// device or RADIUS account product refers to and that is in no privileged group,
-    /// with its name index entries, its SIDs and its changes.
+    /// device, RADIUS account product or match of `privileged_group_added` refers to and
+    /// that is in no privileged group, with its name index entries, its SIDs and its changes.
     ///
     /// An account evidence row is written with the account, which is last
     /// seen no earlier than the row's time, and a merge moving one to its
@@ -1228,9 +1228,9 @@ impl Dai<'_> {
     /// a merge writes an alias to a survivor it may leave last seen before
     /// that history, so in the transaction that deletes them the accounts of a
     /// chunk are read for update first, and every logon, session or used device
-    /// added and every merge into one of them rewrites its row; their logons,
-    /// sessions and used devices and the aliases of their customers are read
-    /// after that,
+    /// added, every match that names one and every merge into one of them rewrites its
+    /// row; their logons, sessions and used devices and the aliases and matches of their
+    /// customers are read after that,
     /// so a write committed before those reads is seen by them and one
     /// committed after conflicts.
     fn expire_accounts(&self, starts: &HistoryStarts) -> Result<()> {
@@ -1264,21 +1264,23 @@ impl Dai<'_> {
                     }
                     expired.push((customer, account, row));
                 }
-                let mut aliased = HashSet::new();
+                // By an alias or a match.
+                let mut named = HashSet::new();
                 for customer in expired
                     .iter()
                     .map(|(customer, _, _)| *customer)
                     .collect::<BTreeSet<_>>()
                 {
-                    aliased.extend(
+                    named.extend(
                         self.alias_targets_in(txn, customer)?
                             .into_iter()
+                            .chain(self.matching_accounts_in(txn, customer)?)
                             .map(|account| (customer, account)),
                     );
                 }
                 let mut deleted: BTreeMap<u32, BTreeSet<Uuid>> = BTreeMap::new();
                 for (customer, account, row) in expired {
-                    if aliased.contains(&(customer, account))
+                    if named.contains(&(customer, account))
                         || Self::has_rows_of(txn, &self.logons, customer, account)?
                         || Self::has_rows_of(txn, &self.account_sessions, customer, account)?
                         || Self::has_rows_of(txn, &self.account_devices, customer, account)?

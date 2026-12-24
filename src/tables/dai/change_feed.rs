@@ -1,7 +1,7 @@
 //! The change feed of device identification (DAI): one list per customer of
 //! the changes observations make, of the coverage alerts of its sites and of
-//! the devices that come to match a check, numbered in the order they are
-//! written.
+//! the devices and the members of privileged groups that come to match a check,
+//! numbered in the order they are written.
 //!
 //! Two column families hold it:
 //!
@@ -34,13 +34,18 @@
 //! Rows are stored with `bincode`, which writes the position of a variant
 //! and no field names. Adding, removing, reordering or changing a variant or
 //! a field of [`FeedChange`] or of an enum it holds can make stored rows
-//! unreadable. The twelve kinds are the four of [`push_created`] and
+//! unreadable, but for a variant added after the last one. The twelve kinds are the
+//! four of [`push_created`] and
 //! [`push_classification`], a new service, a new version of SSH server
 //! software, the first use of a device by an account, privileged or not, the
 //! conflict of [`Dai::record_conflict`], the two of a coverage evaluation (see
-//! `coverage`) and [`FeedChange::CheckMatched`], which the evaluation of the
-//! checks appends (see `check`). No device name, account name or identifier
-//! value is stored.
+//! `coverage`) and that of the evaluation of the checks (see `check`), which has two
+//! variants: [`FeedChange::CheckMatched`] for a device and
+//! [`FeedChange::AccountCheckMatched`] for a member of a privileged group. No device
+//! name, account name or identifier value is stored, and no SID but that of the group.
+//!
+//! What a read adds to a change is not stored: the current ids and names, and whether
+//! a detection covers a new service (see `port_alert`).
 //!
 //! # Self-reports
 //!
@@ -77,6 +82,7 @@ use super::{
     customer_key,
     device::{DeviceRow, IdentifierKind, device_key},
     device_read::{DeviceBinding, current_ips},
+    port_alert::EndpointsOfDevices,
     retention::HistoryStarts,
 };
 use crate::classification::{
@@ -219,6 +225,11 @@ pub enum DaiFeedChange {
         port: u16,
         /// The IP protocol number.
         protocol: u8,
+        /// Whether a detection of the newly opened port is stored, at most 24 hours
+        /// before or after the observed time, for an endpoint that was on the
+        /// device then or is on it now. The detection often comes after the
+        /// change, so a later read can say so where an earlier one did not.
+        covered_by_detection: bool,
     },
     /// An SSH server of a device shows a version of a product that none of
     /// the device's SSH servers was seen with before.
@@ -278,6 +289,20 @@ pub enum DaiFeedChange {
         /// The threshold, a whole percent from 0 to 100.
         threshold: u8,
     },
+    /// An evaluation of the checks found a member of a privileged group that
+    /// matches one and did not before.
+    ///
+    /// This is a change about an account, not about a device, also if the account
+    /// is not known: a reader can keep it from users who may not see accounts. Its
+    /// kind is [`DaiFeedChangeKind::CheckMatched`], as that of a device.
+    AccountCheckMatched {
+        check: DaiDeviceCheck,
+        /// The SID of the group. That of the member is never given.
+        group: String,
+        /// The account of the member; `None` if it was not known when the match was
+        /// found.
+        account: Option<DaiFeedAccount>,
+    },
 }
 
 /// The kind of a change of the change feed.
@@ -292,15 +317,18 @@ pub enum DaiFeedChangeKind {
     AccountFirstDevice,
     PrivilegedAccountFirstDevice,
     ConflictOpened,
+    /// Both [`DaiFeedChange::CheckMatched`] and
+    /// [`DaiFeedChange::AccountCheckMatched`].
     CheckMatched,
     CoverageLow,
     CoverageRecovered,
 }
 
-/// A check a device can match, one of four fixed rules a customer turns on
-/// with [`Store::set_dai_check_settings`](crate::Store::set_dai_check_settings).
+/// A check, one of five fixed rules a customer turns on with
+/// [`Store::set_dai_check_settings`](crate::Store::set_dai_check_settings).
 ///
-/// Only active devices that are not ignored match one. A value of the
+/// All but [`PrivilegedGroupAdded`](Self::PrivilegedGroupAdded) are matched by
+/// devices, and only by active ones that are not ignored. A value of the
 /// classification counts from the grade floor set on, as does one an operator
 /// set; a lower one and a field in conflict count as absent.
 ///
@@ -324,21 +352,43 @@ pub enum DaiDeviceCheck {
     ///
     /// It is for Windows, Linux and macOS devices that are a workstation, a
     /// server or of no known type, were created at least that many days ago
-    /// and were seen since. No endpoint of the customer may have reported an
-    /// address the device held in that time.
+    /// and were seen since. The first of these steps that applies decides:
     ///
-    /// An endpoint's report has no site, so the check can miss a device
-    /// whose private address was also reported by an endpoint elsewhere,
-    /// such as a PC at home. Only where the address was active at two or
-    /// more sites in the last 30 days is the device counted as
-    /// [`DaiNotJudgedReason::SiteAmbiguous`](crate::DaiNotJudgedReason)
-    /// instead.
+    /// 1. An endpoint of the device sent its latest status report in that time: the
+    ///    device has an endpoint.
+    /// 2. The device waits to be merged with another, or an endpoint tells that the
+    ///    two may be one machine: it is counted as
+    ///    [`DaiNotJudgedReason::EndpointUndecided`](crate::DaiNotJudgedReason).
+    /// 3. An endpoint without a device reported an address the device held in that
+    ///    time, while it held it: the device has an endpoint if at least one such
+    ///    address was active at no more than one site in the last 30 days, and is
+    ///    counted as [`DaiNotJudgedReason::SiteAmbiguous`](crate::DaiNotJudgedReason)
+    ///    otherwise.
+    /// 4. An endpoint of another device did, and the site of its report is undecided:
+    ///    the device is counted as `SiteAmbiguous`. The site is decided if the
+    ///    customer has one site in use, if a stored report of the endpoint has one
+    ///    for that time, or if the network-to-site table gives one now.
+    /// 5. Otherwise the device matches.
+    ///
+    /// The third step can still miss a device: if the interface table of an endpoint
+    /// never arrived, the endpoint has no device, and a private address it reported
+    /// elsewhere, such as at home, may be that of the device.
     EndpointMissing,
     /// The criticality of the device is critical and it has no owner.
     CriticalWithoutOwner,
     /// The type of the device is mobile and one of its current IPs is in a
     /// chosen range of the same site.
     MobileInServerRange,
+    /// A member was added to a privileged group of a directory domain within the
+    /// number of days set.
+    ///
+    /// It is matched by the members, once for each group, and never by a device:
+    /// [`Store::dai_account_check_matches`](crate::Store::dai_account_check_matches)
+    /// lists the matches. A member that is a group matches too, and the privilege an
+    /// operator set for its account makes no difference. One that the first complete
+    /// group table of the domain brought in has no time of addition and never
+    /// matches.
+    PrivilegedGroupAdded,
 }
 
 /// The stored value of a `dai change feed` row, keyed by (customer, sequence
@@ -416,6 +466,12 @@ pub(super) enum FeedChange {
         percent: u8,
         threshold: u8,
     },
+    AccountCheckMatched {
+        check: DaiDeviceCheck,
+        /// The SID of the group.
+        group: String,
+        account: Option<Uuid>,
+    },
 }
 
 impl FeedChange {
@@ -442,7 +498,9 @@ impl FeedChange {
                 DaiFeedChangeKind::PrivilegedAccountFirstDevice
             }
             Self::ConflictOpened { .. } => DaiFeedChangeKind::ConflictOpened,
-            Self::CheckMatched { .. } => DaiFeedChangeKind::CheckMatched,
+            Self::CheckMatched { .. } | Self::AccountCheckMatched { .. } => {
+                DaiFeedChangeKind::CheckMatched
+            }
             Self::CoverageLow { .. } => DaiFeedChangeKind::CoverageLow,
             Self::CoverageRecovered { .. } => DaiFeedChangeKind::CoverageRecovered,
         }
@@ -705,7 +763,7 @@ impl Dai<'_> {
                     number,
                     recorded_at: row.recorded_at,
                     observed_at: row.observed_at,
-                    change: reader.public_change(row.change)?,
+                    change: reader.public_change(row.change, row.observed_at)?,
                 })
             })
             .collect::<Result<_>>()?;
@@ -771,6 +829,23 @@ impl Dai<'_> {
         Ok((rows, None))
     }
 
+    /// Returns the current account the stored id `account` names as `snapshot`
+    /// holds it, only its id if no row is left of it.
+    pub(super) fn feed_account(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        account: Uuid,
+    ) -> Result<DaiFeedAccount> {
+        let current = self.follow_account_aliases(snapshot, customer, account)?;
+        let row: Option<AccountRow> =
+            Self::value_in(snapshot, &self.accounts, &account_key(customer, current))?;
+        Ok(DaiFeedAccount {
+            account: current,
+            name: row.map(|row| row.name),
+        })
+    }
+
     /// Deletes the changes recorded before their customer's history in
     /// `starts`. The head rows stay, so numbers never start over.
     pub(super) fn expire_change_feed(&self, starts: &HistoryStarts) -> Result<()> {
@@ -808,6 +883,8 @@ pub(super) struct FeedReader<'r, 'd> {
     devices: BTreeMap<Uuid, DaiFeedDevice>,
     /// The accounts read so far, by stored id.
     accounts: BTreeMap<Uuid, DaiFeedAccount>,
+    /// The endpoints of the devices, read for the first new service.
+    endpoints: Option<EndpointsOfDevices>,
 }
 
 impl<'r, 'd> FeedReader<'r, 'd> {
@@ -827,6 +904,7 @@ impl<'r, 'd> FeedReader<'r, 'd> {
             now,
             devices: BTreeMap::new(),
             accounts: BTreeMap::new(),
+            endpoints: None,
         }
     }
 
@@ -855,16 +933,28 @@ impl<'r, 'd> FeedReader<'r, 'd> {
         if let Some(found) = self.accounts.get(&account) {
             return Ok(found.clone());
         }
-        let (dai, snapshot, customer) = (self.dai, self.snapshot, self.customer);
-        let current = dai.follow_account_aliases(snapshot, customer, account)?;
-        let row: Option<AccountRow> =
-            Dai::value_in(snapshot, &dai.accounts, &account_key(customer, current))?;
-        let found = DaiFeedAccount {
-            account: current,
-            name: row.map(|row| row.name),
-        };
+        let found = self
+            .dai
+            .feed_account(self.snapshot, self.customer, account)?;
         self.accounts.insert(account, found.clone());
         Ok(found)
+    }
+
+    /// Returns whether a detection covers that `device`, a current one, was first
+    /// seen offering `service`, an IP protocol number and a port, at `observed_at`.
+    fn is_covered(&mut self, device: Uuid, service: (u8, u16), observed_at: i64) -> Result<bool> {
+        let (dai, snapshot, customer) = (self.dai, self.snapshot, self.customer);
+        let endpoints = match &mut self.endpoints {
+            Some(endpoints) => endpoints,
+            none => none.insert(dai.endpoints_of_devices(snapshot, customer)?),
+        };
+        dai.is_service_covered(
+            snapshot,
+            customer,
+            endpoints,
+            (device, service),
+            observed_at,
+        )
     }
 
     /// Returns the current devices the stored ids `devices` name, in the
@@ -880,8 +970,10 @@ impl<'r, 'd> FeedReader<'r, 'd> {
         Ok(current)
     }
 
-    /// Returns `change` with its devices and accounts as they are now.
-    fn public_change(&mut self, change: FeedChange) -> Result<DaiFeedChange> {
+    /// Returns `change`, observed at `observed_at`, with its devices and accounts as
+    /// they are now.
+    #[allow(clippy::too_many_lines)] // One arm per change.
+    fn public_change(&mut self, change: FeedChange, observed_at: i64) -> Result<DaiFeedChange> {
         Ok(match change {
             FeedChange::NewDevice { device } => DaiFeedChange::NewDevice {
                 device: self.device(device)?,
@@ -917,11 +1009,16 @@ impl<'r, 'd> FeedReader<'r, 'd> {
                 device,
                 port,
                 protocol,
-            } => DaiFeedChange::ServiceNew {
-                device: self.device(device)?,
-                port,
-                protocol,
-            },
+            } => {
+                let device = self.device(device)?;
+                let service = (protocol, port);
+                DaiFeedChange::ServiceNew {
+                    covered_by_detection: self.is_covered(device.device, service, observed_at)?,
+                    device,
+                    port,
+                    protocol,
+                }
+            }
             FeedChange::SoftwareVersionNew {
                 device,
                 product,
@@ -973,6 +1070,15 @@ impl<'r, 'd> FeedReader<'r, 'd> {
                 site,
                 percent,
                 threshold,
+            },
+            FeedChange::AccountCheckMatched {
+                check,
+                group,
+                account,
+            } => DaiFeedChange::AccountCheckMatched {
+                check,
+                group,
+                account: account.map(|account| self.account(account)).transpose()?,
             },
         })
     }

@@ -831,8 +831,7 @@ fn a_customer_never_enabled_gets_no_change() {
 
 // ---- Reads ----
 
-/// Returns a stored change of each kind, in the order of the variants, and
-/// the change a read returns for it.
+/// Returns a stored change of each variant, in their order, and the change a read returns for it.
 fn each_kind() -> Vec<(FeedChange, DaiFeedChange, DaiFeedChangeKind)> {
     use DaiFeedChange as Read;
     use DaiFeedChangeKind as K;
@@ -865,7 +864,20 @@ fn each_kind() -> Vec<(FeedChange, DaiFeedChange, DaiFeedChangeKind)> {
             added: added.clone() => added,
             removed: removed.clone() => removed
         }),
-        both!(ServiceNew { device: d => bare(d), port: 443 => 443, protocol: 6 => 6 }),
+        (
+            Stored::ServiceNew {
+                device: d,
+                port: 443,
+                protocol: 6,
+            },
+            Read::ServiceNew {
+                device: bare(d),
+                port: 443,
+                protocol: 6,
+                covered_by_detection: false,
+            },
+            K::ServiceNew,
+        ),
         both!(SoftwareVersionNew {
             device: d => bare(d),
             product: "openssh".to_string() => "openssh".to_string(),
@@ -884,6 +896,19 @@ fn each_kind() -> Vec<(FeedChange, DaiFeedChange, DaiFeedChangeKind)> {
         }),
         both!(CoverageLow { site: site() => site(), percent: 0 => 0, threshold: 80 => 80 }),
         both!(CoverageRecovered { site: site() => site(), percent: 100 => 100, threshold: 80 => 80 }),
+        (
+            Stored::AccountCheckMatched {
+                check: DaiDeviceCheck::PrivilegedGroupAdded,
+                group: "S-1-5-32-544".to_string(),
+                account: Some(a),
+            },
+            Read::AccountCheckMatched {
+                check: DaiDeviceCheck::PrivilegedGroupAdded,
+                group: "S-1-5-32-544".to_string(),
+                account: Some(nameless(a)),
+            },
+            K::CheckMatched,
+        ),
     ]
 }
 
@@ -891,7 +916,7 @@ fn each_kind() -> Vec<(FeedChange, DaiFeedChange, DaiFeedChangeKind)> {
 fn every_kind_is_read_back_as_stored() {
     let f = setup();
     let all = each_kind();
-    assert_eq!(all.len(), 12);
+    assert_eq!(all.len(), 13);
     let stored: Vec<FeedChange> = all.iter().map(|(stored, ..)| stored.clone()).collect();
     let dai = f.dai();
     dai.write(|txn| dai.append_changes(txn, CUSTOMER, NOON, m(-5), stored.clone()))
@@ -903,20 +928,32 @@ fn every_kind_is_read_back_as_stored() {
         (page.next_number, page.last_number),
         (None, f.head(CUSTOMER).unwrap())
     );
-    assert_eq!(page.changes.len(), 12);
+    assert_eq!(page.changes.len(), 13);
     for (index, (entry, (_, read, _))) in (0..).zip(page.changes.iter().zip(&all)) {
         assert_eq!(entry.number, micros(NOON) + index);
         assert_eq!((entry.recorded_at, entry.observed_at), (NOON, m(-5)));
         assert_eq!(entry.change, *read);
     }
-    // Each kind selects its own.
+    // Each kind selects its own, and that of the checks both of its changes.
     let mut kinds = HashSet::new();
-    for (index, (.., kind)) in (0..).zip(&all) {
-        assert!(kinds.insert(*kind));
-        let mut one = request(NEWEST, None, 500);
+    for (.., kind) in &all {
+        kinds.insert(*kind);
+        let mut one = request(OLDEST, None, 500);
         one.kinds = Some(vec![*kind]);
-        assert_eq!(numbers(&f.page(&one)), [micros(NOON) + index], "{kind:?}");
+        let own: Vec<u64> = (micros(NOON)..)
+            .zip(&all)
+            .filter(|(_, (.., other))| other == kind)
+            .map(|(number, _)| number)
+            .collect();
+        assert_eq!(numbers(&f.page(&one)), own, "{kind:?}");
+        let expected = if *kind == DaiFeedChangeKind::CheckMatched {
+            2
+        } else {
+            1
+        };
+        assert_eq!(own.len(), expected, "{kind:?}");
     }
+    assert_eq!(kinds.len(), 12);
 
     // The position of a variant is what a row holds: moving one would make
     // the stored rows another kind.
@@ -929,6 +966,7 @@ fn every_kind_is_read_back_as_stored() {
         DaiDeviceCheck::EndpointMissing,
         DaiDeviceCheck::CriticalWithoutOwner,
         DaiDeviceCheck::MobileInServerRange,
+        DaiDeviceCheck::PrivilegedGroupAdded,
     ]) {
         let bytes = super::super::super::super::serialize(&check).unwrap();
         assert_eq!(bytes[0], index, "{check:?}");

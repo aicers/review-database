@@ -1913,7 +1913,7 @@
 //! therefore never finds a smaller one appear later, and a store restored
 //! from a backup continues above the numbers it gave before.
 //!
-//! [`DaiFeedChange`](crate::DaiFeedChange) defines twelve kinds. Nine are
+//! The changes of [`DaiFeedChange`](crate::DaiFeedChange) are of twelve kinds. Nine are
 //! written by [`Store::apply_dai_slot`]: a new device, a change of a device's
 //! type, OS family or roles, a new service, a new version of SSH server
 //! software, the first use of a device by an account, one kind for
@@ -1924,7 +1924,10 @@
 //! the type, the OS family and the roles too. Two, `CoverageLow` and
 //! `CoverageRecovered`, are written by [`Store::evaluate_dai_coverage`], and
 //! the last one, `CheckMatched`, by [`Store::evaluate_dai_checks`]. The
-//! functions say when. A change made by an operator, an import, a merge, a
+//! functions say when. A change of that kind is about a device, or, as
+//! `AccountCheckMatched`, about an account: a member that was added to a privileged
+//! group. The latter names no device, holds the SID of the group and no other, and
+//! says so if the account of the member is not known. A change made by an operator, an import, a merge, a
 //! split, retention, the recompute after a pack change or that of expired
 //! self-reports is not in the feed, although a check a device matches because of
 //! one is. Nothing is in it of the customer's first 7 days after device
@@ -1946,6 +1949,20 @@
 //! A change a stored table causes has as its observed time when the later one of
 //! the os and hardware tables used was confirmed.
 //!
+//! A port that an endpoint newly opened can be in the feed as a new service and be
+//! reported by a detection of the endpoint as well. So
+//! [`Store::put_endpoint_detection_event`] records each stored `HostStateChange` that
+//! adds a listening port, and each read of the feed says of a new service whether it is
+//! *covered by a detection*: one of the same protocol and port is at most 24 hours
+//! before or after the time it was observed, for an endpoint that was on the device
+//! then or is on it now. This is decided at the read and not stored, because the
+//! detection often comes later: endpoints send their ports only once an hour. Which
+//! endpoints were on the device is what their ownership histories say at the read, so
+//! the detections of an endpoint an operator splits off go with it, while a detached
+//! one leaves those of before. The addresses of the detection and the service are not
+//! compared. Detections are recorded only while device identification is on, and kept
+//! for the customer's history period.
+//!
 //! The first use of a device by an account is known from a table of its own,
 //! `dai account devices`, which holds the first and last time each account
 //! used each device, by the logons sensors and endpoints report. It starts empty
@@ -1954,18 +1971,20 @@
 //!
 //! # Checks
 //!
-//! Four fixed *checks* tell an operator which devices need attention. A
-//! customer turns each on or off and sets its thresholds with
+//! Five fixed *checks* tell an operator which devices need attention, and who was
+//! added to a privileged group. A customer turns each on or off and sets its thresholds with
 //! [`Store::set_dai_check_settings`]:
 //!
-//! | [`DaiDeviceCheck`](crate::DaiDeviceCheck) | Matches a device when | Thresholds (default) | Default |
+//! | [`DaiDeviceCheck`](crate::DaiDeviceCheck) | Matches when | Thresholds (default) | Default |
 //! | --- | --- | --- | --- |
-//! | `EolOs` | the end-of-support date of its OS is today (UTC) or earlier | grade floor (medium) | on |
-//! | `EndpointMissing` | the network sees it, but no endpoint was seen on it for N days | N (7; 1 to 30), grade floor (medium) | off |
-//! | `CriticalWithoutOwner` | its criticality is `critical` and it has no owner | none | on |
-//! | `MobileInServerRange` | its type is `mobile` and one of its current IPs is in a chosen range of the same site | up to 100 ranges (none), grade floor (medium) | off |
+//! | `EolOs` | the end-of-support date of the device's OS is today (UTC) or earlier | grade floor (medium) | on |
+//! | `EndpointMissing` | the network sees the device, but no endpoint was seen on it for N days | N (7; 1 to 30), grade floor (medium) | off |
+//! | `CriticalWithoutOwner` | the device's criticality is `critical` and it has no owner | none | on |
+//! | `MobileInServerRange` | the device's type is `mobile` and one of its current IPs is in a chosen range of the same site | up to 100 ranges (none), grade floor (medium) | off |
+//! | `PrivilegedGroupAdded` | a member was added to a privileged group within the last N days | N (7; 1 to 30) | on |
 //!
-//! Only devices that are active and not ignored are judged; any other
+//! All but `PrivilegedGroupAdded`, which is described at the end, are matched by
+//! devices. Only devices that are active and not ignored are judged; any other
 //! matches nothing. A value of the classification below the grade floor, or
 //! in conflict, counts as absent; one an operator set has no grade and always
 //! counts. A device a check cannot judge does not match, and is counted by
@@ -1997,25 +2016,59 @@
 //!
 //! `EndpointMissing` judges Windows, Linux and macOS devices of no known
 //! type, workstations and servers, that were created at least N days ago and
-//! seen within the last N days. It compares the addresses they held in that
-//! time, those fixed to them included, with the addresses the customer's
-//! endpoints reported, with a margin of 5 minutes. A device matches if no
-//! endpoint reported one of its addresses while it held it.
+//! seen within the last N days. An endpoint is tied to its device by identifiers, so
+//! for each device the first of these steps that applies decides:
 //!
-//! **An endpoint's report has no site**, so the check goes by the address
-//! alone. If an address an endpoint reported was active at two or more sites
-//! in the last 30 days, the report may be of another site, and a device with
-//! only such addresses is counted as `SiteAmbiguous`. But the check can still
-//! miss a device: when its private address was also reported by an endpoint
-//! elsewhere, such as a PC at home, and was active at no more than one of the
-//! customer's sites, the device passes for one with an endpoint.
+//! 1. An endpoint of the device sent its latest status report within the last N days:
+//!    the device has an endpoint.
+//! 2. The device is in a pair that waits to be merged, or in an open duplicate
+//!    candidate with the evidence `SameEndpoint`: it is counted as
+//!    `EndpointUndecided`.
+//! 3. An endpoint without a device reported one of the device's addresses at the same
+//!    time: the device has an endpoint if at least one such address was active at no
+//!    more than one site in the last 30 days, and is counted as `SiteAmbiguous`
+//!    otherwise. Such an endpoint may only lack the interface table that would link
+//!    it.
+//! 4. An endpoint of another device did, and the site of its report is undecided: the
+//!    device is counted as `SiteAmbiguous`.
+//! 5. Otherwise the device matches.
+//!
+//! *At the same time* compares the addresses the device held in those N days, those
+//! fixed to it included, with the periods in which endpoints reported them, with a
+//! margin of 5 minutes, whatever evidence started a binding. Which device an endpoint
+//! has is what holds at the evaluation. **An endpoint's report has no site** of its
+//! own. That of a report in the fourth step is *decided* if the customer has one site
+//! in use, if a stored report of the endpoint for the address, at whatever site,
+//! overlaps the time the two share, with the same margin, or if the network-to-site table
+//! gives a site for the address and the endpoint now, so completing the table decides past
+//! reports too. A PC at home with the private address of an office device then no longer
+//! hides that device.
+//!
+//! One limit is left: an endpoint whose interface table never arrived has no device.
+//! If it reported the private address of a device elsewhere, such as at home, and the
+//! address was active at no more than one of the customer's sites, the third step takes
+//! it for the endpoint of the device, and the check misses the device.
+//!
+//! `PrivilegedGroupAdded` is matched by the current members of the privileged groups
+//! (see "Privileged groups") whose time of addition is at most N days ago. One that the
+//! first complete group table of a domain brought in has no such time and never
+//! matches; one that an event or a partial table brought in matches, also before
+//! there is a complete one. A member that is itself a group matches too, and the
+//! privilege an operator set makes no difference. A member of two groups has two
+//! matches, which begin, end and are reported apart, and counts once. If it is removed
+//! and added again, the match starts anew and is reported again. The matches name no
+//! device: no read of a device gives this check, no device filter selects by it, and
+//! [`Store::dai_check_matches`] is empty for it.
+//! [`Store::dai_account_check_matches`] lists them.
 //!
 //! `EolOs` has no *source* while no pack with end-of-support rows is
-//! applied, and `EndpointMissing` while no endpoint of the customer reported
-//! an address in the last 30 days. A check without a source cannot be turned
+//! applied, `EndpointMissing` while no endpoint of the customer reported
+//! an address in the last 30 days, and `PrivilegedGroupAdded` while no confirmed domain
+//! controller has a usable group table or a `DcLog` observation last seen in the last
+//! 30 days, and so while `HostState` is off. A check without a source cannot be turned
 //! on; one that is on stays on and matches nothing.
 //!
-//! [`Store::evaluate_dai_checks`] judges the devices of one customer and
+//! [`Store::evaluate_dai_checks`] judges the devices and the members of one customer and
 //! appends each new match to its change feed. The store starts no thread and
 //! no timer: the caller decides when to evaluate, for instance hourly for
 //! each of [`Store::dai_identification_customers`]. Everything read is as of
@@ -2217,23 +2270,23 @@ use uuid::Uuid;
 
 use crate::{
     DaiAccountChange, DaiAccountChangeKey, DaiAccountDetail, DaiAccountFilter, DaiAccountKind,
-    DaiAccountListRow, DaiActivityChange, DaiBulkContextEdit, DaiCheckMatch, DaiCheckMatchKey,
-    DaiCheckSettings, DaiChecks, DaiCollectionStatus, DaiConflict, DaiConflictKey,
-    DaiConflictState, DaiCoverage, DaiCustomerChecks, DaiDeviceChange, DaiDeviceChangeKey,
-    DaiDeviceCheck, DaiDeviceContextEdit, DaiDeviceDetail, DaiDeviceEndpoint, DaiDeviceFilter,
-    DaiDeviceHost, DaiDeviceListRow, DaiDeviceLogon, DaiDeviceLogonKey, DaiDeviceTag,
-    DaiDuplicateCandidate, DaiDuplicateCandidatePageKey, DaiEndpointAddress, DaiEndpointReport,
-    DaiEndpointReportTimes, DaiEndpointResolveAnswer, DaiEndpointResolveItem, DaiFeedPage,
-    DaiFeedRequest, DaiHostAdministrators, DaiHostBacklog, DaiHostCollectionStatus, DaiHostGap,
-    DaiHostPage, DaiHostPort, DaiHostSnapshotOutcome, DaiHostSoftware, DaiHostState, DaiIdentifier,
-    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
-    DaiLogonSession, DaiLogonSessionKey, DaiMergeRun, DaiNames, DaiNetbiosRealm, DaiNetbiosRealms,
-    DaiNetworkSite, DaiNetworkSites, DaiOperatorClassification, DaiOperatorPrivilege, DaiPage,
-    DaiPageRequest, DaiPendingHead, DaiPrivilegedDomain, DaiRecomputeState, DaiRelaySite,
-    DaiRelaySites, DaiReportedEndpoint, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
-    DaiResolveOptions, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry,
-    DaiSharedIps, DaiSharedMac, DaiSite, DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange,
-    DaiVerdict, Store,
+    DaiAccountListRow, DaiAccountMatch, DaiAccountMatchKey, DaiActivityChange, DaiBulkContextEdit,
+    DaiCheckMatch, DaiCheckMatchKey, DaiCheckSettings, DaiChecks, DaiCollectionStatus, DaiConflict,
+    DaiConflictKey, DaiConflictState, DaiCoverage, DaiCustomerChecks, DaiDeviceChange,
+    DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit, DaiDeviceDetail, DaiDeviceEndpoint,
+    DaiDeviceFilter, DaiDeviceHost, DaiDeviceListRow, DaiDeviceLogon, DaiDeviceLogonKey,
+    DaiDeviceTag, DaiDuplicateCandidate, DaiDuplicateCandidatePageKey, DaiEndpointAddress,
+    DaiEndpointReport, DaiEndpointReportTimes, DaiEndpointResolveAnswer, DaiEndpointResolveItem,
+    DaiFeedPage, DaiFeedRequest, DaiHostAdministrators, DaiHostBacklog, DaiHostCollectionStatus,
+    DaiHostGap, DaiHostPage, DaiHostPort, DaiHostSnapshotOutcome, DaiHostSoftware, DaiHostState,
+    DaiIdentifier, DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon,
+    DaiLogonKey, DaiLogonSession, DaiLogonSessionKey, DaiMergeRun, DaiNames, DaiNetbiosRealm,
+    DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites, DaiOperatorClassification,
+    DaiOperatorPrivilege, DaiPage, DaiPageRequest, DaiPendingHead, DaiPrivilegedDomain,
+    DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiReportedEndpoint, DaiResolveAnswer,
+    DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult, DaiSettings,
+    DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSharedMac, DaiSite, DaiStoreOutcome,
+    DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -2954,7 +3007,10 @@ impl Store {
     /// duplicate candidate that the processing of endpoints made meanwhile,
     /// which no observation, snapshot or report adds to once the settings and
     /// sites are gone, nor a split or a merge once the devices are; and last
-    /// the matches and states of its checks. The approval of an endpoint
+    /// the newly opened ports its detections recorded, which
+    /// [`put_endpoint_detection_event`](Self::put_endpoint_detection_event) records no
+    /// more once the settings are gone, and the matches, of devices and of members of
+    /// privileged groups, and states of its checks. The approval of an endpoint
     /// stores its VDI state whatever the settings, so the customer's deletion
     /// job, which refuses approvals, is to be created before this is called.
     /// An evaluation racing the transaction that deletes the settings
@@ -3220,7 +3276,8 @@ impl Store {
     ///    per device; a name an operator set never expires;
     /// 6. deletes the changes of the change feeds recorded longer ago than the
     ///    history period, whenever they were observed; the last number of each
-    ///    customer stays (see [`dai_change_feed`](Self::dai_change_feed)).
+    ///    customer stays (see [`dai_change_feed`](Self::dai_change_feed)), and the
+    ///    newly opened ports of detections that are older than it.
     ///
     /// The services, software strings, DHCP fingerprints and observed
     /// attributes are deleted device by device, the fingerprints of a MAC
@@ -3279,7 +3336,8 @@ impl Store {
     /// the period and whose SID is no current member of a privileged group, and then each
     /// account last seen longer ago than the period that is in no privileged group and
     /// that no logon, logon session, account evidence row, alias,
-    /// `dai account devices` row, account binding or device account session refers to, with its
+    /// `dai account devices` row, account binding, device account session or match of
+    /// `PrivilegedGroupAdded` refers to, with its
     /// canonical name and bare-name index entries, its SIDs and its changes. A current
     /// member of a privileged group is never deleted. An account a row still
     /// refers to stays, and one whose alias this run deleted goes in the same
@@ -4895,8 +4953,8 @@ impl Store {
 
     /// Returns one page of the customer's change feed: the changes
     /// observations made across its devices and to which devices its accounts
-    /// use, the coverage alerts of its sites and the devices that came to
-    /// match a check, by sequence number.
+    /// use, the coverage alerts of its sites and the devices and members of privileged
+    /// groups that came to match a check, by sequence number.
     ///
     /// The page has up to `request.limit` changes in `request.order`, of the
     /// kinds and recorded times asked for. It starts after `request.from`,
@@ -4915,6 +4973,10 @@ impl Store {
     /// the logon session of an endpoint that was the first use of a device turns out
     /// to be part of another session, its change is deleted, or is given the time of
     /// what is the first use now, under the same number.
+    ///
+    /// Whether a detection covers a new service is no part of the stored change: each
+    /// read decides it by the detections stored by then and the endpoints that were or
+    /// are on the device. See "The change feed" in the module documentation of `dai`.
     ///
     /// Each device of a change is given as it is at `now`: its current id,
     /// following the alias of an id merged away, its representative name and
@@ -5053,7 +5115,8 @@ impl Store {
     ///
     /// [`DaiDeviceCheck`] describes the checks.
     /// `EndpointMissing` can miss a device whose private address was also
-    /// reported by an endpoint elsewhere, such as a PC at home.
+    /// reported elsewhere, such as at home, by an endpoint that has no device because
+    /// its interface table never arrived.
     ///
     /// # Errors
     ///
@@ -5062,7 +5125,7 @@ impl Store {
         self.dai().customer_checks(customer_id, now)
     }
 
-    /// Replaces the settings of all four checks of the customer, given the
+    /// Replaces the settings of all five checks of the customer, given the
     /// expected revision, and returns the stored ones.
     ///
     /// Every save raises the revision by one, also one that changes nothing.
@@ -5082,13 +5145,15 @@ impl Store {
     /// Returns, inside the error and changing nothing, a
     /// [`DaiCheckError`](crate::DaiCheckError): `StaleRevision`, with the
     /// stored one, if `expected_revision` is not the stored revision;
-    /// `DaysOutOfRange` if the days of `EndpointMissing` are not 1 to 30;
+    /// `DaysOutOfRange`, naming the check, if the days of `EndpointMissing` or of
+    /// `PrivilegedGroupAdded` are not 1 to 30;
     /// `TooManyRanges` if there are more than 100 distinct ranges;
     /// `UnknownRangeSite` if the customer has no site of a range that is not
     /// stored yet; and `NoSource`, naming the check, if a check that is off
     /// is turned on without a source. A stored range whose site was removed
     /// may stay, and matches nothing. A check that is on without a source,
-    /// as `EolOs` is by default before a pack is applied, may stay on.
+    /// as `EolOs` is by default before a pack is applied and `PrivilegedGroupAdded`
+    /// before a domain controller is confirmed, may stay on.
     /// Returns an error if the database operation fails.
     pub fn set_dai_check_settings(
         &self,
@@ -5100,15 +5165,15 @@ impl Store {
             .set_check_settings(customer_id, expected_revision, checks, &now_nanos)
     }
 
-    /// Evaluates the checks of the customer at `now`: stores the devices that
-    /// match, and appends each new match to the customer's change feed.
+    /// Evaluates the checks of the customer at `now`: stores the devices, and the
+    /// members of privileged groups, that match, and appends each new match to the
+    /// customer's change feed.
     ///
     /// It does nothing for a customer with device identification off. The
     /// caller decides when to call it; the store starts no thread and no
     /// timer. [`DaiDeviceCheck`] says what each check matches, and that
-    /// `EndpointMissing` can miss a device whose private
-    /// address was also reported by an endpoint elsewhere, such as a PC at
-    /// home.
+    /// `EndpointMissing` can miss a device whose private address was also reported
+    /// elsewhere, such as at home, by an endpoint without a device.
     ///
     /// All devices are judged from one database snapshot, by the stored
     /// classification, even one the recompute after a pack change has not
@@ -5124,6 +5189,15 @@ impl Store {
     ///   longer matches and another one does.
     /// - A match that no longer holds is deleted, without a change in the
     ///   feed. If the device matches again later, that is a new match.
+    ///
+    /// The members that match `PrivilegedGroupAdded` are written likewise, at most 100
+    /// per transaction, with an `AccountCheckMatched` change in place of the
+    /// `CheckMatched` one. A later time of addition than that of the stored match tells
+    /// that the member was removed and added again: that is a new match with `now` as
+    /// its first time. If the account, who made the change or an earlier time of
+    /// addition differs, the match is updated without a change in the feed. What is
+    /// stored and reported agrees with the member and its account when it is
+    /// committed.
     ///
     /// An evaluation of a check is a *baseline*, which adds matches without
     /// appending changes, if the check was never evaluated or lost its
@@ -5162,7 +5236,9 @@ impl Store {
     /// match time are ordered by id. Each device is given as
     /// [`dai_change_feed`](Self::dai_change_feed) gives it at `now`, with the
     /// time an evaluation first found the match and the reason. The page
-    /// comes from one database snapshot. It is empty for a check that is off.
+    /// comes from one database snapshot. It is empty for a check that is off, and for
+    /// `PrivilegedGroupAdded`, which no device matches: see
+    /// [`dai_account_check_matches`](Self::dai_account_check_matches).
     ///
     /// # Errors
     ///
@@ -5175,6 +5251,29 @@ impl Store {
         now: i64,
     ) -> Result<DaiPage<DaiCheckMatch>> {
         self.dai().check_match_list(customer_id, check, page, now)
+    }
+
+    /// Returns the page `page` selects of the members of privileged groups that match
+    /// [`DaiDeviceCheck::PrivilegedGroupAdded`] as of its last evaluation, one entry
+    /// for each member and group, with their number.
+    ///
+    /// The latest first match comes first, and entries of an equal first match time are
+    /// ordered by the SIDs of the domain and the group and then by a hash of that of
+    /// the member. To read on, pass the [`key`](crate::DaiAccountMatch::key) of the
+    /// last entry. Each account is given as [`dai_change_feed`](Self::dai_change_feed)
+    /// gives it. Neither an entry nor its key holds the SID of the member, also if the
+    /// account is not known. The page comes from one database snapshot. It is empty
+    /// while the check is off.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_account_check_matches(
+        &self,
+        customer_id: u32,
+        page: &DaiPageRequest<DaiAccountMatchKey>,
+    ) -> Result<DaiPage<DaiAccountMatch>> {
+        self.dai().account_match_list(customer_id, page)
     }
 
     /// Finds the pairs of the customer's devices that may be the same one, the

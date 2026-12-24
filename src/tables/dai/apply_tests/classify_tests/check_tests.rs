@@ -1,6 +1,7 @@
 //! Tests of the checks: what each matches, their settings, the evaluation
 //! with its baselines and races, and the reads that show them.
 
+mod endpoint_step_tests;
 mod evaluation_tests;
 mod judge_tests;
 mod resolve_tests;
@@ -445,6 +446,7 @@ impl Fixture {
             (0, [(NotJudged::OsUnknown, 1)]) => "os_unknown",
             (0, [(NotJudged::VersionUnknown, 1)]) => "version_unknown",
             (0, [(NotJudged::SiteAmbiguous, 1)]) => "site_ambiguous",
+            (0, [(NotJudged::EndpointUndecided, 1)]) => "endpoint_undecided",
             other => panic!("not of one device: {other:?}"),
         }
     }

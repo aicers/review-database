@@ -10,7 +10,8 @@ use std::{
 
 use review_protocol::types::{
     CustomerFirstSeenBinaryDetail, Detail, DetectionEvent, DetectionModel, EndpointVerdictDetail,
-    EndpointVerdictRuleDetail, RawEventBody, SignatureSource, Target,
+    EndpointVerdictRuleDetail, HostStateChange, HostStateChangeDetail, RawEventBody,
+    SignatureSource, Target, raw_event::HostStateValue,
 };
 use uuid::Uuid;
 
@@ -22,11 +23,11 @@ use crate::{
     event::{
         EventFilter,
         fixture::{
-            ENDPOINT_ID, FakeCountryLookup, endpoint_event, endpoint_sensor, host, ip, setup_store,
-            setup_store_with_lookup, stamp, subject_event,
+            ENDPOINT_ID, FakeCountryLookup, endpoint_event, endpoint_sensor, host, ip, opened_port,
+            port_key, setup_store, setup_store_with_lookup, stamp, subject_event,
         },
     },
-    tables::{DETECTION_EVENT_ARRIVAL, LAST_DETECTION_EVENT_ARRIVAL, META},
+    tables::{DAI_HOST_PORT_ALERTS, DETECTION_EVENT_ARRIVAL, LAST_DETECTION_EVENT_ARRIVAL, META},
 };
 
 const CUSTOMER: u32 = 1;
@@ -709,4 +710,183 @@ fn put_and_put_unless_stored_ignore_the_deletion_job() {
     let first = store.events().put(&event(A), &stamp).unwrap();
     let second = stored_key(store.events().put_unless_stored(&event(B), &stamp).unwrap());
     assert_eq!(index_keys(store), [first, second]);
+}
+
+// ---- Newly opened ports ----
+
+/// The time of the detections of ports, in nanoseconds since the UNIX epoch.
+const OPENED: i64 = 1_700_000_000_000_000_000;
+
+/// Turns device identification of [`CUSTOMER`] on or off.
+fn set_dai(store: &Store, on: bool) {
+    let stored = store.dai_settings(CUSTOMER).unwrap();
+    let update = crate::DaiSettingsUpdate {
+        device_account_identification: on,
+        observation_kinds: stored.enabled_observation_kinds(),
+        inactivity_multiplier: stored.inactivity_multiplier,
+        no_lease_inactivity_secs: stored.no_lease_inactivity_secs,
+        evidence_aging_secs: stored.evidence_aging_secs,
+        kerberos_preauth_realms: stored.kerberos_preauth_realms,
+        coverage_alert_percent: None,
+        history_retention_days: None,
+        host_kinds: None,
+    };
+    store
+        .set_dai_settings(CUSTOMER, stored.revision, &update)
+        .unwrap();
+}
+
+/// The keys of the stored ports, without the time.
+fn ports(store: &Store) -> Vec<Vec<u8>> {
+    let db = store.states.db();
+    db.iterator_cf(
+        db.cf_handle(DAI_HOST_PORT_ALERTS).unwrap(),
+        rocksdb::IteratorMode::Start,
+    )
+    .map(|row| {
+        let (key, value) = row.unwrap();
+        assert_eq!(value.as_ref(), b"");
+        key[..key.len() - 8].to_vec()
+    })
+    .collect()
+}
+
+/// The key of `port` of the IP protocol `protocol` on [`ENDPOINT_ID`], without the time.
+fn stored_port(protocol: u8, port: u16) -> Vec<u8> {
+    [
+        &CUSTOMER.to_be_bytes()[..],
+        ENDPOINT_ID.as_bytes(),
+        &[protocol],
+        &port.to_be_bytes(),
+    ]
+    .concat()
+}
+
+/// A detection of a port, changed by `edit`.
+fn changed(edit: impl FnOnce(&mut HostStateChangeDetail)) -> DetectionEvent {
+    let mut event = opened_port(OPENED, port_key("tcp", "0.0.0.0", 22));
+    let Detail::HostStateChange(detail) = &mut event.detail else {
+        panic!("not of a host state");
+    };
+    edit(detail);
+    event
+}
+
+#[test]
+fn a_detection_of_an_opened_port_is_recorded_with_the_event() {
+    for way in WAYS {
+        for (protocol, number) in [("tcp", 6), ("udp", 17)] {
+            for (address, port) in [("0.0.0.0", 0), ("192.0.2.1", 22), ("2001:db8::1", 65_535)] {
+                let f = setup();
+                let store = &*f.store;
+                set_dai(store, true);
+                let event = opened_port(OPENED, port_key(protocol, address, port));
+                let key =
+                    stored_key(put(store, way, &event, &stamp_of(f.node), ENDPOINT_ID).unwrap());
+                assert_eq!(record_keys(store), [key]);
+                let port = u16::try_from(port).unwrap();
+                assert_eq!(ports(store), [stored_port(number, port)]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_detection_stored_twice_records_its_port_once() {
+    let f = setup();
+    let store = &*f.store;
+    set_dai(store, true);
+    let event = opened_port(OPENED, port_key("tcp", "::", 22));
+    for _ in 0..2 {
+        put(store, Way::Stream, &event, &stamp_of(f.node), ENDPOINT_ID).unwrap();
+    }
+    assert_eq!(record_keys(store).len(), 2);
+    assert_eq!(ports(store).len(), 1);
+    // One that is not stored adds none.
+    set_dai(store, false);
+    store.dai().delete_customer(CUSTOMER, &[]).unwrap();
+    set_dai(store, true);
+    let outcome = put(store, Way::Request, &event, &stamp_of(f.node), ENDPOINT_ID);
+    assert_eq!(outcome.unwrap(), PutOutcome::AlreadyStored);
+    let unknown = put(
+        store,
+        Way::Stream,
+        &event,
+        &stamp_of(f.node),
+        Uuid::from_u128(99),
+    );
+    unknown.unwrap_err();
+    assert_eq!(ports(store), Vec::<Vec<u8>>::new());
+}
+
+#[test]
+fn any_other_detail_is_stored_without_a_port() {
+    let port = |port| ("port", HostStateValue::Int(port));
+    let protocol = |protocol: &str| ("protocol", HostStateValue::Text(protocol.to_string()));
+    let keys = [
+        vec![],
+        vec![protocol("tcp")],
+        vec![port(22)],
+        vec![protocol("tcp"), port(-1)],
+        vec![protocol("tcp"), port(65_536)],
+        vec![protocol("tcp"), port(i64::MAX)],
+        vec![protocol("sctp"), port(22)],
+        vec![protocol(""), port(22)],
+        vec![("protocol", HostStateValue::Int(6)), port(22)],
+        vec![
+            protocol("tcp"),
+            ("port", HostStateValue::Text("22".to_string())),
+        ],
+    ];
+    let mut events: Vec<_> = keys
+        .into_iter()
+        .map(|key| opened_port(OPENED, key))
+        .collect();
+    events.push(changed(|detail| detail.table = "startup_item".to_string()));
+    for change in [HostStateChange::Modified, HostStateChange::Disabled] {
+        events.push(changed(|detail| detail.change = change));
+    }
+    events.push(event(A));
+    let f = setup();
+    let store = &*f.store;
+    set_dai(store, true);
+    for (stored, event) in (1..).zip(&events) {
+        put(store, Way::Stream, event, &stamp_of(f.node), ENDPOINT_ID).unwrap();
+        assert_eq!(record_keys(store).len(), stored);
+    }
+    assert_eq!(ports(store), Vec::<Vec<u8>>::new());
+}
+
+#[test]
+fn no_port_is_recorded_while_device_identification_is_off() {
+    let f = setup();
+    let store = &*f.store;
+    let event = opened_port(OPENED, port_key("tcp", "::", 22));
+    // Without settings, and with it turned off.
+    for way in [Way::Stream, Way::Stream] {
+        put(store, way, &event, &stamp_of(f.node), ENDPOINT_ID).unwrap();
+        assert_eq!(ports(store), Vec::<Vec<u8>>::new());
+        set_dai(store, true);
+        set_dai(store, false);
+    }
+    assert_eq!(record_keys(store).len(), 2);
+}
+
+#[test]
+fn a_deletion_of_the_customer_before_the_commit_leaves_no_port() {
+    for way in WAYS {
+        let f = setup();
+        let store = &*f.store;
+        set_dai(store, true);
+        let commits = hook_once(store, |store| {
+            store.delete_dai_customer(CUSTOMER, &[]).unwrap();
+        });
+        let event = opened_port(OPENED, port_key("tcp", "::", 22));
+        let key = stored_key(put(store, way, &event, &stamp_of(f.node), ENDPOINT_ID).unwrap());
+        // The first attempt conflicts on the settings, and the event is stored.
+        assert_eq!(commits.load(Ordering::SeqCst), 2);
+        assert_eq!(record_keys(store), [key]);
+        assert_eq!(index_keys(store), [key]);
+        assert_eq!(ports(store), Vec::<Vec<u8>>::new());
+    }
 }

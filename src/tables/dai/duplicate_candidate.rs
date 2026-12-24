@@ -806,6 +806,21 @@ impl Dai<'_> {
             .collect()
     }
 
+    /// Returns the open pairs of the customer that an endpoint raised, as `reader`
+    /// sees them.
+    pub(super) fn open_endpoint_pairs(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        customer: u32,
+    ) -> Result<Vec<DevicePair>> {
+        Ok(self
+            .duplicate_rows(reader, customer)?
+            .into_iter()
+            .filter(|(_, row)| row.is_open_by_endpoint())
+            .map(|(pair, _)| pair)
+            .collect())
+    }
+
     /// Returns the DHCP fingerprints of the MACs `row` holds, each once
     /// whatever the MAC, by hash.
     fn dhcp_identities(

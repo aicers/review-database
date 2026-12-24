@@ -1,7 +1,7 @@
 //! What each check matches: judging one device by one check.
 
 use std::{
-    cell::OnceCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     net::IpAddr,
 };
@@ -13,15 +13,17 @@ use uuid::Uuid;
 
 use super::{
     super::{
-        Dai, DaiDeviceCheck, DaiRead,
+        Dai, DaiDeviceCheck, DaiNetworkSites, DaiRead,
         context::DaiCriticality,
         cursor::DAY,
         customer_key,
         device::{
-            Activity, DeviceRow, IdentifierKind, SeenTimes, Verdict, decode_address_key,
-            decode_software_key, device_prefix,
+            Activity, DeviceRow, Identifier, IdentifierKind, IdentifierRow, SeenTimes, Verdict,
+            decode_address_key, decode_software_key, device_prefix, identifier_key,
         },
         device_read::{current_ips, side_from_number, source_from_number},
+        duplicate_candidate::DevicePair,
+        endpoint::{ReportRow, endpoint_key},
         observation::ActivityRow,
         observed::{AttributeRow, ObservedRow, fingerprint_prefix},
     },
@@ -38,6 +40,10 @@ use crate::{
 /// How long after it was last seen an input, an address activity or an
 /// endpoint address counts as recent: 30 days.
 const RECENT: i64 = 30 * DAY;
+
+/// A period in which an endpoint reported an address, with the time it shares with one in
+/// which the device held it.
+type OtherReport = (SentaEndpointIpHistory, (i64, i64));
 
 /// What a check says of a device.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,6 +81,13 @@ pub(super) struct Judge<'r, 'd, R: ?Sized> {
     sites: OnceCell<BTreeSet<String>>,
     /// The number of sites each recently active address was active at.
     active_sites: OnceCell<HashMap<IpAddr, usize>>,
+    /// The devices that may be the same machine as another because of an endpoint.
+    undecided: OnceCell<BTreeSet<Uuid>>,
+    /// The device of each endpoint looked up so far, `None` for one without.
+    endpoint_devices: RefCell<HashMap<Uuid, Option<Uuid>>>,
+    network_sites: OnceCell<DaiNetworkSites>,
+    /// The sites `dai host evidence` has rows at.
+    evidence_sites: OnceCell<Vec<String>>,
 }
 
 /// When the inputs of a device that bear on an `eol_os` match were last
@@ -125,6 +138,10 @@ impl<'r, 'd, R: DaiRead + ?Sized> Judge<'r, 'd, R> {
             run,
             sites: OnceCell::new(),
             active_sites: OnceCell::new(),
+            undecided: OnceCell::new(),
+            endpoint_devices: RefCell::new(HashMap::new()),
+            network_sites: OnceCell::new(),
+            evidence_sites: OnceCell::new(),
         }
     }
 
@@ -153,6 +170,8 @@ impl<'r, 'd, R: DaiRead + ?Sized> Judge<'r, 'd, R> {
                 })
             }
             DaiDeviceCheck::MobileInServerRange => self.mobile_in_server_range(subject, stored),
+            // No device matches it; see `account_match`.
+            DaiDeviceCheck::PrivilegedGroupAdded => Ok(Outcome::NoMatch),
         }
     }
 
@@ -299,6 +318,8 @@ impl<'r, 'd, R: DaiRead + ?Sized> Judge<'r, 'd, R> {
 
     // ---- endpoint_missing ----
 
+    /// Judges `subject` by the steps that
+    /// [`DaiDeviceCheck::EndpointMissing`] lists.
     fn endpoint_missing(
         &self,
         subject: &Subject,
@@ -324,6 +345,13 @@ impl<'r, 'd, R: DaiRead + ?Sized> Judge<'r, 'd, R> {
             return Ok(Outcome::NoMatch);
         }
 
+        if self.is_reported_since(row, from)? {
+            return Ok(Outcome::NoMatch);
+        }
+        if self.undecided_devices()?.contains(&subject.device) {
+            return Ok(Outcome::NotJudged(DaiNotJudgedReason::EndpointUndecided));
+        }
+
         // The times within the period, both ends included, at which the
         // device held each address.
         let mut held: BTreeMap<IpAddr, Vec<(i64, i64)>> = BTreeMap::new();
@@ -343,13 +371,17 @@ impl<'r, 'd, R: DaiRead + ?Sized> Judge<'r, 'd, R> {
         }
         let mut ambiguous = false;
         for (ip, spans) in held {
-            if !self.endpoint_reported(ip, &spans)? {
-                continue;
+            let (unlinked, others) = self.reports_of_others(subject.device, ip, &spans)?;
+            if unlinked {
+                if self.active_sites()?.get(&ip).is_none_or(|sites| *sites < 2) {
+                    return Ok(Outcome::NoMatch);
+                }
+                ambiguous = true;
             }
-            if self.active_sites()?.get(&ip).is_none_or(|sites| *sites < 2) {
-                return Ok(Outcome::NoMatch);
+            for (report, shared) in others {
+                // One of them is enough.
+                ambiguous = ambiguous || !self.is_site_decided(&report, shared)?;
             }
-            ambiguous = true;
         }
         Ok(if ambiguous {
             Outcome::NotJudged(DaiNotJudgedReason::SiteAmbiguous)
@@ -362,20 +394,130 @@ impl<'r, 'd, R: DaiRead + ?Sized> Judge<'r, 'd, R> {
         })
     }
 
-    /// Returns whether an endpoint of the customer reported `ip` within one
-    /// of `spans`, with the margin of the history.
-    fn endpoint_reported(&self, ip: IpAddr, spans: &[(i64, i64)]) -> Result<bool> {
-        let prefix = SentaEndpointIpHistory::address_prefix(self.run.customer, ip);
-        for (key, value) in Dai::scan(&self.dai.endpoint_ip_history, self.reader, &prefix)? {
-            let period = SentaEndpointIpHistory::decode_row(&key, &value)?;
-            if spans
-                .iter()
-                .any(|(first, last)| period.overlaps(*first, *last))
-            {
+    /// Returns whether an endpoint of the device of `row` sent its latest status
+    /// report at or after `from`.
+    fn is_reported_since(&self, row: &DeviceRow, from: i64) -> Result<bool> {
+        for endpoint in row.endpoints()? {
+            let key = endpoint_key(self.run.customer, endpoint);
+            let report: Option<ReportRow> =
+                Dai::value_in(self.reader, &self.dai.endpoint_reports, &key)?;
+            if report.is_some_and(|report| report.received_at >= from) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Returns the devices of the pairs that wait to be merged and of the open
+    /// duplicate candidates an endpoint raised.
+    fn undecided_devices(&self) -> Result<&BTreeSet<Uuid>> {
+        if let Some(devices) = self.undecided.get() {
+            return Ok(devices);
+        }
+        let queued = self.dai.queued_pairs(self.reader, self.run.customer)?;
+        let open = self
+            .dai
+            .open_endpoint_pairs(self.reader, self.run.customer)?;
+        let pairs = queued.into_iter().map(|(_, pair)| pair).chain(open);
+        let devices = pairs.flat_map(DevicePair::devices).collect();
+        Ok(self.undecided.get_or_init(|| devices))
+    }
+
+    /// Returns the device `endpoint` has now, or `None` if it has none.
+    fn device_of(&self, endpoint: Uuid) -> Result<Option<Uuid>> {
+        if let Some(device) = self.endpoint_devices.borrow().get(&endpoint) {
+            return Ok(*device);
+        }
+        let key = identifier_key(self.run.customer, &Identifier::endpoint(endpoint));
+        let row: Option<IdentifierRow> = Dai::value_in(self.reader, &self.dai.identifiers, &key)?;
+        let device = row.and_then(|row| row.device);
+        self.endpoint_devices.borrow_mut().insert(endpoint, device);
+        Ok(device)
+    }
+
+    /// Returns what endpoints that are not on `device` reported `ip` within one of
+    /// `spans`, with the margin of the history: whether one without a device did, and
+    /// the periods of those of other devices, each with the time it shares with the
+    /// span. If only the margin has the two meet, that is the time between them.
+    fn reports_of_others(
+        &self,
+        device: Uuid,
+        ip: IpAddr,
+        spans: &[(i64, i64)],
+    ) -> Result<(bool, Vec<OtherReport>)> {
+        let mut unlinked = false;
+        let mut others = Vec::new();
+        let prefix = SentaEndpointIpHistory::address_prefix(self.run.customer, ip);
+        for (key, value) in Dai::scan(&self.dai.endpoint_ip_history, self.reader, &prefix)? {
+            let period = SentaEndpointIpHistory::decode_row(&key, &value)?;
+            for &(first, last) in spans {
+                if !period.overlaps(first, last) {
+                    continue;
+                }
+                match self.device_of(period.endpoint_id)? {
+                    None => unlinked = true,
+                    Some(other) if other == device => {}
+                    Some(_) => {
+                        let (a, b) = (first.max(period.first_seen), last.min(period.last_seen));
+                        others.push((period.clone(), (a.min(b), a.max(b))));
+                    }
+                }
+            }
+        }
+        Ok((unlinked, others))
+    }
+
+    /// Returns whether the site is decided of the address that an endpoint reported in
+    /// the period `report`, of which `shared` is the time in question: the customer has
+    /// one site in use, the network-to-site table gives one for the endpoint now, or a
+    /// stored report of the endpoint overlaps that time, with the margin of the history.
+    fn is_site_decided(
+        &self,
+        report: &SentaEndpointIpHistory,
+        (first, last): (i64, i64),
+    ) -> Result<bool> {
+        let (endpoint, ip) = (report.endpoint_id, report.ip);
+        if self.run.has_single_site {
+            return Ok(true);
+        }
+        if self.network_sites()?.site_of(endpoint, ip).is_some() {
+            return Ok(true);
+        }
+        for site in self.evidence_sites()? {
+            let is_stored = self
+                .dai
+                .report_rows(self.reader, (self.run.customer, site, ip))?
+                .into_iter()
+                .filter(|row| row.endpoint == endpoint)
+                .any(|row| {
+                    let stored = SentaEndpointIpHistory {
+                        first_seen: row.first,
+                        last_seen: row.last,
+                        ..report.clone()
+                    };
+                    stored.overlaps(first, last)
+                });
+            if is_stored {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn network_sites(&self) -> Result<&DaiNetworkSites> {
+        if let Some(table) = self.network_sites.get() {
+            return Ok(table);
+        }
+        let table = self.dai.network_sites_in(self.reader, self.run.customer)?;
+        Ok(self.network_sites.get_or_init(|| table))
+    }
+
+    fn evidence_sites(&self) -> Result<&[String]> {
+        if let Some(sites) = self.evidence_sites.get() {
+            return Ok(sites);
+        }
+        let sites = Dai::sites_of_rows(self.reader, &self.dai.host_evidence, self.run.customer)?;
+        Ok(self.evidence_sites.get_or_init(|| sites))
     }
 
     /// Returns the number of sites each address of the customer was active

@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use review_protocol::types::DaiObservationKind;
-use rocksdb::IteratorMode;
+use rocksdb::{Direction, IteratorMode};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
@@ -24,6 +24,7 @@ use super::{
     cursor::{CursorRow, DAY, pair_key},
     customer_key, decode_sensor_site,
     device::{AliasRow, BindingRow, address_key, alias_key, decode_binding_key, device_key},
+    host::{after_prefix, within},
     observation::decode_gap_key,
     sensor_key,
 };
@@ -399,6 +400,20 @@ impl Dai<'_> {
         })
     }
 
+    /// Returns whether the customer has one site in use as `snapshot` holds it.
+    pub(super) fn has_single_site(&self, snapshot: &Snapshot<'_>, customer: u32) -> Result<bool> {
+        let sites = self.sites_in(snapshot, customer)?;
+        let sensors: BTreeSet<String> = self
+            .nodes()?
+            .sensor_names_in_snapshot(snapshot)?
+            .into_iter()
+            .filter(|(owner, _)| *owner == customer)
+            .map(|(_, name)| name)
+            .chain(sites.iter().flat_map(|site| site.sensors.iter().cloned()))
+            .collect();
+        Ok(sites_in_use(&sites, &sensors).1.is_some())
+    }
+
     /// Loads a named sensor's history even when it is no longer among the
     /// customer's current sensors, without adding it to evidence-gap comparisons.
     pub(super) fn include_sensor_history(
@@ -613,40 +628,31 @@ impl Dai<'_> {
     }
 
     /// Returns the site tokens the customer's rows of `map`, keyed by
-    /// (customer, site, ...), name as `snapshot` holds them, in key order.
+    /// (customer, site, ...), name as `reader` sees them, in key order.
     ///
     /// It seeks past each site's rows, so it reads one row per site rather
     /// than every row. A site removed from the site table keeps the rows
     /// stored under its token, so they are found here too.
     pub(super) fn sites_of_rows(
-        snapshot: &Snapshot<'_>,
+        reader: &(impl DaiRead + ?Sized),
         map: &Map<'_>,
         customer: u32,
     ) -> Result<Vec<String>> {
         let prefix = customer_key(customer);
-        let mut opts = rocksdb::ReadOptions::default();
-        opts.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
-        let mut iter = snapshot.raw_iterator_cf_opt(map.cf, opts);
-        iter.seek(&prefix);
         let mut sites = Vec::new();
-        while let Some(key) = iter.key() {
-            let mut reader = KeyReader::new(key);
-            reader.u32()?;
-            let site = reader.str()?;
-            // Every key of the site starts with its encoded token, which
-            // ends in the string terminator; the successor of that prefix
-            // orders after all of them and before the next site's keys.
-            let mut next = KeyWriter::default().u32(customer).str(&site).finish();
-            let last = next
-                .last_mut()
-                .context("an encoded site token ends in its terminator")?;
-            *last = last
-                .checked_add(1)
-                .context("the string terminator is not the largest byte")?;
+        let mut from = Some(prefix.clone());
+        while let Some(start) = from {
+            let mode = IteratorMode::From(&start, Direction::Forward);
+            let Some(entry) = reader.iter_rows(map, within(&prefix), mode).next() else {
+                break;
+            };
+            let (key, _) = entry.context("cannot read DAI tables")?;
+            let mut key = KeyReader::new(&key);
+            key.u32()?;
+            let site = key.str()?;
+            from = after_prefix(KeyWriter::default().u32(customer).str(&site).finish());
             sites.push(site);
-            iter.seek(&next);
         }
-        iter.status().context("cannot read DAI tables")?;
         Ok(sites)
     }
 

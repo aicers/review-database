@@ -34,7 +34,9 @@
 //! would let an endpoint detection event of the customer survive its
 //! deletion. These two methods also hold the arrival lock from before their
 //! first attempt until their commit, as [`EventDb::put`](crate::EventDb::put)
-//! does.
+//! does. For a detection of a newly opened port, and for no other, they also read
+//! the customer's settings of device identification (DAI) for update, and add a row
+//! if it is on. All detections share the lock, so nothing more is to be read under it.
 //!
 //! A scan is not tracked by the transaction it runs in. Where a method acts on
 //! the rows it found by a scan, it first reads a row for update that every
@@ -76,7 +78,7 @@ use crate::{
     SentaEndpointInstall, SentaEndpointKeysetDocument, SentaEndpointRecoveryKeyDocument,
     SentaEndpointShellCloseStatement, SentaEndpointShellCloseStatementOutcome, Store, Table,
     event::{EventWrite, UNEXPECTED_ALREADY_STORED},
-    tables::{SentaEndpointTxn as Txn, senta_endpoint_keys as keys},
+    tables::{PortAlert, SentaEndpointTxn as Txn, senta_endpoint_keys as keys},
 };
 
 /// The points of the transaction methods at which the tests' hook runs.
@@ -994,6 +996,15 @@ impl Store {
     /// [`Store::put_endpoint_detection_event_unless_stored`] is the
     /// request-path form of this method.
     ///
+    /// If the event is a `HostStateChange` that adds a row to the table
+    /// `listening_port`, whose key gives the protocol, `tcp` or `udp`, and the
+    /// port, and the customer has device identification on, the same transaction
+    /// also records the endpoint, the protocol, the port and the time of the event,
+    /// by which [`Store::dai_change_feed`] tells that a detection covers a new
+    /// service. For such an event it reads the customer's DAI settings too. Any
+    /// other detail only leaves that out: it changes neither the outcome nor the
+    /// refusals.
+    ///
     /// [`EventDb::put`]: crate::EventDb::put
     /// [`EventDb::remove_by_sensors`]: crate::EventDb::remove_by_sensors
     ///
@@ -1051,7 +1062,8 @@ impl Store {
     /// [`EventDb::put_unless_stored`] returns: [`PutOutcome::AlreadyStored`]
     /// if the same event is stored, [`PutOutcome::Rejected`] if it can never
     /// be stored, and [`PutOutcome::Stored`] with its key otherwise. Only a
-    /// stored event gets a row in the arrival index.
+    /// stored event gets a row in the arrival index, and records a newly opened
+    /// port as [`Store::put_endpoint_detection_event`] tells.
     ///
     /// [`EventDb::put_unless_stored`]: crate::EventDb::put_unless_stored
     /// [`EventDb::remove_by_sensors`]: crate::EventDb::remove_by_sensors
@@ -1094,6 +1106,8 @@ impl Store {
         let nodes = self.node_map();
         let node_id = stamp.engine_instance.node_id;
         let db = self.states.db();
+        // Few detections have one, so the tables it is stored with are mostly not opened.
+        let port = PortAlert::of(event).map(|alert| (self.dai(), alert));
         // Held until the write commits, so that the records commit in the
         // order of their arrival times.
         let mut last = events.lock_arrival();
@@ -1130,6 +1144,9 @@ impl Store {
                     EventWrite::Written { key, arrival } => (key, arrival),
                     EventWrite::Unwritten(outcome) => return Ok(outcome),
                 };
+            if let Some((dai, alert)) = &port {
+                dai.add_port_alert(&txn, (endpoint_customer, endpoint_id), alert)?;
+            }
             #[cfg(test)]
             self.run_senta_endpoint_hook(HookPoint::BeforeCommit(METHOD))
                 .map_err(database_error)?;

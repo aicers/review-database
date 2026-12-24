@@ -632,6 +632,16 @@ impl Dai<'_> {
         Self::value_in(reader, &self.privileged_members, &member_key(customer, of))
     }
 
+    /// Returns the row of the member `of`, read for update within `txn`.
+    pub(super) fn member_in(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        of: &Membership,
+    ) -> Result<Option<MemberRow>> {
+        Self::get_row(txn, &self.privileged_members, &member_key(customer, of))
+    }
+
     /// Returns the customer's members as `reader` sees them.
     pub(super) fn privileged_members_in(
         &self,
