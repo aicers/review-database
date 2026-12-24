@@ -141,9 +141,9 @@ impl Env<'_> {
     ///
     /// They are applied in order. If one is earlier than what was applied here
     /// last, as that of another endpoint at the same time may be, the bindings
-    /// are recomputed instead. One that only extends what is open has that done
-    /// only if a report was applied last, whose effect depends on who else reports
-    /// the address: after evidence of a sensor it extends what is there.
+    /// are recomputed instead. That includes one that only extends what is open:
+    /// what was applied after it may depend on who else reports the address, or on
+    /// what is open.
     fn apply_reports(
         &self,
         (site, ip): (&str, IpAddr),
@@ -157,7 +157,6 @@ impl Env<'_> {
         self.dai
             .keep_report_owners(self.txn, self.customer, &reports)?;
         let latest = address.lock.current;
-        let after_report = latest.is_some_and(|latest| latest.is_report());
         let mut is_late = |time| -> Result<bool> {
             let order = report_order(endpoint, time)?;
             address.lock.raise(order);
@@ -174,7 +173,7 @@ impl Env<'_> {
             ReportsApplied::At(times) => {
                 let mut late = None;
                 for at in times {
-                    if is_late(at.time)? && (after_report || !at.extends_only) {
+                    if is_late(at.time)? {
                         late.get_or_insert(at.time);
                     }
                 }

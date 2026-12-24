@@ -506,7 +506,7 @@ fn a_recomputation_opens_nothing_for_the_end_of_a_period_either() {
         assert_eq!(w.rows_at(X), [(1, 0, end, false, None)], "{context}");
         let expected = [(-5, released, Kind::DhcpLease, w.owner(2))];
         assert_eq!(w.held(X), expected, "{context}");
-        w.recompute(X);
+        w.recompute_at(X);
         assert_eq!(w.held(X), expected, "{context}");
 
         // Nor does one that late evidence causes, which confirms the end alone.
@@ -526,7 +526,7 @@ fn a_recomputation_keeps_the_last_report_before_the_end_of_a_period() {
         (20, 92, SELF, w.device_of(1).unwrap()),
     ];
     assert_eq!(w.held(X), expected);
-    w.recompute(X);
+    w.recompute_at(X);
     assert_eq!(w.held(X), expected);
 }
 
@@ -542,7 +542,7 @@ fn an_endpoint_that_is_back_after_the_end_of_a_period_reports_all_of_its_row() {
     ];
     assert_eq!(w.held(X), expected);
     w.assert_replays_write_nothing(m(60) + APPLY_DELAY);
-    w.recompute(X);
+    w.recompute_at(X);
     assert_eq!(w.held(X), expected);
 }
 
@@ -574,7 +574,7 @@ fn the_end_of_a_period_that_is_no_longer_confirmed_extends_the_binding() {
     assert_eq!(w.rows_at(X), rows);
     assert_eq!(w.held(X), [(10, 134, SELF, device)]);
     w.assert_replays_write_nothing(m(90) + APPLY_DELAY);
-    w.recompute(X);
+    w.recompute_at(X);
     assert_eq!(w.held(X), [(10, 134, SELF, device)]);
 
     // Back within the hour, the endpoint continues the row of that end.
@@ -583,7 +583,7 @@ fn the_end_of_a_period_that_is_no_longer_confirmed_extends_the_binding() {
     let rows = [(1, 10, 55, true, None), (1, 74, 110, false, None)];
     assert_eq!(w.rows_at(X), rows);
     assert_eq!(w.held(X), [(10, 170, SELF, device)]);
-    w.recompute(X);
+    w.recompute_at(X);
     assert_eq!(w.held(X), [(10, 170, SELF, device)]);
 }
 
@@ -605,7 +605,7 @@ fn the_end_of_a_period_that_is_no_longer_confirmed_opens_nothing() {
     assert_eq!(w.rows_at(X), rows);
     let expected = [(-5, 60, Kind::DhcpLease, w.owner(2))];
     assert_eq!(w.held(X), expected);
-    w.recompute(X);
+    w.recompute_at(X);
     assert_eq!(w.held(X), expected);
 }
 
@@ -625,7 +625,7 @@ fn the_end_of_a_period_that_became_confirmed_extends_the_binding_of_a_sensor() {
     assert_eq!(w.binding(X, m(-100)).last_strong, m(32));
     let held = w.held(X);
     assert_eq!(held.len(), 1);
-    w.recompute(X);
+    w.recompute_at(X);
     assert_eq!(w.held(X), held);
     assert_eq!(w.binding(X, m(-100)).last_strong, m(32));
 }
@@ -634,9 +634,11 @@ fn the_end_of_a_period_that_became_confirmed_extends_the_binding_of_a_sensor() {
 fn the_end_of_a_period_counts_alike_before_and_after_a_report_of_another_device() {
     // At 78 device 1 reports the address no longer confirmed, as device 2, and at
     // 112 both still report it.
+    // A sensor may have seen something that concerns neither of them since.
+    let orders = [([1, 2], false), ([2, 1], false), ([2, 1], true)];
     for (confirmed, time) in [(true, 78), (false, 112)] {
-        for order in [[1, 2], [2, 1]] {
-            let context = format!("{confirmed} {order:?}");
+        for (order, released) in orders {
+            let context = format!("{confirmed} {order:?} {released}");
             let mut w = office();
             let device = w.joins(1, &[wired(1, X)], -30);
             w.joins(2, &[wired(2, X)], -30);
@@ -646,9 +648,15 @@ fn the_end_of_a_period_counts_alike_before_and_after_a_report_of_another_device(
             w.reports(1, X, 10, 50);
             w.told(1, X, 10, 62);
             w.told(2, X, time, time + 5);
-            for n in order {
-                w.apply_at(&[n], time);
+            w.apply_at(&[order[0]], time);
+            if released {
+                let release = Lease {
+                    msg: DaiDhcpMsg::Release,
+                    ..lease(3, X, time + 8, 3600)
+                };
+                w.applied(A, &release);
             }
+            w.apply_at(&[order[1]], time);
             let rows = if confirmed {
                 vec![(1, 10, 50, true, None), (1, 62, 62, false, None)]
             } else {
@@ -658,9 +666,32 @@ fn the_end_of_a_period_counts_alike_before_and_after_a_report_of_another_device(
             assert_eq!(of_first, rows, "{context}");
             let expected = [(10, time, SELF, device)];
             assert_eq!(w.held(X), expected, "{context}");
-            w.recompute(X);
+            w.recompute_at(X);
             assert_eq!(w.held(X), expected, "{context}");
         }
+    }
+}
+
+#[test]
+fn the_end_of_a_period_counts_alike_before_and_after_an_arp_of_another_device() {
+    // The binding reaches minute 110 without the end of the period and 122 with
+    // it, so that a single O20 at 112 does not switch it.
+    for arp_first in [false, true] {
+        let mut w = office();
+        let device = w.joins(1, &[wired(1, X)], -30);
+        w.reports(1, X, 10, 50);
+        w.told(1, X, 10, 62);
+        if arp_first {
+            w.arp(2, X, 112);
+        }
+        w.apply_at(&[1], 112);
+        if !arp_first {
+            w.arp(2, X, 112);
+        }
+        let expected = [(10, 122, SELF, device)];
+        assert_eq!(w.held(X), expected, "{arp_first}");
+        w.recompute_at(X);
+        assert_eq!(w.held(X), expected, "{arp_first}");
     }
 }
 

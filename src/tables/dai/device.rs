@@ -611,11 +611,6 @@ impl OrderKey {
         }
     }
 
-    /// Returns whether this is the order key of a report.
-    pub(crate) fn is_report(&self) -> bool {
-        self.rank == RANK_REPORT
-    }
-
     /// Returns the order key of an observation of `body` first seen at
     /// `first_seen`, whose identifier hash is `hash`.
     pub(crate) fn of(body: &DaiObservationBody, first_seen: i64, hash: &IdHash) -> Self {

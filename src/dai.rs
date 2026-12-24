@@ -879,8 +879,8 @@
 //! A report orders after all sensor evidence of its time, and reports of several
 //! endpoints at one time have a fixed order, by the hash of the endpoint id. One
 //! that turns out to be earlier than what was applied before has the address
-//! recomputed. The end of a period does so only if a report of another endpoint
-//! was applied before, and otherwise extends what is there.
+//! recomputed, also if it is the end of a period, which can change what later
+//! reports and ARP sightings of other devices did.
 //!
 //! ## Confirmed reports
 //!
