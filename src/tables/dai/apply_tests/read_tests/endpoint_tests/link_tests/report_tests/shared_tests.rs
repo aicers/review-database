@@ -7,7 +7,7 @@ use super::super::super::super::super::super::{
     apply::arp::{ARP_DEVICE_CAP, ARP_EXCLUSION_IPS},
     device::{binding_key, evidence_key, identifier_key},
     host_mac::{Adapter, host_mac_key},
-    mac_choice::{MacChoice, Subject},
+    mac_choice::Subject,
     radius::{RadiusAccountRow, RadiusSession},
 };
 use super::*;
@@ -80,23 +80,6 @@ impl World {
     fn docks(&mut self, n: u8, time: i64) -> Uuid {
         let own = OWN[usize::from(n) - 1];
         self.joins(n.into(), &[wired(n, own), wired(DOCK, X)], time)
-    }
-
-    /// Returns the minute, the kind and the result of each evidence row at `addr`,
-    /// by time.
-    fn results(&self, addr: &str) -> Vec<(i64, Kind, Option<MacChoice>)> {
-        let mut results: Vec<_> = self
-            .rows_of(DAI_EVIDENCE, CUSTOMER)
-            .into_iter()
-            .filter_map(|(key, value)| {
-                let key = decode_evidence_key(&key).unwrap();
-                let row: EvidenceRow = deserialize(&value).unwrap();
-                (key.ip == ip(addr) && row.exclusion_end.is_none())
-                    .then(|| (minute(row.time()), key.kind, row.choice))
-            })
-            .collect();
-        results.sort_by_key(|(time, ..)| *time);
-        results
     }
 
     /// Returns the result of the one evidence row at [`X`] of minute `time`.

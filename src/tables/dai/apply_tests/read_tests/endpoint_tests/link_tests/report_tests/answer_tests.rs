@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     DaiCoverageCounts, DaiResolveOptions,
-    tables::{DAI_COVERAGE_DAILY, DAI_IP_ACTIVITY},
+    tables::{DAI_CONFLICTS, DAI_COVERAGE_DAILY, DAI_IP_ACTIVITY},
 };
 
 /// Returns the answer for [`X`] at `when` as of minute `now`.
@@ -177,6 +177,23 @@ fn confirmed_reports_make_an_arp_binding_certain() {
     assert!(!is_high(&w, 150, 315));
 }
 
+/// Asserts that the answer at minute `time` as of minute `now` names `device`,
+/// with no evidence gap, and is of `certainty`.
+fn assert_names(w: &World, (time, now): (i64, i64), device: Uuid, certainty: DaiCertainty) {
+    let answer = resolved(w, DaiResolveWhen::At(m(time)), now);
+    assert_eq!(answer.kind, DaiSubjectKind::Device);
+    assert_eq!(answer.subject, format!("dev:{device}"));
+    assert_eq!(answer.certainty, Some(certainty));
+}
+
+/// Returns `body`, an O31, with the message `msg`.
+fn with_msg(msg: DaiDhcpv6Msg, mut body: DaiObservationBody) -> DaiObservationBody {
+    if let DaiObservationBody::Dhcpv6Lease { msg: of, .. } = &mut body {
+        *of = msg;
+    }
+    body
+}
+
 #[test]
 fn evidence_of_another_device_makes_an_answer_uncertain() {
     let inform = Lease {
@@ -184,25 +201,45 @@ fn evidence_of_another_device_makes_an_answer_uncertain() {
         ..lease(2, X, 200, 60)
     };
     let release = Lease::release(m(200), X, 2);
+    // None of them opens a binding.
     let bodies = [
-        arp(2, X),
-        inform.body(),
-        release.body(),
+        (Kind::ArpPair, arp(2, X)),
+        (Kind::DhcpLease, inform.body()),
+        (Kind::DhcpLease, release.body()),
+        // Of a session without any other record.
+        (Kind::RadiusSession, session(2, X, 200, DaiAcctStatus::Stop)),
+        (
+            Kind::Dhcpv6Lease,
+            with_msg(DaiDhcpv6Msg::Release, reply(2, X, 200, 3600)),
+        ),
+        (
+            Kind::Dhcpv6Lease,
+            with_msg(DaiDhcpv6Msg::Decline, reply(2, X, 200, 3600)),
+        ),
+        (Kind::Dhcpv6Lease, reply(2, X, 200, 0)),
         // Excluded, and so held by no device.
-        DaiObservationBody::ArpPair {
-            mac: [0, 0, 0x5e, 0, 1, 7],
-            ip: ip(X),
-            vlan: None,
-            gratuitous: false,
-        },
+        (
+            Kind::ArpPair,
+            DaiObservationBody::ArpPair {
+                mac: [0, 0, 0x5e, 0, 1, 7],
+                ip: ip(X),
+                vlan: None,
+                gratuitous: false,
+            },
+        ),
     ];
-    for body in &bodies {
+    for (kind, body) in &bodies {
         let (w, device) = serving(600);
+        // Gives MAC 2, which no endpoint reports, a device.
         w.applied(A, &lease(2, Y, 0, 86_400));
-        assert!(is_high(&w, 200, 601));
+        assert_ne!(w.owner(2), device);
+        assert_names(&w, (200, 601), device, DaiCertainty::High);
         w.observed(A, body, m(200), m(200));
-        // It does not take the address.
+        // It is stored, and does not take the address.
+        let stored = [(200, *kind, Some(MacChoice::NotShared))];
+        assert_eq!(w.results(X), stored, "{body:?}");
         assert_eq!(w.held(X), [(0, 660, SELF, device)], "{body:?}");
+        assert_names(&w, (200, 601), device, DaiCertainty::Low);
         for (time, certain) in [(139, true), (140, false), (260, false), (261, true)] {
             assert_eq!(is_high(&w, time, 601), certain, "{body:?} {time}");
         }
@@ -211,6 +248,53 @@ fn evidence_of_another_device_makes_an_answer_uncertain() {
     let (w, _) = serving(600);
     w.arp(1, X, 200);
     assert!(is_high(&w, 200, 601));
+}
+
+#[test]
+fn an_answer_before_another_device_takes_the_address_is_uncertain() {
+    // The evidence that opens a binding of the other device, by its minutes.
+    let cases = [
+        (Kind::DhcpLease, vec![(200, lease(2, X, 200, 3600).body())]),
+        // Only the second sighting opens one.
+        (Kind::ArpPair, vec![(200, arp(2, X)), (210, arp(2, X))]),
+        (
+            Kind::RadiusSession,
+            vec![(200, session(2, X, 200, DaiAcctStatus::Start))],
+        ),
+        (Kind::Dhcpv6Lease, vec![(200, reply(2, X, 200, 3600))]),
+    ];
+    for (kind, evidence) in cases {
+        let (w, device) = serving(600);
+        // Gives MAC 2, which no endpoint reports, a device.
+        w.applied(A, &lease(2, Y, 0, 86_400));
+        let other = w.owner(2);
+        assert_ne!(other, device);
+        let reported = w.rows_at(X);
+        assert_eq!(w.held(X), [(0, 660, SELF, device)]);
+        assert_names(&w, (180, 601), device, DaiCertainty::High);
+
+        let mut stored = Vec::new();
+        for (time, body) in &evidence {
+            w.observed(A, body, m(*time), m(*time));
+            stored.push((*time, kind, Some(MacChoice::NotShared)));
+        }
+        assert_eq!(w.results(X), stored);
+        let (opened, _) = evidence.last().unwrap();
+        let held = w.held(X);
+        assert_eq!(held[0], (0, *opened, SELF, device), "{held:?}");
+        let (start, _, by, holder) = held[1];
+        assert_eq!((start, by, holder), (*opened, kind, other), "{held:?}");
+
+        // The reports still cover the answer, and nothing is in conflict.
+        assert_eq!(w.rows_at(X), reported);
+        assert_eq!(w.count(DAI_CONFLICTS), 0);
+        assert_names(&w, (180, 601), device, DaiCertainty::Low);
+        // It is the evidence that makes it uncertain, not the binding.
+        let dai = w.dai();
+        dai.delete_prefix(&dai.evidence, &customer_key(CUSTOMER))
+            .unwrap();
+        assert_names(&w, (180, 601), device, DaiCertainty::High);
+    }
 }
 
 #[test]

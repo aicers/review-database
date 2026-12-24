@@ -9,6 +9,7 @@ use super::super::super::super::super::{
     device::{ArpDecision, EvidenceRow, decode_evidence_key},
     endpoint_binding::APPLY_DELAY,
     host_evidence::{HostEvidenceBody, HostEvidenceRow, Report, RowEnd, decode_host_evidence_key},
+    mac_choice::MacChoice,
     observation::DaiCounterKind,
 };
 use super::super::super::super::{arp_tests::arp, kind_tests::dhcpv6, radius_tests::radius};
@@ -278,6 +279,23 @@ impl World {
                 }
             })
             .collect()
+    }
+
+    /// Returns the minute, the kind and the result of each evidence row at `addr`,
+    /// by time.
+    fn results(&self, addr: &str) -> Vec<(i64, Kind, Option<MacChoice>)> {
+        let mut results: Vec<_> = self
+            .rows_of(DAI_EVIDENCE, CUSTOMER)
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let key = decode_evidence_key(&key).unwrap();
+                let row: EvidenceRow = deserialize(&value).unwrap();
+                (key.ip == ip(addr) && row.exclusion_end.is_none())
+                    .then(|| (minute(row.time()), key.kind, row.choice))
+            })
+            .collect();
+        results.sort_by_key(|(time, ..)| *time);
+        results
     }
 
     fn unused(&self) -> u64 {
