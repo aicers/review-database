@@ -24,6 +24,14 @@
 //! with a recent group table states it, so that one endpoint that poses as a DC
 //! does not rename all accounts of a company.
 //!
+//! # The first confirmation
+//!
+//! The row of an endpoint that is or ever was a confirmed DC says since when
+//! ([`EndpointRow::dc_first_confirmed`]). Whatever can make it one records that in
+//! the same transaction: the storage or a confirmation of its os table, a denial
+//! taken back, and a settings save that turns `HostState` on. So an endpoint
+//! without that mark is no confirmed DC, and a scan for them goes by it.
+//!
 //! # Concurrency
 //!
 //! Whoever decides from an endpoint reads its row in `dai endpoints` and the head
@@ -357,34 +365,57 @@ impl Dai<'_> {
         })
     }
 
-    /// Records within `txn`, for each of `endpoints` that is a confirmed DC at
-    /// `now` under `settings` and never was before, that it is, and returns whether
-    /// there were any.
+    /// Records within `txn` that `endpoint` is a confirmed DC at `now` under
+    /// `settings`, if it is one and never was before.
+    fn confirm_controller(
+        &self,
+        txn: &Txn<'_>,
+        (customer, endpoint): (u32, Uuid),
+        settings: &DaiSettings,
+        now: i64,
+    ) -> Result<()> {
+        let controller = self.controller_in(txn, (customer, endpoint), now)?;
+        if controller.is_confirmed(settings) {
+            self.change_endpoint(txn, customer, endpoint, |row| {
+                row.dc_first_confirmed.get_or_insert(now);
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Records within `txn`, for each of the customer's endpoints that `settings`,
+    /// which turn `HostState` on at `now`, make a confirmed DC for the first time,
+    /// that it is one.
     ///
-    /// The storage of its os table did so already, but for one that was denied, or
-    /// whose customer had `HostState` off, at that time.
+    /// These are the endpoints whose os table was stored while they were denied, and
+    /// whose denial was taken back while `HostState` was off. The scan is not
+    /// tracked, but no os table is stored while `HostState` is off, and every
+    /// endpoint whose table makes it a DC is read for update, denied or not, so a
+    /// denial taken back meanwhile conflicts.
     pub(super) fn confirm_controllers(
         &self,
         txn: &Txn<'_>,
         customer: u32,
-        endpoints: &[Uuid],
         settings: &DaiSettings,
         now: i64,
-    ) -> Result<bool> {
-        let mut changed = false;
-        for &endpoint in endpoints {
-            let row = self.endpoint_in(txn, customer, endpoint)?;
+    ) -> Result<()> {
+        for (key, value) in Self::scan(&self.endpoints, txn, &customer_key(customer))? {
+            let row: EndpointRow = super::super::deserialize(&value)?;
             if row.dc_first_confirmed.is_some() {
                 continue;
             }
-            let controller = self.controller_in(txn, (customer, endpoint), now)?;
-            if controller.is_confirmed(settings) {
-                changed |= self.change_endpoint(txn, customer, endpoint, |row| {
-                    row.dc_first_confirmed.get_or_insert(now);
-                })?;
+            let (_, endpoint) = decode_endpoint_key(&key)?;
+            let id = (customer, endpoint);
+            if self
+                .usable_os(txn, id, &row, now)?
+                .is_some_and(|os| os.is_controller())
+            {
+                self.confirm_controller(txn, id, settings, now)?;
             }
         }
-        Ok(changed)
+        #[cfg(test)]
+        super::run_before_commit_hook(self.db);
+        Ok(())
     }
 
     /// Records within `txn` that the latest of the records of the log of `endpoint`
@@ -416,7 +447,8 @@ impl Dai<'_> {
     /// `endpoints` that wait, if it is no longer undecided what they are worth, in
     /// transactions of at most [`ROWS_PER_TRANSACTION`] records, until none is left.
     ///
-    /// A denial releases none: it counts when a record is applied.
+    /// A denial releases none: it counts when a record is applied. Nor does it matter
+    /// whether device identification is on.
     pub(super) fn release_dc_log(&self, customer: u32, endpoints: &[Uuid], now: i64) -> Result<()> {
         for &endpoint in endpoints {
             loop {
@@ -473,7 +505,7 @@ impl Dai<'_> {
         if !UsableOs(rows.into_iter().next()).is_controller() {
             return Ok(());
         }
-        self.confirm_controllers(txn, customer, &[endpoint], settings, now)?;
+        self.confirm_controller(txn, (customer, endpoint), settings, now)?;
         match self.statement_in(txn, (customer, endpoint), settings, now)? {
             Some(statement) => {
                 self.state_domain(txn, (customer, endpoint), &statement.domain, settings, now)
@@ -592,12 +624,8 @@ impl Dai<'_> {
             let row: EndpointRow = super::super::deserialize(&value)?;
             let (_, endpoint) = decode_endpoint_key(&key)?;
             // Most endpoints are no domain controller, and are not read for update.
-            // One can be confirmed without a record of it until it is processed.
             if row.dc_first_confirmed.is_none() {
-                let os = self.usable_os(txn, (customer, endpoint), &row, now)?;
-                if !(Controller { row, os }).is_confirmed(settings) {
-                    continue;
-                }
+                continue;
             }
             if let Some(statement) = self.statement_in(txn, (customer, endpoint), settings, now)?
                 && statement.is_recent
@@ -627,6 +655,7 @@ impl Dai<'_> {
         let mut shown = Vec::new();
         for (key, value) in Self::scan(&self.endpoints, snapshot, &customer_key(customer))? {
             let row: EndpointRow = super::super::deserialize(&value)?;
+            // One without the first mark is no confirmed DC now either.
             if row.dc_first_confirmed.is_none() && !row.dc_denied && !row.dc_used_unchecked {
                 continue;
             }

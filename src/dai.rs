@@ -496,8 +496,9 @@
 //!   The decision is made once: no later table and no later denial undoes anything.
 //! - An observation that waits becomes unapplied again when its endpoint is processed
 //!   ([`Store::process_dai_endpoints`]) and has a usable os table, or `HostState` is
-//!   off. Unlike the end of a logon it has no limit of 24 hours, and like any
-//!   observation it is deleted 7 days after its receipt.
+//!   off, whether device identification is on or off. Unlike the end of a logon it has
+//!   no limit of 24 hours, and like any observation it is deleted 7 days after its
+//!   receipt.
 //! - [`Store::set_dai_domain_controller_denied`] denies an endpoint, or takes that
 //!   back. A denial releases no observation: it counts when one is applied. What the
 //!   endpoint led to before stays.
@@ -656,8 +657,13 @@
 //!    [`DAI_SELF_REPORT_MAX_DEVICES`](crate::DAI_SELF_REPORT_MAX_DEVICES) at a
 //!    time; see "Classification".
 //!
-//! With device identification off nothing but the VDI state and the denial of a
-//! domain controller is written.
+//! Step 6 goes on for a customer that turned device identification off. It then only
+//! releases the records of domain controller logs that wait, which are deleted 7 days
+//! after their receipt all the same.
+//!
+//! With device identification off nothing but the VDI state, the denial of a domain
+//! controller, the release of such records and, when `HostState` is turned on, the
+//! first confirmation of a domain controller is written.
 //!
 //! ## Identifiers
 //!
@@ -1731,7 +1737,10 @@ impl Store {
     /// sensor's configuration epoch or cursors. A write that leaves
     /// `device_account_identification` or all four host kinds off deletes the
     /// customer's host status row, in the same transaction (see
-    /// [`store_dai_host_status`](Self::store_dai_host_status)).
+    /// [`store_dai_host_status`](Self::store_dai_host_status)). One that turns
+    /// `HostState` on records, for each endpoint that is a confirmed domain
+    /// controller by that for the first time, that it is one since the time of the
+    /// write; see "Domain controllers" in the module documentation of `dai`.
     ///
     /// Turning `device_account_identification` on also moves, in the same
     /// transaction, every existing DAI cursor row of the customer's sensors
@@ -5240,9 +5249,7 @@ impl Store {
     /// controller, that an operator denied to be one
     /// ([`set_dai_domain_controller_denied`](Self::set_dai_domain_controller_denied)),
     /// or whose ticket records were used while `HostState` was off, in id order: see
-    /// [`DaiDomainController`](crate::DaiDomainController). An endpoint that becomes a
-    /// confirmed one for the first time because `HostState` is turned on again is
-    /// listed from its next processing on.
+    /// [`DaiDomainController`](crate::DaiDomainController).
     ///
     /// # Errors
     ///
@@ -5572,9 +5579,6 @@ impl Store {
     /// Going by the same tables again changes nothing, and so `times` may be lost
     /// here too.
     ///
-    /// For each of `endpoints` that is a confirmed domain controller for the first time
-    /// it also records that, if the storage of its os table did not.
-    ///
     /// Last, for all of `endpoints` with a stored report, by the rules of
     /// "Addresses endpoints report" in the module documentation of `dai`:
     ///
@@ -5611,8 +5615,8 @@ impl Store {
     ///
     /// An endpoint without a stored report of the customer goes through step 8 and
     /// what concerns domain controllers only, and one given twice is processed once.
-    /// For a customer with device identification off it writes nothing, and forgets
-    /// the times of its reports in `times`.
+    /// For a customer with device identification off it only releases the records that
+    /// wait, by the same rules, and forgets the times of its reports in `times`.
     /// A call that races a merge, a split, an import, a dismissal, an observation
     /// of a MAC or an address it decides from, a declaration of shared addresses, a
     /// re-approval, a settings write or the deletion of the customer conflicts with

@@ -1192,8 +1192,9 @@ thread_local! {
     /// application of host observations, the next store of an endpoint's
     /// report that writes, the next processing of endpoints, the next
     /// transaction of the retention that takes VDI endpoints off their devices,
-    /// or the last transaction of the next customer deletion that deletes its
-    /// settings, commits.
+    /// the next settings save that turns `HostState` on, or the last
+    /// transaction of the next customer deletion that deletes its settings,
+    /// commits.
     static BEFORE_COMMIT: std::cell::RefCell<Option<TestHook>> =
         const { std::cell::RefCell::new(None) };
     /// A hook the tests run once, in the thread that set it, in the next
@@ -2011,6 +2012,10 @@ impl<'d> Dai<'d> {
                 Self::delete_row(txn, &self.host_status, &customer_key(customer_id))?;
             }
             self.put_settings(txn, customer_id, &settings)?;
+            let host_state = DaiObservationKind::HostState;
+            if settings.is_kind_enabled(host_state) && !stored.is_kind_enabled(host_state) {
+                self.confirm_controllers(txn, customer_id, &settings, now)?;
+            }
             Ok(settings)
         })
     }

@@ -794,16 +794,44 @@ fn a_waiting_record_is_deleted_7_days_after_its_receipt() {
 }
 
 #[test]
-fn with_device_identification_off_nothing_is_released() {
+fn records_are_released_with_device_identification_off_too() {
+    let off = |f: &Fixture| {
+        f.update_settings(|update| update.device_account_identification = false);
+    };
+    // By HostState turned off, more than one transaction releases.
+    let f = directory();
+    let count = ROWS_PER_TRANSACTION + 1;
+    let tickets: Vec<Tk> = (0..count)
+        .map(|n| Tk {
+            rid: Some(u32::try_from(n).unwrap()),
+            ..ALICE
+        })
+        .collect();
+    f.tickets_at(&tickets, NOON);
+    off(&f);
+    f.process_dc(&[DC], m(1));
+    assert_eq!(f.records_in(State::Waiting), count, "nothing tells yet");
+    f.update_settings(|update| {
+        update.device_account_identification = false;
+        update.host_kinds = Some(vec![Kind::DcLog]);
+    });
+    f.process_dc(&[DC], m(2));
+    let states = [State::Waiting, State::Unapplied].map(|state| f.records_in(state));
+    assert_eq!(states, [0, count]);
+    f.apply_dc_log(m(2));
+    assert_eq!(f.account_list(), ["CORP\\ALICE"]);
+
+    // By an os table, and nothing else is written.
     let f = directory();
     f.ticket(&ALICE);
-    f.host_state(false);
-    f.update_settings(|update| update.device_account_identification = false);
-    f.process_dc(&[DC], m(1));
-    assert_eq!(f.records_in(State::Waiting), 1);
-    f.update_settings(|_| {});
+    f.put_os(DC, CONTROLLER, Some(DNS), m(1));
+    off(&f);
+    let endpoints = f.rows(super::super::super::super::DAI_ENDPOINTS);
     f.process_dc(&[DC], m(2));
     assert_eq!(f.records_in(State::Unapplied), 1);
+    assert_eq!(f.rows(super::super::super::super::DAI_ENDPOINTS), endpoints);
+    f.apply_dc_log(m(2));
+    assert_eq!(effect_of(&f), Effect::All);
 }
 
 // ---- At the same time ----
@@ -986,23 +1014,107 @@ fn an_endpoint_used_while_host_state_was_off_or_denied_is_shown() {
     );
 }
 
+/// The time [`Fixture::update_settings`] saves at.
+const SAVED: i64 = NOON - HOUR;
+
+/// Returns [`directory`] with `HostState` off and three endpoints whose os tables
+/// were stored while they were denied: [`DC`], a controller whose denial was taken
+/// back, [`DC2`], one still denied, and 3, no controller, whose denial was taken back.
+fn unrecorded() -> Fixture {
+    let f = directory();
+    for (n, role) in [
+        (DC, CONTROLLER),
+        (DC2, CONTROLLER),
+        (3, Some("workstation")),
+    ] {
+        f.deny(n, true);
+        f.put_os(n, role, Some(DNS), NOON);
+    }
+    f.host_state(false);
+    f.deny(DC, false);
+    f.deny(3, false);
+    f
+}
+
 #[test]
-fn processing_records_a_first_confirmation_no_table_did() {
+fn turning_host_state_on_records_a_first_confirmation() {
+    let f = unrecorded();
+    assert_eq!(f.shown(DC, NOON), None);
+    f.host_state(true);
+    let shown = f.shown(DC, NOON).unwrap();
+    assert_eq!(
+        (shown.confirmed, shown.first_confirmed),
+        (true, Some(SAVED))
+    );
+    let shown = f.shown(DC2, NOON).unwrap();
+    assert_eq!((shown.confirmed, shown.first_confirmed), (false, None));
+    assert_eq!(f.shown(3, NOON), None);
+    // What is recorded and what is believed agree at once.
+    f.ticket(&ALICE);
+    assert_eq!(f.sids().len(), 1);
+
+    // Neither the processing nor another save moves the time.
+    let endpoints = f.rows(super::super::super::super::DAI_ENDPOINTS);
+    f.process_dc(&[DC, DC2, 3], m(3));
+    f.host_state(false);
+    f.host_state(true);
+    assert_eq!(f.rows(super::super::super::super::DAI_ENDPOINTS), endpoints);
+}
+
+#[test]
+fn turning_host_state_on_confirms_no_controller_by_an_old_table() {
+    let f = directory();
+    f.deny(DC, true);
+    f.put_os(DC, CONTROLLER, Some(DNS), SAVED - 30 * DAY - 1);
+    f.host_state(false);
+    f.deny(DC, false);
+    f.host_state(true);
+    assert_eq!(f.shown(DC, SAVED), None);
+    f.confirm(DC, DaiHostTable::Os, NOON);
+    assert_eq!(f.shown(DC, NOON).unwrap().first_confirmed, Some(NOON));
+}
+
+#[test]
+fn taking_a_denial_back_records_a_first_confirmation() {
     let f = directory();
     f.deny(DC, true);
     f.put_os(DC, CONTROLLER, Some(DNS), NOON);
     assert_eq!(f.shown(DC, NOON).unwrap().first_confirmed, None);
-    f.host_state(false);
-    f.deny(DC, false);
-    f.host_state(true);
-    f.process_dc(&[DC], m(3));
-    assert_eq!(f.shown(DC, m(3)).unwrap().first_confirmed, Some(m(3)));
-    // Taking a mark back does so itself.
-    let f = directory();
-    f.deny(DC, true);
-    f.put_os(DC, CONTROLLER, Some(DNS), NOON);
     f.deny(DC, false);
     assert_eq!(f.shown(DC, NOON).unwrap().first_confirmed, Some(NOON));
+}
+
+#[test]
+fn a_denial_taken_back_while_host_state_is_turned_on_records_the_confirmation() {
+    // Whichever of the two commits first, the other sees it.
+    let undeny = |dai: &Dai<'_>| dai.set_dc_denied(CUSTOMER, id(DC2), false, NOON).unwrap();
+    let f = unrecorded();
+    set_before_commit_hook(Box::new(move |db| {
+        undeny(&open_dai(db));
+    }));
+    f.host_state(true);
+    assert_eq!(f.shown(DC2, NOON).unwrap().first_confirmed, Some(SAVED));
+
+    let f = unrecorded();
+    let stored = f.dai().settings(CUSTOMER).unwrap();
+    let update = DaiSettingsUpdate {
+        device_account_identification: true,
+        observation_kinds: stored.enabled_observation_kinds(),
+        inactivity_multiplier: stored.inactivity_multiplier,
+        no_lease_inactivity_secs: stored.no_lease_inactivity_secs,
+        evidence_aging_secs: stored.evidence_aging_secs,
+        kerberos_preauth_realms: stored.kerberos_preauth_realms.clone(),
+        coverage_alert_percent: None,
+        history_retention_days: None,
+        host_kinds: Some(vec![Kind::DcLog, Kind::HostState]),
+    };
+    set_before_commit_hook(Box::new(move |db| {
+        open_dai(db)
+            .set_settings(CUSTOMER, stored.revision, &update, &SAVED)
+            .unwrap();
+    }));
+    undeny(&f.dai());
+    assert_eq!(f.shown(DC2, NOON).unwrap().first_confirmed, Some(NOON));
 }
 
 // ---- Retention and deletion ----

@@ -925,11 +925,12 @@ impl Dai<'_> {
     /// [`Store::process_dai_endpoints`](crate::Store::process_dai_endpoints)
     /// describes, adding the times of their reports to `times`.
     ///
+    /// With device identification off it only does the latter.
+    ///
     /// Only the reports not processed yet go through the steps, and only the
     /// endpoints whose tables or device changed through those of
     /// `endpoint_link`. The last boot of a new os table ends the sessions from
-    /// before it, and may make it a domain controller confirmed for the first time,
-    /// also of an endpoint without a report. The addresses of all that
+    /// before it, also of an endpoint without a report. The addresses of all that
     /// reported go through the step of `endpoint_binding`. Without anything to
     /// write nothing is committed. The steps run one after the other over all of
     /// them, so that an endpoint is linked and separated by what the others report
@@ -948,8 +949,10 @@ impl Dai<'_> {
             );
         }
         let done = self.write_if(|txn| {
-            let settings = self.host_settings(txn, customer)?;
-            if !settings.device_account_identification {
+            if !self
+                .host_settings(txn, customer)?
+                .device_account_identification
+            {
                 times.forget_customer(customer);
                 return Ok((None, false));
             }
@@ -983,17 +986,18 @@ impl Dai<'_> {
             let seen = self.follow_host_tables(txn, customer, &reported, times, now)?;
             let (reboots, ended) =
                 self.end_sessions_by_reboot(txn, customer, endpoints, times, now)?;
-            let confirmed = self.confirm_controllers(txn, customer, endpoints, &settings, now)?;
             let bound: Vec<Uuid> = reported.into_keys().collect();
             let reporting = bound.iter().copied();
             let wrote = self.bind_reported_addresses(txn, customer, reporting, times, now)?;
             #[cfg(test)]
             super::run_before_commit_hook(self.db);
-            let any = !reports.is_empty() || !seen.is_empty() || ended || confirmed || wrote;
+            let any = !reports.is_empty() || !seen.is_empty() || ended || wrote;
             Ok((Some((seen, reboots, bound)), any))
         })?;
         let Some((seen, reboots, bound)) = done else {
-            return Ok(());
+            // The records wait whether device identification is on or off, and are
+            // deleted at the same age.
+            return self.release_dc_log(customer, endpoints, now);
         };
         // Only what was committed counts as done.
         for (endpoint, tables) in seen {
