@@ -445,6 +445,73 @@ fn without_a_fresh_table_the_latest_report_decides_also_against_an_earlier_one()
 }
 
 #[test]
+fn a_mark_of_a_duplicated_key_stored_later_leaves_a_link_and_prevents_a_new_one() {
+    for in_time in [true, false] {
+        let mut w = office();
+        w.pc(1);
+        w.gives(&given(1, V, 0));
+        w.told(1, V, 5, 10);
+        if in_time {
+            w.settles(&[1], m(30));
+        }
+        w.store
+            .record_dai_duplicate_key(id(1), m(20), m(31))
+            .unwrap();
+        w.settles(&[1], m(40));
+        w.forget();
+        w.settles(&[1], m(41));
+        assert_eq!(w.link(1).is_some(), in_time);
+    }
+}
+
+#[test]
+fn without_a_fresh_table_the_devices_stored_at_the_processing_decide() {
+    // Two endpoints reported the address at the same times. Whether they were on one
+    // device then goes by the rows of now, which a merge, a split and the first device
+    // of an endpoint change also for the time before.
+    let run = |change: &str, in_time: bool| {
+        let mut w = office();
+        let pc = w.joins(1, &[wired(1, V)], -300);
+        if change == "first device" {
+            w.report(2, own_hw(2), m(-300));
+        } else {
+            let theirs = w.joins(2, &[wired(2, V)], -300);
+            if change == "split" {
+                merge_in(&w.dai(), pc, &[theirs]).unwrap();
+            }
+        }
+        w.gives(&given(1, V, 0));
+        w.told(1, V, 5, 10);
+        w.told(2, V, 5, 10);
+        if in_time {
+            w.settles(&[1], m(30));
+        }
+        match change {
+            "merge" => {
+                let theirs = w.device_of(2).unwrap();
+                merge_in(&w.dai(), pc, &[theirs]).unwrap();
+            }
+            "split" => {
+                split_in(&w.dai(), pc, &[endpoint_id(2)]).unwrap();
+            }
+            _ => w.put_on(2, pc, m(31)),
+        }
+        w.process(&[1], m(40));
+        let kept = w.link(1).is_some();
+        w.forget();
+        w.settles(&[1], m(40));
+        (kept, w.link(1).is_some())
+    };
+    // With the record kept, and then with an emptied one.
+    for change in ["merge", "first device"] {
+        assert_eq!(run(change, true), (false, true), "{change}");
+        assert_eq!(run(change, false), (true, true), "{change}");
+    }
+    assert_eq!(run("split", true), (true, true));
+    assert_eq!(run("split", false), (false, false));
+}
+
+#[test]
 fn a_duplicated_key_links_nothing_until_the_mark_is_over() {
     let day = 24 * 60;
     for (time, links) in [(day, false), (day + 1, true)] {
@@ -1541,4 +1608,27 @@ fn an_arp_of_the_earlier_holder_of_a_mac_does_not_count_for_the_new_one() {
             !row.has_shared_mac()
         }));
     }
+}
+
+#[test]
+fn by_the_switch_candidate_an_arp_of_the_earlier_holder_of_a_mac_counts() {
+    // Nothing was reported at the address and no MAC is shared, so that the switch
+    // candidate decides, which goes by the MAC alone.
+    let mut w = office();
+    let old = w.joins(1, &[wired(5, Y)], -60);
+    w.report(2, own_hw(2), m(-50));
+    w.put_on(2, old, m(-50));
+    let bound = w.joins(3, &[wired(3, Y)], -60);
+    w.arp(3, X, 0);
+    w.arp(5, X, 6);
+    assert_eq!(w.device_at(X, 6), Some(bound));
+    let dai = w.dai();
+    dai.write(|txn| dai.detach_endpoint(txn, CUSTOMER, old, id(1), m(9)))
+        .unwrap();
+    let new = w.owner(5);
+    assert_ne!(new, old);
+    w.arp(5, X, 12);
+    assert_eq!(w.switched(5, X), [(6, false), (12, true)]);
+    assert_eq!(w.device_at(X, 12), Some(new));
+    w.assert_recomputes(X);
 }

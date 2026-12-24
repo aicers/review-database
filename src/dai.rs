@@ -1298,10 +1298,13 @@
 //! retention has deleted the reports and that evidence.
 //!
 //! An O20 is of the device that held its MAC at its time, or of that of the endpoint
-//! chosen for it. So if a MAC changes its holder between two of its O20s, by a
-//! detachment or by evidence aging, that of the earlier holder does not count for the
-//! new one, also for a customer without a shared MAC. The new holder gets the address
-//! with its next O20 from another slot.
+//! chosen for it. So where the stored evidence decides and a MAC changes its holder
+//! between two of its O20s, by a detachment or by evidence aging, that of the earlier
+//! holder does not count for the new one, also for a customer without a shared MAC.
+//! The new holder gets the address with its next O20 from another slot. Where the
+//! switch candidate decides, that goes by the MAC alone: the O20 of the earlier holder
+//! counts, and the first one of the new holder, if from another slot, can switch the
+//! binding.
 //!
 //! ## Recomputation
 //!
@@ -1541,8 +1544,7 @@
 //! DUIDs an endpoint supports when it is processed, when a Reply arrives, or whether
 //! that record is lost, as long as the periods and the evidence are stored, the
 //! interface table says the same of the address, and no device got the MAC in the DUID.
-//! There is one exception, for an endpoint without a fresh table, among the limits
-//! below.
+//! There are three exceptions, see "When the time of processing matters" below.
 //!
 //! Support is never taken back, also if a Release or the Reply of another client that
 //! was before `p` arrives after `p` was handled. A DUID *overlaps* once a second
@@ -1583,11 +1585,31 @@
 //! - A PC that keeps its DUID over a reinstallation, or uses one DUID in two operating
 //!   systems, has two endpoints, so that its DUID overlaps.
 //! - Bindings made before an overlap was noticed are not corrected.
-//! - Only the latest report that qualifies is asked whether the address is the
-//!   endpoint's own. If no fresh interface table tells that, and an endpoint of another
-//!   device starts to report the address while the first still does, within the 2 hours
-//!   and before another O31 record there, the DUID is linked if the earlier reports were
-//!   processed before that, and not if all are first processed after it.
+//!
+//! ## When the time of processing matters
+//!
+//! Which DUIDs an endpoint supports depends on when its reports are processed in three
+//! cases. The first and the third concern only an endpoint without a fresh interface
+//! table that tells whether the address is its own.
+//!
+//! - **Another device starts to report the address.** Only the latest report that
+//!   qualifies is asked whether the address is the endpoint's own. If an endpoint of
+//!   another device starts to report the address while the first still does, within the
+//!   2 hours and before another O31 record there, the DUID is linked if the earlier
+//!   reports were processed before that, and not if all are first processed after it.
+//! - **The key is marked as duplicated after the reports.** The mark counts as it is
+//!   stored when the reports are processed. The DUID is linked if they were processed
+//!   before the mark was stored, and stays so, and is not if they are first processed
+//!   after it.
+//! - **The devices of endpoints that reported the address at the same time change
+//!   later.** Whether they were on one device then goes by the rows stored when the
+//!   reports are processed, and a merge changes those for the time before too. If the
+//!   reports were processed before the merge, the DUID is not linked, and stays so
+//!   while the record in memory is kept. If they are first processed after it, or once
+//!   more with an empty record, it is linked. The same holds if the other endpoint had
+//!   no device and its first one is that of this endpoint. A split does the reverse:
+//!   the DUID is linked if the reports were processed before it, and stays so, and is
+//!   not if they are first processed after it.
 //!
 //! # Unregistered ranges
 //!
@@ -6133,11 +6155,14 @@ impl Store {
     ///     address to another device is counted for the date of `now`, unless it is the
     ///     end of a period that had ended before the reports are applied.
     ///
-    /// Processing an endpoint again at the same `now` changes nothing in steps 9 to 11
-    /// either, whether `times` was kept or is empty. What `times` holds only saves
-    /// looking again at reports handled and periods that ended long ago, and has step 9
-    /// look at evidence that a MAC or a period first seen more than an hour ago could
-    /// decide.
+    /// Processing an endpoint again at the same `now`, with nothing else written in
+    /// between, changes nothing in steps 9 to 11 either, whether `times` was kept or is
+    /// empty. What `times` holds only saves looking again at reports handled and periods
+    /// that ended long ago, and has step 9 look at evidence that a MAC or a period first
+    /// seen more than an hour ago could decide. Only if the endpoints that reported an
+    /// address came to be on one device since, as by a merge, can step 10 link a DUID
+    /// with an empty one that it does not with the one kept; see "When the time of
+    /// processing matters" there.
     ///
     /// After that transaction, for each of `endpoints` that has a usable os table, or if
     /// `HostState` is off, it makes the records of its domain controller log that wait

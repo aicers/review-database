@@ -30,16 +30,28 @@
 //! A `p` that Replies of different sites would give different DUIDs gives none.
 //!
 //! Support is never taken back, and is decided from what is stored, so that it does
-//! not matter when an endpoint is processed, but for one without a fresh interface
-//! table: if another device starts to report the address too, a processing before that
-//! links by the earlier reports, while a first one after it asks only the latest and
-//! links nothing. What is kept in memory of an address
-//! ([`LinksSeen`]) only saves looking again: the last reported time looked at, which
-//! is at most 15 minutes before "now", as the evidence of the sensors comes up to
-//! about 13 minutes late. A Reply applied later than that leaves a sign for its
-//! address in `dai late dhcpv6 replies` ([`LateReplies`]). It is another one after
-//! each such Reply, and each endpoint has the one it last saw in memory, so that all
-//! that reported the address look at it again, whichever is processed first.
+//! not matter when an endpoint is processed, but for three cases, the first and the
+//! third only without a fresh interface table that tells whose the address is:
+//!
+//! - Another device starts to report the address too. A processing before that links
+//!   by the earlier reports, while a first one after it asks only the latest and links
+//!   nothing.
+//! - The key is marked as duplicated after the reports. A processing before the mark
+//!   was stored links, while a first one after it leaves the reports out.
+//! - The devices of endpoints that reported the address at the same time change later.
+//!   [`IdentifierRow::owner_at`](super::device::IdentifierRow::owner_at) gives those
+//!   the rows tell now. After a merge, or once the other endpoint got its first device
+//!   and that is the same, a first processing links, and so does one with an emptied
+//!   record, while one before did not. After a split a first one links nothing, while
+//!   one before did.
+//!
+//! What is kept in memory of an address ([`LinksSeen`]) otherwise only saves looking
+//! again: the last reported time looked at, which is at most 15 minutes before "now",
+//! as the evidence of the sensors comes up to about 13 minutes late. A Reply applied
+//! later than that leaves a sign for its address in `dai late dhcpv6 replies`
+//! ([`LateReplies`]). It is another one after each such Reply, and each endpoint has
+//! the one it last saw in memory, so that all that reported the address look at it
+//! again, whichever is processed first.
 //!
 //! # Concurrency
 //!

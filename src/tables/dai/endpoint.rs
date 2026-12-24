@@ -295,7 +295,11 @@ pub struct DaiDeviceEndpoint {
 /// hour before could decide otherwise is not looked at again then. For the links of
 /// DUIDs, it has all stored reports of every endpoint, those of up to 30 days, looked
 /// at once more. That gives the links there were already, so that later leases go to
-/// the same devices as with the record kept. Reports processed
+/// the same devices as with the record kept, with one exception: if endpoints that
+/// reported an address at the same time came to be on one device after their reports
+/// were handled, as by a merge, a DUID that was not linked before can be linked then.
+/// That and the other cases in which the time of processing matters are in "When the
+/// time of processing matters" in the module documentation of `dai`. Reports processed
 /// before are added to it without being processed again.
 #[derive(Clone, Debug, Default)]
 pub struct DaiEndpointReportTimes {
