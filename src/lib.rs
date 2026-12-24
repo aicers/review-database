@@ -109,7 +109,8 @@ pub use self::signature::{
 use self::tables::StateDb;
 pub use self::tables::{
     AddressAllocationError, Agent, AgentConfig, AgentKind, AgentStatus, AttrCmpKind, BackupConfig,
-    BackupConfigUpdate, BuildSelector, Cluster, ClusterTimeSeries, ColumnStats, ColumnTimeSeries,
+    BackupConfigUpdate, BuildSelector, Channel, ChannelError, ChannelFields, ChannelMember,
+    ChannelSegment, ChannelTable, Cluster, ClusterTimeSeries, ColumnStats, ColumnTimeSeries,
     ConfigRevisionRecord, CoreComponent, CsvColumnExtra as CsvColumnExtraConfig,
     CustomerDataDeletionJob, CustomerDataDeletionService, CustomerDataDeletionServiceResult,
     CustomerDataDeletionStatus, DAI_ACCOUNT_CHANGE_MAX_ROWS, DAI_ACCOUNT_HISTORY_MAX_ROWS,
@@ -837,6 +838,20 @@ impl Store {
     #[must_use]
     pub fn network_lists_map(&self) -> NetworkListTable<'_> {
         self.states.network_lists()
+    }
+
+    /// Returns the table of each customer's channels, which name combinations of
+    /// a sensor, an input port and a channel VLAN tag.
+    ///
+    /// The table does not check that the sensors of a channel belong to its
+    /// customer; a caller that needs this must check it. See [`ChannelTable`]
+    /// for the rules for members.
+    #[must_use]
+    // `StateDb::open` creates the column families the table opens, so the
+    // getter's `expect` cannot fire on an opened store.
+    #[allow(clippy::missing_panics_doc)]
+    pub fn channels_map(&self) -> ChannelTable<'_> {
+        self.states.channels()
     }
 
     /// Returns the table of the operational-log collector `REview` owns on each

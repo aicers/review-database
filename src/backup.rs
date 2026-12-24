@@ -647,7 +647,8 @@ mod tests {
     use super::{OfflineRestoreError, create, list, restore, restore_states_offline};
     use crate::test::acquire_db_permit;
     use crate::{
-        DEFAULT_STATES, DetectionEventStamp, ModelInstance, Store,
+        ChannelFields, ChannelMember, ChannelSegment, DEFAULT_STATES, DetectionEventStamp,
+        ModelInstance, Store,
         migration::DATABASE_FORMAT_VERSION,
         tables::{
             CONFIG_REVISIONS, DAI_ACCOUNT_ALIASES, DAI_ACCOUNT_BARE_NAMES, DAI_ACCOUNT_EVIDENCE,
@@ -1346,7 +1347,7 @@ mod tests {
 
     /// The column families every backup of an older format lacks, quoted and
     /// in the order the refusal lists them.
-    const MISSING_FROM_OLDER: &str = "\"config revision history\", \"config revisions\", \
+    const MISSING_FROM_OLDER: &str = "\"channels\", \"config revision history\", \"config revisions\", \
                                       \"dai account aliases\", \
                                       \"dai account bare names\", \"dai account bindings\", \"dai account changes\", \"dai account devices\", \"dai account evidence\", \
                                       \"dai account names\", \"dai account sessions\", \"dai account sids\", \"dai accounts\", \
@@ -1518,6 +1519,9 @@ mod tests {
     /// The families of the matches of members of privileged groups and of the newly
     /// opened ports, which every backup of the `0.101.0` release and earlier lacks.
     const ALERT_FAMILIES: [&str; 2] = ["dai check account matches", "dai host port alerts"];
+    /// The family of the channels of each customer, which every backup of the
+    /// `0.102.0` release and earlier lacks.
+    const CHANNEL_FAMILY: &str = "channels";
 
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
@@ -1545,6 +1549,7 @@ mod tests {
         names.extend(PRIVILEGED_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(DUID_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(ALERT_FAMILIES.map(|name| format!("\"{name}\"")));
+        names.push(format!("\"{CHANNEL_FAMILY}\""));
         // As the names sort, not the quoted ones: one can start another.
         names.sort_unstable_by(|a, b| a.trim_matches('"').cmp(b.trim_matches('"')));
         names.join(", ")
@@ -2052,6 +2057,7 @@ mod tests {
             DUID_FAMILIES[1],
             ALERT_FAMILIES[0],
             ALERT_FAMILIES[1],
+            CHANNEL_FAMILY,
         ] {
             let data_dir = tempfile::tempdir().unwrap();
             let backup_dir = tempfile::tempdir().unwrap();
@@ -2100,7 +2106,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 199);
+        assert_eq!(MAP_NAMES.len(), 200);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2126,6 +2132,7 @@ mod tests {
                     || PRIVILEGED_FAMILIES.contains(name)
                     || DUID_FAMILIES.contains(name)
                     || ALERT_FAMILIES.contains(name)
+                    || *name == CHANNEL_FAMILY
                 {
                     return false;
                 }
@@ -2179,6 +2186,7 @@ mod tests {
         missing.extend(PRIVILEGED_FAMILIES);
         missing.extend(DUID_FAMILIES);
         missing.extend(ALERT_FAMILIES);
+        missing.push(CHANNEL_FAMILY);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2229,7 +2237,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // Every family group, one after the other.
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 199);
+        assert_eq!(MAP_NAMES.len(), 200);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2255,6 +2263,7 @@ mod tests {
                     || PRIVILEGED_FAMILIES.contains(name)
                     || DUID_FAMILIES.contains(name)
                     || ALERT_FAMILIES.contains(name)
+                    || *name == CHANNEL_FAMILY
                 {
                     return false;
                 }
@@ -2306,6 +2315,7 @@ mod tests {
         missing.extend(PRIVILEGED_FAMILIES);
         missing.extend(DUID_FAMILIES);
         missing.extend(ALERT_FAMILIES);
+        missing.push(CHANNEL_FAMILY);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2355,7 +2365,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 199);
+        assert_eq!(MAP_NAMES.len(), 200);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2376,6 +2386,7 @@ mod tests {
                     || PRIVILEGED_FAMILIES.contains(name)
                     || DUID_FAMILIES.contains(name)
                     || ALERT_FAMILIES.contains(name)
+                    || *name == CHANNEL_FAMILY
                 {
                     return false;
                 }
@@ -2442,7 +2453,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 199);
+        assert_eq!(MAP_NAMES.len(), 200);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2463,6 +2474,7 @@ mod tests {
                     || PRIVILEGED_FAMILIES.contains(name)
                     || DUID_FAMILIES.contains(name)
                     || ALERT_FAMILIES.contains(name)
+                    || *name == CHANNEL_FAMILY
                 {
                     return false;
                 }
@@ -2548,6 +2560,7 @@ mod tests {
                     || PRIVILEGED_FAMILIES.contains(name)
                     || DUID_FAMILIES.contains(name)
                     || ALERT_FAMILIES.contains(name)
+                    || *name == CHANNEL_FAMILY
                 {
                     return false;
                 }
@@ -2569,7 +2582,7 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [], missing column families [\"dai account aliases\", \
+             families [], missing column families [\"channels\", \"dai account aliases\", \
              \"dai account bare names\", \"dai account bindings\", \
              \"dai account changes\", \"dai account devices\", \"dai account evidence\", \"dai account names\", \"dai account sessions\", \"dai account sids\", \"dai accounts\", \
              \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
@@ -2621,6 +2634,7 @@ mod tests {
                     || PRIVILEGED_FAMILIES.contains(name)
                     || DUID_FAMILIES.contains(name)
                     || ALERT_FAMILIES.contains(name)
+                    || *name == CHANNEL_FAMILY
                 {
                     return false;
                 }
@@ -2646,7 +2660,7 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [], missing column families [\"dai account aliases\", \
+             families [], missing column families [\"channels\", \"dai account aliases\", \
              \"dai account bindings\", \"dai account changes\", \"dai account devices\", \"dai account sessions\", \"dai account sids\", \"dai change feed\", \"dai change feed heads\", \
              \"dai check account matches\", \"dai check matches\", \"dai check settings\", \"dai check state\", \
              \"dai coverage daily\", \"dai coverage state\", \"dai device accounts\", \
@@ -3076,6 +3090,97 @@ mod tests {
         );
         assert_eq!(live_event_count(&store), 1);
         assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    /// A backup without the family of the channels is refused by id and as the
+    /// latest, naming it, and the channels of the running database stay.
+    #[test]
+    fn online_restore_refuses_a_backup_before_the_channels() {
+        let _permit = acquire_db_permit();
+        let families: Vec<_> = MAP_NAMES
+            .into_iter()
+            .filter(|name| *name != CHANNEL_FAMILY)
+            .collect();
+        assert_eq!(families.len(), MAP_NAMES.len() - 1);
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        put_event(&store);
+        let line = channel_fields("line", None);
+        store.read().unwrap().channels_map().add(1, &line).unwrap();
+        let channels = store.read().unwrap().channels_map().list(1).unwrap();
+        add_backup_with_families(backup.path(), &families);
+        let before = RestoreState::read(&store, data.path(), backup.path());
+
+        let expected = format!(
+            "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
+             column families [], missing column families [\"channels\"]; nothing was restored"
+        );
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let error = store
+            .write()
+            .unwrap()
+            .restore_from_latest_backup()
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(
+            store.read().unwrap().channels_map().list(1).unwrap(),
+            channels
+        );
+        assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    fn channel_fields(name: &str, channel_vlan: Option<u16>) -> ChannelFields {
+        ChannelFields {
+            name: name.to_string(),
+            segment: ChannelSegment::Decrypted,
+            members: ["sensor1", "sensor2"]
+                .map(|sensor| ChannelMember {
+                    sensor: sensor.to_string(),
+                    input_port: "0000:3b:00.0".to_string(),
+                    channel_vlan,
+                })
+                .to_vec(),
+        }
+    }
+
+    /// A backup holds the channels of every customer, and restoring it brings
+    /// back those changed, removed or added since.
+    #[test]
+    fn restoring_a_backup_brings_back_the_channels() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        let list = |customer_id| {
+            let store = store.read().unwrap();
+            store.channels_map().list(customer_id).unwrap()
+        };
+        {
+            let store = store.read().unwrap();
+            let table = store.channels_map();
+            table.add(1, &channel_fields("tagged", Some(210))).unwrap();
+            table.add(1, &channel_fields("untagged", None)).unwrap();
+            table.add(2, &channel_fields("tagged", Some(210))).unwrap();
+        }
+        let backed_up = [list(1), list(2)];
+        assert_eq!(backed_up.each_ref().map(Vec::len), [2, 1]);
+        create(&store, true, 3).unwrap();
+        {
+            let store = store.read().unwrap();
+            let table = store.channels_map();
+            let changed = channel_fields("renamed", Some(20));
+            table.update(1, &backed_up[0][0], &changed).unwrap();
+            table.add(1, &channel_fields("new", Some(30))).unwrap();
+            table.remove_all(2).unwrap();
+        }
+        assert_ne!([list(1), list(2)], backed_up);
+
+        restore(&store, Some(1)).unwrap();
+
+        assert_eq!([list(1), list(2)], backed_up);
     }
 
     /// A backup that has every family of the current format and the
