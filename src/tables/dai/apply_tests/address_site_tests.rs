@@ -6,7 +6,7 @@ use ipnet::IpNet;
 use review_protocol::types::{DaiAcctStatus, DaiDhcpv6Msg};
 
 use super::super::address_site::{AddressSite, AddressSource, SiteRules};
-use super::super::device::{ArpDecision, ArpExclusionEnd, evidence_key_prefix};
+use super::super::device::{ArpDecision, ArpExclusionEnd, evidence_key_prefix, valid_mac};
 use super::arp_tests::arp;
 use super::kind_tests::dhcpv6;
 use super::radius_tests::radius;
@@ -144,6 +144,12 @@ fn mac_n(n: u8) -> [u8; 6] {
     [0x02, 0, 0, 0, 0, n]
 }
 
+/// Returns `macs` as an endpoint's rows hold them: only those that identify a
+/// host.
+fn mac_set(macs: &[[u8; 6]]) -> BTreeSet<String> {
+    macs.iter().filter_map(|mac| valid_mac(mac)).collect()
+}
+
 impl Fixture {
     fn table(&self) -> DaiNetworkSites {
         self.store.dai_network_sites(CUSTOMER).unwrap()
@@ -180,7 +186,7 @@ impl Fixture {
 
     fn own_site_of(&self, macs: &[[u8; 6]], addr: &str, time: i64) -> AddressSite {
         self.with_rules(|dai, txn, rules| {
-            dai.own_address_site(txn, rules, E1, macs, ip(addr), time)
+            dai.own_address_site(txn, rules, E1, &mac_set(macs), ip(addr), time)
         })
     }
 
@@ -754,7 +760,7 @@ fn no_evidence_last_seen_before_the_hour_is_read() {
     let dai = f.dai();
     let read = dai.write(|txn| {
         let rules = dai.site_rules_in(txn, CUSTOMER)?;
-        dai.own_address_site(txn, &rules, E1, &[mac_n(1)], ip(X), time)
+        dai.own_address_site(txn, &rules, E1, &mac_set(&[mac_n(1)]), ip(X), time)
     });
     assert!(read.is_err());
 }
@@ -884,7 +890,8 @@ fn a_decision_racing_new_evidence_of_the_address_is_made_again() {
     let decided = dai
         .write(|txn| {
             let rules = dai.site_rules_in(txn, CUSTOMER)?;
-            let decided = dai.own_address_site(txn, &rules, E1, &[mac_n(1)], ip(X), m(1))?;
+            let decided =
+                dai.own_address_site(txn, &rules, E1, &mac_set(&[mac_n(1)]), ip(X), m(1))?;
             if race.replace(false) {
                 assert_eq!(decided, AddressSite::Unknown);
                 f.observed(B, &arp(1, X), m(0), m(0));

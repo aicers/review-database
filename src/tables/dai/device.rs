@@ -71,7 +71,14 @@ const RANK_OTHER_KINDS: u8 = 4;
 /// The rank of an "ARP exclusion end" row in the replay order: after every
 /// observation of the same time, so the close it replays meets every
 /// binding opened then, as the crossing met it.
-const RANK_EXCLUSION_END: u8 = u8::MAX;
+///
+/// Releases up to 0.99.1 stored it as the next higher number. A key they left
+/// in `dai ip state` still orders after every observation of its time, and that
+/// is all it is compared for.
+const RANK_EXCLUSION_END: u8 = RANK_REPORT - 1;
+/// The rank of a report of an endpoint: after all evidence of the sensors of
+/// the same time, which wins over it.
+const RANK_REPORT: u8 = u8::MAX;
 /// The number of nanoseconds in a second.
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -580,19 +587,30 @@ impl BindingRow {
     }
 }
 
-/// The order key of an observation: the order slot application applies
-/// observations in, and the `dai ip state` value.
+/// The order key of an observation or a report of an endpoint: the order they
+/// are applied in, and the `dai ip state` value.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct OrderKey {
-    /// The body time for O1, O27 and O31, `first_seen` otherwise.
+    /// The body time for O1, O27 and O31, the time of a report, `first_seen`
+    /// otherwise.
     pub(crate) time: i64,
     /// DECLINE, RELEASE, ACK and INFORM ACK among O1 messages, then the
-    /// other kinds by kind number.
+    /// other kinds by kind number, and reports last.
     pub(crate) rank: u8,
     pub(crate) hash: IdHash,
 }
 
 impl OrderKey {
+    /// Returns the order key of a report at `time` whose identifier hash is
+    /// `hash`.
+    pub(crate) fn of_report(time: i64, hash: &IdHash) -> Self {
+        Self {
+            time,
+            rank: RANK_REPORT,
+            hash: *hash,
+        }
+    }
+
     /// Returns the order key of an observation of `body` first seen at
     /// `first_seen`, whose identifier hash is `hash`.
     pub(crate) fn of(body: &DaiObservationBody, first_seen: i64, hash: &IdHash) -> Self {

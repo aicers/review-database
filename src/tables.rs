@@ -470,6 +470,9 @@ pub(super) const DAI_ENDPOINT_HARDWARE: &str = "dai endpoint hardware";
 /// The first and last time an endpoint reported a MAC address, keyed by
 /// customer, MAC and endpoint; see `dai::host_mac`.
 pub(super) const DAI_HOST_MACS: &str = "dai host macs";
+/// The binding evidence that does not come from sensors, keyed by customer,
+/// site, IP, first time, kind and identifier hash; see `dai::host_evidence`.
+pub(super) const DAI_HOST_EVIDENCE: &str = "dai host evidence";
 /// The pairs of devices to be merged without an operator, keyed by customer
 /// and the two device ids, the smaller first; see `dai::auto_merge`.
 pub(super) const DAI_MERGE_QUEUE: &str = "dai merge queue";
@@ -622,7 +625,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 188] = [
+pub(crate) const MAP_NAMES: [&str; 189] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -811,6 +814,7 @@ pub(crate) const MAP_NAMES: [&str; 188] = [
     DAI_HOST_MACS,
     DAI_MERGE_QUEUE,
     DAI_MERGE_BLOCKS,
+    DAI_HOST_EVIDENCE,
 ];
 
 // Keys for the meta map.

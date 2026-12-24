@@ -192,13 +192,46 @@ impl Dai<'_> {
         customer: u32,
         mac: &str,
     ) -> Result<BTreeMap<Uuid, i64>> {
+        Ok(self
+            .mac_rows(reader, customer, mac)?
+            .into_iter()
+            .map(|(endpoint, row)| (endpoint, row.last))
+            .collect())
+    }
+
+    /// Returns the rows of `mac` by endpoint.
+    pub(super) fn mac_rows(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        customer: u32,
+        mac: &str,
+    ) -> Result<BTreeMap<Uuid, HostMacRow>> {
         Self::scan(&self.host_macs, reader, &mac_prefix(customer, mac))?
             .into_iter()
             .map(|(key, value)| {
-                let row: HostMacRow = super::super::deserialize(&value)?;
-                Ok((decode_host_mac_key(&key)?.1, row.last))
+                let row = super::super::deserialize(&value)?;
+                Ok((decode_host_mac_key(&key)?.1, row))
             })
             .collect()
+    }
+
+    /// Returns the MACs each of `endpoints` ever reported, by the stored rows,
+    /// with the row of each. It scans the rows of the customer.
+    pub(super) fn macs_of_endpoints(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        customer: u32,
+        endpoints: &BTreeSet<Uuid>,
+    ) -> Result<BTreeMap<Uuid, Vec<(String, HostMacRow)>>> {
+        let mut macs: BTreeMap<Uuid, Vec<(String, HostMacRow)>> = BTreeMap::new();
+        for (key, value) in Self::scan(&self.host_macs, reader, &customer_key(customer))? {
+            let (mac, endpoint) = decode_host_mac_key(&key)?;
+            if endpoints.contains(&endpoint) {
+                let row = super::super::deserialize(&value)?;
+                macs.entry(endpoint).or_default().push((mac, row));
+            }
+        }
+        Ok(macs)
     }
 
     /// Returns whether one of `endpoints` lately reported `mac` at `now`, reading

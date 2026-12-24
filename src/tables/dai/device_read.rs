@@ -506,8 +506,8 @@ pub struct DaiDeviceBinding {
     /// The effective end; `None` while the binding is open.
     pub end: Option<i64>,
     pub end_estimated: bool,
-    /// The kind of the observation that started it; `None` for a kind
-    /// number no kind has.
+    /// The kind of the observation that started it, `EndpointReport` for a
+    /// report of an endpoint; `None` for a kind number no kind has.
     pub evidence_kind: Option<DaiObservationKind>,
     /// The identifier that observation bound.
     pub evidence_identifier: DaiIdentifier,

@@ -182,6 +182,10 @@ pub struct DaiHostCollectionStatus {
     /// hours before "now" and that have no device because they never sent an
     /// interface table.
     pub endpoints_without_interfaces: usize,
+    /// The reports of endpoints of their own addresses that were not used
+    /// because a sensor's binding gave the address to another device, per date,
+    /// in date order. One is counted per address about every 15 minutes.
+    pub reports_not_used: Vec<DaiDailyCount>,
 }
 
 /// Why the host records of a time range may be missing.
@@ -1023,12 +1027,21 @@ impl Dai<'_> {
                 now.saturating_sub(ENDPOINT_COUNT_AGE)..=now,
             )?,
             account_cap_exceeded: self.refused_host_accounts(&snapshot, customer)?,
-            logons_without_device: self.logons_without_device(&snapshot, customer)?,
+            logons_without_device: self.daily_counts(
+                &snapshot,
+                customer,
+                DaiCounterKind::LogonsWithoutDevice,
+            )?,
             queued_merges: self.count_queued_pairs(&snapshot, customer)?,
             endpoints_without_interfaces: self.count_without_interfaces(
                 &snapshot,
                 customer,
                 now.saturating_sub(ENDPOINT_COUNT_AGE)..=now,
+            )?,
+            reports_not_used: self.daily_counts(
+                &snapshot,
+                customer,
+                DaiCounterKind::ReportNotUsed,
             )?,
         })
     }
@@ -1058,16 +1071,17 @@ impl Dai<'_> {
         Ok(counts)
     }
 
-    /// Returns the customer's logons that were not counted because their endpoint
-    /// had no device, in date order.
-    fn logons_without_device(
+    /// Returns the customer's counts of the counter `kind`, which counts for the
+    /// whole customer, in date order.
+    fn daily_counts(
         &self,
         reader: &impl DaiRead,
         customer: u32,
+        kind: DaiCounterKind,
     ) -> Result<Vec<DaiDailyCount>> {
         let prefix = KeyWriter::default()
             .u32(customer)
-            .byte(DaiCounterKind::LogonsWithoutDevice.number())
+            .byte(kind.number())
             .finish();
         Self::scan(&self.counters, reader, &prefix)?
             .into_iter()

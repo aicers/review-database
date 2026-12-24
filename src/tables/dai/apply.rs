@@ -14,6 +14,7 @@
 mod dhcpv6;
 mod logon;
 mod radius;
+mod report;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -29,6 +30,7 @@ use uuid::Uuid;
 pub(super) mod arp;
 
 use self::arp::{ArpSwitch, LiveStep};
+pub(super) use self::report::{ReportTime, ReportsApplied};
 use super::{
     Assignment, Dai, DaiSettings, FIVE_MINUTES, KINDS, KeyWriter, Txn,
     binding::{Bindings, NewBinding},
@@ -42,6 +44,7 @@ use super::{
         address_key, decode_evidence_key, evidence_key, is_binding_evidence, machine_account,
         resolver_point_key, secs_to_nanos, service_key, software_key, valid_mac,
     },
+    host_evidence::report_order,
     kind_number,
     observation::{DaiCounterKind, IdHash, SeenRow, decode_pending_key, merge_body},
     observed::mac_text,
@@ -57,10 +60,11 @@ const KRB_AS_REP: u8 = 11;
 const KRB_PREAUTH_ENC_TIMESTAMP: u8 = 2;
 /// The binding evidence kinds whose bindings a verified O4's machine
 /// account attaches to and extends.
-const MACHINE_ACCOUNT_BINDING_KINDS: [DaiObservationKind; 3] = [
+const MACHINE_ACCOUNT_BINDING_KINDS: [DaiObservationKind; 4] = [
     DaiObservationKind::DhcpLease,
     DaiObservationKind::RadiusSession,
     DaiObservationKind::Dhcpv6Lease,
+    DaiObservationKind::EndpointReport,
 ];
 
 /// A sensor with pending observations and its earliest pending slot start,
@@ -164,6 +168,9 @@ struct Address {
     bindings: Bindings,
     /// Whether the application wrote an evidence row of the address.
     written: bool,
+    /// The first time of the earliest evidence that made reports of the address
+    /// confirmed since its bindings were last derived again.
+    confirmed_from: Option<i64>,
 }
 
 /// The addresses one application touched, keyed by (site, IP).
@@ -228,6 +235,16 @@ struct Found {
     key: Box<[u8]>,
     last_seen: i64,
     row: EvidenceRow,
+}
+
+/// What a recomputation replays at a time.
+enum Replayed {
+    /// An evidence row with its last seen time.
+    Evidence(i64, Box<EvidenceRow>),
+    /// A report of the endpoint.
+    Report { endpoint: Uuid, at: ReportTime },
+    /// The endpoint had the address at another site from then on.
+    Moved { endpoint: Uuid },
 }
 
 impl<'e> Env<'e> {
@@ -340,8 +357,8 @@ impl<'e> Env<'e> {
     /// while a binding of the address and the evidence a recomputation may
     /// replay are kept. An address that has stored bindings but no IP state
     /// therefore takes, as the order key it decides lateness from, the
-    /// latest order key among its stored binding evidence, so late binding
-    /// evidence still replays what came after it.
+    /// latest order key among its stored binding evidence and reports, so late
+    /// binding evidence still replays what came after it.
     fn address<'a>(
         &self,
         addresses: &'a mut Addresses,
@@ -356,6 +373,9 @@ impl<'e> Env<'e> {
                 for (order, _, _) in self.binding_evidence(site, ip)? {
                     lock.raise(order);
                 }
+                for row in self.dai.report_rows(self.txn, (self.customer, site, ip))? {
+                    lock.raise(report_order(row.endpoint, row.last)?);
+                }
             }
             let bindings = Bindings(
                 stored.clone(),
@@ -369,6 +389,7 @@ impl<'e> Env<'e> {
                     stored,
                     bindings,
                     written: false,
+                    confirmed_from: None,
                 },
             );
         }
@@ -387,7 +408,7 @@ impl<'e> Env<'e> {
                 .iter()
                 .any(|(_, _, r)| matches!(r.body, DaiObservationBody::RadiusSession { .. }))
             {
-                self.recompute(&mut address.bindings, &site, ip, i64::MIN, None)?;
+                self.recompute_address(&mut address, &site, ip, i64::MIN, None)?;
             }
             let changed = self.dai.write_bindings(
                 self.txn,
@@ -489,6 +510,7 @@ impl<'e> Env<'e> {
                 self.apply_fingerprint(&mut edits, *mac, row)?;
             }
         }
+        self.rebind_confirmed(addresses)?;
         let observed_at = pending.order.time;
         let mut changes = edits.flush_collecting(
             self.dai,
@@ -896,6 +918,7 @@ impl<'e> Env<'e> {
         );
         Dai::put_row(self.txn, &self.dai.evidence, &key, &merged)?;
         address.written = true;
+        self.confirm_reports(address, site, ip, &merged, last_seen)?;
         Ok(Indexed {
             stored: existing.map(|found| (found.last_seen, found.row)),
             key,
@@ -947,7 +970,7 @@ impl<'e> Env<'e> {
                 .is_some_and(|latest| pending.order < latest);
             if late {
                 if !existed {
-                    self.recompute(&mut address.bindings, site, *ip, time, None)?;
+                    self.recompute_address(address, site, *ip, time, None)?;
                 }
             } else {
                 match (msg, &mac, device) {
@@ -1124,7 +1147,7 @@ impl<'e> Env<'e> {
             // remaining effects apply against the recomputed bindings. The
             // same O4 applied again changes no binding.
             if !existed {
-                self.recompute(&mut address.bindings, site, ip, pending.order.time, None)?;
+                self.recompute_address(address, site, ip, pending.order.time, None)?;
             }
             self.verified_o4(
                 &mut address.bindings,
@@ -1298,14 +1321,19 @@ impl<'e> Env<'e> {
 
     /// Recomputes the bindings `bindings` of (`site`, `ip`) for a late
     /// observation at `time`: deletes the bindings starting at or after the
-    /// replay start and derives them again by replaying the binding evidence
-    /// and the "ARP exclusion end" rows of the address from it, in order-key
-    /// order. RADIUS replay also reconstructs account products and touches
-    /// the devices its records apply to. It creates no device or account and
-    /// changes no O20 decision state. The caller applies the late record's
+    /// replay start and derives them again by replaying the binding evidence,
+    /// the "ARP exclusion end" rows and the reports of the address from it, in
+    /// order-key order. RADIUS replay also reconstructs account products and
+    /// touches the devices its records apply to. It creates no device or account
+    /// and changes no O20 decision state. The caller applies the late record's
     /// remaining identifier effects against the result. It writes back the
-    /// identifier row of each replayed ACK or O20 that binds an earlier
+    /// identifier row of each replayed ACK, O20 or report that binds an earlier
     /// owner, so retention removing that owner conflicts with it.
+    ///
+    /// Whether an O20 switches a binding is replayed as recorded, unless a report
+    /// of the address starts at or before it: then the evidence decides it again
+    /// ([`ArpSwitch::Sighted`]), and what it decides is recorded. The return
+    /// value tells whether that changed an evidence row.
     ///
     /// A binding a detachment ended keeps that end: if the replay has one of the
     /// same device and identifier open at that time, that ends it too, before
@@ -1323,7 +1351,7 @@ impl<'e> Env<'e> {
         ip: IpAddr,
         time: i64,
         mut live: Option<LiveStep<'_>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         bindings.1 = self
             .dai
             .shared_intervals(self.txn, self.customer, site, ip)?;
@@ -1347,11 +1375,37 @@ impl<'e> Env<'e> {
         let kept = |start: i64, device: Uuid, kind: DaiObservationKind| {
             removed.get(&(start, device, kind_number(kind))).copied()
         };
+        let reports = self.dai.reports_in(self.txn, (self.customer, site, ip))?;
+        self.dai
+            .keep_report_owners(self.txn, self.customer, &reports)?;
+        let first_report = reports.first();
+        let sightings = if first_report.is_some() {
+            let since = from.saturating_sub(arp::ARP_CANDIDATE_AGE);
+            let live = live.as_ref().map(|(order, _)| *order);
+            self.arp_sightings(&events, since, live)?
+        } else {
+            Vec::new()
+        };
+        // Whether something of the time the replay starts at closed the binding
+        // before: it then finds that one closed already.
+        let displaced = bindings
+            .0
+            .range(..from)
+            .next_back()
+            .is_some_and(|(_, row)| row.end == Some(from) && !row.end_estimated);
+        let mut rewritten = false;
         events.retain(|(order, _, _)| order.time >= from);
-        events.sort_unstable_by_key(|(order, _, _)| *order);
+        let mut events: Vec<(OrderKey, Replayed)> = events
+            .into_iter()
+            .map(|(order, last, row)| (order, Replayed::Evidence(last, Box::new(row))))
+            .collect();
+        events.extend(report::replayed_reports(&reports, from)?);
+        // Stable: an endpoint can leave for another site at the time of its last
+        // report here, which has the same key and comes first.
+        events.sort_by_key(|(order, _)| *order);
         // Only RADIUS replay touches devices; O4 replay contributes no device edits.
         let mut edits = DeviceEdits::default();
-        for (order, last_seen, row) in events {
+        for (order, event) in events {
             while archived
                 .peek()
                 .is_some_and(|(start, _)| *start < order.time)
@@ -1367,10 +1421,33 @@ impl<'e> Env<'e> {
                 end_detached(bindings, &end);
             }
             bindings.enforce_shared();
+            let (last_seen, row) = match event {
+                Replayed::Evidence(last_seen, row) => (last_seen, row),
+                Replayed::Report { endpoint, at } => {
+                    report::apply_report(bindings, &reports, endpoint, at);
+                    bindings.enforce_shared();
+                    Self::radius_displaced(&mut radius, bindings, order.time);
+                    continue;
+                }
+                Replayed::Moved { endpoint } => {
+                    report::apply_move(bindings, &reports, endpoint, order.time);
+                    Self::radius_displaced(&mut radius, bindings, order.time);
+                    continue;
+                }
+            };
+            // What decides whether an O20 switches a binding, if a report of the
+            // address starts at or before it.
+            let sighted = first_report
+                .is_some_and(|first| first <= order.time)
+                .then_some(ArpSwitch::Sighted {
+                    sightings: &sightings,
+                    order,
+                    slot: row.slot_start,
+                });
             if let Some((live_order, step)) = &mut live
                 && order == *live_order
             {
-                step(bindings)?;
+                step(bindings, sighted)?;
                 bindings.enforce_shared();
                 Self::radius_displaced(&mut radius, bindings, order.time);
                 live = None;
@@ -1470,14 +1547,33 @@ impl<'e> Env<'e> {
                         continue;
                     };
                     let kept = kept(row.first_seen, device, DaiObservationKind::ArpPair);
-                    self.bind_arp(
+                    let bound = self.bind_arp(
                         bindings,
                         device,
                         &mac,
                         (row.first_seen, last_seen),
-                        ArpSwitch::Recorded(switched),
+                        sighted.unwrap_or(ArpSwitch::Recorded(switched)),
                         || kept.unwrap_or_else(|| self.inactivity(None)),
                     )?;
+                    let decided = sighted.is_some() && !(displaced && order.time == from);
+                    if decided && bound.switched != switched {
+                        let key = evidence_key(
+                            self.customer,
+                            site,
+                            ip,
+                            last_seen,
+                            DaiObservationKind::ArpPair,
+                            &order.hash,
+                        );
+                        let row = EvidenceRow {
+                            arp: Some(ArpDecision::Evidence {
+                                switched: bound.switched,
+                            }),
+                            ..*row
+                        };
+                        Dai::put_row(self.txn, &self.dai.evidence, &key, &row)?;
+                        rewritten = true;
+                    }
                 }
                 _ => {}
             }
@@ -1507,8 +1603,26 @@ impl<'e> Env<'e> {
         // The late observation is always among the evidence replayed; should
         // it not be, it applies after everything else.
         if let Some((_, step)) = live {
-            step(bindings)?;
+            step(bindings, None)?;
         }
+        Ok(rewritten)
+    }
+
+    /// Recomputes the bindings of `address`, that of (`site`, `ip`), as
+    /// [`recompute`](Self::recompute) does for a late observation at `time`, or
+    /// from the earliest evidence on that made reports confirmed since the last
+    /// time if that is earlier.
+    fn recompute_address(
+        &self,
+        address: &mut Address,
+        site: &str,
+        ip: IpAddr,
+        time: i64,
+        live: Option<LiveStep<'_>>,
+    ) -> Result<()> {
+        let from = address.confirmed_from.take();
+        let time = from.map_or(time, |from| from.min(time));
+        address.written |= self.recompute(&mut address.bindings, site, ip, time, live)?;
         Ok(())
     }
 
@@ -1547,11 +1661,7 @@ impl<'e> Env<'e> {
     /// particular order.
     ///
     /// The caller has read the address's IP state for update.
-    fn binding_evidence(
-        &self,
-        site: &str,
-        ip: IpAddr,
-    ) -> Result<Vec<(OrderKey, i64, EvidenceRow)>> {
+    fn binding_evidence(&self, site: &str, ip: IpAddr) -> Result<Vec<StoredEvidence>> {
         let mut events = Vec::new();
         for (key, value) in Dai::scan(
             &self.dai.evidence,
@@ -1630,6 +1740,9 @@ impl<'e> Env<'e> {
     }
 }
 
+/// An evidence row with its order key and last seen time.
+type StoredEvidence = (OrderKey, i64, EvidenceRow);
+
 /// When a detachment of an endpoint ended a binding, the device of that and the
 /// identifier that had started it.
 type DetachmentEnd = (i64, Uuid, Identifier);
@@ -1682,7 +1795,9 @@ impl Dai<'_> {
     /// An operation that changes which device held an identifier at a time
     /// replays the addresses whose bindings that identifier started or
     /// extended, so that a later recomputation reproduces the bindings it
-    /// leaves. The caller has read the address's IP state for update.
+    /// leaves. The caller has read the address's IP state for update, and writes
+    /// it if this changed a binding or, as the return value tells, an evidence
+    /// row.
     pub(super) fn replay_bindings(
         &self,
         txn: &Txn<'_>,
@@ -1691,7 +1806,7 @@ impl Dai<'_> {
         bindings: &mut Bindings,
         time: i64,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (site, ip) = address;
         Env::for_replay(self, txn, customer, now)?.recompute(bindings, site, ip, time, None)
     }
@@ -1878,6 +1993,7 @@ mod tests {
             (DaiObservationKind::DhcpLease, true),
             (DaiObservationKind::RadiusSession, true),
             (DaiObservationKind::Dhcpv6Lease, true),
+            (DaiObservationKind::EndpointReport, true),
             (DaiObservationKind::ArpPair, false),
         ] {
             let row = BindingRow {

@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod merge_tests;
+mod report_tests;
 mod self_report_tests;
 
 const LAN: &str = "ethernet";
