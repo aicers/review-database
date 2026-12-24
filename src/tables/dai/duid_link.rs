@@ -29,29 +29,39 @@
 //!
 //! A `p` that Replies of different sites would give different DUIDs gives none.
 //!
-//! Support is never taken back, and is decided from what is stored, so that it does
-//! not matter when an endpoint is processed, but for three cases, the first and the
-//! third only without a fresh interface table that tells whose the address is:
+//! Support is never taken back, and is decided from what is stored, so that it mostly
+//! does not matter when an endpoint is processed. It can matter above all in these cases:
 //!
-//! - Another device starts to report the address too. A processing before that links
-//!   by the earlier reports, while a first one after it asks only the latest and links
-//!   nothing.
+//! - Another device starts to report the address too, and no fresh interface table tells
+//!   whose it is. A processing before that links by the earlier reports, while a first
+//!   one after it asks only the latest and links nothing.
+//! - An interface table is taken between two reports of the address that both qualify for
+//!   one Reply, and has neither the address nor one that counts in its /64. It tells
+//!   nothing of the earlier report, so that a processing of that alone links if no other
+//!   device reported the address then, while a first one of both asks only the later, for
+//!   which the table says no, and links nothing.
 //! - The key is marked as duplicated after the reports. A processing before the mark
 //!   was stored links, while a first one after it leaves the reports out.
-//! - The devices of endpoints that reported the address at the same time change later.
+//! - The devices of endpoints that reported the address at the same time change later,
+//!   and no fresh interface table tells whose it is.
 //!   [`IdentifierRow::owner_at`](super::device::IdentifierRow::owner_at) gives those
 //!   the rows tell now. After a merge, or once the other endpoint got its first device
 //!   and that is the same, a first processing links, and so does one with an emptied
 //!   record, while one before did not. After a split a first one links nothing, while
 //!   one before did.
 //!
-//! What is kept in memory of an address ([`LinksSeen`]) otherwise only saves looking
-//! again: the last reported time looked at, which is at most 15 minutes before "now",
+//! What is kept in memory of an address ([`LinksSeen`]) saves looking again at reports
+//! handled: the last reported time looked at, which is at most 15 minutes before "now",
 //! as the evidence of the sensors comes up to about 13 minutes late. A Reply applied
 //! later than that leaves a sign for its address in `dai late dhcpv6 replies`
 //! ([`LateReplies`]). It is another one after each such Reply, and each endpoint has
 //! the one it last saw in memory, so that all that reported the address look at it
 //! again, whichever is processed first.
+//!
+//! With an emptied record, all stored reports are decided again by what is stored then.
+//! That can link a DUID that the record kept leaves without a link, as after such a
+//! merge, or if the table that rejected the address was replaced by one that does not
+//! tell of the time of the report.
 //!
 //! # Concurrency
 //!

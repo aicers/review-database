@@ -445,6 +445,26 @@ fn without_a_fresh_table_the_latest_report_decides_also_against_an_earlier_one()
 }
 
 #[test]
+fn a_table_taken_between_two_reports_tells_only_of_the_later_one() {
+    // The table of minute 20 has neither the address nor one in its /64. In time, it
+    // tells nothing of the report before it, which links the DUID; all at once, only the
+    // later report is asked, for which the table says no.
+    for (steps, links) in [(&[25, 45][..], true), (&[45], false)] {
+        let mut w = office();
+        w.pc(1);
+        w.gives(&given(1, V, 0));
+        w.told(1, V, 10, 10);
+        w.nics(1, &[wired(1, ELSEWHERE)], 20);
+        w.told(1, V, 30, 30);
+        for &now in steps {
+            w.settles(&[1], m(now));
+        }
+        let expected = links.then_some((1, false, 10));
+        assert_eq!(w.link(1), expected, "{steps:?}");
+    }
+}
+
+#[test]
 fn a_mark_of_a_duplicated_key_stored_later_leaves_a_link_and_prevents_a_new_one() {
     for in_time in [true, false] {
         let mut w = office();

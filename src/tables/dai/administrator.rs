@@ -19,6 +19,7 @@ use uuid::Uuid;
 use super::{
     Dai, DaiHostTableSource, Snapshot,
     account::{AccountRow, account_key, name_key},
+    account_change::Membership,
     account_sid::AccountSid,
     domain_controller::{DomainRow, domain_of_sid},
     host_account::{LinuxUsers, Reported, WindowsHost, by_linux, by_windows, names_of_users},
@@ -35,7 +36,9 @@ pub struct DaiHostAdministrator {
     /// through a group of its domain the canonical name of the account; `None` if the
     /// tables give only a SID.
     pub name: Option<String>,
-    /// Its SID, on Windows; `None` for one through a group of its domain.
+    /// Its SID, on Windows; for one that is an administrator through a group of its
+    /// domain the SID by which the account is a member of that group. `None` if the
+    /// tables give only a name, as on Linux.
     pub sid: Option<String>,
     /// Its user ID, on Linux; `None` if the user table does not give it.
     pub uid: Option<u32>,
@@ -77,13 +80,12 @@ struct Listed {
 }
 
 impl Listed {
-    /// Returns a group of a domain that makes the account of the row `row` an
-    /// administrator, if there is one.
-    fn group_of<'r>(&self, row: &'r AccountRow) -> Option<&'r str> {
+    /// Returns the membership in a group of a domain that makes the account of the row
+    /// `row` an administrator, if there is one.
+    fn membership_of<'r>(&self, row: &'r AccountRow) -> Option<&'r Membership> {
         row.memberships
             .iter()
-            .map(|of| of.group.as_str())
-            .find(|group| self.domain_groups.contains(*group))
+            .find(|of| self.domain_groups.contains(&of.group))
     }
 
     /// Returns whether `account`, whose row is `row`, is an administrator, or `None` if
@@ -93,7 +95,7 @@ impl Listed {
             .administrators
             .iter()
             .any(|administrator| administrator.account == Some(account))
-            || row.is_some_and(|row| self.group_of(row).is_some());
+            || row.is_some_and(|row| self.membership_of(row).is_some());
         (is_found || self.is_conclusive).then_some(is_found)
     }
 }
@@ -199,17 +201,20 @@ impl Dai<'_> {
             let mut through: Vec<_> = accounts
                 .iter()
                 .filter(|(account, _)| !found.contains(account))
-                .filter_map(|(account, row)| Some((host.group_of(row)?, *account, &row.name)))
+                .filter_map(|(account, row)| {
+                    let of = host.membership_of(row)?;
+                    Some((&of.group, *account, &of.member, &row.name))
+                })
                 .collect();
             through.sort_unstable();
             let through = through
                 .into_iter()
-                .map(|(group, account, name)| DaiHostAdministrator {
+                .map(|(group, account, member, name)| DaiHostAdministrator {
                     name: Some(name.clone()),
-                    sid: None,
+                    sid: Some(member.clone()),
                     uid: None,
                     account: Some(account),
-                    through: Some(group.to_string()),
+                    through: Some(group.clone()),
                 })
                 .collect::<Vec<_>>();
             host.administrators.extend(through);

@@ -2,9 +2,14 @@
 //! at the same time, renames and merges, edits, the readers of the privilege, and the
 //! change history.
 
+use super::super::super::super::super::{
+    account::{account_key, decode_account_key},
+    account_change::AccountChange,
+    netbios::{AccountAliasRow, account_alias_key},
+};
 use super::super::super::public_reads::seed;
 use super::*;
-use crate::{DaiAccountKind, DaiNetbiosRealm, DaiPrivilegedDomain};
+use crate::{DaiAccountKind, DaiNetbiosRealm, DaiPrivilegedDomain, tables::DAI_ACCOUNT_ALIASES};
 
 const OBSERVED: DaiAccountChangeOrigin = DaiAccountChangeOrigin::Observation;
 const OPERATOR: DaiAccountChangeOrigin = DaiAccountChangeOrigin::Operator;
@@ -407,7 +412,7 @@ fn a_merge_that_races_an_application_or_a_table_loses_no_group() {
 }
 
 #[test]
-fn a_mapping_that_renames_is_in_the_history_and_so_is_a_chain_of_merges() {
+fn a_mapping_that_renames_is_in_the_history_and_so_are_merges_of_several_into_one() {
     let f = controlled();
     let [renamed, lab] = ["corp\\alice", "lab\\alice"].map(|name| seed(&f, name));
     map_corp_in(&f.dai(), m(1));
@@ -422,8 +427,8 @@ fn a_mapping_that_renames_is_in_the_history_and_so_is_a_chain_of_merges() {
             MAPPING
         )
     );
-    // `LAB\ALICE` is merged into `ALICE@LAB`, which nothing merges further, so the chain
-    // is made of two domains of one realm.
+    // `LAB\ALICE` and `X\ALICE`, of two more domains of the realm, are both merged into
+    // the renamed account, which is the one survivor and is not merged itself.
     let other = seed(&f, "x\\alice");
     let entries = ["CORP", "LAB", "X"].map(|domain| DaiNetbiosRealm {
         domain: domain.to_string(),
@@ -445,6 +450,207 @@ fn a_mapping_that_renames_is_in_the_history_and_so_is_a_chain_of_merges() {
     // Two at one time, the one made later first.
     assert_eq!((keys[0].time, keys[0].number), (m(2), 1));
     assert_eq!((keys[1].time, keys[1].number), (m(2), 0));
+}
+
+/// Merges `account` into `survivor` at `now` as an earlier mapping did: the row of the
+/// account, its alias and the entry of the survivor. Both have operator values.
+fn merged_before(f: &Fixture, account: Uuid, survivor: Uuid, now: i64) {
+    let dai = f.dai();
+    dai.write(|txn| {
+        let row_of = |id| Dai::get_row(txn, &dai.accounts, &account_key(CUSTOMER, id));
+        let row: AccountRow = row_of(account)?.unwrap();
+        let mut kept: AccountRow = row_of(survivor)?.unwrap();
+        assert!(kept.operator_privilege.is_some());
+        let change = AccountChange::Merged {
+            account,
+            name: row.name.clone(),
+            discarded: row.operator_privilege,
+        };
+        AccountEdits::new(CUSTOMER, now, ChangeOrigin::Mapping).append(
+            &dai,
+            txn,
+            (survivor, &mut kept),
+            change,
+            None,
+        )?;
+        Dai::put_row(txn, &dai.accounts, &account_key(CUSTOMER, survivor), &kept)?;
+        dai.delete_account(txn, CUSTOMER, account, &row)?;
+        let alias = AccountAliasRow {
+            current: survivor,
+            changed: now,
+        };
+        let key = account_alias_key(CUSTOMER, account);
+        Dai::put_row(txn, &dai.account_aliases, &key, &alias)
+    })
+    .unwrap();
+}
+
+/// Returns the changes of `account` read in pages of `limit` in `direction`, in order.
+fn paged_changes(
+    f: &Fixture,
+    account: Uuid,
+    direction: DaiPageDirection,
+    limit: usize,
+    total: usize,
+) -> Vec<DaiAccountChange> {
+    let mut request = DaiPageRequest {
+        from: None,
+        direction,
+        limit,
+    };
+    let mut pages = Vec::new();
+    loop {
+        let page = f
+            .store
+            .dai_account_changes(CUSTOMER, account, &request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.total, total);
+        assert!((1..=limit).contains(&page.rows.len()));
+        let last = match direction {
+            DaiPageDirection::Forward => page.rows.last(),
+            DaiPageDirection::Backward => page.rows.first(),
+        };
+        request.from = last.map(|change| change.key);
+        pages.push(page.rows);
+        if !page.has_more {
+            break;
+        }
+    }
+    if direction == DaiPageDirection::Backward {
+        pages.reverse();
+    }
+    pages.concat()
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // One history, checked through every id and page.
+fn a_survivor_that_is_merged_itself_takes_the_histories_it_has_along() {
+    use DaiOperatorPrivilege::{NotPrivileged, Privileged};
+    let f = controlled();
+    // No domain is known, so the SID names `CORP\ALICE`.
+    f.put_os(DC, CONTROLLER, None, NOON);
+    let a = seed(&f, "lab\\alice");
+    let b = f.sid_named("alice", RID, NOON);
+    let c = seed(&f, "alice@corp.example.com");
+    assert_eq!(BTreeSet::from([a, b, c]).len(), 3);
+    // Changes of all three at one time, two of them with a second one, and later ones of
+    // an observation and an operator at one time.
+    for (account, value, time) in [
+        (a, Privileged, m(1)),
+        (a, NotPrivileged, m(1)),
+        (b, Privileged, m(1)),
+        (c, NotPrivileged, m(1)),
+        (c, Privileged, m(1)),
+        (c, NotPrivileged, m(2)),
+    ] {
+        f.edit_at(account, value, time);
+    }
+    f.event(DC, 512, RID, true, m(2));
+    let [of_a, of_b, of_c] = [a, b, c].map(|account| f.account_changes(account));
+    assert_eq!([of_a.len(), of_b.len(), of_c.len()], [2, 2, 3]);
+    assert_eq!(
+        (of_b[0].origin, of_b[0].observed_at),
+        (OBSERVED, Some(m(2)))
+    );
+
+    merged_before(&f, a, b, m(3));
+    let earlier_merge = DaiAccountChange {
+        key: DaiAccountChangeKey {
+            time: m(3),
+            number: 0,
+            account: b,
+        },
+        origin: MAPPING,
+        observed_at: None,
+        change: DaiAccountChangeKind::Merged {
+            account: a,
+            name: "LAB\\ALICE".to_string(),
+            discarded: Some(NotPrivileged),
+        },
+    };
+    assert_eq!(f.account_changes(a), f.account_changes(b));
+    assert_eq!(f.account_changes(b).len(), 5);
+
+    map_corp_in(&f.dai(), m(4));
+
+    // Both aliases lead to the last survivor at once.
+    let aliases: BTreeMap<_, _> = f
+        .rows_of(DAI_ACCOUNT_ALIASES, CUSTOMER)
+        .into_iter()
+        .map(|(key, value)| {
+            let alias: AccountAliasRow = deserialize(&value).unwrap();
+            let id = decode_account_key(&key).unwrap().1;
+            (id, (alias.current, alias.changed))
+        })
+        .collect();
+    assert_eq!(aliases, BTreeMap::from([(a, (c, m(3))), (b, (c, m(4)))]));
+    for old in [a, b] {
+        let detail = f.store.dai_account(CUSTOMER, old, m(5)).unwrap().unwrap();
+        assert_eq!((detail.account, detail.alias_followed), (c, true));
+    }
+
+    let changes = f.account_changes(c);
+    // The merge made two entries: itself, and the group the account got by it.
+    let [groups, merge, before @ ..] = &changes[..] else {
+        panic!("{changes:?}");
+    };
+    for (change, number) in [(merge, 0), (groups, 1)] {
+        let key = DaiAccountChangeKey {
+            time: m(4),
+            number,
+            account: c,
+        };
+        assert_eq!(
+            (change.key, change.origin, change.observed_at),
+            (key, MAPPING, None)
+        );
+    }
+    assert_eq!(
+        merge.change,
+        DaiAccountChangeKind::Merged {
+            account: b,
+            name: "CORP\\ALICE".to_string(),
+            discarded: Some(Privileged),
+        }
+    );
+    let DaiAccountChangeKind::Privilege { before: old, after } = &groups.change else {
+        panic!("{groups:?}");
+    };
+    assert_eq!((old.groups.len(), after.groups.len()), (0, 1));
+
+    // Every earlier entry is there once, as it was, in the order of time and number, both
+    // descending, and account.
+    let mut expected = [of_a, of_b, of_c, vec![earlier_merge]].concat();
+    expected.sort_unstable_by_key(|change| {
+        let key = change.key;
+        (std::cmp::Reverse((key.time, key.number)), key.account)
+    });
+    assert_eq!(before, expected);
+    let mut all = [a, b, c];
+    all.sort_unstable();
+    let at = |time, number| -> Vec<_> {
+        changes
+            .iter()
+            .filter(|change| (change.key.time, change.key.number) == (time, number))
+            .map(|change| change.key.account)
+            .collect()
+    };
+    assert_eq!(at(m(1), 0), all, "one time and number");
+
+    for account in [a, b, c] {
+        assert_eq!(f.account_changes(account), changes);
+        for direction in [DaiPageDirection::Forward, DaiPageDirection::Backward] {
+            // Pages that end between entries of one time and number too.
+            for limit in 1..=changes.len() {
+                assert_eq!(
+                    paged_changes(&f, account, direction, limit, changes.len()),
+                    changes,
+                    "{direction:?} {limit}"
+                );
+            }
+        }
+    }
 }
 
 // ---- Edits ----

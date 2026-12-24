@@ -294,13 +294,23 @@ pub struct DaiDeviceEndpoint {
 /// changes nothing. Only evidence that a MAC or a period first seen more than an
 /// hour before could decide otherwise is not looked at again then. For the links of
 /// DUIDs, it has all stored reports of every endpoint, those of up to 30 days, looked
-/// at once more. That gives the links there were already, so that later leases go to
-/// the same devices as with the record kept, with one exception: if endpoints that
-/// reported an address at the same time came to be on one device after their reports
-/// were handled, as by a merge, a DUID that was not linked before can be linked then.
-/// That and the other cases in which the time of processing matters are in "When the
-/// time of processing matters" in the module documentation of `dai`. Reports processed
-/// before are added to it without being processed again.
+/// at once more. The links there were already stay, but a DUID that a second endpoint is
+/// found to support then overlaps. Whether that gives the same links as the record kept,
+/// so that later leases go to the same devices, depends on whether the address periods
+/// and the evidence are still stored, the interface table still says the same of the
+/// address, and no device got the MAC in the DUID since. A DUID that the record kept
+/// leaves without a link can be linked then, for example:
+///
+/// - if endpoints that reported an address at the same time came to be on one device
+///   after their reports were handled, as by a merge; see "When the time of processing
+///   matters" in the module documentation of `dai`;
+/// - if a report was handled and rejected by the interface table, as one that lists the
+///   address on an interface that does not count, and a table taken after the report
+///   replaced that one, which has neither the address nor one that counts in its /64.
+///   The new table decides nothing about the report, which then links the DUID if no
+///   endpoint of another device, or of none, reported the address at that time.
+///
+/// Reports processed before are added to it without being processed again.
 #[derive(Clone, Debug, Default)]
 pub struct DaiEndpointReportTimes {
     reports: HashMap<u32, HashMap<Uuid, BTreeSet<i64>>>,
