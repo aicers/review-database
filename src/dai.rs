@@ -650,7 +650,8 @@
 //! identification and `HostState` were last turned on. A complete one of these is
 //! *recent* here. A group whose `members` are absent was not reported: for it the table
 //! counts as neither having nor lacking anybody. A group without a row in a complete table
-//! has no members. In this order:
+//! has no members. Tables confirmed by one call are looked at together, once all of them are
+//! confirmed. In this order:
 //!
 //! 1. **Baseline.** If the domain has none and there is a recent table, this evaluation
 //!    sets it.
@@ -2580,7 +2581,8 @@ impl Store {
     ///   merged account's, up to 16, widens its first and last seen times,
     ///   has the privileged groups of both, keeps its operator value of the
     ///   privilege or, if it has none, takes the merged account's, keeps its
-    ///   kind and kind source and has its revision incremented; the merged account is deleted and
+    ///   kind and kind source and has its revision incremented; the merged
+    ///   account is deleted and
     ///   its id becomes an *alias* of the survivor, changed at `now`, and
     ///   every alias that pointed at it points at the survivor.
     ///
@@ -2696,7 +2698,8 @@ impl Store {
     /// realms, account aliases, logons, logon sessions in both tables, account
     /// evidence, the devices its accounts used, the members and baselines of its
     /// privileged groups, the accounts of its SIDs, account bare-name and name
-    /// index entries, accounts, the changes of the accounts and counters (its per-server and per-endpoint
+    /// index entries, accounts, the changes of the accounts and counters (its
+    /// per-server and per-endpoint
     /// account cap counts and creation tallies included), with any account and
     /// session that
     /// [`apply_dai_host_observations`](Self::apply_dai_host_observations)
@@ -5993,7 +5996,8 @@ impl Store {
     /// unapplied again, by the rules of "Domain controllers" there. It does so in
     /// transactions of at most 1,000 records, until it has looked at all, whatever made the
     /// endpoint known and whenever that was. Those that wait for the group table of a
-    /// domain controller stay as they are until it is there. So a call that fails in between leaves
+    /// domain controller stay as they are until it is there. So a call that fails in
+    /// between leaves
     /// only records that the next call with the endpoint releases.
     ///
     /// What step 5 and 6 change of the type, the OS family and the roles of a

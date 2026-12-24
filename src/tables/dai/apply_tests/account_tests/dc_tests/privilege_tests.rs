@@ -29,6 +29,9 @@ const RID2: u32 = 1105;
 const GROUPS: [u32; 5] = [512, 518, 519, 544, 551];
 
 // ---- Helpers ----
+//
+// A test drops one fixture before it makes the next: each holds one of the few permits
+// for a database, and tests that wait for a second one could block each other for ever.
 
 /// Returns the time `hours` hours after [`NOON`].
 fn h(hours: i64) -> i64 {
@@ -407,6 +410,43 @@ fn one_of_two_controllers_that_has_a_member_keeps_it() {
     assert_eq!(f.since(RID2), Some(Some(h(1))));
 }
 
+impl Fixture {
+    /// Confirms the group tables of `endpoints` at `time` in one message, in their order.
+    fn confirm_groups_of(&self, endpoints: &[u128], time: i64) {
+        let snapshots = endpoints
+            .iter()
+            .map(|&n| DaiHostSnapshotDigest {
+                endpoint: id(n),
+                table: DaiHostTable::Group,
+                taken_at: time,
+                content_hash: self.stored_table(n).content_hash,
+            })
+            .collect();
+        let confirmation = DaiHostConfirmation {
+            customer_id: CUSTOMER,
+            snapshots,
+        };
+        let missing = self.store.confirm_dai_host_snapshots(&confirmation, time);
+        assert_eq!(missing.unwrap(), []);
+    }
+}
+
+#[test]
+fn tables_confirmed_together_decide_together() {
+    for order in [[DC, DC2], [DC2, DC]] {
+        let f = directory();
+        for (n, members) in [(DC, &[][..]), (DC2, &[RID])] {
+            f.dc_role(n, NOON);
+            f.groups_at(n, &[(512, Some(members))], NOON, false);
+        }
+        let before = f.privileged_rows();
+        // By then neither is recent, and the first one alone would remove the member.
+        f.confirm_groups_of(&order, h(5));
+        assert_eq!(f.privileged_rows(), before);
+        assert_eq!(f.since(RID), Some(Some(NOON)));
+    }
+}
+
 #[test]
 fn a_table_counts_for_3_hours() {
     for (late, stays) in [(0, true), (1, false)] {
@@ -452,6 +492,7 @@ fn a_removed_member_comes_back_3_hours_after_the_removal() {
                 true,
             );
             assert_eq!(f.since(RID), None);
+            drop(f);
             let f = directory();
             f.dc_role(DC, NOON);
             f.groups_at(DC, &[(512, Some(&[RID]))], NOON, false);
@@ -557,6 +598,7 @@ fn a_partial_and_a_complete_table_at_once_differ_in_the_time_they_give() {
         (f.since(RID), f.since(RID2)),
         (Some(Some(NOON)), Some(Some(NOON)))
     );
+    drop(f);
 
     // Two complete ones at once: the earlier time is that of the baseline.
     let f = directory();
@@ -698,6 +740,7 @@ fn a_removal_counts_only_without_a_recent_table() {
     assert_eq!(f.members(), before);
     f.groups_at(DC, &[(512, Some(&[RID, RID2]))], m(181), false);
     assert_eq!(f.since(RID2), Some(Some(m(181))));
+    drop(f);
 
     // The table is too old then, or a partial one.
     let f = directory();
@@ -941,6 +984,7 @@ fn turning_off_and_on_sets_a_new_baseline_and_keeps_the_members() {
             f.deny_at(DC, true, h(2) + 2);
             f.deny_at(DC, false, h(2) + 3);
             assert_eq!((f.members().len(), f.baseline()), (0, None));
+            drop(f);
 
             let f = switched_off();
             let before = f.members();
@@ -1067,6 +1111,7 @@ fn denying_one_of_two_leaves_the_domain_to_the_other() {
     f.confirm(DC2, DaiHostTable::Group, m(61));
     assert_eq!(f.since(RID), Some(None));
     assert_eq!(f.removed(RID2), Some((m(61), Teller::Table)));
+    drop(f);
 
     // Both are cut off, one has only sent events: the members stay until both are
     // denied.
@@ -1131,6 +1176,7 @@ fn a_controller_that_joins_while_the_domain_is_decided_is_not_missed() {
     }));
     f.groups_at(DC, &[(512, Some(&[]))], h(1), false);
     assert_eq!(f.since(RID), Some(None));
+    drop(f);
     // It joins while the only one before it is denied.
     let f = directory();
     without(&f);

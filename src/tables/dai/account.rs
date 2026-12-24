@@ -1344,10 +1344,10 @@ impl Dai<'_> {
     // ---- Customer deletion ----
 
     /// Deletes the customer's rows of every account table, its SIDs, the members and
-    /// baselines of its privileged groups, its logon sessions, the devices its accounts used, its pending `NetBIOS` logons, its
-    /// `NetBIOS` realm table and learned realms, its account aliases, and its
-    /// counters, which hold the per-server and per-endpoint counts of account
-    /// creations.
+    /// baselines of its privileged groups, its logon sessions, the devices its accounts
+    /// used, its pending `NetBIOS` logons, its `NetBIOS` realm table and learned realms,
+    /// its account aliases, and its counters, which hold the per-server and per-endpoint
+    /// counts of account creations.
     ///
     /// The customer's settings are gone by now. An application of host
     /// observations reads them, and the guard deleted with them, for update, so

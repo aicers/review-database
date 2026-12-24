@@ -14,7 +14,7 @@
 //!
 //! # Tables
 //!
-//! [`Dai::evaluate_domain`] goes by the *fresh* tables of the confirmed DCs of a
+//! [`Dai::evaluate_domains`] goes by the *fresh* tables of the confirmed DCs of a
 //! domain (see [`Dai::fresh_dc_tables`]): the complete ones, called recent, and the
 //! partial ones. [`evaluate_group`] has the rules. It decides from what is stored, not
 //! from what changed, and writes nothing if that is right already.
@@ -788,19 +788,37 @@ impl Dai<'_> {
     // ---- Tables ----
 
     /// Goes, within `txn` at `now`, by the fresh tables of the confirmed domain
-    /// controllers of `domain`, unless device identification or `HostState` is off in
-    /// `settings`.
-    pub(super) fn evaluate_domain(
+    /// controllers of each of `domains`, unless device identification or `HostState` is
+    /// off in `settings`. An account can be in groups of several of them, and gets one
+    /// entry for all.
+    pub(super) fn evaluate_domains(
         &self,
         txn: &Txn<'_>,
         customer: u32,
-        domain: &str,
+        domains: &BTreeSet<String>,
         settings: &DaiSettings,
         now: i64,
     ) -> Result<()> {
         if !collects_host_state(settings) {
             return Ok(());
         }
+        let mut edits = AccountEdits::new(customer, now, ChangeOrigin::Observation);
+        for domain in domains {
+            self.evaluate_domain(txn, (customer, domain), settings, now, &mut edits)?;
+        }
+        edits.finish(self, txn)
+    }
+
+    /// Goes, within `txn` at `now`, by the fresh tables of the confirmed domain
+    /// controllers of `domain`, as [`evaluate_domains`](Self::evaluate_domains) does.
+    fn evaluate_domain(
+        &self,
+        txn: &Txn<'_>,
+        (customer, domain): (u32, &str),
+        settings: &DaiSettings,
+        now: i64,
+        edits: &mut AccountEdits,
+    ) -> Result<()> {
         // Before the domain controllers are looked for and the members are read.
         let baseline = self.lock_domain(txn, customer, domain)?;
         let mut tables = self.fresh_dc_tables(txn, customer, settings, now)?;
@@ -813,7 +831,6 @@ impl Dai<'_> {
         let first = recent.iter().map(|table| table.confirmed_at).min();
         let new_baseline = first.filter(|_| baseline.is_none());
         let stored = self.members_of_domain(txn, customer, domain)?;
-        let mut edits = AccountEdits::new(customer, now, ChangeOrigin::Observation);
         let mut is_changed = false;
         for group in privileged_groups(domain) {
             let recent: Vec<_> = recent
@@ -835,7 +852,7 @@ impl Dai<'_> {
                     group: group.clone(),
                     member,
                 };
-                self.put_member(txn, customer, &of, (before, &row), time, &mut edits)?;
+                self.put_member(txn, customer, &of, (before, &row), time, edits)?;
                 is_changed = true;
             }
         }
@@ -845,7 +862,7 @@ impl Dai<'_> {
         } else if is_changed {
             self.touch_domain(txn, customer, domain)?;
         }
-        edits.finish(self, txn)
+        Ok(())
     }
 
     // ---- Events ----

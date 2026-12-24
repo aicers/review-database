@@ -266,6 +266,31 @@ fn a_group_of_two_domains_counts_once_in_each() {
 }
 
 #[test]
+fn a_confirmation_for_two_domains_writes_one_entry() {
+    let f = controlled();
+    f.dc_role(DC2, NOON);
+    let alice = f.sid_named("alice", RID, m(1));
+    let mut other = rows_in(SID2, &[(512, Some(&[]))]);
+    if let DaiHostRows::Group(rows) = &mut other {
+        rows[0].members = Some(vec![sid(RID)]);
+    }
+    // Received too late to count, until they are confirmed.
+    for table in [
+        table_of(DC, rows_in(SID, &[(512, Some(&[RID]))]), m(1), false),
+        table_of(DC2, other, m(1), false),
+    ] {
+        f.dai().store_host_snapshot(&table, h(4)).unwrap();
+    }
+    assert_eq!(f.groups_of(alice), []);
+    f.confirm_groups_of(&[DC, DC2], h(5));
+    assert_eq!(f.groups_of(alice), [(512, None), (512, None)]);
+    assert_eq!(
+        f.privilege_changes(alice),
+        [(false, true, OBSERVED, Some(h(5)))]
+    );
+}
+
+#[test]
 fn a_machine_account_can_be_in_a_group() {
     let f = controlled();
     f.groups_at(DC, &[(551, Some(&[RID]))], NOON, false);

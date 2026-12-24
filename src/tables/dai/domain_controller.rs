@@ -50,7 +50,7 @@
 //!
 //! No error message or log line here holds a domain name or a SID.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Result, bail};
 use review_protocol::types::{
@@ -430,7 +430,10 @@ impl Dai<'_> {
         now: i64,
     ) -> Result<()> {
         match self.domain_table_in(txn, (customer, endpoint), now)? {
-            Some(table) => self.evaluate_domain(txn, customer, &table.domain, settings, now),
+            Some(table) => {
+                let domains = BTreeSet::from([table.domain]);
+                self.evaluate_domains(txn, customer, &domains, settings, now)
+            }
             None => Ok(()),
         }
     }
@@ -578,37 +581,62 @@ impl Dai<'_> {
 
     // ---- Domains ----
 
-    /// Goes, within `txn` at `now`, by the os and group tables of `endpoint` after
-    /// one of them was stored or confirmed: records that it is a confirmed DC, if
-    /// it is one for the first time, and the domain it states.
+    /// Goes, within `txn` at `now`, by the os and group tables of each of `endpoints`
+    /// after one of them was stored or confirmed: records that it is a confirmed DC, if
+    /// it is one for the first time, and the domain it states, and then evaluates the
+    /// members of the privileged groups of the domains.
+    ///
+    /// It is called once in a transaction, after all tables are written: a domain
+    /// decided with only some of the tables confirmed together could lose a member that
+    /// another one has.
     ///
     /// Tables are stored only while `HostState` is on, under `settings`.
     pub(super) fn follow_dc_tables(
         &self,
         txn: &Txn<'_>,
         customer: u32,
-        endpoint: Uuid,
+        endpoints: &BTreeSet<Uuid>,
         settings: &DaiSettings,
         now: i64,
     ) -> Result<()> {
+        let mut domains = BTreeSet::new();
+        for &endpoint in endpoints {
+            if !self.follow_controller(txn, (customer, endpoint), settings, now)? {
+                continue;
+            }
+            if let Some(table) = self.domain_table_in(txn, (customer, endpoint), now)? {
+                domains.insert(table.domain);
+            }
+        }
+        self.evaluate_domains(txn, customer, &domains, settings, now)
+    }
+
+    /// Records, within `txn` at `now`, that `endpoint` is a confirmed DC, if it is one for
+    /// the first time, and the domain it states, and returns whether it is one.
+    fn follow_controller(
+        &self,
+        txn: &Txn<'_>,
+        (customer, endpoint): (u32, Uuid),
+        settings: &DaiSettings,
+        now: i64,
+    ) -> Result<bool> {
         let id = os_of(endpoint);
         if self.host_table_head_in(txn, customer, id)?.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         // Most endpoints are no domain controller, and their rows are not read.
         let DaiHostRows::Os(rows) = self.host_table_rows(txn, customer, id)? else {
             bail!("the os table of an endpoint has rows of another one");
         };
-        if !UsableOs(rows.into_iter().next()).is_controller() {
-            return Ok(());
-        }
-        if !self.confirm_controller(txn, (customer, endpoint), settings, now)? {
-            return Ok(());
+        if !UsableOs(rows.into_iter().next()).is_controller()
+            || !self.confirm_controller(txn, (customer, endpoint), settings, now)?
+        {
+            return Ok(false);
         }
         if let Some(statement) = self.statement_in(txn, (customer, endpoint), settings, now)? {
             self.state_domain(txn, (customer, endpoint), &statement.domain, settings, now)?;
         }
-        self.evaluate_domain_of(txn, (customer, endpoint), settings, now)
+        Ok(true)
     }
 
     /// Returns the group table of `endpoint` if it gives a domain, usable or not, as

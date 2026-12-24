@@ -97,6 +97,7 @@ fn a_removed_member_that_a_usable_table_lists_stays() {
     // Not once the table is unusable.
     f.retention(late + 30 * DAY + 1);
     assert_eq!(f.members().len(), 0);
+    drop(f);
 
     // Nor that of a denied one.
     let f = directory();
