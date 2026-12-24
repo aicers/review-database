@@ -1062,6 +1062,41 @@ fn the_limit_holds_for_observations_that_arrive_late() {
 }
 
 #[test]
+fn an_address_left_out_counts_as_often_as_it_was_seen() {
+    let f = fixture();
+    let evidences = [Evidence::DcLog, Evidence::Logon];
+    let date = date_of(NOON).unwrap();
+    for evidence in evidences {
+        let key = range_counter_key(CUSTOMER, DaiCounterKind::HostRanges, date, evidence);
+        f.put(DAI_COUNTERS, &key, &MAX_RANGES);
+    }
+    let times = |count, observation| DaiHostObservation {
+        count,
+        ..observation
+    };
+    let left_out = |days| evidences.map(|evidence| f.ranges_left_out(days, evidence));
+    f.hosts_at(
+        &[
+            times(20, ticket(DC, "10.1.0.1", NOON)),
+            times(7, ssh(LIN, "10.1.0.1", NOON)),
+        ],
+        NOON,
+    );
+    assert_eq!(left_out(0), [20, 7]);
+
+    // Observations that arrive late add to the number of their own date.
+    f.hosts_at(
+        &[
+            times(4, ticket(DC, "10.2.0.1", m(5))),
+            times(5, ssh(LIN, "10.2.0.1", m(5))),
+        ],
+        d(6),
+    );
+    assert_eq!((left_out(0), left_out(6)), ([24, 12], [0, 0]));
+    assert_eq!(f.range_counts(), []);
+}
+
+#[test]
 fn of_two_tables_at_once_only_one_gets_the_last_range() {
     let f = fixture();
     let date = date_of(NOON).unwrap();

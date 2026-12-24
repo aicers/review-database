@@ -24,7 +24,8 @@
 //! [`MAX_RANGES`] rows of an evidence. The number of those is a counter of
 //! its own in `dai counters`, read for update before a row is added: a scan of
 //! the rows would not be tracked, and two transactions could both store the
-//! last one. The addresses left out for that limit are only counted.
+//! last one. Of the addresses left out for that limit only the number is kept:
+//! how many times one was, by the same count as in a row.
 //!
 //! # Concurrency
 //!
@@ -368,7 +369,8 @@ impl<'a> HostRanges<'a> {
             key.evidence,
         );
         let stored: u64 = Dai::get_row(txn, &dai.counters, &left_out)?.unwrap_or_default();
-        let count = stored.saturating_add(u64::try_from(addrs.len())?);
+        let added = u64::try_from(addrs.len())?.saturating_mul(times);
+        let count = stored.saturating_add(added);
         Dai::put_row(txn, &dai.counters, &left_out, &count)
     }
 
