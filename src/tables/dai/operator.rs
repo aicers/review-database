@@ -1032,6 +1032,7 @@ impl Dai<'_> {
             .iter()
             .map(|row| row.endpoints())
             .collect::<Result<Vec<_>>>()?;
+        let merged_endpoints = endpoints.concat();
 
         // Serialize the shared-address scan with replacements, including additions
         // that leave an existing owner's role and device row unchanged. Refusal
@@ -1083,7 +1084,7 @@ impl Dai<'_> {
         if source == ChangeSource::Operator
             && endpoints.iter().filter(|held| !held.is_empty()).count() > 1
         {
-            for endpoint in endpoints.into_iter().flatten() {
+            for &endpoint in &merged_endpoints {
                 self.place_by_operator(txn, customer, endpoint)?;
             }
         }
@@ -1139,14 +1140,19 @@ impl Dai<'_> {
                 reverse.push(key);
             }
         }
+        // An address several devices reported may have no binding, and get one
+        // now that they are one.
+        let reported = self.addresses_reported_by(txn, customer, &merged_endpoints)?;
+        addresses.extend(reported.keys().cloned());
         for (site, ip) in &addresses {
             let lock = self.lock_ip_state(txn, customer, site, *ip)?;
             let stored = self.bindings_in(txn, customer, site, *ip)?;
-            let Some(replay_from) = stored
+            let bound_from = stored
                 .iter()
                 .find(|(_, row)| row.device == survivor || absorbed_set.contains(&row.device))
-                .map(|(start, _)| *start)
-            else {
+                .map(|(start, _)| *start);
+            let reported_from = reported.get(&(site.clone(), *ip)).copied();
+            let Some(replay_from) = bound_from.into_iter().chain(reported_from).min() else {
                 continue;
             };
             let mut current = Bindings(stored.clone(), Vec::new());
@@ -1155,8 +1161,9 @@ impl Dai<'_> {
                     row.device = survivor;
                 }
             }
-            self.replay_bindings(txn, customer, (site, *ip), &mut current, replay_from, now)?;
-            if self.write_bindings(txn, customer, site, *ip, &stored, &current.0)? {
+            let rewritten =
+                self.replay_bindings(txn, customer, (site, *ip), &mut current, replay_from, now)?;
+            if self.write_bindings(txn, customer, site, *ip, &stored, &current.0)? || rewritten {
                 self.write_ip_state(txn, &lock)?;
             }
         }
@@ -1343,7 +1350,7 @@ impl Dai<'_> {
         // The moved identifiers belonged to the new device whenever they
         // belonged to the original one.
         let from = BTreeSet::from([original]);
-        for endpoint in endpoints {
+        for &endpoint in &endpoints {
             self.place_by_operator(txn, customer, endpoint)?;
         }
         for id in &chosen {
@@ -1385,15 +1392,18 @@ impl Dai<'_> {
             let (_, _, site, ip, _) = decode_device_binding_key(&key)?;
             addresses.insert((site, ip));
         }
+        let reported = self.addresses_reported_by(txn, customer, &endpoints)?;
+        addresses.extend(reported.keys().cloned());
         let mut seen: Option<(i64, i64)> = None;
         for (site, ip) in &addresses {
             let lock = self.lock_ip_state(txn, customer, site, *ip)?;
             let stored = self.bindings_in(txn, customer, site, *ip)?;
-            let Some(replay_from) = stored
+            let bound_from = stored
                 .iter()
                 .find(|(_, row)| row.device == original)
-                .map(|(start, _)| *start)
-            else {
+                .map(|(start, _)| *start);
+            let reported_from = reported.get(&(site.clone(), *ip)).copied();
+            let Some(replay_from) = bound_from.into_iter().chain(reported_from).min() else {
                 continue;
             };
             let mut current = Bindings(stored.clone(), Vec::new());
@@ -1402,13 +1412,14 @@ impl Dai<'_> {
                     row.device = new;
                 }
             }
-            self.replay_bindings(txn, customer, (site, *ip), &mut current, replay_from, now)?;
+            let rewritten =
+                self.replay_bindings(txn, customer, (site, *ip), &mut current, replay_from, now)?;
             for (start, row) in current.0.iter().filter(|(_, row)| row.device == new) {
                 seen = Some(seen.map_or((*start, row.last_strong), |(first, last)| {
                     (first.min(*start), last.max(row.last_strong))
                 }));
             }
-            if self.write_bindings(txn, customer, site, *ip, &stored, &current.0)? {
+            if self.write_bindings(txn, customer, site, *ip, &stored, &current.0)? || rewritten {
                 self.write_ip_state(txn, &lock)?;
             }
         }

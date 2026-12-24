@@ -136,10 +136,10 @@ struct Evidence {
 }
 
 /// One observation of a MAC: which one, and from when to when.
-struct Sighting {
-    mac: String,
-    first: i64,
-    last: i64,
+pub(super) struct Sighting {
+    pub(super) mac: String,
+    pub(super) first: i64,
+    pub(super) last: i64,
 }
 
 /// Returns whether the period `address` was reported in, widened by `margin` on
@@ -443,7 +443,7 @@ impl Dai<'_> {
     ///
     /// An address can have months of evidence, ordered by its last seen time.
     /// None last seen before `since` is read.
-    fn sightings(
+    pub(super) fn sightings(
         &self,
         txn: &Txn<'_>,
         (customer, site, ip): (u32, &str, IpAddr),

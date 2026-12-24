@@ -437,9 +437,11 @@
 //! table. Adding them removes no recorded address; each leaves the counts 24
 //! hours after it was last recorded.
 //!
-//! No binding is made from host evidence yet, so no endpoint's own address is
-//! recorded. What uses the table so far is the remote subject of a logon, and
-//! [`Store::dai_resolve`], when an item's sensors name an endpoint id.
+//! The rule for an endpoint's own address decides the site of the reports of
+//! endpoints, which records the addresses without one; see "Addresses endpoints
+//! report" below. The rule for an address in a server's record decides that of
+//! the remote subject of a logon. The lookup also serves [`Store::dai_resolve`],
+//! when an item's sensors name an endpoint id.
 //!
 //! An online restore refuses an older backup lacking either table, without a
 //! format-version change or migration.
@@ -497,7 +499,8 @@
 //!    endpoint's interface, os or hardware table, of which the os table's last
 //!    boot also ends logon sessions, and every endpoint at least once an hour,
 //!    reported meanwhile or not, so that a wait for the first device ends in
-//!    time. Passing one for which there is nothing to do costs a few reads.
+//!    time and the last reports of an address are applied. Passing one for
+//!    which there is nothing to do costs a few reads.
 //! 7. About once a minute, for each customer with device identification on, it
 //!    calls [`Store::merge_dai_queued_devices`] with
 //!    [`DAI_MERGE_DEFAULT_MAX_COUNT`](crate::DAI_MERGE_DEFAULT_MAX_COUNT).
@@ -794,6 +797,208 @@
 //!
 //! [`Store::dai_shared_macs`] lists the MACs a device shares with others, for
 //! which condition 1 fails.
+//!
+//! # Addresses endpoints report
+//!
+//! A server with a static address has at best an ARP binding, and an address no
+//! sensor covers has none. An enrolled endpoint reports its own addresses about
+//! every five minutes. Such a *report* says for sure that the device uses the
+//! address, but not in which network: a PC at home can have the private address
+//! of a server in the office. So the evidence of the *sensors*, O1, O20, O27 and
+//! O31, wins over reports, and a report alone makes an answer certain only if it
+//! is *confirmed*, see below. [`Store::process_dai_endpoints`] applies them.
+//!
+//! One table holds them, `dai host evidence`, for binding evidence that does not
+//! come from sensors, keyed by (customer, site, IP, first time, kind, identifier
+//! hash). A row is a continuous stretch of the reports of one endpoint, with its
+//! last time, the endpoint, whether the reports are confirmed, and, once it is
+//! not to be continued, why. An online restore refuses an older backup lacking
+//! the table, without a format-version change or migration. It starts empty, and
+//! no binding is made from earlier reports.
+//!
+//! ## Which addresses count
+//!
+//! Those of the periods in `dai endpoint addresses` of an endpoint that is on a
+//! device and whose key did not count as duplicated at the time of the report.
+//! An endpoint's *MACs at a time* `t` are those `dai host macs` holds for it with
+//! a first time no later than 1 hour after `t` and a last time no earlier than 30
+//! days before `t`.
+//!
+//! The interface table of the endpoint is *fresh* if its `confirmed_at` is at
+//! most 3 hours before the report and later than the time until which the key
+//! last counted as duplicated.
+//!
+//! - **In a fresh table**, an address counts if a row with it has the `type`
+//!   `ethernet`, `wifi`, `ppp` or `tunnel`, or is `virtual` with `default_route`
+//!   true. That takes the address of a bond or a bridge, and not that of a
+//!   container bridge.
+//! - **An `IPv6` address missing from it** counts if it shares its /64 with an
+//!   address that counts: the table leaves out temporary addresses.
+//! - **An `IPv4` address missing from it** does not count, and is looked at again
+//!   the next time. Only a report from before the `taken_at` of the table is
+//!   decided by the next rule.
+//! - **Without a fresh table**, an address counts if no endpoint that is on
+//!   another device or on none reported it at that time.
+//!
+//! The site is that of an endpoint's own address (see "The sites of endpoint
+//! addresses" above) 15 minutes before "now", with the endpoint's MACs then. It
+//! is decided anew each time a report is applied, and what is stored keeps the
+//! one it had. An address that is not internal is left out. One whose site is
+//! unknown is left out and recorded as such, at most every 15 minutes.
+//!
+//! ## When a report is applied
+//!
+//! Sensor evidence arrives up to about 13 minutes late, so reports are applied
+//! late too. The *apply time* is 15 minutes before "now", or the time of the
+//! latest evidence applied at the address and site if that is later.
+//!
+//! - If a period of the address covers the apply time, the address counts as
+//!   reported then.
+//! - If the period ended before, the row of the endpoint is extended to its end,
+//!   and so is the binding of its device in effect then, if a report extends it.
+//!   Nothing is opened or closed.
+//! - Nothing starts before the first apply time: neither at the start of the
+//!   period, nor before the device or the site was known.
+//! - After a late call the times in between are applied too, as long as the row
+//!   continues.
+//!
+//! The last time of a row is written only if the apply time is more than 15
+//! minutes later. A new row starts if the site changes, if the reports become
+//! confirmed or no longer are, if two periods are more than 60 minutes apart, or
+//! if the address was left out in between, so times with an unknown site are never
+//! filled in later. If the site changes, also with a time in between at which it
+//! was unknown, the binding that reports of the device opened at the old site
+//! closes at that time, unless another endpoint of the device still reports the
+//! address there.
+//!
+//! A report orders after all sensor evidence of its time, and reports of several
+//! endpoints at one time have a fixed order, by the hash of the endpoint id. One
+//! that turns out to be earlier than what was applied before has the address
+//! recomputed.
+//!
+//! ## Confirmed reports
+//!
+//! A report is *confirmed* if at least one of these holds:
+//!
+//! 1. **A sensor just saw it.** Sensor evidence at the same site and address
+//!    carries one of the endpoint's MACs, and was first seen at or before the
+//!    report and last seen no earlier than 1 hour before it. Evidence that led to
+//!    no binding counts, and an "ARP exclusion end" row does not.
+//! 2. **A server with a static address.** The endpoint is a server, its interface
+//!    table is fresh, and the row of the address has `dhcp` false, not absent, and
+//!    `default_route` true. A server is a Windows endpoint whose os table has the
+//!    `domain_role` `server`, `member_server` or `domain_controller`, or a Linux
+//!    endpoint whose interface table has no `wifi` row.
+//!
+//! Sensor evidence that is stored, or whose times widen, after a report confirms
+//! it all the same: the reports at its site and address, from its first seen time
+//! to 1 hour after its last, of endpoints that had its MAC then. A row of which
+//! only some are is split, and the address is recomputed. A confirmed report
+//! never becomes unconfirmed.
+//!
+//! ## The bindings
+//!
+//! A *self-report binding* is one a report started. It has the evidence kind
+//! `EndpointReport`, the endpoint id as its evidence identifier, and an inactivity
+//! time of 60 minutes, and it ends like any other. A verified O4 attaches its
+//! machine account to it and extends it, as for O1, O27 and O31. At an address
+//! declared shared none is made.
+//!
+//! A device *reports* an address at a time if a row of an endpoint that is on it
+//! then covers any of the 60 minutes up to it, and reports it confirmed if the
+//! latest such row is. A device with several endpoints counts once.
+//!
+//! | Open at the site and address | New | Effect |
+//! | --- | --- | --- |
+//! | nothing | report | a self-report binding opens. If another device reports the address too, only if this one is the only one to report it confirmed |
+//! | same device, O1, O20 or O31 | confirmed report | stays, and its last confirmation moves to the report, but not past the lease end |
+//! | same device, O27 | confirmed report | stays and is not extended |
+//! | same device, any sensor | unconfirmed report | stays and is not extended |
+//! | other device, any sensor | report | the report is stored but not used, and counted ([`Store::dai_host_collection_status`]) |
+//! | same device, self-report, also of another endpoint | report | extended |
+//! | other device, self-report | report | see below |
+//! | self-report, any device | O1, O27 or O31 | closes, and the new evidence opens a binding |
+//! | self-report, same device | O20 | closes, and the O20 opens a binding |
+//! | self-report, other device | O20 | stays until an O20 switches it, see below, whether or not the reports are confirmed |
+//!
+//! When the binding of a sensor ends, the next report opens a self-report
+//! binding. An O27 binding is not extended because its session closes it 24 hours
+//! after its last record, and a Stop days later would then leave those days empty.
+//! Bindings of an address never overlap: one that is extended ends at the latest
+//! where the next one starts.
+//!
+//! **Two devices, one address.** Device A has the open self-report binding, and a
+//! report of device B arrives:
+//!
+//! - A no longer reports the address: A's binding closes and one of B opens.
+//! - Both report it, and only one of them confirmed: that one has the binding.
+//!   A's stays, or closes and one of B opens.
+//! - Both report it confirmed, and A's binding started more than 24 hours ago: it
+//!   stays.
+//! - Otherwise A's binding closes at that time, and neither is used as long as
+//!   both report the address.
+//!
+//! If B stops reporting while A's binding is open, A keeps it.
+//!
+//! **O20 switching a binding.** If a report of the site and address starts at or
+//! before the first seen time of an O20, the stored evidence decides whether the
+//! O20 switches the open O20 or self-report binding of another device, and not the
+//! switch candidate. It does if another O20 row of the same MAC, from a different
+//! slot, was first seen within the hour before it, and no O20 of the open
+//! binding's device between the two. Only rows decided as evidence count, not
+//! excluded or capped ones. This applies when the O20 is first applied and in
+//! every recomputation, and its row records the result, which counts once
+//! retention has deleted the reports.
+//!
+//! ## Recomputation
+//!
+//! A recomputation replays the reports with the evidence of the sensors, in the
+//! order of their times. A row stands for a report at its first time, every 15
+//! minutes after it, and at its last time, with the site and whether it is
+//! confirmed as stored, and is of the device that held the endpoint id at that
+//! time. So a merge or a split takes the reports along, and after a detachment
+//! those before it belong to the old device and those after it to the new one. The
+//! end a detachment or another site gave a binding stays.
+//!
+//! Late evidence leads to the same bindings and certainty as in time, but for two
+//! accepted differences:
+//!
+//! - Boundaries can move by up to 15 minutes: the start and end of a row or of a
+//!   self-report binding, and a change between confirmed and not. If other
+//!   evidence lies within 15 minutes of a boundary, the device can differ too.
+//! - A late O20 from before the first report of the address keeps whether it
+//!   switched a binding as recorded.
+//!
+//! ## Certainty
+//!
+//! Confirmed reports make an answer of [`Store::dai_resolve`] certain, whatever
+//! kind of evidence started its bindings, if all of these hold:
+//!
+//! - bindings of one device cover the whole time or window, and neither a conflict
+//!   nor an evidence gap makes the answer uncertain;
+//! - confirmed rows of that device's endpoints cover the address from 1 hour
+//!   before the start to 1 hour after the end, without a gap of more than 1 hour.
+//!   Only if the time 1 hour after the end is later than "now", it is enough that
+//!   they reach a last stored report within the hour before "now";
+//! - in that period there is no evidence of another device: no sensor evidence
+//!   that carries a MAC the device did not hold then, bound or not, and no
+//!   confirmed report of another device. Unconfirmed reports of others do not
+//!   count, so that a PC at home makes no server uncertain.
+//!
+//! Any other answer from a self-report binding is of low certainty.
+//!
+//! ## Limits
+//!
+//! - Reports are stored up to 30 minutes late, so an answer for a time 1 to 1.5
+//!   hours ago can be of low certainty for a while although earlier and later
+//!   ones are of high.
+//! - An ordinary device can take a server's address by ARP in two slots if the
+//!   sensors do not see the server's ARP or exclude it. The answer is then of low
+//!   certainty.
+//! - An address at home that equals an office address can count as the office's
+//!   where no sensor saw its owner's MAC. The answer is of low certainty, except
+//!   within an hour after leaving the office or for a server with a static
+//!   address.
 //!
 //! # Unregistered ranges
 //!
@@ -1097,16 +1302,17 @@
 //!
 //! The *coverage* of a site is the share of its active IP addresses that
 //! resolve to a device. It shows how much of a network neither DHCP,
-//! `DHCPv6`, ARP nor RADIUS evidence reaches, where addresses stay plain IPs.
+//! `DHCPv6`, ARP nor RADIUS evidence nor the reports of endpoints reach, where
+//! addresses stay plain IPs.
 //!
 //! The active IPs of a site at a time are those last seen within the 24
 //! hours up to it. Each is in exactly one group, by the first line that
 //! applies:
 //!
 //! - *shared*: declared as a shared IP now;
-//! - *resolved* by DHCP, `DHCPv6`, ARP or RADIUS: with a device binding in
-//!   effect at its last seen time, by the kind of evidence that opened the
-//!   binding;
+//! - *resolved* by DHCP, `DHCPv6`, ARP, RADIUS or a report of an endpoint: with a
+//!   device binding in effect at its last seen time, by the kind of evidence that
+//!   opened the binding;
 //! - *resolved* by a fixed IP: fixed to a device by an operator now;
 //! - *account only*: with an account binding in effect at its last seen time,
 //!   such as an address of a VPN pool;
@@ -1121,6 +1327,8 @@
 //! keeps the counts of each site per UTC date, for 30 dates, and writes to
 //! the change feed when the coverage of a site falls below the customer's
 //! threshold, [`DaiSettings::coverage_alert_percent`], and when it recovers.
+//! Counts stored by release 0.99.1 or earlier are not converted, and are read
+//! with none resolved by a report.
 //! [`Store::dai_coverage`] reads the counts now, the stored dates and the
 //! alerts, and [`Store::dai_coverage_subnets`] the subnets of a site. Dates
 //! before the first evaluation are not filled in. Backups and online restores
@@ -1955,7 +2163,8 @@ impl Store {
     /// the sensor state rows of the names it owns; the customer's address
     /// activity, range blocks, range subnets and ignored ranges; the
     /// customer's devices, device identifiers and device aliases; its
-    /// bindings with their reverse index rows, evidence and IP states, one
+    /// bindings with their reverse index rows, evidence, that of its endpoints
+    /// (`dai host evidence`) included, and IP states, one
     /// address at a time, in transactions that read the address's IP state
     /// for update before its bindings and evidence and write it, so a writer
     /// of the address racing the deletion conflicts; its fixed IPs,
@@ -2238,7 +2447,8 @@ impl Store {
     ///    (by last seen), except binding evidence and "ARP exclusion end" rows
     ///    at or after the start of a stored binding of its (site, IP) that has
     ///    no end or ended within the period, which a recomputation may still
-    ///    replay; the device aliases (by the time they became one); the device
+    ///    replay; the reports of endpoints in `dai host evidence` (by last time),
+    ///    except those that reach the start of such a binding; the device aliases (by the time they became one); the device
     ///    changes (by time); the conflicts, in any state (by last time); the
     ///    services and software strings, DHCP fingerprints and observed
     ///    attributes (by last seen); the IP states (by the time of their order
@@ -2383,16 +2593,21 @@ impl Store {
     ///   into the evidence of its slot, kind and identifier hash and changes
     ///   no binding, except that an O20 whose merged times widen extends
     ///   what it bound as a replay of the merged row would.
+    ///   Evidence that carries a MAC an endpoint had confirms the reports of that
+    ///   endpoint stored before it, and has the bindings of its address derived
+    ///   again if there are any; see "Addresses endpoints report" in the module
+    ///   documentation of `dai`.
     /// - **Bindings.** O1 ACK, RELEASE and DECLINE, a verified O4, O20, non-VPN O27 and
     ///   O31 address records are binding evidence, the only observations that start, extend or
-    ///   close bindings. A binding's evidence kind is that of the strongest
+    ///   close bindings. The reports of endpoints do so too
+    ///   ([`process_dai_endpoints`](Self::process_dai_endpoints)). A binding's evidence kind is that of the strongest
     ///   evidence holding it: an O1 (DHCP) binding is *strong* (as are the
     ///   RADIUS and `DHCPv6` kinds), an O20 (ARP) binding is weak. An ACK whose
     ///   `chaddr` is a MAC (6 bytes, not all `00` or `FF`, group bit 0)
     ///   creates the MAC's device if no device holds it, extends that
     ///   device's open strong binding at the address, or closes the open
-    ///   binding (another device's, or the device's own O20 binding) and
-    ///   starts its own, with its `server_id` and an inactivity time fixed
+    ///   binding (another device's, or the device's own O20 or self-report
+    ///   binding) and starts its own, with its `server_id` and an inactivity time fixed
     ///   from its `lease_secs` and the settings; an ACK with any other
     ///   `chaddr` closes the open binding. RELEASE and DECLINE close the open
     ///   binding with their MAC and `server_id`. Past its last strong
@@ -2456,10 +2671,14 @@ impl Store {
     ///   - *Binding.* With no binding open at the address, it opens an O20
     ///     binding of the device by its MAC, with no `server_id` and the
     ///     no-lease inactivity time. It extends the device's own open O20
+    ///     binding, and closes its own open self-report binding and opens an O20
     ///     binding. An open strong binding stays as it is: the device is
     ///     touched if it is the device's, and nothing happens if it is
-    ///     another device's. Another device's open O20 binding is switched
-    ///     only by the switch rule: the address's switch candidate is set to
+    ///     another device's. Another device's open O20 or self-report binding is
+    ///     switched only by the switch rule. Where a report of an endpoint starts
+    ///     at or before the O20, the stored O20 rows decide it, as "Addresses
+    ///     endpoints report" in the module documentation of `dai` says.
+    ///     Otherwise the address's switch candidate is set to
     ///     the O20's MAC and slot unless it already holds that MAC; when it
     ///     holds the MAC from a different slot, the open binding is closed
     ///     at the O20's time and an O20 binding of the device opened then,
@@ -2475,7 +2694,9 @@ impl Store {
     ///     threshold), not bound because of the cap, and whether it switched
     ///     a binding. The same O20 applied again (re-sent, or from another
     ///     sensor of the site) keeps that record and acts by it, deciding
-    ///     nothing again and creating no device; if the merge makes its last
+    ///     nothing again and creating no device, except that a recomputation
+    ///     decides a switch again, and records it, where a report of an
+    ///     endpoint starts at or before the O20; if the merge makes its last
     ///     seen time later and its MAC was counted, that later time goes to
     ///     its counting row, without deciding anything from the count. The
     ///     MAC owner is still touched when a shared-IP declaration suppresses
@@ -2488,11 +2709,12 @@ impl Store {
     ///     are fixed, not settings.
     /// - **Late evidence.** Binding evidence earlier in order than the latest
     ///   applied at its address recomputes that address's bindings from the
-    ///   binding in effect at its time, replaying the stored evidence and
-    ///   "ARP exclusion end" rows, so the bindings equal those of applying
+    ///   binding in effect at its time, replaying the stored evidence, the
+    ///   "ARP exclusion end" rows and the reports of endpoints, so the bindings equal those of applying
     ///   everything in order under the identifier ownership history. A late
     ///   O20 is decided in its place in that replay. The replay acts by the
-    ///   decisions each O20 recorded, never deciding again from the current
+    ///   decisions each O20 recorded, but for the switches where endpoints
+    ///   report the address, never deciding again from the current
     ///   counting rows or switch candidates, binds with the device holding
     ///   the MAC at the O20's time, and changes no device and no O20 state;
     ///   each "ARP exclusion end" row closes, with an estimated end, the
@@ -2507,7 +2729,8 @@ impl Store {
     ///   O4, O5, O3, O7, O8 and O22 act only on the device of the one binding
     ///   in effect over their whole first-to-last-seen range: they confirm
     ///   it, and a verified O4, when that binding's evidence kind is
-    ///   `DhcpLease`, `RadiusSession` or `Dhcpv6Lease` (never `ArpPair`),
+    ///   `DhcpLease`, `RadiusSession`, `Dhcpv6Lease` or `EndpointReport` (never
+    ///   `ArpPair`),
     ///   attaches its machine account (or records a conflict if another
     ///   device holds it, see below) and moves the binding's last strong
     ///   evidence time, alike when applied and when a recomputation replays
@@ -2568,7 +2791,7 @@ impl Store {
     ///     its server id and inactivity. O27 over its own device's O1 or O31
     ///     binding touches only the device, leaving that binding's last strong
     ///     time unchanged, while still making account products. O27 replaces
-    ///     O20. Between different devices the later strong evidence wins;
+    ///     O20 and self-report bindings. Between different devices the later strong evidence wins;
     ///     displacement also closes the session's account binding there, and
     ///     the next session record may reopen both. A Stop never closes O1.
     ///     If sessions produce the same address/start key for a device binding
@@ -2963,7 +3186,9 @@ impl Store {
     /// machine account now extends the survivor's binding it covers. So the
     /// bindings of each address any merged device holds are derived again
     /// from the earliest one of any merged device there, by the new
-    /// ownership, and a later recomputation reproduces them. The extended
+    /// ownership, and a later recomputation reproduces them. So are those of the
+    /// addresses their endpoints reported in the last 30 days, which may have none
+    /// because two of the devices reported them. The extended
     /// binding keeps its own inactivity time, so it may
     /// end earlier than the one it absorbed did. The survivor and each
     /// absorbed device get one change entry of kind merged, source operator,
@@ -3061,7 +3286,9 @@ impl Store {
     /// that stays, the binding is divided where a recomputation would divide
     /// it: the bindings of each address the device split holds are derived
     /// again from its earliest one there, by the new ownership, so a later
-    /// recomputation reproduces them. A verified O4 extends a binding only
+    /// recomputation reproduces them. The reports of an endpoint whose id moves
+    /// are of the new device then, and the addresses it reported in the last 30
+    /// days are derived again too. A verified O4 extends a binding only
     /// for the device holding its machine account, so an O4 of an account
     /// that stays no longer extends a moved binding, nor one of a moved
     /// account a binding that stays. The new device's first and last seen
@@ -3564,7 +3791,7 @@ impl Store {
     /// identification on and the IP in one of its Intranet or Gateway
     /// networks, else `ip:<IP>`, the IP in canonical text form. The evidence
     /// sources are the distinct evidence kinds of the deciding bindings,
-    /// with [`DaiEvidenceSource::OperatorFixedIp`] when a fixed IP's device
+    /// `EndpointReport` for one a report of an endpoint opened, with [`DaiEvidenceSource::OperatorFixedIp`] when a fixed IP's device
     /// counted.
     ///
     /// **Lease expiry.** A binding stores `lease_end` from the latest O1 ACK
@@ -3605,21 +3832,30 @@ impl Store {
     /// [`DAI_EXPLANATION_EVIDENCE_ROWS`] evidence rows at the address last
     /// seen within it and at or before `t` (within the window), newest
     /// first, as kind, last seen time and sensor only ("ARP exclusion end"
-    /// rows record a close, not evidence, and are not listed); and each
-    /// cause of an evidence gap. IP and evidence gap explanations also
+    /// rows record a close, not evidence, and are not listed, and nor are the
+    /// reports of endpoints); and each cause of an evidence gap. IP and evidence gap explanations also
     /// carry active query values valid at `t` (a window's `to`), in kind
     /// order. These values are display-only and do not affect the subject
     /// or evidence sources. No observation body is part of an answer. Account names appear only
     /// in the account list, only with `with_accounts`.
     ///
-    /// Certainty is always computed. A device has high certainty only with
-    /// continuous DHCP, `DHCPv6` or RADIUS bindings, before every lease expiry,
-    /// outside estimated tails after last strong evidence, and without an open or
-    /// acknowledged conflict on any held identifier; a dismissed one has no
-    /// influence. All other device answers (including fixed IPs
-    /// and device evidence gaps) have low certainty. IP and ambiguous answers
-    /// and IP evidence gaps have no certainty. Static-IP evidence is currently
-    /// supplied as an empty list to the central certainty calculation.
+    /// Certainty is always computed. A device has high certainty only if its
+    /// bindings cover the whole time or window, without an open or
+    /// acknowledged conflict on any held identifier, and either
+    ///
+    /// - all of them are DHCP, `DHCPv6` or RADIUS bindings, before every lease
+    ///   expiry and outside estimated tails after last strong evidence; or
+    /// - confirmed reports of its endpoints cover the address from 1 hour before
+    ///   to 1 hour after, or up to the last hour before `now` if that is not over,
+    ///   without a gap of more than 1 hour, and in that period neither sensor
+    ///   evidence at the address carries a MAC the device did not hold then, nor
+    ///   does another device report it confirmed. The kind of the bindings does
+    ///   not matter then. "Addresses endpoints report" in the module
+    ///   documentation of `dai` has the rules and their limits.
+    ///
+    /// A dismissed conflict has no influence. All other device answers (including
+    /// fixed IPs and device evidence gaps) have low certainty. IP and ambiguous
+    /// answers and IP evidence gaps have no certainty.
     ///
     /// While the address is currently declared shared at `now`, all requested
     /// times and windows answer the IP subject, even before its declaration.
@@ -3837,8 +4073,8 @@ impl Store {
     /// `now`, counts in one group of
     /// [`DaiCoverageCounts`](crate::DaiCoverageCounts), the first that applies
     /// of: declared shared; with a device binding in effect at its last seen
-    /// time, by the kind of evidence that opened it (DHCP, `DHCPv6`, ARP or
-    /// RADIUS); fixed to a device; with an account binding in effect at its
+    /// time, by the kind of evidence that opened it (DHCP, `DHCPv6`, ARP,
+    /// RADIUS or a report of an endpoint); fixed to a device; with an account binding in effect at its
     /// last seen time; and unresolved. The coverage is the share of the base,
     /// the resolved and unresolved IPs, that is resolved, a whole percent
     /// rounded down. Shared and account-only IPs are left out of it.
@@ -4809,7 +5045,10 @@ impl Store {
     /// for the same dates, the number of pairs of devices queued for
     /// [`merge_dai_queued_devices`](Self::merge_dai_queued_devices), and the number
     /// of endpoints whose latest status report was received in the 24 hours up to
-    /// `now` and that have no device because they never sent an interface table.
+    /// `now` and that have no device because they never sent an interface table,
+    /// and, per date, the reports of endpoints that were not used because a
+    /// sensor's binding gave the address to another device
+    /// ([`process_dai_endpoints`](Self::process_dai_endpoints)).
     ///
     /// # Errors
     ///
@@ -5088,7 +5327,7 @@ impl Store {
     ///    for [`merge_dai_queued_devices`](Self::merge_dai_queued_devices), makes
     ///    it a duplicate candidate, or leaves it alone. It merges nothing itself.
     ///
-    /// Last, for those of `endpoints` whose os table was stored or confirmed since
+    /// Then, for those of `endpoints` whose os table was stored or confirmed since
     /// `times` last had it, or that `times` does not know, with or without a stored
     /// report:
     ///
@@ -5100,6 +5339,20 @@ impl Store {
     /// Going by the same tables again changes nothing, and so `times` may be lost
     /// here too.
     ///
+    /// Last, for all of `endpoints` with a stored report, by the rules of
+    /// "Addresses endpoints report" in the module documentation of `dai`:
+    ///
+    /// 9. stores and applies the reports of the addresses that count, 15 minutes
+    ///    late, at the site each has now, which opens, extends or closes bindings
+    ///    there, and records the addresses whose site is unknown. For an endpoint
+    ///    whose reports do not change it writes at most every 15 minutes per
+    ///    address. A report that is not used because a sensor's binding gives the
+    ///    address to another device is counted for the date of `now`.
+    ///
+    /// Processing an endpoint again at the same `now` changes nothing here
+    /// either, whether `times` was kept or is empty. What `times` holds only saves
+    /// looking again at periods that ended long ago.
+    ///
     /// What step 5 and 6 change of the type, the OS family and the roles of a
     /// device goes to the change feed as after an observation, except a change
     /// that only comes from an endpoint starting or ceasing to report; see "The
@@ -5110,14 +5363,16 @@ impl Store {
     /// ([`record_dai_duplicate_key`](Self::record_dai_duplicate_key)). Steps 2
     /// and 3 never move an endpoint an operator placed on its device, and step 7
     /// queues nothing for it. Steps 5 to 7 go by no table confirmed before the end
-    /// of the time the key counted as duplicated.
+    /// of the time the key counted as duplicated, and step 9 uses neither such a
+    /// table nor a report from before that.
     ///
     /// An endpoint without a stored report of the customer goes through step 8
     /// only, and one given twice is processed once. For a customer with device identification
     /// off it writes nothing, and forgets the times of its reports in `times`.
     /// A call that races a merge, a split, an import, a dismissal, an observation
-    /// of a MAC it decides from, a re-approval, a settings write or the deletion of
-    /// the customer conflicts with it and is run again.
+    /// of a MAC or an address it decides from, a declaration of shared addresses, a
+    /// re-approval, a settings write or the deletion of the customer conflicts with
+    /// it and is run again.
     ///
     /// # Errors
     ///

@@ -138,6 +138,9 @@ pub(crate) enum DaiCounterKind {
     HostAccountsCreated,
     /// Logons of endpoints without a device, which are in no logon count.
     LogonsWithoutDevice,
+    /// Reports of endpoints not used because a sensor's binding gives the
+    /// address to another device.
+    ReportNotUsed,
 }
 
 /// What the key of a counter holds after its date.
@@ -165,6 +168,7 @@ impl DaiCounterKind {
             Self::HostAccountCapExceeded => 8,
             Self::HostAccountsCreated => 9,
             Self::LogonsWithoutDevice => 10,
+            Self::ReportNotUsed => 11,
         }
     }
 

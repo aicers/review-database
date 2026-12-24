@@ -235,6 +235,12 @@
 //! - `dai merge blocks`: the pairs an operator split, which are never merged
 //!   without one, keyed likewise.
 //!
+//! One more, `dai host evidence`, holds the binding evidence that does not come
+//! from sensors: the stretches in which an endpoint reported one of its own
+//! addresses, keyed by (customer, site, IP, first time, kind, identifier hash).
+//! See `host_evidence` for the rows, `endpoint_binding` for which reports count,
+//! and `binding` for what they do.
+//!
 //! Six more hold active query settings and display-only results; see `active_query`:
 //!
 //! - `dai active query settings` and `dai active query sites`: customer and site settings;
@@ -303,10 +309,12 @@ mod device_read;
 mod device_retention;
 mod duplicate_candidate;
 mod endpoint;
+mod endpoint_binding;
 mod endpoint_link;
 mod hash;
 mod host;
 mod host_account;
+mod host_evidence;
 mod host_logon;
 mod host_mac;
 mod host_read;
@@ -1567,6 +1575,7 @@ pub(crate) struct Dai<'d> {
     host_macs: Map<'d>,
     merge_queue: Map<'d>,
     merge_blocks: Map<'d>,
+    host_evidence: Map<'d>,
 }
 
 impl<'d> Dai<'d> {
@@ -1671,6 +1680,7 @@ impl<'d> Dai<'d> {
             host_macs: Map::open(db, super::DAI_HOST_MACS)?,
             merge_queue: Map::open(db, super::DAI_MERGE_QUEUE)?,
             merge_blocks: Map::open(db, super::DAI_MERGE_BLOCKS)?,
+            host_evidence: Map::open(db, super::DAI_HOST_EVIDENCE)?,
         })
     }
 

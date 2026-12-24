@@ -125,7 +125,8 @@ pub enum DaiSubjectKind {
 /// What decided a resolve answer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DaiEvidenceSource {
-    /// A binding started by an observation of the kind.
+    /// A binding started by an observation of the kind, or by a report of an
+    /// endpoint, `EndpointReport`.
     Observation(DaiObservationKind),
     /// The device an operator fixed at the address.
     OperatorFixedIp,
@@ -151,8 +152,8 @@ pub struct DaiDecidingBinding {
     pub end: Option<i64>,
     /// Whether `end` is an estimate rather than a stored close.
     pub end_estimated: bool,
-    /// The kind of the observation that started the binding; `None` for a
-    /// kind number no kind has.
+    /// The kind of the observation that started the binding, `EndpointReport` for
+    /// a report of an endpoint; `None` for a kind number no kind has.
     pub evidence_kind: Option<DaiObservationKind>,
     /// Up to [`DAI_EXPLANATION_EVIDENCE_ROWS`] evidence rows at the address
     /// last seen within the binding and at or before the time (within the
@@ -194,8 +195,9 @@ pub struct DaiExplanation {
 /// The trust level of a device resolve answer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DaiCertainty {
-    /// Continuous, unexpired lease or open RADIUS evidence without conflicts,
-    /// dismissed ones aside.
+    /// Continuous, unexpired lease or open RADIUS evidence, or continuous
+    /// confirmed reports of an endpoint of the device while nothing shows another
+    /// device, without conflicts, dismissed ones aside.
     High,
     /// All other device answers, including device evidence gaps.
     Low,
@@ -644,15 +646,29 @@ impl Dai<'_> {
                 }
             }
         }
-        let certainty = certainty(
-            kind,
-            subject.starts_with("dev:"),
-            &deciding,
-            (from, to),
-            context.now,
-            disputed,
-            &[],
-        );
+        let certainty_with = |static_ip| {
+            certainty(
+                kind,
+                subject.starts_with("dev:"),
+                &deciding,
+                (from, to),
+                context.now,
+                disputed,
+                static_ip,
+            )
+        };
+        let mut certainty = certainty_with(false);
+        // The reports are read only if they can make a difference.
+        if certainty == Some(DaiCertainty::Low)
+            && certainty_with(true) == Some(DaiCertainty::High)
+            && let Some(device) = device
+        {
+            let address = (customer, site.as_str(), item.ip);
+            let period = (from, to);
+            if self.is_certain_by_reports(snapshot, address, device, period, context.now)? {
+                certainty = Some(DaiCertainty::High);
+            }
+        }
         Ok(Ok(DaiResolveAnswer {
             accounts,
             past_ips,
@@ -731,8 +747,8 @@ impl Dai<'_> {
     }
 }
 
-/// Computes device certainty centrally. Static-IP evidence is reserved for a
-/// future policy; callers currently supply an empty list.
+/// Computes device certainty centrally. `static_ip` tells whether the reports of
+/// the device's endpoints make the answer certain, whatever started its bindings.
 fn certainty(
     kind: DaiSubjectKind,
     device_subject: bool,
@@ -740,13 +756,16 @@ fn certainty(
     (from, to): (i64, i64),
     now: i64,
     disputed: bool,
-    _static_ip_evidence: &[DaiEvidenceRef],
+    static_ip: bool,
 ) -> Option<DaiCertainty> {
     if !device_subject || kind == DaiSubjectKind::Ambiguous {
         return None;
     }
     if kind != DaiSubjectKind::Device || disputed || !covers(bindings, from, to) {
         return Some(DaiCertainty::Low);
+    }
+    if static_ip {
+        return Some(DaiCertainty::High);
     }
     let high = bindings.iter().all(|(_, row)| {
         let last = to.min(row.effective_end().saturating_sub(1));
@@ -869,11 +888,27 @@ mod certainty_tests {
         ] {
             let rows = [(0, binding(kind))];
             assert_eq!(
-                certainty(DaiSubjectKind::Device, true, &rows, (0, 49), 20, false, &[]),
+                certainty(
+                    DaiSubjectKind::Device,
+                    true,
+                    &rows,
+                    (0, 49),
+                    20,
+                    false,
+                    false
+                ),
                 Some(DaiCertainty::High)
             );
             assert_eq!(
-                certainty(DaiSubjectKind::Device, true, &rows, (0, 49), 20, true, &[]),
+                certainty(
+                    DaiSubjectKind::Device,
+                    true,
+                    &rows,
+                    (0, 49),
+                    20,
+                    true,
+                    false
+                ),
                 Some(DaiCertainty::Low)
             );
             assert_eq!(
@@ -884,7 +919,7 @@ mod certainty_tests {
                     (-1, 49),
                     20,
                     false,
-                    &[]
+                    false
                 ),
                 Some(DaiCertainty::Low)
             );
@@ -896,7 +931,7 @@ mod certainty_tests {
                     (11, 11),
                     200,
                     false,
-                    &[]
+                    false
                 ),
                 Some(DaiCertainty::Low)
             );
@@ -908,7 +943,7 @@ mod certainty_tests {
                     (0, 0),
                     20,
                     false,
-                    &[]
+                    false
                 ),
                 Some(DaiCertainty::Low)
             );
@@ -917,7 +952,10 @@ mod certainty_tests {
                 DaiSubjectKind::EvidenceGap,
                 DaiSubjectKind::Ambiguous,
             ] {
-                assert_eq!(certainty(kind, false, &rows, (0, 0), 20, false, &[]), None);
+                assert_eq!(
+                    certainty(kind, false, &rows, (0, 0), 20, false, false),
+                    None
+                );
             }
         }
     }
@@ -931,7 +969,7 @@ mod certainty_tests {
             (DaiSubjectKind::Ambiguous, false, None),
         ] {
             assert_eq!(
-                certainty(kind, device_subject, &rows, (0, 20), 20, false, &[]),
+                certainty(kind, device_subject, &rows, (0, 20), 20, false, false),
                 expected,
                 "{kind:?}, device_subject={device_subject}"
             );
@@ -955,7 +993,7 @@ mod certainty_tests {
                         (49, 49),
                         50,
                         false,
-                        &[]
+                        false
                     ),
                     Some(DaiCertainty::Low)
                 );
@@ -970,7 +1008,7 @@ mod certainty_tests {
                 (0, 0),
                 20,
                 false,
-                &[]
+                false
             ),
             Some(DaiCertainty::Low)
         );
@@ -982,7 +1020,7 @@ mod certainty_tests {
                 (0, 20),
                 20,
                 false,
-                &[]
+                false
             ),
             Some(DaiCertainty::Low)
         );
@@ -996,12 +1034,12 @@ mod certainty_tests {
                 (0, 20),
                 20,
                 false,
-                &[]
+                false
             ),
             Some(DaiCertainty::Low)
         );
         assert_eq!(
-            certainty(DaiSubjectKind::Device, true, &[], (0, 20), 20, false, &[]),
+            certainty(DaiSubjectKind::Device, true, &[], (0, 20), 20, false, false),
             Some(DaiCertainty::Low)
         );
     }

@@ -88,7 +88,7 @@ impl Env<'_> {
                 .is_some_and(|latest| pending.order < latest)
             {
                 if !existed {
-                    self.recompute(&mut address.bindings, site, *ip, *time, None)?;
+                    self.recompute_address(address, site, *ip, *time, None)?;
                 }
             } else {
                 self.bind_dhcpv6(&mut address.bindings, body, |_| None)?;

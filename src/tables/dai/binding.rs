@@ -16,14 +16,39 @@
 //! O1 (DHCP), O27 (RADIUS) and O31 (`DHCPv6`) bindings are *strong*, and an
 //! O20 (ARP) binding is weak, which strong evidence replaces rather than
 //! extends.
+//!
+//! A *self-report binding* is started by a report of an endpoint, the statement
+//! of the host that it has the address. It says nothing of the network the
+//! address is in, so all evidence of the sensors replaces it, that of the same
+//! device included, except that an O20 of another device has to switch it like
+//! an O20 binding. A report changes a binding of the sensors only to say that it
+//! still holds ([`Bindings::report`]).
 
 use std::{collections::BTreeMap, net::IpAddr};
 
 use review_protocol::types::DaiObservationKind;
 use uuid::Uuid;
 
+use super::cursor::DAY;
 use super::device::{BindingRow, Identifier};
+use super::host_evidence::{REPORTING_AGE, Reporting};
 use super::kind_number;
+
+/// How long after its last report a self-report binding ends: 60 minutes, as
+/// long as the endpoint counts as reporting the address.
+const REPORT_INACTIVITY: i64 = REPORTING_AGE;
+/// The age past which a self-report binding stays when another device reports
+/// the address confirmed too: 24 hours.
+const SETTLED_AGE: i64 = DAY;
+/// The kinds of the bindings of its own device a confirmed report extends.
+///
+/// An O27 binding is not among them: its session closes it 24 hours after its
+/// last record, and a Stop days later would leave those days empty.
+const REPORT_EXTENDED_KINDS: [DaiObservationKind; 3] = [
+    DaiObservationKind::DhcpLease,
+    DaiObservationKind::ArpPair,
+    DaiObservationKind::Dhcpv6Lease,
+];
 
 /// The binding open at the time of an O20, as the O20's device sees it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,7 +59,10 @@ pub(crate) enum ArpTarget {
     Own(i64),
     /// A strong binding is open; `same` tells whether it is the device's.
     Strong { same: bool },
-    /// Another device's O20 binding, starting at this time, is open.
+    /// The device's own self-report binding, starting at this time, is open.
+    OwnReport(i64),
+    /// Another device's O20 or self-report binding, starting at this time, is
+    /// open.
     Other(i64),
 }
 
@@ -163,14 +191,138 @@ impl Bindings {
             return ArpTarget::None;
         };
         let same = row.device == device;
-        match (
-            row.evidence_kind == kind_number(DaiObservationKind::ArpPair),
-            same,
-        ) {
-            (true, true) => ArpTarget::Own(start),
+        let arp = row.evidence_kind == kind_number(DaiObservationKind::ArpPair);
+        match (arp || is_self_report(row), same) {
+            (true, true) if arp => ArpTarget::Own(start),
+            (true, true) => ArpTarget::OwnReport(start),
             (true, false) => ArpTarget::Other(start),
             (false, _) => ArpTarget::Strong { same },
         }
+    }
+
+    /// Applies the report of `endpoint`, on `device`, at `time`, given whether
+    /// it is confirmed and the devices that report the address then, `device`
+    /// among them.
+    ///
+    /// - With nothing open it opens a self-report binding, if no other device
+    ///   reports the address or only this one does so confirmed.
+    /// - A self-report binding of the device is extended.
+    /// - One of another device is closed, and one opened by the rule above,
+    ///   unless that device still reports the address and is the only one of the
+    ///   two to do so confirmed, or both do and the binding is more than 24
+    ///   hours old. So while two devices report the address, and neither or both
+    ///   confirmed, it is no one's.
+    /// - An O1, O20 or O31 binding of the device is extended by a confirmed
+    ///   report, up to the end of its lease. Any other binding of a sensor stays
+    ///   as it is.
+    pub(crate) fn report(
+        &mut self,
+        time: i64,
+        (device, endpoint): (Uuid, Uuid),
+        confirmed: bool,
+        reporting: &Reporting,
+    ) {
+        if self.suppressed(time) {
+            return;
+        }
+        let is_confirmed = |device: &Uuid| reporting.get(device).copied().unwrap_or_default();
+        if let Some(start) = self.open_at(time) {
+            let Some(row) = self.0.get(&start) else {
+                return;
+            };
+            if row.device == device || !is_self_report(row) {
+                self.extend_by_report(time, device, confirmed);
+                return;
+            }
+            let settled = time.saturating_sub(start) > SETTLED_AGE;
+            if is_confirmed(&row.device) && (!is_confirmed(&device) || settled) {
+                return;
+            }
+            self.close(start, time);
+        }
+        let mut others = reporting.keys().filter(|other| **other != device);
+        let alone = others.clone().next().is_none();
+        if alone || is_confirmed(&device) && !others.any(is_confirmed) {
+            self.0.insert(
+                time,
+                BindingRow {
+                    end: None,
+                    device,
+                    evidence_kind: kind_number(DaiObservationKind::EndpointReport),
+                    evidence_identifier: Identifier::endpoint(endpoint),
+                    server_id: None,
+                    last_strong: time,
+                    inactivity: REPORT_INACTIVITY,
+                    end_estimated: false,
+                    exclusion_close: false,
+                    lease_end: None,
+                    dhcpv6_client: None,
+                },
+            );
+            self.enforce_shared();
+        }
+    }
+
+    /// Extends the binding of `device` open at `time` to its report then, if a
+    /// report extends it, opening and closing nothing.
+    ///
+    /// Bindings of an address never overlap: one extended ends at the latest
+    /// where the next one starts.
+    pub(crate) fn extend_by_report(&mut self, time: i64, device: Uuid, confirmed: bool) {
+        let Some(start) = self.open_at(time) else {
+            return;
+        };
+        let Some(row) = self.0.get(&start).filter(|row| row.device == device) else {
+            return;
+        };
+        let until = if is_self_report(row) {
+            time
+        } else if confirmed
+            && REPORT_EXTENDED_KINDS
+                .into_iter()
+                .any(|kind| row.evidence_kind == kind_number(kind))
+        {
+            row.lease_end.map_or(time, |end| end.min(time))
+        } else {
+            return;
+        };
+        if until > row.last_strong {
+            self.extend(start, until);
+        }
+        let next = self
+            .0
+            .range(start.saturating_add(1)..)
+            .next()
+            .map(|(next, _)| *next);
+        if let Some(next) = next
+            && self
+                .0
+                .get(&start)
+                .is_some_and(|row| next < row.effective_end())
+        {
+            self.close(start, next);
+        }
+    }
+
+    /// Closes the self-report binding of `device` open at `time`, when its
+    /// endpoint has the address at another site.
+    pub(crate) fn leave(&mut self, time: i64, device: Uuid) {
+        if let Some(start) = self.open_at(time)
+            && self
+                .0
+                .get(&start)
+                .is_some_and(|row| row.device == device && is_self_report(row))
+        {
+            self.close(start, time);
+        }
+    }
+
+    /// Returns whether a binding of a sensor for another device than `device` is
+    /// open at `time`, so that a report of `device` then is not used.
+    pub(crate) fn is_held_against(&self, device: Uuid, time: i64) -> bool {
+        self.open_at(time)
+            .and_then(|start| self.0.get(&start))
+            .is_some_and(|row| row.device != device && !is_self_report(row))
     }
 
     /// Starts an O20 binding of `device` by `mac` at `time`, last strong at
@@ -207,8 +359,9 @@ impl Bindings {
 
     /// Applies an ACK with a valid MAC at `time` that binds `new.device`:
     /// extends the device's open binding, or closes another device's open
-    /// binding or the device's own O20 or O27 binding and starts a new one, or
-    /// starts a new one. `inactivity` gives a new binding's inactivity time.
+    /// binding or the device's own O20, O27 or self-report binding and starts a
+    /// new one, or starts a new one. `inactivity` gives a new binding's
+    /// inactivity time.
     pub(crate) fn ack(
         &mut self,
         time: i64,
@@ -223,6 +376,7 @@ impl Bindings {
                 row.device == new.device
                     && row.evidence_kind != kind_number(DaiObservationKind::ArpPair)
                     && row.evidence_kind != kind_number(DaiObservationKind::RadiusSession)
+                    && !is_self_report(row)
             }) {
                 self.extend(start, time);
                 if let Some(row) = self.0.get_mut(&start) {
@@ -363,6 +517,11 @@ impl Bindings {
             .map(|(start, row)| ((start, row.device, row.evidence_kind), row.inactivity))
             .collect()
     }
+}
+
+/// Returns whether a report of an endpoint started `row`.
+fn is_self_report(row: &BindingRow) -> bool {
+    row.evidence_kind == kind_number(DaiObservationKind::EndpointReport)
 }
 
 #[cfg(test)]

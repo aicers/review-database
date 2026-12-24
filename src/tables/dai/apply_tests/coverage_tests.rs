@@ -335,6 +335,7 @@ fn every_active_ip_counts_in_the_first_group_that_applies() {
             shared: 2,
             account_only: 1,
             unresolved: 1,
+            endpoint_report: 0,
         }
     );
     assert_eq!((found.resolved(), found.base()), (6, 7));

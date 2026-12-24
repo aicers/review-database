@@ -11,7 +11,8 @@
 //! instead, each deletion with the computation that does without the row.
 //!
 //! A customer's deletion deletes its bindings with their reverse index
-//! rows, its evidence and its IP states address by address: each of its
+//! rows, its evidence, that of its endpoints included, and its IP states
+//! address by address: each of its
 //! transactions reads the address's IP state for update before it reads
 //! the address's bindings and evidence, and writes the IP state, deleting
 //! it in the transaction that leaves the address no row. The other device
@@ -38,6 +39,7 @@ use super::{
         decode_device_key, decode_evidence_key, decode_identifier_key, device_binding_key,
         resolver_point_key,
     },
+    host_evidence::decode_host_evidence_key,
     retention::HistoryStarts,
 };
 
@@ -97,11 +99,11 @@ pub(super) fn set_address_read_hook(hook: super::TestHook) {
 
 /// The IP state locks one retention transaction took, keyed by address.
 #[derive(Default)]
-struct Locks(HashMap<(u32, String, IpAddr), IpStateLock>);
+pub(super) struct Locks(HashMap<(u32, String, IpAddr), IpStateLock>);
 
 impl Locks {
     /// Reads the IP state of the address for update the first time.
-    fn lock(
+    pub(super) fn lock(
         &mut self,
         dai: &Dai<'_>,
         txn: &Txn<'_>,
@@ -116,7 +118,7 @@ impl Locks {
     }
 
     /// Writes back every IP state locked.
-    fn write(self, dai: &Dai<'_>, txn: &Txn<'_>) -> Result<()> {
+    pub(super) fn write(self, dai: &Dai<'_>, txn: &Txn<'_>) -> Result<()> {
         for lock in self.0.values() {
             dai.write_ip_state(txn, lock)?;
         }
@@ -138,6 +140,7 @@ impl Dai<'_> {
         self.apply_endpoint_retention(now)?;
         self.delete_ended_bindings(starts)?;
         self.delete_old_evidence(starts)?;
+        self.delete_old_host_evidence(starts)?;
         self.delete_expired(&self.aliases, starts, |value| {
             Ok(super::super::deserialize::<AliasRow>(value)?.time)
         })?;
@@ -239,13 +242,13 @@ impl Dai<'_> {
                     let address = (decoded.customer, decoded.site.clone(), decoded.ip);
                     locks.lock(self, txn, decoded.customer, &decoded.site, decoded.ip)?;
                     if !kept_from.contains_key(&address) {
-                        let long_ago = starts.of(decoded.customer);
-                        let live = self
-                            .bindings_in(txn, decoded.customer, &decoded.site, decoded.ip)?
-                            .into_iter()
-                            .filter(|(_, row)| row.end.is_none_or(|end| end >= long_ago))
-                            .map(|(start, _)| start)
-                            .min();
+                        let live = self.replayed_from(
+                            txn,
+                            decoded.customer,
+                            &decoded.site,
+                            decoded.ip,
+                            starts.of(decoded.customer),
+                        )?;
                         kept_from.insert(address.clone(), live);
                     }
                     let Some(row) = Self::get_row::<EvidenceRow>(txn, &self.evidence, key)? else {
@@ -262,6 +265,28 @@ impl Dai<'_> {
             })?;
         }
         Ok(())
+    }
+
+    /// Returns the start of the earliest binding of (`customer`, `site`, `ip`)
+    /// that has no end or ended at `long_ago`, the start of the customer's
+    /// history, or later: a recomputation may still replay the evidence of the
+    /// address from then on.
+    ///
+    /// The caller has read the address's IP state for update.
+    pub(super) fn replayed_from(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        site: &str,
+        ip: IpAddr,
+        long_ago: i64,
+    ) -> Result<Option<i64>> {
+        Ok(self
+            .bindings_in(txn, customer, site, ip)?
+            .into_iter()
+            .filter(|(_, row)| row.end.is_none_or(|end| end >= long_ago))
+            .map(|(start, _)| start)
+            .min())
     }
 
     /// Changes, in transactions of at most [`ROWS_PER_TRANSACTION`] rows,
@@ -580,9 +605,9 @@ impl Dai<'_> {
     }
 
     /// Deletes the customer's bindings with their reverse index rows, its
-    /// evidence and its IP states, one address at a time.
+    /// evidence, its host evidence and its IP states, one address at a time.
     ///
-    /// The addresses are those the keys of the four tables under the
+    /// The addresses are those the keys of the five tables under the
     /// customer hold, scanned outside any transaction, in key order. Each
     /// address's rows are deleted by
     /// [`delete_address_rows`](Self::delete_address_rows), in transactions
@@ -617,6 +642,10 @@ impl Dai<'_> {
             let decoded = decode_evidence_key(&key)?;
             add(&mut addresses, customer_id, decoded.site, decoded.ip);
         }
+        for key in self.scan_keys(&self.host_evidence, &prefix)? {
+            let (_, site, ip, _) = decode_host_evidence_key(&key)?;
+            add(&mut addresses, customer_id, site, ip);
+        }
         for key in self.scan_keys(&self.ip_state, &prefix)? {
             let (_, site, ip) = decode_address_key(&key)?;
             add(&mut addresses, customer_id, site, ip);
@@ -628,7 +657,7 @@ impl Dai<'_> {
     }
 
     /// Deletes the bindings of (`customer`, `site`, `ip`) with their reverse
-    /// index rows, its evidence, the reverse index rows of `reverse`, found
+    /// index rows, its evidence and host evidence, the reverse index rows of `reverse`, found
     /// under the address, that no binding backs, and its IP state.
     ///
     /// Each transaction reads the address's IP state for update before it
@@ -650,7 +679,11 @@ impl Dai<'_> {
             let (done, handled) = self.write(|txn| {
                 let mut lock = self.lock_ip_state(txn, customer, site, ip)?;
                 let stored = self.bindings_in(txn, customer, site, ip)?;
-                let evidence = Self::scan(&self.evidence, txn, &prefix)?;
+                let mut evidence = Vec::new();
+                for map in [&self.evidence, &self.host_evidence] {
+                    let rows = Self::scan(map, txn, &prefix)?;
+                    evidence.extend(rows.into_iter().map(|(key, _)| (map, key)));
+                }
                 #[cfg(test)]
                 if let Some(hook) = ADDRESS_READ.with(|cell| cell.borrow_mut().take()) {
                     hook(self.db);
@@ -664,8 +697,8 @@ impl Dai<'_> {
                 budget -= stored.len() - kept.len();
                 self.write_bindings(txn, customer, site, ip, &stored, &kept)?;
                 let mut evidence_left = evidence.len();
-                for (key, _) in evidence.iter().take(budget) {
-                    Self::delete_row(txn, &self.evidence, key)?;
+                for (map, key) in evidence.iter().take(budget) {
+                    Self::delete_row(txn, map, key)?;
                     evidence_left -= 1;
                     budget -= 1;
                 }

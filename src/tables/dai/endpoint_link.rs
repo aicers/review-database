@@ -2,13 +2,15 @@
 //! one, the MACs, the machine account, the host name and the classification,
 //! and which other devices are the same machine.
 //!
-//! [`Dai::follow_host_tables`] is the last step of the processing of endpoints
-//! (see `endpoint`) and part of its transaction. It goes by the interface, os
-//! and hardware tables as they are stored (see `host_state`), and only for an
-//! endpoint one of whose tables was stored or confirmed since it last did, that
-//! is on another device since, as after a detachment, whose wait for its first
-//! device is over, or that the record in memory does not know, as after a restart.
-//! Going by the same tables again changes nothing.
+//! [`Dai::follow_host_tables`] is a step of the processing of endpoints (see
+//! `endpoint`), followed only by those that end sessions (see `logon_session`)
+//! and bind addresses (see `endpoint_binding`), and part of its transaction. It
+//! goes by the interface, os and hardware tables as they are stored (see
+//! `host_state`), and only for an endpoint one of whose tables was stored or
+//! confirmed since it last did, that is on another device since, as after a
+//! detachment, whose wait for its first device is over, or that the record in
+//! memory does not know, as after a restart. Going by the same tables again
+//! changes nothing.
 //!
 //! For all endpoints one after the other, it
 //!

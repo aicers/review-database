@@ -28,8 +28,8 @@
 //!
 //! A report is processed once. [`EndpointRow::processed`] holds the time of the
 //! last one, which tells it from any other of its endpoint, and an endpoint
-//! whose stored report is that one is left alone, whatever happened since to
-//! other endpoints, devices and conflicts. Its time still goes to the report
+//! whose stored report is that one is left alone, but for its addresses, whatever
+//! happened since to other endpoints, devices and conflicts. Its time still goes to the report
 //! times in memory, which a restart empties. Only a changed VDI state of the
 //! endpoint itself has its report processed once more
 //! ([`Dai::set_endpoint_vdi`]).
@@ -46,6 +46,12 @@
 //! it is equal, or if at least one has none and their machine id hashes are
 //! equal. The identifier compared is the one they *share*
 //! ([`Hardware::shared_with`]).
+//!
+//! # Addresses
+//!
+//! The last step of the processing binds the addresses the endpoints reported;
+//! see `endpoint_binding`. It looks at all endpoints given, whether or not their
+//! report was processed before, since reports apply 15 minutes late.
 //!
 //! # Transactions
 //!
@@ -99,6 +105,7 @@ use super::{
         identifier_key,
     },
     device_retention::NOT_SEEN_AGE,
+    endpoint_binding::APPLY_DELAY,
     endpoint_link::TablesSeen,
     kind_number,
     logon_session::RebootSeen,
@@ -265,19 +272,22 @@ pub struct DaiDeviceEndpoint {
 /// keeps in memory between its calls: the times of the reports of the last 30
 /// minutes, by which it tells that two endpoints are alive at the same time, and
 /// the interface, os and hardware tables it last went by of each endpoint, with
-/// its device then and the last boot its sessions were ended by.
+/// its device then, the last boot its sessions were ended by, and up to when it
+/// bound the addresses of each.
 ///
 /// The caller starts with an empty one, keeps it, and passes the same one to
 /// every call, for all customers. It need not be stored. Losing it only delays
 /// what the report times show until the reports have come in that order again,
-/// and has the tables of every endpoint gone by once more, which changes
-/// nothing. Reports processed before are added to it without being processed
+/// and has the tables and the addresses of every endpoint gone by once more, which
+/// changes nothing. Reports processed before are added to it without being processed
 /// again.
 #[derive(Clone, Debug, Default)]
 pub struct DaiEndpointReportTimes {
     reports: HashMap<u32, HashMap<Uuid, BTreeSet<i64>>>,
     tables: HashMap<u32, HashMap<Uuid, TablesSeen>>,
     reboots: HashMap<u32, HashMap<Uuid, RebootSeen>>,
+    /// The time up to which the reports of each endpoint were applied.
+    bound: HashMap<u32, HashMap<Uuid, i64>>,
 }
 
 impl DaiEndpointReportTimes {
@@ -307,12 +317,18 @@ impl DaiEndpointReportTimes {
         self.reports.remove(&customer);
         self.tables.remove(&customer);
         self.reboots.remove(&customer);
+        self.bound.remove(&customer);
     }
 
     /// Returns the os table of `endpoint` of `customer` that its sessions last
     /// went by.
     pub(super) fn reboot_seen(&self, customer: u32, endpoint: Uuid) -> Option<&RebootSeen> {
         self.reboots.get(&customer)?.get(&endpoint)
+    }
+
+    /// Returns up to when the reports of `endpoint` of `customer` were applied.
+    pub(super) fn bound_until(&self, customer: u32, endpoint: Uuid) -> Option<i64> {
+        self.bound.get(&customer)?.get(&endpoint).copied()
     }
 
     /// Returns what the tables of `endpoint` of `customer` last gone by were, and
@@ -610,17 +626,26 @@ fn address_prefix(customer: u32, endpoint: Uuid, ip: IpAddr) -> KeyWriter {
 
 /// Decodes a `dai endpoint addresses` row.
 pub(super) fn decode_address(key: &[u8], value: &[u8]) -> Result<DaiEndpointAddress> {
+    Ok(decode_address_of(key, value)?.1)
+}
+
+/// Decodes a `dai endpoint addresses` row with its endpoint.
+pub(super) fn decode_address_of(key: &[u8], value: &[u8]) -> Result<(Uuid, DaiEndpointAddress)> {
     let mut reader = KeyReader::new(key);
     reader.u32()?;
-    reader.uuid()?;
+    let endpoint = reader.uuid()?;
     let ip = reader.ip()?;
     let first_seen = reader.i64()?;
     reader.finish()?;
-    Ok(DaiEndpointAddress {
-        ip,
-        first_seen,
-        last_seen: super::super::deserialize(value)?,
-    })
+    let last_seen = super::super::deserialize(value)?;
+    Ok((
+        endpoint,
+        DaiEndpointAddress {
+            ip,
+            first_seen,
+            last_seen,
+        },
+    ))
 }
 
 /// Returns the key of the `dai endpoint hardware` row of `endpoint` for `id`.
@@ -928,8 +953,9 @@ impl Dai<'_> {
     /// Only the reports not processed yet go through the steps, and only the
     /// endpoints whose tables or device changed through those of
     /// `endpoint_link`. The last boot of a new os table ends the sessions from
-    /// before it, also of an endpoint without a report. If nothing of this is to
-    /// do, nothing is committed. The steps run one after the other over all of
+    /// before it, also of an endpoint without a report. The addresses of all that
+    /// reported go through the step of `endpoint_binding`. Without anything to
+    /// write nothing is committed. The steps run one after the other over all of
     /// them, so that an endpoint is linked and separated by what the others report
     /// now, in whatever order they are given.
     pub(crate) fn process_endpoints(
@@ -945,13 +971,13 @@ impl Dai<'_> {
                 endpoints.len()
             );
         }
-        let (seen, reboots) = self.write_if(|txn| {
+        let (seen, reboots, bound) = self.write_if(|txn| {
             if !self
                 .host_settings(txn, customer)?
                 .device_account_identification
             {
                 times.forget_customer(customer);
-                return Ok(((Vec::new(), Vec::new()), false));
+                return Ok(((Vec::new(), Vec::new(), Vec::new()), false));
             }
             let mut reports = BTreeMap::new();
             let mut reported = BTreeMap::new();
@@ -983,10 +1009,13 @@ impl Dai<'_> {
             let seen = self.follow_host_tables(txn, customer, &reported, times, now)?;
             let (reboots, ended) =
                 self.end_sessions_by_reboot(txn, customer, endpoints, times, now)?;
+            let bound: Vec<Uuid> = reported.into_keys().collect();
+            let reporting = bound.iter().copied();
+            let wrote = self.bind_reported_addresses(txn, customer, reporting, times, now)?;
             #[cfg(test)]
             super::run_before_commit_hook(self.db);
-            let any = !reports.is_empty() || !seen.is_empty() || ended;
-            Ok(((seen, reboots), any))
+            let any = !reports.is_empty() || !seen.is_empty() || ended || wrote;
+            Ok(((seen, reboots, bound), any))
         })?;
         // Only what was committed counts as done.
         for (endpoint, tables) in seen {
@@ -1002,6 +1031,13 @@ impl Dai<'_> {
                 .entry(customer)
                 .or_default()
                 .insert(endpoint, reboot);
+        }
+        for endpoint in bound {
+            times
+                .bound
+                .entry(customer)
+                .or_default()
+                .insert(endpoint, now.saturating_sub(APPLY_DELAY));
         }
         Ok(())
     }
@@ -1397,7 +1433,7 @@ impl Dai<'_> {
     /// the open bindings [`end_bindings`](Self::end_bindings) ends stays with
     /// `original`, the endpoint's hardware identifiers included. Both devices
     /// get one change entry of kind split, naming the other.
-    fn detach_endpoint(
+    pub(super) fn detach_endpoint(
         &self,
         txn: &Txn<'_>,
         customer: u32,
@@ -1626,15 +1662,22 @@ impl Dai<'_> {
         customer: u32,
         endpoint: Uuid,
     ) -> Result<Vec<DaiEndpointAddress>> {
-        let snapshot = self.db.snapshot();
-        Self::scan(
-            &self.endpoint_addresses,
-            &snapshot,
-            &endpoint_key(customer, endpoint),
-        )?
-        .into_iter()
-        .map(|(key, value)| decode_address(&key, &value))
-        .collect()
+        self.address_periods_in(&self.db.snapshot(), customer, endpoint)
+    }
+
+    /// Returns the periods of the addresses `endpoint` reported as `reader` sees
+    /// them, by address and first time.
+    pub(super) fn address_periods_in(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        customer: u32,
+        endpoint: Uuid,
+    ) -> Result<Vec<DaiEndpointAddress>> {
+        let prefix = endpoint_key(customer, endpoint);
+        Self::scan(&self.endpoint_addresses, reader, &prefix)?
+            .into_iter()
+            .map(|(key, value)| decode_address(&key, &value))
+            .collect()
     }
 
     /// Returns the endpoints of the device `device` names, as

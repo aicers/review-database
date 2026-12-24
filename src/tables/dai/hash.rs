@@ -10,6 +10,7 @@ use review_protocol::types::{
     DaiHostObservationBody, DaiHostSession, DaiObservationBody, HostNetworkGroup as ProtocolGroup,
 };
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::{HostNetworkGroup, OwnedNetworkSet};
 
@@ -86,6 +87,17 @@ fn protocol_group(group: &HostNetworkGroup) -> ProtocolGroup {
         networks: group.networks().to_vec(),
         ip_ranges: group.ip_ranges().to_vec(),
     }
+}
+
+/// Returns the identifier hash of the reports of `endpoint`: the first 16 bytes
+/// of SHA-256 over the encoding of its id.
+pub(super) fn endpoint_hash(endpoint: Uuid) -> Result<[u8; IDENTIFIER_HASH_LEN]> {
+    let encoded = encode(endpoint.as_bytes()).context("cannot encode an endpoint id")?;
+    digest::digest(&digest::SHA256, &encoded)
+        .as_ref()
+        .first_chunk::<IDENTIFIER_HASH_LEN>()
+        .copied()
+        .context("a SHA-256 digest is shorter than an identifier hash")
 }
 
 /// Returns the identifier hash of an observation body: the first 16 bytes of

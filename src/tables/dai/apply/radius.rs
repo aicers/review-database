@@ -360,6 +360,7 @@ impl Env<'_> {
                         &record.hash,
                     );
                     Dai::put_row(self.txn, &self.dai.evidence, &key, &record.evidence)?;
+                    self.confirm_reports(address, site, *ip, &record.evidence, record.last_seen)?;
                     address.lock.raise(order(record));
                     address.written = true;
                 }
@@ -367,7 +368,7 @@ impl Env<'_> {
         }
         for ip in ips {
             let address = self.address(addresses, site, ip)?;
-            self.recompute(&mut address.bindings, site, ip, i64::MIN, None)?;
+            self.recompute_address(address, site, ip, i64::MIN, None)?;
         }
         sessions.extend(peers);
         self.derive_radius_devices(edits, &sessions)?;

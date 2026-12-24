@@ -9,6 +9,12 @@
 //! later application of the same row and every replay acts by that record
 //! and reads none of the state below again.
 //!
+//! Where endpoints report the address, whether an O20 switches another device's
+//! binding is not left to the order of arrival. If a report starts at or before
+//! its time, the stored O20 rows decide it, at its first application and in every
+//! replay ([`seen_twice`]), and the record follows. It counts again once
+//! retention has deleted the reports.
+//!
 //! The state is three column families, every key starting with the
 //! customer id:
 //!
@@ -24,21 +30,24 @@ use std::{
     net::IpAddr,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use review_protocol::types::{DaiObservationBody, DaiObservationKind};
+use rocksdb::{Direction, IteratorMode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Addresses, Env, Indexed, Pending};
+use super::{Addresses, Env, Indexed, Pending, StoredEvidence};
 use crate::tables::dai::{
-    Dai, KeyReader, KeyWriter, ROWS_PER_TRANSACTION,
+    Dai, DaiRead, KeyReader, KeyWriter, ROWS_PER_TRANSACTION,
     binding::{ArpTarget, Bindings},
     cursor::DAY,
     device::{
         ArpDecision, ArpExclusionEnd, DeviceEdits, EvidenceRow, Identifier, IdentifierRow,
-        OrderKey, address_key, decode_device_binding_key, device_prefix, evidence_key, valid_mac,
+        OrderKey, address_key, decode_device_binding_key, decode_evidence_key, device_prefix,
+        evidence_key, evidence_key_prefix, valid_mac,
     },
     hash::exclusion_end_hash,
+    host::within,
     kind_number,
     observation::DaiCounterKind,
     observed::mac_text,
@@ -60,8 +69,50 @@ const HOUR: i64 = DAY / 24;
 pub(in crate::tables::dai) const ARP_CANDIDATE_AGE: i64 = HOUR;
 
 /// The step a recomputation runs in place of the replay of a late
-/// observation: its order key and what applies it to the bindings.
-pub(super) type LiveStep<'s> = (OrderKey, &'s mut dyn FnMut(&mut Bindings) -> Result<()>);
+/// observation: its order key and what applies it to the bindings, given how to
+/// decide a switch if the evidence at the address decides it.
+pub(super) type LiveStep<'s> = (
+    OrderKey,
+    &'s mut dyn FnMut(&mut Bindings, Option<ArpSwitch<'_>>) -> Result<()>,
+);
+
+/// An O20 decided as evidence, as it counts for whether another one switches a
+/// binding.
+pub(super) struct ArpSighting {
+    order: OrderKey,
+    slot: i64,
+    mac: String,
+    /// The device that held the MAC then.
+    device: Option<Uuid>,
+}
+
+/// Returns whether an O20 of `mac` with the order key `order`, from the slot
+/// starting at `slot`, switches a binding of the device `bound`, given
+/// `sightings`, the O20 rows of the address in order: whether another one of the
+/// MAC, from a different slot, was first seen within the hour before it, and none
+/// of `bound` between the two.
+fn seen_twice(
+    sightings: &[ArpSighting],
+    (order, slot): (OrderKey, i64),
+    mac: &str,
+    bound: Option<Uuid>,
+) -> bool {
+    let since = order.time.saturating_sub(ARP_CANDIDATE_AGE);
+    let before = sightings.partition_point(|seen| seen.order < order);
+    sightings
+        .iter()
+        .take(before)
+        .rev()
+        .take_while(|seen| seen.order.time >= since)
+        .find_map(|seen| {
+            if seen.device == bound {
+                Some(false)
+            } else {
+                (seen.mac == mac && seen.slot != slot).then_some(true)
+            }
+        })
+        .unwrap_or_default()
+}
 
 /// The stored value of a `dai arp macs` row: each IP address with the
 /// latest last seen time an O20 gave it.
@@ -80,8 +131,8 @@ pub(in crate::tables::dai) struct ArpCandidate {
     pub(in crate::tables::dai) written: i64,
 }
 
-/// How an O20 meeting another device's open O20 binding decides whether
-/// it switches it.
+/// How an O20 meeting another device's open O20 or self-report binding decides
+/// whether it switches it.
 #[derive(Clone, Copy)]
 pub(super) enum ArpSwitch<'s> {
     /// Applied for the first time, from the slot starting at `slot`: by the
@@ -93,6 +144,13 @@ pub(super) enum ArpSwitch<'s> {
     },
     /// Applied again or replayed: as its first application recorded.
     Recorded(bool),
+    /// Applied or replayed where a report starts at or before it: by the O20
+    /// rows of the address, given its order key and slot.
+    Sighted {
+        sightings: &'s [ArpSighting],
+        order: OrderKey,
+        slot: i64,
+    },
 }
 
 /// What an O20 did to the binding open at its time.
@@ -101,8 +159,8 @@ pub(super) struct ArpBound {
     /// Whether it bound the device or extended its binding, or met the
     /// device's own strong binding: the device is touched.
     touch: bool,
-    /// Whether it switched another device's O20 binding.
-    switched: bool,
+    /// Whether it switched another device's O20 or self-report binding.
+    pub(super) switched: bool,
 }
 
 /// Returns whether `mac` is a virtual router MAC: VRRP
@@ -225,11 +283,19 @@ impl Env<'_> {
             return self.record_arp(&indexed, ArpDecision::Capped);
         };
 
-        // The binding.
-        let switch = ArpSwitch::Decide {
-            site,
-            ip,
-            slot: pending.slot_start,
+        // The binding. Where a report starts at or before it, the rows decide.
+        let sightings = self.sightings_after_reports(site, ip, first)?;
+        let switch = match &sightings {
+            Some(sightings) => ArpSwitch::Sighted {
+                sightings,
+                order: pending.order,
+                slot: pending.slot_start,
+            },
+            None => ArpSwitch::Decide {
+                site,
+                ip,
+                slot: pending.slot_start,
+            },
         };
         let address = self.address(addresses, site, ip)?;
         let late = address
@@ -238,19 +304,15 @@ impl Env<'_> {
             .is_some_and(|latest| pending.order < latest);
         let bound = if late {
             let mut bound = ArpBound::default();
-            let mut step = |bindings: &mut Bindings| -> Result<()> {
-                bound = self.bind_arp(bindings, device, &mac, (first, last), switch, || {
-                    self.inactivity(None)
-                })?;
-                Ok(())
-            };
-            self.recompute(
-                &mut address.bindings,
-                site,
-                ip,
-                first,
-                Some((pending.order, &mut step)),
-            )?;
+            let mut step =
+                |bindings: &mut Bindings, sighted: Option<ArpSwitch<'_>>| -> Result<()> {
+                    let switch = sighted.unwrap_or(switch);
+                    bound = self.bind_arp(bindings, device, &mac, (first, last), switch, || {
+                        self.inactivity(None)
+                    })?;
+                    Ok(())
+                };
+            self.recompute_address(address, site, ip, first, Some((pending.order, &mut step)))?;
             bound
         } else {
             let bound = self.bind_arp(
@@ -297,7 +359,9 @@ impl Env<'_> {
     /// this sighting was last seen at or after the candidate was written,
     /// as any sighting of the bound MAC between two sightings of the
     /// candidate's MAC clears it. A sighting the candidate is newer than,
-    /// such as an unchanged re-send of an earlier row, leaves it.
+    /// such as an unchanged re-send of an earlier row, leaves it, and so does
+    /// one no earlier than a report of the address, for which there is no
+    /// candidate.
     fn reapply_arp(
         &self,
         addresses: &mut Addresses,
@@ -338,11 +402,17 @@ impl Env<'_> {
                 )?;
             }
         } else if earlier || later {
-            self.recompute(&mut address.bindings, site, ip, merged_first, None)?;
+            self.recompute_address(address, site, ip, merged_first, None)?;
         }
         if let Some(device) = self.mac_owner(&mac, first)? {
             let target = address.bindings.arp_target(first, device);
-            if let ArpTarget::Own(_) = target {
+            let reported = self
+                .dai
+                .first_report(self.txn, (self.customer, site, ip))?
+                .is_some_and(|report| report <= merged_first);
+            if let ArpTarget::Own(_) = target
+                && !reported
+            {
                 // A sighting of the bound MAC clears the switch candidate,
                 // whether or not it merged into an earlier row: the
                 // candidate is state for later decisions, not one of this
@@ -491,7 +561,7 @@ impl Env<'_> {
             )?;
             address.written = true;
             if address.lock.current.is_some_and(|latest| order < latest) {
-                self.recompute(&mut address.bindings, site, ip, time, None)?;
+                self.recompute_address(address, site, ip, time, None)?;
             } else {
                 address.bindings.close_estimated(start, time);
                 address.lock.raise(order);
@@ -588,9 +658,10 @@ impl Env<'_> {
     /// as `switch` says; `inactivity` gives a new binding's inactivity time.
     ///
     /// With no binding open at its time it opens an O20 binding; it extends
-    /// the device's own open O20 binding to its last seen time; it leaves an
-    /// open strong binding as it is; and it switches another device's open
-    /// O20 binding only as `switch` decides.
+    /// the device's own open O20 binding to its last seen time, and replaces its
+    /// open self-report binding; it leaves an open strong binding as it is; and
+    /// it switches another device's open O20 or self-report binding only as
+    /// `switch` decides.
     pub(super) fn bind_arp(
         &self,
         bindings: &mut Bindings,
@@ -618,6 +689,14 @@ impl Env<'_> {
                     switched: false,
                 }
             }
+            ArpTarget::OwnReport(start) => {
+                bindings.close(start, first);
+                bindings.open_arp(first, last, device, mac, inactivity());
+                ArpBound {
+                    touch: true,
+                    switched: false,
+                }
+            }
             ArpTarget::Strong { same } => ArpBound {
                 touch: same,
                 switched: false,
@@ -627,6 +706,14 @@ impl Env<'_> {
                     ArpSwitch::Recorded(switched) => switched,
                     ArpSwitch::Decide { site, ip, slot } => {
                         self.switch_candidate(site, ip, mac, slot, first)?
+                    }
+                    ArpSwitch::Sighted {
+                        sightings,
+                        order,
+                        slot,
+                    } => {
+                        let bound = bindings.get(start).map(|row| row.device);
+                        seen_twice(sightings, (order, slot), mac, bound)
                     }
                 };
                 if switched {
@@ -639,6 +726,73 @@ impl Env<'_> {
                 }
             }
         })
+    }
+
+    /// Returns those of `events`, evidence rows of one address, that are O20s
+    /// decided as evidence and first seen at `since` or later, in order. The one
+    /// with the order key `live`, which is being applied, counts among them.
+    pub(super) fn arp_sightings(
+        &self,
+        events: &[StoredEvidence],
+        since: i64,
+        live: Option<OrderKey>,
+    ) -> Result<Vec<ArpSighting>> {
+        let mut sightings = Vec::new();
+        for (order, _, row) in events {
+            let DaiObservationBody::ArpPair { mac, .. } = &row.body else {
+                continue;
+            };
+            let decided = matches!(row.arp, Some(ArpDecision::Evidence { .. }));
+            if order.time < since
+                || row.exclusion_end.is_some()
+                || !(decided || live == Some(*order))
+            {
+                continue;
+            }
+            let mac = mac_text(*mac);
+            sightings.push(ArpSighting {
+                order: *order,
+                slot: row.slot_start,
+                device: self.mac_owner(&mac, order.time)?,
+                mac,
+            });
+        }
+        sightings.sort_unstable_by_key(|seen| seen.order);
+        Ok(sightings)
+    }
+
+    /// Returns the O20 rows of (`site`, `ip`) that count for whether one first
+    /// seen at `time` switches a binding, or `None` if no report of the address
+    /// starts at or before `time`.
+    fn sightings_after_reports(
+        &self,
+        site: &str,
+        ip: IpAddr,
+        time: i64,
+    ) -> Result<Option<Vec<ArpSighting>>> {
+        if self
+            .dai
+            .first_report(self.txn, (self.customer, site, ip))?
+            .is_none_or(|report| time < report)
+        {
+            return Ok(None);
+        }
+        let since = time.saturating_sub(ARP_CANDIDATE_AGE);
+        let mut events = Vec::new();
+        for entry in self.txn.iter_rows(
+            &self.dai.evidence,
+            within(&address_key(self.customer, site, ip)),
+            IteratorMode::From(
+                &evidence_key_prefix(self.customer, site, ip, since),
+                Direction::Forward,
+            ),
+        ) {
+            let (key, value) = entry.context("cannot read DAI evidence")?;
+            let decoded = decode_evidence_key(&key)?;
+            let row: EvidenceRow = crate::tables::deserialize(&value)?;
+            events.push((row.order(&decoded.hash), decoded.last_seen, row));
+        }
+        self.arp_sightings(&events, since, None).map(Some)
     }
 
     /// Decides, by the switch candidate of (`site`, `ip`), whether an O20 of

@@ -79,8 +79,8 @@ const V6_SUBNET_LEN: u8 = 64;
 
 /// The number of active IPs in each group; every active IP is in one.
 ///
-/// It is stored by position: adding, removing or reordering a field makes
-/// stored rows unreadable.
+/// It is stored by position: a field is added at the end only, and read by
+/// `decode` as 0 from a row stored before.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaiCoverageCounts {
     /// Resolved by a device binding DHCP opened.
@@ -100,14 +100,27 @@ pub struct DaiCoverageCounts {
     pub account_only: u64,
     /// Resolved to neither a device nor an account.
     pub unresolved: u64,
+    /// Resolved by a device binding a report of an endpoint opened.
+    // Added after release 0.99.1.
+    pub endpoint_report: u64,
 }
 
 impl DaiCoverageCounts {
+    /// Decodes a stored value, also one of release 0.99.1 or earlier, which has
+    /// no count of the IPs resolved by reports: there were none.
+    ///
+    /// The older form ends where the newer one has its last field, and a count
+    /// of 0 is one zero byte.
+    fn decode(value: &[u8]) -> Result<Self> {
+        super::super::deserialize(value)
+            .or_else(|error| super::super::deserialize(&[value, &[0]].concat()).map_err(|_| error))
+    }
+
     /// Returns the number of IPs that resolve to a device: the sum of
-    /// `dhcp`, `dhcpv6`, `arp`, `radius` and `fixed`.
+    /// `dhcp`, `dhcpv6`, `arp`, `radius`, `endpoint_report` and `fixed`.
     #[must_use]
     pub fn resolved(&self) -> u64 {
-        self.dhcp + self.dhcpv6 + self.arp + self.radius + self.fixed
+        self.dhcp + self.dhcpv6 + self.arp + self.radius + self.endpoint_report + self.fixed
     }
 
     /// Returns the number of IPs the coverage is a share of: the resolved
@@ -133,6 +146,7 @@ impl DaiCoverageCounts {
             Group::Dhcpv6 => &mut self.dhcpv6,
             Group::Arp => &mut self.arp,
             Group::Radius => &mut self.radius,
+            Group::EndpointReport => &mut self.endpoint_report,
             Group::Fixed => &mut self.fixed,
             Group::Shared => &mut self.shared,
             Group::AccountOnly => &mut self.account_only,
@@ -194,6 +208,7 @@ enum Group {
     Dhcpv6,
     Arp,
     Radius,
+    EndpointReport,
     Fixed,
     Shared,
     AccountOnly,
@@ -283,6 +298,7 @@ fn binding_group(binding: &BindingRow) -> Result<Group> {
         Some(DaiObservationKind::Dhcpv6Lease) => Group::Dhcpv6,
         Some(DaiObservationKind::ArpPair) => Group::Arp,
         Some(DaiObservationKind::RadiusSession) => Group::Radius,
+        Some(DaiObservationKind::EndpointReport) => Group::EndpointReport,
         _ => bail!(
             "observation kind {} opens no DAI binding",
             binding.evidence_kind
@@ -502,7 +518,7 @@ impl Dai<'_> {
             let (date, site) = decode_daily_key(&key)?;
             days.entry(site).or_default().push(DaiCoverageDay {
                 date,
-                counts: super::super::deserialize(&value)?,
+                counts: DaiCoverageCounts::decode(&value)?,
             });
         }
         let sites = self

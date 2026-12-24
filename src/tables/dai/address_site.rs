@@ -36,6 +36,7 @@ use super::{
         valid_mac,
     },
     host::within,
+    host_evidence::REPORT_STEP,
     kind_from_number,
     observed::mac_text,
     view::{in_effect_at, sites_in_use},
@@ -120,7 +121,12 @@ impl SiteRules {
         self.multi_site
     }
 
-    fn is_internal(&self, ip: IpAddr) -> bool {
+    /// Returns the tokens of the stored sites.
+    pub(super) fn sites(&self) -> &[String] {
+        &self.sites
+    }
+
+    pub(super) fn is_internal(&self, ip: IpAddr) -> bool {
         self.internal.iter().any(|group| group.contains(ip))
     }
 
@@ -144,8 +150,6 @@ impl SiteRules {
 
     /// Returns the one stored site `selected` selects, or `None` if it selects
     /// none or more than one.
-    // Only `own_address_site` uses it.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn only_site(&self, mut selected: impl FnMut(&str) -> Result<bool>) -> Result<Option<&str>> {
         let mut only = None;
         for site in &self.sites {
@@ -257,22 +261,18 @@ impl Dai<'_> {
     ///    bindings up to their lease end and O27 bindings count;
     /// 4. the site the network-to-site table gives for `endpoint`.
     ///
-    /// Evidence and bindings count at the customer's stored sites only. One of
-    /// `macs` that identifies no host, such as `00:00:00:00:00:00`, is
-    /// ignored.
+    /// Evidence and bindings count at the customer's stored sites only. `macs`
+    /// are in the form of the identifiers, and all identify a host.
     ///
     /// It reads the IP state of `ip` at each site for update, so `txn`
     /// conflicts with a change of the evidence or the bindings it decides
     /// from.
-    // Only the bindings of endpoints, which later changes add, need the site of an
-    // endpoint's own address.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn own_address_site(
         &self,
         txn: &Txn<'_>,
         rules: &SiteRules,
         endpoint: Uuid,
-        macs: &[[u8; 6]],
+        macs: &BTreeSet<String>,
         ip: IpAddr,
         time: i64,
     ) -> Result<AddressSite> {
@@ -280,13 +280,12 @@ impl Dai<'_> {
             return Ok(AddressSite::NotInternal);
         }
         let customer = rules.customer;
-        let macs: BTreeSet<String> = macs.iter().filter_map(|mac| valid_mac(mac)).collect();
         if !macs.is_empty() {
             for site in &rules.sites {
                 self.lock_ip_state(txn, customer, site, ip)?;
             }
             let just_seen = rules
-                .only_site(|site| self.has_just_seen(txn, &macs, (customer, site, ip), time))?;
+                .only_site(|site| self.has_just_seen(txn, macs, (customer, site, ip), time))?;
             if just_seen.is_some() {
                 return Ok(just_seen.into());
             }
@@ -299,7 +298,7 @@ impl Dai<'_> {
                 Ok(self
                     .bindings_in(txn, customer, site, ip)?
                     .iter()
-                    .any(|(start, binding)| tells_site(*start, binding, &macs, time)))
+                    .any(|(start, binding)| tells_site(*start, binding, macs, time)))
             })?;
             if bound.is_some() {
                 return Ok(bound.into());
@@ -362,6 +361,28 @@ impl Dai<'_> {
             Self::put_row(txn, &self.unknown_site_addresses, &key, &now)?;
         }
         Ok(())
+    }
+
+    /// Records, within `txn`, that the site of `ip`, an endpoint's own address,
+    /// was unknown by `rules` at `now`, as
+    /// [`record_unknown_site`](Self::record_unknown_site) does, unless that was
+    /// recorded in the 15 minutes before: an endpoint reports its addresses
+    /// every five. Returns whether it did.
+    pub(super) fn record_unknown_own_address(
+        &self,
+        txn: &Txn<'_>,
+        rules: &SiteRules,
+        ip: IpAddr,
+        now: i64,
+    ) -> Result<bool> {
+        let source = AddressSource::Endpoint;
+        let key = unknown_site_prefix(rules.customer, source).ip(ip).finish();
+        let stored: Option<i64> = Self::get_row(txn, &self.unknown_site_addresses, &key)?;
+        if stored.is_some_and(|time| now.saturating_sub(time) <= REPORT_STEP) {
+            return Ok(false);
+        }
+        self.record_unknown_site(txn, rules, source, ip, now)?;
+        Ok(true)
     }
 
     /// Returns the networks of the customer's addresses from `source` recorded
