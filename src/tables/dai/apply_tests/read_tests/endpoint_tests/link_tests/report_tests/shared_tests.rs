@@ -992,6 +992,32 @@ fn late_evidence_that_binds_nothing_has_the_rows_decide_at_once() {
 }
 
 #[test]
+fn an_excluded_arp_seen_earlier_than_known_has_the_rows_decide_from_then_on() {
+    let (mut w, _) = dock();
+    let [c, d] = [3, 4].map(|n| {
+        w.arp(n, Y, -30);
+        w.owner(n)
+    });
+    w.told(2, X, -20, 20);
+    for (n, time) in [(3, 0), (4, 6), (4, 12), (3, 9)] {
+        w.arp(n, X, time);
+    }
+    for nth in 1..ARP_EXCLUSION_IPS {
+        w.arp(DOCK, &format!("10.0.3.{nth}"), -10);
+    }
+    // It is after the switch at 12, which the candidate had decided.
+    w.arp(DOCK, X, 14);
+    assert_eq!(w.device_at(X, 13), Some(d));
+    // Another sensor saw it before that switch.
+    w.observed(B, &arp(DOCK, X), m(11), m(11));
+    assert_eq!(w.results(X).len(), 5);
+    assert_eq!(w.result_at(11), chosen(2));
+    assert_eq!(w.device_at(X, 13), Some(c));
+    assert_eq!(w.switched(4, X), [(6, false), (12, false)]);
+    w.assert_keeps(X);
+}
+
+#[test]
 fn a_recorded_switch_counts_once_its_evidence_is_gone() {
     let (w, [a, b]) = dock();
     w.told(1, X, -60, -2);
@@ -1356,12 +1382,13 @@ fn a_merge_joins_the_bindings_of_both_pcs() {
     merge_in(&w.dai(), b, &[a]).unwrap();
     let held = w.held(X);
     assert_eq!((held.len(), held[0].0, held[0].3), (1, -60, b), "{held:?}");
-    w.assert_keeps(X);
     // The results stay, and new evidence is not shared any more.
     assert_eq!(w.result_at(-60), chosen(1));
-    let (from, to) = (-60, 5);
-    assert_eq!((w.result_at(1), w.result_at(to)), (chosen(2), chosen(2)));
-    assert!(from < to);
+    assert_eq!((w.result_at(1), w.result_at(5)), (chosen(2), chosen(2)));
+    w.applied(A, &lease(DOCK, X, 9, 86_400));
+    assert_eq!(w.result_at(9), NotShared);
+    assert_eq!(w.held(X).len(), 1);
+    w.assert_keeps(X);
 }
 
 #[test]

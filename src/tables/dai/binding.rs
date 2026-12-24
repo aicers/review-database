@@ -435,7 +435,8 @@ impl Bindings {
     }
 
     /// Applies a positive O31 Reply, replacing any binding except the
-    /// same device's O31 binding, unless one of the two is marked. The latest Reply supplies the close key.
+    /// same device's O31 binding, and that too if it is marked where the Reply is
+    /// not or the reverse. The latest Reply supplies the close key.
     pub(crate) fn reply_v6(
         &mut self,
         time: i64,

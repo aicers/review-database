@@ -373,8 +373,8 @@ impl Env<'_> {
     }
 
     /// Records that `account` used the device of the O27 `body`, which goes by
-    /// `choice`, at its time `time`, if one of the account's sessions on the device, as derived by
-    /// now, starts at, continues through or ends at it.
+    /// `choice`, at its time `time`, if one of the account's sessions on the
+    /// device, as derived by now, starts at, continues through or ends at it.
     ///
     /// The application of the record calls this once, after everything it
     /// derives again: a replay, which may give this and other records a

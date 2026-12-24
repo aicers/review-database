@@ -361,8 +361,10 @@ impl Env<'_> {
     /// keeps the later of it and the time stored there for the IP address.
     /// The count this gives decides nothing again.
     ///
-    /// Beyond that, an excluded or capped one does nothing. For one that is
-    /// evidence, the bindings become those of replaying the merged row by its record:
+    /// Beyond that, an excluded or capped one does nothing, except that the
+    /// switches after it are decided by the rows if it carries a shared MAC and the
+    /// merge made its first seen time earlier. For one that is evidence, the
+    /// bindings become those of replaying the merged row by its record:
     /// unchanged unless the merge widened the row's times; applied at once
     /// if only its last seen time widened and the row is still the latest
     /// binding evidence of the address; recomputed from the row's time
@@ -400,6 +402,11 @@ impl Env<'_> {
             self.count_arp(site, &mac, *vlan, ip, merged_last)?;
         }
         let ArpDecision::Evidence { switched } = decision else {
+            if earlier {
+                let address = self.address(addresses, site, ip)?;
+                let order = OrderKey::of(&indexed.row.body, merged_first, pending.hash);
+                self.decide_switches_after(address, site, ip, &indexed.row, order)?;
+            }
             return Ok(());
         };
         let choice = indexed.row.choice;

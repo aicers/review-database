@@ -285,9 +285,9 @@ pub struct DaiDeviceEndpoint {
 /// every call, for all customers. It need not be stored. Losing it only delays
 /// what the report times show until the reports have come in that order again,
 /// and has the tables and the addresses of every endpoint gone by once more, which
-/// changes nothing. Only evidence that a MAC or a period first seen more than an hour
-/// before could decide otherwise is not looked at again then. Reports processed before are added to it without being processed
-/// again.
+/// changes nothing. Only evidence that a MAC or a period first seen more than an
+/// hour before could decide otherwise is not looked at again then. Reports processed
+/// before are added to it without being processed again.
 #[derive(Clone, Debug, Default)]
 pub struct DaiEndpointReportTimes {
     reports: HashMap<u32, HashMap<Uuid, BTreeSet<i64>>>,
@@ -947,10 +947,10 @@ impl Dai<'_> {
     /// `endpoint_link`. The last boot of a new os table ends the sessions from
     /// before it, also of an endpoint without a report. Then the endpoints using
     /// shared MACs are chosen again where something new of those that reported can
-    /// change it, and their addresses go through the step of `endpoint_binding`. Without anything to
-    /// write nothing is committed. The steps run one after the other over all of
-    /// them, so that an endpoint is linked and separated by what the others report
-    /// now, in whatever order they are given.
+    /// change it, and their addresses go through the step of `endpoint_binding`.
+    /// Without anything to write nothing is committed. The steps run one after the
+    /// other over all of them, so that an endpoint is linked and separated by what
+    /// the others report now, in whatever order they are given.
     pub(crate) fn process_endpoints(
         &self,
         customer: u32,

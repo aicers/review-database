@@ -197,7 +197,8 @@ impl Env<'_> {
         for entry in self.txn.iter_rows(
             &self.dai.evidence,
             within(&address_key(self.customer, site, ip)),
-            // Evidence is last seen at its time or later.
+            // Evidence is last seen at its time or later, but for a record whose
+            // sensor saw it before its own time, within one slot.
             IteratorMode::From(
                 &evidence_key_prefix(self.customer, site, ip, since),
                 Direction::Forward,

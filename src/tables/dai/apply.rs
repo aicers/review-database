@@ -1081,10 +1081,11 @@ impl<'e> Env<'e> {
         Ok(())
     }
 
-    /// Recomputes the bindings of `address`, that of (`site`, `ip`), for `row`, new
-    /// evidence with the order key `order` that binds nothing, if it carries a shared
-    /// MAC and is late: from it on the stored rows decide whether an O20 switches a
-    /// binding, those applied before it included, as in every later recomputation.
+    /// Recomputes the bindings of `address`, that of (`site`, `ip`), for `row`,
+    /// evidence with the order key `order` that binds nothing and is new or was new
+    /// at a later time, if it carries a shared MAC and is late: from it on the stored
+    /// rows decide whether an O20 switches a binding, those applied before it
+    /// included, as in every later recomputation.
     fn decide_switches_after(
         &self,
         address: &mut Address,
