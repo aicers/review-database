@@ -903,6 +903,9 @@ impl Dai<'_> {
                     Some(head) if digest.taken_at < head.taken_at => {}
                     Some(mut head) if digest.content_hash == head.content_hash => {
                         if digest.taken_at.saturating_sub(head.confirmed_at) > CONFIRMATION_STEP {
+                            // Not read for update: a key found duplicated
+                            // meanwhile counts as such until after `now`, so
+                            // the next confirmation finds the gap.
                             let endpoint = self
                                 .endpoint_seen_by(txn, customer, id.endpoint)?
                                 .unwrap_or_default();

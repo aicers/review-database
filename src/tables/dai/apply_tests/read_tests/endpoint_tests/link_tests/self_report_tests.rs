@@ -831,6 +831,31 @@ fn a_stored_table_computes_the_device_once() {
 }
 
 #[test]
+fn an_endpoint_without_a_table_computes_the_device_only_when_it_leaves() {
+    let mut w = ruled();
+    let device = w.with_endpoint();
+    w.store_rows(1, windows_10("server"), m(2));
+    w.process(&[1], m(3));
+    let before = w.row_of(device);
+    for n in [2, 3] {
+        w.reported(n, own_hw(n), m(4));
+    }
+    w.store_rows(3, made_by("GLOBEX CORP"), m(4));
+
+    w.put_on(2, device, m(5));
+    w.process(&[1, 2], m(5));
+    assert_eq!(w.row_of(device), before);
+    // One with a table is a reason, also if its table is not used.
+    w.put_on(3, device, m(6));
+    w.process(&[1, 2, 3], m(6));
+    assert_eq!(w.classified(device).computed_at, Some(m(6)));
+    assert_eq!(w.classified(device).self_report, Some(id(1)));
+
+    split_in(&w.dai(), device, &[endpoint_id(2)]).unwrap();
+    assert_eq!(w.classified(device).computed_at, Some(NOW));
+}
+
+#[test]
 fn a_confirmation_that_makes_a_table_usable_computes_the_device() {
     let mut w = ruled();
     let device = w.with_endpoint();

@@ -5328,8 +5328,9 @@ impl Store {
     /// 5. puts an endpoint without a device on its first one, an existing or a new
     ///    one, or has it wait for up to 24 hours, and computes the classification
     ///    of the device again if an os or hardware table of its endpoints was
-    ///    stored or became usable since the last computation, or an endpoint came
-    ///    or left; see "Classification" in the module documentation of `dai`;
+    ///    stored or became usable since the last computation, an endpoint with a
+    ///    stored os or hardware table came, or any endpoint left; see
+    ///    "Classification" in the module documentation of `dai`;
     /// 6. gives the device the MACs and the machine account of the endpoint that no
     ///    device holds, and its host name, and records a conflict over an account
     ///    another device holds;
