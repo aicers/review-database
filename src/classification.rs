@@ -848,8 +848,8 @@ impl Store {
     ///
     /// For a customer whose recompute to the applied version is finished, it
     /// is the number of devices the recompute to the staged version changes,
-    /// if it runs at `now` and nothing else changes its devices in between. Before that the two
-    /// can differ.
+    /// if it runs at `now` and nothing else changes its devices in between.
+    /// Before that the two can differ.
     ///
     /// `now` is in nanoseconds since the UNIX epoch.
     ///

@@ -17,6 +17,11 @@
 //! even if its endpoint is now the one confirmed last. Going by what is stored
 //! rather than by a record in memory, it finds the same after a restart.
 //!
+//! So that a table confirmed again and again is not taken for one that became
+//! usable again when the computation is 30 days old, the step moves the stored
+//! time of its confirmation on, at most once a day. That computes nothing and
+//! changes no value.
+//!
 //! No write happens when a table stops being usable. A caller looks for the
 //! devices whose classification used such a table
 //! ([`Dai::expired_self_reports`]) and has them computed
@@ -48,8 +53,9 @@ use super::{
     Dai, DaiRead, Txn,
     change_feed::{FeedChange, is_learning},
     classify::Classifier,
+    cursor::DAY,
     customer_key,
-    device::{ChangeSource, DeviceEdits, DeviceRow, decode_device_key},
+    device::{ChangeSource, DeviceEdits, DeviceRow, decode_device_key, device_key},
     endpoint::EndpointRow,
     host_state::HeadRow,
     kind_number,
@@ -68,7 +74,7 @@ pub const DAI_SELF_REPORT_MAX_DEVICES: usize = 100;
 pub(super) struct ClassificationRow {
     pub(super) result: DaiDeviceClassification,
     /// The tables of the endpoints on the device when it was computed, of those
-    /// that had one.
+    /// that had one, with the time a usable one was confirmed since.
     pub(super) seen: BTreeMap<Uuid, SeenTables>,
 }
 
@@ -97,11 +103,13 @@ pub(super) struct SeenTables {
 }
 
 /// What tells a stored table from the others of its endpoint, with whether it
-/// was usable.
+/// was usable when the device was computed.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct SeenTable {
     taken_at: i64,
     content_hash: String,
+    /// When it was last confirmed, as known then or, of a usable one, up to a
+    /// day less than now; see [`StateTables::seen_confirmed`].
     confirmed_at: i64,
     usable: bool,
 }
@@ -182,6 +190,37 @@ impl StateTables {
                         before.and_then(|seen| seen.hardware.as_ref()),
                     )
             })
+    }
+
+    /// Returns `before`, what a computation saw that need not be made again,
+    /// with the times the usable tables were confirmed since, or `None` if none
+    /// was a day or more later.
+    ///
+    /// Without these times a table that is confirmed all the time would look like
+    /// one that became usable again once the computation is 30 days old.
+    fn seen_confirmed(
+        &self,
+        mut before: BTreeMap<Uuid, SeenTables>,
+    ) -> Option<BTreeMap<Uuid, SeenTables>> {
+        let mut is_later = false;
+        for (endpoint, (_, tables)) in &self.endpoints {
+            let Some(before) = before.get_mut(endpoint) else {
+                continue;
+            };
+            for (table, before) in [
+                (&tables.os, &mut before.os),
+                (&tables.hardware, &mut before.hardware),
+            ] {
+                if let (Some(table), Some(before)) = (table, before)
+                    && table.usable
+                    && table.confirmed_at >= before.confirmed_at.saturating_add(DAY)
+                {
+                    before.confirmed_at = table.confirmed_at;
+                    is_later = true;
+                }
+            }
+        }
+        is_later.then_some(before)
     }
 
     /// Returns what the stored classification keeps of the tables.
@@ -292,7 +331,8 @@ impl Dai<'_> {
 
     /// Computes `device` again within `txn` at `now` if its stored
     /// classification does not have all os and hardware tables of its endpoints
-    /// as they are, and writes what that changes to the change feed.
+    /// as they are, and writes what that changes to the change feed. If it has
+    /// them, only the times they were confirmed are kept up to date in it.
     ///
     /// The caller has read the heads of the tables it goes by for update.
     pub(super) fn follow_state_tables(
@@ -309,6 +349,14 @@ impl Dai<'_> {
             .unwrap_or_default();
         let tables = self.state_tables(txn, customer, &edit.row, now)?;
         if !tables.are_news(&stored.seen) {
+            if let Some(seen) = tables.seen_confirmed(stored.seen) {
+                let row = ClassificationRow {
+                    result: stored.result,
+                    seen,
+                };
+                let key = device_key(customer, device);
+                Self::put_row(txn, &self.classifications, &key, &row)?;
+            }
             return Ok(());
         }
         edit.mark_inputs_changed();

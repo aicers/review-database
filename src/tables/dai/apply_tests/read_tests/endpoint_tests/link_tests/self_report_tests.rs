@@ -2,6 +2,8 @@
 //! of its classification: when it is computed, what the history, the change
 //! feed and the checks show of it, and the end of the tables' use.
 
+use std::rc::Rc;
+
 use review_protocol::types::{
     DaiHostHardwareRow, DaiHostListeningPortRow, DaiHostSoftwareRow, DaiSide, DaiSoftwareSource,
 };
@@ -9,7 +11,8 @@ use review_protocol::types::{
 use super::{
     super::super::super::{
         super::{
-            change_feed::push_classification, classify::Classifier, self_report::ClassificationRow,
+            change_feed::push_classification, classify::Classifier,
+            operator::set_before_operation_commit_hook, self_report::ClassificationRow,
         },
         classify_tests::apply_pack,
         enable_at,
@@ -553,6 +556,43 @@ fn the_endpoint_confirmed_last_gives_the_values_at_the_next_computation() {
     w.store_rows(1, windows_10("domain_controller"), m(94));
     w.process(&[1], m(95));
     assert_eq!(w.classified(device).self_report, Some(id(1)));
+}
+
+#[test]
+fn endpoints_confirmed_for_long_do_not_take_turns() {
+    let mut w = ruled();
+    let device = w.with_endpoint();
+    w.reported(2, own_hw(2), m(1));
+    w.put_on(2, device, m(1));
+    w.store_rows(1, windows_10("server"), m(2));
+    w.store_rows(2, windows_10("workstation"), m(2));
+    w.process(&[1, 2], m(3));
+    w.clear_feed();
+    let version = w.version(device);
+    let computed = w.classified(device);
+    assert_eq!(computed.self_report, Some(id(1)));
+
+    // Both tables stay usable all the time, long after the 30 days that follow
+    // the computation, and the other endpoint is always confirmed last.
+    let mut time = m(2);
+    for round in 0..8 {
+        time += 10 * DAY;
+        w.confirmed(1, DaiHostTable::Os, time);
+        w.confirmed(2, DaiHostTable::Os, time + HOUR);
+        if round % 2 == 0 {
+            w.times = DaiEndpointReportTimes::default();
+        }
+        w.process(&[1, 2], time + 2 * HOUR);
+        assert_eq!(w.classified(device), computed, "{round}");
+        w.assert_replays_write_nothing(time + 2 * HOUR);
+    }
+    assert_eq!((w.version(device), w.feed_rows()), (version, vec![]));
+
+    // One that was not confirmed for that long became usable again.
+    time += AGE + DAY;
+    w.confirmed(2, DaiHostTable::Os, time);
+    w.process(&[2], time);
+    assert_eq!(w.classified(device).self_report, Some(id(2)));
 }
 
 // ---- What computes a device ----
@@ -1197,6 +1237,78 @@ fn a_table_stored_during_a_computation_is_found_by_the_next_processing() {
         .map(|(_, change)| change)
         .collect();
     assert_eq!(feed, expected);
+}
+
+#[test]
+fn a_change_during_a_processing_or_a_recompute_is_not_lost() {
+    // A pack applied while an endpoint is processed.
+    let mut w = world();
+    let device = w.with_endpoint();
+    w.store_rows(1, windows_10("server"), m(2));
+    apply_pack(&w.store, "20261218.1", host_rules);
+    let mut pack = host_pack();
+    pack.manifest.version = "20261219.1".parse().unwrap();
+    host_rules(&mut pack);
+    pack.host_os[0].os_version = Some("21H2 LTSC".to_string());
+    let store = Rc::clone(&w.store);
+    set_before_commit_hook(Box::new(move |_| {
+        apply_pack(&store, "20261219.1", |to| *to = pack);
+    }));
+    w.process(&[1], m(3));
+    while !w.store.recompute_dai_customer(CUSTOMER, m(4)).unwrap() {}
+    assert_eq!(
+        w.values(device),
+        "s:server s:windows s:Windows 10 s:21H2 LTSC -"
+    );
+    w.assert_current(device, m(4));
+
+    // A table stored while the device is computed for one that expired.
+    let now = m(2) + AGE + 1;
+    set_before_commit_hook(Box::new(move |db| {
+        let table = table_of(1, windows_10("workstation"), "", now);
+        store_table(&open_dai(db), &table, now);
+    }));
+    w.recompute(&w.expired(now), now);
+    w.process(&[1], now + 1);
+    assert!(w.values(device).starts_with("s:workstation"));
+    w.assert_current(device, now + 1);
+}
+
+#[test]
+fn a_merge_or_a_split_racing_a_processing_has_the_new_table() {
+    for splits in [false, true] {
+        let mut w = ruled();
+        let device = w.with_endpoint();
+        let other = w.device_of_mac(2);
+        w.store_rows(1, windows_10("workstation"), m(2));
+        w.process(&[1], m(3));
+        if splits {
+            merge_in(&w.dai(), device, &[other]).unwrap();
+            w.process(&[1], m(4));
+        }
+        let store = Rc::clone(&w.store);
+        set_before_operation_commit_hook(Box::new(move |_| {
+            let table = table_of(1, windows_10("server"), "", m(10));
+            store_table(&store.dai(), &table, m(10));
+            store
+                .process_dai_endpoints(
+                    CUSTOMER,
+                    &[id(1)],
+                    &mut DaiEndpointReportTimes::default(),
+                    m(11),
+                )
+                .unwrap();
+        }));
+        if splits {
+            split_in(&w.dai(), device, &[mac_id(2)]).unwrap();
+        } else {
+            merge_in(&w.dai(), device, &[other]).unwrap();
+        }
+        w.process(&[1], m(12));
+        assert!(w.values(device).starts_with("s:server"), "{splits}");
+        w.assert_current(device, m(12));
+        w.assert_replays_write_nothing(m(13));
+    }
 }
 
 #[test]
