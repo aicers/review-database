@@ -649,6 +649,7 @@ fn a_vdi_comes_back_only_where_all_others_are_vdis_that_are_gone() {
         (yes, no, 5, LAN, false),
         (yes, None, 5, LAN, false),
         (no, yes, 5, LAN, false),
+        (None, yes, 5, LAN, false),
         (yes, yes, i64::MIN, LAN, false),
     ] {
         let case = (new, old, last, adapter, joins);
