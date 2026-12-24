@@ -122,8 +122,8 @@ pub(super) enum DcBelief {
     Ignored,
     /// They are believed: the endpoint is a confirmed DC.
     Confirmed,
-    /// They are believed, except about SIDs, since `HostState` is off and no os
-    /// table can tell.
+    /// They are believed, except about SIDs: `HostState` is off, and no usable os
+    /// table gives the endpoint another role.
     Unchecked,
     /// It is not known yet: they wait.
     Undecided,
@@ -590,10 +590,15 @@ impl Dai<'_> {
         let mut tables = Vec::new();
         for (key, value) in Self::scan(&self.endpoints, txn, &customer_key(customer))? {
             let row: EndpointRow = super::super::deserialize(&value)?;
-            if row.dc_first_confirmed.is_none() {
-                continue;
-            }
             let (_, endpoint) = decode_endpoint_key(&key)?;
+            // Most endpoints are no domain controller, and are not read for update.
+            // One can be confirmed without a record of it until it is processed.
+            if row.dc_first_confirmed.is_none() {
+                let os = self.usable_os(txn, (customer, endpoint), &row, now)?;
+                if !(Controller { row, os }).is_confirmed(settings) {
+                    continue;
+                }
+            }
             if let Some(statement) = self.statement_in(txn, (customer, endpoint), settings, now)?
                 && statement.is_recent
                 && statement.domain.sid == sid

@@ -85,6 +85,22 @@ fn a_name_stays_while_another_controller_with_a_recent_group_table_states_it() {
 }
 
 #[test]
+fn a_controller_not_recorded_as_confirmed_yet_keeps_the_name_too() {
+    let f = directory();
+    f.controller(DC2, DNS, NOON);
+    f.deny(DC, true);
+    f.controller(DC, DNS, NOON);
+    // Confirmed by turning HostState on, which records nothing of an endpoint.
+    f.host_state(false);
+    f.deny(DC, false);
+    f.host_state(true);
+    assert_eq!(f.shown(DC, m(1)), None);
+    f.controller(DC2, NEW, m(1));
+    assert_eq!(f.stated(), Some((DNS.to_string(), NOON)));
+    assert!(differs(&f, DC2, m(1)));
+}
+
+#[test]
 fn controllers_that_agree_replace_nothing_and_the_only_one_can_rename() {
     let f = domain();
     f.controller(DC2, DNS, m(1));

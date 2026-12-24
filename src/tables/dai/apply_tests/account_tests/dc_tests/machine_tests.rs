@@ -458,6 +458,18 @@ fn the_realms_an_operator_confirmed_play_no_part() {
 }
 
 #[test]
+fn a_machine_account_attaches_while_host_state_is_off() {
+    let f = directory();
+    f.host_state(false);
+    f.applied(A, &Lease::ack(NOON, X, 2));
+    f.machine(By::Controller, X, m(5), m(5));
+    let held = f.identifier(&account_id(ACCOUNT)).unwrap();
+    assert_eq!(held.device, Some(f.owner(2)));
+    assert_eq!(f.binding(X, NOON).last_strong, m(5));
+    assert_eq!(f.sids(), BTreeMap::new());
+}
+
+#[test]
 fn a_mapped_or_known_domain_makes_a_machine_of_a_netbios_name() {
     let f = domain();
     f.applied(A, &Lease::ack(NOON, X, 2));

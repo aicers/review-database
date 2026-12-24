@@ -1183,8 +1183,8 @@ impl<'e> Env<'e> {
 
     /// Records that the second device of `devices` claimed `id`, which the
     /// first holds, in a verified O4, or a ticket a domain controller logged, seen
-    /// from `first` to `last`, and appends
-    /// the conflict this opened, if any, to the customer's change feed.
+    /// from `first` to `last`, and appends the conflict this opened, if any, to the
+    /// customer's change feed.
     ///
     /// It is appended during the learning period too: the same devices do not
     /// report the conflict again.
@@ -1327,13 +1327,14 @@ impl<'e> Env<'e> {
     /// Recomputes the bindings `bindings` of (`site`, `ip`) for a late
     /// observation at `time`: deletes the bindings starting at or after the
     /// replay start and derives them again by replaying the binding evidence,
-    /// the "ARP exclusion end" rows, the machine accounts domain controllers logged
-    /// and the reports of the address from it, in order-key order. RADIUS replay also reconstructs account products and
-    /// touches the devices its records apply to. It creates no device or account
-    /// and changes no O20 decision state. The caller applies the late record's
-    /// remaining identifier effects against the result. It writes back the
-    /// identifier row of each replayed ACK, O20 or report that binds an earlier
-    /// owner, so retention removing that owner conflicts with it.
+    /// the "ARP exclusion end" rows, the machine accounts domain controllers
+    /// logged and the reports of the address from it, in order-key order.
+    /// RADIUS replay also reconstructs account products and touches the devices
+    /// its records apply to. It creates no device or account and changes no O20
+    /// decision state. The caller applies the late record's remaining
+    /// identifier effects against the result. It writes back the identifier row
+    /// of each replayed ACK, O20 or report that binds an earlier owner, so
+    /// retention removing that owner conflicts with it.
     ///
     /// Whether an O20 switches a binding is replayed as recorded, unless a report
     /// of the address starts at or before it: then the evidence decides it again

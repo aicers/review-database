@@ -222,6 +222,29 @@ fn a_windows_logon_with_a_known_sid_is_of_the_domain_whatever_it_says() {
     }
 }
 
+#[test]
+fn a_linux_logon_with_a_known_sid_is_of_the_domain() {
+    for (rid, account) in [(Some(1104), "ALICE@CORP.EXAMPLE.COM"), (None, "ALICE")] {
+        let f = domain();
+        let mut observation = logon("alice", None, rid, NOON);
+        if let DaiHostObservationBody::Logon {
+            os, way, session, ..
+        } = &mut observation.body
+        {
+            *os = DaiHostOsFamily::Linux;
+            *way = DaiHostLogonWay::Ssh;
+            *session = Some(DaiHostSession::Linux {
+                boot_id: id(70),
+                pid: 7,
+            });
+        }
+        let sent = batch(Kind::LinuxLogon, NOON, 1, vec![observation]);
+        assert_eq!(f.store.store_dai_host_observations(&sent, NOON).unwrap(), 0);
+        f.apply_dc_log(NOON);
+        assert_eq!(f.account_list(), [account], "{rid:?}");
+    }
+}
+
 // ---- Logon counts ----
 
 #[test]
@@ -505,6 +528,16 @@ fn only_a_ticket_granting_ticket_of_a_confirmed_controller_with_a_sid_names_one(
         f.ticket(&ticket);
         assert_eq!(f.sids(), BTreeMap::new(), "{ticket:?}");
     }
+    // An empty text is no SID.
+    let mut empty = Tk { rid: None, ..ALICE }.observation();
+    if let DaiHostObservationBody::DcKerberos { account, .. } = &mut empty.body {
+        account.sid = Some(String::new());
+    }
+    let sent = batch(Kind::DcLog, NOON, 1, vec![empty]);
+    f.store.store_dai_host_observations(&sent, NOON).unwrap();
+    f.apply_dc_log(NOON);
+    assert_eq!(f.records_in(State::Unapplied), 0);
+    assert_eq!(f.sids(), BTreeMap::new());
     f.logon_of(logon("alice", Some("CORP"), Some(1104), NOON), 1);
     assert_eq!(f.sids(), BTreeMap::new());
     f.host_state(false);

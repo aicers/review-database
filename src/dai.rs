@@ -229,10 +229,11 @@
 //! The observations of one endpoint create at most 200 accounts per UTC day of
 //! the application time, local and domain ones together, or 10,000 while it is a
 //! confirmed domain controller. Past that, each that would create one creates none
-//! and adds 1 to the endpoint's refused count of the date, which [`Store::dai_host_collection_status`] gives; accounts that
-//! exist are still found. As for responding servers, there is no cap and nothing
-//! is counted until 7 days after the customer's `first_enabled_time`. The caps
-//! of the servers are counted apart.
+//! and adds 1 to the endpoint's refused count of the date, which
+//! [`Store::dai_host_collection_status`] gives; accounts that exist are still found.
+//! As for responding servers, there is no cap and nothing is counted until 7 days
+//! after the customer's `first_enabled_time`. The caps of the servers are counted
+//! apart.
 //!
 //! ## Limits
 //!
@@ -2557,14 +2558,15 @@ impl Store {
     /// ranges stay.
     ///
     /// It deletes the host observations received more than 7 days ago, in any
-    /// state and whatever their slot, except the ends of logons that have waited
-    /// for no more than 24 hours, and the host gaps that ended longer ago
-    /// than the history period. No host observation is folded into a summary,
-    /// and deleting an unapplied one counts nowhere. It also deletes the held
-    /// parts of the host snapshots that were not complete 10 minutes after
-    /// their first part arrived, and the addresses without a site last
-    /// recorded more than 24 hours ago. The host status, the stored host state
-    /// tables and the network-to-site table have no age limit.
+    /// state and whatever their slot, except the ends of logons that have
+    /// waited for no more than 24 hours, and the host gaps that ended and the
+    /// rows of `dai domains` whose time is longer ago than the history period.
+    /// No host observation is folded into a summary, and deleting an unapplied
+    /// one counts nowhere. It also deletes the held parts of the host snapshots
+    /// that were not complete 10 minutes after their first part arrived, and
+    /// the addresses without a site last recorded more than 24 hours ago. The
+    /// host status, the stored host state tables and the network-to-site table
+    /// have no age limit.
     ///
     /// It deletes the periods in which an endpoint reported an address 30 days
     /// after their last time, and the rows of the MACs an endpoint reported whose
@@ -5608,8 +5610,9 @@ impl Store {
     /// table nor a report from before that.
     ///
     /// An endpoint without a stored report of the customer goes through step 8 and
-    /// what concerns domain controllers only, and one given twice is processed once. For a customer with device identification
-    /// off it writes nothing, and forgets the times of its reports in `times`.
+    /// what concerns domain controllers only, and one given twice is processed once.
+    /// For a customer with device identification off it writes nothing, and forgets
+    /// the times of its reports in `times`.
     /// A call that races a merge, a split, an import, a dismissal, an observation
     /// of a MAC or an address it decides from, a declaration of shared addresses, a
     /// re-approval, a settings write or the deletion of the customer conflicts with

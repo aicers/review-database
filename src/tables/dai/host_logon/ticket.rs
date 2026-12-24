@@ -46,7 +46,7 @@ impl Ticket<'_> {
     /// that of the account: only a ticket-granting one does.
     fn proven_sid(&self) -> Option<&str> {
         match self.kind {
-            DaiHostTicket::Tgt { .. } => self.account.sid.as_deref(),
+            DaiHostTicket::Tgt { .. } => self.account.sid.as_deref().filter(|sid| !sid.is_empty()),
             DaiHostTicket::Service => None,
         }
     }

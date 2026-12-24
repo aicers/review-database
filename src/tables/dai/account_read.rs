@@ -142,7 +142,9 @@ pub struct DaiLogonKey {
     pub target: String,
     /// Protocol number. Seen by sensors: Kerberos 0, NTLM 1, RDP 2, LDAP 3, HTTP 4, FTP 5.
     /// Reported by endpoints: `WindowsConsole` 6, `WindowsRemote` 7, `WindowsNetwork` 8, `Ssh` 9,
-    /// `LinuxConsole` 10, `Sudo` 11.
+    /// `LinuxConsole` 10, `Sudo` 11, and `KerberosDc` 12, a ticket in the log of a domain
+    /// controller. Sensors count the same authentication under 0, so the two are not to be
+    /// added up.
     pub protocol: u8,
 }
 impl Ord for DaiLogonKey {

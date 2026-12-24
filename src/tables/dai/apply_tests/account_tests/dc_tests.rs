@@ -693,6 +693,30 @@ fn more_records_than_a_transaction_releases_are_all_released_at_once() {
 }
 
 #[test]
+fn a_release_is_bounded_and_goes_on_after_an_interruption() {
+    let f = directory();
+    let tickets = [1, 2, 3, 4, 5].map(|rid| Tk {
+        rid: Some(rid),
+        ..ALICE
+    });
+    f.tickets_at(&tickets, NOON);
+    f.put_os(DC, CONTROLLER, Some(DNS), m(1));
+    let dai = f.dai();
+    let release = |released: bool| {
+        dai.write(|txn| dai.release_dc_records(txn, (CUSTOMER, id(DC)), 2, || Ok(released)))
+            .unwrap()
+    };
+    assert_eq!(release(false), (0, false));
+    assert_eq!(f.records_in(State::Waiting), 5);
+    assert_eq!(release(true), (2, true));
+    assert_eq!(f.records_in(State::Waiting), 3);
+    // The next processing releases the rest without another table.
+    f.process_dc(&[DC], m(2));
+    assert_eq!(f.records_in(State::Waiting), 0);
+    assert_eq!(f.records_in(State::Unapplied), 5);
+}
+
+#[test]
 fn records_wait_longer_than_a_day_beside_the_ends_of_logons() {
     let f = directory();
     f.ticket(&ALICE);
