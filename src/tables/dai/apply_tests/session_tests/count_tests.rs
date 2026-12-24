@@ -5,7 +5,13 @@ use DaiHostLogonWay::{Console, Network, Remote, Ssh};
 use DaiHostOsFamily::{Linux, Windows};
 
 use super::{
-    super::super::{change_feed::FeedRow, hash::session_hash},
+    super::super::{
+        account::LogonOutcome,
+        account_device::{AccountDeviceRow, account_device_key},
+        change_feed::FeedRow,
+        hash::session_hash,
+        radius::{RadiusAccountRow, device_account_key},
+    },
     *,
 };
 use crate::{
@@ -288,11 +294,292 @@ fn a_chain_of_linked_starts_counts_two_logons_in_every_order() {
                 (bob, dates[1], format!("ip:{OUTSIDE}"), 1),
             ];
             assert_eq!(counted, expected, "{order:?} {at_once}");
+            f.assert_counts_of_sessions(n, device);
         }
         f.assert_consistent();
         // Two for each endpoint.
         assert_eq!(f.use_count(), 96);
     }
+}
+
+impl Fixture {
+    /// Asserts that the logon rows of `device`, the uses of it and the changes of
+    /// first uses are those of the sessions of endpoint `n`, which alone is on it.
+    fn assert_counts_of_sessions(&self, n: u128, device: Uuid) {
+        let mut logons: BTreeMap<_, (u64, i64, i64)> = BTreeMap::new();
+        let mut starts: BTreeMap<Uuid, BTreeSet<i64>> = BTreeMap::new();
+        for ((endpoint, start, _), row) in self.session_rows() {
+            if endpoint != id(n) {
+                continue;
+            }
+            let source = row.remote_subject.unwrap_or_default();
+            let logon = logons
+                .entry((row.account, date_of(start).unwrap(), source))
+                .or_insert((0, start, start));
+            *logon = (logon.0 + 1, logon.1.min(start), logon.2.max(start));
+            starts.entry(row.account).or_default().insert(start);
+        }
+        let stored: BTreeMap<_, _> = self
+            .logon_rows()
+            .into_iter()
+            .filter(|(key, _)| key.target == dev(device))
+            .map(|(key, row)| {
+                let times = (row.success, row.first_seen, row.last_seen);
+                ((key.account, key.date, key.source), times)
+            })
+            .collect();
+        assert_eq!(stored, logons);
+
+        for (account, _) in self.account_rows().into_values() {
+            let starts = starts.get(&account);
+            let used = self.use_of(account, device);
+            assert_eq!(
+                used.map(|row| row.first),
+                starts.and_then(|starts| starts.first().copied())
+            );
+            let changes = self.first_uses_of(account, device);
+            let is_session = |time| starts.is_some_and(|starts| starts.contains(&time));
+            assert!(used.is_none_or(|row| is_session(row.last)));
+            assert!(changes.iter().all(|time| is_session(*time)));
+            let is_reported = changes.len() == 1;
+            // Those within the learning period of the customer are not.
+            let is_late = starts.is_some_and(|s| s.iter().all(|time| *time >= LEARNED));
+            assert_eq!(is_reported, is_late, "{changes:?}");
+        }
+    }
+
+    fn use_of(&self, account: Uuid, device: Uuid) -> Option<AccountDeviceRow> {
+        let key = account_device_key(CUSTOMER, account, device);
+        let mut rows = self.rows_of(DAI_ACCOUNT_DEVICES, CUSTOMER).into_iter();
+        let (_, value) = rows.find(|(stored, _)| **stored == *key)?;
+        Some(deserialize(&value).unwrap())
+    }
+
+    /// Returns the observed times of the changes of a first use of `device` by
+    /// `account`.
+    fn first_uses_of(&self, account: Uuid, device: Uuid) -> Vec<i64> {
+        let changes = self.feed_changes().into_iter();
+        let first_use = FeedChange::AccountFirstDevice { account, device };
+        let of_pair = changes.filter(|(_, change)| *change == first_use);
+        of_pair.map(|(time, _)| time).collect()
+    }
+}
+
+/// The end of the learning period of the customer and of an account first seen at
+/// `m(0)`.
+const LEARNED: i64 = NOON + 7 * DAY;
+
+/// Returns four starts as those of [`chain`], from one address, each by the account
+/// of `names` at its place.
+fn chain_by(first: i64, names: [&'static str; 4]) -> [Rec; 4] {
+    let mut recs = chain(first);
+    for (rec, name) in recs.iter_mut().zip(names) {
+        *rec = Rec {
+            remote: None,
+            ..rec.by(name)
+        };
+    }
+    recs
+}
+
+/// Returns [`hosts`] with endpoint 1 on a device, which is returned too, and with
+/// the accounts of `alice` and `bob` first seen at the times given.
+fn known_accounts(alice: i64, bob: i64) -> (Fixture, Uuid) {
+    let f = hosts();
+    f.at_now(NOON, &start(1, alice).by("alice").on(2));
+    f.at_now(NOON, &start(2, bob).by("bob").on(2));
+    let device = f.on_device(1, NOON);
+    (f, device)
+}
+
+#[test]
+fn a_session_that_is_none_any_longer_leaves_nothing_behind() {
+    let first = LEARNED + HOUR;
+    // The first is always by the same one: the two are alike.
+    for names in 0..8_usize {
+        let names = [8, 1, 2, 4].map(|bit| if names & bit == 0 { "alice" } else { "bob" });
+        let recs = chain_by(first, names);
+        let (f, _) = known_accounts(m(0), m(0));
+        for (n, order) in (100..).zip(orders(4)) {
+            put_endpoint(&f, n, CUSTOMER);
+            let device = f.on_device(n, NOON);
+            // One at a time, or all at once.
+            for &at in &order {
+                f.send_record(&recs[at].on(n), 1, first);
+                if n % 2 == 0 {
+                    f.apply_records(first);
+                }
+            }
+            f.apply_records(first);
+            f.assert_counts_of_sessions(n, device);
+        }
+        f.assert_consistent();
+    }
+}
+
+#[test]
+fn the_use_of_a_start_that_joins_is_forgotten() {
+    let first = LEARNED + HOUR;
+    let recs = chain_by(first, ["alice", "alice", "alice", "bob"]);
+    let last = recs[3].first;
+    for is_merged in [false, true] {
+        let (f, device) = known_accounts(m(0), m(0));
+        for at in [2, 1, 3] {
+            f.at_now(first, &recs[at]);
+        }
+        let mut bob = f.id_of_account("CORP\\BOB");
+        assert_eq!(f.first_uses_of(bob, device), [last]);
+        let mut current = device;
+        if is_merged {
+            // Both ids the change names are old ones when it is taken back.
+            let realm = Rec {
+                domain: None,
+                name: "bob@corp.example",
+                ..start(3, m(0)).on(2)
+            };
+            f.at_now(first, &realm);
+            f.map_corp_realm();
+            bob = f.id_of_account("BOB@CORP.EXAMPLE");
+            current = f.on_device(3, NOON);
+            f.merge_two(current, device);
+        }
+        assert!(f.use_of(bob, current).is_some());
+        let others = f.feed_changes().len() - 1;
+        f.at_now(first, &recs[0]);
+        assert_eq!(f.use_of(bob, current), None);
+        assert_eq!(f.feed_changes().len(), others);
+        // The next one is the first.
+        f.at_now(first, &start(9, last + HOUR).by("bob"));
+        assert_eq!(f.first_uses_of(bob, current), [last + HOUR]);
+    }
+}
+
+/// What else shows that an account used a device.
+#[derive(Clone, Copy, Debug)]
+enum Other {
+    Session,
+    Sensor,
+    Radius,
+}
+
+impl Fixture {
+    /// Has `account` use `device`, which endpoint 1 is on, at `time`.
+    fn use_by(&self, other: Other, account: Uuid, device: Uuid, time: i64) {
+        if matches!(other, Other::Session) {
+            return self.at_now(time, &start(9, time).by("bob"));
+        }
+        let dai = self.dai();
+        dai.write(|txn| {
+            if matches!(other, Other::Sensor) {
+                let key = LogonKey {
+                    account,
+                    date: date_of(time)?,
+                    source: dev(device),
+                    target: String::new(),
+                    protocol: LogonProtocol::Kerberos.number(),
+                };
+                let one = Some((LogonOutcome::Success, 1));
+                dai.put_logon(txn, CUSTOMER, &key, one, time, time)?;
+            } else {
+                let row = RadiusAccountRow {
+                    end: None,
+                    account,
+                    end_estimated: false,
+                    session: Vec::new(),
+                    last: time,
+                    inactivity: HOUR,
+                    device: Some(device),
+                    mac: None,
+                    nas_id: String::new(),
+                    nas_port: 0,
+                    nas_port_id: String::new(),
+                };
+                let key = device_account_key(CUSTOMER, device, time, account);
+                Dai::put_row(txn, &dai.device_accounts, &key, &row)?;
+            }
+            let pair = (account, device);
+            let change = dai.use_account_device(txn, CUSTOMER, pair, (time, time), time)?;
+            dai.append_changes(txn, CUSTOMER, time, time, change.into_iter().collect())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_use_that_something_else_shows_is_kept() {
+    let first = LEARNED + HOUR;
+    let recs = chain_by(first, ["alice", "alice", "alice", "bob"]);
+    let last = recs[3].first;
+    for other in [Other::Session, Other::Sensor, Other::Radius] {
+        // On the same date, and on a later one.
+        for time in [last + HOUR, last + 2 * DAY] {
+            // The use of the start is reported, or in the learning period of the
+            // account and the other one is not.
+            for bob_seen in [m(0), last + 1 - 7 * DAY] {
+                for is_other_first in [false, true] {
+                    let case = (other, time - last, bob_seen, is_other_first);
+                    let (f, device) = known_accounts(m(0), bob_seen);
+                    let bob = f.id_of_account("CORP\\BOB");
+                    f.at_now(first, &recs[2]);
+                    f.at_now(first, &recs[1]);
+                    if is_other_first {
+                        f.use_by(other, bob, device, time);
+                    }
+                    f.at_now(first, &recs[3]);
+                    if !is_other_first {
+                        f.use_by(other, bob, device, time);
+                    }
+                    assert_eq!(f.use_of(bob, device).unwrap().first, last);
+                    f.at_now(first, &recs[0]);
+                    let used = AccountDeviceRow {
+                        first: time,
+                        last: time,
+                    };
+                    assert_eq!(f.use_of(bob, device), Some(used), "{case:?}");
+                    assert_eq!(f.first_uses_of(bob, device), [time], "{case:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_earlier_use_keeps_its_times_when_a_later_one_is_taken_back() {
+    let first = LEARNED + HOUR;
+    let recs = chain_by(first, ["alice", "alice", "alice", "bob"]);
+    let (f, device) = known_accounts(m(0), m(0));
+    let bob = f.id_of_account("CORP\\BOB");
+    let old = first - 2 * DAY;
+    f.use_by(Other::Session, bob, device, old);
+    for at in [2, 1, 3] {
+        f.at_now(first, &recs[at]);
+    }
+    let used = |last| Some(AccountDeviceRow { first: old, last });
+    assert_eq!(f.use_of(bob, device), used(recs[3].first));
+    let changes = f.feed_changes();
+    f.at_now(first, &recs[0]);
+    assert_eq!(f.use_of(bob, device), used(old));
+    assert_eq!(f.feed_changes(), changes);
+}
+
+#[test]
+fn a_use_a_split_copied_is_taken_back_from_both_devices() {
+    let first = LEARNED + HOUR;
+    let recs = chain_by(first, ["alice", "alice", "alice", "bob"]);
+    let (f, device) = known_accounts(m(0), m(0));
+    let bob = f.id_of_account("CORP\\BOB");
+    for at in [2, 1, 3] {
+        f.at_now(first, &recs[at]);
+    }
+    let new = f.on_device(3, NOON);
+    let dai = f.dai();
+    dai.write(|txn| dai.split_account_devices(txn, CUSTOMER, device, new))
+        .unwrap();
+    assert!(f.use_of(bob, new).is_some());
+    f.at_now(first, &recs[0]);
+    assert_eq!((f.use_of(bob, device), f.use_of(bob, new)), (None, None));
+    let alice = f.id_of_account(ALICE);
+    assert!(f.use_of(alice, device).is_some() && f.use_of(alice, new).is_some());
 }
 
 #[test]

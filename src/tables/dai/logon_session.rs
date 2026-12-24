@@ -576,6 +576,34 @@ impl Dai<'_> {
 
     // ---- Accounts ----
 
+    /// Returns the sessions of `account` that started in `[from, to]`, each with
+    /// its start, in the order of that, as `txn` sees them. One whose second start
+    /// only names the account is none of it. The scan is not tracked.
+    pub(super) fn sessions_of_account(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        account: Uuid,
+        (from, to): (i64, i64),
+    ) -> Result<Vec<(i64, SessionRow)>> {
+        let key = |start| {
+            let key = KeyWriter::default().u32(customer).uuid(account);
+            key.i64(start).finish()
+        };
+        let (from, to) = (key(from), key(to.saturating_add(1)));
+        let mut sessions = Vec::new();
+        for (index, _) in Self::scan_range(&self.account_sessions, txn, &from, &to)? {
+            let (start, endpoint, hash) = decode_account_session_key(&index)?;
+            let key = session_key(customer, endpoint, start, &hash);
+            // Retention can delete one between the two reads.
+            let row: Option<SessionRow> = Self::value_in(txn, &self.logon_sessions, &key)?;
+            if let Some(row) = row.filter(|row| row.account == account) {
+                sessions.push((start, row));
+            }
+        }
+        Ok(sessions)
+    }
+
     /// Moves, within `txn`, the sessions of `account` to the account `survivor`
     /// it is merged into.
     ///

@@ -414,6 +414,6 @@ fn push_overlapping(
 }
 
 /// Returns the device `subject` names, if it names one.
-fn device_of(subject: &str) -> Option<Uuid> {
+pub(super) fn device_of(subject: &str) -> Option<Uuid> {
     Uuid::parse_str(subject.strip_prefix(DEVICE_SUBJECT)?).ok()
 }

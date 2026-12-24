@@ -7,7 +7,9 @@
 //! which holds the intervals of RADIUS sessions and is derived again
 //! whenever one is recomputed. Only the observation being applied adds or
 //! widens a row, never a replay; merges, splits and retention keep the rows
-//! in step with the devices and accounts they name.
+//! in step with the devices and accounts they name. A row is narrowed or
+//! deleted if the start of a session that is in it turns out to be the second
+//! one of another session (see `host_logon::taken_back`).
 //!
 //! # Concurrency
 //!
@@ -102,13 +104,7 @@ impl Dai<'_> {
         let new = self.record_account_device(txn, customer, account, device, (first, last))?;
         Ok(new
             .filter(|row| !is_learning_since(row.first_seen, observed_at))
-            .map(|row| {
-                if row.privileged {
-                    FeedChange::PrivilegedAccountFirstDevice { account, device }
-                } else {
-                    FeedChange::AccountFirstDevice { account, device }
-                }
-            }))
+            .map(|row| FeedChange::first_use(&row, account, device)))
     }
 
     /// Records, within `txn`, that `account` used `device` from `first` to
@@ -222,7 +218,11 @@ impl Dai<'_> {
 
     /// Returns the keys under `prefix` with the account and device of each,
     /// as `txn` sees them. The scan is not tracked.
-    fn account_device_keys(&self, txn: &Txn<'_>, prefix: &[u8]) -> Result<Vec<AccountDeviceKey>> {
+    pub(super) fn account_device_keys(
+        &self,
+        txn: &Txn<'_>,
+        prefix: &[u8],
+    ) -> Result<Vec<AccountDeviceKey>> {
         let rows = Self::scan(&self.account_devices, txn, prefix)?;
         #[cfg(test)]
         run_account_devices_scanned_hook(self.db);

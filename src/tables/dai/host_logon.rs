@@ -32,6 +32,10 @@ use review_protocol::types::{
 };
 use uuid::Uuid;
 
+mod taken_back;
+
+use taken_back::TakenBack;
+
 use super::{
     Dai, Txn,
     account::{LogonKey, LogonOutcome, LogonProtocol},
@@ -87,6 +91,7 @@ pub(super) struct HostLogons<'a> {
     times: HashMap<Uuid, Vec<i64>>,
     sessions: BTreeMap<Uuid, EndpointSessions<'a>>,
     site_rules: Option<SiteRules>,
+    taken_back: TakenBack,
 }
 
 impl<'a> HostLogons<'a> {
@@ -151,6 +156,7 @@ impl<'a> HostLogons<'a> {
             times,
             sessions: BTreeMap::new(),
             site_rules: None,
+            taken_back: TakenBack::default(),
         }))
     }
 
@@ -216,13 +222,16 @@ impl<'a> HostLogons<'a> {
     }
 
     /// Decides the ends of the sessions of every endpoint with a start or an end
-    /// among the observations, and writes them with the states of the `end`s.
+    /// among the observations, and writes them with the states of the `end`s. Then
+    /// it settles what sessions did that are none any longer.
     pub(super) fn finish(self) -> Result<()> {
         for (endpoint, sessions) in self.sessions {
             sessions.finish()?;
             self.dai.touch_endpoint(self.txn, self.customer, endpoint)?;
         }
-        Ok(())
+        let settings = self.accounts.settings();
+        self.taken_back
+            .settle(self.dai, self.txn, self.customer, settings, self.now)
     }
 
     /// Returns the sessions of `endpoint`, read the first time.
@@ -283,22 +292,27 @@ impl<'a> HostLogons<'a> {
             end: None,
         };
         let recount = self.sessions(endpoint)?.add_start(start, row)?;
-        self.recount(endpoint, &recount)
+        self.recount(&recount)
     }
 
-    /// Counts the sessions of `endpoint` that `recount` adds and records the use of
-    /// its device by them, and takes back those it removes.
+    /// Counts the sessions that `recount` adds and records the use of the device
+    /// they are counted on, and takes back those it removes. What else those did is
+    /// settled by [`finish`](Self::finish), when the sessions that are left are
+    /// written.
     ///
     /// A start that arrives late can change which starts are one logon, and so
     /// which are counted. There are never fewer sessions after it. Those left out
     /// for want of a device are counted per date of application and not by start, so
     /// only as many are added there as there are more.
-    fn recount(&self, endpoint: Uuid, recount: &Recount) -> Result<()> {
+    fn recount(&mut self, recount: &Recount) -> Result<()> {
         let (dai, txn, customer) = (self.dai, self.txn, self.customer);
         for (start, row) in &recount.removed {
             if let Some(key) = session_logon_key(row, *start)? {
                 dai.touch_existing_account(txn, customer, row.account)?;
                 dai.take_back_logon(txn, customer, &key)?;
+                if let Some(device) = row.counted_on {
+                    self.taken_back.add(key, device, *start);
+                }
             }
         }
         let mut left_out: u64 = 0;
@@ -312,8 +326,11 @@ impl<'a> HostLogons<'a> {
                 }
                 None => left_out += 1,
             }
-            if let Some(device) = self.device(endpoint)
+            // The device can have been merged since, if the session takes the place
+            // of another.
+            if let Some(counted_on) = row.counted_on
                 && !dai.is_local_account(txn, customer, row.account)?
+                && let Some(device) = dai.resolve_device(txn, customer, counted_on)?
             {
                 self.use_device(row.account, device, *start)?;
             }

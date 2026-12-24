@@ -327,7 +327,15 @@
 //!   then has the start of either.
 //! - The counts follow: each session is counted once, by the start it has in its
 //!   key. A start that is counted in place of another counts on the same device, and
-//!   the logon of the other is taken back.
+//!   the logon of the other is taken back. The first and last seen time of the logon
+//!   row are then those of the sessions still counted in it.
+//! - The use of the device by the other start is taken back too. The row in `dai
+//!   account devices` keeps what other sessions, authenticated logons sensors saw or
+//!   RADIUS sessions show, and is deleted if nothing does, so that the next use is a
+//!   first one again. The change of a first use that the other start wrote is
+//!   deleted from the change feed, or gets the time of what is the first use now, if
+//!   that is outside the learning periods. If the start was in one and the first use
+//!   now is not, that use is reported then.
 //! - The session then has both numbers in all rules above, and an `end` with either
 //!   closes it. Only what is later than both starts ends it, and the 2 minutes and
 //!   the 30 days count from the later one. An end it had before is decided again.
@@ -992,7 +1000,8 @@
 //! then too. The feed starts
 //! empty and is not filled from the change histories. It keeps a change for
 //! the customer's history period after it was recorded, and the last number
-//! for as long as the customer exists.
+//! for as long as the customer exists. Only the first use of a device by a logon
+//! session can be corrected before: see "Two sessions of one logon" above.
 //!
 //! A device whose classification an endpoint starts or ceases to report did not
 //! change. So, whatever caused the computation, a change of the type or the OS
@@ -3787,6 +3796,11 @@ impl Store {
     /// still have a next number. To follow the feed, read oldest first from
     /// the last number seen: every later change has a larger number.
     ///
+    /// A change stays as it is until retention deletes it, with one exception. If
+    /// the logon session of an endpoint that was the first use of a device turns out
+    /// to be part of another session, its change is deleted, or is given the time of
+    /// what is the first use now, under the same number.
+    ///
     /// Each device of a change is given as it is at `now`: its current id,
     /// following the alias of an id merged away, its representative name and
     /// the addresses [`dai_devices`](Self::dai_devices) gives as its current
@@ -4620,7 +4634,8 @@ impl Store {
     ///   `AccountFirstDevice`, or `PrivilegedAccountFirstDevice` for a privileged
     ///   account, to the change feed, unless the start is within 7 days of the first
     ///   seen time of the account or of when device identification was last turned
-    ///   on.
+    ///   on. If a start that arrives late makes the start of a session the second one
+    ///   of another, its logon, its use of the device and its change are taken back.
     /// - **Remote subject.** A remote IP is given the site of an address in a
     ///   server's record and the device bound there. One whose site is unknown is
     ///   recorded for

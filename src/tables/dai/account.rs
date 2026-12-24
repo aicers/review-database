@@ -899,7 +899,8 @@ impl Dai<'_> {
 
     /// Takes, within `txn`, one successful logon back from the logon row of `key`,
     /// which it deletes if it counts none then. The times of a row that is left
-    /// stay as they are.
+    /// stay as they are; the caller sets them once it knows those of the logons
+    /// still counted.
     pub(super) fn take_back_logon(
         &self,
         txn: &Txn<'_>,
@@ -915,6 +916,27 @@ impl Dai<'_> {
             return Self::delete_row(txn, &self.logons, &key);
         }
         Self::put_row(txn, &self.logons, &key, &row)
+    }
+
+    /// Returns the logon row of `key`, read for update within `txn`.
+    pub(super) fn logon_row_in(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        key: &LogonKey,
+    ) -> Result<Option<LogonRow>> {
+        Self::get_row(txn, &self.logons, &logon_key(customer, key))
+    }
+
+    /// Stores, within `txn`, `row` as the logon row of `key`.
+    pub(super) fn replace_logon_row(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        key: &LogonKey,
+        row: &LogonRow,
+    ) -> Result<()> {
+        Self::put_row(txn, &self.logons, &logon_key(customer, key), row)
     }
 
     /// Writes, within `txn`, the account evidence row of `account` at
