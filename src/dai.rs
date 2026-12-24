@@ -1541,6 +1541,8 @@
 //! DUIDs an endpoint supports when it is processed, when a Reply arrives, or whether
 //! that record is lost, as long as the periods and the evidence are stored, the
 //! interface table says the same of the address, and no device got the MAC in the DUID.
+//! There is one exception, for an endpoint without a fresh table, among the limits
+//! below.
 //!
 //! Support is never taken back, also if a Release or the Reply of another client that
 //! was before `p` arrives after `p` was handled. A DUID *overlaps* once a second
@@ -1581,6 +1583,11 @@
 //! - A PC that keeps its DUID over a reinstallation, or uses one DUID in two operating
 //!   systems, has two endpoints, so that its DUID overlaps.
 //! - Bindings made before an overlap was noticed are not corrected.
+//! - Only the latest report that qualifies is asked whether the address is the
+//!   endpoint's own. If no fresh interface table tells that, and an endpoint of another
+//!   device starts to report the address while the first still does, within the 2 hours
+//!   and before another O31 record there, the DUID is linked if the earlier reports were
+//!   processed before that, and not if all are first processed after it.
 //!
 //! # Unregistered ranges
 //!

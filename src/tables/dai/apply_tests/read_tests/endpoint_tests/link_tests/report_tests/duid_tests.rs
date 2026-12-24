@@ -426,6 +426,25 @@ fn without_a_fresh_table_an_address_others_reported_links_nothing() {
 }
 
 #[test]
+fn without_a_fresh_table_the_latest_report_decides_also_against_an_earlier_one() {
+    // Another device reports the address from minute 30 on. In time, the reports of
+    // before link the DUID; all at once, only the latest is asked, and that is not told
+    // to be of the endpoint itself.
+    for (steps, links) in [(&[25, 60][..], true), (&[60], false)] {
+        let mut w = office();
+        w.joins(1, &[wired(1, V)], -300);
+        w.joins(2, &[wired(2, V)], -300);
+        w.gives(&given(1, V, 0));
+        w.told(1, V, 5, 40);
+        w.told(2, V, 30, 40);
+        for &now in steps {
+            w.settles(&[1], m(now));
+        }
+        assert_eq!(w.link(1).is_some(), links, "{steps:?}");
+    }
+}
+
+#[test]
 fn a_duplicated_key_links_nothing_until_the_mark_is_over() {
     let day = 24 * 60;
     for (time, links) in [(day, false), (day + 1, true)] {

@@ -30,7 +30,10 @@
 //! A `p` that Replies of different sites would give different DUIDs gives none.
 //!
 //! Support is never taken back, and is decided from what is stored, so that it does
-//! not matter when an endpoint is processed. What is kept in memory of an address
+//! not matter when an endpoint is processed, but for one without a fresh interface
+//! table: if another device starts to report the address too, a processing before that
+//! links by the earlier reports, while a first one after it asks only the latest and
+//! links nothing. What is kept in memory of an address
 //! ([`LinksSeen`]) only saves looking again: the last reported time looked at, which
 //! is at most 15 minutes before "now", as the evidence of the sensors comes up to
 //! about 13 minutes late. A Reply applied later than that leaves a sign for its
