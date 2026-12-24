@@ -1,19 +1,25 @@
-//! The checks of device identification (DAI): four fixed rules a customer
-//! turns on to be told which devices need attention.
+//! The checks of device identification (DAI): five fixed rules a customer
+//! turns on to be told which devices need attention, and who was added to a
+//! privileged group.
 //!
-//! Three column families hold them:
+//! Four column families hold them:
 //!
 //! - `dai check settings`, keyed by customer: the settings revision, and for
 //!   each check whether it is on, its thresholds and its *baseline number*,
 //!   which a save raises when it changes the check;
 //! - `dai check matches`, keyed by (customer, check, device): a device that
 //!   matches a check, with the first match time and the reason;
+//! - `dai check account matches`, which holds the matches of
+//!   `privileged_group_added`, the one check that no device matches: see
+//!   `account_match`;
 //! - `dai check state`, keyed by (customer, check): what the last finished
 //!   evaluation of the check found, the baseline number of the last finished
 //!   baseline, and the marks of the unfinished ones.
 //!
-//! What each check matches is in `judge`. This module holds the settings,
-//! the evaluation and the reads.
+//! What each check of the devices matches is in `judge`, and all that is special to
+//! `privileged_group_added` in `account_match`: its matches, their part of the
+//! evaluation and their read. This module holds the settings, the evaluation and the
+//! reads.
 //!
 //! # Evaluation
 //!
@@ -47,7 +53,8 @@
 //!
 //! Every transaction of an evaluation reads the check settings, the
 //! customer's DAI settings, and the rows and matches of the devices it
-//! writes for, all for update:
+//! writes for, all for update (for those of `privileged_group_added` see
+//! `account_match`):
 //!
 //! - A save of the check settings, or turning device identification off and
 //!   on, starts the evaluation over; turning it off, and so a deletion of
@@ -64,6 +71,7 @@
 //! Clearing a check scans for matches until none is left, since a merge can
 //! move one to a device whose key was passed already.
 
+mod account_match;
 mod judge;
 
 use std::{
@@ -79,6 +87,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub use self::account_match::{DaiAccountMatch, DaiAccountMatchKey};
 use self::judge::{Judge, Outcome, Subject};
 use super::{
     Clock, Dai, DaiDeviceCheck, DaiFeedDevice, DaiPage, DaiPageRequest, DaiRead, DaiSettings,
@@ -93,17 +102,29 @@ use crate::classification::{ClassificationTables, DaiConfidence, Matcher};
 pub const DAI_ENDPOINT_MISSING_MIN_DAYS: u32 = 1;
 /// The most days `endpoint_missing` looks back.
 pub const DAI_ENDPOINT_MISSING_MAX_DAYS: u32 = 30;
+/// The least number of days `privileged_group_added` looks back.
+pub const DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS: u32 = 1;
+/// The most days `privileged_group_added` looks back.
+pub const DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS: u32 = 30;
 /// The most distinct ranges of `mobile_in_server_range`.
 pub const DAI_SERVER_RANGES_MAX: usize = 100;
-/// The number of days `endpoint_missing` looks back unless a customer sets
-/// another.
+/// The number of days `endpoint_missing` and `privileged_group_added` look back
+/// unless a customer sets another.
 const DEFAULT_DAYS: u32 = 7;
-/// The most devices one transaction of an evaluation handles.
+/// The most devices, or members of a group, one transaction of an evaluation handles.
 const DEVICES_PER_TRANSACTION: usize = 100;
 
 impl DaiDeviceCheck {
     /// Every check.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
+        Self::EolOs,
+        Self::EndpointMissing,
+        Self::CriticalWithoutOwner,
+        Self::MobileInServerRange,
+        Self::PrivilegedGroupAdded,
+    ];
+    /// The checks that devices match.
+    const OF_DEVICES: [Self; 4] = [
         Self::EolOs,
         Self::EndpointMissing,
         Self::CriticalWithoutOwner,
@@ -117,6 +138,22 @@ impl DaiDeviceCheck {
             Self::EndpointMissing => 2,
             Self::CriticalWithoutOwner => 3,
             Self::MobileInServerRange => 4,
+            Self::PrivilegedGroupAdded => 5,
+        }
+    }
+
+    /// Returns the least and the most days the check looks back, `None` if it has no
+    /// such threshold.
+    fn day_limits(self) -> Option<(u32, u32)> {
+        match self {
+            Self::EndpointMissing => {
+                Some((DAI_ENDPOINT_MISSING_MIN_DAYS, DAI_ENDPOINT_MISSING_MAX_DAYS))
+            }
+            Self::PrivilegedGroupAdded => Some((
+                DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS,
+                DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS,
+            )),
+            Self::EolOs | Self::CriticalWithoutOwner | Self::MobileInServerRange => None,
         }
     }
 }
@@ -184,18 +221,29 @@ pub struct DaiServerRange {
     pub network: IpNet,
 }
 
-/// Which of the four checks a customer has on, with their thresholds.
+/// The settings of [`DaiDeviceCheck::PrivilegedGroupAdded`].
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DaiPrivilegedGroupAddedSettings {
+    pub enabled: bool,
+    /// The number of days after its addition in which a member matches,
+    /// [`DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS`] to
+    /// [`DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS`].
+    pub days: u32,
+}
+
+/// Which of the five checks a customer has on, with their thresholds.
 ///
 /// The [`Default`] is what a customer that never saved any has: `eol_os` and
 /// `critical_without_owner` on, `endpoint_missing` off with 7 days,
-/// `mobile_in_server_range` off without a range, and every grade floor
-/// medium.
+/// `mobile_in_server_range` off without a range, `privileged_group_added` on
+/// with 7 days, and every grade floor medium.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaiChecks {
     pub eol_os: DaiEolOsSettings,
     pub endpoint_missing: DaiEndpointMissingSettings,
     pub critical_without_owner: DaiCriticalWithoutOwnerSettings,
     pub mobile_in_server_range: DaiMobileInServerRangeSettings,
+    pub privileged_group_added: DaiPrivilegedGroupAddedSettings,
 }
 
 impl Default for DaiChecks {
@@ -216,6 +264,10 @@ impl Default for DaiChecks {
                 ranges: Vec::new(),
                 grade_floor: DaiGradeFloor::Medium,
             },
+            privileged_group_added: DaiPrivilegedGroupAddedSettings {
+                enabled: true,
+                days: DEFAULT_DAYS,
+            },
         }
     }
 }
@@ -229,6 +281,7 @@ impl DaiChecks {
             DaiDeviceCheck::EndpointMissing => self.endpoint_missing.enabled,
             DaiDeviceCheck::CriticalWithoutOwner => self.critical_without_owner.enabled,
             DaiDeviceCheck::MobileInServerRange => self.mobile_in_server_range.enabled,
+            DaiDeviceCheck::PrivilegedGroupAdded => self.privileged_group_added.enabled,
         }
     }
 
@@ -243,6 +296,9 @@ impl DaiChecks {
             }
             DaiDeviceCheck::MobileInServerRange => {
                 self.mobile_in_server_range != other.mobile_in_server_range
+            }
+            DaiDeviceCheck::PrivilegedGroupAdded => {
+                self.privileged_group_added != other.privileged_group_added
             }
         }
     }
@@ -261,9 +317,18 @@ impl DaiChecks {
 
     /// Checks the thresholds against their limits.
     fn check_limits(&self) -> Result<(), DaiCheckError> {
-        let days = self.endpoint_missing.days;
-        if !(DAI_ENDPOINT_MISSING_MIN_DAYS..=DAI_ENDPOINT_MISSING_MAX_DAYS).contains(&days) {
-            return Err(DaiCheckError::DaysOutOfRange { days });
+        for (check, days) in [
+            (DaiDeviceCheck::EndpointMissing, self.endpoint_missing.days),
+            (
+                DaiDeviceCheck::PrivilegedGroupAdded,
+                self.privileged_group_added.days,
+            ),
+        ] {
+            if let Some((least, most)) = check.day_limits()
+                && !(least..=most).contains(&days)
+            {
+                return Err(DaiCheckError::DaysOutOfRange { check, days });
+            }
         }
         let count = self.mobile_in_server_range.ranges.len();
         if count > DAI_SERVER_RANGES_MAX {
@@ -289,12 +354,11 @@ pub enum DaiCheckError {
     #[error("the expected revision is not the stored revision {stored}")]
     StaleRevision { stored: u64 },
     /// The number of days is not [`DAI_ENDPOINT_MISSING_MIN_DAYS`] to
-    /// [`DAI_ENDPOINT_MISSING_MAX_DAYS`].
-    #[error(
-        "endpoint_missing takes {DAI_ENDPOINT_MISSING_MIN_DAYS} to \
-         {DAI_ENDPOINT_MISSING_MAX_DAYS} days, not {days}"
-    )]
-    DaysOutOfRange { days: u32 },
+    /// [`DAI_ENDPOINT_MISSING_MAX_DAYS`] for `EndpointMissing`, or not
+    /// [`DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS`] to
+    /// [`DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS`] for `PrivilegedGroupAdded`.
+    #[error("the days of check {check:?} are out of range: {days}{}", day_range(*check))]
+    DaysOutOfRange { check: DaiDeviceCheck, days: u32 },
     /// There are more than [`DAI_SERVER_RANGES_MAX`] distinct ranges.
     #[error("mobile_in_server_range takes at most {DAI_SERVER_RANGES_MAX} ranges, not {count}")]
     TooManyRanges { count: usize },
@@ -304,6 +368,15 @@ pub enum DaiCheckError {
     /// The save turns on a check that has no source.
     #[error("check {check:?} cannot be turned on without a source")]
     NoSource { check: DaiDeviceCheck },
+}
+
+/// Returns the text that names the days `check` takes, empty if it takes none.
+fn day_range(check: DaiDeviceCheck) -> String {
+    check
+        .day_limits()
+        .map_or_else(String::new, |(least, most)| {
+            format!(" is not {least} to {most}")
+        })
 }
 
 /// Why a device matches a check.
@@ -342,9 +415,15 @@ pub enum DaiNotJudgedReason {
     /// `eol_os`: no end-of-support row covers what is known of the OS, or
     /// the evidence for the row found is not good enough.
     VersionUnknown,
-    /// `endpoint_missing`: each address an endpoint reported was active at
-    /// two or more sites, so the endpoint may be at another one.
+    /// `endpoint_missing`: an endpoint reported an address of the device, but may
+    /// have been at another site. Either it has no device, and each such address was
+    /// active at two or more sites, or it is on another device, and the site of its
+    /// report is undecided.
     SiteAmbiguous,
+    /// `endpoint_missing`: the device waits to be merged with another, or an endpoint
+    /// tells that the two may be one machine, so an endpoint of the other may be its
+    /// own.
+    EndpointUndecided,
 }
 
 /// What the last finished evaluation of a check found.
@@ -352,7 +431,8 @@ pub enum DaiNotJudgedReason {
 pub struct DaiCheckEvaluation {
     /// The time the evaluation was made at.
     pub evaluated_at: i64,
-    /// The number of devices that matched.
+    /// The number of devices that matched; for `privileged_group_added` that of the
+    /// members, one added to several groups counted once.
     pub matches: usize,
     /// The number of devices not judged, by reason; a reason that applied to
     /// none is absent.
@@ -377,7 +457,7 @@ pub struct DaiCheckStatus {
 pub struct DaiCustomerChecks {
     /// The settings, with the revision a save takes.
     pub settings: DaiCheckSettings,
-    /// Each of the four checks, in the order of [`DaiDeviceCheck::ALL`].
+    /// Each of the five checks, in the order of [`DaiDeviceCheck::ALL`].
     pub statuses: Vec<DaiCheckStatus>,
 }
 
@@ -482,6 +562,8 @@ struct Run {
     /// Whether `now` is in the customer's learning period.
     learning: bool,
     settings: CheckSettingsRow,
+    /// Whether the customer has one site in use, which `endpoint_missing` goes by.
+    has_single_site: bool,
     matcher: Matcher,
 }
 
@@ -589,7 +671,9 @@ impl Dai<'_> {
 
     /// Returns whether `check` has what it judges by at `now`: for `eol_os`
     /// an end-of-support row in `tables`, for `endpoint_missing` an endpoint
-    /// address of the customer last seen within 30 days.
+    /// address of the customer last seen within 30 days, for
+    /// `privileged_group_added` what
+    /// [`has_member_source`](Self::has_member_source) says.
     fn check_has_source(
         &self,
         check: DaiDeviceCheck,
@@ -604,6 +688,7 @@ impl Dai<'_> {
                 self.has_recent_endpoint_history(reader, customer, now)
             }
             DaiDeviceCheck::CriticalWithoutOwner | DaiDeviceCheck::MobileInServerRange => Ok(true),
+            DaiDeviceCheck::PrivilegedGroupAdded => self.has_member_source(reader, customer, now),
         }
     }
 
@@ -697,6 +782,7 @@ impl Dai<'_> {
             last_enabled_time: dai_settings.last_enabled_time,
             learning: is_learning(&dai_settings, now),
             settings: self.check_settings_in(&snapshot, customer)?,
+            has_single_site: self.has_single_site(&snapshot, customer)?,
             matcher: Matcher::new(tables),
         };
         #[cfg(test)]
@@ -722,10 +808,12 @@ impl Dai<'_> {
         #[cfg(test)]
         run_check_hook(CheckPoint::Marked, self.db)?;
         for check in DaiDeviceCheck::ALL {
-            let step = if judged.contains(&check) {
-                self.evaluate_check(&run, check, &judge, &subjects)?
-            } else {
+            let step = if !judged.contains(&check) {
                 self.clear_check(&run, check)?
+            } else if check == DaiDeviceCheck::PrivilegedGroupAdded {
+                self.evaluate_members(&run, &snapshot)?
+            } else {
+                self.evaluate_check(&run, check, &judge, &subjects)?
             };
             if step != Step::Continue {
                 return Ok(step);
@@ -898,6 +986,20 @@ impl Dai<'_> {
                 *not_judged.entry(reason).or_default() += 1;
             }
         }
+        self.finish_check(run, check, baseline, &seen, &not_judged)
+    }
+
+    /// Writes that `run` finished `check` with the devices `not_judged`. If it was a
+    /// `baseline`, its mark goes, and so does each of the marks `seen` in its snapshot
+    /// that has not moved since.
+    fn finish_check(
+        &self,
+        run: &Run,
+        check: DaiDeviceCheck,
+        baseline: bool,
+        seen: &BTreeMap<Uuid, u64>,
+        not_judged: &BTreeMap<DaiNotJudgedReason, usize>,
+    ) -> Result<Step> {
         let step = self.write_if(|txn| {
             let (step, mut state) = self.step_of_check(txn, run, check, baseline)?;
             if step == Step::Continue {
@@ -913,16 +1015,30 @@ impl Dai<'_> {
                     evaluated_at: run.now,
                     // Counted as stored: a merge or another evaluation may
                     // have changed them.
-                    matches: Self::scan(&self.check_matches, txn, &prefix)?.len(),
+                    matches: self.count_matches(txn, run.customer, check)?,
                     not_judged: not_judged.clone(),
                 });
-                Self::put_row(txn, &self.check_state, &prefix, &state)?;
+                Self::put_row(
+                    txn,
+                    &self.check_state,
+                    &check_key(run.customer, check),
+                    &state,
+                )?;
             }
             Ok((step, step == Step::Continue))
         })?;
         #[cfg(test)]
         run_check_hook(CheckPoint::StateWritten, self.db)?;
         Ok(step)
+    }
+
+    /// Returns the number of devices that match `check`, or, for
+    /// `privileged_group_added`, of members, as `txn` sees them.
+    fn count_matches(&self, txn: &Txn<'_>, customer: u32, check: DaiDeviceCheck) -> Result<usize> {
+        if check == DaiDeviceCheck::PrivilegedGroupAdded {
+            return self.count_matching_members(txn, customer);
+        }
+        Ok(Self::scan(&self.check_matches, txn, &check_key(customer, check))?.len())
     }
 
     /// Writes, in one transaction, the matches of `devices` as `judged` has
@@ -1005,6 +1121,12 @@ impl Dai<'_> {
     /// with a source is a baseline even if this one stops halfway.
     fn clear_check(&self, run: &Run, check: DaiDeviceCheck) -> Result<Step> {
         let prefix = check_key(run.customer, check);
+        let of_members = check == DaiDeviceCheck::PrivilegedGroupAdded;
+        let matches = if of_members {
+            &self.check_account_matches
+        } else {
+            &self.check_matches
+        };
         loop {
             let (step, left) = self.write_if(|txn| {
                 let step = self.step_of(txn, run)?;
@@ -1019,13 +1141,15 @@ impl Dai<'_> {
                 let mut opts = rocksdb::ReadOptions::default();
                 opts.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
                 let keys = txn
-                    .iter_rows(&self.check_matches, opts, rocksdb::IteratorMode::Start)
+                    .iter_rows(matches, opts, rocksdb::IteratorMode::Start)
                     .take(DEVICES_PER_TRANSACTION)
                     .map(|entry| Ok(entry.context("cannot read DAI check matches")?.0))
                     .collect::<Result<Vec<_>>>()?;
                 for key in &keys {
-                    self.device_in(txn, run.customer, decode_match_key(key)?)?;
-                    Self::delete_row(txn, &self.check_matches, key)?;
+                    if !of_members {
+                        self.device_in(txn, run.customer, decode_match_key(key)?)?;
+                    }
+                    Self::delete_row(txn, matches, key)?;
                 }
                 Ok(((step, !keys.is_empty()), has_state || !keys.is_empty()))
             })?;
@@ -1047,7 +1171,7 @@ impl Dai<'_> {
         survivor: Uuid,
         absorbed: &[Uuid],
     ) -> Result<()> {
-        for check in DaiDeviceCheck::ALL {
+        for check in DaiDeviceCheck::OF_DEVICES {
             let target = match_key(customer, check, survivor);
             let kept: Option<MatchRow> = Self::get_row(txn, &self.check_matches, &target)?;
             let mut earliest = kept.clone();
@@ -1076,7 +1200,11 @@ impl Dai<'_> {
     /// Deletes the customer's matches and states. Its settings and DAI
     /// settings are gone already, so no evaluation adds any more.
     pub(super) fn delete_customer_checks(&self, customer: u32) -> Result<()> {
-        for map in [&self.check_matches, &self.check_state] {
+        for map in [
+            &self.check_matches,
+            &self.check_account_matches,
+            &self.check_state,
+        ] {
             self.delete_prefix(map, &customer_key(customer))?;
         }
         Ok(())
@@ -1099,7 +1227,7 @@ impl Dai<'_> {
     }
 
     /// Returns the checks that are on by `settings` and that `device`
-    /// matches, as `reader` sees them.
+    /// matches, as `reader` sees them. `privileged_group_added` is never one of them.
     pub(super) fn device_checks_in(
         &self,
         reader: &(impl DaiRead + ?Sized),
@@ -1108,7 +1236,7 @@ impl Dai<'_> {
         settings: &CheckSettingsRow,
     ) -> Result<BTreeSet<DaiDeviceCheck>> {
         let mut checks = BTreeSet::new();
-        for check in DaiDeviceCheck::ALL {
+        for check in DaiDeviceCheck::OF_DEVICES {
             if settings.checks.is_enabled(check)
                 && reader
                     .value(&self.check_matches, &match_key(customer, check, device))

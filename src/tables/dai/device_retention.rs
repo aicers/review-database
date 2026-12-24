@@ -157,7 +157,8 @@ impl Dai<'_> {
         })?;
         self.expire_earlier_owners(starts)?;
         self.expire_names(now, starts)?;
-        self.expire_change_feed(starts)
+        self.expire_change_feed(starts)?;
+        self.expire_port_alerts(starts)
     }
 
     /// Changes, in transactions of at most [`ROWS_PER_TRANSACTION`] rows,

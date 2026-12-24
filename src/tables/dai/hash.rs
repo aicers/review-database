@@ -100,6 +100,18 @@ pub(super) fn endpoint_hash(endpoint: Uuid) -> Result<[u8; IDENTIFIER_HASH_LEN]>
         .context("a SHA-256 digest is shorter than an identifier hash")
 }
 
+/// Returns the hash that stands for the member of a privileged group with the SID `sid`
+/// where the SID itself is not shown: the first 16 bytes of SHA-256 over the encoding
+/// of it.
+pub(super) fn member_hash(sid: &str) -> Result<[u8; IDENTIFIER_HASH_LEN]> {
+    let encoded = encode(&sid).context("cannot encode the SID of a member")?;
+    digest::digest(&digest::SHA256, &encoded)
+        .as_ref()
+        .first_chunk::<IDENTIFIER_HASH_LEN>()
+        .copied()
+        .context("a SHA-256 digest is shorter than an identifier hash")
+}
+
 /// Returns the identifier hash of the machine account `account` in the log of the
 /// domain controller `dc`: the first 16 bytes of SHA-256 over the encoding of the
 /// two.

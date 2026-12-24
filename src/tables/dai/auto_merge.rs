@@ -542,7 +542,7 @@ impl Dai<'_> {
 
     /// Returns the customer's queued pairs as `reader` holds them, the one
     /// queued first first.
-    fn queued_pairs(
+    pub(super) fn queued_pairs(
         &self,
         reader: &(impl DaiRead + ?Sized),
         customer: u32,

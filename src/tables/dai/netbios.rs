@@ -610,7 +610,8 @@ impl Dai<'_> {
     /// deletes the account with its name index entries and writes its alias. Its
     /// changes stay under its own id. The survivor keeps its operator value, or takes
     /// that of the account if it has none. Its account evidence, its
-    /// SIDs, the evidence rows naming it and the aliases pointing at it are moved by
+    /// SIDs, the check matches and the evidence rows naming it and the aliases pointing
+    /// at it are moved by
     /// [`repoint_account_references`](Self::repoint_account_references).
     fn merge_account(
         &self,
@@ -690,8 +691,8 @@ impl Dai<'_> {
         )
     }
 
-    /// Moves, within `txn`, every account evidence row, SID, evidence row logon
-    /// key and alias of the customer naming an account `merged` maps to the
+    /// Moves, within `txn`, every account evidence row, SID, check match, evidence row
+    /// logon key and alias of the customer naming an account `merged` maps to the
     /// account it was merged into.
     ///
     /// Each row is read for update again before it is changed; one written
@@ -719,6 +720,7 @@ impl Dai<'_> {
             Self::delete_row(txn, &self.account_evidence, &key)?;
         }
         self.repoint_account_sids(txn, customer, merged)?;
+        self.repoint_account_matches(txn, customer, merged)?;
 
         let names_account = |row: &EvidenceRow| {
             row.logon

@@ -126,7 +126,8 @@ fn assert_as_listed(f: &Fixture, answer: &DaiResolveAnswer, device: Uuid) {
 fn a_device_subject_has_the_criticality_and_checks_of_the_device_list() {
     let (f, site) = resolvable();
     all_on(&f, &site);
-    let mut reversed = Check::ALL;
+    // No device matches the last one.
+    let [mut reversed @ .., _] = Check::ALL;
     reversed.reverse();
     for (n, addr, criticality, checks) in [
         (1, "10.0.0.1", None, &[][..]),

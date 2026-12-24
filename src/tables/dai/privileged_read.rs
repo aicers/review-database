@@ -81,6 +81,23 @@ fn is_well_known_group(sid: &str) -> bool {
             })
 }
 
+/// Returns whether the member `sid` is a group, given the SIDs `known` of the groups in
+/// the tables of domain controllers: it is that of a group, and leads to no account.
+pub(super) fn is_group_member(
+    dai: &Dai<'_>,
+    reader: &(impl DaiRead + ?Sized),
+    customer: u32,
+    sid: &str,
+    known: &BTreeSet<&str>,
+) -> Result<bool> {
+    if !is_well_known_group(sid) && !known.contains(sid) {
+        return Ok(false);
+    }
+    let account: Option<AccountSid> =
+        Dai::value_in(reader, &dai.account_sids, &name_key(customer, sid))?;
+    Ok(account.is_none())
+}
+
 /// The groups of the accounts one read returns. It reads the group tables of the domain
 /// controllers once, and only if an account is in a group.
 pub(super) struct GroupReads<'r, R: ?Sized> {
@@ -174,14 +191,7 @@ impl Dai<'_> {
             .map(|(sid, members)| {
                 let mut group_members = 0;
                 for member in &members {
-                    if (is_well_known_group(member) || known.contains(member.as_str()))
-                        && Self::value_in::<AccountSid>(
-                            &snapshot,
-                            &self.account_sids,
-                            &name_key(customer, member),
-                        )?
-                        .is_none()
-                    {
+                    if is_group_member(self, &snapshot, customer, member, &known)? {
                         group_members += 1;
                     }
                 }

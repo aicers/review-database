@@ -15,6 +15,7 @@ use crate::{
     tables::{DAI_ACCOUNT_CHANGES, DAI_PRIVILEGED_BASELINES, DAI_PRIVILEGED_MEMBERS},
 };
 
+mod added_tests;
 mod administrator_tests;
 mod member_account_tests;
 mod member_retention_tests;

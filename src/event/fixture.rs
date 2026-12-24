@@ -8,11 +8,12 @@ use std::{
 
 use jiff::Timestamp;
 use review_protocol::types::{
-    Detail, DetectionEvent, DetectionModel, EndpointRole, EventCategory, PortScanDetail,
-    PrimarySubject, RawEventBody, RawEventKind, RelatedIp, Target, ThreatRole, TimeWindow,
+    Detail, DetectionEvent, DetectionModel, EndpointRole, EventCategory, HostStateChange,
+    HostStateChangeDetail, PortScanDetail, PrimarySubject, RawEventBody, RawEventKind, RelatedIp,
+    Target, ThreatRole, TimeWindow,
     raw_event::{
-        self, AuditRecord, CaptureOrigin, CollectionMode, EndpointHeader, EventData, LogField,
-        LogValue, NetStateSource, OsFamily,
+        self, AuditRecord, CaptureOrigin, CollectionMode, EndpointHeader, EventData,
+        HostStateValue, LogField, LogValue, NetStateSource, OsFamily,
     },
 };
 use uuid::Uuid;
@@ -1127,6 +1128,43 @@ pub(crate) fn endpoint_event(
     let mut event = subject_event(endpoint(ips, default_route_ip), related_ips);
     event.sensor = Some(endpoint_sensor());
     event
+}
+
+/// A detection at `time`, in nanoseconds since the UNIX epoch, that the endpoint
+/// [`ENDPOINT_ID`] newly opened the port of `key`, the fields of the row's key.
+pub(crate) fn opened_port(time: i64, key: Vec<(&str, HostStateValue)>) -> DetectionEvent {
+    let mut event = endpoint_event(&["10.0.0.1"], None, Vec::new());
+    event.time = Timestamp::from_nanosecond(i128::from(time)).expect("in range");
+    event.detection_model = DetectionModel::HostStateChange;
+    event.raw_event_kind = RawEventKind::HostState;
+    event.detail = Detail::HostStateChange(HostStateChangeDetail {
+        table: "listening_port".to_string(),
+        change: HostStateChange::Added,
+        key: key
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect(),
+        before: None,
+        after: Vec::new(),
+        baseline_snapshot: 1,
+        baseline_time: time,
+        snapshot: 2,
+        truncated: 0,
+    });
+    event
+}
+
+/// The key of a listening port.
+pub(crate) fn port_key(
+    protocol: &str,
+    address: &str,
+    port: i64,
+) -> Vec<(&'static str, HostStateValue)> {
+    vec![
+        ("protocol", HostStateValue::Text(protocol.to_string())),
+        ("address", HostStateValue::Text(address.to_string())),
+        ("port", HostStateValue::Int(port)),
+    ]
 }
 
 /// A `PortScan` detection about `primary`, from [`SENSOR`] at [`time`].

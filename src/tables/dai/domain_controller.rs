@@ -74,6 +74,9 @@ pub(super) const DOMAIN_CONTROLLER: &str = "domain_controller";
 pub(super) const RECENT_AGE: i64 = 3 * HOUR;
 /// One hour, in nanoseconds.
 const HOUR: i64 = DAY / 24;
+/// How long after it was last seen a record of the log of a DC shows that the log is
+/// read: 30 days.
+const SOURCE_AGE: i64 = 30 * DAY;
 /// The least time by which the seen time of the latest record of the log of an
 /// endpoint moves: 1 hour.
 const RECORD_STEP: i64 = HOUR;
@@ -846,6 +849,41 @@ impl Dai<'_> {
             }
         }
         Ok(tables)
+    }
+
+    /// Returns whether a confirmed DC can tell at `now` who is added to a privileged
+    /// group, as `reader` sees it: it has a usable group table, or a record of its log
+    /// was last seen within [`SOURCE_AGE`].
+    pub(super) fn has_member_source(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        customer: u32,
+        now: i64,
+    ) -> Result<bool> {
+        let settings: DaiSettings =
+            Self::value_in(reader, &self.settings, &customer_key(customer))?.unwrap_or_default();
+        let oldest = now.saturating_sub(SOURCE_AGE);
+        for (key, value) in Self::scan(&self.endpoints, reader, &customer_key(customer))? {
+            let row: EndpointRow = super::super::deserialize(&value)?;
+            // One without the first mark is no confirmed DC now either.
+            if row.dc_first_confirmed.is_none() {
+                continue;
+            }
+            let (_, endpoint) = decode_endpoint_key(&key)?;
+            let has_record = row.dc_last_seen.is_some_and(|seen| seen >= oldest);
+            let tells = has_record
+                || self
+                    .host_table_head_seen_by(reader, customer, groups_of(endpoint))?
+                    .is_some_and(|head| row.is_usable(head.confirmed_at, now));
+            if tells
+                && self
+                    .controller_seen_by(reader, (customer, endpoint), now)?
+                    .is_confirmed(&settings)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     // ---- Reading ----

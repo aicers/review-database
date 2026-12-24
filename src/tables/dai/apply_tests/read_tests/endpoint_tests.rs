@@ -1958,4 +1958,5 @@ fn a_backup_keeps_the_endpoint_tables() {
 }
 
 mod link_tests;
+mod port_alert_tests;
 mod replay_tests;
