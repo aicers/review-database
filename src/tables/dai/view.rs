@@ -650,16 +650,16 @@ impl Dai<'_> {
         Ok(sites)
     }
 
-    /// Returns the bindings of (`customer`, `site`, `ip`) as `snapshot`
-    /// holds them, as (start, row) in start order.
+    /// Returns the bindings of (`customer`, `site`, `ip`) as `reader`
+    /// sees them, as (start, row) in start order.
     pub(super) fn address_bindings(
         &self,
-        snapshot: &Snapshot<'_, impl rocksdb::DBAccess>,
+        reader: &(impl DaiRead + ?Sized),
         customer: u32,
         site: &str,
         ip: IpAddr,
     ) -> Result<Vec<(i64, BindingRow)>> {
-        Self::scan(&self.bindings, snapshot, &address_key(customer, site, ip))?
+        Self::scan(&self.bindings, reader, &address_key(customer, site, ip))?
             .into_iter()
             .map(|(key, value)| {
                 let (_, _, _, start) = decode_binding_key(&key)?;

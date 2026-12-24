@@ -130,22 +130,24 @@
 //! bringing the devices of every customer to the applied classification pack
 //! has come; see `recompute`.
 //!
-//! Nine more hold the accounts that slot application derives from O4, O5
-//! and O6 and that the logons of endpoints name (see `host_account`), the
-//! devices they used, and the `NetBIOS` domains and realms it learns; see
-//! `account`, `account_device` and `netbios`:
+//! Ten more hold the accounts that slot application derives from O4, O5
+//! and O6 and that the logons and tickets of endpoints name (see `host_account`),
+//! the devices they used, their SIDs, and the `NetBIOS` domains and realms it
+//! learns; see `account`, `account_device`, `account_sid` and `netbios`:
 //!
 //! - `dai accounts`: each account, keyed by (customer, account id);
 //! - `dai account names` and `dai account bare names`: the account of each
 //!   canonical name, or of each endpoint and name for an account local to an
 //!   endpoint, and the non-machine domain accounts of each name part;
 //! - `dai account evidence`: the authenticated logons of non-machine
-//!   accounts, keyed by (customer, site, IP, time, account id);
+//!   accounts, keyed by (customer, site, IP, time, account id, source);
 //! - `dai logons`: the logon counts of each account, keyed by (customer,
 //!   account id, date, source subject, target subject, protocol);
 //! - `dai account devices`: the first and last time each non-machine account
 //!   used each device, by a logon or a RADIUS session, keyed by (customer,
 //!   account id, device);
+//! - `dai account sids`: the account that a confirmed domain controller last
+//!   named with each SID, and when, keyed by (customer, SID);
 //! - `dai netbios pending`: the authenticated NTLM and Kerberos logons
 //!   awaiting a partner, keyed by (customer, site, IP, slot start, kind);
 //! - `dai netbios realms`: the operator's realm and the learned realms of
@@ -220,7 +222,8 @@
 //!   last, the hardware last taken over, the VDI state, the audit policy, the
 //!   OS family, the duplicated key mark and the operator mark of each endpoint,
 //!   when its first interface table was received and when devices were merged
-//!   because of it, keyed by (customer, endpoint);
+//!   because of it, and what it is as a domain controller (see
+//!   `domain_controller`), keyed by (customer, endpoint);
 //! - `dai endpoint hardware`: the endpoints that have each hardware identifier
 //!   now, keyed by (customer, identifier kind and value, endpoint).
 //!
@@ -237,9 +240,14 @@
 //!
 //! One more, `dai host evidence`, holds the binding evidence that does not come
 //! from sensors: the stretches in which an endpoint reported one of its own
-//! addresses, keyed by (customer, site, IP, first time, kind, identifier hash).
-//! See `host_evidence` for the rows, `endpoint_binding` for which reports count,
-//! and `binding` for what they do.
+//! addresses, and the machine accounts domain controllers logged, keyed by
+//! (customer, site, IP, first time, kind, identifier hash). See `host_evidence` for
+//! the rows, `endpoint_binding` for which reports count, and `binding` for what
+//! they do.
+//!
+//! One more, `dai domains`, holds the DNS name of each directory domain and when a
+//! confirmed domain controller last stated it, keyed by (customer, domain SID); see
+//! `domain_controller`.
 //!
 //! Six more hold active query settings and display-only results; see `active_query`:
 //!
@@ -285,6 +293,7 @@
 mod account;
 mod account_device;
 mod account_read;
+mod account_sid;
 pub use account_read::{
     DAI_ACCOUNT_HISTORY_MAX_ROWS, DAI_ACCOUNT_LOGON_DAYS, DAI_ACCOUNT_LOGON_MAX_ROWS,
     DAI_ACCOUNT_SEARCH_MIN_CHARS, DAI_ACCOUNTS_BY_ID_MAX_IDS, DAI_SEARCH_MAX_ACCOUNTS,
@@ -307,6 +316,7 @@ mod cursor;
 mod device;
 mod device_read;
 mod device_retention;
+mod domain_controller;
 mod duplicate_candidate;
 mod endpoint;
 mod endpoint_binding;
@@ -401,6 +411,7 @@ pub use self::device_read::{
     DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware,
     DaiSoftwareProduct, DaiSoftwareProductVersion, DaiTimeRange,
 };
+pub use self::domain_controller::{DaiDomainController, DaiStatedDomain};
 pub use self::duplicate_candidate::{
     DaiDuplicateCandidate, DaiDuplicateCandidateError, DaiDuplicateCandidatePageKey,
     DaiDuplicateCandidateState, DaiDuplicateDevice, DaiDuplicateEvidence, DaiSharedFingerprint,
@@ -917,6 +928,9 @@ pub enum DaiConfigError {
         "{server}, which the row of network {network} names, is not an endpoint of the customer"
     )]
     NotEndpointOfCustomer { network: IpNet, server: Uuid },
+    /// The endpoint is unknown or belongs to another customer.
+    #[error("{endpoint} is not an endpoint of the customer")]
+    UnknownEndpoint { endpoint: Uuid },
     /// A `NetBIOS` realm table entry's domain or realm is empty after
     /// trimming, or contains one of `\`, `@` and `=`.
     #[error("the NetBIOS realm entry {domain:?} -> {realm:?} has an empty or invalid name")]
@@ -1178,8 +1192,9 @@ thread_local! {
     /// application of host observations, the next store of an endpoint's
     /// report that writes, the next processing of endpoints, the next
     /// transaction of the retention that takes VDI endpoints off their devices,
-    /// or the last transaction of the next customer deletion that deletes its
-    /// settings, commits.
+    /// the next settings save that turns `HostState` on, or the last
+    /// transaction of the next customer deletion that deletes its settings,
+    /// commits.
     static BEFORE_COMMIT: std::cell::RefCell<Option<TestHook>> =
         const { std::cell::RefCell::new(None) };
     /// A hook the tests run once, in the thread that set it, in the next
@@ -1538,6 +1553,7 @@ pub(crate) struct Dai<'d> {
     account_bare_names: Map<'d>,
     account_evidence: Map<'d>,
     account_devices: Map<'d>,
+    account_sids: Map<'d>,
     logons: Map<'d>,
     logon_sessions: Map<'d>,
     account_sessions: Map<'d>,
@@ -1576,11 +1592,13 @@ pub(crate) struct Dai<'d> {
     merge_queue: Map<'d>,
     merge_blocks: Map<'d>,
     host_evidence: Map<'d>,
+    domains: Map<'d>,
 }
 
 impl<'d> Dai<'d> {
     /// Opens the DAI tables, or returns `None` if one of them does not
     /// exist.
+    #[allow(clippy::too_many_lines)] // One line per table.
     pub(crate) fn open(db: &'d OptimisticTransactionDB) -> Option<Self> {
         Some(Self {
             db,
@@ -1645,6 +1663,7 @@ impl<'d> Dai<'d> {
             account_bare_names: Map::open(db, super::DAI_ACCOUNT_BARE_NAMES)?,
             account_evidence: Map::open(db, super::DAI_ACCOUNT_EVIDENCE)?,
             account_devices: Map::open(db, super::DAI_ACCOUNT_DEVICES)?,
+            account_sids: Map::open(db, super::DAI_ACCOUNT_SIDS)?,
             logons: Map::open(db, super::DAI_LOGONS)?,
             logon_sessions: Map::open(db, super::DAI_LOGON_SESSIONS)?,
             account_sessions: Map::open(db, super::DAI_ACCOUNT_SESSIONS)?,
@@ -1681,6 +1700,7 @@ impl<'d> Dai<'d> {
             merge_queue: Map::open(db, super::DAI_MERGE_QUEUE)?,
             merge_blocks: Map::open(db, super::DAI_MERGE_BLOCKS)?,
             host_evidence: Map::open(db, super::DAI_HOST_EVIDENCE)?,
+            domains: Map::open(db, super::DAI_DOMAINS)?,
         })
     }
 
@@ -1992,6 +2012,10 @@ impl<'d> Dai<'d> {
                 Self::delete_row(txn, &self.host_status, &customer_key(customer_id))?;
             }
             self.put_settings(txn, customer_id, &settings)?;
+            let host_state = DaiObservationKind::HostState;
+            if settings.is_kind_enabled(host_state) && !stored.is_kind_enabled(host_state) {
+                self.confirm_controllers(txn, customer_id, &settings, now)?;
+            }
             Ok(settings)
         })
     }

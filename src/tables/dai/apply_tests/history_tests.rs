@@ -337,8 +337,14 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
         ),
         (
             tables::DAI_ACCOUNT_EVIDENCE,
-            account_evidence_key(customer, "site", addr, time, id(1)),
-            serialize(&AccountEvidenceSource::Ntlm).unwrap(),
+            account_evidence_key(
+                customer,
+                ("site", addr),
+                time,
+                id(1),
+                AccountEvidenceSource::Ntlm,
+            ),
+            serialize(&()).unwrap(),
         ),
         (
             tables::DAI_ACCOUNT_ALIASES,
@@ -727,7 +733,7 @@ fn accounts_and_named(f: &Fixture) -> (BTreeSet<Uuid>, BTreeSet<Uuid>) {
     named.extend(
         rows(tables::DAI_ACCOUNT_EVIDENCE)
             .iter()
-            .map(|(key, _)| decode_account_evidence_key(key).unwrap().4),
+            .map(|(key, _)| decode_account_evidence_key(key).unwrap().account),
     );
     named.extend(rows(tables::DAI_ACCOUNT_ALIASES).iter().map(|(_, value)| {
         tables::deserialize::<AccountAliasRow>(value)

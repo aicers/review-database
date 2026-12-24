@@ -1,5 +1,5 @@
-//! The accounts that the logons of applied host observations name: which
-//! account it is, local to the endpoint or of a domain, and its creation.
+//! The accounts that the logons and tickets of applied host observations name:
+//! which account it is, local to the endpoint or of a domain, and its creation.
 //!
 //! The rules are those
 //! [`Store::apply_dai_host_observations`](crate::Store::apply_dai_host_observations)
@@ -8,21 +8,30 @@
 //! application, not per observation, from one snapshot, so that the head and
 //! the rows of a table replaced meanwhile are of one state.
 //!
-//! No error message or log line here holds an account name or a host name.
+//! An account with a SID of a domain in `dai domains` (see `domain_controller`) is
+//! a domain account by its DNS name, whatever else a record says of its domain.
+//! These rows are read for update.
+//!
+//! No error message or log line here holds an account name, a host name, a domain
+//! name or a SID.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use review_protocol::types::{
     DaiHostLogonPhase, DaiHostLogonWay, DaiHostObservationBody, DaiHostOsFamily, DaiHostRows,
-    DaiHostTable, DaiHostTableId, HostAccountName,
+    DaiHostTable, DaiHostTableId, DaiHostTicket, HostAccountName,
 };
 use uuid::Uuid;
 
 use super::{
     Dai, DaiRead, DaiSettings, Snapshot, Txn,
-    account::{CanonicalName, TextSource, canonical_name, caps_account_creation, local_name},
+    account::{
+        ACCOUNT_CAP, CanonicalName, DC_ACCOUNT_CAP, TextSource, canonical_name,
+        caps_account_creation, local_name,
+    },
     cursor::{DAY, date_of},
+    domain_controller::{DOMAIN_CONTROLLER, DcBelief, domain_of_sid},
     host::ObservationRow,
     host_state::TableHead,
 };
@@ -32,8 +41,6 @@ use crate::Map;
 const TABLE_AGE: i64 = 30 * DAY;
 /// The domains, in uppercase, of the accounts of a Microsoft service.
 const SERVICE_DOMAINS: [&str; 2] = ["AZUREAD", "MICROSOFTACCOUNT"];
-/// The role a domain controller gives as its `domain_role`.
-const DOMAIN_CONTROLLER: &str = "domain_controller";
 /// What a Windows record holds in place of a domain it lacks.
 const NO_DOMAIN: &str = "-";
 /// The most characters of a host name that count, those of a `NetBIOS` name.
@@ -74,6 +81,10 @@ pub(super) struct HostAccounts<'a> {
     now: i64,
     windows: HashMap<Uuid, WindowsHost>,
     linux: HashMap<Uuid, LinuxUsers>,
+    /// What the records of the domain controller log of each endpoint are worth.
+    beliefs: HashMap<Uuid, DcBelief>,
+    /// The DNS name of the domain of each domain SID looked up, if it is known.
+    domains: HashMap<String, Option<String>>,
 }
 
 impl<'a> HostAccounts<'a> {
@@ -101,6 +112,8 @@ impl<'a> HostAccounts<'a> {
             now,
             windows: HashMap::new(),
             linux: HashMap::new(),
+            beliefs: HashMap::new(),
+            domains: HashMap::new(),
         }))
     }
 
@@ -126,10 +139,35 @@ impl<'a> HostAccounts<'a> {
             DaiHostOsFamily::Windows => self.named_by_windows(endpoint, reported)?,
             DaiHostOsFamily::Linux => self.named_by_linux(endpoint, reported)?,
         };
-        let Some(named) = named else {
-            return Ok(None);
-        };
+        match named {
+            Some(named) => self.take(endpoint, named, reported, row),
+            None => Ok(None),
+        }
+    }
 
+    /// Finds the domain account `canonical`, which a ticket in the domain controller
+    /// log of `endpoint`, stored as `row`, names as `reported`, or creates it, as
+    /// [`apply`](Self::apply) does.
+    pub(super) fn apply_ticket(
+        &mut self,
+        endpoint: Uuid,
+        canonical: CanonicalName,
+        reported: &HostAccountName,
+        row: &ObservationRow,
+    ) -> Result<Option<Uuid>> {
+        self.take(endpoint, Named::Domain(canonical), reported, row)
+    }
+
+    /// Returns the account `named`, which the observation `row` of `endpoint`
+    /// reports as `reported`, with that as a form and its times widened, creating
+    /// it if there is none and the daily cap of the endpoint allows it.
+    fn take(
+        &mut self,
+        endpoint: Uuid,
+        named: Named,
+        reported: &HostAccountName,
+        row: &ObservationRow,
+    ) -> Result<Option<Uuid>> {
         let (dai, txn, customer) = (self.dai, self.txn, self.customer);
         let form = reported.name.trim();
         let (first, last) = (row.first_seen, row.last_seen);
@@ -137,10 +175,15 @@ impl<'a> HostAccounts<'a> {
             dai.widen_account(txn, customer, account, form, first, last)?;
             return Ok(Some(account));
         }
-        if caps_account_creation(&self.settings, self.now)
-            && !dai.take_endpoint_account_creation(txn, customer, endpoint, date_of(self.now)?)?
-        {
-            return Ok(None);
+        if caps_account_creation(&self.settings, self.now) {
+            let cap = match self.belief(endpoint)? {
+                DcBelief::Confirmed => DC_ACCOUNT_CAP,
+                DcBelief::Ignored | DcBelief::Unchecked | DcBelief::Undecided => ACCOUNT_CAP,
+            };
+            let date = date_of(self.now)?;
+            if !dai.take_endpoint_account_creation(txn, customer, endpoint, date, cap)? {
+                return Ok(None);
+            }
         }
         let account = match named {
             Named::Existing(account) => account,
@@ -178,14 +221,24 @@ impl<'a> HostAccounts<'a> {
         }
     }
 
+    /// Returns what the records of the domain controller log of `endpoint` are
+    /// worth, decided the first time.
+    ///
+    /// The caller has read the row of the endpoint and the head of its os table for
+    /// update before [`new`](Self::new).
+    pub(super) fn belief(&mut self, endpoint: Uuid) -> Result<DcBelief> {
+        if let Some(belief) = self.beliefs.get(&endpoint) {
+            return Ok(*belief);
+        }
+        let (dai, settings) = (self.dai, &self.settings);
+        let belief = dai.dc_belief(&self.snapshot, self.customer, endpoint, settings, self.now)?;
+        self.beliefs.insert(endpoint, belief);
+        Ok(belief)
+    }
+
     /// Returns the customer's settings.
     pub(super) fn settings(&self) -> &DaiSettings {
         &self.settings
-    }
-
-    /// Returns the snapshot that what is stored of an endpoint is read from.
-    pub(super) fn snapshot(&self) -> &Snapshot<'a> {
-        &self.snapshot
     }
 
     /// Returns whether `map` has a row under `key`.
@@ -218,13 +271,11 @@ impl<'a> HostAccounts<'a> {
         endpoint: Uuid,
         reported: &HostAccountName,
     ) -> Result<Option<Named>> {
+        if let Some(realm) = self.known_domain(reported)? {
+            return Ok(in_known_domain(reported, &realm).map(Named::Domain));
+        }
         let name = reported.name.as_str();
-        let domain = reported
-            .domain
-            .as_deref()
-            .map(str::trim)
-            .filter(|domain| *domain != NO_DOMAIN)
-            .unwrap_or_default();
+        let domain = windows_domain(reported);
         let compared = domain.to_ascii_uppercase();
         if SERVICE_DOMAINS.contains(&compared.as_str()) {
             return self.domain_account(CanonicalName::of_domain(domain, name));
@@ -249,6 +300,9 @@ impl<'a> HostAccounts<'a> {
         endpoint: Uuid,
         reported: &HostAccountName,
     ) -> Result<Option<Named>> {
+        if let Some(realm) = self.known_domain(reported)? {
+            return Ok(in_known_domain(reported, &realm).map(Named::Domain));
+        }
         let name = reported.name.as_str();
         let domain = reported.domain.as_deref().map_or("", str::trim);
         if !domain.is_empty() || name.contains(SEPARATORS) {
@@ -270,6 +324,47 @@ impl<'a> HostAccounts<'a> {
             return Ok(Some(Named::Existing(account)));
         }
         Ok(Some(Named::Local(local)))
+    }
+
+    /// Returns the canonical name of the domain account that a ticket of the kind
+    /// `ticket` in the log of a domain controller reports as `reported`, or `None`
+    /// if the name names none.
+    ///
+    /// The domain of a service ticket, and any with a dot, is a realm, and the name
+    /// is that of an O4. Otherwise it is that of an O5. It is never local: a domain
+    /// controller has no local accounts, whatever its host name is.
+    pub(super) fn named_by_ticket(
+        &mut self,
+        reported: &HostAccountName,
+        ticket: DaiHostTicket,
+    ) -> Result<Option<CanonicalName>> {
+        if let Some(realm) = self.known_domain(reported)? {
+            return Ok(in_known_domain(reported, &realm));
+        }
+        let domain = windows_domain(reported);
+        let source = if ticket == DaiHostTicket::Service || domain.contains('.') {
+            TextSource::Kerberos { realm: domain }
+        } else {
+            TextSource::Ntlm { domain }
+        };
+        canonical_name(&reported.name, source)
+            .map(|unmapped| self.dai.mapped_name(self.txn, self.customer, unmapped))
+            .transpose()
+    }
+
+    /// Returns the DNS name of the domain the SID of `reported` is of, or `None`
+    /// without a SID or if the domain is not known.
+    fn known_domain(&mut self, reported: &HostAccountName) -> Result<Option<String>> {
+        let Some(sid) = reported.sid.as_deref().and_then(domain_of_sid) else {
+            return Ok(None);
+        };
+        if let Some(name) = self.domains.get(sid) {
+            return Ok(name.clone());
+        }
+        let stored = self.dai.domain_in(self.txn, self.customer, sid)?;
+        let name = stored.map(|stored| stored.name);
+        self.domains.insert(sid.to_string(), name.clone());
+        Ok(name)
     }
 
     /// Returns the domain account of `unmapped`, a canonical name before any
@@ -381,6 +476,24 @@ impl<'a> HostAccounts<'a> {
         let id = DaiHostTableId { endpoint, table };
         self.dai.host_table_rows(&self.snapshot, self.customer, id)
     }
+}
+
+/// Returns the domain a Windows endpoint reports for `reported`, or an empty text
+/// without one.
+fn windows_domain(reported: &HostAccountName) -> &str {
+    reported
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|domain| *domain != NO_DOMAIN)
+        .unwrap_or_default()
+}
+
+/// Returns the canonical name of `reported` in the domain with the DNS name
+/// `realm`, which its SID tells: whatever domain the name itself holds is left
+/// out.
+fn in_known_domain(reported: &HostAccountName, realm: &str) -> Option<CanonicalName> {
+    canonical_name(&reported.name, TextSource::AccountString).map(|name| name.in_realm(realm))
 }
 
 /// Returns what of a host name counts: at most [`HOST_NAME_CHARS`] characters

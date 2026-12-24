@@ -37,8 +37,9 @@
 //! at a time, the *extractor*, sends for each customer. An endpoint is no DAI
 //! sensor: host evidence has no cursor, configuration epoch or resolver
 //! point, never causes an evidence gap, and changes nothing that
-//! [`Store::dai_resolve`] and [`Store::dai_collection_status`] answer. Nor
-//! does an endpoint have a site; see "The sites of endpoint addresses" below.
+//! [`Store::dai_collection_status`] answers but the accounts a server that is a
+//! domain controller was refused. Nor does an endpoint have a site; see "The sites
+//! of endpoint addresses" below.
 //!
 //! The *host kinds* are `DcLog` (O13, domain controller logs), `WindowsLogon`
 //! (O14), `LinuxLogon` (O15) and `HostState` (O16, host state tables; see
@@ -54,16 +55,19 @@
 //!   the order of slot start. [`Store::dai_host_backlog`] lists the customers
 //!   that have such rows;
 //! - *applied*;
-//! - *waiting*: it is the end of a logon that closes no session yet. It is not
-//!   in the backlog, and its row keeps the time it began to wait. It becomes
-//!   applied once it closes a session or has waited for too long.
+//! - *waiting*: it is the end of a logon that closes no session yet, or a record
+//!   of the log of an endpoint of which nothing tells yet whether it is a domain
+//!   controller. It is not in the backlog, and its row keeps the time it began to
+//!   wait. The end of a logon becomes applied once it closes a session or has
+//!   waited for too long; the other becomes unapplied again, see "Domain
+//!   controllers" below.
 //!
 //! Applying an observation marks it. A logon that started, or one over the
 //! network, also finds or creates the account it names; see "The accounts of
 //! endpoints" below. Logons and `sudo` use make and end sessions and are counted,
-//! and the end of a logon can wait; see "Logon sessions" below. The observations
-//! of domain controllers (O13) have no effect yet, and none changes a device or a
-//! binding.
+//! and the end of a logon can wait; see "Logon sessions" below. None of these
+//! changes a device or a binding. What the observations of domain controllers (O13)
+//! do is under "Domain controllers" below.
 //!
 //! `dai host status` holds, per customer, the agent that is or last was the
 //! extractor and its last status, and `dai host gaps` the time ranges whose
@@ -176,7 +180,14 @@
 //! `confirmed_at` is within the last 30 days and later than the time until which
 //! the endpoint's key last counted as duplicated.
 //!
-//! For **Windows** the first of these rules that applies:
+//! If the account has a SID, of whatever kind the observation is, and the SID without
+//! its last part is that of a domain in `dai domains` (see "Domain controllers"
+//! below), it is the domain account `NAME@<DNS name>` of that domain. NAME is the name
+//! part of the reported name by the rules for an O6. This comes before all that
+//! follow, so a logon and a ticket of one user are one account, whichever form of the
+//! domain they carry. The names sensors see have no SID and never go by this.
+//!
+//! For **Windows** otherwise the first of these rules that applies:
 //!
 //! 1. the domain is `AzureAD` or `MicrosoftAccount`, ignoring case: the domain
 //!    account `DOMAIN\NAME`, NAME being the whole name, even with an `@`;
@@ -191,7 +202,7 @@
 //!    most 15 characters, ignoring ASCII case;
 //! 5. otherwise a domain account.
 //!
-//! For **Linux** the first of these:
+//! For **Linux** otherwise the first of these:
 //!
 //! 1. the observation has a domain, or the name holds a `\` or `@` anywhere: a
 //!    domain account;
@@ -216,12 +227,13 @@
 //! observation. The end of another logon and a `Sudo` change no account.
 //!
 //! The observations of one endpoint create at most 200 accounts per UTC day of
-//! the application time, local and domain ones together. Past that, each that
-//! would create one creates none and adds 1 to the endpoint's refused count of
-//! the date, which [`Store::dai_host_collection_status`] gives; accounts that
-//! exist are still found. As for responding servers, there is no cap and nothing
-//! is counted until 7 days after the customer's `first_enabled_time`. The caps
-//! of the servers are counted apart.
+//! the application time, local and domain ones together, or 10,000 while it is a
+//! confirmed domain controller. Past that, each that would create one creates none
+//! and adds 1 to the endpoint's refused count of the date, which
+//! [`Store::dai_host_collection_status`] gives; accounts that exist are still found.
+//! As for responding servers, there is no cap and nothing is counted until 7 days
+//! after the customer's `first_enabled_time`. The caps of the servers are counted
+//! apart.
 //!
 //! ## Limits
 //!
@@ -354,6 +366,10 @@
 //! | 9 | `Ssh` | Linux sessions of the way `Ssh` |
 //! | 10 | `LinuxConsole` | Linux sessions of the way `Console` |
 //! | 11 | `Sudo` | `Sudo` |
+//! | 12 | `KerberosDc` | tickets in the log of a domain controller |
+//!
+//! Sensors count under Kerberos (0) the same authentications that a domain
+//! controller logs, so the numbers of 0 and 12 must not be added up.
 //!
 //! - A new session counts one, on the date of its start. A `Network` logon and a
 //!   `Sudo` count as many as the `count` of the observation, on the date of its
@@ -440,11 +456,141 @@
 //! The rule for an endpoint's own address decides the site of the reports of
 //! endpoints, which records the addresses without one; see "Addresses endpoints
 //! report" below. The rule for an address in a server's record decides that of
-//! the remote subject of a logon. The lookup also serves [`Store::dai_resolve`],
-//! when an item's sensors name an endpoint id.
+//! the remote subject of a logon and of the client of a ticket. The lookup also
+//! serves [`Store::dai_resolve`], when an item's sensors name an endpoint id.
 //!
 //! An online restore refuses an older backup lacking either table, without a
 //! format-version change or migration.
+//!
+//! # Domain controllers
+//!
+//! A domain controller (DC) logs every Kerberos ticket it issues, with the account
+//! and the address of the client. Enrolled DCs send these records as observations of
+//! the kind `DcLog` (O13). What a DC says about names and SIDs concerns every account
+//! of the customer, so an endpoint is believed only if its own host state says that it
+//! is a DC, and an operator can overrule that.
+//!
+//! Two tables hold what DCs tell, `dai domains` and `dai account sids`. An online
+//! restore refuses an older backup lacking either, without a format-version change or
+//! migration.
+//!
+//! ## Which endpoints are believed
+//!
+//! An os or group table is *usable* as for "Which account a logon names". A group table
+//! is *recent* if it is usable, complete, and its `confirmed_at` is at most 3 hours
+//! before "now". An endpoint is a **confirmed DC** if `HostState` is on for the
+//! customer, its usable os table has the `domain_role` `domain_controller`, and no
+//! operator denied it.
+//!
+//! When a `DcLog` observation is applied, the first line that matches decides:
+//!
+//! | Endpoint | Effect |
+//! | --- | --- |
+//! | denied by an operator | none |
+//! | its usable os table has another `domain_role`, or none | none |
+//! | confirmed DC | everything below |
+//! | `HostState` is off | everything below except the SIDs and the higher cap |
+//! | otherwise: no usable os table yet | the observation waits |
+//!
+//! - "None" means that the observation is marked as applied and never looked at again.
+//!   The decision is made once: no later table and no later denial undoes anything.
+//! - An observation that waits becomes unapplied again when its endpoint is processed
+//!   ([`Store::process_dai_endpoints`]) and has a usable os table, or `HostState` is
+//!   off, whether device identification is on or off. Unlike the end of a logon it has
+//!   no limit of 24 hours, and like any observation it is deleted 7 days after its
+//!   receipt.
+//! - [`Store::set_dai_domain_controller_denied`] denies an endpoint, or takes that
+//!   back. A denial releases no observation: it counts when one is applied. What the
+//!   endpoint led to before stays.
+//! - A change of the members of a group (`DcGroupMember`) goes by the same rules and
+//!   has no effect yet.
+//!
+//! ## The domains
+//!
+//! A confirmed DC *states* a domain. The SID is that of the group in its usable group
+//! table, complete or partial, whose SID starts with `S-1-5-21-` and ends in `-512`
+//! (Domain Admins), without that ending. The name is the `domain` of its os table in
+//! upper case. It states nothing if the table has such groups of two domains, or none,
+//! or if the `domain` has no dot, as a `NetBIOS` name, or holds a `\`, `@` or `=`.
+//!
+//! `dai domains`, keyed by (customer, domain SID), holds the DNS name and when a
+//! confirmed DC last stated it, which moves at most once a day. It is updated when one
+//! of the two tables is stored or confirmed:
+//!
+//! - a domain SID that is not stored is added;
+//! - another name replaces the stored one only if no other confirmed DC with a recent
+//!   group table states the stored one. Otherwise that stays, and
+//!   [`Store::dai_host_collection_status`] shows the difference. So one endpoint that
+//!   poses as a DC does not rename all accounts of a company;
+//! - a replaced name renames no account that exists.
+//!
+//! ## What a ticket does
+//!
+//! A ticket is a successful authentication: `Tgt` (event 4768) or `Service` (event
+//! 4769). The site of the client's address is that of an address in a server's record,
+//! the DC being the server. An unknown site is recorded, and gets no other one.
+//!
+//! - **Account.** It is the domain account of a known domain by the SID, see "Which
+//!   account a logon names". Any other is a domain account too, never a local one: the
+//!   domain of a `Service` ticket, and any with a dot, is a realm, and the name is that
+//!   of an O4; otherwise it is that of an O5. The `NetBIOS` realm mapping comes last. The
+//!   account is found or created, with its form and seen times, as from a logon.
+//! - **Logon count.** The observation counts as many successes as its `count`, under the
+//!   protocol 12, on the UTC date of its first seen time. The source is the subject of
+//!   the client's address, as for a `Network` logon, and the target the device of the
+//!   DC. Without a device it is left out and counted as such. It is no use of a device
+//!   in `dai account devices`.
+//! - **Account evidence.** If the site is known and the account is no machine account,
+//!   a row of the source
+//!   [`DcKerberos`](crate::DaiAccountEvidenceSource::DcKerberos) is written at the last
+//!   seen time, which [`Store::dai_resolve`] reads.
+//! - **Machine account.** A `Tgt` whose `preauth_type` is present and not 0, at a known
+//!   site, of an account of the form `NAME$@REALM`, does to the device and the bindings
+//!   of the address what a verified O4 there does: it attaches the machine account,
+//!   extends the binding, records a conflict if another device holds it, and confirms
+//!   only at a shared address. The confirmed Kerberos realms of the customer play no
+//!   part. Where no binding covers it, it makes neither a binding nor a device. It is
+//!   stored in `dai host evidence`, also then, and a recomputation replays it like a
+//!   verified O4. At the same time it comes after the evidence of the sensors and before
+//!   the reports of endpoints. It does so also if the daily cap refuses the account.
+//! - **Any other ticket** at a known site moves the last seen time of the device whose
+//!   binding covers it, as an O4 that is not verified does. It never opens or extends a
+//!   binding.
+//!
+//! ## The daily cap
+//!
+//! A confirmed DC creates at most 10,000 accounts per UTC day instead of 200, with its
+//! observations of every kind together. So does a server that sensors see respond to an
+//! O4 or O5, if a binding of its address at that site covers the observation and the
+//! device of that has an endpoint that is a confirmed DC now. The two are counted apart,
+//! and neither cap applies in the first 7 days.
+//!
+//! ## The SIDs
+//!
+//! `dai account sids`, keyed by (customer, SID), holds the account and the time its name
+//! was seen. Only a `Tgt` of a confirmed DC with a SID writes it, for users and
+//! machines: an administrator of any other host could forge records and claim the SID of
+//! someone else.
+//!
+//! - An observation last seen before the stored time changes nothing, so a DC that was
+//!   cut off does not bring back an old name.
+//! - For the same account the time moves at most once a day. Another account replaces the
+//!   stored one at once: the account was renamed in the directory. The two accounts are
+//!   not merged.
+//! - A SID follows its account when a `NetBIOS` mapping merges it, and goes with it when
+//!   it expires.
+//!
+//! ## Limits of the records
+//!
+//! - With `HostState` off, the ticket records of any endpoint that is not denied are
+//!   believed, unless a usable os table shows another role.
+//! - Until an operator confirms the `NetBIOS` mapping of a domain, a user seen by NTLM can
+//!   be a second account `DOMAIN\NAME`.
+//! - A DC whose audit policy is off may write no ticket records. The status shows the
+//!   policy it last reported.
+//! - A host logon with a SID of a known domain is named by that also for a customer
+//!   whose DCs send no `DcLog` observations, as long as they send their host state.
+//! - Observations applied by a release before this one are not applied again.
 //!
 //! # Endpoints
 //!
@@ -467,10 +613,10 @@
 //!   as duplicated, whether an operator placed it on its device, whether it
 //!   was found alive at the same time as another while it had no device, when
 //!   its first usable interface table was received, when devices were merged
-//!   because of it, and the host name it gave its device last. A row of release
-//!   0.99.1, which lacks these last three, and one an approval wrote with
-//!   release 0.99.0, which lacks the time of the report processed last too, is
-//!   read as one without any;
+//!   because of it, the host name it gave its device last, and as a domain
+//!   controller whether an operator denied it, when it was first confirmed, when
+//!   the latest record of its log was last seen, and whether any was used while
+//!   `HostState` was off;
 //! - `dai endpoint hardware`: the endpoints that have each hardware identifier
 //!   now.
 //!
@@ -497,7 +643,8 @@
 //!    it is a VDI, if that is to count before the next report of the endpoint.
 //! 6. It passes an endpoint there also when it stored or confirmed the
 //!    endpoint's interface, os or hardware table, of which the os table's last
-//!    boot also ends logon sessions, and every endpoint at least once an hour,
+//!    boot also ends logon sessions and its role releases the records of a domain
+//!    controller log, and every endpoint at least once an hour,
 //!    reported meanwhile or not, so that a wait for the first device ends in
 //!    time and the last reports of an address are applied. Passing one for
 //!    which there is nothing to do costs a few reads.
@@ -510,7 +657,13 @@
 //!    [`DAI_SELF_REPORT_MAX_DEVICES`](crate::DAI_SELF_REPORT_MAX_DEVICES) at a
 //!    time; see "Classification".
 //!
-//! With device identification off nothing but the VDI state is written.
+//! Step 6 goes on for a customer that turned device identification off. It then only
+//! releases the records of domain controller logs that wait, which are deleted 7 days
+//! after their receipt all the same.
+//!
+//! With device identification off nothing but the VDI state, the denial of a domain
+//! controller, the release of such records and, when `HostState` is turned on, the
+//! first confirmation of a domain controller is written.
 //!
 //! ## Identifiers
 //!
@@ -813,7 +966,9 @@
 //! hash). A row is a continuous stretch of the reports of one endpoint, with its
 //! last time, the endpoint, whether the reports are confirmed, once it is not to
 //! be continued, why, and, if it was extended to the end of a period that had
-//! ended, the time after which its reports only extend what is open. An online
+//! ended, the time after which its reports only extend what is open. The table also
+//! holds the machine accounts in the logs of domain controllers (see "Domain
+//! controllers" above), which none of the rules of this section concerns. An online
 //! restore refuses an older backup lacking the table, without a format-version
 //! change or migration. It starts empty, and no binding is made from earlier
 //! reports.
@@ -1582,7 +1737,10 @@ impl Store {
     /// sensor's configuration epoch or cursors. A write that leaves
     /// `device_account_identification` or all four host kinds off deletes the
     /// customer's host status row, in the same transaction (see
-    /// [`store_dai_host_status`](Self::store_dai_host_status)).
+    /// [`store_dai_host_status`](Self::store_dai_host_status)). One that turns
+    /// `HostState` on records, for each endpoint that is a confirmed domain
+    /// controller by that for the first time, that it is one since the time of the
+    /// write; see "Domain controllers" in the module documentation of `dai`.
     ///
     /// Turning `device_account_identification` on also moves, in the same
     /// transaction, every existing DAI cursor row of the customer's sensors
@@ -2079,7 +2237,8 @@ impl Store {
     ///   move to that survivor (where the survivor has a row of the same
     ///   key, the counts are added, with the earlier first and the later
     ///   last seen time), its account evidence rows move to the survivor
-    ///   (keeping one row of a key both have), the devices it used count as
+    ///   (keeping one row of a key both have), its SIDs name the survivor, the
+    ///   devices it used count as
     ///   used by the survivor (from the earlier first to the later last time
     ///   where both used one), its logon sessions become the survivor's, every
     ///   evidence row that recorded counting on
@@ -2174,7 +2333,8 @@ impl Store {
     /// activity, range blocks, range subnets and ignored ranges; the
     /// customer's devices, device identifiers and device aliases; its
     /// bindings with their reverse index rows, evidence, that of its endpoints
-    /// (`dai host evidence`) included, and IP states, one
+    /// (`dai host evidence`) and the machine accounts of its domain controllers
+    /// included, and IP states, one
     /// address at a time, in transactions that read the address's IP state
     /// for update before its bindings and evidence and write it, so a writer
     /// of the address racing the deletion conflicts; its fixed IPs,
@@ -2199,14 +2359,15 @@ impl Store {
     /// guard again, which a split or a merge racing the deletion wrote; then
     /// its pending `NetBIOS` logons, `NetBIOS` realm table with its learned
     /// realms, account aliases, logons, logon sessions in both tables, account
-    /// evidence, the devices its accounts used, account bare-name and name
+    /// evidence, the devices its accounts used, the accounts of its SIDs, account
+    /// bare-name and name
     /// index entries, accounts and counters (its per-server and per-endpoint
     /// account cap counts and creation tallies included), with any account and
     /// session that
     /// [`apply_dai_host_observations`](Self::apply_dai_host_observations)
     /// created meanwhile, which creates none once the settings are gone; then
     /// its host observations, in every state, its recorded addresses without a
-    /// site, its host status, its host gaps, its host state tables and the
+    /// site, its host status, its host gaps, its domains, its host state tables and the
     /// held parts of host snapshots, and its endpoints' reports, address
     /// periods, rows and hardware index, the MACs they reported, the queued
     /// pairs and those never to be merged without an operator, with any
@@ -2406,14 +2567,15 @@ impl Store {
     /// ranges stay.
     ///
     /// It deletes the host observations received more than 7 days ago, in any
-    /// state and whatever their slot, except the ends of logons that have waited
-    /// for no more than 24 hours, and the host gaps that ended longer ago
-    /// than the history period. No host observation is folded into a summary,
-    /// and deleting an unapplied one counts nowhere. It also deletes the held
-    /// parts of the host snapshots that were not complete 10 minutes after
-    /// their first part arrived, and the addresses without a site last
-    /// recorded more than 24 hours ago. The host status, the stored host state
-    /// tables and the network-to-site table have no age limit.
+    /// state and whatever their slot, except the ends of logons that have
+    /// waited for no more than 24 hours, and the host gaps that ended and the
+    /// rows of `dai domains` whose time is longer ago than the history period.
+    /// No host observation is folded into a summary, and deleting an unapplied
+    /// one counts nowhere. It also deletes the held parts of the host snapshots
+    /// that were not complete 10 minutes after their first part arrived, and
+    /// the addresses without a site last recorded more than 24 hours ago. The
+    /// host status, the stored host state tables and the network-to-site table
+    /// have no age limit.
     ///
     /// It deletes the periods in which an endpoint reported an address 30 days
     /// after their last time, and the rows of the MACs an endpoint reported whose
@@ -2457,7 +2619,8 @@ impl Store {
     ///    (by last seen), except binding evidence and "ARP exclusion end" rows
     ///    at or after the start of a stored binding of its (site, IP) that has
     ///    no end or ended within the period, which a recomputation may still
-    ///    replay; the reports of endpoints in `dai host evidence` (by last time),
+    ///    replay; the reports of endpoints and the machine accounts of domain
+    ///    controllers in `dai host evidence` (by last time),
     ///    except those that reach the start of such a binding; the device aliases (by the time they became one); the device
     ///    changes (by time); the conflicts, in any state (by last time); the
     ///    services and software strings, DHCP fingerprints and observed
@@ -2522,10 +2685,11 @@ impl Store {
     /// after the merge that made it and as long as later evidence keeps its
     /// account seen, each `dai account devices` row whose last time is longer
     /// ago than the period, so that the account's next use of the device is a
-    /// first use again, and then each account last seen longer ago than the
+    /// first use again, each row of `dai account sids` whose time is longer ago than
+    /// the period, and then each account last seen longer ago than the
     /// period that no logon, logon session, account evidence row, alias,
     /// `dai account devices` row, account binding or device account session refers to, with its
-    /// canonical name and bare-name index entries; an account a row still
+    /// canonical name and bare-name index entries and its SIDs; an account a row still
     /// refers to stays, and one whose alias this run deleted goes in the same
     /// run when nothing else refers to it. A step that changes a binding or
     /// evidence row reads the address's IP state for update first and writes it
@@ -2931,7 +3095,10 @@ impl Store {
     ///     otherwise they count nothing.
     ///   - *Daily cap.* Each responding server (the `server_ip` of the O4 or
     ///     O5) creates at most 200 accounts per UTC day of the application
-    ///     time `now`. Past that, an observation that would create an
+    ///     time `now`, or 10,000 if the device of the binding of its address
+    ///     at the site that covers the observation has an endpoint that is a
+    ///     confirmed domain controller now (see "Domain controllers" in the
+    ///     module documentation of `dai`). Past that, an observation that would create an
     ///     account creates none and counts nothing (its evidence is still
     ///     indexed), adding 1 to the server's refused-creation count of the
     ///     date, which [`dai_collection_status`](Self::dai_collection_status)
@@ -2972,7 +3139,7 @@ impl Store {
     ///   - *Account evidence.* An accepted O4 and a successful O5 that count
     ///     on a non-machine account write one account evidence row at
     ///     (sensor's site, client IP, the observation's last seen time, the
-    ///     account), of source Kerberos or NTLM.
+    ///     account, the source), of source Kerberos or NTLM.
     ///   - *Devices used.* `dai account devices` holds the first and last
     ///     time each account used each device, by an accepted O4 or a
     ///     successful O5 that counts a logon whose source subject is a
@@ -3890,7 +4057,10 @@ impl Store {
     /// privilege flags and distinct sources in enum order. Without it the
     /// field is absent and no account data is read. Accounts come from RADIUS
     /// bindings at the address, RADIUS sessions of the answered device, and
-    /// accepted Kerberos or successful NTLM account evidence at the address.
+    /// accepted Kerberos or successful NTLM account evidence at the address, and
+    /// tickets in the logs of domain controllers for a client there
+    /// ([`DcKerberos`](crate::DaiAccountEvidenceSource::DcKerberos)). Of the last
+    /// account read, all sources at its latest time are given.
     /// RADIUS rows must overlap the time or closed window, using their
     /// exclusive effective end. Their evidence time is that end clipped to
     /// the item's end. The index is read backwards inclusively from `t` to
@@ -4855,7 +5025,19 @@ impl Store {
     /// endpoint or of a domain, or creates it: the account gets the reported
     /// name, trimmed and without the domain, as a form, up to 16, and its first
     /// and last seen times widen by those of the observation. Any other
-    /// observation changes no account, and none changes a device or a binding.
+    /// observation of a logon or `sudo` changes no account, and none changes a device
+    /// or a binding.
+    ///
+    /// A record of a domain controller log (`DcLog`) goes by the rules of "Domain
+    /// controllers" in the documentation of the DAI module. In short, it has no effect
+    /// if an operator denied the endpoint or its usable os table gives it another role
+    /// than `domain_controller`; it *waits*, unmarked, as long as `HostState` is on and
+    /// there is no usable os table; and otherwise a ticket finds or creates its
+    /// account, counts logons on the device of the domain controller, is evidence of
+    /// the account at the client's address, and, for a machine account, does to the
+    /// bindings there what a verified O4 does. Only a confirmed domain controller also
+    /// tells the account of a SID. [`process_dai_endpoints`](Self::process_dai_endpoints)
+    /// makes the records that wait unapplied again.
     ///
     /// A start makes a *session*, an end closes one or waits, and logons and `sudo`
     /// are counted. The rules are those of "Logon sessions" in the documentation of
@@ -4890,7 +5072,8 @@ impl Store {
     /// About the accounts:
     ///
     /// - **Which account.** The rules are those of "The accounts of endpoints"
-    ///   in the documentation of the DAI module. In short, for Windows a domain
+    ///   in the documentation of the DAI module. In short, a SID of a known domain
+    ///   gives the domain account by its DNS name. Else, for Windows a domain
     ///   `AzureAD` or `MicrosoftAccount` and a domain controller give a domain
     ///   account; no domain, or one that equals a host name of the endpoint, a
     ///   local one; any other a domain account. For Linux a domain or a
@@ -4901,7 +5084,8 @@ impl Store {
     ///   `NetBIOS` realm mapping included. A name without one gives no account.
     ///   What is stored of an endpoint is read once per call.
     /// - **Daily cap.** The observations of one endpoint create at most 200
-    ///   accounts per UTC day of `now`. Past that, one that would create an
+    ///   accounts per UTC day of `now`, or 10,000 while it is a confirmed domain
+    ///   controller. Past that, one that would create an
     ///   account creates none and adds 1 to the endpoint's refused count of the
     ///   date, which
     ///   [`dai_host_collection_status`](Self::dai_host_collection_status) gives;
@@ -4924,8 +5108,9 @@ impl Store {
     /// customer's `dai site policy guard` row and its settings for update, so a
     /// call racing the replacement of the `NetBIOS` realm table or the deletion
     /// of the customer conflicts with it, as does one racing the storage of an os
-    /// table of an endpoint it applies a logon of, or a processing that changes the
-    /// device or the sessions of one. Of two calls at the same time
+    /// table of an endpoint it applies an observation of, the denial that one is a
+    /// domain controller, or a processing that changes the device or the sessions of
+    /// one. Of two calls at the same time
     /// for one customer the later conflicts with the earlier and applies what
     /// follows. An observation stored during the call may be left without the
     /// answer telling so; [`dai_host_backlog`](Self::dai_host_backlog) then
@@ -5060,6 +5245,12 @@ impl Store {
     /// sensor's binding gave the address to another device
     /// ([`process_dai_endpoints`](Self::process_dai_endpoints)).
     ///
+    /// Last, it lists the endpoints that are or once were a confirmed domain
+    /// controller, that an operator denied to be one
+    /// ([`set_dai_domain_controller_denied`](Self::set_dai_domain_controller_denied)),
+    /// or whose ticket records were used while `HostState` was off, in id order: see
+    /// [`DaiDomainController`](crate::DaiDomainController).
+    ///
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
@@ -5138,6 +5329,10 @@ impl Store {
     /// the module documentation of `dai`. What the table means for the endpoint's
     /// device is decided by [`process_dai_endpoints`](Self::process_dai_endpoints).
     ///
+    /// Storing an os or group table of a confirmed domain controller also records that
+    /// it is one, if it is the first time, and updates the DNS name of the domain the
+    /// two tables state in `dai domains`; see "Domain controllers" there.
+    ///
     /// The warnings logged for a refusal and for a table over a limit name the
     /// customer, the endpoint and the table, never a value of a row or the host
     /// name.
@@ -5181,7 +5376,8 @@ impl Store {
     /// A complete table confirmed this way counts as a complete table received
     /// at that time. A partial one stays partial. A confirmed interface table also
     /// has the last times of its MACs in `dai host macs` moved and, if it is the
-    /// first usable one of its endpoint, `now` recorded as when it was received.
+    /// first usable one of its endpoint, `now` recorded as when it was received. A
+    /// confirmed os or group table does what storing it does to `dai domains`.
     ///
     /// The method reads the customer's `dai site policy guard` row and its
     /// settings for update, so a confirmation racing a settings write or the
@@ -5266,6 +5462,38 @@ impl Store {
         self.dai().record_duplicate_key(endpoint, happened_at, now)
     }
 
+    /// Marks `endpoint` of the customer as no domain controller at `now`, or, if not
+    /// `denied`, takes that mark back, in one optimistic transaction.
+    ///
+    /// From then on the endpoint is no confirmed domain controller, and none of its
+    /// `DcLog` observations has an effect when it is applied. What they did before
+    /// stays: the accounts, their SIDs and the names of domains. A mark releases no
+    /// observation that waits; one released later has no effect while the mark is
+    /// there. Once it is taken back, the observations applied from then on count
+    /// again, and those applied meanwhile do not. The mark can be set whatever the
+    /// settings of the customer are. Setting it again changes nothing. See "Domain
+    /// controllers" in the module documentation of `dai`.
+    ///
+    /// A call that races the application of observations, the storage of a table, a
+    /// processing of the endpoint or a settings write has the result of one after
+    /// the other.
+    ///
+    /// # Errors
+    ///
+    /// Returns, inside the error and writing nothing,
+    /// [`DaiConfigError::UnknownEndpoint`](crate::DaiConfigError::UnknownEndpoint)
+    /// if the endpoint is unknown or belongs to another customer. Returns an error
+    /// if the database operation fails.
+    pub fn set_dai_domain_controller_denied(
+        &self,
+        customer_id: u32,
+        endpoint: Uuid,
+        denied: bool,
+        now: i64,
+    ) -> Result<()> {
+        self.dai().set_dc_denied(customer_id, endpoint, denied, now)
+    }
+
     /// Returns the customer's endpoints with a stored report, in id order, with
     /// the time of the latest report of each.
     ///
@@ -5282,7 +5510,8 @@ impl Store {
     }
 
     /// Processes the latest reports of `endpoints`, endpoints of the customer,
-    /// at `now`, in one optimistic transaction.
+    /// at `now`, in one optimistic transaction, and then releases the records of
+    /// their domain controller logs that wait, in further ones.
     ///
     /// A caller runs this about once a minute for the endpoints whose latest
     /// report it has not processed or whose interface, os or hardware table it
@@ -5364,6 +5593,13 @@ impl Store {
     /// either, whether `times` was kept or is empty. What `times` holds only saves
     /// looking again at periods that ended long ago.
     ///
+    /// After that transaction, for each of `endpoints` that has a usable os table, or if
+    /// `HostState` is off, it makes the records of its domain controller log that wait
+    /// unapplied again, by the rules of "Domain controllers" there. It does so in
+    /// transactions of at most 1,000 records, until none is left, whatever made the
+    /// endpoint known and whenever that was. So a call that fails in between leaves
+    /// only records that the next call with the endpoint releases.
+    ///
     /// What step 5 and 6 change of the type, the OS family and the roles of a
     /// device goes to the change feed as after an observation, except a change
     /// that only comes from an endpoint starting or ceasing to report; see "The
@@ -5377,9 +5613,10 @@ impl Store {
     /// of the time the key counted as duplicated, and step 9 uses neither such a
     /// table nor a report from before that.
     ///
-    /// An endpoint without a stored report of the customer goes through step 8
-    /// only, and one given twice is processed once. For a customer with device identification
-    /// off it writes nothing, and forgets the times of its reports in `times`.
+    /// An endpoint without a stored report of the customer goes through step 8 and
+    /// what concerns domain controllers only, and one given twice is processed once.
+    /// For a customer with device identification off it only releases the records that
+    /// wait, by the same rules, and forgets the times of its reports in `times`.
     /// A call that races a merge, a split, an import, a dismissal, an observation
     /// of a MAC or an address it decides from, a declaration of shared addresses, a
     /// re-approval, a settings write or the deletion of the customer conflicts with
@@ -5389,7 +5626,8 @@ impl Store {
     ///
     /// Returns an error, writing nothing, if `endpoints` has more than
     /// [`DAI_PROCESS_MAX_ENDPOINTS`](crate::DAI_PROCESS_MAX_ENDPOINTS) entries,
-    /// and an error if the database operation fails.
+    /// and an error if the database operation fails. If that is one after the first
+    /// transaction, what that did stays.
     pub fn process_dai_endpoints(
         &self,
         customer_id: u32,

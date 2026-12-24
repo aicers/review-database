@@ -14,8 +14,8 @@
 //!   last time of each period in which the endpoint reported the address. The
 //!   periods are those of the endpoint IP history, which is keyed by address;
 //! - `dai endpoints`, by (customer, endpoint): what the processing took over
-//!   of the reports, which report it processed last, the VDI state, and the
-//!   marks ([`EndpointRow`]);
+//!   of the reports, which report it processed last, the VDI state, the
+//!   marks, and what `domain_controller` keeps ([`EndpointRow`]);
 //! - `dai endpoint hardware`, by (customer, identifier kind, value, endpoint):
 //!   an empty row for each hardware identifier an endpoint has now, which finds
 //!   the endpoints of the same hardware without reading any other.
@@ -502,9 +502,6 @@ pub(crate) struct EndpointRow {
     /// When the report processed last was received; `None` if none was, or if
     /// the VDI state changed since. The stored report is not processed again
     /// while it is that one.
-    ///
-    /// The fields from this one on were added after release 0.99.0: see
-    /// [`decode`](Self::decode).
     pub(super) processed: Option<i64>,
     /// When the first usable interface table was received; `None` until one is.
     pub(super) interfaces_received: Option<i64>,
@@ -514,32 +511,19 @@ pub(crate) struct EndpointRow {
     /// The host name the endpoint gave its device last; `None` until it gives
     /// one.
     pub(super) host_name: Option<String>,
+    /// Whether an operator denied that the endpoint is a domain controller; see
+    /// `domain_controller` for this and the next three.
+    pub(super) dc_denied: bool,
+    /// When the endpoint was first a confirmed domain controller.
+    pub(super) dc_first_confirmed: Option<i64>,
+    /// The last seen time of the latest record of its domain controller log that
+    /// was applied or waits, up to an hour earlier than that.
+    pub(super) dc_last_seen: Option<i64>,
+    /// Whether ticket records of the endpoint were used while `HostState` was off.
+    pub(super) dc_used_unchecked: bool,
 }
 
-/// The number of fields added to [`EndpointRow`] since release 0.99.0, each
-/// stored as one zero byte while it has no value.
-const FIELDS_SINCE_0_99: usize = 4;
-
 impl EndpointRow {
-    /// Decodes a stored value, also one without some of the last fields: release
-    /// 0.99.0 wrote none of [`FIELDS_SINCE_0_99`], and 0.99.1 the first only.
-    ///
-    /// Every read of a row goes through this. The forms cannot be taken for
-    /// each other: an older one ends where a newer one has its next field, and
-    /// none may end early or late.
-    fn decode(value: &[u8]) -> Result<Self> {
-        let mut decoded = super::super::deserialize(value);
-        let mut padded = value.to_vec();
-        for _ in 0..FIELDS_SINCE_0_99 {
-            if decoded.is_ok() {
-                break;
-            }
-            padded.push(0);
-            decoded = super::super::deserialize(&padded).or(decoded);
-        }
-        decoded
-    }
-
     /// Returns whether a table confirmed at `confirmed_at` is of the endpoint
     /// itself: its key last counted as duplicated before that.
     pub(super) fn is_table_its_own(&self, confirmed_at: i64) -> bool {
@@ -610,7 +594,7 @@ pub(super) fn endpoint_key(customer: u32, endpoint: Uuid) -> Vec<u8> {
 }
 
 /// Decodes the key of a `dai endpoint reports` or `dai endpoints` row.
-fn decode_endpoint_key(key: &[u8]) -> Result<(u32, Uuid)> {
+pub(super) fn decode_endpoint_key(key: &[u8]) -> Result<(u32, Uuid)> {
     let mut reader = KeyReader::new(key);
     let customer = reader.u32()?;
     let endpoint = reader.uuid()?;
@@ -753,13 +737,7 @@ impl Dai<'_> {
         endpoint: Uuid,
     ) -> Result<EndpointRow> {
         let key = endpoint_key(customer, endpoint);
-        let value = txn
-            .get_for_update_cf(self.endpoints.cf, key, super::EXCLUSIVE)
-            .context("cannot read DAI tables")?;
-        Ok(value
-            .map(|value| EndpointRow::decode(&value))
-            .transpose()?
-            .unwrap_or_default())
+        Ok(Self::get_row(txn, &self.endpoints, &key)?.unwrap_or_default())
     }
 
     /// Returns the endpoint row of `endpoint` as `reader` sees it, not read for
@@ -770,11 +748,7 @@ impl Dai<'_> {
         customer: u32,
         endpoint: Uuid,
     ) -> Result<Option<EndpointRow>> {
-        reader
-            .value(&self.endpoints, &endpoint_key(customer, endpoint))
-            .context("cannot read DAI tables")?
-            .map(|value| EndpointRow::decode(&value))
-            .transpose()
+        Self::value_in(reader, &self.endpoints, &endpoint_key(customer, endpoint))
     }
 
     /// Writes, within `txn`, the endpoint row of `endpoint` as it is, so that
@@ -800,7 +774,7 @@ impl Dai<'_> {
 
     /// Changes, within `txn`, the endpoint row of `endpoint` as `change` says,
     /// writing it only if that changes a value, and returns whether it did.
-    fn change_endpoint(
+    pub(super) fn change_endpoint(
         &self,
         txn: &Txn<'_>,
         customer: u32,
@@ -946,9 +920,12 @@ impl Dai<'_> {
 
     // ---- Processing ----
 
-    /// Processes `endpoints` of the customer at `now` in one transaction, as
+    /// Processes `endpoints` of the customer at `now` in one transaction, and
+    /// releases the records of their domain controller logs in further ones, as
     /// [`Store::process_dai_endpoints`](crate::Store::process_dai_endpoints)
     /// describes, adding the times of their reports to `times`.
+    ///
+    /// With device identification off it only does the latter.
     ///
     /// Only the reports not processed yet go through the steps, and only the
     /// endpoints whose tables or device changed through those of
@@ -971,13 +948,13 @@ impl Dai<'_> {
                 endpoints.len()
             );
         }
-        let (seen, reboots, bound) = self.write_if(|txn| {
+        let done = self.write_if(|txn| {
             if !self
                 .host_settings(txn, customer)?
                 .device_account_identification
             {
                 times.forget_customer(customer);
-                return Ok(((Vec::new(), Vec::new(), Vec::new()), false));
+                return Ok((None, false));
             }
             let mut reports = BTreeMap::new();
             let mut reported = BTreeMap::new();
@@ -1015,8 +992,13 @@ impl Dai<'_> {
             #[cfg(test)]
             super::run_before_commit_hook(self.db);
             let any = !reports.is_empty() || !seen.is_empty() || ended || wrote;
-            Ok(((seen, reboots, bound), any))
+            Ok((Some((seen, reboots, bound)), any))
         })?;
+        let Some((seen, reboots, bound)) = done else {
+            // The records wait whether device identification is on or off, and are
+            // deleted at the same age.
+            return self.release_dc_log(customer, endpoints, now);
+        };
         // Only what was committed counts as done.
         for (endpoint, tables) in seen {
             times
@@ -1039,7 +1021,7 @@ impl Dai<'_> {
                 .or_default()
                 .insert(endpoint, now.saturating_sub(APPLY_DELAY));
         }
-        Ok(())
+        self.release_dc_log(customer, endpoints, now)
     }
 
     /// Returns the current device of `endpoint`, or `None` if it has none,
@@ -1822,7 +1804,7 @@ impl Dai<'_> {
         let mut expired = Vec::new();
         for entry in self.db.iterator_cf(self.endpoints.cf, IteratorMode::Start) {
             let (key, value) = entry.context("cannot read DAI tables")?;
-            let row = EndpointRow::decode(&value)?;
+            let row: EndpointRow = super::super::deserialize(&value)?;
             if row.vdi != DaiVdiState::Yes {
                 continue;
             }

@@ -49,6 +49,11 @@ fn host_setup() -> Fixture {
     f.set_enabled(OTHER, true, at(-60));
     for (endpoint, customer) in [(E1, CUSTOMER), (E2, CUSTOMER), (E3, OTHER)] {
         put_endpoint(&f, endpoint, customer);
+        // So that its domain controller log is applied without an os table, and
+        // without an effect.
+        f.store
+            .set_dai_domain_controller_denied(customer, endpoint, true, at(-60))
+            .unwrap();
     }
     f
 }
@@ -929,19 +934,20 @@ fn the_waiting_observations_of_an_endpoint_are_looked_up_alone() {
     for (kind, slot, endpoint, name) in [
         (Kind::LinuxLogon, at(5), E1, "e1-late"),
         (Kind::WindowsLogon, NOON, E1, "e1-early"),
-        (Kind::DcLog, NOON, E2, "e2"),
+        (Kind::LinuxLogon, NOON, E2, "e2"),
+        (Kind::DcLog, at(-10), E1, "e1-dc"),
         (Kind::DcLog, NOON, E1, "unapplied"),
         (Kind::DcLog, at(-5), E1, "applied"),
     ] {
         f.store_host(&one(kind, slot, 1, endpoint, name), at(6));
     }
-    f.apply_host(1);
-    for name in ["e1-late", "e1-early", "e2"] {
+    f.apply_host(2);
+    for name in ["e1-late", "e1-early", "e2", "e1-dc"] {
         assert!(f.wait_host(name, at(7)));
     }
     let dai = f.dai();
     let waiting = |customer, endpoint| -> Vec<ObservationId> {
-        dai.read(|txn| dai.waiting_host_observations(txn, customer, endpoint))
+        dai.read(|txn| dai.waiting_logon_observations(txn, customer, endpoint))
             .unwrap()
             .into_iter()
             .map(|(id, row)| {
@@ -950,6 +956,8 @@ fn the_waiting_observations_of_an_endpoint_are_looked_up_alone() {
             })
             .collect()
     };
+    // In the order of the slots, whatever the kinds are, and without the record of
+    // the domain controller log.
     assert_eq!(
         waiting(CUSTOMER, E1),
         [f.host_id("e1-early"), f.host_id("e1-late")]
@@ -995,7 +1003,7 @@ fn the_backlog_the_application_and_the_lookup_read_no_applied_value() {
     assert_eq!(f.backlog(), []);
     let dai = f.dai();
     let waiting = dai
-        .read(|txn| dai.waiting_host_observations(txn, CUSTOMER, E1))
+        .read(|txn| dai.waiting_logon_observations(txn, CUSTOMER, E1))
         .unwrap();
     assert_eq!(waiting, []);
 }
@@ -1459,9 +1467,12 @@ fn an_observation_is_deleted_7_days_after_its_receipt_in_any_state() {
 #[test]
 fn an_observation_that_began_to_wait_late_is_kept_until_it_has_waited() {
     let f = host_setup();
-    f.store_host(&one(Kind::DcLog, NOON, 1, E1, "w"), NOON);
+    f.store_host(&one(Kind::WindowsLogon, NOON, 1, E1, "w"), NOON);
+    f.store_host(&one(Kind::DcLog, NOON, 1, E1, "dc"), NOON);
     f.wait_host("w", NOON + 7 * DAY);
+    f.wait_host("dc", NOON + 7 * DAY);
     f.store.apply_dai_retention(NOON + 8 * DAY).unwrap();
+    // A record of a domain controller log is deleted like any observation.
     assert_eq!(f.names_in(State::Waiting), ["w"]);
     f.store.apply_dai_retention(NOON + 8 * DAY + 1).unwrap();
     assert_eq!(f.host_rows(), []);

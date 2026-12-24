@@ -1,5 +1,6 @@
 //! What the logons in applied host observations do beyond naming an account: the
 //! sessions they start and end, the logon counts and the first use of a device.
+//! What the records of domain controllers do is in `ticket`.
 //!
 //! The rules are those
 //! [`Store::apply_dai_host_observations`](crate::Store::apply_dai_host_observations)
@@ -9,13 +10,14 @@
 //!
 //! # Concurrency
 //!
-//! For each endpoint with a logon, its row in `dai endpoints`, its identifier and
-//! the head of its os table are read for update, and only then the snapshot is
-//! taken that what is stored of an endpoint is read from. So an application
-//! racing the storage of an os table, a processing of the endpoint that changes
-//! its device or its sessions, or another application of its observations
-//! conflicts with it, unless it saw what that wrote. The bindings that give the
-//! remote subjects are of the same snapshot.
+//! For each endpoint, its row in `dai endpoints`, its identifier and the head of
+//! its os table are read for update, and only then the snapshot is taken that what
+//! is stored of an endpoint is read from. So an application racing the storage of
+//! an os table, a denial that the endpoint is a domain controller, a processing of
+//! it that changes its device or its sessions, or another application of its
+//! observations conflicts with it, unless it saw what that wrote. The bindings that
+//! give the remote subjects are read within the transaction, since a ticket applied
+//! before can have changed them.
 //!
 //! No error message or log line here holds an account name, a host name or a
 //! remote IP.
@@ -28,11 +30,12 @@ use std::{
 use anyhow::{Context, Result};
 use review_protocol::types::{
     DaiHostLogonPhase, DaiHostLogonWay, DaiHostObservationBody, DaiHostOsFamily, DaiHostTable,
-    DaiHostTableId,
+    DaiHostTableId, DaiObservationKind,
 };
 use uuid::Uuid;
 
 mod taken_back;
+mod ticket;
 
 use taken_back::TakenBack;
 
@@ -85,13 +88,16 @@ pub(super) struct HostLogons<'a> {
     customer: u32,
     now: i64,
     accounts: HostAccounts<'a>,
-    /// The current device of each endpoint with a logon, if it has one.
+    /// The current device of each endpoint, if it has one.
     devices: HashMap<Uuid, Option<Uuid>>,
     /// The times of the starts and ends of sessions of each endpoint.
     times: HashMap<Uuid, Vec<i64>>,
     sessions: BTreeMap<Uuid, EndpointSessions<'a>>,
     site_rules: Option<SiteRules>,
     taken_back: TakenBack,
+    /// When the latest record of the domain controller log of each endpoint was last
+    /// seen, and whether any was used unchecked.
+    dc_logs: BTreeMap<Uuid, (i64, bool)>,
 }
 
 impl<'a> HostLogons<'a> {
@@ -109,12 +115,6 @@ impl<'a> HostLogons<'a> {
         let mut endpoints = BTreeSet::new();
         let mut times: HashMap<Uuid, Vec<i64>> = HashMap::new();
         for (id, row) in observations {
-            if !matches!(
-                row.body,
-                DaiHostObservationBody::Logon { .. } | DaiHostObservationBody::Sudo { .. }
-            ) {
-                continue;
-            }
             endpoints.insert(id.endpoint);
             let record = session_record(&row.body, DaiHostLogonPhase::Start)
                 .or_else(|| session_record(&row.body, DaiHostLogonPhase::End));
@@ -157,14 +157,19 @@ impl<'a> HostLogons<'a> {
             sessions: BTreeMap::new(),
             site_rules: None,
             taken_back: TakenBack::default(),
+            dc_logs: BTreeMap::new(),
         }))
     }
 
     /// Applies the observation `id`, stored as `row`, and returns whether that is
     /// done. If not, it is the end of a session, whose state
-    /// [`finish`](Self::finish) decides.
+    /// [`finish`](Self::finish) decides, or a record of a domain controller log that
+    /// waits now.
     pub(super) fn apply(&mut self, id: &ObservationId, row: &ObservationRow) -> Result<bool> {
         let endpoint = id.endpoint;
+        if id.kind == DaiObservationKind::DcLog {
+            return self.apply_dc_record(id, row);
+        }
         let account = self.accounts.apply(endpoint, row)?;
         if let Some(record) = session_record(&row.body, DaiHostLogonPhase::End) {
             self.sessions(endpoint)?
@@ -215,6 +220,7 @@ impl<'a> HostLogons<'a> {
                     self.count(endpoint, account, counted)?;
                 }
             }
+            // Applied above.
             DaiHostObservationBody::DcKerberos { .. }
             | DaiHostObservationBody::DcGroupMember { .. } => {}
         }
@@ -228,6 +234,10 @@ impl<'a> HostLogons<'a> {
         for (endpoint, sessions) in self.sessions {
             sessions.finish()?;
             self.dai.touch_endpoint(self.txn, self.customer, endpoint)?;
+        }
+        for (endpoint, (seen, unchecked)) in self.dc_logs {
+            self.dai
+                .see_dc_log(self.txn, self.customer, endpoint, seen, unchecked)?;
         }
         let settings = self.accounts.settings();
         self.taken_back
@@ -414,30 +424,50 @@ impl<'a> HostLogons<'a> {
         let Some(ip) = ip else {
             return Ok(None);
         };
+        let Some(site) = self.record_site(endpoint, ip)? else {
+            return Ok(Some(format!("ip:{ip}")));
+        };
+        let bindings = self
+            .dai
+            .address_bindings(self.txn, self.customer, &site, ip)?;
+        let bindings = Bindings(bindings.into_iter().collect(), Vec::new());
+        let device = bindings
+            .covering(first, last)
+            .and_then(|start| bindings.get(start))
+            .map(|binding| binding.device);
+        Ok(Some(self.subject(device, &site, ip)))
+    }
+
+    /// Returns the site of `ip`, which a record of `endpoint` names, or `None` if it
+    /// is not internal or its site is unknown, which is recorded.
+    fn record_site(&mut self, endpoint: Uuid, ip: IpAddr) -> Result<Option<String>> {
         let (dai, txn, customer) = (self.dai, self.txn, self.customer);
         let rules = match &mut self.site_rules {
             Some(rules) => rules,
             none => none.insert(dai.site_rules_in(txn, customer)?),
         };
-        let site = match rules.record_site(endpoint, ip) {
-            AddressSite::Site(site) => site,
+        match rules.record_site(endpoint, ip) {
+            AddressSite::Site(site) => Ok(Some(site)),
             AddressSite::Unknown => {
                 let source = AddressSource::ServerRecord;
                 dai.record_unknown_site(txn, rules, source, ip, self.now)?;
-                return Ok(Some(format!("ip:{ip}")));
+                Ok(None)
             }
-            AddressSite::NotInternal => return Ok(Some(format!("ip:{ip}"))),
-        };
-        let bindings = dai.address_bindings(self.accounts.snapshot(), customer, &site, ip)?;
-        let bindings = Bindings(bindings.into_iter().collect(), Vec::new());
-        let covering = bindings
-            .covering(first, last)
-            .and_then(|start| bindings.get(start));
-        if let Some(binding) = covering {
-            return Ok(Some(format!("dev:{}", binding.device)));
+            AddressSite::NotInternal => Ok(None),
         }
-        let scoped =
-            rules.is_multi_site() && self.accounts.settings().device_account_identification;
-        Ok(Some(site_ip_subject(scoped, &site, ip)))
+    }
+
+    /// Returns the subject of `ip`, an internal address at `site` that `device` was
+    /// bound at, if any was.
+    fn subject(&self, device: Option<Uuid>, site: &str, ip: IpAddr) -> String {
+        if let Some(device) = device {
+            return format!("dev:{device}");
+        }
+        let is_multi_site = self
+            .site_rules
+            .as_ref()
+            .is_some_and(SiteRules::is_multi_site);
+        let scoped = is_multi_site && self.accounts.settings().device_account_identification;
+        site_ip_subject(scoped, site, ip)
     }
 }

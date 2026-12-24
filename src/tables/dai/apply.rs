@@ -15,6 +15,7 @@ mod dhcpv6;
 mod logon;
 mod radius;
 mod report;
+mod ticket;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -31,6 +32,7 @@ pub(super) mod arp;
 
 use self::arp::{ArpSwitch, LiveStep};
 pub(super) use self::report::{ReportTime, ReportsApplied};
+pub(super) use self::ticket::TicketApplied;
 use super::{
     Assignment, Dai, DaiSettings, FIVE_MINUTES, KINDS, KeyWriter, Txn,
     binding::{Bindings, NewBinding},
@@ -44,7 +46,7 @@ use super::{
         address_key, decode_evidence_key, evidence_key, is_binding_evidence, machine_account,
         resolver_point_key, secs_to_nanos, service_key, software_key, valid_mac,
     },
-    host_evidence::report_order,
+    host_evidence::{DcMachine, report_order},
     kind_number,
     observation::{DaiCounterKind, IdHash, SeenRow, decode_pending_key, merge_body},
     observed::mac_text,
@@ -188,7 +190,7 @@ struct Indexed {
     row: EvidenceRow,
 }
 
-/// How a verified O4 is applied.
+/// How a verified O4, or a machine account a domain controller logged, is applied.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum O4Mode {
     /// Replayed by a recomputation: it moves the binding's last strong
@@ -245,6 +247,8 @@ enum Replayed {
     Report { endpoint: Uuid, at: ReportTime },
     /// The endpoint had the address at another site from then on.
     Moved { endpoint: Uuid },
+    /// A machine account a domain controller logged.
+    DcMachine(DcMachine),
 }
 
 impl<'e> Env<'e> {
@@ -357,8 +361,9 @@ impl<'e> Env<'e> {
     /// while a binding of the address and the evidence a recomputation may
     /// replay are kept. An address that has stored bindings but no IP state
     /// therefore takes, as the order key it decides lateness from, the
-    /// latest order key among its stored binding evidence and reports, so late
-    /// binding evidence still replays what came after it.
+    /// latest order key among its stored binding evidence, machine accounts of
+    /// domain controllers and reports, so late binding evidence still replays what
+    /// came after it.
     fn address<'a>(
         &self,
         addresses: &'a mut Addresses,
@@ -373,8 +378,12 @@ impl<'e> Env<'e> {
                 for (order, _, _) in self.binding_evidence(site, ip)? {
                     lock.raise(order);
                 }
-                for row in self.dai.report_rows(self.txn, (self.customer, site, ip))? {
+                let address = (self.customer, site, ip);
+                for row in self.dai.report_rows(self.txn, address)? {
                     lock.raise(report_order(row.endpoint, row.last)?);
+                }
+                for machine in self.dai.dc_machine_rows(self.txn, address)? {
+                    lock.raise(machine.order()?);
                 }
             }
             let bindings = Bindings(
@@ -1122,7 +1131,8 @@ impl<'e> Env<'e> {
     ) -> Result<Indexed> {
         let body = &pending.row.body;
         let (first, last) = (pending.row.first_seen, pending.row.last_seen);
-        let verified = verified_machine_account(body, &self.settings).is_some();
+        let account = verified_machine_account(body, &self.settings);
+        let verified = account.is_some();
         let address = self.address(addresses, site, ip)?;
         let indexed = self.index_evidence(address, site, ip, pending, verified)?;
         // Whether this slot's row of the same O4 already was binding
@@ -1132,12 +1142,12 @@ impl<'e> Env<'e> {
             .stored
             .as_ref()
             .is_some_and(|(_, stored)| stored.verified);
-        if !verified {
+        let Some(account) = account else {
             if let Some(device) = covering_device(address, first, last) {
                 self.touch(edits, device, first, last)?;
             }
             return Ok(indexed);
-        }
+        };
         let late = address
             .lock
             .current
@@ -1152,7 +1162,7 @@ impl<'e> Env<'e> {
             self.verified_o4(
                 &mut address.bindings,
                 edits,
-                body,
+                &account,
                 first,
                 last,
                 O4Mode::Live { extend: false },
@@ -1161,7 +1171,7 @@ impl<'e> Env<'e> {
             self.verified_o4(
                 &mut address.bindings,
                 edits,
-                body,
+                &account,
                 first,
                 last,
                 O4Mode::Live { extend: true },
@@ -1172,8 +1182,9 @@ impl<'e> Env<'e> {
     }
 
     /// Records that the second device of `devices` claimed `id`, which the
-    /// first holds, in a verified O4 seen from `first` to `last`, and appends
-    /// the conflict this opened, if any, to the customer's change feed.
+    /// first holds, in a verified O4, or a ticket a domain controller logged, seen
+    /// from `first` to `last`, and appends the conflict this opened, if any, to the
+    /// customer's change feed.
     ///
     /// It is appended during the learning period too: the same devices do not
     /// report the conflict again.
@@ -1202,17 +1213,22 @@ impl<'e> Env<'e> {
         )
     }
 
-    /// Applies a verified O4 of `body` seen from `first` to `last` to the
+    /// Applies a verified O4 of the machine account `account`, or a ticket for it
+    /// that a domain controller logged, seen from `first` to `last` to the
     /// `bindings` as `mode` says.
     fn verified_o4(
         &self,
         bindings: &mut Bindings,
         edits: &mut DeviceEdits,
-        body: &DaiObservationBody,
+        account: &str,
         first: i64,
         last: i64,
         mode: O4Mode,
     ) -> Result<()> {
+        let id = Identifier {
+            kind: IdentifierKind::MachineAccount,
+            value: account.to_string(),
+        };
         // A declaration truncates the binding, not the observation. Require
         // coverage up to that boundary, then keep the end capped there.
         let covering = bindings.covering(first, last).or_else(|| {
@@ -1231,22 +1247,15 @@ impl<'e> Env<'e> {
                     .1
                     .iter()
                     .any(|(start, end)| *start <= last && end.is_none_or(|end| first < end))
-                && let Some(account) = machine_account(body)
+                && let Some(mut row) = self.dai.identifier_in(self.txn, self.customer, &id)?
+                && let Some(device) = row.device
             {
-                let id = Identifier {
-                    kind: IdentifierKind::MachineAccount,
-                    value: account,
-                };
-                if let Some(mut row) = self.dai.identifier_in(self.txn, self.customer, &id)?
-                    && let Some(device) = row.device
-                {
-                    if last > row.last_confirmed {
-                        row.last_confirmed = last;
-                        self.dai
-                            .put_identifier(self.txn, self.customer, &id, &row)?;
-                    }
-                    self.touch(edits, device, first, last)?;
+                if last > row.last_confirmed {
+                    row.last_confirmed = last;
+                    self.dai
+                        .put_identifier(self.txn, self.customer, &id, &row)?;
                 }
+                self.touch(edits, device, first, last)?;
             }
             return Ok(());
         };
@@ -1258,11 +1267,7 @@ impl<'e> Env<'e> {
             .into_iter()
             .any(|kind| binding.evidence_kind == kind_number(kind));
         let live = mode != O4Mode::Replay;
-        if let (true, Some(account)) = (attaches, machine_account(body)) {
-            let id = Identifier {
-                kind: IdentifierKind::MachineAccount,
-                value: account,
-            };
+        if attaches {
             let stored = self.dai.identifier_in(self.txn, self.customer, &id)?;
             // An account no device holds is attached like an unowned one,
             // keeping its history.
@@ -1322,13 +1327,14 @@ impl<'e> Env<'e> {
     /// Recomputes the bindings `bindings` of (`site`, `ip`) for a late
     /// observation at `time`: deletes the bindings starting at or after the
     /// replay start and derives them again by replaying the binding evidence,
-    /// the "ARP exclusion end" rows and the reports of the address from it, in
-    /// order-key order. RADIUS replay also reconstructs account products and
-    /// touches the devices its records apply to. It creates no device or account
-    /// and changes no O20 decision state. The caller applies the late record's
-    /// remaining identifier effects against the result. It writes back the
-    /// identifier row of each replayed ACK, O20 or report that binds an earlier
-    /// owner, so retention removing that owner conflicts with it.
+    /// the "ARP exclusion end" rows, the machine accounts domain controllers
+    /// logged and the reports of the address from it, in order-key order.
+    /// RADIUS replay also reconstructs account products and touches the devices
+    /// its records apply to. It creates no device or account and changes no O20
+    /// decision state. The caller applies the late record's remaining
+    /// identifier effects against the result. It writes back the identifier row
+    /// of each replayed ACK, O20 or report that binds an earlier owner, so
+    /// retention removing that owner conflicts with it.
     ///
     /// Whether an O20 switches a binding is replayed as recorded, unless a report
     /// of the address starts at or before it: then the evidence decides it again
@@ -1399,6 +1405,14 @@ impl<'e> Env<'e> {
             .into_iter()
             .map(|(order, last, row)| (order, Replayed::Evidence(last, Box::new(row))))
             .collect();
+        for machine in self
+            .dai
+            .dc_machine_rows(self.txn, (self.customer, site, ip))?
+        {
+            if machine.first >= from {
+                events.push((machine.order()?, Replayed::DcMachine(machine)));
+            }
+        }
         events.extend(report::replayed_reports(&reports, from)?);
         // Stable: an endpoint can leave for another site at the time of its last
         // report here, which has the same key and comes first.
@@ -1431,6 +1445,18 @@ impl<'e> Env<'e> {
                 }
                 Replayed::Moved { endpoint } => {
                     report::apply_move(bindings, &reports, endpoint, order.time);
+                    Self::radius_displaced(&mut radius, bindings, order.time);
+                    continue;
+                }
+                Replayed::DcMachine(DcMachine {
+                    account,
+                    first,
+                    last,
+                    ..
+                }) => {
+                    let mode = O4Mode::Replay;
+                    self.verified_o4(bindings, &mut edits, &account, first, last, mode)?;
+                    bindings.enforce_shared();
                     Self::radius_displaced(&mut radius, bindings, order.time);
                     continue;
                 }
@@ -1529,14 +1555,16 @@ impl<'e> Env<'e> {
                     })?;
                 }
                 DaiObservationBody::Kerberos { .. } => {
-                    self.verified_o4(
-                        bindings,
-                        &mut edits,
-                        &row.body,
-                        row.first_seen,
-                        last_seen,
-                        O4Mode::Replay,
-                    )?;
+                    if let Some(account) = machine_account(&row.body) {
+                        self.verified_o4(
+                            bindings,
+                            &mut edits,
+                            &account,
+                            row.first_seen,
+                            last_seen,
+                            O4Mode::Replay,
+                        )?;
+                    }
                 }
                 DaiObservationBody::ArpPair { mac, .. } => {
                     let Some(ArpDecision::Evidence { switched }) = row.arp else {
@@ -1978,17 +2006,6 @@ mod tests {
         let backup = tempfile::tempdir().unwrap();
         let store = Store::new(data.path(), backup.path(), None).unwrap();
         let dai = store.states.dai();
-        let body = DaiObservationBody::Kerberos {
-            client_ip: "10.0.0.1".parse().unwrap(),
-            realm: "corp.example".to_string(),
-            cname: vec!["host1$".to_string()],
-            sname: vec!["krbtgt".to_string()],
-            msg_type: KRB_AS_REP,
-            accepted: true,
-            preauth: KRB_PREAUTH_ENC_TIMESTAMP,
-            error_code: None,
-            server_ip: "10.0.0.250".parse().unwrap(),
-        };
         for (kind, extends) in [
             (DaiObservationKind::DhcpLease, true),
             (DaiObservationKind::RadiusSession, true),
@@ -2014,7 +2031,7 @@ mod tests {
                 Env::for_replay(&dai, txn, 1, 0)?.verified_o4(
                     &mut bindings,
                     &mut DeviceEdits::default(),
-                    &body,
+                    "HOST1$@CORP.EXAMPLE",
                     10,
                     20,
                     O4Mode::Replay,

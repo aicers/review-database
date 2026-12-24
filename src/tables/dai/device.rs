@@ -72,10 +72,13 @@ const RANK_OTHER_KINDS: u8 = 4;
 /// observation of the same time, so the close it replays meets every
 /// binding opened then, as the crossing met it.
 ///
-/// Releases up to 0.99.1 stored it as the next higher number. A key they left
-/// in `dai ip state` still orders after every observation of its time, and that
-/// is all it is compared for.
-const RANK_EXCLUSION_END: u8 = RANK_REPORT - 1;
+/// Earlier releases stored it as a higher number. A key they left in `dai ip
+/// state` still orders after every observation of its time, and what orders
+/// before it is applied as late, which gives the same bindings.
+const RANK_EXCLUSION_END: u8 = RANK_DC_MACHINE - 1;
+/// The rank of a machine account a domain controller logged: after all evidence
+/// of the sensors of the same time, and before the reports of endpoints.
+const RANK_DC_MACHINE: u8 = RANK_REPORT - 1;
 /// The rank of a report of an endpoint: after all evidence of the sensors of
 /// the same time, which wins over it.
 const RANK_REPORT: u8 = u8::MAX;
@@ -587,15 +590,17 @@ impl BindingRow {
     }
 }
 
-/// The order key of an observation or a report of an endpoint: the order they
-/// are applied in, and the `dai ip state` value.
+/// The order key of an observation, a machine account a domain controller logged
+/// or a report of an endpoint: the order they are applied in, and the `dai ip
+/// state` value.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct OrderKey {
-    /// The body time for O1, O27 and O31, the time of a report, `first_seen`
-    /// otherwise.
+    /// The body time for O1, O27 and O31, the time of a report, the first seen
+    /// time otherwise.
     pub(crate) time: i64,
     /// DECLINE, RELEASE, ACK and INFORM ACK among O1 messages, then the
-    /// other kinds by kind number, and reports last.
+    /// other kinds by kind number, then the machine accounts domain controllers
+    /// logged, and reports last.
     pub(crate) rank: u8,
     pub(crate) hash: IdHash,
 }
@@ -607,6 +612,16 @@ impl OrderKey {
         Self {
             time,
             rank: RANK_REPORT,
+            hash: *hash,
+        }
+    }
+
+    /// Returns the order key of a machine account a domain controller logged first
+    /// at `first`, whose identifier hash is `hash`.
+    pub(crate) fn of_dc_machine(first: i64, hash: &IdHash) -> Self {
+        Self {
+            time: first,
+            rank: RANK_DC_MACHINE,
             hash: *hash,
         }
     }
@@ -2341,5 +2356,10 @@ mod tests {
         assert!(observation.order(&high) < end.order(&low));
         assert_eq!(end.order(&low).time, 5);
         assert!(end.order(&high) < later.order(&low));
+        // Then the logs of domain controllers, and then the reports of endpoints.
+        let logged = |hash| OrderKey::of_dc_machine(5, hash);
+        assert!(end.order(&high) < logged(&low));
+        assert!(logged(&high) < OrderKey::of_report(5, &low));
+        assert!(OrderKey::of_report(5, &high) < later.order(&low));
     }
 }

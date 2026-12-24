@@ -141,11 +141,9 @@ impl Fixture {
         self.rows_of(super::super::super::DAI_ACCOUNT_EVIDENCE, CUSTOMER)
             .into_iter()
             .map(|(key, value)| {
-                let (_, site, ip, time, account) = decode_account_evidence_key(&key).unwrap();
-                (
-                    (site, ip, time, account),
-                    super::super::super::deserialize(&value).unwrap(),
-                )
+                assert_eq!(super::super::super::deserialize::<()>(&value).unwrap(), ());
+                let row = decode_account_evidence_key(&key).unwrap();
+                ((row.site, row.ip, row.time, row.account), row.source)
             })
             .collect()
     }
@@ -1034,8 +1032,14 @@ fn retention_expires_logons_evidence_and_unreferenced_accounts() {
     let later = NOON + 10 * DAY;
     f.put(
         super::super::super::DAI_ACCOUNT_EVIDENCE,
-        &super::super::account::account_evidence_key(CUSTOMER, &site, ip("10.0.0.1"), later, carol),
-        &AccountEvidenceSource::Ntlm,
+        &super::super::account::account_evidence_key(
+            CUSTOMER,
+            (&site, ip("10.0.0.1")),
+            later,
+            carol,
+            AccountEvidenceSource::Ntlm,
+        ),
+        &(),
     );
     assert_eq!(f.logons().len(), 3);
     assert_eq!(f.account_evidence().len(), 4);
@@ -1173,6 +1177,7 @@ fn account_key_prefix(account: Uuid) -> Vec<u8> {
     super::super::account::account_key(CUSTOMER, account)
 }
 
+mod dc_tests;
 mod host_account_tests;
 mod name_tests;
 mod netbios_tests;

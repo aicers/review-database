@@ -55,8 +55,8 @@ fn evidence(
 ) {
     f.put(
         super::super::super::super::DAI_ACCOUNT_EVIDENCE,
-        &account_evidence_key(CUSTOMER, site, addr, time, id),
-        &source,
+        &account_evidence_key(CUSTOMER, (site, addr), time, id, source),
+        &(),
     );
 }
 fn radius(
@@ -343,13 +343,24 @@ fn index_counts_current_listable_accounts_stops_and_caches() {
         Uuid::from_u128(900),
         AccountEvidenceSource::Ntlm,
     );
-    // This invalid value is older than the 16th distinct listable account.
+    // This invalid key is older than the one that ends the read, after that of the
+    // 16th distinct listable account.
     f.db()
         .put_cf(
             f.db()
                 .cf_handle(super::super::super::super::DAI_ACCOUNT_EVIDENCE)
                 .unwrap(),
-            account_evidence_key(CUSTOMER, &site, addr, NOON - 17 * NS, ids[17]),
+            [
+                account_evidence_key(
+                    CUSTOMER,
+                    (&site, addr),
+                    NOON - 17 * NS,
+                    ids[17],
+                    AccountEvidenceSource::Ntlm,
+                ),
+                vec![0],
+            ]
+            .concat(),
             [],
         )
         .unwrap();

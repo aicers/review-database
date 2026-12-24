@@ -16,14 +16,21 @@
 //!
 //! - *unapplied*: slot start, kind, endpoint, body hash, send id, the order
 //!   the observations are applied in;
-//! - *waiting*: endpoint, slot start, kind, body hash, send id, for the
-//!   lookup of what waits at one endpoint;
+//! - *waiting*: kind, endpoint, slot start, body hash, send id, for the
+//!   lookup of what waits at one endpoint. A domain controller can have
+//!   hundreds of thousands of its log records (O13) waiting, which the lookup
+//!   of the logon `end`s waiting there must not read;
 //! - *applied*: kind, endpoint, slot start, body hash, send id, for the
 //!   count of the endpoints of a kind.
 //!
 //! A change of state moves the row to its other key within one transaction.
 //! Whoever needs a row in whatever state it is ([`Dai::host_observation_in`])
 //! reads its key of each state for update, so a move racing it conflicts.
+//!
+//! Two kinds of observations wait: the end of a logon that closes no session,
+//! for 24 hours (see `logon_session`), and a record of the log of an endpoint
+//! that is not known to be a domain controller or not, until it is (see
+//! `domain_controller`).
 //!
 //! # Status and gaps
 //!
@@ -34,9 +41,8 @@
 //! or a customer's deletion racing it conflicts.
 //!
 //! The state tables endpoints report of themselves are in `host_state`. What the
-//! applied logons do is in `host_logon`, the accounts they name in
-//! `host_account`, and their sessions, which make an observation wait, in
-//! `logon_session`.
+//! applied logons and tickets do is in `host_logon`, the accounts they name in
+//! `host_account`, and the sessions of the logons in `logon_session`.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -58,6 +64,7 @@ use super::{
     address_site::AddressSource,
     cursor::DAY,
     customer_key,
+    domain_controller::DaiDomainController,
     hash::host_body_hash,
     host_logon::HostLogons,
     kind_from_number, kind_number,
@@ -81,8 +88,13 @@ const BATCH_KINDS: [DaiObservationKind; 3] = [
     DaiObservationKind::WindowsLogon,
     DaiObservationKind::LinuxLogon,
 ];
-/// The time after its receipt an observation is kept, in any state: 7 days. One
-/// that began to wait late is kept until it has waited.
+/// The host kinds whose observations are logons.
+const LOGON_KINDS: [DaiObservationKind; 2] = [
+    DaiObservationKind::WindowsLogon,
+    DaiObservationKind::LinuxLogon,
+];
+/// The time after its receipt an observation is kept, in any state: 7 days. The
+/// end of a logon that began to wait late is kept until it has waited.
 const OBSERVATION_AGE: i64 = 7 * DAY;
 /// The time before "now" in which an endpoint whose observations were
 /// received, or whose host state was confirmed, is counted: 24 hours.
@@ -169,8 +181,9 @@ pub struct DaiHostCollectionStatus {
     /// in the 24 hours before "now" and says that the audit policy is off, so
     /// that they log no logon.
     pub windows_audit_policy_off: usize,
-    /// The account creations refused by the daily cap of 200 new accounts per
-    /// endpoint, per date and endpoint, in date and then endpoint id order.
+    /// The account creations refused by the daily cap of new accounts per
+    /// endpoint, 200, or 10,000 while it is a confirmed domain controller, per
+    /// date and endpoint, in date and then endpoint id order.
     pub account_cap_exceeded: Vec<DaiEndpointDailyCount>,
     /// The logons that are in no logon count, because their endpoint had no device
     /// when they were applied, per UTC date of the application, in date order.
@@ -186,6 +199,10 @@ pub struct DaiHostCollectionStatus {
     /// because a sensor's binding gave the address to another device, per date,
     /// in date order. One is counted per address about every 15 minutes.
     pub reports_not_used: Vec<DaiDailyCount>,
+    /// The endpoints that are or once were a confirmed domain controller, that an
+    /// operator denied to be one, or whose ticket records were used while
+    /// `HostState` was off, in id order.
+    pub domain_controllers: Vec<DaiDomainController>,
 }
 
 /// Why the host records of a time range may be missing.
@@ -216,7 +233,8 @@ pub struct DaiHostGap {
 pub(super) enum State {
     /// Not yet applied; the backlog.
     Unapplied,
-    /// The end of a logon that closes no session yet.
+    /// The end of a logon that closes no session yet, or a record of the log of a
+    /// domain controller not yet known to be one.
     Waiting,
     /// Applied.
     Applied,
@@ -256,11 +274,7 @@ impl ObservationId {
                 .i64(self.slot_start)
                 .dai_kind(self.kind)
                 .uuid(self.endpoint),
-            State::Waiting => key
-                .uuid(self.endpoint)
-                .i64(self.slot_start)
-                .dai_kind(self.kind),
-            State::Applied => key
+            State::Waiting | State::Applied => key
                 .dai_kind(self.kind)
                 .uuid(self.endpoint)
                 .i64(self.slot_start),
@@ -285,12 +299,7 @@ impl ObservationId {
                 let slot_start = reader.i64()?;
                 (reader.dai_kind()?, slot_start, reader.uuid()?)
             }
-            State::Waiting => {
-                let endpoint = reader.uuid()?;
-                let slot_start = reader.i64()?;
-                (reader.dai_kind()?, slot_start, endpoint)
-            }
-            State::Applied => {
+            State::Waiting | State::Applied => {
                 let kind = reader.dai_kind()?;
                 let endpoint = reader.uuid()?;
                 (kind, reader.i64()?, endpoint)
@@ -369,6 +378,17 @@ fn state_prefix(customer: u32, state: State) -> Vec<u8> {
     KeyWriter::default()
         .u32(customer)
         .byte(state.number())
+        .finish()
+}
+
+/// Returns the prefix of the keys of the observations of `kind` of `endpoint`
+/// that wait.
+fn waiting_prefix(customer: u32, kind: DaiObservationKind, endpoint: Uuid) -> Vec<u8> {
+    KeyWriter::default()
+        .u32(customer)
+        .byte(State::Waiting.number())
+        .dai_kind(kind)
+        .uuid(endpoint)
         .finish()
 }
 
@@ -717,29 +737,79 @@ impl Dai<'_> {
         self.move_host_observation(txn, id, (from, State::Applied), &row)
     }
 
-    /// Returns the waiting observations of the customer's `endpoint` as `txn`
-    /// sees them, in the order of slot start, kind, body hash and send id.
+    /// Returns the waiting logon observations of the customer's `endpoint` as
+    /// `txn` sees them, in the order of slot start, kind, body hash and send id.
+    /// Those of the log of a domain controller are not read.
     ///
     /// The scan is not tracked; the functions that change the state of an
     /// observation read it for update.
-    pub(super) fn waiting_host_observations(
+    pub(super) fn waiting_logon_observations(
         &self,
         txn: &Txn<'_>,
         customer: u32,
         endpoint: Uuid,
     ) -> Result<Vec<(ObservationId, ObservationRow)>> {
-        let prefix = KeyWriter::default()
-            .u32(customer)
-            .byte(State::Waiting.number())
-            .uuid(endpoint)
-            .finish();
-        Self::scan(&self.host_observations, txn, &prefix)?
-            .into_iter()
-            .map(|(key, value)| {
+        let mut waiting: Vec<(ObservationId, ObservationRow)> = Vec::new();
+        for kind in LOGON_KINDS {
+            let prefix = waiting_prefix(customer, kind, endpoint);
+            for (key, value) in Self::scan(&self.host_observations, txn, &prefix)? {
                 let (id, _) = ObservationId::decode(&key)?;
-                Ok((id, super::super::deserialize(&value)?))
-            })
-            .collect()
+                waiting.push((id, super::super::deserialize(&value)?));
+            }
+        }
+        // Stable: those of one slot stay in the order of their kinds and hashes.
+        waiting.sort_by_key(|(id, _)| id.slot_start);
+        Ok(waiting)
+    }
+
+    /// Makes unapplied again, within `txn`, up to `max_count` of the records of the
+    /// log of `endpoint` that wait, the earliest slots first, if `released` says so,
+    /// which is asked only if there are any. Returns how many it did and whether
+    /// more wait.
+    ///
+    /// The scan is not tracked. An application that has another one wait read the
+    /// os table of the endpoint and the settings for update, by which `released`
+    /// decides, so one that commits after them conflicts.
+    pub(super) fn release_dc_records(
+        &self,
+        txn: &Txn<'_>,
+        (customer, endpoint): (u32, Uuid),
+        max_count: usize,
+        released: impl FnOnce() -> Result<bool>,
+    ) -> Result<(usize, bool)> {
+        let prefix = waiting_prefix(customer, DaiObservationKind::DcLog, endpoint);
+        let mut rows = txn.iter_rows(
+            &self.host_observations,
+            within(&prefix),
+            IteratorMode::Start,
+        );
+        let keys = rows
+            .by_ref()
+            .take(max_count)
+            .map(|entry| entry.map(|(key, _)| key))
+            .collect::<Result<Vec<_>, _>>()
+            .context("cannot read DAI host observations")?;
+        let more = rows
+            .next()
+            .transpose()
+            .context("cannot read DAI host observations")?
+            .is_some();
+        drop(rows);
+        if keys.is_empty() || !released()? {
+            return Ok((0, false));
+        }
+        for key in &keys {
+            let Some(mut row) = Self::get_row::<ObservationRow>(txn, &self.host_observations, key)?
+            else {
+                // Retention deleted it since the scan.
+                continue;
+            };
+            row.waiting_since = None;
+            let (id, _) = ObservationId::decode(key)?;
+            let states = (State::Waiting, State::Unapplied);
+            self.move_host_observation(txn, &id, states, &row)?;
+        }
+        Ok((keys.len(), more))
     }
 
     // ---- Applying ----
@@ -965,13 +1035,16 @@ impl Dai<'_> {
         let extractor =
             Self::value_in::<StatusRow>(&snapshot, &self.host_status, &customer_key(customer))?
                 .map(DaiHostExtractor::from);
-        let recent = |value: &[u8]| -> Result<bool> {
-            let row: ObservationRow = super::super::deserialize(value)?;
-            Ok((now.saturating_sub(ENDPOINT_COUNT_AGE)..=now).contains(&row.received_at))
+        let is_recent = |row: &ObservationRow| {
+            (now.saturating_sub(ENDPOINT_COUNT_AGE)..=now).contains(&row.received_at)
         };
+        let recent =
+            |value: &[u8]| -> Result<bool> { Ok(is_recent(&super::super::deserialize(value)?)) };
 
         let mut earliest_unapplied = None;
         let mut endpoints: BTreeMap<u8, BTreeSet<Uuid>> = BTreeMap::new();
+        // When the latest record of the log of each endpoint left to apply was seen.
+        let mut dc_records: HashMap<Uuid, i64> = HashMap::new();
         for state in [State::Unapplied, State::Waiting] {
             for entry in snapshot.iter_rows(
                 &self.host_observations,
@@ -983,7 +1056,12 @@ impl Dai<'_> {
                 if state == State::Unapplied && earliest_unapplied.is_none() {
                     earliest_unapplied = Some(id.slot_start);
                 }
-                if recent(&value)? {
+                let row: ObservationRow = super::super::deserialize(&value)?;
+                if id.kind == DaiObservationKind::DcLog {
+                    let latest = dc_records.entry(id.endpoint).or_insert(row.last_seen);
+                    *latest = row.last_seen.max(*latest);
+                }
+                if is_recent(&row) {
                     endpoints
                         .entry(kind_number(id.kind))
                         .or_default()
@@ -1043,6 +1121,7 @@ impl Dai<'_> {
                 customer,
                 DaiCounterKind::ReportNotUsed,
             )?,
+            domain_controllers: self.domain_controllers(&snapshot, customer, &dc_records, now)?,
         })
     }
 
@@ -1168,10 +1247,10 @@ impl Dai<'_> {
     // ---- Retention and deletion ----
 
     /// Deletes the observations received more than 7 days before `now`, in
-    /// any state unless they still wait, the sets of held snapshot parts that
-    /// can no longer be completed, the addresses without a site recorded more
-    /// than 24 hours before it, and the gaps that ended before their customer's
-    /// history period.
+    /// any state unless they are the end of a logon that still waits, the sets of
+    /// held snapshot parts that can no longer be completed, the addresses without a
+    /// site recorded more than 24 hours before it, and the gaps that ended and the
+    /// domains last stated before their customer's history period.
     pub(super) fn apply_host_retention(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
         let oldest = now.saturating_sub(OBSERVATION_AGE);
         self.delete_host_observations(&[], |row| {
@@ -1179,22 +1258,24 @@ impl Dai<'_> {
         })?;
         self.expire_host_snapshots(now)?;
         self.expire_unknown_site_addresses(now)?;
+        self.expire_domains(starts)?;
         self.delete_expired(&self.host_gaps, starts, |value| {
             Ok(super::super::deserialize::<GapRow>(value)?.end)
         })
     }
 
-    /// Deletes the customer's rows of the host evidence tables, and its
+    /// Deletes the customer's rows of the host evidence tables, its domains, and its
     /// recorded addresses without a site.
     ///
     /// The customer's settings and sites are gone by now, so nothing stores
-    /// another observation, status, gap, snapshot or such address of it.
+    /// another observation, status, gap, snapshot, domain or such address of it.
     pub(super) fn delete_customer_host_rows(&self, customer: u32) -> Result<()> {
         let prefix = customer_key(customer);
         self.delete_host_observations(&prefix, |_| true)?;
         self.delete_prefix(&self.unknown_site_addresses, &prefix)?;
         self.delete_prefix(&self.host_status, &prefix)?;
         self.delete_prefix(&self.host_gaps, &prefix)?;
+        self.delete_prefix(&self.domains, &prefix)?;
         self.delete_customer_host_state(customer)
     }
 

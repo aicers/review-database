@@ -12,7 +12,7 @@
 //!   is a NAME, keyed by (customer, NAME);
 //! - `dai account evidence`: the authenticated logons of non-machine
 //!   accounts at each address, keyed by (customer, site, IP, time, account
-//!   id);
+//!   id, source), so that two sources of one account at one time are two rows;
 //! - `dai logons`: the logon counts of each account, keyed by (customer,
 //!   account id, date, source subject, target subject, protocol).
 //!
@@ -34,15 +34,15 @@
 //! merging it, conflicts with that write. The `NetBIOS` realm table, the
 //! renaming and merging of accounts it causes and the account aliases a
 //! merge leaves are in `netbios`; the devices each account used are in
-//! `account_device`.
+//! `account_device`, and the account of each SID is in `account_sid`.
 
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     net::IpAddr,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use review_protocol::types::{
     DaiAccountSource, DaiHostLogonWay, DaiHostOsFamily, DaiObservationBody,
 };
@@ -63,6 +63,9 @@ use crate::Map;
 /// The number of accounts one responding server, or one endpoint, may create
 /// per UTC day.
 pub(super) const ACCOUNT_CAP: u64 = 200;
+/// The number of accounts an endpoint may create per UTC day while it is a
+/// confirmed domain controller, and so may a responding server that is one.
+pub(super) const DC_ACCOUNT_CAP: u64 = 10_000;
 /// The time after a customer's first enable time during which no account
 /// cap applies: 7 days, in nanoseconds.
 pub(super) const ACCOUNT_CAP_GRACE: i64 = 7 * DAY;
@@ -433,6 +436,9 @@ pub(super) enum LogonProtocol {
     Ssh,
     LinuxConsole,
     Sudo,
+    /// A ticket in the log of a domain controller. Sensors count the same
+    /// authentication as [`Kerberos`](Self::Kerberos).
+    KerberosDc,
 }
 
 impl LogonProtocol {
@@ -451,6 +457,7 @@ impl LogonProtocol {
             Self::Ssh => 9,
             Self::LinuxConsole => 10,
             Self::Sudo => 11,
+            Self::KerberosDc => 12,
         }
     }
 
@@ -498,11 +505,46 @@ pub(super) struct LogonRow {
     pub(super) last_seen: i64,
 }
 
-/// The evidence source of a `dai account evidence` row, its value.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// The evidence source of a `dai account evidence` row, the last part of its
+/// key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AccountEvidenceSource {
     Kerberos,
     Ntlm,
+    /// A ticket in the log of a domain controller.
+    DcKerberos,
+}
+
+impl AccountEvidenceSource {
+    /// Every source, in the order of their numbers.
+    const ALL: [Self; 3] = [Self::Kerberos, Self::Ntlm, Self::DcKerberos];
+
+    /// Returns the byte the keys hold for the source.
+    fn number(self) -> u8 {
+        match self {
+            Self::Kerberos => 0,
+            Self::Ntlm => 1,
+            Self::DcKerberos => 2,
+        }
+    }
+
+    fn from_number(number: u8) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|source| source.number() == number)
+            .with_context(|| format!("no source of DAI account evidence has number {number}"))
+    }
+}
+
+/// The components of a `dai account evidence` key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AccountEvidenceKey {
+    pub(super) customer: u32,
+    pub(super) site: String,
+    pub(super) ip: IpAddr,
+    pub(super) time: i64,
+    pub(super) account: Uuid,
+    pub(super) source: AccountEvidenceSource,
 }
 
 /// The components of a `dai logons` key after the customer id.
@@ -538,31 +580,59 @@ pub(super) fn name_key(customer: u32, name: &str) -> Vec<u8> {
 
 pub(super) fn account_evidence_key(
     customer: u32,
-    site: &str,
-    ip: IpAddr,
+    (site, ip): (&str, IpAddr),
     time: i64,
     account: Uuid,
+    source: AccountEvidenceSource,
 ) -> Vec<u8> {
+    account_evidence_key_start(customer, (site, ip), time)
+        .uuid(account)
+        .byte(source.number())
+        .finish()
+}
+
+fn account_evidence_key_start(customer: u32, (site, ip): (&str, IpAddr), time: i64) -> KeyWriter {
     KeyWriter::default()
         .u32(customer)
         .str(site)
         .ip(ip)
         .i64(time)
-        .uuid(account)
-        .finish()
 }
 
-/// Decodes the key of a `dai account evidence` row into its customer, site,
-/// IP, time and account.
-pub(super) fn decode_account_evidence_key(key: &[u8]) -> Result<(u32, String, IpAddr, i64, Uuid)> {
+/// Returns the half-open range of the keys of the account evidence at (`site`,
+/// `ip`) from `from` to `to`, both included, of every account and source.
+pub(super) fn account_evidence_range(
+    customer: u32,
+    address: (&str, IpAddr),
+    (from, to): (i64, i64),
+) -> (Vec<u8>, Vec<u8>) {
+    let low = account_evidence_key_start(customer, address, from)
+        .uuid(Uuid::nil())
+        .byte(0)
+        .finish();
+    let mut high = account_evidence_key_start(customer, address, to)
+        .uuid(Uuid::max())
+        .byte(u8::MAX)
+        .finish();
+    // A byte beyond the largest account and source, so that the upper time is
+    // included, also `i64::MAX`, without incrementing it.
+    high.push(0);
+    (low, high)
+}
+
+/// Decodes the key of a `dai account evidence` row.
+pub(super) fn decode_account_evidence_key(key: &[u8]) -> Result<AccountEvidenceKey> {
     let mut reader = KeyReader::new(key);
-    let customer = reader.u32()?;
-    let site = reader.str()?;
-    let ip = reader.ip()?;
-    let time = reader.i64()?;
-    let account = reader.uuid()?;
+    let decoded = AccountEvidenceKey {
+        customer: reader.u32()?,
+        site: reader.str()?,
+        ip: reader.ip()?,
+        time: reader.i64()?,
+        account: reader.uuid()?,
+        source: AccountEvidenceSource::from_number(reader.byte()?)?,
+    };
     reader.finish()?;
-    Ok((customer, site, ip, time, account))
+    Ok(decoded)
 }
 
 pub(super) fn logon_key(customer: u32, key: &LogonKey) -> Vec<u8> {
@@ -939,7 +1009,7 @@ impl Dai<'_> {
         Self::put_row(txn, &self.logons, &logon_key(customer, key), row)
     }
 
-    /// Writes, within `txn`, the account evidence row of `account` at
+    /// Writes, within `txn`, the account evidence row of `account` from `source` at
     /// (`site`, `ip`) and `time`.
     pub(super) fn put_account_evidence(
         &self,
@@ -950,35 +1020,33 @@ impl Dai<'_> {
         account: Uuid,
         source: AccountEvidenceSource,
     ) -> Result<()> {
-        let (site, ip) = address;
-        Self::put_row(
-            txn,
-            &self.account_evidence,
-            &account_evidence_key(customer, site, ip, time, account),
-            &source,
-        )
+        let key = account_evidence_key(customer, address, time, account, source);
+        Self::put_row(txn, &self.account_evidence, &key, &())
     }
 
     /// Takes, within `txn`, one account creation of the responding server
     /// `server` on `date` under the per-server daily cap, and returns
     /// whether the creation may happen; a refused one adds 1 to the
-    /// server's refused-creation count of the date.
+    /// server's refused-creation count of the date. `cap` gives the cap, and is
+    /// asked only once [`ACCOUNT_CAP`] is reached.
     pub(super) fn take_account_creation(
         &self,
         txn: &Txn<'_>,
         customer: u32,
         server: IpAddr,
         date: i32,
+        cap: impl FnOnce() -> Result<u64>,
     ) -> Result<bool> {
         self.take_capped_creation(
             txn,
             &server_counter_key(customer, DaiCounterKind::AccountsCreated, date, server),
             &server_counter_key(customer, DaiCounterKind::AccountCapExceeded, date, server),
+            cap,
         )
     }
 
     /// Takes, within `txn`, one account creation of the observations of
-    /// `endpoint` on `date`, as
+    /// `endpoint` on `date`, of which `cap` may happen, as
     /// [`take_account_creation`](Self::take_account_creation) does of a
     /// responding server, under a count of its own.
     pub(super) fn take_endpoint_account_creation(
@@ -987,21 +1055,29 @@ impl Dai<'_> {
         customer: u32,
         endpoint: Uuid,
         date: i32,
+        cap: u64,
     ) -> Result<bool> {
         let key = |kind| endpoint_counter_key(customer, kind, date, endpoint);
         self.take_capped_creation(
             txn,
             &key(DaiCounterKind::HostAccountsCreated),
             &key(DaiCounterKind::HostAccountCapExceeded),
+            || Ok(cap),
         )
     }
 
     /// Adds 1, within `txn`, to the tally of created accounts under `created`
-    /// and returns `true`, or, if it has reached [`ACCOUNT_CAP`], to the
-    /// refused count under `refused` and returns `false`.
-    fn take_capped_creation(&self, txn: &Txn<'_>, created: &[u8], refused: &[u8]) -> Result<bool> {
+    /// and returns `true`, or, if it has reached `cap`, which is at least
+    /// [`ACCOUNT_CAP`], to the refused count under `refused` and returns `false`.
+    fn take_capped_creation(
+        &self,
+        txn: &Txn<'_>,
+        created: &[u8],
+        refused: &[u8],
+        cap: impl FnOnce() -> Result<u64>,
+    ) -> Result<bool> {
         let tally: u64 = Self::get_row(txn, &self.counters, created)?.unwrap_or_default();
-        if tally >= ACCOUNT_CAP {
+        if tally >= ACCOUNT_CAP && tally >= cap()? {
             let count: u64 = Self::get_row(txn, &self.counters, refused)?.unwrap_or_default();
             Self::put_row(txn, &self.counters, refused, &count.saturating_add(1))?;
             return Ok(false);
@@ -1062,26 +1138,29 @@ impl Dai<'_> {
     /// changed before it whose account was last seen before it, each device an
     /// account last used before it, and then each account last seen before it
     /// that no logon, logon session, account evidence row, alias, used device or
-    /// RADIUS account product refers to, with its name index entries. The
-    /// per-day creation tallies go with the counters.
+    /// RADIUS account product refers to, with its name index entries and its SIDs.
+    /// Before that it deletes the SIDs last seen before the start. The per-day
+    /// creation tallies go with the counters.
     pub(super) fn apply_account_retention(&self, starts: &HistoryStarts) -> Result<()> {
         self.delete_where(&self.logons, |key, _| {
             let (customer, logon) = decode_logon_key(key)?;
             Ok(logon.date < date_of(starts.of(customer))?)
         })?;
         self.delete_where(&self.account_evidence, |key, _| {
-            let (customer, _, _, time, _) = decode_account_evidence_key(key)?;
+            let AccountEvidenceKey { customer, time, .. } = decode_account_evidence_key(key)?;
             Ok(time < starts.of(customer))
         })?;
         self.expire_logon_sessions(starts)?;
         self.expire_account_aliases(starts)?;
         self.expire_account_devices(starts)?;
+        self.expire_account_sids(starts)?;
         self.expire_accounts(starts)
     }
 
     /// Deletes each account last seen before its customer's history in
     /// `starts` that no logon, logon session, account evidence row, alias, used
-    /// device or RADIUS account product refers to, with its name index entries.
+    /// device or RADIUS account product refers to, with its name index entries and
+    /// its SIDs.
     ///
     /// An account evidence row is written with the account, which is last
     /// seen no earlier than the row's time, and a merge moving one to its
@@ -1106,8 +1185,8 @@ impl Dai<'_> {
         }
         let mut referenced: HashSet<(u32, Uuid)> = HashSet::new();
         for key in self.scan_keys(&self.account_evidence, &[])? {
-            let (customer, _, _, _, account) = decode_account_evidence_key(&key)?;
-            referenced.insert((customer, account));
+            let key = decode_account_evidence_key(&key)?;
+            referenced.insert((key.customer, key.account));
         }
         #[cfg(test)]
         run_accounts_scanned_hook(self.db);
@@ -1138,6 +1217,7 @@ impl Dai<'_> {
                             .map(|account| (customer, account)),
                     );
                 }
+                let mut deleted: BTreeMap<u32, BTreeSet<Uuid>> = BTreeMap::new();
                 for (customer, account, row) in expired {
                     if aliased.contains(&(customer, account))
                         || Self::has_rows_of(txn, &self.logons, customer, account)?
@@ -1148,6 +1228,10 @@ impl Dai<'_> {
                         continue;
                     }
                     self.delete_account(txn, customer, account, &row)?;
+                    deleted.entry(customer).or_default().insert(account);
+                }
+                for (customer, accounts) in deleted {
+                    self.delete_sids_of(txn, customer, &accounts)?;
                 }
                 Ok(())
             })?;
@@ -1168,7 +1252,7 @@ impl Dai<'_> {
     }
 
     /// Deletes, within `txn`, the account `account` of the row `row` with
-    /// its name index entries.
+    /// its name index entries. The caller deletes or moves its SIDs.
     pub(super) fn delete_account(
         &self,
         txn: &Txn<'_>,
@@ -1198,7 +1282,7 @@ impl Dai<'_> {
 
     // ---- Customer deletion ----
 
-    /// Deletes the customer's rows of every account table, its logon sessions,
+    /// Deletes the customer's rows of every account table, its SIDs, its logon sessions,
     /// the devices its accounts used, its pending `NetBIOS` logons, its
     /// `NetBIOS` realm table and learned realms, its account aliases, and its
     /// counters, which hold the per-server and per-endpoint counts of account
@@ -1224,6 +1308,7 @@ impl Dai<'_> {
             &self.logon_sessions,
             &self.account_evidence,
             &self.account_devices,
+            &self.account_sids,
             &self.account_bare_names,
             &self.account_names,
             &self.accounts,
@@ -1511,9 +1596,23 @@ mod tests {
         };
         assert_eq!(decode_logon_key(&logon_key(4, &key)).unwrap(), (4, key));
         let ip: IpAddr = "fd00::1".parse().unwrap();
+        for source in AccountEvidenceSource::ALL {
+            let key = account_evidence_key(4, ("s", ip), -5, account, source);
+            assert_eq!(
+                decode_account_evidence_key(&key).unwrap(),
+                AccountEvidenceKey {
+                    customer: 4,
+                    site: "s".to_string(),
+                    ip,
+                    time: -5,
+                    account,
+                    source,
+                }
+            );
+        }
         assert_eq!(
-            decode_account_evidence_key(&account_evidence_key(4, "s", ip, -5, account)).unwrap(),
-            (4, "s".to_string(), ip, -5, account)
+            AccountEvidenceSource::ALL.map(AccountEvidenceSource::number),
+            [0, 1, 2]
         );
         assert_eq!(
             decode_account_key(&account_key(4, account)).unwrap(),

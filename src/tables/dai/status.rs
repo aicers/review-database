@@ -115,9 +115,10 @@ pub struct DaiCollectionStatus {
     /// The pending observations deleted before they were applied, per
     /// date.
     pub not_applied: Vec<DaiDailyCount>,
-    /// The account creations refused by the per-server daily cap of 200
-    /// new accounts, per date and responding server, in date and then
-    /// server IP order.
+    /// The account creations refused by the per-server daily cap of new
+    /// accounts, 200, or 10,000 while the server is a confirmed domain
+    /// controller, per date and responding server, in date and then server
+    /// IP order.
     pub account_cap_exceeded: Vec<DaiServerDailyCount>,
     /// The devices O20 (ARP) did not create because its creation cap was
     /// reached, per date.

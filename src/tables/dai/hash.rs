@@ -100,6 +100,19 @@ pub(super) fn endpoint_hash(endpoint: Uuid) -> Result<[u8; IDENTIFIER_HASH_LEN]>
         .context("a SHA-256 digest is shorter than an identifier hash")
 }
 
+/// Returns the identifier hash of the machine account `account` in the log of the
+/// domain controller `dc`: the first 16 bytes of SHA-256 over the encoding of the
+/// two.
+pub(super) fn dc_machine_hash(dc: Uuid, account: &str) -> Result<[u8; IDENTIFIER_HASH_LEN]> {
+    let encoded = encode(&(dc.as_bytes(), account))
+        .context("cannot encode a machine account of a domain controller")?;
+    digest::digest(&digest::SHA256, &encoded)
+        .as_ref()
+        .first_chunk::<IDENTIFIER_HASH_LEN>()
+        .copied()
+        .context("a SHA-256 digest is shorter than an identifier hash")
+}
+
 /// Returns the identifier hash of an observation body: the first 16 bytes of
 /// SHA-256 over the bincode 2 `config::standard()` serde encoding of the
 /// tuple of its identifier fields, in declaration order.

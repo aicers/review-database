@@ -1,8 +1,13 @@
 //! The binding evidence that does not come from sensors (`dai host evidence`),
 //! keyed by (customer, site, IP, first time, kind, identifier hash).
 //!
-//! The only one so far is the *report*: an enrolled endpoint's own statement
-//! that it has an address. One row holds a continuous stretch of the reports of
+//! There are two. The *report* is an enrolled endpoint's own statement that it has
+//! an address. The *machine account of a domain controller*
+//! ([`DcMachine`]) is a computer account that a domain controller authenticated at
+//! an address: it is to the bindings what a verified O4 is, applies once, at its
+//! first time, and none of the rules on reports concerns it.
+//!
+//! One row of reports holds a continuous stretch of the reports of
 //! one endpoint, all of them *confirmed* or none; see `endpoint_binding`, which
 //! writes the rows, for what that means. The device a report is of is not
 //! stored. It is the one that held the endpoint id at the time of the report, so
@@ -45,7 +50,7 @@ use super::{
         identifier_key,
     },
     device_retention::Locks,
-    hash::endpoint_hash,
+    hash::{dc_machine_hash, endpoint_hash},
     host::within,
     host_mac::REPORTED_AGE,
     observation::IdHash,
@@ -91,6 +96,38 @@ pub(super) enum HostEvidenceBody {
         /// See [`Report::extends_after`].
         extends_after: Option<i64>,
     },
+    /// A domain controller gave a ticket to a machine account at the address.
+    DcMachineAccount {
+        /// The endpoint of the domain controller.
+        dc: Uuid,
+        /// The machine account, as the value of its identifier.
+        account: String,
+    },
+}
+
+/// A machine account in the log of a domain controller, with what its key holds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DcMachine {
+    /// The endpoint of the domain controller.
+    pub(super) dc: Uuid,
+    /// The machine account, as the value of its identifier.
+    pub(super) account: String,
+    pub(super) first: i64,
+    pub(super) last: i64,
+}
+
+impl DcMachine {
+    /// Returns when it is applied among the evidence of its address.
+    pub(super) fn order(&self) -> Result<OrderKey> {
+        let hash = dc_machine_hash(self.dc, &self.account)?;
+        Ok(OrderKey::of_dc_machine(self.first, &hash))
+    }
+}
+
+/// A decoded `dai host evidence` row.
+enum HostEvidence {
+    Report(Report),
+    DcMachine(DcMachine),
 }
 
 /// Why a row of reports is not continued.
@@ -342,12 +379,12 @@ fn cover(mut spans: Vec<(i64, i64)>, (start, end): (i64, i64), now: i64) -> bool
 
 // ---- Keys ----
 
-/// Returns the key of a row of reports.
-pub(super) fn report_key(
-    customer: u32,
-    site: &str,
-    ip: IpAddr,
+/// Returns the key of a row of `kind`: `EndpointReport` for one of reports, and
+/// `DcLog` for a machine account of a domain controller.
+fn host_evidence_key(
+    (customer, site, ip): (u32, &str, IpAddr),
     first: i64,
+    kind: DaiObservationKind,
     hash: &IdHash,
 ) -> Vec<u8> {
     KeyWriter::default()
@@ -355,7 +392,7 @@ pub(super) fn report_key(
         .str(site)
         .ip(ip)
         .i64(first)
-        .dai_kind(DaiObservationKind::EndpointReport)
+        .dai_kind(kind)
         .hash(hash)
         .finish()
 }
@@ -373,59 +410,97 @@ pub(super) fn decode_host_evidence_key(key: &[u8]) -> Result<(u32, String, IpAdd
     Ok((customer, site, ip, first))
 }
 
-fn decode_report(key: &[u8], value: &[u8]) -> Result<Report> {
+fn decode_row(key: &[u8], value: &[u8]) -> Result<HostEvidence> {
     let (_, _, _, first) = decode_host_evidence_key(key)?;
-    let row: HostEvidenceRow = super::super::deserialize(value)?;
-    let HostEvidenceBody::EndpointReport {
-        endpoint,
-        confirmed,
-        end,
-        extends_after,
-    } = row.body;
-    Ok(Report {
-        endpoint,
-        first,
-        last: row.last,
-        confirmed,
-        end,
-        extends_after,
+    let HostEvidenceRow { last, body } = super::super::deserialize(value)?;
+    Ok(match body {
+        HostEvidenceBody::EndpointReport {
+            endpoint,
+            confirmed,
+            end,
+            extends_after,
+        } => HostEvidence::Report(Report {
+            endpoint,
+            first,
+            last,
+            confirmed,
+            end,
+            extends_after,
+        }),
+        HostEvidenceBody::DcMachineAccount { dc, account } => HostEvidence::DcMachine(DcMachine {
+            dc,
+            account,
+            first,
+            last,
+        }),
     })
 }
 
 impl Dai<'_> {
     // ---- Reading ----
 
-    /// Returns the rows of reports at (`customer`, `site`, `ip`) as `reader`
-    /// sees them, by first time.
-    pub(super) fn report_rows(
+    /// Returns the rows at (`customer`, `site`, `ip`) as `reader` sees them that
+    /// `selected` selects, by first time.
+    fn host_evidence_at<T>(
         &self,
         reader: &(impl DaiRead + ?Sized),
         (customer, site, ip): (u32, &str, IpAddr),
-    ) -> Result<Vec<Report>> {
+        selected: impl Fn(HostEvidence) -> Option<T>,
+    ) -> Result<Vec<T>> {
         let prefix = address_key(customer, site, ip);
         reader
             .iter_rows(&self.host_evidence, within(&prefix), IteratorMode::Start)
-            .map(|entry| {
-                let (key, value) = entry.context("cannot read DAI host evidence")?;
-                decode_report(&key, &value)
+            .filter_map(|entry| {
+                entry
+                    .context("cannot read DAI host evidence")
+                    .and_then(|(key, value)| decode_row(&key, &value))
+                    .map(&selected)
+                    .transpose()
             })
             .collect()
     }
 
+    /// Returns the rows of reports at the (customer, site, IP) `address` as
+    /// `reader` sees them, by first time.
+    pub(super) fn report_rows(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        address: (u32, &str, IpAddr),
+    ) -> Result<Vec<Report>> {
+        self.host_evidence_at(reader, address, |row| match row {
+            HostEvidence::Report(report) => Some(report),
+            HostEvidence::DcMachine(_) => None,
+        })
+    }
+
+    /// Returns the machine accounts domain controllers logged at the (customer,
+    /// site, IP) `address` as `reader` sees them, by first time.
+    pub(super) fn dc_machine_rows(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        address: (u32, &str, IpAddr),
+    ) -> Result<Vec<DcMachine>> {
+        self.host_evidence_at(reader, address, |row| match row {
+            HostEvidence::Report(_) => None,
+            HostEvidence::DcMachine(machine) => Some(machine),
+        })
+    }
+
     /// Returns the first time of the earliest report at (`customer`, `site`,
-    /// `ip`), reading no other row.
+    /// `ip`), reading no later row.
     pub(super) fn first_report(
         &self,
         txn: &Txn<'_>,
         (customer, site, ip): (u32, &str, IpAddr),
     ) -> Result<Option<i64>> {
         let prefix = address_key(customer, site, ip);
-        txn.iter_rows(&self.host_evidence, within(&prefix), IteratorMode::Start)
-            .next()
-            .transpose()
-            .context("cannot read DAI host evidence")?
-            .map(|(key, _)| Ok(decode_host_evidence_key(&key)?.3))
-            .transpose()
+        for entry in txn.iter_rows(&self.host_evidence, within(&prefix), IteratorMode::Start) {
+            let (key, value) = entry.context("cannot read DAI host evidence")?;
+            if let HostEvidence::Report(report) = decode_row(&key, &value)? {
+                return Ok(Some(report.first));
+            }
+        }
+        Ok(None)
     }
 
     /// Returns the reports at `address`, the ownership of the endpoint ids read
@@ -467,7 +542,7 @@ impl Dai<'_> {
     pub(super) fn put_report(
         &self,
         txn: &Txn<'_>,
-        (customer, site, ip): (u32, &str, IpAddr),
+        address: (u32, &str, IpAddr),
         row: &Report,
     ) -> Result<()> {
         let hash = endpoint_hash(row.endpoint)?;
@@ -480,8 +555,42 @@ impl Dai<'_> {
                 extends_after: row.extends_after,
             },
         };
-        let key = report_key(customer, site, ip, row.first, &hash);
+        let key = host_evidence_key(
+            address,
+            row.first,
+            DaiObservationKind::EndpointReport,
+            &hash,
+        );
         Self::put_row(txn, &self.host_evidence, &key, &value)
+    }
+
+    /// Stores `machine` at `address` within `txn`, and returns whether that
+    /// changed anything. The same account logged by the same domain controller
+    /// from the same time on, as in a repeated send, is one row with the later last
+    /// time. The caller has read the IP state of the address for update and
+    /// writes it.
+    pub(super) fn put_dc_machine(
+        &self,
+        txn: &Txn<'_>,
+        address: (u32, &str, IpAddr),
+        machine: &DcMachine,
+    ) -> Result<bool> {
+        let hash = dc_machine_hash(machine.dc, &machine.account)?;
+        let key = host_evidence_key(address, machine.first, DaiObservationKind::DcLog, &hash);
+        if Self::get_row::<HostEvidenceRow>(txn, &self.host_evidence, &key)?
+            .is_some_and(|stored| stored.last >= machine.last)
+        {
+            return Ok(false);
+        }
+        let value = HostEvidenceRow {
+            last: machine.last,
+            body: HostEvidenceBody::DcMachineAccount {
+                dc: machine.dc,
+                account: machine.account.clone(),
+            },
+        };
+        Self::put_row(txn, &self.host_evidence, &key, &value)?;
+        Ok(true)
     }
 
     /// Makes confirmed, within `txn`, the reports at `address` that sensor

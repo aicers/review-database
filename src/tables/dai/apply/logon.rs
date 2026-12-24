@@ -11,8 +11,8 @@ use super::{
     super::{
         Dai,
         account::{
-            AccountEvidenceSource, CanonicalName, LogonKey, LogonOutcome, LogonProtocol,
-            body_canonical_name, caps_account_creation,
+            ACCOUNT_CAP, AccountEvidenceSource, CanonicalName, DC_ACCOUNT_CAP, LogonKey,
+            LogonOutcome, LogonProtocol, body_canonical_name, caps_account_creation,
         },
         change_feed::FeedChange,
         cursor::date_of,
@@ -190,7 +190,9 @@ impl Env<'_> {
             )?;
             account
         } else {
-            if observation.authenticated.is_none() || !self.take_creation(observation.server)? {
+            if observation.authenticated.is_none()
+                || !self.take_server_creation(addresses, site, observation.server, (first, last))?
+            {
                 return Ok(None);
             }
             self.dai
@@ -308,11 +310,54 @@ impl Env<'_> {
     /// the per-server daily cap, which does not apply, and counts nothing,
     /// from the customer's first enable time until 7 days after it.
     pub(super) fn take_creation(&self, server: IpAddr) -> Result<bool> {
+        self.take_creation_up_to(server, || Ok(ACCOUNT_CAP))
+    }
+
+    /// Takes one account creation of the server `server` that responded to an O4 or
+    /// O5 seen from `first` to `last` at `site`, as
+    /// [`take_creation`](Self::take_creation) does, but under the higher cap of a
+    /// domain controller if the device of the binding of its address that covers
+    /// the observation has an endpoint that is a confirmed one now.
+    fn take_server_creation(
+        &self,
+        addresses: &mut Addresses,
+        site: &str,
+        server: IpAddr,
+        (first, last): (i64, i64),
+    ) -> Result<bool> {
+        self.take_creation_up_to(server, || {
+            let address = self.address(addresses, site, server)?;
+            let Some(device) = covering_device(address, first, last) else {
+                return Ok(ACCOUNT_CAP);
+            };
+            let is_controller = self.dai.is_controller_device(
+                self.txn,
+                self.customer,
+                device,
+                &self.settings,
+                self.now,
+            )?;
+            Ok(if is_controller {
+                DC_ACCOUNT_CAP
+            } else {
+                ACCOUNT_CAP
+            })
+        })
+    }
+
+    /// Takes one account creation of `server`, of which `cap`, asked only once the
+    /// usual cap is reached, may happen per day.
+    fn take_creation_up_to(
+        &self,
+        server: IpAddr,
+        cap: impl FnOnce() -> Result<u64>,
+    ) -> Result<bool> {
         if !caps_account_creation(&self.settings, self.now) {
             return Ok(true);
         }
+        let date = date_of(self.now)?;
         self.dai
-            .take_account_creation(self.txn, self.customer, server, date_of(self.now)?)
+            .take_account_creation(self.txn, self.customer, server, date, cap)
     }
 
     /// Returns the key of the logon row of `account` that `observation`,
