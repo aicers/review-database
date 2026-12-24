@@ -1670,7 +1670,7 @@ impl DeviceEdit {
     /// Adds `id` to the identifiers if the device does not hold it.
     ///
     /// The id of an endpoint does not have the classification computed: the
-    /// processing of the endpoint does so if it has a table that counts (see
+    /// processing of the endpoint does so if it has an os or hardware table (see
     /// `self_report`).
     pub(crate) fn add_identifier(&mut self, id: &Identifier) {
         if self.row.identifiers.contains(id) {

@@ -13,14 +13,24 @@
 //! [`Dai::follow_state_tables`], a step of the processing of endpoints (see
 //! `endpoint_link`), compares them with those stored now, and computes the
 //! device again if one was stored since, became usable since, or is of an
-//! endpoint that left the device. A table that was only confirmed is no reason,
-//! even if its endpoint is now the one confirmed last. Going by what is stored
-//! rather than by a record in memory, it finds the same after a restart.
+//! endpoint that left the device. Going by what is stored rather than by a
+//! record in memory, it finds the same after a restart.
 //!
-//! So that a table confirmed again and again is not taken for one that became
-//! usable again when the computation is 30 days old, the step moves the stored
-//! time of its confirmation on, at most once a day. That computes nothing and
-//! changes no value.
+//! A table that was usable without a gap and is confirmed is no reason, however
+//! long ago the computation was, and even if its endpoint is now the one
+//! confirmed last. It writes nothing either. A gap is
+//!
+//! - more than 30 days between two confirmations of the table that follow each
+//!   other, the time it was taken at included; or
+//! - a time in which the endpoint's key counted as duplicated.
+//!
+//! A table confirmed after a gap became usable again, and the device is
+//! computed, also if nothing computed it while the table was not usable. The
+//! head of a table says since when it has no gap (see `host_state`), and the
+//! classification keeps what it said at the computation: the two differ if
+//! there was one since. Only confirmations stored with the table count, so one
+//! left out because it is at most an hour later than the stored one closes no
+//! gap.
 //!
 //! No write happens when a table stops being usable. A caller looks for the
 //! devices whose classification used such a table
@@ -53,9 +63,8 @@ use super::{
     Dai, DaiRead, Txn,
     change_feed::{FeedChange, is_learning},
     classify::Classifier,
-    cursor::DAY,
     customer_key,
-    device::{ChangeSource, DeviceEdits, DeviceRow, decode_device_key, device_key},
+    device::{ChangeSource, DeviceEdits, DeviceRow, decode_device_key},
     endpoint::EndpointRow,
     host_state::HeadRow,
     kind_number,
@@ -74,25 +83,8 @@ pub const DAI_SELF_REPORT_MAX_DEVICES: usize = 100;
 pub(super) struct ClassificationRow {
     pub(super) result: DaiDeviceClassification,
     /// The tables of the endpoints on the device when it was computed, of those
-    /// that had one, with the time a usable one was confirmed since.
+    /// that had one.
     pub(super) seen: BTreeMap<Uuid, SeenTables>,
-}
-
-/// What the rows of release 0.99.1 lack at their end: the endpoint of the
-/// self-report and the tables seen, each one zero byte while there is none.
-const ADDED_SINCE_0_99_1: [u8; 2] = [0; 2];
-
-impl ClassificationRow {
-    /// Decodes a stored value, also one written by release 0.99.1 or earlier,
-    /// which reads as one computed without any table.
-    ///
-    /// Every read of a row goes through this. The two forms cannot be taken for
-    /// each other: the older one ends where the newer one has its next field.
-    pub(super) fn decode(value: &[u8]) -> Result<Self> {
-        super::super::deserialize(value).or_else(|error| {
-            super::super::deserialize(&[value, &ADDED_SINCE_0_99_1].concat()).map_err(|_| error)
-        })
-    }
 }
 
 /// The os and the hardware table of an endpoint as a computation saw them.
@@ -102,40 +94,56 @@ pub(super) struct SeenTables {
     hardware: Option<SeenTable>,
 }
 
-/// What tells a stored table from the others of its endpoint, with whether it
-/// was usable when the device was computed.
+/// What tells a stored table from the others of its endpoint and from itself
+/// before a gap, with whether it was usable when the device was computed.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct SeenTable {
     taken_at: i64,
     content_hash: String,
-    /// When it was last confirmed, as known then or, of a usable one, up to a
-    /// day less than now; see [`StateTables::seen_confirmed`].
-    confirmed_at: i64,
+    /// Since when it was usable without a gap; see
+    /// [`HeadRow::unbroken_since`].
+    unbroken_since: i64,
     usable: bool,
 }
 
 impl SeenTable {
+    /// Returns whether a computation that saw `before` in the place of this
+    /// table has to be made again: the table was stored or became usable since.
+    ///
+    /// One that was usable then and had a gap since may have been computed
+    /// without, or not at all.
+    fn is_news(&self, before: Option<&Self>) -> bool {
+        before.is_none_or(|before| {
+            (self.taken_at, &self.content_hash) != (before.taken_at, &before.content_hash)
+                || (self.usable && !(before.usable && self.unbroken_since == before.unbroken_since))
+        })
+    }
+}
+
+/// A stored os or hardware table.
+struct StateTable {
+    seen: SeenTable,
+    confirmed_at: i64,
+}
+
+impl StateTable {
     fn new(head: HeadRow, endpoint: &EndpointRow, now: i64) -> Self {
         Self {
-            usable: endpoint.is_usable(head.confirmed_at, now),
-            taken_at: head.taken_at,
-            content_hash: head.content_hash,
+            seen: SeenTable {
+                usable: endpoint.is_usable(head.confirmed_at, now),
+                taken_at: head.taken_at,
+                content_hash: head.content_hash,
+                unbroken_since: head.unbroken_since,
+            },
             confirmed_at: head.confirmed_at,
         }
     }
+}
 
-    /// Returns whether a computation that saw `before` in the place of this
-    /// table of `endpoint`, read at `now`, has to be made again: the table was
-    /// stored or became usable since.
-    ///
-    /// One that was usable then and is not by what was known of it then lapsed
-    /// meanwhile, and may have been computed without.
-    fn is_news(&self, before: Option<&Self>, endpoint: &EndpointRow, now: i64) -> bool {
-        before.is_none_or(|before| {
-            (self.taken_at, &self.content_hash) != (before.taken_at, &before.content_hash)
-                || (self.usable && !(before.usable && endpoint.is_usable(before.confirmed_at, now)))
-        })
-    }
+/// The stored os and hardware table of an endpoint.
+struct EndpointTables {
+    os: Option<StateTable>,
+    hardware: Option<StateTable>,
 }
 
 /// The os and hardware tables of the endpoints of a device, read at one time.
@@ -143,94 +151,76 @@ pub(super) struct StateTables {
     /// The time they were read at.
     now: i64,
     /// Each endpoint of the device with its tables.
-    endpoints: BTreeMap<Uuid, (EndpointRow, SeenTables)>,
+    endpoints: BTreeMap<Uuid, EndpointTables>,
 }
 
 impl StateTables {
     /// Returns the endpoint whose self-report is that of the device, with its
-    /// tables, or `None` if no os table is usable.
-    fn used(&self) -> Option<(Uuid, &SeenTables)> {
+    /// usable tables, or `None` if no os table is usable.
+    fn used(&self) -> Option<UsedTables<'_>> {
+        fn usable(table: Option<&StateTable>) -> Option<&StateTable> {
+            table.filter(|table| table.seen.usable)
+        }
         self.endpoints
             .iter()
-            .filter_map(|(endpoint, (_, tables))| {
-                let os = tables.os.as_ref().filter(|os| os.usable)?;
-                Some(((os.confirmed_at, Reverse(*endpoint)), tables))
+            .filter_map(|(endpoint, tables)| {
+                Some(UsedTables {
+                    endpoint: *endpoint,
+                    os: usable(tables.os.as_ref())?,
+                    hardware: usable(tables.hardware.as_ref()),
+                })
             })
-            .max_by_key(|(order, _)| *order)
-            .map(|((_, Reverse(endpoint)), tables)| (endpoint, tables))
+            .max_by_key(|used| (used.os.confirmed_at, Reverse(used.endpoint)))
     }
 
     /// Returns the time of a change these tables cause: when the later one of
     /// those used was confirmed, or the time they were read at if none is.
     fn change_time(&self) -> i64 {
-        self.used()
-            .into_iter()
-            .flat_map(|(_, tables)| [&tables.os, &tables.hardware])
-            .flatten()
-            .filter(|table| table.usable)
-            .map(|table| table.confirmed_at)
-            .max()
-            .unwrap_or(self.now)
+        self.used().map_or(self.now, |used| {
+            let os = used.os.confirmed_at;
+            used.hardware
+                .map_or(os, |hardware| hardware.confirmed_at.max(os))
+        })
     }
 
     /// Returns whether a computation that saw `before` has to be made again.
     fn are_news(&self, before: &BTreeMap<Uuid, SeenTables>) -> bool {
+        let is_news = |table: Option<&StateTable>, before: Option<&SeenTable>| {
+            table.is_some_and(|table| table.seen.is_news(before))
+        };
         let left = |endpoint| !self.endpoints.contains_key(endpoint);
         before.keys().any(left)
-            || self.endpoints.iter().any(|(endpoint, (row, tables))| {
+            || self.endpoints.iter().any(|(endpoint, tables)| {
                 let before = before.get(endpoint);
-                let is_news = |table: &Option<SeenTable>, before: Option<&SeenTable>| {
-                    table
-                        .as_ref()
-                        .is_some_and(|table| table.is_news(before, row, self.now))
-                };
-                is_news(&tables.os, before.and_then(|seen| seen.os.as_ref()))
+                is_news(tables.os.as_ref(), before.and_then(|seen| seen.os.as_ref()))
                     || is_news(
-                        &tables.hardware,
+                        tables.hardware.as_ref(),
                         before.and_then(|seen| seen.hardware.as_ref()),
                     )
             })
-    }
-
-    /// Returns `before`, what a computation saw that need not be made again,
-    /// with the times the usable tables were confirmed since, or `None` if none
-    /// was a day or more later.
-    ///
-    /// Without these times a table that is confirmed all the time would look like
-    /// one that became usable again once the computation is 30 days old.
-    fn seen_confirmed(
-        &self,
-        mut before: BTreeMap<Uuid, SeenTables>,
-    ) -> Option<BTreeMap<Uuid, SeenTables>> {
-        let mut is_later = false;
-        for (endpoint, (_, tables)) in &self.endpoints {
-            let Some(before) = before.get_mut(endpoint) else {
-                continue;
-            };
-            for (table, before) in [
-                (&tables.os, &mut before.os),
-                (&tables.hardware, &mut before.hardware),
-            ] {
-                if let (Some(table), Some(before)) = (table, before)
-                    && table.usable
-                    && table.confirmed_at >= before.confirmed_at.saturating_add(DAY)
-                {
-                    before.confirmed_at = table.confirmed_at;
-                    is_later = true;
-                }
-            }
-        }
-        is_later.then_some(before)
     }
 
     /// Returns what the stored classification keeps of the tables.
     pub(super) fn into_seen(self) -> BTreeMap<Uuid, SeenTables> {
         self.endpoints
             .into_iter()
-            .map(|(endpoint, (_, tables))| (endpoint, tables))
-            .filter(|(_, tables)| *tables != SeenTables::default())
+            .map(|(endpoint, tables)| {
+                let seen = SeenTables {
+                    os: tables.os.map(|table| table.seen),
+                    hardware: tables.hardware.map(|table| table.seen),
+                };
+                (endpoint, seen)
+            })
+            .filter(|(_, seen)| *seen != SeenTables::default())
             .collect()
     }
+}
+
+/// The endpoint whose self-report is that of a device, with its usable tables.
+struct UsedTables<'a> {
+    endpoint: Uuid,
+    os: &'a StateTable,
+    hardware: Option<&'a StateTable>,
 }
 
 /// The source of the changes a table makes to a device.
@@ -253,16 +243,16 @@ impl Dai<'_> {
             let row = self
                 .endpoint_seen_by(reader, customer, endpoint)?
                 .unwrap_or_default();
-            let seen = |table| -> Result<Option<SeenTable>> {
+            let stored = |table| -> Result<Option<StateTable>> {
                 let id = DaiHostTableId { endpoint, table };
                 let head = self.host_table_head_seen_by(reader, customer, id)?;
-                Ok(head.map(|head| SeenTable::new(head, &row, now)))
+                Ok(head.map(|head| StateTable::new(head, &row, now)))
             };
-            let tables = SeenTables {
-                os: seen(DaiHostTable::Os)?,
-                hardware: seen(DaiHostTable::Hardware)?,
+            let tables = EndpointTables {
+                os: stored(DaiHostTable::Os)?,
+                hardware: stored(DaiHostTable::Hardware)?,
             };
-            endpoints.insert(endpoint, (row, tables));
+            endpoints.insert(endpoint, tables);
         }
         Ok(StateTables { now, endpoints })
     }
@@ -277,15 +267,16 @@ impl Dai<'_> {
         read: &StateTables,
         tables: &ClassificationTables,
     ) -> Result<Option<SelfReport>> {
-        let Some((endpoint, used)) = read.used() else {
+        let Some(used) = read.used() else {
             return Ok(None);
         };
+        let endpoint = used.endpoint;
         let rows =
             |table| self.host_table_rows(reader, customer, DaiHostTableId { endpoint, table });
         let DaiHostRows::Os(os) = rows(DaiHostTable::Os)? else {
             bail!("the os table of an endpoint has rows of another one");
         };
-        let hardware = if used.hardware.as_ref().is_some_and(|table| table.usable) {
+        let hardware = if used.hardware.is_some() {
             let DaiHostRows::Hardware(hardware) = rows(DaiHostTable::Hardware)? else {
                 bail!("the hardware table of an endpoint has rows of another one");
             };
@@ -332,7 +323,7 @@ impl Dai<'_> {
     /// Computes `device` again within `txn` at `now` if its stored
     /// classification does not have all os and hardware tables of its endpoints
     /// as they are, and writes what that changes to the change feed. If it has
-    /// them, only the times they were confirmed are kept up to date in it.
+    /// them, whatever confirmed them since, nothing is written.
     ///
     /// The caller has read the heads of the tables it goes by for update.
     pub(super) fn follow_state_tables(
@@ -349,14 +340,6 @@ impl Dai<'_> {
             .unwrap_or_default();
         let tables = self.state_tables(txn, customer, &edit.row, now)?;
         if !tables.are_news(&stored.seen) {
-            if let Some(seen) = tables.seen_confirmed(stored.seen) {
-                let row = ClassificationRow {
-                    result: stored.result,
-                    seen,
-                };
-                let key = device_key(customer, device);
-                Self::put_row(txn, &self.classifications, &key, &row)?;
-            }
             return Ok(());
         }
         edit.mark_inputs_changed();
@@ -430,7 +413,7 @@ impl Dai<'_> {
         let mut expired = Vec::new();
         for entry in snapshot.iter_rows(&self.classifications, opts, IteratorMode::Start) {
             let (key, value) = entry.context("cannot read DAI device classifications")?;
-            let row = ClassificationRow::decode(&value)?;
+            let row: ClassificationRow = super::super::deserialize(&value)?;
             let Some(endpoint) = row.result.self_report else {
                 continue;
             };

@@ -200,7 +200,11 @@ impl Fixture {
         self.rows(FAMILY)
             .into_iter()
             .find(|(stored, _)| **stored == *key)
-            .map(|(_, value)| ClassificationRow::decode(&value).unwrap().result)
+            .map(|(_, value)| {
+                crate::tables::deserialize::<ClassificationRow>(&value)
+                    .unwrap()
+                    .result
+            })
     }
 
     /// Returns the stored values of `device` as [`text`] shows them.

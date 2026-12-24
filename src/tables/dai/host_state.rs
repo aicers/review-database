@@ -29,6 +29,13 @@
 //! [`RowKey`] tells which stored rows a partial snapshot replaces. It is no
 //! identity: rows of one snapshot with one key are all stored.
 //!
+//! # Confirmations
+//!
+//! A head also says since when its table was usable without a gap
+//! ([`HeadRow::unbroken_since`]). It is decided as a confirmation is stored,
+//! which replaces the time before it: afterwards nothing tells one that came in
+//! time from one after a lapse. `self_report` goes by it.
+//!
 //! # Interfaces
 //!
 //! Storing or confirming an interface table also records the MACs in it (see
@@ -59,6 +66,7 @@ use uuid::Uuid;
 
 use super::{
     Dai, DaiRead, DaiSettings, KeyReader, KeyWriter, ROWS_PER_TRANSACTION, Txn, customer_key,
+    endpoint::EndpointRow,
     host::{ENDPOINT_COUNT_AGE, within},
     host_mac::table_macs,
     observation::{MAX_STRING_LEN, check_part, part_key},
@@ -120,9 +128,25 @@ pub struct DaiHostState {
 pub(super) struct HeadRow {
     pub(super) taken_at: i64,
     pub(super) confirmed_at: i64,
+    /// The earliest stored time of the table, its own or that of a
+    /// confirmation, from which on it was usable without a gap up to
+    /// `confirmed_at`: no two stored times that follow each other are more than
+    /// 30 days apart, and the endpoint's key did not count as duplicated in
+    /// between. While the key does, each confirmation begins anew.
+    pub(super) unbroken_since: i64,
     pub(super) host_name: String,
     pub(super) content_hash: String,
     pub(super) partial: bool,
+}
+
+impl HeadRow {
+    /// Confirms the table of `endpoint` at `time`, later than it was before.
+    fn confirm(&mut self, endpoint: &EndpointRow, time: i64) {
+        if !endpoint.is_usable(self.confirmed_at, time) {
+            self.unbroken_since = time;
+        }
+        self.confirmed_at = time;
+    }
 }
 
 /// The stored value of a `dai host snapshots` row: a set of held parts.
@@ -739,6 +763,8 @@ impl Dai<'_> {
         let head = HeadRow {
             taken_at: snapshot.taken_at,
             confirmed_at,
+            // Its time taken or its content tells it from the table before.
+            unbroken_since: confirmed_at,
             host_name,
             content_hash: snapshot.content_hash.clone(),
             partial: snapshot.partial || lossy,
@@ -877,7 +903,13 @@ impl Dai<'_> {
                     Some(head) if digest.taken_at < head.taken_at => {}
                     Some(mut head) if digest.content_hash == head.content_hash => {
                         if digest.taken_at.saturating_sub(head.confirmed_at) > CONFIRMATION_STEP {
-                            head.confirmed_at = digest.taken_at;
+                            // Not read for update: a key found duplicated
+                            // meanwhile counts as such until after `now`, so
+                            // the next confirmation finds the gap.
+                            let endpoint = self
+                                .endpoint_seen_by(txn, customer, id.endpoint)?
+                                .unwrap_or_default();
+                            head.confirm(&endpoint, digest.taken_at);
                             Self::put_row(txn, &self.host_state, &key, &head)?;
                             if id.table == DaiHostTable::Interface {
                                 let rows = self.host_table_rows(txn, customer, id)?;

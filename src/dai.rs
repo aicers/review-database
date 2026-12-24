@@ -1407,20 +1407,26 @@
 //! The values come from three layers, field by field: what an operator sets with
 //! [`Store::set_dai_device_classification`] or on a fingerprint always wins, then
 //! comes the *self-report*, what an endpoint on the device reports of its host in
-//! its os and hardware tables, then the pack. The roles are those of the
-//! self-report and of the pack together, with those the operator adds and
-//! without those the operator removes.
+//! its os and hardware tables, then the pack. The OS family of the self-report is
+//! that of the endpoint's enrollment or, if there is no enrollment or it names
+//! neither Windows nor Linux, that of the endpoint's status reports. The roles are
+//! those of the self-report and of the pack together, with those the operator adds
+//! and without those the operator removes.
 //!
 //! A device is computed again for a table when the endpoint is processed, not
 //! when the table is stored: [`Store::process_dai_endpoints`] does so if an os or
 //! hardware table of an endpoint on the device was stored or became usable since
-//! the last computation, or an endpoint came or left. It goes by what the stored
-//! classification says it was computed with, so it does nothing again after a
-//! restart. A table that was only confirmed computes nothing. The changes have
-//! the source `HostState` and the time when the later one of the two tables used
-//! was confirmed, or "now" if none is used any more. If another operation is the
-//! first to compute the device with a new table, that operation's source and
-//! time stay.
+//! the last computation, if an endpoint with a stored os or hardware table came,
+//! or if any endpoint left. One that comes without either table is no reason.
+//! It goes by what the stored classification says it was computed with, so it does
+//! nothing again after a restart. The confirmation of a table that was usable
+//! without a gap computes nothing, however long ago the last computation was. One
+//! confirmed more than 30 days after it was before, or for the first time after
+//! the key of its endpoint counted as duplicated, became usable again, also if
+//! nothing computed the device meanwhile. The changes have the source `HostState`
+//! and the time when the later one of the two tables used was confirmed, or "now"
+//! if none is used any more. If another operation is the first to compute the
+//! device with a new table, that operation's source and time stay.
 //!
 //! Nothing is written when a table stops being usable, because 30 days have
 //! passed or the key of the endpoint began to count as duplicated. The caller
@@ -1431,11 +1437,6 @@
 //! systems, takes over the values of the one whose os table was confirmed last
 //! when it is computed. If the endpoints take turns, it can report a change of
 //! the OS each time.
-//!
-//! A classification stored by release 0.99.1 or earlier is read as one computed
-//! without a self-report, and is not converted: the next computation replaces it,
-//! at the latest when an endpoint with an os or hardware table on the device is
-//! processed.
 //!
 //! Applying another pack version, a rollback included, leaves the devices as
 //! they are and starts a *recompute*, which a caller carries out: it calls
@@ -5327,8 +5328,9 @@ impl Store {
     /// 5. puts an endpoint without a device on its first one, an existing or a new
     ///    one, or has it wait for up to 24 hours, and computes the classification
     ///    of the device again if an os or hardware table of its endpoints was
-    ///    stored or became usable since the last computation, or an endpoint came
-    ///    or left; see "Classification" in the module documentation of `dai`;
+    ///    stored or became usable since the last computation, an endpoint with a
+    ///    stored os or hardware table came, or any endpoint left; see
+    ///    "Classification" in the module documentation of `dai`;
     /// 6. gives the device the MACs and the machine account of the endpoint that no
     ///    device holds, and its host name, and records a conflict over an account
     ///    another device holds;
