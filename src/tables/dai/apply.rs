@@ -11,6 +11,7 @@
 //! The rules read only the pending row (body, first seen, last seen), never
 //! `dai observations` or the summaries.
 
+mod choice;
 mod dhcpv6;
 mod logon;
 mod radius;
@@ -18,6 +19,7 @@ mod report;
 mod ticket;
 
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     net::IpAddr,
 };
@@ -31,11 +33,14 @@ use uuid::Uuid;
 pub(super) mod arp;
 
 use self::arp::{ArpSwitch, LiveStep};
-pub(super) use self::report::{ReportTime, ReportsApplied};
-pub(super) use self::ticket::TicketApplied;
+pub(super) use self::{
+    choice::ChoiceSeen,
+    report::{ReportTime, ReportsApplied},
+    ticket::TicketApplied,
+};
 use super::{
     Assignment, Dai, DaiSettings, FIVE_MINUTES, KINDS, KeyWriter, Txn,
-    binding::{Bindings, NewBinding},
+    binding::{Bindings, Claim, NewBinding},
     change_feed::{FeedChange, is_learning, is_learning_since},
     classify::Classifier,
     cursor::{decode_pair_key, pair_key},
@@ -173,6 +178,24 @@ struct Address {
     /// The first time of the earliest evidence that made reports of the address
     /// confirmed since its bindings were last derived again.
     confirmed_from: Option<i64>,
+    /// The time of its earliest evidence with a MAC that was shared then, once
+    /// read.
+    shared_from: OnceCell<Option<i64>>,
+    /// The time from which on whether an O20 switches a binding is decided anew,
+    /// because an endpoint was chosen again for evidence then.
+    chosen_from: Option<i64>,
+}
+
+impl Address {
+    /// Notes that the application wrote the evidence row `row` of the address.
+    fn wrote(&mut self, row: &EvidenceRow) {
+        self.written = true;
+        if row.has_shared_mac()
+            && let Some(from) = self.shared_from.get_mut()
+        {
+            *from = Some(from.map_or(row.time(), |from| from.min(row.time())));
+        }
+    }
 }
 
 /// The addresses one application touched, keyed by (site, IP).
@@ -375,7 +398,7 @@ impl<'e> Env<'e> {
             let mut lock = self.dai.lock_ip_state(self.txn, self.customer, site, ip)?;
             let stored = self.dai.bindings_in(self.txn, self.customer, site, ip)?;
             if lock.current.is_none() && !stored.is_empty() {
-                for (order, _, _) in self.binding_evidence(site, ip)? {
+                for (order, _, _) in self.stored_evidence(site, ip)?.replayed {
                     lock.raise(order);
                 }
                 let address = (self.customer, site, ip);
@@ -399,6 +422,8 @@ impl<'e> Env<'e> {
                     bindings,
                     written: false,
                     confirmed_from: None,
+                    shared_from: OnceCell::new(),
+                    chosen_from: None,
                 },
             );
         }
@@ -413,7 +438,8 @@ impl<'e> Env<'e> {
     fn flush(&self, addresses: Addresses) -> Result<()> {
         for ((site, ip), mut address) in addresses.0 {
             if self
-                .binding_evidence(&site, ip)?
+                .stored_evidence(&site, ip)?
+                .replayed
                 .iter()
                 .any(|(_, _, r)| matches!(r.body, DaiObservationBody::RadiusSession { .. }))
             {
@@ -821,8 +847,8 @@ impl<'e> Env<'e> {
 
     /// Writes the evidence row of `pending` at (`site`, `ip`), merging it
     /// into the row of the same slot, kind and identifier hash if there is
-    /// one, which keeps the decisions it recorded, and returns what it wrote
-    /// and the row it merged into.
+    /// one, which keeps the decisions it recorded, whose it is among them, and
+    /// returns what it wrote and the row it merged into.
     fn index_evidence(
         &self,
         address: &mut Address,
@@ -899,6 +925,7 @@ impl<'e> Env<'e> {
                         logon: stored.logon.clone(),
                         arp: stored.arp,
                         exclusion_end: None,
+                        choice: stored.choice,
                     },
                     (*last_seen).max(row.last_seen),
                 )
@@ -913,6 +940,7 @@ impl<'e> Env<'e> {
                     logon: None,
                     arp: None,
                     exclusion_end: None,
+                    choice: self.choose(&row.body, row.first_seen)?,
                 },
                 row.last_seen,
             ),
@@ -926,7 +954,7 @@ impl<'e> Env<'e> {
             pending.hash,
         );
         Dai::put_row(self.txn, &self.dai.evidence, &key, &merged)?;
-        address.written = true;
+        address.wrote(&merged);
         self.confirm_reports(address, site, ip, &merged, last_seen)?;
         Ok(Indexed {
             stored: existing.map(|found| (found.last_seen, found.row)),
@@ -959,14 +987,17 @@ impl<'e> Env<'e> {
         let time = *time;
         let mac = valid_mac(chaddr);
         let address = self.address(addresses, site, *ip)?;
-        let existed = self
-            .index_evidence(address, site, *ip, pending, false)?
-            .stored
-            .is_some();
+        let indexed = self.index_evidence(address, site, *ip, pending, false)?;
+        let existed = indexed.stored.is_some();
+        let choice = indexed.row.choice;
 
-        // The identifier steps.
-        let device = match (msg, &mac) {
-            (DaiDhcpMsg::Ack, Some(mac)) => Some(self.ack_identifier(edits, mac, time)?),
+        // The identifier steps, which concern the holder of the MAC, and then the
+        // device the evidence is of.
+        let claim = match (msg, &mac) {
+            (DaiDhcpMsg::Ack, Some(mac)) => {
+                let holder = self.ack_identifier(edits, mac, time)?;
+                self.claim_of(choice, mac, time, || Ok(Some(holder)))?
+            }
             _ => None,
         };
 
@@ -982,12 +1013,11 @@ impl<'e> Env<'e> {
                     self.recompute_address(address, site, *ip, time, None)?;
                 }
             } else {
-                match (msg, &mac, device) {
-                    (DaiDhcpMsg::Ack, Some(mac), Some(device)) => address.bindings.ack(
+                match (msg, &mac, claim) {
+                    (DaiDhcpMsg::Ack, Some(_), Some(claim)) => address.bindings.ack(
                         time,
                         &NewBinding {
-                            device,
-                            mac,
+                            claim,
                             server_id: *server_id,
                             lease_end: lease_secs.map(|secs| {
                                 time.saturating_add(i64::from(secs).saturating_mul(1_000_000_000))
@@ -995,27 +1025,32 @@ impl<'e> Env<'e> {
                         },
                         || self.inactivity(*lease_secs),
                     ),
-                    (DaiDhcpMsg::Ack, _, _) => address.bindings.invalid_ack(time),
+                    (DaiDhcpMsg::Ack, None, _) => address.bindings.invalid_ack(time),
                     (DaiDhcpMsg::Release | DaiDhcpMsg::Decline, _, _) => {
                         address.bindings.release(time, mac.as_deref(), *server_id);
                     }
-                    (DaiDhcpMsg::InformAck, _, _) => {}
+                    // An ACK of no device binds nothing.
+                    (DaiDhcpMsg::Ack | DaiDhcpMsg::InformAck, _, _) => {}
                 }
                 address.lock.raise(pending.order);
             }
         }
 
+        if *msg == DaiDhcpMsg::InformAck && !existed {
+            self.decide_switches_after(address, site, *ip, &indexed.row, pending.order)?;
+        }
+
         // The other effects.
         let hostname = hostname.as_deref().filter(|name| !name.is_empty());
         let confirmed = match (msg, &mac) {
-            (DaiDhcpMsg::Ack, _) => device,
+            (DaiDhcpMsg::Ack, _) => claim.map(|claim| claim.device),
             (DaiDhcpMsg::InformAck, Some(mac)) => {
                 let bound = address
                     .bindings
                     .open_at(time)
                     .and_then(|start| address.bindings.get(start))
                     .filter(|binding| binding.evidence_identifier == Identifier::mac(mac))
-                    .map(|binding| binding.device);
+                    .map(|binding| (binding.device, binding.endpoint));
                 if bound.is_some() {
                     let id = Identifier::mac(mac);
                     if let Some(mut row) = self.dai.identifier_in(self.txn, self.customer, &id)?
@@ -1026,7 +1061,12 @@ impl<'e> Env<'e> {
                             .put_identifier(self.txn, self.customer, &id, &row)?;
                     }
                 }
-                bound
+                match bound {
+                    None => None,
+                    // The MAC that started the binding is all there is to go by.
+                    Some((device, None)) if !indexed.row.has_shared_mac() => Some(device),
+                    Some(_) => self.claim(choice, mac, time)?.map(|claim| claim.device),
+                }
             }
             _ => None,
         };
@@ -1041,10 +1081,30 @@ impl<'e> Env<'e> {
         Ok(())
     }
 
+    /// Recomputes the bindings of `address`, that of (`site`, `ip`), for `row`,
+    /// evidence with the order key `order` that binds nothing and is new or was new
+    /// at a later time, if it carries a shared MAC and is late: from it on the stored
+    /// rows decide whether an O20 switches a binding, those applied before it
+    /// included, as in every later recomputation.
+    fn decide_switches_after(
+        &self,
+        address: &mut Address,
+        site: &str,
+        ip: IpAddr,
+        row: &EvidenceRow,
+        order: OrderKey,
+    ) -> Result<()> {
+        let late = address.lock.current.is_some_and(|latest| order < latest);
+        if late && row.has_shared_mac() {
+            self.recompute_address(address, site, ip, order.time, None)?;
+        }
+        Ok(())
+    }
+
     /// Runs the identifier steps of an ACK with the MAC `mac` at `time`
     /// (device creation, evidence aging and the MAC's last confirmed time),
-    /// and returns the device the ACK applies to: the one that holds the MAC
-    /// at `time` once they ran.
+    /// and returns the device that holds the MAC at `time` once they ran, which
+    /// the ACK applies to unless another endpoint was using the MAC.
     ///
     /// A MAC an import removed from its device, which no device holds since,
     /// binds the device that held it at `time` if one did; from the removal
@@ -1336,8 +1396,12 @@ impl<'e> Env<'e> {
     /// of each replayed ACK, O20 or report that binds an earlier owner, so
     /// retention removing that owner conflicts with it.
     ///
+    /// Evidence that carries a MAC is of the device its stored result gives, see
+    /// `mac_choice`; the replay chooses no endpoint anew.
+    ///
     /// Whether an O20 switches a binding is replayed as recorded, unless a report
-    /// of the address starts at or before it: then the evidence decides it again
+    /// of the address, evidence there with a MAC shared then, or `chosen_from`, if
+    /// given, is at or before it: then the evidence decides it again
     /// ([`ArpSwitch::Sighted`]), and what it decides is recorded. The return
     /// value tells whether that changed an evidence row.
     ///
@@ -1356,12 +1420,16 @@ impl<'e> Env<'e> {
         site: &str,
         ip: IpAddr,
         time: i64,
+        chosen_from: Option<i64>,
         mut live: Option<LiveStep<'_>>,
     ) -> Result<bool> {
         bindings.1 = self
             .dai
             .shared_intervals(self.txn, self.customer, site, ip)?;
-        let mut events = self.binding_evidence(site, ip)?;
+        let AddressEvidence {
+            replayed: mut events,
+            shared_from,
+        } = self.stored_evidence(site, ip)?;
         let mut radius = self.radius_replay(site, ip, &mut events)?;
         let from = if events
             .iter()
@@ -1384,8 +1452,13 @@ impl<'e> Env<'e> {
         let reports = self.dai.reports_in(self.txn, (self.customer, site, ip))?;
         self.dai
             .keep_report_owners(self.txn, self.customer, &reports)?;
-        let first_report = reports.first();
-        let sightings = if first_report.is_some() {
+        // From when on the stored evidence decides whether an O20 switches a
+        // binding.
+        let sighted_from = [reports.first(), shared_from, chosen_from]
+            .into_iter()
+            .flatten()
+            .min();
+        let sightings = if sighted_from.is_some() {
             let since = from.saturating_sub(arp::ARP_CANDIDATE_AGE);
             let live = live.as_ref().map(|(order, _)| *order);
             self.arp_sightings(&events, since, live)?
@@ -1461,10 +1534,10 @@ impl<'e> Env<'e> {
                     continue;
                 }
             };
-            // What decides whether an O20 switches a binding, if a report of the
-            // address starts at or before it.
-            let sighted = first_report
-                .is_some_and(|first| first <= order.time)
+            // What decides whether an O20 switches a binding, unless that is as
+            // recorded.
+            let sighted = sighted_from
+                .is_some_and(|from| from <= order.time)
                 .then_some(ArpSwitch::Sighted {
                     sightings: &sightings,
                     order,
@@ -1495,30 +1568,16 @@ impl<'e> Env<'e> {
                     let mac = valid_mac(chaddr);
                     match (msg, &mac) {
                         (DaiDhcpMsg::Ack, Some(mac)) => {
-                            let id = Identifier::mac(mac);
-                            let Some(owner) =
-                                self.dai.identifier_in(self.txn, self.customer, &id)?
-                            else {
+                            // Without a device, as if none held the MAC then, the
+                            // ACK binds nothing.
+                            let Some(claim) = self.claim(row.choice, mac, *time)? else {
                                 continue;
                             };
-                            // No device held the MAC then: the ACK binds
-                            // nothing, as for a MAC with no identifier row.
-                            let Some(device) = owner.owner_at(*time) else {
-                                continue;
-                            };
-                            if Some(device) != owner.device {
-                                // As in the identifier steps of a live ACK:
-                                // retention removing the earlier owner this
-                                // binds conflicts with the replay.
-                                self.dai
-                                    .put_identifier(self.txn, self.customer, &id, &owner)?;
-                            }
-                            let kept = kept(*time, device, DaiObservationKind::DhcpLease);
+                            let kept = kept(*time, claim.device, DaiObservationKind::DhcpLease);
                             bindings.ack(
                                 *time,
                                 &NewBinding {
-                                    device,
-                                    mac,
+                                    claim,
                                     server_id: *server_id,
                                     lease_end: lease_secs.map(|secs| {
                                         time.saturating_add(
@@ -1537,20 +1596,14 @@ impl<'e> Env<'e> {
                     }
                 }
                 DaiObservationBody::RadiusSession { .. } => {
-                    self.replay_radius(&mut radius, bindings, ip, order)?;
-                    if let DaiObservationBody::RadiusSession {
-                        calling_mac: Some(mac),
-                        nas_port_type,
-                        ..
-                    } = &row.body
-                        && *nas_port_type != 5
-                        && let Some(device) = self.mac_owner(&mac_text(*mac), order.time)?
+                    if let Some(device) =
+                        self.replay_radius(&mut radius, bindings, ip, (order, &row))?
                     {
                         self.touch(&mut edits, device, order.time, order.time)?;
                     }
                 }
                 DaiObservationBody::Dhcpv6Lease { time, .. } => {
-                    self.bind_dhcpv6(bindings, &row.body, |device| {
+                    self.bind_dhcpv6(bindings, &row.body, row.choice, |device| {
                         kept(*time, device, DaiObservationKind::Dhcpv6Lease)
                     })?;
                 }
@@ -1571,14 +1624,13 @@ impl<'e> Env<'e> {
                         continue;
                     };
                     let mac = mac_text(*mac);
-                    let Some(device) = self.mac_owner(&mac, row.first_seen)? else {
+                    let Some(claim) = self.claim(row.choice, &mac, row.first_seen)? else {
                         continue;
                     };
-                    let kept = kept(row.first_seen, device, DaiObservationKind::ArpPair);
+                    let kept = kept(row.first_seen, claim.device, DaiObservationKind::ArpPair);
                     let bound = self.bind_arp(
                         bindings,
-                        device,
-                        &mac,
+                        &claim,
                         (row.first_seen, last_seen),
                         sighted.unwrap_or(ArpSwitch::Recorded(switched)),
                         || kept.unwrap_or_else(|| self.inactivity(None)),
@@ -1650,7 +1702,9 @@ impl<'e> Env<'e> {
     ) -> Result<()> {
         let from = address.confirmed_from.take();
         let time = from.map_or(time, |from| from.min(time));
-        address.written |= self.recompute(&mut address.bindings, site, ip, time, live)?;
+        let chosen_from = address.chosen_from;
+        address.written |=
+            self.recompute(&mut address.bindings, site, ip, time, chosen_from, live)?;
         Ok(())
     }
 
@@ -1658,7 +1712,7 @@ impl<'e> Env<'e> {
     /// `bindings` starting at or after `from`, by time.
     ///
     /// No evidence tells of a detachment, but the identifier it moved does: it
-    /// left the device of the binding it had started exactly when that ended.
+    /// left the device of the binding that goes with it exactly when that ended.
     /// Nothing else gives a binding such an end unless evidence of that time
     /// does, which the replay meets as well.
     fn detachment_ends(&self, bindings: &Bindings, from: i64) -> Result<Vec<DetachmentEnd>> {
@@ -1667,30 +1721,29 @@ impl<'e> Env<'e> {
             let Some(end) = row.end.filter(|_| !row.end_estimated) else {
                 continue;
             };
-            let id = &row.evidence_identifier;
+            let id = row.carrier();
             let left = self
                 .dai
-                .identifier_in(self.txn, self.customer, id)?
+                .identifier_in(self.txn, self.customer, &id)?
                 .is_some_and(|held| {
                     held.earlier_owners
                         .iter()
                         .any(|owner| owner.device == row.device && owner.left == end)
                 });
             if left {
-                ends.push((end, row.device, id.clone()));
+                ends.push((end, row.device, id));
             }
         }
         ends.sort_unstable();
         Ok(ends)
     }
 
-    /// Returns the binding evidence and the "ARP exclusion end" rows stored
-    /// at (`site`, `ip`), each with its order key and last seen time, in no
-    /// particular order.
+    /// Returns what a recomputation needs of the evidence stored at (`site`,
+    /// `ip`).
     ///
     /// The caller has read the address's IP state for update.
-    fn binding_evidence(&self, site: &str, ip: IpAddr) -> Result<Vec<StoredEvidence>> {
-        let mut events = Vec::new();
+    fn stored_evidence(&self, site: &str, ip: IpAddr) -> Result<AddressEvidence> {
+        let mut evidence = AddressEvidence::default();
         for (key, value) in Dai::scan(
             &self.dai.evidence,
             self.txn,
@@ -1698,12 +1751,16 @@ impl<'e> Env<'e> {
         )? {
             let decoded = decode_evidence_key(&key)?;
             let row: EvidenceRow = super::super::deserialize(&value)?;
+            if row.has_shared_mac() {
+                let from = evidence.shared_from.get_or_insert(row.time());
+                *from = row.time().min(*from);
+            }
             if row.is_replayed() {
                 let order = row.order(&decoded.hash);
-                events.push((order, decoded.last_seen, row));
+                evidence.replayed.push((order, decoded.last_seen, row));
             }
         }
-        Ok(events)
+        Ok(evidence)
     }
 
     /// Widens the `dai services` row of (`device`, `port`, `proto`) by an
@@ -1771,8 +1828,19 @@ impl<'e> Env<'e> {
 /// An evidence row with its order key and last seen time.
 type StoredEvidence = (OrderKey, i64, EvidenceRow);
 
+/// The evidence stored at an address, as a recomputation needs it.
+#[derive(Default)]
+struct AddressEvidence {
+    /// The binding evidence and the "ARP exclusion end" rows, in no particular
+    /// order.
+    replayed: Vec<StoredEvidence>,
+    /// The time of the earliest evidence with a MAC that was shared then, whether
+    /// or not it is binding evidence.
+    shared_from: Option<i64>,
+}
+
 /// When a detachment of an endpoint ended a binding, the device of that and the
-/// identifier that had started it.
+/// identifier the binding goes with.
 type DetachmentEnd = (i64, Uuid, Identifier);
 
 /// Ends the binding of `bindings` open at the time of `end` as that says, if it
@@ -1781,7 +1849,7 @@ fn end_detached(bindings: &mut Bindings, (time, device, id): &DetachmentEnd) {
     if let Some(start) = bindings.open_at(*time)
         && bindings
             .get(start)
-            .is_some_and(|row| row.device == *device && row.evidence_identifier == *id)
+            .is_some_and(|row| row.device == *device && row.carrier() == *id)
     {
         bindings.close(start, *time);
     }
@@ -1836,7 +1904,7 @@ impl Dai<'_> {
         now: i64,
     ) -> Result<bool> {
         let (site, ip) = address;
-        Env::for_replay(self, txn, customer, now)?.recompute(bindings, site, ip, time, None)
+        Env::for_replay(self, txn, customer, now)?.recompute(bindings, site, ip, time, None, None)
     }
 
     /// Runs one attempt of [`apply_slot`](Self::apply_slot) within `txn`.
@@ -2018,6 +2086,8 @@ mod tests {
                 device: Uuid::nil(),
                 evidence_kind: kind_number(kind),
                 evidence_identifier: Identifier::mac("02:00:00:00:00:01"),
+                endpoint: None,
+                shared_mac: false,
                 server_id: None,
                 last_strong: 0,
                 inactivity: 100,

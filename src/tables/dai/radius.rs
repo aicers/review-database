@@ -3,12 +3,14 @@
 use std::{collections::HashMap, net::IpAddr};
 
 use anyhow::Result;
+use review_protocol::types::DaiObservationBody;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
     Dai, KeyWriter, Txn, customer_key,
-    device::{EvidenceRow, device_prefix},
+    device::{EvidenceRow, Identifier, device_prefix},
+    mac_choice::MacChoice,
     observation::IdHash,
     retention::HistoryStarts,
 };
@@ -22,6 +24,14 @@ pub(super) struct RadiusRecord {
     pub(super) last_seen: i64,
     /// The immutable first-application decision, rewritten only by account merge.
     pub(super) account: Option<Uuid>,
+}
+
+impl RadiusRecord {
+    /// Returns whether it is that of the slot starting at `slot_start` with the
+    /// identifier hash `hash`.
+    pub(super) fn is_of(&self, hash: &IdHash, slot_start: i64) -> bool {
+        self.hash == *hash && self.evidence.slot_start == slot_start
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -43,6 +53,95 @@ impl RadiusSession {
     pub(super) fn all_records(&self) -> impl Iterator<Item = &RadiusRecord> {
         self.records.iter().chain(self.closing.iter())
     }
+
+    /// Returns the result each of [`all_records`](Self::all_records) goes by.
+    ///
+    /// That of a record with an address is its own. One without goes by the
+    /// latest earlier record with the same MAC and an address, else by the first
+    /// later one; without either it has none, and is of the holder of its MAC.
+    pub(super) fn choices(&self) -> Vec<Option<MacChoice>> {
+        let mut choices: Vec<Option<MacChoice>> = Vec::new();
+        let mut nearest = HashMap::new();
+        for record in self.all_records() {
+            choices.push(followed(record, &mut nearest));
+        }
+        nearest.clear();
+        let closing = self.closing.iter();
+        let backwards = closing.chain(self.records.iter().rev());
+        for (record, choice) in backwards.zip(choices.iter_mut().rev()) {
+            let later = followed(record, &mut nearest);
+            *choice = choice.or(later);
+        }
+        choices
+    }
+
+    /// Returns the result the record of the slot starting at `slot_start` with
+    /// the identifier hash `hash` goes by, or `None` if it has none or the
+    /// session has no such record.
+    pub(super) fn choice_of(&self, hash: &IdHash, slot_start: i64) -> Option<MacChoice> {
+        self.all_records()
+            .zip(self.choices())
+            .find(|(record, _)| record.is_of(hash, slot_start))
+            .and_then(|(_, choice)| choice)
+    }
+}
+
+/// Returns the result of `record`, or the one of its MAC in `nearest` if it has
+/// no address. That of a record with an address goes to `nearest`.
+fn followed(record: &RadiusRecord, nearest: &mut HashMap<[u8; 6], MacChoice>) -> Option<MacChoice> {
+    let body = &record.evidence.body;
+    let DaiObservationBody::RadiusSession {
+        calling_mac: Some(mac),
+        framed_ip,
+        ..
+    } = body
+    else {
+        return None;
+    };
+    if is_vpn(body) {
+        return None;
+    }
+    if framed_ip.is_none() {
+        return nearest.get(mac).copied();
+    }
+    let choice = record.evidence.choice?;
+    nearest.insert(*mac, choice);
+    Some(choice)
+}
+
+/// Returns whether `body` is an O27 of a VPN, which is evidence of an account and
+/// of no device: its port type is virtual, or it carries no MAC.
+pub(super) fn is_vpn(body: &DaiObservationBody) -> bool {
+    matches!(
+        body,
+        DaiObservationBody::RadiusSession {
+            nas_port_type: 5,
+            ..
+        } | DaiObservationBody::RadiusSession {
+            calling_mac: None,
+            ..
+        }
+    )
+}
+
+/// Returns the prefix of the keys of the rows of the session that `body`, an O27
+/// at `site`, is of, or `None` for any other observation.
+pub(super) fn session_prefix(
+    customer: u32,
+    site: &str,
+    body: &DaiObservationBody,
+) -> Option<Vec<u8>> {
+    let DaiObservationBody::RadiusSession {
+        nas_ip,
+        nas_id,
+        session_id,
+        ..
+    } = body
+    else {
+        return None;
+    };
+    let writer = KeyWriter::default().u32(customer).str(site).ip(*nas_ip);
+    Some(writer.str(nas_id).str(session_id).finish())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -55,6 +154,9 @@ pub(super) struct RadiusAccountRow {
     pub(super) inactivity: i64,
     pub(super) device: Option<Uuid>,
     pub(super) mac: Option<String>,
+    /// The endpoint chosen as the one that was using the MAC of the record that
+    /// started the interval, if endpoints of several devices had it.
+    pub(super) endpoint: Option<Uuid>,
     pub(super) nas_id: String,
     pub(super) nas_port: u32,
     pub(super) nas_port_id: String,
@@ -64,6 +166,14 @@ impl RadiusAccountRow {
     pub(super) fn effective_end(&self) -> i64 {
         self.end
             .unwrap_or_else(|| self.last.saturating_add(self.inactivity))
+    }
+
+    /// Returns the identifier the interval goes with when its device is split:
+    /// the endpoint chosen for it, else its MAC, or `None` for that of a VPN.
+    pub(super) fn carrier(&self) -> Option<Identifier> {
+        self.endpoint
+            .map(Identifier::endpoint)
+            .or_else(|| self.mac.as_deref().map(Identifier::mac))
     }
 }
 

@@ -877,6 +877,8 @@ fn seed_binding(f: &Fixture, site: &str, addr: &str, device: Uuid, kind: Kind) {
         exclusion_close: false,
         lease_end: None,
         dhcpv6_client: (kind == Kind::Dhcpv6Lease).then(|| (vec![1, 2, 3], 42)),
+        endpoint: None,
+        shared_mac: false,
     };
     f.put(
         super::super::super::DAI_BINDINGS,

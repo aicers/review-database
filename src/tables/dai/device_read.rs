@@ -509,7 +509,10 @@ pub struct DaiDeviceBinding {
     /// The kind of the observation that started it, `EndpointReport` for a
     /// report of an endpoint; `None` for a kind number no kind has.
     pub evidence_kind: Option<DaiObservationKind>,
-    /// The identifier that observation bound.
+    /// The identifier that observation bound. It is the MAC also where endpoints
+    /// of several devices reported that and one of them was chosen, so that the
+    /// device need not hold it; see "MACs several devices share" in the module
+    /// documentation of `dai`.
     pub evidence_identifier: DaiIdentifier,
 }
 

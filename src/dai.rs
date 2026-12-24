@@ -742,6 +742,8 @@
 //!   and with it every MAC of the old device that this endpoint and no other
 //!   ever reported, by `dai host macs`. An open binding of the old device whose
 //!   evidence identifier moves ends at "now", as if its end had been observed,
+//!   and so does one started by evidence for which the endpoint was chosen (see
+//!   "MACs several devices share"), whether or not its MAC moves,
 //!   and the next evidence opens one of the new device. A later recomputation of
 //!   the address keeps that end. Everything else stays with the old device: the
 //!   ownership before "now", ended bindings, open bindings started by other
@@ -1102,14 +1104,16 @@
 //! If B stops reporting while A's binding is open, A keeps it.
 //!
 //! **O20 switching a binding.** If a report of the site and address starts at or
-//! before the first seen time of an O20, the stored evidence decides whether the
+//! before the first seen time of an O20, or evidence there with a MAC that several
+//! devices shared then (see "MACs several devices share") is at or before it, the
+//! O20 itself included, the stored evidence decides whether the
 //! O20 switches the open O20 or self-report binding of another device, and not the
-//! switch candidate. It does if another O20 row of the same MAC, from a different
-//! slot, was first seen within the hour before it, and no O20 of the open
+//! switch candidate. It does if another O20 row of the same MAC and device, from a
+//! different slot, was first seen within the hour before it, and no O20 of the open
 //! binding's device between the two. Only rows decided as evidence count, not
 //! excluded or capped ones. This applies when the O20 is first applied and in
 //! every recomputation, and its row records the result, which counts once
-//! retention has deleted the reports.
+//! retention has deleted the reports and that evidence.
 //!
 //! ## Recomputation
 //!
@@ -1147,7 +1151,10 @@
 //! - in that period there is no evidence of another device: no sensor evidence
 //!   that carries a MAC the device did not hold then, bound or not, and no
 //!   confirmed report of another device. Unconfirmed reports of others do not
-//!   count, so that a PC at home makes no server uncertain.
+//!   count, so that a PC at home makes no server uncertain. Evidence with a MAC
+//!   several devices shared is of the device whose endpoint was chosen for it, and
+//!   if none could be, it is of another device for every device (see "MACs several
+//!   devices share").
 //!
 //! Any other answer from a self-report binding is of low certainty.
 //!
@@ -1163,6 +1170,121 @@
 //!   where no sensor saw its owner's MAC. The answer is of low certainty, except
 //!   within an hour after leaving the office or for a server with a static
 //!   address.
+//!
+//! # MACs several devices share
+//!
+//! A docking station or a USB network adapter is passed around between PCs, so its
+//! MAC does not say which of them is using it. If endpoints of several devices
+//! reported a MAC, its evidence goes to the PC that reported the address at that
+//! time. If that cannot be decided, the answer is of low certainty. A MAC that the
+//! endpoints of only one device reported keeps following its holder, whatever
+//! address they report: an endpoint that claims the MAC and the address of a
+//! printer does not take over the printer's evidence.
+//!
+//! *Evidence* here is a stored observation that carries a MAC: O1, O20, O27 other
+//! than of a VPN, or O31 of an address whose DUID holds a MAC. Its time is that in
+//! its body, and for O20 the first seen time.
+//!
+//! An endpoint *has* a MAC at a time `t` if `dai host macs` has it with a first
+//! time no later than 1 hour after `t`, as an interface table arrives after the
+//! DHCP exchange of a newly plugged adapter, and a last time no earlier than 30 days
+//! before `t`. It counts for the device it was on at `t`; its first device counts
+//! for the time before it was put on it too. A MAC is *shared* at `t` if the
+//! endpoints that have it then are on at least two devices. So a reinstalled PC does
+//! not make its MAC shared.
+//!
+//! ## Choosing the endpoint
+//!
+//! When evidence is first applied, its *result* is stored with it: *not shared*, the
+//! *chosen endpoint*, or *undecided*. For a MAC that is shared at the time `t` of
+//! the evidence, the candidates are the endpoints that have the MAC at `t` and
+//! reported the address of the evidence in a period of `dai endpoint addresses`
+//! that, widened by 10 minutes on both sides, contains `t`. The site plays no part,
+//! since a report has none. An endpoint whose key counted as duplicated at `t` is no
+//! candidate, and candidates on one device count as one. Then, looking at these
+//! periods only:
+//!
+//! 1. One candidate is chosen.
+//! 2. Of several, the only one with a period that itself contains `t` is chosen, or,
+//!    if no period contains `t`, the one whose period started first after `t`: a DHCP
+//!    server usually gives the next PC on a docking station the same address.
+//! 3. Without a candidate, without a single one by step 2, and if the one is on no
+//!    device, the result is undecided.
+//!
+//! Of several endpoints of the chosen device, the one step 2 gives among them is
+//! stored, else the one with the smallest id.
+//!
+//! The result is kept, also when the same observation is applied again, and a
+//! recomputation goes by it and never chooses anew, because the reported addresses
+//! are deleted after 30 days. Only choosing again, below, changes it.
+//!
+//! The result of an O27 is that for its own `framed_ip`, and is stored in every copy
+//! of the record. A record without an address has none of its own. It follows the
+//! latest earlier record of its session, that is of its row in `dai radius
+//! sessions`, with the same MAC and an address, else the first later one, else it is
+//! of the holder of the MAC.
+//!
+//! ## What the result changes
+//!
+//! The *device of the evidence* is the device the chosen endpoint was on at the time
+//! of the evidence. If the result is *not shared* or *undecided*, it is the holder of
+//! the MAC then. The binding, the RADIUS accounts, the last seen time and the DHCP
+//! host name go to it, when the evidence is first applied, when it is applied again,
+//! and in every recomputation.
+//!
+//! What evidence does to the MAC itself does not depend on the result: it creates a
+//! device for a MAC nobody holds, confirms the MAC, and moves it by evidence aging.
+//! The MAC stays with its holder, which the DHCP fingerprints follow.
+//!
+//! **Undecided evidence** marks the binding it opens, and an answer that rests on a
+//! marked binding is of low certainty, whatever else holds. Evidence extends a
+//! binding of its device only if both are marked or neither is. Otherwise it closes
+//! the binding and opens one of its own, so that one undecided renewal does not make
+//! the days before and after it uncertain. Where evidence neither extends nor closes
+//! a binding of its device anyway, as an O20 at one of O1, O27 or O31 or an O27 at
+//! one of O1 or O31, that stays so. Reports and a verified O4 extend a marked binding
+//! as any other, and it stays marked.
+//!
+//! **The endpoint carries the binding.** A binding started by evidence with a chosen
+//! endpoint goes with that endpoint and not with its MAC, and so do RADIUS accounts:
+//! a split moves it if the `EndpointId` moves, and not if only the MAC does; a
+//! detachment of the endpoint ends it if it is open; and retention keeps the earlier
+//! owner of the `EndpointId` as long as the binding is stored. A DHCP RELEASE or
+//! DECLINE, an INFORM ACK and an ARP exclusion still find it by its MAC, which stays
+//! its evidence identifier.
+//!
+//! ## Choosing again
+//!
+//! A report and an interface table can arrive after the evidence of their time. So
+//! [`Store::process_dai_endpoints`] chooses again if, since it last ran for the
+//! endpoint,
+//!
+//! - a MAC of the endpoint became shared, because the endpoint reported it for the
+//!   first time;
+//! - the endpoint got its device or moved to another one, and has a shared MAC; or
+//! - a new period of an address started, and the endpoint has a shared MAC.
+//!
+//! It does so for the evidence of the hour before "now" with a MAC of the endpoint
+//! at every address the endpoint reported in that hour, at each site of the customer.
+//! An O27 is evidence at every address of its session: it is looked at if the
+//! endpoint reported any of them, and is still decided by its own `framed_ip`.
+//! [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) keeps in memory what it
+//! last ran with; with an empty one, a MAC or a period first seen in that hour counts
+//! as new. If a result changes, the bindings of the address are recomputed from that
+//! evidence on, and whether the O20s there switch a binding is decided anew. For an
+//! O27, so are those of every address of its session, and the RADIUS accounts. An
+//! address where no result changed is not recomputed, and choosing again with the same
+//! rows changes nothing.
+//!
+//! ## Limits
+//!
+//! - Evidence more than 1 hour older than the report or the table that would decide it
+//!   is not corrected.
+//! - The names, attributes, services and machine accounts that the earlier device got
+//!   by the evidence stay with it when another endpoint is chosen, and so does an
+//!   account's first use of it.
+//! - If another PC that had the MAC reports the same private address elsewhere at that
+//!   time, the evidence is undecided.
 //!
 //! # Unregistered ranges
 //!
@@ -1634,7 +1756,9 @@
 //! device from the removal until a device next takes it, which then holds
 //! it from the removal on; a merge makes the survivor the owner wherever an
 //! absorbed device was; a split makes the new device the owner of each
-//! moved identifier wherever the device split was. [`Store::dai_device`]
+//! moved identifier wherever the device split was. The evidence of a MAC that
+//! endpoints of several devices reported can bind another device than that one; see
+//! "MACs several devices share". [`Store::dai_device`]
 //! gives this history, which the other identifiers have too, as the earlier
 //! owners of the identifiers a device holds and the identifiers it held
 //! before.
@@ -2627,7 +2751,8 @@ impl Store {
     ///    attributes (by last seen); the IP states (by the time of their order
     ///    key); and the earlier owners of an identifier (by the time the
     ///    identifier left them), except one whose device still has a stored
-    ///    binding with that identifier as its evidence identifier;
+    ///    binding with that identifier as its evidence identifier, or started by
+    ///    evidence for which the endpoint of that identifier was chosen;
     /// 5. removes the names of every source except operator last seen longer
     ///    ago than the history period, with one change entry of source expiry
     ///    per device; a name an operator set never expires;
@@ -2767,6 +2892,13 @@ impl Store {
     ///   into the evidence of its slot, kind and identifier hash and changes
     ///   no binding, except that an O20 whose merged times widen extends
     ///   what it bound as a replay of the merged row would.
+    ///   With evidence that carries a MAC is stored whose it is, decided when it is
+    ///   first applied, if endpoints of several devices reported the MAC. Below, "the
+    ///   device holding the MAC" is the device of the evidence that this gives, but
+    ///   for the creation of a device, evidence aging and the confirmation of the MAC;
+    ///   and evidence of which it could not be decided extends only bindings started
+    ///   by such evidence, and those no other. "MACs several devices share" in the
+    ///   module documentation of `dai` has the rules.
     ///   Evidence that carries a MAC an endpoint had confirms the reports of that
     ///   endpoint stored before it, and has the bindings of its address derived
     ///   again if there are any; see "Addresses endpoints report" in the module
@@ -2849,8 +2981,9 @@ impl Store {
     ///     binding. An open strong binding stays as it is: the device is
     ///     touched if it is the device's, and nothing happens if it is
     ///     another device's. Another device's open O20 or self-report binding is
-    ///     switched only by the switch rule. Where a report of an endpoint starts
-    ///     at or before the O20, the stored O20 rows decide it, as "Addresses
+    ///     switched only by the switch rule. Where a report of an endpoint starts,
+    ///     or evidence with a MAC that several devices shared is, at or before the
+    ///     O20, the stored O20 rows decide it, as "Addresses
     ///     endpoints report" in the module documentation of `dai` says.
     ///     Otherwise the address's switch candidate is set to
     ///     the O20's MAC and slot unless it already holds that MAC; when it
@@ -2869,8 +3002,8 @@ impl Store {
     ///     a binding. The same O20 applied again (re-sent, or from another
     ///     sensor of the site) keeps that record and acts by it, deciding
     ///     nothing again and creating no device, except that a recomputation
-    ///     decides a switch again, and records it, where a report of an
-    ///     endpoint starts at or before the O20; if the merge makes its last
+    ///     decides a switch again, and records it, where the stored rows
+    ///     decide it; if the merge makes its last
     ///     seen time later and its MAC was counted, that later time goes to
     ///     its counting row, without deciding anything from the count. The
     ///     MAC owner is still touched when a shared-IP declaration suppresses
@@ -2887,8 +3020,8 @@ impl Store {
     ///   "ARP exclusion end" rows and the reports of endpoints, so the bindings equal those of applying
     ///   everything in order under the identifier ownership history. A late
     ///   O20 is decided in its place in that replay. The replay acts by the
-    ///   decisions each O20 recorded, but for the switches where endpoints
-    ///   report the address, never deciding again from the current
+    ///   decisions each O20 recorded, but for the switches the stored rows
+    ///   decide, and by the endpoints chosen for shared MACs, never deciding again from the current
     ///   counting rows or switch candidates, binds with the device holding
     ///   the MAC at the O20's time, and changes no device and no O20 state;
     ///   each "ARP exclusion end" row closes, with an estimated end, the
@@ -2899,7 +3032,9 @@ impl Store {
     ///   evidence aging time before it moves the MAC to a new device, unless
     ///   its device has an operator asset id, an endpoint id or a hardware
     ///   identifier of an endpoint, or is confirmed.
-    /// - **Other kinds.** An INFORM ACK confirms the open binding of its MAC.
+    /// - **Other kinds.** An INFORM ACK confirms the open binding of its MAC, and
+    ///   touches and names its device, or that of the endpoint chosen for a shared
+    ///   MAC.
     ///   O4, O5, O3, O7, O8 and O22 act only on the device of the one binding
     ///   in effect over their whole first-to-last-seen range: they confirm
     ///   it, and a verified O4, when that binding's evidence kind is
@@ -2998,7 +3133,8 @@ impl Store {
     ///   - *Merges, splits and retention.* Account merge rewrites session
     ///     decisions and both account products to the survivor; rename keeps
     ///     the id. Device merge moves device account sessions to its survivor;
-    ///     split moves them with their calling MAC. On a device-account key
+    ///     split moves them with their calling MAC, or with the endpoint chosen
+    ///     for it if it was shared. On a device-account key
     ///     collision the later end wins, with open latest; re-derivation also
     ///     considers the other sessions sharing that key. Account products
     ///     expire the customer's history period
@@ -3458,7 +3594,10 @@ impl Store {
     /// of origin observation otherwise. Each moved identifier belongs to the
     /// new device wherever it belonged to the device split, and the new
     /// device takes exactly the bindings of the device whose evidence
-    /// identifier moves, with their reverse index rows. Where an identifier
+    /// identifier moves, with their reverse index rows. One started by evidence
+    /// whose MAC several devices shared and for which an endpoint was chosen moves if
+    /// the `EndpointId` of that does, and not with its MAC (see "MACs several devices
+    /// share" in the module documentation of `dai`). Where an identifier
     /// that stays extended such a binding, or a moved one extended a binding
     /// that stays, the binding is divided where a recomputation would divide
     /// it: the bindings of each address the device split holds are derived
@@ -4018,14 +4157,18 @@ impl Store {
     ///
     /// Certainty is always computed. A device has high certainty only if its
     /// bindings cover the whole time or window, without an open or
-    /// acknowledged conflict on any held identifier, and either
+    /// acknowledged conflict on any held identifier, none of them was started by
+    /// evidence whose MAC several devices shared without telling which was using it
+    /// (see "MACs several devices share" in the module documentation of `dai`), and
+    /// either
     ///
     /// - all of them are DHCP, `DHCPv6` or RADIUS bindings, before every lease
     ///   expiry and outside estimated tails after last strong evidence; or
     /// - confirmed reports of its endpoints cover the address from 1 hour before
     ///   to 1 hour after, or up to the last hour before `now` if that is not over,
-    ///   without a gap of more than 1 hour, and in that period neither sensor
-    ///   evidence at the address carries a MAC the device did not hold then, nor
+    ///   without a gap of more than 1 hour, and in that period neither is sensor
+    ///   evidence at the address of another device, by the holder of its MAC then or
+    ///   the endpoint chosen for a shared one, or of an undecided one, nor
     ///   does another device report it confirmed. The kind of the bindings does
     ///   not matter then. "Addresses endpoints report" in the module
     ///   documentation of `dai` has the rules and their limits.
@@ -5579,19 +5722,29 @@ impl Store {
     /// Going by the same tables again changes nothing, and so `times` may be lost
     /// here too.
     ///
+    /// Then, for those of `endpoints` with a stored report and something new since
+    /// `times` last had them, by the rules of "MACs several devices share" in the module
+    /// documentation of `dai`:
+    ///
+    /// 9. chooses again which endpoint was using a MAC that several devices share, for
+    ///    the evidence of the last hour at the addresses the endpoint reported in it,
+    ///    and has the bindings and RADIUS accounts derived again where that changed.
+    ///
     /// Last, for all of `endpoints` with a stored report, by the rules of
     /// "Addresses endpoints report" in the module documentation of `dai`:
     ///
-    /// 9. stores and applies the reports of the addresses that count, 15 minutes
-    ///    late, at the site each has now, which opens, extends or closes bindings
-    ///    there, and records the addresses whose site is unknown. For an endpoint
-    ///    whose reports do not change it writes at most every 15 minutes per
-    ///    address. A report that is not used because a sensor's binding gives the
-    ///    address to another device is counted for the date of `now`.
+    /// 10. stores and applies the reports of the addresses that count, 15 minutes
+    ///     late, at the site each has now, which opens, extends or closes bindings
+    ///     there, and records the addresses whose site is unknown. For an endpoint
+    ///     whose reports do not change it writes at most every 15 minutes per
+    ///     address. A report that is not used because a sensor's binding gives the
+    ///     address to another device is counted for the date of `now`, unless it is the
+    ///     end of a period that had ended before the reports are applied.
     ///
-    /// Processing an endpoint again at the same `now` changes nothing here
+    /// Processing an endpoint again at the same `now` changes nothing in steps 9 and 10
     /// either, whether `times` was kept or is empty. What `times` holds only saves
-    /// looking again at periods that ended long ago.
+    /// looking again at periods that ended long ago, and has step 9 look at evidence
+    /// that a MAC or a period first seen more than an hour ago could decide.
     ///
     /// After that transaction, for each of `endpoints` that has a usable os table, or if
     /// `HostState` is off, it makes the records of its domain controller log that wait
@@ -5610,8 +5763,9 @@ impl Store {
     /// ([`record_dai_duplicate_key`](Self::record_dai_duplicate_key)). Steps 2
     /// and 3 never move an endpoint an operator placed on its device, and step 7
     /// queues nothing for it. Steps 5 to 7 go by no table confirmed before the end
-    /// of the time the key counted as duplicated, and step 9 uses neither such a
-    /// table nor a report from before that.
+    /// of the time the key counted as duplicated, step 9 chooses the endpoint for no
+    /// evidence from before that, and step 10 uses neither such a table nor a report
+    /// from before that.
     ///
     /// An endpoint without a stored report of the customer goes through step 8 and
     /// what concerns domain controllers only, and one given twice is processed once.

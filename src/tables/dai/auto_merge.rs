@@ -68,7 +68,7 @@ pub const DAI_MERGE_DEFAULT_MAX_COUNT: usize = 10;
 const EVIDENCE_AGE: i64 = 7 * DAY;
 /// By how much a period in which an endpoint reported an address is widened on
 /// both sides: 10 minutes.
-const PERIOD_MARGIN: i64 = 10 * 60 * 1_000_000_000;
+pub(super) const PERIOD_MARGIN: i64 = 10 * 60 * 1_000_000_000;
 /// The number of merges recorded for the endpoints of a device in
 /// [`MERGES_AGE`] from which on it is merged no more.
 const MAX_MERGES: usize = 4;

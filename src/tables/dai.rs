@@ -249,6 +249,10 @@
 //! confirmed domain controller last stated it, keyed by (customer, domain SID); see
 //! `domain_controller`.
 //!
+//! The MACs and the addresses endpoints reported also tell which of several
+//! devices was using a MAC they share when a sensor saw it; see `mac_choice`. The
+//! rows of the evidence, of the bindings and of RADIUS hold what was decided.
+//!
 //! Six more hold active query settings and display-only results; see `active_query`:
 //!
 //! - `dai active query settings` and `dai active query sites`: customer and site settings;
@@ -331,6 +335,7 @@ mod host_read;
 mod host_state;
 mod logon_session;
 mod logon_session_read;
+mod mac_choice;
 mod name_read;
 mod netbios;
 mod network_site;

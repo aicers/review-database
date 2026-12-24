@@ -462,11 +462,12 @@ impl Dai<'_> {
 
     /// Removes from every identifier row the earlier owners the identifier
     /// left before its customer's history, except one whose device still has
-    /// a stored binding with that identifier as its evidence identifier.
+    /// a stored binding with that identifier as its evidence identifier, or of an
+    /// endpoint that is that identifier (see [`BindingRow::carrier`]).
     ///
     /// The bindings are read without tracking; what makes the decision safe
     /// is the identifier row, read for update and rewritten here, which
-    /// every application or replay of an ACK binding an earlier owner of the
+    /// every application or replay of evidence binding an earlier owner of the
     /// identifier writes too, unchanged if need be. So a binding of that
     /// owner added after the scan of [`binds_by`](Self::binds_by) makes this
     /// transaction conflict and the retry see it.
@@ -515,7 +516,7 @@ impl Dai<'_> {
     }
 
     /// Returns whether `device` has a stored binding whose evidence
-    /// identifier is `id`, as `txn` sees them.
+    /// identifier is `id` or that goes with `id`, as `txn` sees them.
     fn binds_by(
         &self,
         txn: &Txn<'_>,
@@ -531,7 +532,9 @@ impl Dai<'_> {
                 .map_err(anyhow::Error::from)?
                 .map(|value| super::super::deserialize::<BindingRow>(&value))
                 .transpose()?;
-            if binding.is_some_and(|binding| binding.evidence_identifier == *id) {
+            if binding.is_some_and(|binding| {
+                binding.evidence_identifier == *id || binding.carrier() == *id
+            }) {
                 return Ok(true);
             }
         }

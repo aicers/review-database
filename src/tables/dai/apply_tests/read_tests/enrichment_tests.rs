@@ -77,6 +77,7 @@ fn radius(
         inactivity: HOUR,
         device,
         mac: None,
+        endpoint: None,
         nas_id: String::new(),
         nas_port: 0,
         nas_port_id: String::new(),
