@@ -38,8 +38,8 @@
 //! sensor: host evidence has no cursor, configuration epoch or resolver
 //! point, never causes an evidence gap, and changes nothing that
 //! [`Store::dai_collection_status`] answers but the accounts a server that is a
-//! domain controller was refused. Nor does an endpoint have a site; see "The sites
-//! of endpoint addresses" below.
+//! domain controller was refused and the number of candidate ranges. Nor does an
+//! endpoint have a site; see "The sites of endpoint addresses" below.
 //!
 //! The *host kinds* are `DcLog` (O13, domain controller logs), `WindowsLogon`
 //! (O14), `LinuxLogon` (O15) and `HostState` (O16, host state tables; see
@@ -425,9 +425,9 @@
 //! only if none matches, the same among the rows without a `server`. A row of
 //! one endpoint never decides an address of another.
 //!
-//! Only an address in one of the customer's internal networks is evidence.
-//! Two rules decide its site. *The one site in use* is that of a customer who
-//! is not multi-site, as [`Store::dai_resolve`] determines it.
+//! Only an address in one of the customer's internal networks is evidence of a
+//! device or an account. Two rules decide its site. *The one site in use* is that of a
+//! customer who is not multi-site, as [`Store::dai_resolve`] determines it.
 //!
 //! - **An address in a server's record**, such as the client of a logon, given
 //!   the endpoint that produced the record: the one site in use, else the
@@ -456,7 +456,10 @@
 //! The rule for an endpoint's own address decides the site of the reports of
 //! endpoints, which records the addresses without one; see "Addresses endpoints
 //! report" below. The rule for an address in a server's record decides that of
-//! the remote subject of a logon and of the client of a ticket. The lookup also
+//! the remote subject of a logon and of the client of a ticket. For the addresses in
+//! no registered network, of which none is internal, it also decides the site shown
+//! for a candidate range; see "Unregistered ranges" below. An address without a site
+//! there is not recorded as unknown. The lookup also
 //! serves [`Store::dai_resolve`], when an item's sensors name an endpoint id.
 //!
 //! An online restore refuses an older backup lacking either table, without a
@@ -1292,10 +1295,32 @@
 //! private and CGNAT addresses it saw outside the customer's registered
 //! networks, as a *range day* collected under a lease, and reports the late
 //! records that mark a stored day for recollection. The store folds the
-//! counts into candidate unregistered internal ranges, which an operator
+//! counts into candidate unregistered ranges, which an operator
 //! registers or ignores. These methods, from
 //! [`Store::begin_dai_range_day`] to [`Store::dai_ignored_ranges`], apply to
 //! customers with device identification off as well.
+//!
+//! Endpoints show ranges that no sensor covers. The addresses they report that are
+//! in no registered network are counted per UTC date in `dai host ranges`: the
+//! clients of the tickets of domain controllers (`DcLog`), the remote addresses of
+//! logons (`Logon`) and the addresses in the interface tables of servers
+//! (`HostState`). [`Store::dai_range_candidates`] says which ones, on which date and
+//! in which range. They are counted when they arrive, and what was counted before a
+//! change of the registered networks or of the network-to-site table stays as it is.
+//!
+//! - **Threshold.** A range is a candidate if one evidence by itself, `Sensor` or one
+//!   of these three, has it on at least 3 of the last 14 complete dates.
+//! - **Public ranges.** A range outside the private and CGNAT prefixes can be one by
+//!   `DcLog` or `HostState`, never by sensors or logons.
+//! - **Sites.** An endpoint has no site, so that of an address is the one site in use,
+//!   else that of the network-to-site table, else unknown, which
+//!   [`DaiRangeCandidate::site_unknown`](crate::DaiRangeCandidate::site_unknown)
+//!   tells. After an operator completes the table it can stay true until the earlier
+//!   dates have left the window.
+//! - **While device identification is off,** only the counts of the sensors are used.
+//!
+//! An online restore refuses an older backup lacking the table, without a
+//! format-version change or migration.
 //!
 //! Every method here that writes observations, cursors or devices is one
 //! optimistic transaction, retried from the start on a commit conflict,
@@ -2214,7 +2239,7 @@ impl Store {
     /// one has no row and revision 0.
     ///
     /// Two rules use it, for an address in one of the customer's internal
-    /// networks; any other address is not evidence:
+    /// networks; any other address is no evidence of a device or an account:
     ///
     /// - an address in a server's record, such as the client of a logon, is at
     ///   the one site in use of a customer who is not multi-site, else at the
@@ -2230,8 +2255,9 @@ impl Store {
     /// counted in
     /// [`dai_host_collection_status`](Self::dai_host_collection_status).
     /// [`dai_resolve`](Self::dai_resolve) uses the lookup for an endpoint id
-    /// among an item's sensors. Nothing applies the rules to what endpoints
-    /// report yet.
+    /// among an item's sensors, and [`dai_range_candidates`](Self::dai_range_candidates)
+    /// the first rule for the unregistered addresses endpoints report, though they
+    /// are not internal.
     ///
     /// # Errors
     ///
@@ -2491,7 +2517,8 @@ impl Store {
     /// [`apply_dai_host_observations`](Self::apply_dai_host_observations)
     /// created meanwhile, which creates none once the settings are gone; then
     /// its host observations, in every state, its recorded addresses without a
-    /// site, its host status, its host gaps, its domains, its host state tables and the
+    /// site, the unregistered addresses its endpoints reported, its host status, its
+    /// host gaps, its domains, its host state tables and the
     /// held parts of host snapshots, and its endpoints' reports, address
     /// periods, rows and hardware index, the MACs they reported, the queued
     /// pairs and those never to be merged without an operator, with any
@@ -2684,8 +2711,9 @@ impl Store {
     /// than 30 days ago; and deletes the summaries and address activity last
     /// seen, and the catch-up gaps that ended, longer ago than the history
     /// period, and the counters (the per-server and per-endpoint refused
-    /// account creations and the logons not counted for want of a device
-    /// included), range blocks, range subnets and range days
+    /// account creations, the logons not counted for want of a device and the
+    /// numbers of the ranges of `dai host ranges` included), range blocks, range
+    /// subnets and range days
     /// dated more than 30 days before the date of `now`, and the per-server and
     /// per-endpoint account creation tallies of the days before it. Ignored
     /// ranges stay.
@@ -2696,8 +2724,9 @@ impl Store {
     /// rows of `dai domains` whose time is longer ago than the history period.
     /// No host observation is folded into a summary, and deleting an unapplied
     /// one counts nowhere. It also deletes the held parts of the host snapshots
-    /// that were not complete 10 minutes after their first part arrived, and
-    /// the addresses without a site last recorded more than 24 hours ago. The
+    /// that were not complete 10 minutes after their first part arrived,
+    /// the addresses without a site last recorded more than 24 hours ago, and the
+    /// rows of `dai host ranges` dated more than 14 days before the date of `now`. The
     /// host status, the stored host state tables and the network-to-site table
     /// have no age limit.
     ///
@@ -5096,7 +5125,7 @@ impl Store {
     /// the daily counts of account creations refused by the per-server
     /// daily cap, per date and responding server, in date and then server
     /// IP order (see [`apply_dai_slot`](Self::apply_dai_slot)); and the
-    /// number of candidate ranges, as
+    /// number of candidate ranges, those from host evidence included, as
     /// [`dai_range_candidates`](Self::dai_range_candidates) computes them.
     ///
     /// # Errors
@@ -5211,6 +5240,12 @@ impl Store {
     ///   server's record and the device bound there. One whose site is unknown is
     ///   recorded for
     ///   [`dai_host_collection_status`](Self::dai_host_collection_status).
+    ///
+    /// The client of a ticket that has an effect, and the remote IP of a remote
+    /// session or an SSH one that starts or of a logon over the network, is also
+    /// counted as evidence of its range if it is in none of the customer's registered
+    /// networks, whether or not the endpoint has a device and an account is found; see
+    /// [`dai_range_candidates`](Self::dai_range_candidates).
     ///
     /// About the accounts:
     ///
@@ -5476,6 +5511,11 @@ impl Store {
     /// it is one, if it is the first time, and updates the DNS name of the domain the
     /// two tables state in `dai domains`; see "Domain controllers" there.
     ///
+    /// Storing an interface table of a server, or an os table that makes a server of
+    /// its endpoint, also counts the addresses in the interface table that are in no
+    /// registered network as evidence of their ranges; see
+    /// [`dai_range_candidates`](Self::dai_range_candidates).
+    ///
     /// The warnings logged for a refusal and for a table over a limit name the
     /// customer, the endpoint and the table, never a value of a row or the host
     /// name.
@@ -5520,7 +5560,9 @@ impl Store {
     /// at that time. A partial one stays partial. A confirmed interface table also
     /// has the last times of its MACs in `dai host macs` moved and, if it is the
     /// first usable one of its endpoint, `now` recorded as when it was received. A
-    /// confirmed os or group table does what storing it does to `dai domains`.
+    /// confirmed os or group table does what storing it does to `dai domains`, and a
+    /// confirmed interface or os table counts the addresses of a server as storing it
+    /// does.
     ///
     /// The method reads the customer's `dai site policy guard` row and its
     /// settings for update, so a confirmation racing a settings write or the

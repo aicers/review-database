@@ -22,8 +22,8 @@ use super::range::{
 use super::*;
 use crate::test::{DbGuard, acquire_db_permit};
 use crate::{
-    Agent, AgentKind, AgentStatus, DaiRangeCandidate, DaiRangeError, DaiStoreOutcome,
-    HostNetworkGroup, Node, NodeProfile, OwnedNetwork, OwnedNetworkTable, Store,
+    Agent, AgentKind, AgentStatus, DaiRangeCandidate, DaiRangeCandidateEvidence, DaiRangeError,
+    DaiStoreOutcome, HostNetworkGroup, Node, NodeProfile, OwnedNetwork, OwnedNetworkTable, Store,
     dai_network_digest, event::NetworkType,
 };
 
@@ -1672,6 +1672,17 @@ fn ranges(candidates: &[DaiRangeCandidate]) -> Vec<IpNet> {
     candidates.iter().map(|candidate| candidate.range).collect()
 }
 
+/// Returns the values of a range that sensors have `count` values of, and no other
+/// evidence.
+fn sensor_values(count: u64) -> BTreeMap<DaiRangeCandidateEvidence, u64> {
+    BTreeMap::from([
+        (DaiRangeCandidateEvidence::Sensor, count),
+        (DaiRangeCandidateEvidence::DcLog, 0),
+        (DaiRangeCandidateEvidence::Logon, 0),
+        (DaiRangeCandidateEvidence::HostState, 0),
+    ])
+}
+
 const WINDOW: [i32; 3] = [TODAY - 3, TODAY - 2, TODAY - 1];
 
 #[test]
@@ -1708,7 +1719,7 @@ fn a_range_follows_the_dhcp_subnet_and_is_never_narrower_than_a_block() {
     let wide = &candidates[0];
     assert_eq!(wide.seen_addrs, 5);
     assert!(!wide.seen_addrs_at_least);
-    assert_eq!(wide.values, BTreeMap::from([(Evidence::Sensor, 3)]));
+    assert_eq!(wide.values, sensor_values(3));
     assert_eq!((wide.first_date, wide.last_date), (TODAY - 3, TODAY - 1));
     assert!(!wide.cgnat);
 }
@@ -1773,10 +1784,7 @@ fn a_range_needs_values_on_three_dates_of_the_window() {
     store_on(&f, B, &[TODAY - 14], &[("10.1.0.0/24", 1)], &[]);
     let candidates = f.candidates(CUSTOMER);
     assert_eq!(ranges(&candidates), [net("10.1.0.0/24")]);
-    assert_eq!(
-        candidates[0].values,
-        BTreeMap::from([(Evidence::Sensor, 4)])
-    );
+    assert_eq!(candidates[0].values, sensor_values(4));
     assert_eq!(
         (candidates[0].first_date, candidates[0].last_date),
         (TODAY - 14, TODAY - 1)
@@ -1827,7 +1835,7 @@ fn seen_addresses_are_the_largest_value_and_saturation_is_a_lower_bound() {
     let [candidate] = f.candidates(CUSTOMER).try_into().unwrap();
     assert_eq!(candidate.seen_addrs, 65_536);
     assert!(candidate.seen_addrs_at_least);
-    assert_eq!(candidate.values, BTreeMap::from([(Evidence::Sensor, 4)]));
+    assert_eq!(candidate.values, sensor_values(4));
 }
 
 #[test]
@@ -1848,7 +1856,7 @@ fn ranges_of_two_sensors_are_not_merged() {
         ranges(&candidates),
         [net("10.6.0.0/22"), net("10.6.0.0/24"), net("10.7.0.0/24")]
     );
-    assert_eq!(candidates[2].values[&Evidence::Sensor], 4);
+    assert_eq!(candidates[2].values, sensor_values(4));
     assert_eq!(candidates[2].first_date, TODAY - 5);
 }
 
@@ -2000,7 +2008,7 @@ fn a_saturated_block_counts_65536_addresses() {
             range: net("100.64.0.0/24"),
             seen_addrs: 65_536,
             seen_addrs_at_least: true,
-            values: BTreeMap::from([(Evidence::Sensor, 3)]),
+            values: sensor_values(3),
             first_date: TODAY - 3,
             last_date: TODAY - 1,
             sites: f
@@ -2010,6 +2018,7 @@ fn a_saturated_block_counts_65536_addresses() {
                 .into_iter()
                 .map(|site| site.token)
                 .collect(),
+            site_unknown: false,
             cgnat: true,
         }
     );

@@ -128,16 +128,17 @@ pub use self::dai::{
     DaiNames, DaiNamesByIdError, DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms,
     DaiNetworkSite, DaiNetworkSites, DaiNetworks, DaiNotJudgedReason, DaiObservationKindSetting,
     DaiObservedAttribute, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiPastIp,
-    DaiPendingHead, DaiRangeCandidate, DaiRangeError, DaiRecomputeState, DaiRelaySite,
-    DaiRelaySites, DaiReportedEndpoint, DaiResolveAnswer, DaiResolveError, DaiResolveItem,
-    DaiResolveItemError, DaiResolveOptions, DaiResolveWhen, DaiResolvedAccount, DaiSearchMatch,
-    DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount,
-    DaiServerRange, DaiService, DaiSettings, DaiSettingsUpdate, DaiSharedFingerprint, DaiSharedIp,
-    DaiSharedIpCandidate, DaiSharedIpCandidateError, DaiSharedIpCandidateState, DaiSharedIpEntry,
-    DaiSharedIps, DaiSharedMac, DaiSharedName, DaiSite, DaiSiteActiveQuery, DaiSiteCollection,
-    DaiSiteCoverage, DaiSoftware, DaiSoftwareProduct, DaiSoftwareProductVersion, DaiStatedDomain,
-    DaiStoreOutcome, DaiSubjectKind, DaiSubnetCoverage, DaiTimeRange, DaiUnknownFingerprint,
-    DaiUnknownSiteNetwork, DaiValueChange, DaiVdiState, DaiVerdict, dai_network_digest,
+    DaiPendingHead, DaiRangeCandidate, DaiRangeCandidateEvidence, DaiRangeError, DaiRecomputeState,
+    DaiRelaySite, DaiRelaySites, DaiReportedEndpoint, DaiResolveAnswer, DaiResolveError,
+    DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiResolveWhen, DaiResolvedAccount,
+    DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiSensorCollection,
+    DaiServerDailyCount, DaiServerRange, DaiService, DaiSettings, DaiSettingsUpdate,
+    DaiSharedFingerprint, DaiSharedIp, DaiSharedIpCandidate, DaiSharedIpCandidateError,
+    DaiSharedIpCandidateState, DaiSharedIpEntry, DaiSharedIps, DaiSharedMac, DaiSharedName,
+    DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSiteCoverage, DaiSoftware,
+    DaiSoftwareProduct, DaiSoftwareProductVersion, DaiStatedDomain, DaiStoreOutcome,
+    DaiSubjectKind, DaiSubnetCoverage, DaiTimeRange, DaiUnknownFingerprint, DaiUnknownSiteNetwork,
+    DaiValueChange, DaiVdiState, DaiVerdict, dai_network_digest,
 };
 pub(crate) use self::engine_instance::{
     DetectorIdMarks, EngineExclusionCounts, EngineInstances, Row as EngineInstanceRow,
@@ -478,6 +479,9 @@ pub(super) const DAI_HOST_EVIDENCE: &str = "dai host evidence";
 /// The DNS name of each directory domain, keyed by customer and domain SID; see
 /// `dai::domain_controller`.
 pub(super) const DAI_DOMAINS: &str = "dai domains";
+/// The unregistered addresses endpoints report, keyed by customer, UTC date,
+/// evidence and range; see `dai::host_range`.
+pub(super) const DAI_HOST_RANGES: &str = "dai host ranges";
 /// The pairs of devices to be merged without an operator, keyed by customer
 /// and the two device ids, the smaller first; see `dai::auto_merge`.
 pub(super) const DAI_MERGE_QUEUE: &str = "dai merge queue";
@@ -630,7 +634,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 191] = [
+pub(crate) const MAP_NAMES: [&str; 192] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -822,6 +826,7 @@ pub(crate) const MAP_NAMES: [&str; 191] = [
     DAI_HOST_EVIDENCE,
     DAI_ACCOUNT_SIDS,
     DAI_DOMAINS,
+    DAI_HOST_RANGES,
 ];
 
 // Keys for the meta map.

@@ -123,7 +123,7 @@ pub struct DaiCollectionStatus {
     /// The devices O20 (ARP) did not create because its creation cap was
     /// reached, per date.
     pub arp_device_cap_exceeded: Vec<DaiDailyCount>,
-    /// The number of candidate unregistered ranges.
+    /// The number of candidate unregistered ranges, from sensors and endpoints.
     pub candidate_ranges: usize,
 }
 

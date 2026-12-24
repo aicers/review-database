@@ -14,8 +14,10 @@
 //! The blocks and subnets of a unit are stored under the sensor's customer
 //! at the time of the send. The candidate read folds the blocks of the last
 //! 14 complete dates into ranges, widening each block to the widest DHCP
-//! subnet seen around it, and lists the ranges seen on at least 3 dates that
-//! are private, not registered and not ignored.
+//! subnet seen around it, and adds the ranges of the addresses that endpoints
+//! reported on these dates (see `host_range`). It lists those that one evidence
+//! alone has on at least 3 dates and that are not registered and not ignored.
+//! Sensors count only for private ranges.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -49,9 +51,9 @@ const ALLOWED_DELAY: i64 = FIVE_MINUTES;
 const COLLECTION_MARGIN: i64 = 60 * 60 * 1_000_000_000;
 /// The number of dates, ending with the last date that has ended, whose
 /// blocks the candidate read folds.
-const WINDOW_DAYS: i32 = 14;
-/// The number of distinct dates of the window on which a range needs a
-/// value to be a candidate.
+pub(super) const WINDOW_DAYS: i32 = 14;
+/// The number of distinct dates of the window on which one evidence needs to
+/// have a range for it to be a candidate.
 const MIN_DATES: usize = 3;
 /// The number of distinct addresses a saturated block counts.
 const SATURATED_ADDRS: u64 = 65_536;
@@ -65,7 +67,8 @@ const MAX_DAYS_AHEAD: i64 = 1;
 const EVIDENCES: [DaiRangeEvidence; 1] = [DaiRangeEvidence::Sensor];
 /// The CGNAT prefix, `100.64.0.0/10`.
 const CGNAT: IpNet = IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 0)), 10);
-/// The private prefixes a candidate range lies in.
+/// The private prefixes: a range outside them is a candidate only by the
+/// evidence of a domain controller or of a server's own addresses.
 const PRIVATE: [IpNet; 5] = [
     IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
     IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
@@ -115,28 +118,75 @@ pub enum DaiRangeError {
     StaleRestoreGeneration { restore_generation: u64 },
 }
 
-/// A candidate unregistered internal range of a customer.
+/// What shows that a customer uses a range, in [`DaiRangeCandidate::values`].
+///
+/// All but `Sensor` are *host evidence*, from the records and tables endpoints
+/// report.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum DaiRangeCandidateEvidence {
+    /// A sensor saw addresses of the range.
+    Sensor,
+    /// A client with an address of the range got a ticket from a domain
+    /// controller.
+    DcLog,
+    /// Someone logged on to an endpoint from an address of the range.
+    Logon,
+    /// A server has an address of the range.
+    HostState,
+}
+
+impl DaiRangeCandidateEvidence {
+    /// Every evidence, in the order the values are listed.
+    const ALL: [Self; 4] = [Self::Sensor, Self::DcLog, Self::Logon, Self::HostState];
+}
+
+impl From<DaiRangeEvidence> for DaiRangeCandidateEvidence {
+    fn from(evidence: DaiRangeEvidence) -> Self {
+        match evidence {
+            DaiRangeEvidence::Sensor => Self::Sensor,
+        }
+    }
+}
+
+/// A candidate unregistered range of a customer.
+///
+/// The fields cover all evidence of the range in the window, also one that has
+/// it on fewer dates than a candidate needs.
+/// [`Store::dai_range_candidates`](crate::Store::dai_range_candidates) has the
+/// rules.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiRangeCandidate {
-    /// The range, a network address.
+    /// The range, a network address. It can be public, but then only host
+    /// evidence of the kinds `DcLog` and `HostState` shows it.
     pub range: IpNet,
-    /// The largest number of distinct addresses one sensor saw in the range
-    /// on one date of the window.
+    /// The largest number of distinct addresses that one sensor saw, or that one
+    /// host evidence has, in the range on one date of the window.
     pub seen_addrs: u64,
     /// Whether `seen_addrs` is a lower bound: a (sensor, date) value equal
-    /// to it includes a saturated block.
+    /// to it includes a saturated block, or a host evidence with that number on a
+    /// date had more than the 256 addresses kept.
     pub seen_addrs_at_least: bool,
-    /// The number of (sensor, date) values of the range in the window, per
-    /// evidence variant; every variant is listed.
-    pub values: BTreeMap<DaiRangeEvidence, u64>,
-    /// The first date of the window with a value.
+    /// How much of each evidence there is in the window; every variant is
+    /// listed. For `Sensor` it is the number of (sensor, date) values of the
+    /// range, and for each host evidence the number of dates.
+    pub values: BTreeMap<DaiRangeCandidateEvidence, u64>,
+    /// The first date of the window with any evidence.
     pub first_date: i32,
-    /// The last date of the window with a value.
+    /// The last date of the window with any evidence.
     pub last_date: i32,
     /// The tokens of the sites the contributing sensors were in on the dates
-    /// of their values, sorted and deduplicated; empty if the customer has
-    /// no default site.
+    /// of their values, none if the customer has no default site, and of the
+    /// sites decided for the addresses of the host evidence when they were
+    /// counted; sorted and deduplicated. A site removed since can be among them.
     pub sites: Vec<String>,
+    /// Whether the site of an address of the host evidence was unknown when it
+    /// was counted. `sites` can have the sites of others.
+    ///
+    /// An operator decides the sites of such addresses with the network-to-site
+    /// table ([`Store::replace_dai_network_sites`](crate::Store::replace_dai_network_sites)).
+    /// What was counted before stays as it is, so this can stay true until the
+    /// dates before the change have left the window.
+    pub site_unknown: bool,
     /// Whether the range lies within `100.64.0.0/10`.
     pub cgnat: bool,
 }
@@ -368,7 +418,7 @@ fn check_day(day: &DaiRangeDay, row: &DayRow) -> Result<(), DaiRangeError> {
 /// Returns `subnet` as it is stored: its network address, an `IPv4` subnet
 /// longer than /24 as its /24 and an `IPv6` subnet longer than /64 as its
 /// /64.
-fn normalize_subnet(subnet: IpNet) -> IpNet {
+pub(super) fn normalize_subnet(subnet: IpNet) -> IpNet {
     let longest = match subnet {
         IpNet::V4(_) => V4_BLOCK_LEN,
         IpNet::V6(_) => V6_BLOCK_LEN,
@@ -381,7 +431,7 @@ fn normalize_subnet(subnet: IpNet) -> IpNet {
 }
 
 /// Returns whether `net` lies within one of the private prefixes.
-fn is_private(net: &IpNet) -> bool {
+pub(super) fn is_private(net: &IpNet) -> bool {
     PRIVATE.iter().any(|prefix| prefix.contains(net))
 }
 
@@ -953,6 +1003,9 @@ impl Dai<'_> {
             value.saturated |= row.saturated;
         }
 
+        // The ranges of the host evidence.
+        let mut hosts = self.host_ranges_on(txn, customer_id, &(window_start..=reference))?;
+
         // The exclusions.
         let ignored: BTreeSet<IpNet> = Self::scan(&self.range_ignores, txn, &prefix)?
             .into_iter()
@@ -979,29 +1032,51 @@ impl Dai<'_> {
         let mut histories: BTreeMap<String, Vec<(i64, SensorSite)>> = BTreeMap::new();
 
         let mut candidates = Vec::new();
-        for (range, values) in ranges {
-            if ignored.contains(&range) || is_registered(&range) || !is_private(&range) {
+        let found: BTreeSet<IpNet> = ranges.keys().chain(hosts.keys()).copied().collect();
+        for range in found {
+            if ignored.contains(&range) || is_registered(&range) {
                 continue;
             }
-            let dates: BTreeSet<i32> = values.keys().map(|(_, date, _)| *date).collect();
-            if dates.len() < MIN_DATES {
+            // What sensors see outside the private prefixes does not count.
+            let values = ranges
+                .remove(&range)
+                .filter(|_| is_private(&range))
+                .unwrap_or_default();
+            let host = hosts.remove(&range).unwrap_or_default();
+
+            let mut counts: BTreeMap<DaiRangeCandidateEvidence, u64> =
+                DaiRangeCandidateEvidence::ALL
+                    .into_iter()
+                    .map(|evidence| (evidence, 0))
+                    .collect();
+            for (evidence, dates) in &host.dates {
+                *counts.entry(*evidence).or_default() += u64::try_from(dates.len())?;
+            }
+            let mut dates = host.dates;
+            for (_, date, evidence) in values.keys() {
+                let evidence = (*evidence).into();
+                *counts.entry(evidence).or_default() += 1;
+                dates.entry(evidence).or_default().insert(*date);
+            }
+            // The dates of two evidences do not add up.
+            if dates.values().all(|dates| dates.len() < MIN_DATES) {
                 continue;
             }
-            let (Some(&first_date), Some(&last_date)) = (dates.first(), dates.last()) else {
+            let firsts = dates.values().filter_map(BTreeSet::first);
+            let lasts = dates.values().filter_map(BTreeSet::last);
+            let (Some(&first_date), Some(&last_date)) = (firsts.min(), lasts.max()) else {
                 continue;
             };
-            let seen_addrs = values.values().map(|v| v.addrs).max().unwrap_or(0);
-            let seen_addrs_at_least = values
+
+            let seen_addrs = values
                 .values()
-                .any(|v| v.addrs == seen_addrs && v.saturated);
-            let mut counts: BTreeMap<DaiRangeEvidence, u64> = EVIDENCES
-                .into_iter()
-                .map(|evidence| (evidence, 0))
-                .collect();
-            for (_, _, evidence) in values.keys() {
-                *counts.entry(*evidence).or_default() += 1;
-            }
-            let mut sites = BTreeSet::new();
+                .map(|v| v.addrs)
+                .fold(host.seen_addrs, u64::max);
+            let seen_addrs_at_least = (host.seen_addrs == seen_addrs && host.seen_addrs_at_least)
+                || values
+                    .values()
+                    .any(|v| v.addrs == seen_addrs && v.saturated);
+            let mut sites = host.sites;
             if let Some(default) = &default_site {
                 let sensor_dates: BTreeSet<(&str, i32)> = values
                     .keys()
@@ -1033,6 +1108,7 @@ impl Dai<'_> {
                 first_date,
                 last_date,
                 sites: sites.into_iter().collect(),
+                site_unknown: host.site_unknown,
                 cgnat: CGNAT.contains(&range),
             });
         }
@@ -1267,26 +1343,87 @@ impl Store {
         self.states.dai().report_range_late(late, now)
     }
 
-    /// Returns the customer's candidate unregistered internal ranges at the
-    /// time `now`, ordered by range: `IPv4` before `IPv6`, then by address,
-    /// then by prefix length.
+    /// Returns the customer's candidate unregistered ranges at the time `now`,
+    /// ordered by range: `IPv4` before `IPv6`, then by address, then by prefix
+    /// length.
     ///
     /// The window is the 14 dates ending with the last date that has ended,
-    /// the date before the date of `now`. A block of sensor S on date D,
+    /// the date before the date of `now`. Four evidences
+    /// ([`DaiRangeCandidateEvidence`]) show that a range is used. A range is a
+    /// candidate if at least one of them **by itself** has it on at least 3
+    /// dates of the window, unless the customer ignores it or a network or an IP
+    /// range of the customer's registered networks contains it. The dates of
+    /// different evidences are not added up. Equal ranges, from whichever sensors
+    /// and evidences, are one candidate. Ranges of different length stay apart,
+    /// and a range of one evidence or sensor widens none of another. The number
+    /// of candidates is
+    /// [`DaiCollectionStatus::candidate_ranges`](crate::DaiCollectionStatus::candidate_ranges).
+    ///
+    /// # Sensors
+    ///
+    /// A block of sensor S on date D,
     /// stored under the customer, belongs to the widest subnet containing it
     /// among S's subnets under the customer and S's late subnets dated D − 13
     /// through D that lie in a private prefix, or to the block itself. The
     /// value of a range for (sensor, date) sums those of the sensor's blocks
     /// of the date: their distinct addresses (65,536 for a saturated block)
-    /// and connections, saturating, and whether one is saturated. A range
-    /// valued on at least 3 dates of the window is a candidate, unless the
-    /// customer ignores it, a network or an IP range of the customer's
-    /// registered networks contains it, or it is not within `10.0.0.0/8`,
-    /// `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` or `fc00::/7`.
-    /// Ranges from different sensors are never merged, but one range from
-    /// two sensors is one candidate. See [`DaiRangeCandidate`] for the
-    /// fields; a sensor's site on a date is its site at the start of the
-    /// date and at each change of its site within the date.
+    /// and connections, saturating, and whether one is saturated. Only ranges
+    /// within the *private prefixes* `10.0.0.0/8`, `172.16.0.0/12`,
+    /// `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7` count. A sensor's site on
+    /// a date is its site at the start of the date and at each change of its
+    /// site within the date.
+    ///
+    /// # Host evidence
+    ///
+    /// Endpoints report addresses also where no sensor is. They are used only
+    /// while the customer has device identification on. Those in none of the
+    /// customer's registered networks, IP ranges and single hosts, of whatever
+    /// type, are counted per UTC date when they arrive, except loopback,
+    /// link-local, multicast, broadcast and unspecified ones:
+    ///
+    /// | Evidence | Addresses | Public ones |
+    /// | --- | --- | --- |
+    /// | `DcLog` | the client of a ticket in the log of a domain controller, if the ticket has an effect | count |
+    /// | `Logon` | the remote IP of a Windows or Linux logon: a remote session or an SSH one that starts, or any logon over the network | do not count |
+    /// | `HostState` | those in the interface table of a server, of the interface types `ethernet` and `wifi`, and of `virtual` on the default route | count |
+    ///
+    /// So a range outside the private prefixes can be a candidate, by `DcLog` or
+    /// `HostState` alone. Each administrator who logs on from the internet would
+    /// suggest the range of a provider, which is why public addresses of logons
+    /// do not count.
+    ///
+    /// - **Server.** It is a Windows endpoint whose os table has the `domain_role`
+    ///   `server`, `member_server` or `domain_controller`, or a Linux endpoint
+    ///   whose interface table is complete and has no `wifi` row. A laptop would
+    ///   suggest the home network of an employee. The system is that of the
+    ///   enrollment, else of the status reports. A table is used only if its
+    ///   `confirmed_at` is within the last 30 days and later than the time until
+    ///   which the endpoint's key last counted as duplicated.
+    /// - **When.** An observation counts once, when it is applied
+    ///   ([`apply_dai_host_observations`](Self::apply_dai_host_observations)), on
+    ///   the date of its first seen time, whether or not the endpoint has a device
+    ///   and an account came of it. An interface table counts each time it is
+    ///   stored or its `confirmed_at` moves
+    ///   ([`store_dai_host_snapshot`](Self::store_dai_host_snapshot),
+    ///   [`confirm_dai_host_snapshots`](Self::confirm_dai_host_snapshots)), on the
+    ///   date of that. If an os table arrives that makes a server of the endpoint,
+    ///   the stored interface table counts then, on the date of its own
+    ///   `confirmed_at`. A date more than 14 days before or more than one day after
+    ///   that of "now" does not count.
+    /// - **Range.** For `HostState` it is the network of the address by its prefix
+    ///   length, or its /24 (`IPv6` /64) if that is longer. Without a valid length,
+    ///   and for the other two evidences, it is the /24 or /64 of the address.
+    /// - **Limits.** Per date, evidence and range at most 256 distinct addresses
+    ///   are kept, and per date and evidence at most 1,000 ranges. A new address in
+    ///   a range already kept still counts.
+    /// - **Site.** An endpoint has no site. That of an address is decided as for an
+    ///   address in a server's record (see
+    ///   [`dai_network_sites`](Self::dai_network_sites)), although it is not
+    ///   internal: the one site in use, else that of the network-to-site table,
+    ///   else unknown. It is decided when the address is counted, and a later
+    ///   change of the table changes nothing that was. So after an operator
+    ///   completed the table, [`DaiRangeCandidate::site_unknown`] can stay true
+    ///   until the earlier dates have left the window.
     ///
     /// # Errors
     ///
