@@ -4,23 +4,25 @@ use jiff::Timestamp;
 use review_protocol::types::EndpointRole::{Destination, Source};
 use review_protocol::types::{
     ArpDhcpLease, ArpDhcpMismatchDetail, DayTotal, Detail, DetectionEvent, DetectionModel,
-    DeviatingSlot, DeviationBasis, DeviationHistory, LabelDbMatchDetail, PrimarySubject,
-    RawEventBody, RawEventKind, RogueDhcpServerDetail, SlotDeviation, Target, ThreatRole,
-    TimeOfWeekDeviationDetail, TimeSeriesFirstSeenDetail, UnusualDestinationPatternDetail,
-    WindowClusterNoveltyDetail, WindowClusterShiftDetail, WindowOutlierDetail,
+    DetectionOrigin, DeviatingSlot, DeviationBasis, DeviationHistory, LabelDbMatchDetail,
+    PrimarySubject, RawEventBody, RawEventKind, RogueDhcpServerDetail, SlotDeviation, Target,
+    ThreatRole, TimeOfWeekDeviationDetail, TimeSeriesFirstSeenDetail,
+    UnusualDestinationPatternDetail, WindowClusterNoveltyDetail, WindowClusterShiftDetail,
+    WindowOutlierDetail, raw_event,
 };
 
 use super::{
-    DetectionEventStamp, Direction, EVENT_DELETION_BATCH_SIZE, EventDb, InvalidEvent,
+    DetectionEventStamp, Direction, EVENT_DELETION_BATCH_SIZE, EventDb, EventFilter, InvalidEvent,
     MAX_RAW_EVENT_KEYS, PutOutcome, RawEventKey, StoredDetectionEvent,
     fixture::{
         FakeCountryLookup, SENSOR, arp_body, at, conn_body, conn_event, dns_body, host, http_body,
         ip, netflow5_body, netflow9_body, network_connect_body, raw_event_event, related,
         setup_store, setup_store_with_lookup, stamp, subject_event, time,
     },
+    network_fixture::{network_bodies, origin_mut},
 };
 use crate::{
-    ClusteringModelTypeRef, ModelInstance,
+    ClusteringModelTypeRef, ModelInstance, Store,
     test::acquire_db_permit,
     util::{COUNTRY_CODE_UNKNOWN, COUNTRY_CODE_UNRESOLVED},
 };
@@ -80,14 +82,8 @@ fn put_round_trips_a_raw_event_record_and_its_stamp() {
     assert_eq!(stamp_back, stamp());
 }
 
-#[test]
-fn put_round_trips_arp_bodies_and_arp_dhcp_model_details() {
-    let (_permit, store) = setup_store();
-    let db = store.events();
-    let body = arp_body(ip("192.0.2.1"), ip("198.51.100.1"));
-    let RawEventBody::Arp(arp) = &body else {
-        unreachable!()
-    };
+/// An `ArpDhcpMismatch` detection whose representative is `arp`.
+fn arp_dhcp_mismatch_event(arp: &raw_event::Arp) -> DetectionEvent {
     let mut mismatch = subject_event(host("192.0.2.1"), Vec::new());
     mismatch.detection_model = DetectionModel::ArpDhcpMismatch;
     mismatch.raw_event_kind = RawEventKind::Arp;
@@ -114,6 +110,18 @@ fn put_round_trips_arp_bodies_and_arp_dhcp_model_details() {
         truncated_related_ips: 2,
         closed_early: false,
     });
+    mismatch
+}
+
+#[test]
+fn put_round_trips_arp_bodies_and_arp_dhcp_model_details() {
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let body = arp_body(ip("192.0.2.1"), ip("198.51.100.1"));
+    let RawEventBody::Arp(arp) = &body else {
+        unreachable!()
+    };
+    let mismatch = arp_dhcp_mismatch_event(arp);
     let mut rogue = subject_event(host("198.51.100.1"), Vec::new());
     rogue.detection_model = DetectionModel::RogueDhcpServer;
     rogue.raw_event_kind = RawEventKind::Dhcp;
@@ -159,6 +167,154 @@ fn put_round_trips_arp_bodies_and_arp_dhcp_model_details() {
             (ip("198.51.100.1"), COUNTRY_CODE_UNRESOLVED),
         ]
     );
+}
+
+/// Returns events with every kind of origin, one second apart: about each
+/// network body with every field filled and with the origin of an untagged
+/// event, about a subject with each form of [`DetectionEvent::origin`], and
+/// an `ArpDhcpMismatch`.
+fn events_with_origins() -> Vec<DetectionEvent> {
+    let mut untagged = network_bodies();
+    for body in &mut untagged {
+        *origin_mut(body) = raw_event::CaptureOrigin::default();
+    }
+    let RawEventBody::Arp(arp) = arp_body(ip("192.0.2.1"), ip("198.51.100.1")) else {
+        unreachable!()
+    };
+    let mut events: Vec<_> = network_bodies()
+        .into_iter()
+        .chain(untagged)
+        .map(|body| raw_event_event(time(), SENSOR, body))
+        .chain(subject_origins().into_iter().map(|origin| {
+            let mut event = subject_event(host("192.0.2.9"), Vec::new());
+            event.origin = origin;
+            event
+        }))
+        .chain([arp_dhcp_mismatch_event(&arp)])
+        .collect();
+    for (event, offset) in events.iter_mut().zip(0..) {
+        event.time = event
+            .time
+            .checked_add(jiff::SignedDuration::from_secs(offset))
+            .unwrap();
+    }
+    events
+}
+
+/// The forms of [`DetectionEvent::origin`]: absent, with a tagged channel,
+/// and with an untagged one.
+fn subject_origins() -> [Option<DetectionOrigin>; 3] {
+    let tagged = DetectionOrigin {
+        input_port: "0000:3b:00.0".to_string(),
+        channel_vlan: Some(300),
+    };
+    let untagged = DetectionOrigin {
+        channel_vlan: None,
+        ..tagged.clone()
+    };
+    [None, Some(tagged), Some(untagged)]
+}
+
+/// Checks that `store` returns exactly `events`, in their order, in key
+/// order and in arrival order.
+fn assert_holds(store: &Store, events: &[DetectionEvent]) {
+    let db = store.events();
+    let by_key: Vec<_> = records(&db)
+        .into_iter()
+        .map(|(_, record)| record.into_parts().0)
+        .collect();
+    assert_eq!(by_key, events);
+    let all = EventFilter::new(
+        None, None, None, None, None, None, None, None, None, None, None, None, None,
+    );
+    let by_arrival: Vec<_> = db
+        .read_by_arrival(&all, None, usize::MAX, usize::MAX)
+        .unwrap()
+        .events
+        .into_iter()
+        .map(|(_, record)| record.into_parts().0)
+        .collect();
+    assert_eq!(by_arrival, events);
+}
+
+/// Origins and the fields of every network body are returned as received,
+/// also after the store is reopened and after a backup is restored.
+#[test]
+fn origins_and_network_fields_survive_a_reopen_and_a_restore() {
+    let _permit = acquire_db_permit();
+    let data_dir = tempfile::tempdir().unwrap();
+    let backup_dir = tempfile::tempdir().unwrap();
+    let open = || Store::new(data_dir.path(), backup_dir.path(), None).unwrap();
+    let events = events_with_origins();
+    {
+        let store = open();
+        for event in &events {
+            store.events().put(event, &stamp()).unwrap();
+        }
+        assert_holds(&store, &events);
+    }
+
+    let mut store = open();
+    assert_holds(&store, &events);
+    let Detail::ArpDhcpMismatch(detail) = &events.last().unwrap().detail else {
+        panic!("the last event is an ArpDhcpMismatch");
+    };
+    assert_eq!(
+        detail.representative.origin,
+        raw_event::CaptureOrigin {
+            input_port: "0000:3b:00.1".to_string(),
+            channel_vlan: Some(300),
+            vlan: Some(42),
+        }
+    );
+
+    store.backup(true, 1).unwrap();
+    store.events().remove_before(Timestamp::MAX).unwrap();
+    assert_holds(&store, &[]);
+    store.restore_from_backup(1).unwrap();
+    assert_holds(&store, &events);
+}
+
+/// Events that differ only in the origin of the event, or in one part of the
+/// origin of the body, are different events.
+#[test]
+fn put_unless_stored_tells_apart_origins() {
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let mut events: Vec<_> = subject_origins()
+        .into_iter()
+        .map(|origin| {
+            let mut event = subject_event(host("192.0.2.9"), Vec::new());
+            event.origin = origin;
+            event
+        })
+        .collect();
+    let edits: [fn(&mut raw_event::CaptureOrigin); 4] = [
+        |_| {},
+        |origin| origin.input_port.push('1'),
+        |origin| origin.channel_vlan = None,
+        |origin| origin.vlan = None,
+    ];
+    for body in network_bodies() {
+        for edit in edits {
+            let mut body = body.clone();
+            edit(origin_mut(&mut body));
+            events.push(raw_event_event(time(), SENSOR, body));
+        }
+    }
+    for event in &events {
+        assert!(matches!(
+            db.put_unless_stored(event, &stamp()).unwrap(),
+            PutOutcome::Stored(_)
+        ));
+    }
+    for event in &events {
+        assert_eq!(
+            db.put_unless_stored(event, &stamp()).unwrap(),
+            PutOutcome::AlreadyStored
+        );
+    }
+    assert_eq!(db.raw_count(), events.len());
 }
 
 #[test]

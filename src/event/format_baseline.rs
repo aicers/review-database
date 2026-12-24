@@ -1,74 +1,166 @@
-//! Stored-format baseline of detection events from before the endpoint
-//! subject was added.
+//! Stored-format baseline of detection events.
 //!
-//! The fixtures under `tests/fixtures/detection_event_v0_63/` were generated
-//! once at commit 266599f ("feat!: index detection events by arrival order
-//! and read them in that order"), on review-protocol 0.32.0, before the
-//! dependency moved to review-protocol 0.33.0, by the ignored test
+//! The fixtures under `tests/fixtures/detection_event_review_protocol_0_52/`
+//! were generated once, on review-protocol 0.52.0, whose detection event and
+//! network raw event bodies carry their capture origin, by the ignored test
 //! [`generate_detection_event_fixtures`]:
 //!
 //! ```sh
 //! cargo test --all-features --lib generate_detection_event_fixtures -- --ignored
 //! ```
 //!
-//! - `<name>.bin` holds the `encode_event` (bincode 1) bytes of the
-//!   track-1-shaped event [`baseline_events`] names `<name>`;
+//! - `<name>.bin` holds the `encode_event` (bincode 1) bytes of the event
+//!   [`baseline_events`] names `<name>`;
 //! - `data/` and `backup/` are a data directory and its backup directory,
-//!   initialized by `migrate_data_dir` (format marker "0.63.0") and holding
-//!   every one of those events, stored with [`EventDb::put`] and the stamp
-//!   [`stamp`], one second apart, in [`baseline_events`] order. RocksDB's
-//!   informational `LOG` file was deleted from `data/states.db/` before the
-//!   commit; nothing reads it.
+//!   initialized by `migrate_data_dir` (format marker "0.63.0"). Each holds
+//!   every one of those events, `backup/` as backup [`BACKUP_ID`] of `data/`.
+//!   They were stored with [`EventDb::put`] and the stamp [`stamp`], one
+//!   second apart, in [`baseline_events`] order. RocksDB's informational
+//!   `LOG` file was deleted from `data/states.db/` before the commit; nothing
+//!   reads it.
 //!
 //! The tests compare against the committed files and never regenerate them;
 //! the generator stays only to document how they were made.
 //!
-//! review-protocol 0.35.0 appended six fields to `raw_event::Http`, so the
-//! `body_http` fixture holds an `Http` body in a layout this crate no longer
-//! reads. review-protocol 0.44.0 changed the `raw_event::Dns` layout to
-//! structured resource records, so `body_dns` also holds an unreadable
-//! layout. No reader of either was added: the format is deployed by a fresh
-//! install, so no stored event has those layouts. The tests check that these
-//! two fixtures' records are the only ones that cannot be read, and compare
-//! every other one as before.
+//! The `.bin` files under `tests/fixtures/detection_event_v0_63/` are older:
+//! they were generated at commit 266599f, on review-protocol 0.32.0. They
+//! hold the events of that baseline whose body layout did not change since,
+//! and tie the layout to bytes the present types did not produce:
+//! review-protocol 0.52.0 appended `origin` to `DetectionEvent`, so an event
+//! without one has its earlier bytes followed by one zero byte. Those bytes
+//! alone can no longer be read, and there is no reader for them: the format
+//! is deployed by a fresh install.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 use jiff::SignedDuration;
-use review_protocol::types::{DetectionEvent, EndpointRole, PrimarySubject, ThreatRole};
+use review_protocol::types::{
+    DetectionEvent, DetectionOrigin, EndpointRole, PrimarySubject, RawEventBody, ThreatRole,
+    raw_event,
+};
+use serde_json::Value;
 
 use super::{
     EventDb, EventFilter,
     fixture::{
-        conn_body, dns_body, host, http_body, ip, netflow5_body, netflow9_body, raw_event_event,
-        related, stamp, subject_event, time,
+        arp_body, conn_body, dns_body, host, http_body, ip, kind_of, netflow5_body, netflow9_body,
+        raw_event_event, related, stamp, subject_event, time,
     },
+    network_fixture::{flag_variants, network_bodies},
     record,
 };
 use crate::Store;
 
 /// The fixture directory, relative to the crate root.
-const FIXTURE_DIR: &str = "tests/fixtures/detection_event_v0_63";
+const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_52";
+
+/// The directory of the fixtures from before `DetectionEvent` had an origin,
+/// relative to the crate root.
+const EARLIER_FIXTURE_DIR: &str = "tests/fixtures/detection_event_v0_63";
+
+/// The events of [`EARLIER_FIXTURE_DIR`].
+const EARLIER_EVENTS: [&str; 6] = [
+    "subject_host",
+    "subject_cluster",
+    "subject_sensor",
+    "subject_network",
+    "body_netflow5",
+    "body_netflow9",
+];
+
+/// The bytes review-protocol 0.52.0 appends to an event without an origin.
+const NO_ORIGIN: [u8; 1] = [0];
 
 /// The format marker the data directory was written with.
 const FORMAT_MARKER: &str = "0.63.0";
 
-/// The fixture whose `Http` body has the review-protocol 0.34.0 layout,
-/// which is no longer read.
-const OLD_HTTP_LAYOUT: &str = "body_http";
+/// The backup of the data directory in the backup directory.
+const BACKUP_ID: u32 = 1;
 
-/// The fixture whose `Dns` body predates review-protocol 0.44.0's structured
-/// resource records, which is no longer read.
-const OLD_DNS_LAYOUT: &str = "body_dns";
-
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR)
+fn crate_path(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
 }
 
-/// The track-1-shaped events of the baseline, each with its fixture name:
-/// the four subjects that existed before the endpoint subject, network
-/// bodies, and the `Netflow5` and `Netflow9` bodies.
-fn baseline_events() -> Vec<(&'static str, DetectionEvent)> {
+/// Returns a `Netflow5` body whose fields all have distinct values.
+fn filled_netflow5_body() -> RawEventBody {
+    RawEventBody::Netflow5(raw_event::Netflow5 {
+        src_addr: ip("192.0.2.1"),
+        dst_addr: ip("192.0.2.2"),
+        next_hop: ip("192.0.2.3"),
+        input: 1,
+        output: 2,
+        d_pkts: 3,
+        d_octets: 4,
+        first: 5,
+        last: 6,
+        src_port: 7,
+        dst_port: 8,
+        tcp_flags: 9,
+        prot: 10,
+        tos: 11,
+        src_as: 12,
+        dst_as: 13,
+        src_mask: 14,
+        dst_mask: 15,
+        sequence: 16,
+        engine_type: 17,
+        engine_id: 18,
+        sampling_mode: 19,
+        sampling_rate: 20,
+    })
+}
+
+/// The events of the baseline, each with its fixture name: four subjects,
+/// one of them with each form of the event's own origin, network bodies with
+/// unknown values, the Netflow bodies, and every network body with every
+/// field filled.
+fn baseline_events() -> Vec<(String, DetectionEvent)> {
+    let tagged = DetectionOrigin {
+        input_port: "0000:3b:00.0".to_string(),
+        channel_vlan: Some(300),
+    };
+    let untagged = DetectionOrigin {
+        channel_vlan: None,
+        ..tagged.clone()
+    };
+    let with_origin = |origin| {
+        let mut event = subject_event(host("10.0.0.1"), Vec::new());
+        event.origin = Some(origin);
+        event
+    };
+    let mut events: Vec<(String, DetectionEvent)> = unfilled_events()
+        .into_iter()
+        .chain([
+            ("subject_origin_tagged", with_origin(tagged)),
+            ("subject_origin_untagged", with_origin(untagged)),
+            (
+                "body_arp",
+                raw_event_event(time(), "sensor-1", arp_body(ip("10.0.0.1"), ip("10.0.0.2"))),
+            ),
+            (
+                "filled_netflow5",
+                raw_event_event(time(), "sensor-1", filled_netflow5_body()),
+            ),
+        ])
+        .map(|(name, event)| (name.to_string(), event))
+        .collect();
+    for body in network_bodies() {
+        let name = format!("filled_{:?}", kind_of(&body)).to_lowercase();
+        events.push((name, raw_event_event(time(), "sensor-1", body)));
+    }
+    for (body, index) in flag_variants().into_iter().zip(1..) {
+        let name = format!("flags_{index}_{:?}", kind_of(&body)).to_lowercase();
+        events.push((name, raw_event_event(time(), "sensor-1", body)));
+    }
+    events
+}
+
+/// The events of the baseline that already were in the one of
+/// [`EARLIER_FIXTURE_DIR`], where some fields have no or equal values.
+fn unfilled_events() -> Vec<(&'static str, DetectionEvent)> {
     let host_ip = ip("10.0.0.1");
     let peer = ip("198.51.100.7");
     vec![
@@ -133,11 +225,11 @@ fn baseline_events() -> Vec<(&'static str, DetectionEvent)> {
 /// Returns the baseline events as stored in the data directory: the
 /// `index`-th one at [`time`] plus `index` seconds, in its time and in the
 /// time of its raw event or window.
-fn stored_baseline_events() -> Vec<(&'static str, DetectionEvent)> {
+fn stored_baseline_events() -> Vec<DetectionEvent> {
     baseline_events()
         .into_iter()
         .zip(0_i64..)
-        .map(|((name, mut event), index)| {
+        .map(|((_, mut event), index)| {
             let shift = SignedDuration::from_secs(index);
             event.time = event.time.checked_add(shift).expect("in range");
             match &mut event.target {
@@ -149,25 +241,15 @@ fn stored_baseline_events() -> Vec<(&'static str, DetectionEvent)> {
                     window.end = window.end.checked_add(shift).expect("in range");
                 }
             }
-            (name, event)
+            event
         })
         .collect()
 }
 
-/// Returns the stored baseline events this crate still reads: every one but
-/// [`OLD_HTTP_LAYOUT`] and [`OLD_DNS_LAYOUT`].
-fn readable_stored_baseline_events() -> Vec<DetectionEvent> {
-    stored_baseline_events()
-        .into_iter()
-        .filter(|(name, _)| ![OLD_HTTP_LAYOUT, OLD_DNS_LAYOUT].contains(name))
-        .map(|(_, event)| event)
-        .collect()
-}
-
 #[test]
-#[ignore = "run once at the base commit to generate tests/fixtures/detection_event_v0_63"]
+#[ignore = "run once to generate tests/fixtures/detection_event_review_protocol_0_52"]
 fn generate_detection_event_fixtures() {
-    let dir = fixture_dir();
+    let dir = crate_path(FIXTURE_DIR);
     assert!(!dir.exists(), "remove {} first", dir.display());
     std::fs::create_dir_all(&dir).unwrap();
     for (name, event) in baseline_events() {
@@ -179,29 +261,38 @@ fn generate_detection_event_fixtures() {
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&backup).unwrap();
     crate::migrate_data_dir(&data, &backup, None).unwrap();
-    {
-        let store = Store::new(&data, &backup, None).unwrap();
-        let events = store.events();
-        for (_, event) in stored_baseline_events() {
-            events.put(&event, &stamp()).unwrap();
-        }
+    let mut store = Store::new(&data, &backup, None).unwrap();
+    for event in stored_baseline_events() {
+        store.events().put(&event, &stamp()).unwrap();
     }
+    store.backup(true, 1).unwrap();
+}
+
+/// Returns the names of the `.bin` files in `dir`.
+fn fixture_names(dir: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            name.strip_suffix(".bin").map(str::to_string)
+        })
+        .collect()
+}
+
+fn read_fixture(dir: &Path, name: &str) -> Vec<u8> {
+    std::fs::read(dir.join(format!("{name}.bin")))
+        .unwrap_or_else(|e| panic!("reading fixture {name}: {e}"))
 }
 
 #[test]
-fn encode_event_matches_pre_endpoint_bytes() {
-    let dir = fixture_dir();
-    for (name, event) in baseline_events() {
-        let expected = std::fs::read(dir.join(format!("{name}.bin")))
-            .unwrap_or_else(|e| panic!("reading fixture {name}: {e}"));
-        if [OLD_HTTP_LAYOUT, OLD_DNS_LAYOUT].contains(&name) {
-            assert_ne!(record::encode_event(&event).unwrap(), expected);
-            assert!(
-                bincode::deserialize::<DetectionEvent>(&expected).is_err(),
-                "old layout of {name} must not decode"
-            );
-            continue;
-        }
+fn encode_event_matches_the_baseline() {
+    let dir = crate_path(FIXTURE_DIR);
+    let events = baseline_events();
+    let names: BTreeSet<_> = events.iter().map(|(name, _)| name.clone()).collect();
+    assert_eq!(names.len(), events.len());
+    assert_eq!(fixture_names(&dir), names);
+    for (name, event) in events {
+        let expected = read_fixture(&dir, &name);
         assert_eq!(
             record::encode_event(&event).unwrap(),
             expected,
@@ -210,6 +301,93 @@ fn encode_event_matches_pre_endpoint_bytes() {
         let decoded: DetectionEvent = bincode::deserialize(&expected).unwrap();
         assert_eq!(decoded, event, "decoded fixture {name}");
     }
+}
+
+/// The layout follows from bytes the present types did not produce.
+#[test]
+fn an_event_without_origin_is_its_earlier_bytes_and_a_zero_byte() {
+    let dir = crate_path(EARLIER_FIXTURE_DIR);
+    assert_eq!(
+        fixture_names(&dir),
+        EARLIER_EVENTS.map(str::to_string).into()
+    );
+    let events: BTreeMap<_, _> = unfilled_events().into_iter().collect();
+    for name in EARLIER_EVENTS {
+        let event = events.get(name).unwrap();
+        assert_eq!(event.origin, None, "{name}");
+        let earlier = read_fixture(&dir, name);
+        assert_eq!(
+            record::encode_event(event).unwrap(),
+            [earlier.as_slice(), &NO_ORIGIN].concat(),
+            "encode_event bytes of {name}"
+        );
+        assert!(
+            bincode::deserialize::<DetectionEvent>(&earlier).is_err(),
+            "the earlier bytes of {name} must not decode"
+        );
+    }
+}
+
+/// Returns whether `value` is one that no zero byte or empty length stands
+/// for.
+fn is_filled(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
+/// Checks each struct in `values`, which are values of one type: every field
+/// is filled in one of them, and every two fields differ in one of them.
+fn assert_fields_are_told_apart(values: &[&Value], path: &str) {
+    let items: Vec<_> = values
+        .iter()
+        .filter_map(|value| value.as_array())
+        .flatten()
+        .collect();
+    if !items.is_empty() {
+        assert_fields_are_told_apart(&items, &format!("{path}[]"));
+    }
+    // The variants of an enum have different field names.
+    let mut structs: BTreeMap<Vec<&String>, Vec<_>> = BTreeMap::new();
+    for fields in values.iter().filter_map(|value| value.as_object()) {
+        structs
+            .entry(fields.keys().collect())
+            .or_default()
+            .push(fields);
+    }
+    for (names, structs) in structs {
+        for (index, name) in names.iter().enumerate() {
+            let path = format!("{path}.{name}");
+            let values: Vec<_> = structs.iter().map(|fields| &fields[*name]).collect();
+            assert!(values.iter().any(|value| is_filled(value)), "{path}");
+            for other in &names[index + 1..] {
+                assert!(
+                    structs.iter().any(|fields| fields[*name] != fields[*other]),
+                    "{path} and {other} are always equal"
+                );
+            }
+            assert_fields_are_told_apart(&values, &path);
+        }
+    }
+}
+
+/// The baseline shows a field that is removed, added or moved only if its
+/// bytes differ from those of its neighbors.
+#[test]
+fn the_baseline_tells_apart_every_field_of_its_events() {
+    let events: Vec<Value> = baseline_events()
+        .iter()
+        .map(|(_, event)| {
+            // Through text, since a `Value` cannot be made from a `u128`.
+            serde_json::from_str(&serde_json::to_string(event).unwrap()).unwrap()
+        })
+        .collect();
+    assert_fields_are_told_apart(&events.iter().collect::<Vec<_>>(), "event");
 }
 
 /// Copies the directory `from` into `to`, recursively.
@@ -229,71 +407,27 @@ fn copy_dir(from: &Path, to: &Path) {
 /// A stored record as read: its event, stamp and country codes.
 type ReadRecord = (DetectionEvent, super::DetectionEventStamp, Vec<[u8; 2]>);
 
-/// Reads every record of `events` in key order, and returns the ones that
-/// could be read with the number of those that could not.
-fn read_all(events: &EventDb<'_>) -> (Vec<ReadRecord>, usize) {
-    let mut unreadable = 0;
-    let mut read = Vec::new();
-    for item in events.iter_forward() {
-        let Ok((_, record)) = item else {
-            unreadable += 1;
-            continue;
-        };
-        let codes = record.stored_country_codes().to_vec();
-        let (event, stamp) = record.into_parts();
-        read.push((event, stamp, codes));
-    }
-    (read, unreadable)
-}
-
-/// Drops the `hosts` family from the states database in `data`.
-///
-/// The fixture was written while the format still had that family, and the
-/// store opens only a database whose families are the current ones. Nothing
-/// was stored in it, so the events this test reads are as the fixture left
-/// them.
-fn drop_hosts_family(data: &Path) {
-    let states = data.join(crate::DEFAULT_STATES);
-    let families = rocksdb::DB::list_cf(&rocksdb::Options::default(), &states).unwrap();
-    let mut db = rocksdb::DB::open_cf(&rocksdb::Options::default(), &states, &families).unwrap();
-    let hosts = db.cf_handle("hosts").unwrap();
-    assert_eq!(
-        db.iterator_cf(hosts, rocksdb::IteratorMode::Start).count(),
-        0
-    );
-    db.drop_cf("hosts").unwrap();
-}
-
-#[test]
-fn pre_endpoint_data_directory_reads_unchanged() {
-    let _permit = crate::test::acquire_db_permit();
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().join("data");
-    let backup = dir.path().join("backup");
-    copy_dir(&fixture_dir().join("data"), &data);
-    copy_dir(&fixture_dir().join("backup"), &backup);
-    drop_hosts_family(&data);
-
-    crate::migrate_data_dir(&data, &backup, None).unwrap();
-    for marker_dir in [&data, &backup] {
-        assert_eq!(
-            std::fs::read_to_string(marker_dir.join("VERSION"))
-                .unwrap()
-                .trim(),
-            FORMAT_MARKER
-        );
-    }
-
-    let store = Store::new(&data, &backup, None).unwrap();
-    let events = store.events();
-    let expected: Vec<_> = readable_stored_baseline_events()
-        .into_iter()
-        .map(|event| {
-            let codes = record::country_codes(&event, None);
-            (event, stamp(), codes)
+/// Checks that `events` holds exactly the stored baseline events, with their
+/// stamp and country codes, in key order and in arrival order.
+fn assert_holds_the_baseline(events: &EventDb<'_>) {
+    let baseline = stored_baseline_events();
+    let read: Vec<ReadRecord> = events
+        .iter_forward()
+        .map(|item| {
+            let (_, record) = item.unwrap();
+            let codes = record.stored_country_codes().to_vec();
+            let (event, stamp) = record.into_parts();
+            (event, stamp, codes)
         })
         .collect();
-    assert_eq!(read_all(&events), (expected, 2));
+    let expected: Vec<ReadRecord> = baseline
+        .iter()
+        .map(|event| {
+            let codes = record::country_codes(event, None);
+            (event.clone(), stamp(), codes)
+        })
+        .collect();
+    assert_eq!(read, expected);
 
     let arrival: Vec<DetectionEvent> = events
         .read_by_arrival(
@@ -309,5 +443,43 @@ fn pre_endpoint_data_directory_reads_unchanged() {
         .into_iter()
         .map(|(_, record)| record.into_parts().0)
         .collect();
-    assert_eq!(arrival, readable_stored_baseline_events());
+    assert_eq!(arrival, baseline);
+}
+
+#[test]
+fn the_baseline_data_directory_reads_unchanged() {
+    let _permit = crate::test::acquire_db_permit();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let backup = dir.path().join("backup");
+    copy_dir(&crate_path(FIXTURE_DIR).join("data"), &data);
+    copy_dir(&crate_path(FIXTURE_DIR).join("backup"), &backup);
+
+    crate::migrate_data_dir(&data, &backup, None).unwrap();
+    for marker_dir in [&data, &backup] {
+        assert_eq!(
+            std::fs::read_to_string(marker_dir.join("VERSION"))
+                .unwrap()
+                .trim(),
+            FORMAT_MARKER
+        );
+    }
+    let store = Store::new(&data, &backup, None).unwrap();
+    assert_holds_the_baseline(&store.events());
+}
+
+/// The backup is restored offline, since an online restore refuses a backup
+/// without a column family added after the baseline.
+#[test]
+fn the_baseline_backup_restores_unchanged() {
+    let _permit = crate::test::acquire_db_permit();
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let backup = dir.path().join("backup");
+    std::fs::create_dir_all(&data).unwrap();
+    copy_dir(&crate_path(FIXTURE_DIR).join("backup"), &backup);
+
+    crate::backup::restore_states_offline(&data, &backup, BACKUP_ID).unwrap();
+    let store = Store::new(&data, &backup, None).unwrap();
+    assert_holds_the_baseline(&store.events());
 }

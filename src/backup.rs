@@ -710,10 +710,12 @@ mod tests {
                     authorities: Vec::new(),
                     additionals: Vec::new(),
                     edns: None,
+                    origin: raw_event::CaptureOrigin::default(),
                 }),
             },
             score: 0.8,
             detail: Detail::DnsCovertChannel,
+            origin: None,
         }
     }
 
