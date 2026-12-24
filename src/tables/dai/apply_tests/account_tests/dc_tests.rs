@@ -13,10 +13,11 @@ use review_protocol::types::{
 
 use super::super::super::{
     account::DC_ACCOUNT_CAP,
+    account_change::{AccountEdits, ChangeOrigin},
     account_sid::AccountSid,
     classify::Classifier,
     device::DeviceEdits,
-    domain_controller::DomainRow,
+    domain_controller::{DomainRow, Released},
     host::{ObservationId, ObservationRow, State},
     observation::endpoint_counter_key,
     set_before_commit_hook,
@@ -34,6 +35,7 @@ use crate::{
 
 mod domain_tests;
 mod machine_tests;
+mod privilege_tests;
 mod ticket_tests;
 
 /// The SID of the domain of these tests, and its DNS name.
@@ -702,13 +704,18 @@ fn a_release_is_bounded_and_goes_on_after_an_interruption() {
     f.tickets_at(&tickets, NOON);
     f.put_os(DC, CONTROLLER, Some(DNS), m(1));
     let dai = f.dai();
-    let release = |released: bool| {
-        dai.write(|txn| dai.release_dc_records(txn, (CUSTOMER, id(DC)), 2, || Ok(released)))
-            .unwrap()
+    let release = |released: Released| {
+        let (count, next) = dai
+            .write(|txn| {
+                let endpoint = (CUSTOMER, id(DC));
+                dai.release_dc_records(txn, endpoint, None, 2, || Ok(released))
+            })
+            .unwrap();
+        (count, next.is_some())
     };
-    assert_eq!(release(false), (0, false));
+    assert_eq!(release(Released::None), (0, false));
     assert_eq!(f.records_in(State::Waiting), 5);
-    assert_eq!(release(true), (2, true));
+    assert_eq!(release(Released::All), (2, true));
     assert_eq!(f.records_in(State::Waiting), 3);
     // The next processing releases the rest without another table.
     f.process_dc(&[DC], m(2));

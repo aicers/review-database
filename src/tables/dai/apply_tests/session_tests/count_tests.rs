@@ -864,7 +864,13 @@ fn a_first_session_on_a_device_is_reported_like_a_first_logon() {
     assert_eq!((f.feed_changes(), f.use_count()), (vec![], 2));
     let (alice, boss) = (f.id_of_account(ALICE), f.id_of_account("CORP\\BOSS"));
     f.store
-        .update_dai_account(CUSTOMER, boss, 0, None, Some(true))
+        .update_dai_account(
+            CUSTOMER,
+            boss,
+            0,
+            None,
+            Some(DaiOperatorPrivilege::Privileged),
+        )
         .unwrap();
     // Before the end of that of the account, and at it.
     f.at_now(learned, &start(2, learned - 1).on(2));

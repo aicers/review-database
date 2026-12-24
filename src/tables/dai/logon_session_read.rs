@@ -16,6 +16,7 @@ use super::{
     Dai, DaiPage, DaiPageRequest, DaiRead, DaiTimeRange, KeyWriter, Snapshot,
     account::{LogonKey, LogonProtocol, LogonRow, account_key, decode_logon_key},
     account_read::{DAI_ACCOUNT_LOGON_DAYS, DAI_ACCOUNT_LOGON_MAX_ROWS, DaiLogon, DaiLogonKey},
+    administrator::AdministratorReads,
     cursor::date_of,
     customer_key,
     device::{DeviceRow, device_key},
@@ -88,6 +89,11 @@ pub struct DaiLogonSession {
     pub end: Option<i64>,
     /// What it ended by; `None` while it is open.
     pub end_reason: Option<DaiLogonEndReason>,
+    /// Whether the account is an administrator of the host by the user and group tables
+    /// that the endpoint has now, not by those of the time of the session; `None` if it
+    /// is not found there and the usable group table is missing or partial, or does not
+    /// tell the members of a group whose members are administrators.
+    pub is_administrator: Option<bool>,
 }
 
 /// A cursor of the network logons of a device, ordered as those of an account
@@ -198,7 +204,7 @@ impl Dai<'_> {
     }
 
     /// Returns the page of `sessions` that `request` selects, each with the
-    /// current device of its endpoint.
+    /// current device of its endpoint and whether its account administers the host.
     fn session_page(
         &self,
         snapshot: &Snapshot<'_>,
@@ -215,6 +221,7 @@ impl Dai<'_> {
         };
         let selected = page(sessions.collect(), &request);
         let mut devices: HashMap<Uuid, Option<Uuid>> = HashMap::new();
+        let mut administrators = AdministratorReads::new(self, snapshot, customer, now);
         let mut rows = Vec::with_capacity(selected.rows.len());
         for (key, row) in selected.rows {
             let device = match devices.entry(key.endpoint) {
@@ -238,6 +245,7 @@ impl Dai<'_> {
                 remote_subject,
                 end: end.map(|(time, _)| time),
                 end_reason: end.map(|(_, reason)| reason),
+                is_administrator: administrators.is_administrator(key.endpoint, row.account)?,
             });
         }
         Ok(DaiPage {

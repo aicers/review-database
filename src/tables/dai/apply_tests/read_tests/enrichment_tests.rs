@@ -35,7 +35,9 @@ fn account(f: &Fixture, n: u128) -> Uuid {
                 AccountKind::User
             },
             kind_source: KindSource::Operator,
-            privileged: n == 2,
+            operator_privilege: (n == 2).then_some(true),
+            memberships: BTreeSet::new(),
+            last_change: None,
             machine_device: None,
             first_seen: NOON,
             last_seen: NOON,

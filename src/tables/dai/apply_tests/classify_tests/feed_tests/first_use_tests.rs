@@ -547,14 +547,14 @@ fn a_privileged_account_writes_only_its_own_kind() {
             .unwrap();
     };
     f.clear_feed();
-    mark(true);
+    mark(DaiOperatorPrivilege::Privileged);
     assert_eq!(f.written(), EMPTY_FEED);
     assert_eq!(
         f.writes(&o4(ADDR, "alice", true), END),
         [privileged_use(alice, device)]
     );
     // What counts is how it is marked at that time.
-    mark(false);
+    mark(DaiOperatorPrivilege::NotPrivileged);
     assert_eq!(f.writes(&o4(ADDR, "alice", true), END + 1), EMPTY_FEED);
     assert_eq!(
         f.writes(&o4(ADDR2, "alice", true), END),

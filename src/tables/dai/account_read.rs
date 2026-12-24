@@ -6,15 +6,17 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
-    Dai, DaiRead, KeyReader, Snapshot, Txn,
+    Clock, Dai, DaiRead, KeyReader, Snapshot, Txn,
     account::{
         AccountKind, AccountRow, KindSource, LogonRow, account_key, decode_account_key,
         decode_logon_key,
     },
+    account_change::{AccountChange, AccountEdits, ChangeOrigin, DaiOperatorPrivilege},
     cursor::date_of,
     customer_key,
     device_read::{DaiPage, DaiPageRequest, page},
     netbios::AccountAliasRow,
+    privileged_read::{DaiAccountGroup, GroupReads},
     radius::RadiusAccountRow,
 };
 
@@ -70,6 +72,7 @@ impl From<KindSource> for DaiAccountKindSource {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DaiAccountFilter {
     pub kinds: Option<Vec<DaiAccountKind>>,
+    /// The effective privilege, as [`DaiAccountListRow::privileged`].
     pub privileged: Option<bool>,
     /// A case-insensitive substring of NAME only, excluding domain and realm.
     pub name_part: Option<String>,
@@ -95,7 +98,14 @@ pub struct DaiAccountListRow {
     pub local: Option<DaiLocalAccount>,
     pub kind: DaiAccountKind,
     pub kind_source: DaiAccountKindSource,
+    /// The effective privilege: `operator_privilege` if set, else whether there are any
+    /// `groups`.
     pub privileged: bool,
+    /// What an operator says of the privilege.
+    pub operator_privilege: DaiOperatorPrivilege,
+    /// The privileged groups that a SID of the account is a current member of, ordered by
+    /// domain and group.
+    pub groups: Vec<DaiAccountGroup>,
     pub machine_device: Option<Uuid>,
     pub first_seen: i64,
     pub last_seen: i64,
@@ -263,13 +273,13 @@ impl Dai<'_> {
             })
             .collect()
     }
-    fn account_list_row(
+    /// Returns every old id that leads to `account`, ordered by change time then id.
+    pub(super) fn aliases_of(
         &self,
         read: &impl DaiRead,
         customer: u32,
         account: Uuid,
-        row: AccountRow,
-    ) -> Result<DaiAccountListRow> {
+    ) -> Result<Vec<Uuid>> {
         let mut aliases = Vec::new();
         for (key, value) in Self::scan(&self.account_aliases, read, &customer_key(customer))? {
             let alias: AccountAliasRow = super::super::deserialize(&value)?;
@@ -279,6 +289,16 @@ impl Dai<'_> {
             }
         }
         aliases.sort_unstable();
+        Ok(aliases.into_iter().map(|(_, id)| id).collect())
+    }
+    fn account_list_row<R: DaiRead>(
+        &self,
+        read: &R,
+        customer: u32,
+        account: Uuid,
+        row: AccountRow,
+        groups: &GroupReads<'_, R>,
+    ) -> Result<DaiAccountListRow> {
         let local = row
             .local_endpoint()
             .map(|endpoint| {
@@ -291,11 +311,13 @@ impl Dai<'_> {
         Ok(DaiAccountListRow {
             account,
             local,
-            alias_ids: aliases.into_iter().map(|(_, id)| id).collect(),
+            alias_ids: self.aliases_of(read, customer, account)?,
+            privileged: row.is_privileged(),
+            operator_privilege: row.operator_privilege.into(),
+            groups: groups.of(&row)?,
             name: row.name,
             kind: row.kind.into(),
             kind_source: row.kind_source.into(),
-            privileged: row.privileged,
             machine_device: row.machine_device,
             first_seen: row.first_seen,
             last_seen: row.last_seen,
@@ -322,7 +344,7 @@ impl Dai<'_> {
                 .kinds
                 .as_ref()
                 .is_some_and(|k| !k.contains(&row.kind.into()))
-                || filter.privileged.is_some_and(|p| p != row.privileged)
+                || filter.privileged.is_some_and(|p| p != row.is_privileged())
                 || !row.name_part.to_lowercase().contains(&needle)
             {
                 continue;
@@ -338,11 +360,12 @@ impl Dai<'_> {
             );
         }
         let selected = page(rows, &request);
+        let groups = GroupReads::new(self, &snapshot, customer);
         Ok(DaiPage {
             rows: selected
                 .rows
                 .into_iter()
-                .map(|(id, row)| self.account_list_row(&snapshot, customer, id, row))
+                .map(|(id, row)| self.account_list_row(&snapshot, customer, id, row, &groups))
                 .collect::<Result<_>>()?,
             has_more: selected.has_more,
             total: selected.total,
@@ -358,13 +381,16 @@ impl Dai<'_> {
             return Err(DaiAccountsByIdError::TooManyIds { count: ids.len() }.into());
         }
         let snapshot = self.db.snapshot();
+        let groups = GroupReads::new(self, &snapshot, customer);
         ids.iter()
             .map(|&id| {
                 let row = match self.current_account_in(&snapshot, customer, id)? {
                     None => None,
                     Some(current) => {
                         Self::value_in(&snapshot, &self.accounts, &account_key(customer, current))?
-                            .map(|row| self.account_list_row(&snapshot, customer, current, row))
+                            .map(|row| {
+                                self.account_list_row(&snapshot, customer, current, row, &groups)
+                            })
                             .transpose()?
                     }
                 };
@@ -447,11 +473,12 @@ impl Dai<'_> {
         bindings.truncate(DAI_ACCOUNT_HISTORY_MAX_ROWS);
         device_sessions.truncate(DAI_ACCOUNT_HISTORY_MAX_ROWS);
         let forms = std::mem::take(&mut row.forms);
+        let groups = GroupReads::new(self, &snapshot, customer);
         Ok(Some(DaiAccountDetail {
             requested,
             account,
             alias_followed: requested != account,
-            row: self.account_list_row(&snapshot, customer, account, row)?,
+            row: self.account_list_row(&snapshot, customer, account, row, &groups)?,
             forms,
             bindings,
             device_sessions,
@@ -531,7 +558,8 @@ impl Dai<'_> {
         id: Uuid,
         expected: u64,
         kind: Option<DaiAccountKind>,
-        privileged: Option<bool>,
+        privilege: Option<DaiOperatorPrivilege>,
+        clock: &dyn Clock,
     ) -> Result<DaiAccountListRow> {
         self.write_operation(|txn| {
             let (account, mut row) = self
@@ -549,7 +577,9 @@ impl Dai<'_> {
             {
                 return Err(DaiAccountError::MachineKind.into());
             }
-            let before = (row.kind, row.kind_source, row.privileged);
+            let mut edits = AccountEdits::new(customer, clock.now()?, ChangeOrigin::Operator);
+            edits.note(account, &row, None);
+            let before = (row.kind, row.kind_source, row.operator_privilege);
             if let Some(kind) = kind {
                 row.kind = match kind {
                     DaiAccountKind::User => AccountKind::User,
@@ -558,14 +588,23 @@ impl Dai<'_> {
                 };
                 row.kind_source = KindSource::Operator;
             }
-            if let Some(privileged) = privileged {
-                row.privileged = privileged;
+            if let Some(privilege) = privilege {
+                row.operator_privilege = privilege.stored();
             }
-            if before != (row.kind, row.kind_source, row.privileged) {
+            if before != (row.kind, row.kind_source, row.operator_privilege) {
                 row.revision = row.revision.wrapping_add(1);
+                if before.0 != row.kind {
+                    let change = AccountChange::Kind {
+                        before: before.0,
+                        after: row.kind,
+                    };
+                    edits.append(self, txn, (account, &mut row), change, None)?;
+                }
                 Self::put_row(txn, &self.accounts, &key, &row)?;
+                edits.finish(self, txn)?;
             }
-            self.account_list_row(txn, customer, account, row)
+            let groups = GroupReads::new(self, txn, customer);
+            self.account_list_row(txn, customer, account, row, &groups)
         })
     }
 }

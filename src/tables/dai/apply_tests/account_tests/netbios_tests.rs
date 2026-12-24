@@ -564,6 +564,7 @@ fn a_mapping_renames_an_account_keeping_its_id() {
             name: "ALICE@CORP.LOCAL".to_string(),
             realm_form: true,
             revision: 1,
+            last_change: row.last_change,
             ..before
         }
     );
@@ -642,7 +643,7 @@ fn a_mapping_merges_an_account_into_the_realm_one() {
     // The merged account is privileged and has 3 forms the survivor lacks,
     // which has 14 forms, so only 2 of them fit.
     let mut row = merged_row.clone();
-    row.privileged = true;
+    row.operator_privilege = Some(true);
     row.forms = vec![
         "alice".to_string(),
         "corp\\alice".to_string(),
@@ -679,7 +680,7 @@ fn a_mapping_merges_an_account_into_the_realm_one() {
     forms.extend(["alice".to_string(), "corp\\alice".to_string()]);
     assert_eq!(row.forms, forms);
     assert_eq!(row.forms.len(), MAX_FORMS);
-    assert!(row.privileged);
+    assert!(row.is_privileged());
     assert_eq!((row.first_seen, row.last_seen), (m(2), m(6)));
     assert_eq!(row.revision, survivor_row.revision + 1);
     assert_eq!(row.kind, AccountKind::User);
@@ -1195,7 +1196,7 @@ fn account_edit_retries_a_merge_between_alias_and_account_reads() {
             old,
             expected,
             Some(DaiAccountKind::Service),
-            Some(true),
+            Some(DaiOperatorPrivilege::Privileged),
         );
         let merged_state = after_merge.borrow_mut().take().expect("merge hook ran");
         assert_eq!(f.account_aliases()[0].1.current, survivor);
@@ -1228,7 +1229,13 @@ fn account_edit_retries_a_merge_between_alias_and_account_reads() {
         let before_unknown = account_edit_state(f.db());
         assert_eq!(
             f.store
-                .update_dai_account(CUSTOMER, Uuid::nil(), 0, None, Some(true))
+                .update_dai_account(
+                    CUSTOMER,
+                    Uuid::nil(),
+                    0,
+                    None,
+                    Some(DaiOperatorPrivilege::Privileged)
+                )
                 .unwrap_err()
                 .downcast::<DaiAccountError>()
                 .unwrap(),
@@ -1273,9 +1280,13 @@ fn account_edit_revalidates_an_existing_alias_when_a_merge_commits() {
                 .unwrap();
             *captured.borrow_mut() = Some(account_edit_state(db));
         }));
-        let result = f
-            .store
-            .update_dai_account(CUSTOMER, alias, expected, None, Some(true));
+        let result = f.store.update_dai_account(
+            CUSTOMER,
+            alias,
+            expected,
+            None,
+            Some(DaiOperatorPrivilege::Privileged),
+        );
         let merged_state = after_merge.borrow_mut().take().expect("merge hook ran");
         if expected == 0 {
             assert_eq!(

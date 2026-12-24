@@ -12,6 +12,10 @@
 //! a domain account by its DNS name, whatever else a record says of its domain.
 //! These rows are read for update.
 //!
+//! The rules themselves ([`by_windows`], [`by_linux`]) only decide from what they are
+//! given, since a read of the administrators of a host goes by them too (see
+//! `administrator`).
+//!
 //! No error message or log line here holds an account name, a host name, a domain
 //! name or a SID.
 
@@ -20,7 +24,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use anyhow::{Context, Result};
 use review_protocol::types::{
     DaiHostLogonPhase, DaiHostLogonWay, DaiHostObservationBody, DaiHostOsFamily, DaiHostRows,
-    DaiHostTable, DaiHostTableId, DaiHostTicket, HostAccountName,
+    DaiHostTable, DaiHostTableId, DaiHostTicket, DaiHostUserRow, HostAccountName,
 };
 use uuid::Uuid;
 
@@ -59,8 +63,23 @@ enum Named {
     Local(String),
 }
 
+/// What the rules make of a reported name, before it is looked up.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Reported {
+    /// The domain account of the canonical name.
+    Known(CanonicalName),
+    /// The domain account of the canonical name before any `NetBIOS` mapping.
+    Domain(CanonicalName),
+    /// The local account of the endpoint with this NAME.
+    Local(String),
+    /// The existing account that an O6 with this canonical name counts on, else the
+    /// local account with this NAME.
+    StringElseLocal(CanonicalName, String),
+}
+
 /// What decides whether an account a Windows endpoint reports is local.
-struct WindowsHost {
+#[derive(Default)]
+pub(super) struct WindowsHost {
     is_domain_controller: bool,
     /// The host names of the endpoint as they are compared.
     names: BTreeSet<String>,
@@ -68,7 +87,7 @@ struct WindowsHost {
 
 /// The names, in uppercase, of the users of a Linux endpoint; `None` without a
 /// usable, complete user table.
-type LinuxUsers = Option<HashSet<String>>;
+pub(super) type LinuxUsers = Option<HashSet<String>>;
 
 /// The accounts one application of a customer's host observations finds and
 /// creates, with what it has read for that.
@@ -271,26 +290,14 @@ impl<'a> HostAccounts<'a> {
         endpoint: Uuid,
         reported: &HostAccountName,
     ) -> Result<Option<Named>> {
-        if let Some(realm) = self.known_domain(reported)? {
-            return Ok(in_known_domain(reported, &realm).map(Named::Domain));
-        }
-        let name = reported.name.as_str();
-        let domain = windows_domain(reported);
-        let compared = domain.to_ascii_uppercase();
-        if SERVICE_DOMAINS.contains(&compared.as_str()) {
-            return self.domain_account(CanonicalName::of_domain(domain, name));
-        }
-        let host = self.windows_host(endpoint)?;
-        let is_local = !host.is_domain_controller
-            && if domain.is_empty() {
-                !name.contains(SEPARATORS)
-            } else {
-                host.names.contains(&compared)
-            };
-        if is_local {
-            return Ok(local_name(name).map(Named::Local));
-        }
-        self.domain_account(canonical_name(name, TextSource::Ntlm { domain }))
+        let realm = self.known_domain(reported)?;
+        // Most accounts need nothing of the host.
+        let host = match realm {
+            None if !is_of_service(reported) => Some(self.windows_host(endpoint)?),
+            _ => None,
+        };
+        let named = by_windows(reported, realm.as_deref(), host);
+        named.map(|named| self.mapped(named)).transpose()
     }
 
     /// Returns the account a Linux endpoint reports as `reported`, by the first
@@ -300,30 +307,27 @@ impl<'a> HostAccounts<'a> {
         endpoint: Uuid,
         reported: &HostAccountName,
     ) -> Result<Option<Named>> {
-        if let Some(realm) = self.known_domain(reported)? {
-            return Ok(in_known_domain(reported, &realm).map(Named::Domain));
-        }
-        let name = reported.name.as_str();
-        let domain = reported.domain.as_deref().map_or("", str::trim);
-        if !domain.is_empty() || name.contains(SEPARATORS) {
-            return self.domain_account(canonical_name(name, TextSource::Ntlm { domain }));
-        }
-        let Some(local) = local_name(name) else {
-            return Ok(None);
+        let realm = self.known_domain(reported)?;
+        let users = match realm {
+            None if !has_domain(reported) => self.linux_users(endpoint)?,
+            _ => &None,
         };
-        let is_no_user = self
-            .linux_users(endpoint)?
-            .as_ref()
-            .is_some_and(|users| !users.contains(&local));
-        if is_no_user
-            && let Some(canonical) = canonical_name(name, TextSource::AccountString)
-            && let Some(account) =
-                self.dai
-                    .account_of_string(self.txn, self.customer, &canonical)?
-        {
-            return Ok(Some(Named::Existing(account)));
-        }
-        Ok(Some(Named::Local(local)))
+        let named = by_linux(reported, realm.as_deref(), users);
+        named.map(|named| self.mapped(named)).transpose()
+    }
+
+    /// Returns the account `reported` stands for, with the `NetBIOS` mapping of its
+    /// domain, which is applied last.
+    fn mapped(&self, reported: Reported) -> Result<Named> {
+        let (dai, txn, customer) = (self.dai, self.txn, self.customer);
+        Ok(match reported {
+            Reported::Known(canonical) => Named::Domain(canonical),
+            Reported::Domain(unmapped) => Named::Domain(dai.mapped_name(txn, customer, unmapped)?),
+            Reported::Local(name) => Named::Local(name),
+            Reported::StringElseLocal(canonical, name) => dai
+                .account_of_string(txn, customer, &canonical)?
+                .map_or(Named::Local(name), Named::Existing),
+        })
     }
 
     /// Returns the canonical name of the domain account that a ticket of the kind
@@ -367,18 +371,6 @@ impl<'a> HostAccounts<'a> {
         Ok(name)
     }
 
-    /// Returns the domain account of `unmapped`, a canonical name before any
-    /// `NetBIOS` mapping, which is applied last.
-    fn domain_account(&self, unmapped: Option<CanonicalName>) -> Result<Option<Named>> {
-        unmapped
-            .map(|unmapped| {
-                self.dai
-                    .mapped_name(self.txn, self.customer, unmapped)
-                    .map(Named::Domain)
-            })
-            .transpose()
-    }
-
     // ---- What is stored of an endpoint ----
 
     /// Returns what decides about the accounts of the Windows `endpoint`, read
@@ -395,32 +387,9 @@ impl<'a> HostAccounts<'a> {
     }
 
     fn read_windows_host(&self, endpoint: Uuid) -> Result<WindowsHost> {
-        let (dai, customer) = (self.dai, self.customer);
         let heads = self.usable_tables(endpoint)?;
-        let is_domain_controller = heads.iter().any(|head| head.table == DaiHostTable::Os)
-            && match self.rows(endpoint, DaiHostTable::Os)? {
-                DaiHostRows::Os(rows) => rows
-                    .iter()
-                    .any(|row| row.domain_role.as_deref() == Some(DOMAIN_CONTROLLER)),
-                _ => false,
-            };
-        let enrolled = dai
-            .senta_endpoint_in(&self.snapshot, endpoint)?
-            .filter(|row| row.customer_id == customer)
-            .map(|row| row.host_name);
-        let sent = heads
-            .into_iter()
-            .max_by_key(|head| head.taken_at)
-            .map(|head| head.host_name);
-        Ok(WindowsHost {
-            is_domain_controller,
-            names: [enrolled, sent]
-                .into_iter()
-                .flatten()
-                .map(|name| compared_host_name(&name))
-                .filter(|name| !name.is_empty())
-                .collect(),
-        })
+        self.dai
+            .windows_host_seen_by(&self.snapshot, (self.customer, endpoint), &heads)
     }
 
     /// Returns the users of the Linux `endpoint`, read the first time.
@@ -443,27 +412,38 @@ impl<'a> HostAccounts<'a> {
         if !is_complete {
             return Ok(None);
         }
-        Ok(match self.rows(endpoint, DaiHostTable::User)? {
-            DaiHostRows::User(rows) => Some(
-                rows.iter()
-                    .filter_map(|row| local_name(&row.name))
-                    .collect(),
-            ),
-            _ => None,
-        })
+        let table = DaiHostTable::User;
+        let id = DaiHostTableId { endpoint, table };
+        Ok(
+            match self
+                .dai
+                .host_table_rows(&self.snapshot, self.customer, id)?
+            {
+                DaiHostRows::User(rows) => Some(names_of_users(&rows)),
+                _ => None,
+            },
+        )
     }
 
-    /// Returns the heads of the tables of `endpoint` that are usable: confirmed
+    fn usable_tables(&self, endpoint: Uuid) -> Result<Vec<TableHead>> {
+        self.dai
+            .usable_host_tables(&self.snapshot, (self.customer, endpoint), self.now)
+    }
+}
+
+impl Dai<'_> {
+    /// Returns the heads of the tables of `endpoint` that are usable at `now`: confirmed
     /// within the last [`TABLE_AGE`], and later than the time until which the
     /// endpoint's key last counted as duplicated.
-    fn usable_tables(&self, endpoint: Uuid) -> Result<Vec<TableHead>> {
-        let oldest = self.now.saturating_sub(TABLE_AGE);
-        let duplicated_until =
-            self.dai
-                .key_duplicated_until(&self.snapshot, self.customer, endpoint)?;
-        let mut heads = self
-            .dai
-            .host_table_heads(&self.snapshot, self.customer, endpoint)?;
+    pub(super) fn usable_host_tables(
+        &self,
+        reader: &impl DaiRead,
+        (customer, endpoint): (u32, Uuid),
+        now: i64,
+    ) -> Result<Vec<TableHead>> {
+        let oldest = now.saturating_sub(TABLE_AGE);
+        let duplicated_until = self.key_duplicated_until(reader, customer, endpoint)?;
+        let mut heads = self.host_table_heads(reader, customer, endpoint)?;
         heads.retain(|head| {
             head.confirmed_at >= oldest
                 && duplicated_until.is_none_or(|until| head.confirmed_at > until)
@@ -471,11 +451,121 @@ impl<'a> HostAccounts<'a> {
         Ok(heads)
     }
 
-    /// Returns the rows of the stored table `table` of `endpoint`.
-    fn rows(&self, endpoint: Uuid, table: DaiHostTable) -> Result<DaiHostRows> {
+    /// Returns what decides about the accounts of the Windows `endpoint`, whose usable
+    /// tables have the heads `heads`. Of the tables it reads the rows of the os one.
+    pub(super) fn windows_host_seen_by(
+        &self,
+        reader: &impl DaiRead,
+        (customer, endpoint): (u32, Uuid),
+        heads: &[TableHead],
+    ) -> Result<WindowsHost> {
+        let table = DaiHostTable::Os;
         let id = DaiHostTableId { endpoint, table };
-        self.dai.host_table_rows(&self.snapshot, self.customer, id)
+        let is_domain_controller = heads.iter().any(|head| head.table == table)
+            && match self.host_table_rows(reader, customer, id)? {
+                DaiHostRows::Os(rows) => rows
+                    .iter()
+                    .any(|row| row.domain_role.as_deref() == Some(DOMAIN_CONTROLLER)),
+                _ => false,
+            };
+        let enrolled = self
+            .senta_endpoint_in(reader, endpoint)?
+            .filter(|row| row.customer_id == customer)
+            .map(|row| row.host_name);
+        let sent = heads
+            .iter()
+            .max_by_key(|head| head.taken_at)
+            .map(|head| head.host_name.clone());
+        Ok(WindowsHost {
+            is_domain_controller,
+            names: [enrolled, sent]
+                .into_iter()
+                .flatten()
+                .map(|name| compared_host_name(&name))
+                .filter(|name| !name.is_empty())
+                .collect(),
+        })
     }
+}
+
+// ---- The rules ----
+
+/// Returns the names of the rows of a user table of a Linux endpoint, as
+/// [`LinuxUsers`] holds them.
+pub(super) fn names_of_users(rows: &[DaiHostUserRow]) -> HashSet<String> {
+    rows.iter()
+        .filter_map(|row| local_name(&row.name))
+        .collect()
+}
+
+/// Returns whether a Windows endpoint reports `reported` as an account of a Microsoft
+/// service.
+fn is_of_service(reported: &HostAccountName) -> bool {
+    let domain = windows_domain(reported).to_ascii_uppercase();
+    SERVICE_DOMAINS.contains(&domain.as_str())
+}
+
+/// Returns whether `reported` tells the domain of the account, beside its name or in it.
+fn has_domain(reported: &HostAccountName) -> bool {
+    let domain = reported.domain.as_deref().map_or("", str::trim);
+    !domain.is_empty() || reported.name.contains(SEPARATORS)
+}
+
+/// Returns which account a Windows endpoint reports as `reported`, by the first rule
+/// that applies, or `None` if the name names none. `realm` is the DNS name of the known
+/// domain its SID is of, and `host` what is known of the endpoint, which is not needed
+/// with a `realm` or for an account of a service.
+pub(super) fn by_windows(
+    reported: &HostAccountName,
+    realm: Option<&str>,
+    host: Option<&WindowsHost>,
+) -> Option<Reported> {
+    if let Some(realm) = realm {
+        return in_known_domain(reported, realm).map(Reported::Known);
+    }
+    let name = reported.name.as_str();
+    let domain = windows_domain(reported);
+    if is_of_service(reported) {
+        return CanonicalName::of_domain(domain, name).map(Reported::Domain);
+    }
+    let is_local = host.is_some_and(|host| {
+        !host.is_domain_controller
+            && if domain.is_empty() {
+                !name.contains(SEPARATORS)
+            } else {
+                host.names.contains(&domain.to_ascii_uppercase())
+            }
+    });
+    if is_local {
+        return local_name(name).map(Reported::Local);
+    }
+    canonical_name(name, TextSource::Ntlm { domain }).map(Reported::Domain)
+}
+
+/// Returns which account a Linux endpoint with the users `users` reports as
+/// `reported`, by the first rule that applies, or `None` if the name names none.
+/// `realm` is as for [`by_windows`].
+pub(super) fn by_linux(
+    reported: &HostAccountName,
+    realm: Option<&str>,
+    users: &LinuxUsers,
+) -> Option<Reported> {
+    if let Some(realm) = realm {
+        return in_known_domain(reported, realm).map(Reported::Known);
+    }
+    let name = reported.name.as_str();
+    if has_domain(reported) {
+        let domain = reported.domain.as_deref().map_or("", str::trim);
+        return canonical_name(name, TextSource::Ntlm { domain }).map(Reported::Domain);
+    }
+    let local = local_name(name)?;
+    let is_no_user = users.as_ref().is_some_and(|users| !users.contains(&local));
+    Some(
+        match canonical_name(name, TextSource::AccountString).filter(|_| is_no_user) {
+            Some(canonical) => Reported::StringElseLocal(canonical, local),
+            None => Reported::Local(local),
+        },
+    )
 }
 
 /// Returns the domain a Windows endpoint reports for `reported`, or an empty text

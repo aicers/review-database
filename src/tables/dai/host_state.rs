@@ -48,7 +48,8 @@
 //! # Domain controllers
 //!
 //! Storing or confirming an os or group table of a domain controller also records
-//! what they state of its domain (see `domain_controller`).
+//! what they state of its domain (see `domain_controller`) and who is in its privileged
+//! groups (see `privileged_member`).
 //!
 //! # Unregistered ranges
 //!
@@ -596,7 +597,7 @@ enum Attempt {
 }
 
 /// Returns whether host state tables are collected with `settings`.
-fn collects_host_state(settings: &DaiSettings) -> bool {
+pub(super) fn collects_host_state(settings: &DaiSettings) -> bool {
     settings.device_account_identification
         && settings.is_kind_enabled(DaiObservationKind::HostState)
 }
@@ -723,7 +724,8 @@ impl Dai<'_> {
         ranges.after(id, was_server)?;
         ranges.finish()?;
         if is_of_domain(id.table) {
-            self.follow_dc_tables(txn, customer, id.endpoint, &settings, now)?;
+            let endpoints = BTreeSet::from([id.endpoint]);
+            self.follow_dc_tables(txn, customer, &endpoints, &settings, now)?;
         }
         Ok(Attempt::Replaced { lossy })
     }
@@ -910,6 +912,8 @@ impl Dai<'_> {
             let mut own_endpoints: HashMap<Uuid, bool> = HashMap::new();
             let mut listed: HashSet<DaiHostTableId> = HashSet::new();
             let mut ranges = HostTableRanges::new(self, txn, customer, now)?;
+            // The endpoints with a confirmed table that tells of a domain.
+            let mut of_domain = BTreeSet::new();
             let mut written = false;
             for digest in &confirmation.snapshots {
                 let id = DaiHostTableId {
@@ -953,7 +957,7 @@ impl Dai<'_> {
                                 )?;
                             }
                             if is_of_domain(id.table) {
-                                self.follow_dc_tables(txn, customer, id.endpoint, &settings, now)?;
+                                of_domain.insert(id.endpoint);
                             }
                             written = true;
                         }
@@ -966,6 +970,7 @@ impl Dai<'_> {
                 }
             }
             ranges.finish()?;
+            self.follow_dc_tables(txn, customer, &of_domain, &settings, now)?;
             #[cfg(test)]
             if written {
                 super::run_before_commit_hook(self.db);

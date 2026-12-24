@@ -34,7 +34,9 @@
 //! merging it, conflicts with that write. The `NetBIOS` realm table, the
 //! renaming and merging of accounts it causes and the account aliases a
 //! merge leaves are in `netbios`; the devices each account used are in
-//! `account_device`, and the account of each SID is in `account_sid`.
+//! `account_device`, and the account of each SID is in `account_sid`. What makes an
+//! account privileged, and the change history of the accounts, are in
+//! `account_change`.
 
 use std::{
     borrow::Cow,
@@ -52,6 +54,7 @@ use uuid::Uuid;
 
 use super::{
     Dai, DaiRead, DaiSettings, KeyReader, KeyWriter, ROWS_PER_TRANSACTION, Txn,
+    account_change::{ChangeStamp, Membership},
     cursor::{DAY, date_of},
     customer_key,
     device::{Identifier, IdentifierKind, new_device_id},
@@ -378,7 +381,12 @@ pub(super) struct AccountRow {
     pub(super) forms: Vec<String>,
     pub(super) kind: AccountKind,
     pub(super) kind_source: KindSource,
-    pub(super) privileged: bool,
+    /// What an operator says of the privilege of the account; `None` if nothing.
+    pub(super) operator_privilege: Option<bool>,
+    /// The privileged groups that a SID of the account is a current member of.
+    pub(super) memberships: BTreeSet<Membership>,
+    /// The place of the last entry of the account in `dai account changes`.
+    pub(super) last_change: Option<ChangeStamp>,
     /// The device holding a machine account identifier equal to the
     /// canonical name.
     pub(super) machine_device: Option<Uuid>,
@@ -395,6 +403,13 @@ impl AccountRow {
             AccountScope::Domain => None,
             AccountScope::Local { endpoint } => Some(endpoint),
         }
+    }
+
+    /// Returns the effective privilege: the operator value if set, else whether the
+    /// account is in any privileged group.
+    pub(super) fn is_privileged(&self) -> bool {
+        self.operator_privilege
+            .unwrap_or(!self.memberships.is_empty())
     }
 
     /// Returns the name under which `dai account names` lists the account.
@@ -738,21 +753,56 @@ impl Dai<'_> {
     /// mapping, as the accounts know it: `NAME@R` for a `DOMAIN\NAME` whose
     /// DOMAIN the customer's `NetBIOS` realm table maps to R, else as it is.
     ///
-    /// The caller read the customer's guard for update first; see
+    /// A caller that writes read the customer's guard for update first; see
     /// [`netbios_mapping`](Self::netbios_mapping).
     pub(super) fn mapped_name(
         &self,
-        txn: &Txn<'_>,
+        reader: &(impl DaiRead + ?Sized),
         customer: u32,
         unmapped: CanonicalName,
     ) -> Result<CanonicalName> {
         let Some((domain, _)) = unmapped.domain_parts() else {
             return Ok(unmapped);
         };
-        Ok(match self.netbios_mapping(txn, customer, &domain)? {
+        Ok(match self.netbios_mapping(reader, customer, &domain)? {
             Some(realm) => unmapped.in_realm(&realm),
             None => unmapped,
         })
+    }
+
+    /// Returns the account that [`account_of_string`](Self::account_of_string) does as
+    /// `reader` sees it, not read for update.
+    pub(super) fn account_of_string_seen_by(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+        canonical: &CanonicalName,
+    ) -> Result<Option<Uuid>> {
+        if let Some(account) = self.account_named_seen_by(reader, customer, &canonical.name)? {
+            return Ok(Some(account));
+        }
+        if !canonical.is_bare() {
+            return Ok(None);
+        }
+        let key = name_key(customer, &canonical.bare);
+        let ids: Option<Vec<Uuid>> = Self::value_in(reader, &self.account_bare_names, &key)?;
+        Ok(match ids.as_deref() {
+            Some([only]) => Some(*only),
+            _ => None,
+        })
+    }
+
+    /// Returns the id of the local account `name`, a [`local_name`], of `endpoint` as
+    /// `reader` sees it, not read for update.
+    pub(super) fn local_account_seen_by(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+        endpoint: Uuid,
+        name: &str,
+    ) -> Result<Option<Uuid>> {
+        let key = name_key(customer, &local_index_name(endpoint, name));
+        Self::value_in(reader, &self.account_names, &key)
     }
 
     /// Returns the ids of the non-machine domain accounts whose name part is
@@ -803,7 +853,9 @@ impl Dai<'_> {
                 AccountKind::User
             },
             kind_source: KindSource::Name,
-            privileged: false,
+            operator_privilege: None,
+            memberships: BTreeSet::new(),
+            last_change: None,
             machine_device,
             first_seen: first,
             last_seen: last,
@@ -832,7 +884,9 @@ impl Dai<'_> {
             forms: vec![form.to_string()],
             kind: AccountKind::User,
             kind_source: KindSource::Name,
-            privileged: false,
+            operator_privilege: None,
+            memberships: BTreeSet::new(),
+            last_change: None,
             machine_device: None,
             first_seen: first,
             last_seen: last,
@@ -1138,10 +1192,14 @@ impl Dai<'_> {
     /// changed before it whose account was last seen before it, each device an
     /// account last used before it, and then each account last seen before it
     /// that no logon, logon session, account evidence row, alias, used device or
-    /// RADIUS account product refers to, with its name index entries and its SIDs.
-    /// Before that it deletes the SIDs last seen before the start. The per-day
-    /// creation tallies go with the counters.
-    pub(super) fn apply_account_retention(&self, starts: &HistoryStarts) -> Result<()> {
+    /// RADIUS account product refers to and that is in no privileged group, with its
+    /// name index entries, its SIDs and its changes.
+    /// Before that it deletes the members of privileged groups that were removed long
+    /// enough before `now`, the changes of accounts from before the start, and the SIDs
+    /// last seen before it. The per-day creation tallies go with the counters.
+    pub(super) fn apply_account_retention(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
+        self.expire_privileged_members(now)?;
+        self.expire_account_changes(starts)?;
         self.delete_where(&self.logons, |key, _| {
             let (customer, logon) = decode_logon_key(key)?;
             Ok(logon.date < date_of(starts.of(customer))?)
@@ -1159,8 +1217,8 @@ impl Dai<'_> {
 
     /// Deletes each account last seen before its customer's history in
     /// `starts` that no logon, logon session, account evidence row, alias, used
-    /// device or RADIUS account product refers to, with its name index entries and
-    /// its SIDs.
+    /// device or RADIUS account product refers to and that is in no privileged group,
+    /// with its name index entries, its SIDs and its changes.
     ///
     /// An account evidence row is written with the account, which is last
     /// seen no earlier than the row's time, and a merge moving one to its
@@ -1178,7 +1236,7 @@ impl Dai<'_> {
     fn expire_accounts(&self, starts: &HistoryStarts) -> Result<()> {
         let rows = self.scan_rows(&self.accounts, &[], |key, value| {
             let row: AccountRow = super::super::deserialize(value)?;
-            Ok(row.last_seen < starts.of_key(key)?)
+            Ok(row.last_seen < starts.of_key(key)? && row.memberships.is_empty())
         })?;
         if rows.is_empty() {
             return Ok(());
@@ -1199,6 +1257,7 @@ impl Dai<'_> {
                         continue;
                     };
                     if row.last_seen >= starts.of(customer)
+                        || !row.memberships.is_empty()
                         || referenced.contains(&(customer, account))
                     {
                         continue;
@@ -1228,6 +1287,7 @@ impl Dai<'_> {
                         continue;
                     }
                     self.delete_account(txn, customer, account, &row)?;
+                    self.delete_account_changes(txn, customer, account)?;
                     deleted.entry(customer).or_default().insert(account);
                 }
                 for (customer, accounts) in deleted {
@@ -1252,7 +1312,8 @@ impl Dai<'_> {
     }
 
     /// Deletes, within `txn`, the account `account` of the row `row` with
-    /// its name index entries. The caller deletes or moves its SIDs.
+    /// its name index entries. The caller deletes or moves its SIDs, and deletes its
+    /// changes unless they stay with the account it is merged into.
     pub(super) fn delete_account(
         &self,
         txn: &Txn<'_>,
@@ -1282,16 +1343,18 @@ impl Dai<'_> {
 
     // ---- Customer deletion ----
 
-    /// Deletes the customer's rows of every account table, its SIDs, its logon sessions,
-    /// the devices its accounts used, its pending `NetBIOS` logons, its
-    /// `NetBIOS` realm table and learned realms, its account aliases, and its
-    /// counters, which hold the per-server and per-endpoint counts of account
-    /// creations.
+    /// Deletes the customer's rows of every account table, its SIDs, the members and
+    /// baselines of its privileged groups, its logon sessions, the devices its accounts
+    /// used, its pending `NetBIOS` logons, its `NetBIOS` realm table and learned realms,
+    /// its account aliases, and its counters, which hold the per-server and per-endpoint
+    /// counts of account creations.
     ///
     /// The customer's settings are gone by now. An application of host
     /// observations reads them, and the guard deleted with them, for update, so
     /// one that created an account or a session committed before that, and none
-    /// creates one after it.
+    /// creates one after it. Nor does anything add a member or a baseline then. An
+    /// operator can still edit an account that is left, which writes a change, so the
+    /// changes go after the accounts.
     pub(super) fn delete_customer_account_rows(&self, customer_id: u32) -> Result<()> {
         let prefix = customer_key(customer_id);
         for map in [
@@ -1308,10 +1371,13 @@ impl Dai<'_> {
             &self.logon_sessions,
             &self.account_evidence,
             &self.account_devices,
+            &self.privileged_members,
+            &self.privileged_baselines,
             &self.account_sids,
             &self.account_bare_names,
             &self.account_names,
             &self.accounts,
+            &self.account_changes,
             &self.counters,
         ] {
             self.delete_prefix(map, &prefix)?;
