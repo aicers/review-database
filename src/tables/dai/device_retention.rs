@@ -556,6 +556,29 @@ impl Dai<'_> {
         Ok(())
     }
 
+    /// Deletes the customer's rows of the device tables that were written
+    /// after [`delete_customer_device_rows`](Self::delete_customer_device_rows)
+    /// deleted them, and the site policy guard, which a merge or a split can
+    /// write again.
+    ///
+    /// The customer's settings are gone by now, so the processing of its
+    /// endpoints creates no device any more, but an operator can split or
+    /// merge those it created before that. A split adds a device after the
+    /// keys to delete were listed, so the devices are deleted until none is
+    /// found. From then on no split or merge commits: each reads the row of a
+    /// device for update, so one under way conflicts with its deletion, and
+    /// its retry finds no device. Only then are the rows of the other tables
+    /// deleted, those outside this function included, as a split or a merge
+    /// can add one or move one to a key not listed.
+    pub(super) fn delete_remaining_device_rows(&self, customer_id: u32) -> Result<()> {
+        let prefix = customer_key(customer_id);
+        while !self.scan_keys(&self.devices, &prefix)?.is_empty() {
+            self.delete_prefix(&self.devices, &prefix)?;
+        }
+        self.delete_customer_device_rows(customer_id)?;
+        self.delete_prefix(&self.guard, &prefix)
+    }
+
     /// Deletes the customer's bindings with their reverse index rows, its
     /// evidence and its IP states, one address at a time.
     ///

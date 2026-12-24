@@ -1741,35 +1741,41 @@ impl Store {
     /// coverage or change feed row an evaluation of the coverage
     /// ([`evaluate_dai_coverage`](Self::evaluate_dai_coverage)) or of the
     /// checks ([`evaluate_dai_checks`](Self::evaluate_dai_checks)) wrote
-    /// meanwhile; then its pending `NetBIOS` logons, `NetBIOS` realm table with
-    /// its learned realms, account aliases, logons, account evidence, the
-    /// devices its accounts used, account bare-name and name index entries,
-    /// accounts and counters (its per-server and per-endpoint account cap
-    /// counts and creation tallies included), with any account that
+    /// meanwhile; then the devices that
+    /// [`process_dai_endpoints`](Self::process_dai_endpoints) created
+    /// meanwhile, and those split from them, until none is left, and after
+    /// them every other row of the device tables above and the site policy
+    /// guard again, which a split or a merge racing the deletion wrote; then
+    /// its pending `NetBIOS` logons, `NetBIOS` realm table with its learned
+    /// realms, account aliases, logons, account evidence, the devices its
+    /// accounts used, account bare-name and name index entries, accounts and
+    /// counters (its per-server and per-endpoint account cap counts and
+    /// creation tallies included), with any account that
     /// [`apply_dai_host_observations`](Self::apply_dai_host_observations)
     /// created meanwhile, which creates none once the settings are gone; then
-    /// its host observations, in every state, its recorded
-    /// addresses without a site, its host status, its host gaps, its host
-    /// state tables and the held parts of host snapshots, and its endpoints'
-    /// reports, address periods, rows and hardware index, the MACs they reported,
-    /// the queued pairs and those never to be merged without an operator, with any
-    /// device or duplicate candidate that
-    /// [`process_dai_endpoints`](Self::process_dai_endpoints) made meanwhile,
-    /// which no observation, snapshot or report adds to
-    /// once the settings and sites are gone; and last the matches and states of
-    /// its checks. The approval of an endpoint stores its VDI state whatever
-    /// the settings, so the customer's deletion job, which refuses approvals,
-    /// is to be created before this is called. An evaluation racing the
-    /// transaction that deletes the settings conflicts with it, and then finds
-    /// device identification off. Every customer-keyed row is deleted after
-    /// every sensor-keyed one, so an application racing the deletion conflicts
-    /// on the pending
-    /// observations it reads. The restore generation, the global active query
-    /// range guard, the classification packs and the rest of the recompute,
-    /// which belong to no customer, stay. An interrupted call repeated with
-    /// the same names removes the rest, and a repeated call after success
-    /// changes nothing. The customer's time series generation policies are
-    /// left to
+    /// its host observations, in every state, its recorded addresses without a
+    /// site, its host status, its host gaps, its host state tables and the
+    /// held parts of host snapshots, and its endpoints' reports, address
+    /// periods, rows and hardware index, the MACs they reported, the queued
+    /// pairs and those never to be merged without an operator, with any
+    /// duplicate candidate that the processing of endpoints made meanwhile,
+    /// which no observation, snapshot or report adds to once the settings and
+    /// sites are gone, nor a split or a merge once the devices are; and last
+    /// the matches and states of its checks. The approval of an endpoint
+    /// stores its VDI state whatever the settings, so the customer's deletion
+    /// job, which refuses approvals, is to be created before this is called.
+    /// An evaluation racing the transaction that deletes the settings
+    /// conflicts with it, and then finds device identification off. A split
+    /// ([`split_dai_device`](Self::split_dai_device)) or a merge
+    /// ([`merge_dai_devices`](Self::merge_dai_devices)) racing the deletion of
+    /// its devices conflicts with it, and then finds them unknown. Every
+    /// customer-keyed row is deleted after every sensor-keyed one, so an
+    /// application racing the deletion conflicts on the pending observations
+    /// it reads. The restore generation, the global active query range guard,
+    /// the classification packs and the rest of the recompute, which belong to
+    /// no customer, stay. An interrupted call repeated with the same names
+    /// removes the rest, and a repeated call after success changes nothing.
+    /// The customer's time series generation policies are left to
     /// [`IndexedTable::remove_customer_policies`](crate::IndexedTable::remove_customer_policies).
     ///
     /// # Errors
