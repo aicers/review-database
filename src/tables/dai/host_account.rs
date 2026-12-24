@@ -52,14 +52,6 @@ enum Named {
     Local(String),
 }
 
-/// The account of a logon.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct HostAccount {
-    pub(super) id: Uuid,
-    /// Whether it is local to the endpoint.
-    pub(super) is_local: bool,
-}
-
 /// What decides whether an account a Windows endpoint reports is local.
 struct WindowsHost {
     is_domain_controller: bool,
@@ -116,11 +108,7 @@ impl<'a> HostAccounts<'a> {
     /// over the network, finds the account it names, or creates it unless the
     /// daily cap of the endpoint refuses that. Any other changes nothing. Returns
     /// the account, whose row is written.
-    pub(super) fn apply(
-        &mut self,
-        endpoint: Uuid,
-        row: &ObservationRow,
-    ) -> Result<Option<HostAccount>> {
+    pub(super) fn apply(&mut self, endpoint: Uuid, row: &ObservationRow) -> Result<Option<Uuid>> {
         let DaiHostObservationBody::Logon {
             os,
             way,
@@ -146,7 +134,7 @@ impl<'a> HostAccounts<'a> {
         let form = reported.name.trim();
         let (first, last) = (row.first_seen, row.last_seen);
         if let Some(account) = self.existing(endpoint, &named)? {
-            dai.widen_account(txn, customer, account.id, form, first, last)?;
+            dai.widen_account(txn, customer, account, form, first, last)?;
             return Ok(Some(account));
         }
         if caps_account_creation(&self.settings, self.now)
@@ -154,8 +142,7 @@ impl<'a> HostAccounts<'a> {
         {
             return Ok(None);
         }
-        let is_local = matches!(named, Named::Local(_));
-        let id = match named {
+        let account = match named {
             Named::Existing(account) => account,
             Named::Domain(canonical) => {
                 dai.create_account(txn, customer, &canonical, first, last)?
@@ -164,7 +151,7 @@ impl<'a> HostAccounts<'a> {
                 dai.create_local_account(txn, customer, endpoint, (name, form), (first, last))?
             }
         };
-        Ok(Some(HostAccount { id, is_local }))
+        Ok(Some(account))
     }
 
     /// Returns the account the Linux `endpoint` reports as `reported`, if it
@@ -173,7 +160,7 @@ impl<'a> HostAccounts<'a> {
         &mut self,
         endpoint: Uuid,
         reported: &HostAccountName,
-    ) -> Result<Option<HostAccount>> {
+    ) -> Result<Option<Uuid>> {
         match self.named_by_linux(endpoint, reported)? {
             Some(named) => self.existing(endpoint, &named),
             None => Ok(None),
@@ -182,15 +169,13 @@ impl<'a> HostAccounts<'a> {
 
     /// Returns the account `named`, which an observation of `endpoint` names, if
     /// it exists.
-    fn existing(&self, endpoint: Uuid, named: &Named) -> Result<Option<HostAccount>> {
+    fn existing(&self, endpoint: Uuid, named: &Named) -> Result<Option<Uuid>> {
         let (dai, txn, customer) = (self.dai, self.txn, self.customer);
-        let id = match named {
-            Named::Existing(account) => Some(*account),
-            Named::Domain(canonical) => dai.account_named(txn, customer, &canonical.name)?,
-            Named::Local(name) => dai.local_account_named(txn, customer, endpoint, name)?,
-        };
-        let is_local = matches!(named, Named::Local(_));
-        Ok(id.map(|id| HostAccount { id, is_local }))
+        match named {
+            Named::Existing(account) => Ok(Some(*account)),
+            Named::Domain(canonical) => dai.account_named(txn, customer, &canonical.name),
+            Named::Local(name) => dai.local_account_named(txn, customer, endpoint, name),
+        }
     }
 
     /// Returns the customer's settings.

@@ -437,7 +437,10 @@ impl Fixture {
         let sessions: BTreeSet<_> = self
             .session_rows()
             .into_iter()
-            .map(|((endpoint, start, hash), row)| (row.account, start, endpoint, hash))
+            .flat_map(|((endpoint, start, hash), row)| {
+                let accounts = row.accounts().into_iter();
+                accounts.map(move |account| (account, start, endpoint, hash))
+            })
             .collect();
         let index: BTreeSet<_> = self
             .rows_of(DAI_ACCOUNT_SESSIONS, CUSTOMER)
@@ -1295,6 +1298,47 @@ fn the_sessions_of_a_merged_account_move_to_the_survivor() {
     // The end of a moved session still finds it.
     f.at_now(NOON, &end(X, h(11, 0)));
     assert_eq!(f.session_ends()[0], (h(10, 0), Some((h(11, 0), Logoff))));
+}
+
+#[test]
+fn the_account_of_a_second_start_is_kept_for_a_session_of_its_own() {
+    let f = hosts();
+    let (b, c) = (h(10, 0) + 50 * NS, h(10, 0) + 100 * NS);
+    f.at_now(
+        NOON,
+        &Rec {
+            domain: None,
+            name: "alice@corp.example",
+            ..start(1, h(9, 0)).on(2)
+        },
+    );
+    f.at_now(NOON, &start(Y, b).linked(X).by("bob"));
+    f.at_now(NOON, &start(X, c).linked(Y));
+    f.assert_consistent();
+    let (bob, alice) = (f.id_of_account("CORP\\BOB"), f.id_of_account("CORP\\ALICE"));
+    let starts = |f: &Fixture, account| -> Vec<i64> {
+        let sessions = f.account_sessions(account, EVER).into_iter();
+        sessions.map(|session| session.key.start).collect()
+    };
+    // The session is that of its first start only.
+    assert_eq!(starts(&f, bob), [b]);
+    assert_eq!(starts(&f, alice), NO_TIMES);
+
+    // The other account is merged, and then its start is a session of its own.
+    f.map_corp_realm();
+    f.assert_consistent();
+    let survivor = f.id_of_account("ALICE@CORP.EXAMPLE");
+    assert_eq!(starts(&f, survivor), [h(9, 0)]);
+    f.delete_observations();
+    f.at_now(NOON, &start(X, h(10, 0)).linked(Y).by("bob"));
+    f.assert_consistent();
+    assert_eq!(starts(&f, survivor), [c, h(9, 0)]);
+    assert_eq!(starts(&f, f.id_of_account("BOB@CORP.EXAMPLE")), [b]);
+
+    // Both rows go with the session.
+    f.store.apply_dai_retention(NOON + 400 * DAY).unwrap();
+    assert_eq!(f.session_rows().len(), 0);
+    f.assert_consistent();
 }
 
 #[test]

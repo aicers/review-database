@@ -5,7 +5,8 @@
 //!   number): each session ([`SessionRow`]);
 //! - `dai account sessions`, by (customer, account, start, endpoint, hash of the
 //!   session number): an empty row for each session, which finds those of an
-//!   account.
+//!   account. If the second start of a session names another account, that has a
+//!   row for the session too, so that a merge or the expiry of it finds it.
 //!
 //! A session belongs to its endpoint, so no change of a device touches it. A
 //! `start` that names an account makes it (see `host_logon`), and
@@ -22,6 +23,12 @@
 //! session is a waiting observation (see `host`); the row of a session names
 //! those that close it, with the number each has, so that they can wait again.
 //! That a session is expired is not stored, but told by [`SessionRow::end_at`].
+//!
+//! Which two starts are one logon is decided anew too, when a start arrives that
+//! can be one with others. That can change the second start of a session, make a
+//! session of its own of one, or make one session of two. The row of a session
+//! therefore holds all that its second start told, and the device it was counted
+//! on, so that the counts follow ([`Recount`]).
 //!
 //! # Which sessions are read
 //!
@@ -41,7 +48,7 @@
 //! seen by it. Retention deletes only sessions that are older than any record;
 //! one deleted meanwhile is not written again.
 
-use std::net::IpAddr;
+use std::{collections::BTreeSet, net::IpAddr};
 
 use anyhow::Result;
 use review_protocol::types::{
@@ -56,7 +63,6 @@ use super::{
     account::account_key,
     cursor::DAY,
     endpoint_link::TableStamp,
-    hash::session_hash,
     host::{ObservationId, ObservationRow, State},
     observation::IdHash,
     retention::HistoryStarts,
@@ -64,7 +70,8 @@ use super::{
 
 mod timeline;
 
-use timeline::{End, EndState, Session, Timeline};
+pub(super) use timeline::Recount;
+use timeline::{End, EndState, Timeline};
 
 /// One minute, in nanoseconds.
 const MINUTE: i64 = 60 * 1_000_000_000;
@@ -102,10 +109,18 @@ impl DaiLogonEndReason {
 // ---- Rows ----
 
 /// The other start of a logon that made two sessions.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+///
+/// It holds what a session of its own would: a start that arrives later can make
+/// it one, when its observation may be deleted already. Its `linked_session` is
+/// the number of the session it is in.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct SecondStart {
     pub(super) number: DaiHostSession,
     pub(super) start: i64,
+    pub(super) account: Uuid,
+    pub(super) way: DaiHostLogonWay,
+    pub(super) remote_ip: Option<IpAddr>,
+    pub(super) remote_subject: Option<String>,
 }
 
 /// An `end` that closes a session, as the row of the session names it.
@@ -143,6 +158,8 @@ pub(super) struct SessionRow {
     pub(super) remote_ip: Option<IpAddr>,
     /// The subject of the remote IP when the `start` was applied.
     pub(super) remote_subject: Option<String>,
+    /// The device its logon was counted on; `None` if the endpoint had none.
+    pub(super) counted_on: Option<Uuid>,
     /// The end, unless none is known; see [`end_at`](Self::end_at).
     pub(super) end: Option<EndRow>,
 }
@@ -151,7 +168,15 @@ impl SessionRow {
     /// Returns the time the rules for the end count from: the later start of the
     /// session, whose key has `start`.
     fn later_start(&self, start: i64) -> i64 {
-        self.second.map_or(start, |second| second.start.max(start))
+        let second = self.second.as_ref();
+        second.map_or(start, |second| second.start.max(start))
+    }
+
+    /// Returns the accounts the session names: its own, and that of its second
+    /// start, which is the same but for records that contradict each other.
+    pub(super) fn accounts(&self) -> BTreeSet<Uuid> {
+        let second = self.second.as_ref().map(|second| second.account);
+        [self.account].into_iter().chain(second).collect()
     }
 
     /// Returns the end at `now` of the session, whose key has `start`, or `None`
@@ -361,26 +386,18 @@ impl<'a> EndpointSessions<'a> {
         })
     }
 
-    /// Takes the start of `number` at `time`, which names `linked`, if it makes
-    /// no session of its own, and returns whether it did.
-    pub(super) fn takes_start(
-        &mut self,
-        number: DaiHostSession,
-        linked: Option<DaiHostSession>,
-        time: i64,
-    ) -> bool {
-        self.timeline.takes_start(number, linked, time)
+    /// Returns whether a session has the start of `number` at `time`.
+    pub(super) fn has_start(&self, number: DaiHostSession, time: i64) -> bool {
+        self.timeline.has_start(number, time)
     }
 
-    /// Adds the new session `row` that started at `start`.
-    pub(super) fn add_session(&mut self, start: i64, row: SessionRow) -> Result<()> {
-        self.timeline.sessions.push(Session {
-            start,
-            hash: session_hash(&row.number)?,
-            row,
-            stored: None,
-        });
-        Ok(())
+    /// Adds the start at `time` that no session has, given as `row`, the session
+    /// it would make alone, with the current device of the endpoint in
+    /// `counted_on`. It makes one, or joins another as its second start.
+    ///
+    /// Returns what the caller has to change in the counts.
+    pub(super) fn add_start(&mut self, time: i64, row: SessionRow) -> Result<Recount> {
+        self.timeline.add_start(time, row)
     }
 
     /// Adds the unapplied observation `id`, stored as `row`, which tells the end
@@ -404,23 +421,43 @@ impl<'a> EndpointSessions<'a> {
     pub(super) fn finish(mut self) -> Result<bool> {
         let closing = self.timeline.settle();
         let (dai, txn) = (self.dai, self.txn);
-        let mut changed = !self.dropped.is_empty();
-        for session in self.timeline.sessions {
+        let mut changed = !self.dropped.is_empty() || !self.timeline.removed.is_empty();
+        let index = |account, start, hash| {
+            account_session_key(self.customer, account, start, self.endpoint, hash)
+        };
+        // First: the start of a removed session can be in the key of a new one.
+        for (start, hash, row) in &self.timeline.removed {
+            let key = session_key(self.customer, self.endpoint, *start, hash);
+            Dai::delete_row(txn, &dai.logon_sessions, &key)?;
+            for account in row.accounts() {
+                Dai::delete_row(txn, &dai.account_sessions, &index(account, *start, hash))?;
+            }
+        }
+        for session in &self.timeline.sessions {
             if session.stored.as_ref() == Some(&session.row) {
                 continue;
             }
             changed = true;
-            let (start, hash) = (session.start, session.hash);
-            let key = session_key(self.customer, self.endpoint, start, &hash);
+            let (start, hash) = (session.start, &session.hash);
+            let key = session_key(self.customer, self.endpoint, start, hash);
             let stored: Option<SessionRow> = Dai::get_row(txn, &dai.logon_sessions, &key)?;
-            if session.stored.is_none() {
-                let account = session.row.account;
-                let index =
-                    account_session_key(self.customer, account, start, self.endpoint, &hash);
-                Dai::put_row(txn, &dai.account_sessions, &index, &())?;
-            } else if stored.is_none() {
+            if session.stored.is_some() && stored.is_none() {
                 // Retention deleted it since.
                 continue;
+            }
+            let before = session.stored.as_ref().map(SessionRow::accounts);
+            let before = before.unwrap_or_default();
+            let after = session.row.accounts();
+            for &account in before.difference(&after) {
+                Dai::delete_row(txn, &dai.account_sessions, &index(account, start, hash))?;
+            }
+            for &account in after.difference(&before) {
+                Dai::put_row(
+                    txn,
+                    &dai.account_sessions,
+                    &index(account, start, hash),
+                    &(),
+                )?;
             }
             Dai::put_row(txn, &dai.logon_sessions, &key, &session.row)?;
         }
@@ -559,7 +596,12 @@ impl Dai<'_> {
                 // Retention deleted it since the scan, with its index row.
                 continue;
             };
-            row.account = survivor;
+            let second = row.second.as_mut().map(|second| &mut second.account);
+            for named in [&mut row.account].into_iter().chain(second) {
+                if *named == account {
+                    *named = survivor;
+                }
+            }
             Self::put_row(txn, &self.logon_sessions, &key, &row)?;
             Self::delete_row(txn, &self.account_sessions, &index)?;
             let index = account_session_key(customer, survivor, start, endpoint, &hash);
@@ -584,15 +626,17 @@ impl Dai<'_> {
         for chunk in keys.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
                 for key in chunk {
-                    // For the account, which a merge may have changed since.
+                    // For the accounts, which a merge may have changed since.
                     let Some(row) = Self::get_row::<SessionRow>(txn, &self.logon_sessions, key)?
                     else {
                         continue;
                     };
                     let (customer, endpoint, start, hash) = decode_session_key(key)?;
-                    let index = account_session_key(customer, row.account, start, endpoint, &hash);
                     Self::delete_row(txn, &self.logon_sessions, key)?;
-                    Self::delete_row(txn, &self.account_sessions, &index)?;
+                    for account in row.accounts() {
+                        let index = account_session_key(customer, account, start, endpoint, &hash);
+                        Self::delete_row(txn, &self.account_sessions, &index)?;
+                    }
                 }
                 Ok(())
             })?;

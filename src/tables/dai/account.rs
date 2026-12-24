@@ -846,6 +846,18 @@ impl Dai<'_> {
         Ok(true)
     }
 
+    /// Returns, as `txn` sees it, whether `account` is local to an endpoint.
+    pub(super) fn is_local_account(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        account: Uuid,
+    ) -> Result<bool> {
+        let key = account_key(customer, account);
+        let row = Self::get_row::<AccountRow>(txn, &self.accounts, &key)?;
+        Ok(row.is_some_and(|row| row.local_endpoint().is_some()))
+    }
+
     /// Adds, within `txn`, the logons `counted`, an outcome with the number of
     /// logons that had it, seen from `first` to `last` to the logon row of `key`,
     /// creating it if need be; with none, only widens the times of the row if
@@ -881,6 +893,26 @@ impl Dai<'_> {
                 LogonOutcome::Unknown => &mut row.unknown,
             };
             *count = count.saturating_add(logons);
+        }
+        Self::put_row(txn, &self.logons, &key, &row)
+    }
+
+    /// Takes, within `txn`, one successful logon back from the logon row of `key`,
+    /// which it deletes if it counts none then. The times of a row that is left
+    /// stay as they are.
+    pub(super) fn take_back_logon(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        key: &LogonKey,
+    ) -> Result<()> {
+        let key = logon_key(customer, key);
+        let Some(mut row) = Self::get_row::<LogonRow>(txn, &self.logons, &key)? else {
+            return Ok(());
+        };
+        row.success = row.success.saturating_sub(1);
+        if (row.success, row.failure, row.unknown) == (0, 0, 0) {
+            return Self::delete_row(txn, &self.logons, &key);
         }
         Self::put_row(txn, &self.logons, &key, &row)
     }

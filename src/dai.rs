@@ -240,7 +240,9 @@
 //! `dai logon sessions` holds who was logged on to a host, from when to when: one
 //! row per session, keyed by (customer, endpoint, start, hash of the session
 //! number). `dai account sessions`, keyed by (customer, account, start, endpoint,
-//! hash of the session number), finds those of an account.
+//! hash of the session number), finds those of an account. It also has a row for a
+//! session whose second start, but not the session, names the account; the reads
+//! leave that out.
 //! [`Store::dai_device_sessions`] and [`Store::dai_account_sessions`] read them.
 //!
 //! A `Logon` whose phase is `Start` makes a session if it is one of the
@@ -248,7 +250,8 @@
 //! `Network`. It has the account, the system, the way, the *session number* (the
 //! `session` of the observation: a Windows logon ID, or a Linux boot ID with a
 //! process ID), the `linked_session` of the observation, the remote IP and its
-//! subject, and the end with its reason once one is known.
+//! subject, the device it was counted on, and the end with its reason once one is
+//! known.
 //!
 //! - A `start` whose session is stored already changes nothing. One that names no
 //!   account, as when the daily cap refuses it, or that lacks its `session` or its
@@ -281,7 +284,9 @@
 //!
 //! - An `end` *belongs* to the latest session of the endpoint that has its number
 //!   and started before it, at most 30 days earlier. One at the time of the next
-//!   `start` with the number still belongs to the earlier session.
+//!   `start` with the number still belongs to the earlier session. Of two sessions
+//!   whose later starts are at one time, the one whose start with the number is
+//!   later is the latest.
 //! - An os table is usable as for "Which account a logon names". For Linux its
 //!   `last_boot` is never used.
 //! - A reboot that ended a session keeps that effect when the os table later gives
@@ -310,8 +315,19 @@
 //! other.
 //!
 //! - The session applied first stays, with its own start, and gets the number and
-//!   the time of the other as its second. The other makes no session, is not counted
-//!   and records no use of a device. A session takes one second number at most.
+//!   the time of the other as its second, with what else a session of the other
+//!   would hold. The other makes no session, is not counted and records no use of a
+//!   device. A session takes one second number at most.
+//! - If a start could be one logon with several others, as when both numbers are
+//!   used again within minutes, all starts concerned are taken in the order of their
+//!   times, and each joins the latest one before it that it can and that has no
+//!   other. This is decided again when another start arrives, so the sessions do not
+//!   depend on the order of arrival. It can change the second start of a session,
+//!   make a second start a session of its own, or make two sessions one, whose row
+//!   then has the start of either.
+//! - The counts follow: each session is counted once, by the start it has in its
+//!   key. A start that is counted in place of another counts on the same device, and
+//!   the logon of the other is taken back.
 //! - The session then has both numbers in all rules above, and an `end` with either
 //!   closes it. Only what is later than both starts ends it, and the 2 minutes and
 //!   the 30 days count from the later one. An end it had before is decided again.

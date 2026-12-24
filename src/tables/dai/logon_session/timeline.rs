@@ -4,16 +4,22 @@
 //! the parent module) from the sessions, the `end`s that count and the last boot
 //! of the endpoint, whatever order they became known in. What it is not given,
 //! because it was not read, it does not decide anew: a session keeps the end it
-//! has unless an earlier one is found, or a second start moved the time from
-//! which its rules count.
+//! has unless an earlier one is found, or its starts changed.
+//!
+//! [`Timeline::add_start`] decides which two starts are one logon, from all
+//! starts that can be concerned and not from the sessions made of them before. So
+//! a start that arrives late can give a session another second start, or part its
+//! two.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
+use anyhow::Result;
 use review_protocol::types::{DaiHostOsFamily, DaiHostSession};
 use uuid::Uuid;
 
 use super::{
     super::{
+        hash::session_hash,
         host::{ObservationId, ObservationRow},
         observation::IdHash,
     },
@@ -46,8 +52,43 @@ impl Session {
 
     /// Returns each number of the session with the time it started.
     fn numbers(&self) -> impl Iterator<Item = (DaiHostSession, i64)> {
-        let second = self.row.second.map(|second| (second.number, second.start));
+        let second = self.row.second.as_ref();
+        let second = second.map(|second| (second.number, second.start));
         [(self.row.number, self.start)].into_iter().chain(second)
+    }
+
+    /// Returns each start of the session, which is at `position`.
+    fn starts(&self, position: usize) -> impl Iterator<Item = Start> {
+        let row = &self.row;
+        let first = SessionRow {
+            second: None,
+            end: None,
+            ..row.clone()
+        };
+        let second = row.second.clone().map(|second| Start {
+            time: second.start,
+            row: SessionRow {
+                account: second.account,
+                system: row.system,
+                way: second.way,
+                number: second.number,
+                linked: Some(row.number),
+                second: None,
+                remote_ip: second.remote_ip,
+                remote_subject: second.remote_subject,
+                counted_on: None,
+                end: None,
+            },
+            session: Some(position),
+            is_counted: false,
+        });
+        let first = Start {
+            time: self.start,
+            row: first,
+            session: Some(position),
+            is_counted: true,
+        };
+        [first].into_iter().chain(second)
     }
 
     /// Returns whether a reboot or the reuse of a number at `time` can have
@@ -62,6 +103,66 @@ impl Session {
     }
 }
 
+/// A start, as the session it would make alone.
+struct Start {
+    time: i64,
+    row: SessionRow,
+    /// The position of the session it is of, unless it is new.
+    session: Option<usize>,
+    /// Whether its session has its key and was counted for it.
+    is_counted: bool,
+}
+
+impl Start {
+    /// Returns what orders the starts of an endpoint. The numbers of a system
+    /// have an order only for those at the same time.
+    fn order(&self) -> (i64, u128, u64) {
+        let (high, low) = match self.row.number {
+            DaiHostSession::Windows { logon_id } => (0, logon_id),
+            DaiHostSession::Linux { boot_id, pid } => (boot_id.as_u128(), u64::from(pid)),
+        };
+        (self.time, high, low)
+    }
+
+    /// Returns whether the two starts are one logon, if neither is with another.
+    fn is_one_logon_with(&self, other: &Self) -> bool {
+        self.row.linked == Some(other.row.number)
+            && other.row.linked == Some(self.row.number)
+            && self.time.abs_diff(other.time) <= PAIR_GAP
+    }
+}
+
+/// The starts of one session: the earlier, and the later if it has two.
+type Group = (Start, Option<Start>);
+
+/// Returns the sessions that `starts`, which are in order, make: each start
+/// joins the latest one before it that is one logon with it and has no other.
+fn grouped(starts: Vec<Start>) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    for start in starts {
+        let earlier = groups
+            .iter_mut()
+            .rev()
+            .find(|(first, second)| second.is_none() && first.is_one_logon_with(&start));
+        match earlier {
+            Some((_, second)) => *second = Some(start),
+            None => groups.push((start, None)),
+        }
+    }
+    groups
+}
+
+/// The changes a start makes to what is counted: one logon for each session, by
+/// the start in its key. Each is the time of that start with its session, which
+/// has no second one here.
+#[derive(Debug, Default)]
+pub(in super::super) struct Recount {
+    /// Those no longer counted.
+    pub(in super::super) removed: Vec<(i64, SessionRow)>,
+    /// Those to be counted.
+    pub(in super::super) added: Vec<(i64, SessionRow)>,
+}
+
 /// What is known of an `end` before the sessions are settled.
 #[derive(Clone, Debug)]
 pub(super) enum EndState {
@@ -69,8 +170,9 @@ pub(super) enum EndState {
     Unapplied(ObservationRow),
     /// It waits.
     Waiting(ObservationRow),
-    /// It closes the session of this position. Its observation may be deleted.
-    Closing(usize),
+    /// It closes the session of this position, or one whose starts changed since.
+    /// Its observation may be deleted.
+    Closing(Option<usize>),
 }
 
 /// An `end` that counts.
@@ -100,6 +202,9 @@ pub(super) struct Timeline {
     /// The ranges of start times, both ends included, whose sessions were read.
     pub(super) read: Vec<(i64, i64)>,
     pub(super) sessions: Vec<Session>,
+    /// The start, the hash and the stored row of each stored session that is one
+    /// no longer.
+    pub(super) removed: Vec<(i64, IdHash, SessionRow)>,
     pub(super) ends: Vec<End>,
     /// The last boot by the usable os table of a Windows endpoint.
     pub(super) last_boot: Option<i64>,
@@ -130,7 +235,7 @@ impl Timeline {
                 id: closer.observation(customer, endpoint),
                 number: closer.number,
                 time: end.time,
-                state: EndState::Closing(position),
+                state: EndState::Closing(Some(position)),
             }));
         }
         self.sessions.push(Session {
@@ -141,47 +246,199 @@ impl Timeline {
         });
     }
 
-    /// Takes the start of `number` at `time`, whose observation names `linked`,
-    /// if it makes no session of its own: it is stored already, or it is the
-    /// second one of a logon, whose session then gets the number. Returns
-    /// whether it did.
+    /// Returns whether a session has the start of `number` at `time`.
+    pub(super) fn has_start(&self, number: DaiHostSession, time: i64) -> bool {
+        self.sessions
+            .iter()
+            .any(|session| session.numbers().any(|held| held == (number, time)))
+    }
+
+    /// Adds the start at `time` that no session has, given as `row`, the session
+    /// it would make alone, and returns what that changes in the counts.
     ///
-    /// Of several sessions it could join it joins the one that started closest
-    /// to it.
-    pub(super) fn takes_start(
-        &mut self,
-        number: DaiHostSession,
-        linked: Option<DaiHostSession>,
-        time: i64,
-    ) -> bool {
-        let known = |session: &Session| session.numbers().any(|held| held == (number, time));
-        if self.sessions.iter().any(known) {
-            return true;
-        }
-        let first = self
-            .sessions
-            .iter_mut()
-            .filter(|session| {
-                session.row.second.is_none()
-                    && linked == Some(session.row.number)
-                    && session.row.linked == Some(number)
-                    && session.start.abs_diff(time) <= PAIR_GAP
-            })
-            .min_by_key(|session| (session.start.abs_diff(time), session.start, session.hash));
-        let Some(session) = first else {
-            return false;
-        };
-        session.row.second = Some(SecondStart {
-            number,
-            start: time,
+    /// Which starts are one logon is decided anew for all those it can concern, as
+    /// if they had become known in the order of their times ([`grouped`]). So it
+    /// is the same in whatever order they did. A session keeps the start in its
+    /// key if it can. A start that takes the place of another in the counts is
+    /// counted on the device that one was.
+    pub(super) fn add_start(&mut self, time: i64, row: SessionRow) -> Result<Recount> {
+        let device = row.counted_on;
+        let (changed, groups) = self.changed_groups(Start {
+            time,
+            row,
+            session: None,
+            is_counted: false,
         });
-        true
+
+        let mut recount = Recount::default();
+        let mut kept = Vec::with_capacity(groups.len());
+        for (first, second) in groups {
+            let (key, other) = match second {
+                None => (first, None),
+                // The one that is counted, else the one known first.
+                Some(second)
+                    if (second.is_counted, second.session.is_some())
+                        > (first.is_counted, first.session.is_some()) =>
+                {
+                    (second, Some(first))
+                }
+                Some(second) => (first, Some(second)),
+            };
+            if let Some(other) = &other
+                && other.is_counted
+            {
+                recount.removed.push((other.time, other.row.clone()));
+            }
+            kept.push((key, other));
+        }
+        let mut counted_on = recount.removed.iter().map(|(_, row)| row.counted_on);
+
+        let mut made = Vec::with_capacity(kept.len());
+        for (key, other) in kept {
+            let old = key.session.filter(|_| key.is_counted);
+            let old = old.and_then(|position| self.sessions.get(position));
+            let mut session = Session {
+                start: key.time,
+                hash: session_hash(&key.row.number)?,
+                stored: old.and_then(|old| old.stored.clone()),
+                row: key.row,
+            };
+            if !key.is_counted {
+                session.row.counted_on = counted_on.next().unwrap_or(device);
+                recount.added.push((session.start, session.row.clone()));
+            }
+            session.row.second = other.map(|other| SecondStart {
+                number: other.row.number,
+                start: other.time,
+                account: other.row.account,
+                way: other.row.way,
+                remote_ip: other.row.remote_ip,
+                remote_subject: other.row.remote_subject,
+            });
+            session.row.end = self.inherited_end(&session, &changed);
+            made.push(session);
+        }
+        self.replace(&changed, made);
+        Ok(recount)
+    }
+
+    /// Returns the positions of the sessions whose starts change by `new`, and
+    /// the starts of each session that takes their place.
+    fn changed_groups(&self, new: Start) -> (BTreeSet<usize>, Vec<Group>) {
+        let Some(linked) = new.row.linked else {
+            return (BTreeSet::new(), vec![(new, None)]);
+        };
+        let numbers = (new.row.number, linked);
+        let order = new.order();
+        let mut starts: Vec<Start> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| {
+                let number = session.row.number;
+                let is_between = |other| (number, other) == numbers || (other, number) == numbers;
+                session.row.linked.is_some_and(is_between)
+            })
+            .flat_map(|(position, session)| session.starts(position))
+            .chain([new])
+            .collect();
+        starts.sort_unstable_by_key(Start::order);
+        // A start changes nothing beyond a gap in which none can be one logon.
+        let mut near: Vec<Start> = Vec::new();
+        for start in starts {
+            if near
+                .last()
+                .is_some_and(|last| last.time.abs_diff(start.time) > PAIR_GAP)
+            {
+                if near.last().is_some_and(|last| last.order() >= order) {
+                    break;
+                }
+                near.clear();
+            }
+            near.push(start);
+        }
+
+        let mut groups = grouped(near);
+        groups.retain(|(first, second)| {
+            let Some(session) = first.session.and_then(|at| self.sessions.get(at)) else {
+                return true;
+            };
+            match second {
+                Some(second) => second.session != first.session,
+                None => session.row.second.is_some(),
+            }
+        });
+        let changed = groups
+            .iter()
+            .flat_map(|(first, second)| [Some(first), second.as_ref()])
+            .flatten()
+            .filter_map(|start| start.session)
+            .collect();
+        (changed, groups)
+    }
+
+    /// Returns the end that is known for `session` by what those at the positions
+    /// `changed`, whose starts it takes, ended by.
+    ///
+    /// A reboot ended all sessions before it. The reuse of a number may have been
+    /// that of the number of a start it has not.
+    fn inherited_end(&self, session: &Session, changed: &BTreeSet<usize>) -> Option<EndRow> {
+        changed
+            .iter()
+            .filter_map(|&position| self.sessions.get(position))
+            .filter_map(|old| {
+                let end = old.row.end.as_ref()?;
+                let is_known = match end.reason {
+                    DaiLogonEndReason::Reboot => true,
+                    DaiLogonEndReason::Reused => old
+                        .numbers()
+                        .all(|start| session.numbers().any(|held| held == start)),
+                    DaiLogonEndReason::Logoff | DaiLogonEndReason::Expired => false,
+                };
+                (is_known && session.can_end_by(end.reason, end.time))
+                    .then_some((end.time, end.reason))
+            })
+            .min()
+            .map(|(time, reason)| EndRow::new(time, reason, Vec::new()))
+    }
+
+    /// Puts `made` in the place of the sessions at the positions `changed`.
+    fn replace(&mut self, changed: &BTreeSet<usize>, made: Vec<Session>) {
+        if !changed.is_empty() {
+            let mut positions = Vec::with_capacity(self.sessions.len());
+            let mut left = Vec::with_capacity(self.sessions.len());
+            for (position, session) in std::mem::take(&mut self.sessions).into_iter().enumerate() {
+                if !changed.contains(&position) {
+                    positions.push(Some(left.len()));
+                    left.push(session);
+                    continue;
+                }
+                positions.push(None);
+                let is_kept = made
+                    .iter()
+                    .any(|new| (new.start, new.hash) == (session.start, session.hash));
+                if let Some(stored) = session.stored
+                    && !is_kept
+                {
+                    self.removed.push((session.start, session.hash, stored));
+                }
+            }
+            self.sessions = left;
+            for end in &mut self.ends {
+                if let EndState::Closing(session) = &mut end.state {
+                    *session = session.and_then(|at| positions.get(at).copied().flatten());
+                }
+            }
+        }
+        self.sessions.extend(made);
     }
 
     /// Gives every session its end and returns, for each of `ends`, whether it
     /// closes one.
     pub(super) fn settle(&mut self) -> Vec<bool> {
         let mut decisions = vec![Decision::default(); self.sessions.len()];
+        // Of two sessions with one later start, the one whose own start with the
+        // number is later is the latest.
         let later_starts = Starts::of(&self.sessions, |session, _| session.later_start());
         let owners: Vec<Option<usize>> = self
             .ends
@@ -241,7 +498,7 @@ impl Timeline {
         });
         match end.state {
             _ if is_read => Some(owner),
-            EndState::Closing(session) => Some(session),
+            EndState::Closing(session) => session.or(Some(owner)),
             EndState::Unapplied(_) | EndState::Waiting(_) => None,
         }
     }
@@ -279,8 +536,8 @@ impl Timeline {
 }
 
 /// The start times of the sessions with each number, in time order, each with
-/// the position of its session.
-struct Starts(HashMap<DaiHostSession, Vec<(i64, usize)>>);
+/// the start of the number itself and the position of its session.
+struct Starts(HashMap<DaiHostSession, Vec<(i64, i64, usize)>>);
 
 impl Starts {
     /// Returns those that `time` gives of a session and of the start of one of
@@ -290,7 +547,7 @@ impl Starts {
         for (position, session) in sessions.iter().enumerate() {
             for (number, start) in session.numbers() {
                 let of_number = starts.entry(number).or_default();
-                of_number.push((time(session, start), position));
+                of_number.push((time(session, start), start, position));
             }
         }
         for of_number in starts.values_mut() {
@@ -301,14 +558,15 @@ impl Starts {
 
     fn last_before(&self, number: DaiHostSession, time: i64) -> Option<(i64, usize)> {
         let starts = self.0.get(&number)?;
-        let before = starts.partition_point(|(start, _)| *start < time);
-        starts.get(before.checked_sub(1)?).copied()
+        let before = starts.partition_point(|(start, ..)| *start < time);
+        let (start, _, position) = starts.get(before.checked_sub(1)?)?;
+        Some((*start, *position))
     }
 
     fn first_after(&self, number: DaiHostSession, time: i64) -> Option<i64> {
         let starts = self.0.get(&number)?;
-        let after = starts.partition_point(|(start, _)| *start <= time);
-        starts.get(after).map(|(start, _)| *start)
+        let after = starts.partition_point(|(start, ..)| *start <= time);
+        starts.get(after).map(|(start, ..)| *start)
     }
 }
 
@@ -376,20 +634,18 @@ impl BootRecords {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use review_protocol::types::{
         DaiHostLogonPhase, DaiHostLogonWay, DaiHostObservationBody, HostAccountName,
     };
 
-    use super::{
-        super::{READ_AGE, session_hash},
-        *,
-    };
+    use super::{super::READ_AGE, *};
 
     const DAY: i64 = 24 * 60 * MINUTE;
-    /// What a session of the record at the given time is expected to end by.
-    type Ends = BTreeMap<(i64, u64), Option<(i64, DaiLogonEndReason)>>;
+    /// Each session, given by the time and number of its starts, with what it is
+    /// expected to end by.
+    type Ends = BTreeMap<BTreeSet<(i64, u64)>, Option<(i64, DaiLogonEndReason)>>;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Record {
@@ -434,6 +690,8 @@ mod tests {
         waiting: Vec<End>,
         last_boot: Option<i64>,
         applied: u64,
+        /// The start, the number and the account of each logon counted.
+        counted: Vec<(i64, DaiHostSession, Uuid)>,
     }
 
     impl Endpoint {
@@ -444,19 +702,23 @@ mod tests {
                 waiting: Vec::new(),
                 last_boot: None,
                 applied: 0,
+                counted: Vec::new(),
             }
         }
 
-        fn row(&self, number: DaiHostSession, linked: Option<DaiHostSession>) -> SessionRow {
+        /// Returns the session of a start, with an account of its own.
+        fn row(&self, number: u64, linked: Option<u64>, time: i64) -> SessionRow {
+            let linked = linked.map(|linked| number_of(self.system, linked));
             SessionRow {
-                account: Uuid::nil(),
+                account: Uuid::from_u64_pair(number, time.cast_unsigned()),
                 system: self.system,
                 way: DaiHostLogonWay::Console,
-                number,
+                number: number_of(self.system, number),
                 linked,
                 second: None,
                 remote_ip: None,
                 remote_subject: None,
+                counted_on: None,
                 end: None,
             }
         }
@@ -541,16 +803,24 @@ mod tests {
                         linked,
                         time,
                     } => {
-                        let number = number_of(self.system, number);
-                        let linked = linked.map(|linked| number_of(self.system, linked));
-                        if !timeline.takes_start(number, linked, time) {
-                            timeline.sessions.push(Session {
-                                start: time,
-                                hash: session_hash(&number).unwrap(),
-                                row: self.row(number, linked),
-                                stored: None,
-                            });
+                        let row = self.row(number, linked, time);
+                        if timeline.has_start(row.number, time) {
+                            continue;
                         }
+                        let recount = timeline.add_start(time, row).unwrap();
+                        // No fewer are counted after it.
+                        assert!((0..=1).contains(
+                            &(recount.added.len().cast_signed()
+                                - recount.removed.len().cast_signed())
+                        ));
+                        for (time, row) in recount.removed {
+                            let removed = (time, row.number, row.account);
+                            let at = self.counted.iter().position(|held| *held == removed);
+                            self.counted.remove(at.expect("a counted logon"));
+                        }
+                        let added = recount.added.into_iter();
+                        self.counted
+                            .extend(added.map(|(time, row)| (time, row.number, row.account)));
                     }
                     Record::End { number, time } => {
                         let end = self.end(number_of(self.system, number), time);
@@ -574,21 +844,49 @@ mod tests {
                 }
                 self.waiting.push(end);
             }
+            for (start, hash, row) in timeline.removed {
+                assert_eq!(self.sessions.remove(&(start, hash)), Some(row));
+            }
             for session in timeline.sessions {
                 self.sessions
                     .insert((session.start, session.hash), session.row);
             }
+            self.assert_counted();
         }
 
-        /// Returns the end of the session of each start.
+        /// Asserts that each session is counted once, by the start in its key, and
+        /// that every start has kept what its observation told.
+        fn assert_counted(&self) {
+            let mut counted = self.counted.clone();
+            counted.sort_unstable_by_key(|(start, _, account)| (*start, *account));
+            let mut sessions: Vec<_> = self
+                .sessions
+                .iter()
+                .map(|((start, _), row)| (*start, row.number, row.account))
+                .collect();
+            sessions.sort_unstable_by_key(|(start, _, account)| (*start, *account));
+            assert_eq!(counted, sessions);
+            for ((start, _), row) in &self.sessions {
+                let second = row.second.as_ref();
+                let second = second.map(|second| (second.start, second.number, second.account));
+                for (start, number, account) in [(*start, row.number, row.account)]
+                    .into_iter()
+                    .chain(second)
+                {
+                    let own = Uuid::from_u64_pair(plain(number), start.cast_unsigned());
+                    assert_eq!(account, own);
+                }
+            }
+        }
+
+        /// Returns the sessions with their ends.
         fn ends(&self, now: i64) -> Ends {
             let mut ends = Ends::new();
             for (&(start, _), row) in &self.sessions {
-                let end = row.end_at(start, now);
-                ends.insert((start, plain(row.number)), end);
-                if let Some(second) = row.second {
-                    ends.insert((second.start, plain(second.number)), end);
-                }
+                let second = row.second.as_ref();
+                let second = second.map(|second| (second.start, plain(second.number)));
+                let starts = [(start, plain(row.number))].into_iter().chain(second);
+                ends.insert(starts.collect(), row.end_at(start, now));
             }
             ends
         }
@@ -596,8 +894,7 @@ mod tests {
 
     /// Returns what the rules say of `records`, each taken literally, as of `now`.
     fn by_the_rules(system: DaiHostOsFamily, records: &[Record], now: i64) -> Ends {
-        let mut sessions: Vec<Vec<(u64, i64)>> = Vec::new();
-        let mut open: Vec<(u64, u64, i64, usize)> = Vec::new();
+        let mut starts = Vec::new();
         let mut ends = Vec::new();
         let mut last_boot = None;
         for record in records {
@@ -606,23 +903,28 @@ mod tests {
                     number,
                     linked,
                     time,
-                } => {
-                    let other = open.iter().position(|&(first, names, start, _)| {
-                        linked == Some(first) && names == number && (time - start).abs() <= MINUTE
-                    });
-                    if let Some(other) = other {
-                        let (_, _, _, session) = open.remove(other);
-                        sessions[session].push((number, time));
-                    } else {
-                        if let Some(linked) = linked {
-                            open.push((number, linked, time, sessions.len()));
-                        }
-                        sessions.push(vec![(number, time)]);
-                    }
-                }
+                } => starts.push((time, number, linked)),
                 Record::End { number, time } => ends.push((number, time)),
                 Record::LastBoot(time) => last_boot = Some(time),
             }
+        }
+        // As if they had arrived in the order of their times.
+        starts.sort_unstable();
+        let mut sessions: Vec<Vec<(u64, i64)>> = Vec::new();
+        let mut open: Vec<(u64, u64, i64, usize)> = Vec::new();
+        for (time, number, linked) in starts {
+            let other = open.iter().rposition(|&(first, names, start, _)| {
+                linked == Some(first) && names == number && time - start <= MINUTE
+            });
+            if let Some(other) = other {
+                let (_, _, _, session) = open.remove(other);
+                sessions[session].push((number, time));
+                continue;
+            }
+            if let Some(linked) = linked {
+                open.push((number, linked, time, sessions.len()));
+            }
+            sessions.push(vec![(number, time)]);
         }
         let later = |session: &Vec<(u64, i64)>| session.iter().map(|(_, at)| *at).max().unwrap();
         let has = |session: &Vec<(u64, i64)>, number| session.iter().any(|(n, _)| *n == number);
@@ -638,7 +940,10 @@ mod tests {
                             && later(other) < time
                             && time - later(other) <= SESSION_AGE
                     })
-                    .max_by_key(|other| later(other));
+                    .max_by_key(|other| {
+                        let own = other.iter().filter(|(n, _)| *n == number);
+                        (later(other), own.map(|(_, at)| *at).max())
+                    });
                 if owner == Some(session) {
                     candidates.push((time, DaiLogonEndReason::Logoff));
                 }
@@ -666,9 +971,8 @@ mod tests {
             let end = candidates.into_iter().min();
             let end =
                 end.filter(|(time, reason)| *reason != DaiLogonEndReason::Expired || *time <= now);
-            for &(number, time) in session {
-                found.insert((time, number), end);
-            }
+            let starts = session.iter().map(|&(number, time)| (time, number));
+            found.insert(starts.collect(), end);
         }
         found
     }
@@ -699,41 +1003,42 @@ mod tests {
             }
         }
 
-        /// Returns some records of an endpoint of `system`. Only two starts of one
-        /// logon can be taken for that, whatever the order.
+        /// Returns some records of an endpoint of `system`, of which several starts
+        /// can be one logon with the same one.
         fn records(&mut self, system: DaiHostOsFamily) -> Vec<Record> {
             let mut records = Vec::new();
             let mut starts: Vec<(u64, i64)> = Vec::new();
+            let mut add = |number, linked, time| {
+                if !starts.contains(&(number, time)) {
+                    starts.push((number, time));
+                    records.push(Record::Start {
+                        number,
+                        linked,
+                        time,
+                    });
+                }
+            };
             for _ in 0..=self.below(4) {
-                let time = self.time();
-                let near = |(_, start): &(u64, i64)| (start - time).abs() <= 3 * MINUTE;
+                let mut time = self.time();
                 let (number, second) = match system {
                     DaiHostOsFamily::Windows => (self.below(3), self.below(3)),
                     DaiHostOsFamily::Linux => (100 * self.below(3) + self.below(2), 0),
                 };
-                let pair = system == DaiHostOsFamily::Windows && number != second;
-                let same = |start: &(u64, i64)| {
-                    near(start) && (start.0 == number || (pair && start.0 == second))
-                };
-                if starts.iter().any(same) {
+                if system == DaiHostOsFamily::Linux || number == second {
+                    add(number, None, time);
                     continue;
                 }
-                starts.push((number, time));
-                let linked = pair.then_some(second);
-                records.push(Record::Start {
-                    number,
-                    linked,
-                    time,
-                });
-                if pair && self.below(3) > 0 {
-                    let gap = [0, 1, MINUTE / 2, MINUTE, MINUTE + 1];
-                    let time = time + gap[usize::try_from(self.below(5)).unwrap()];
-                    starts.push((second, time));
-                    records.push(Record::Start {
-                        number: second,
-                        linked: Some(number),
-                        time,
-                    });
+                add(number, Some(second), time);
+                // Often the second start, and at times a chain of them.
+                let more = [0, 1, 1, 1, 3, 5][usize::try_from(self.below(6)).unwrap()];
+                for at in 0..more {
+                    let gap = [0, 1, MINUTE / 3, MINUTE / 2, MINUTE, MINUTE + 1];
+                    time += gap[usize::try_from(self.below(6)).unwrap()];
+                    if (at % 2 == 0) == (self.below(8) > 0) {
+                        add(second, Some(number), time);
+                    } else {
+                        add(number, Some(second), time);
+                    }
                 }
             }
             for _ in 0..self.below(5) {
@@ -812,10 +1117,107 @@ mod tests {
         assert_eq!(
             endpoint.ends(50 * DAY),
             Ends::from([
-                ((-5 * DAY, 1), reused(0)),
-                ((0, 1), reused(20 * DAY)),
-                ((20 * DAY, 1), reused(45 * DAY)),
-                ((45 * DAY, 1), None),
+                ([(-5 * DAY, 1)].into(), reused(0)),
+                ([(0, 1)].into(), reused(20 * DAY)),
+                ([(20 * DAY, 1)].into(), reused(45 * DAY)),
+                ([(45 * DAY, 1)].into(), None),
+            ])
+        );
+    }
+
+    /// Returns every order of `records`.
+    fn orders(records: &[Record]) -> Vec<Vec<Record>> {
+        let Some((first, rest)) = records.split_first() else {
+            return vec![Vec::new()];
+        };
+        orders(rest)
+            .into_iter()
+            .flat_map(|order| {
+                (0..=order.len()).map(move |at| {
+                    let mut order = order.clone();
+                    order.insert(at, *first);
+                    order
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_chain_of_linked_starts_is_the_same_sessions_in_every_order() {
+        const S: i64 = MINUTE / 60;
+        let (x, y) = (1, 2);
+        let start = |number, time| Record::Start {
+            number,
+            linked: Some(x + y - number),
+            time,
+        };
+        let end = |number, time| Record::End { number, time };
+        let chain = [
+            start(x, 0),
+            start(y, 50 * S),
+            start(x, 100 * S),
+            start(y, 150 * S),
+        ];
+        let logoff = |time| Some((time, DaiLogonEndReason::Logoff));
+        let reused = |time| Some((time, DaiLogonEndReason::Reused));
+        for (more, expected) in [
+            (vec![], [reused(100 * S), None]),
+            (vec![end(x, 200 * S)], [reused(100 * S), logoff(200 * S)]),
+            (
+                vec![end(y, 60 * S), end(y, 200 * S)],
+                [logoff(60 * S), logoff(200 * S)],
+            ),
+        ] {
+            let expected = Ends::from([
+                ([(0, x), (50 * S, y)].into(), expected[0]),
+                ([(100 * S, x), (150 * S, y)].into(), expected[1]),
+            ]);
+            let records = [&chain[..], &more].concat();
+            for order in orders(&records) {
+                for size in [1, 2, records.len()] {
+                    let mut endpoint = Endpoint::new(DaiHostOsFamily::Windows);
+                    for records in order.chunks(size) {
+                        endpoint.apply(records);
+                    }
+                    assert_eq!(endpoint.ends(DAY), expected, "{size} {order:#?}");
+                }
+            }
+        }
+        // Five starts are two sessions and a third one.
+        let records = [&chain[..], &[start(x, 200 * S)]].concat();
+        for order in orders(&records) {
+            let mut endpoint = Endpoint::new(DaiHostOsFamily::Windows);
+            for record in order {
+                endpoint.apply(&[record]);
+            }
+            let lengths: Vec<_> = endpoint.ends(DAY).into_keys().map(|s| s.len()).collect();
+            assert_eq!(lengths, [2, 2, 1]);
+        }
+    }
+
+    #[test]
+    fn a_reboot_known_of_two_starts_is_known_of_each_when_they_part() {
+        let start = |number, linked, time| Record::Start {
+            number,
+            linked: Some(linked),
+            time,
+        };
+        let boot = 10 * MINUTE;
+        let mut endpoint = Endpoint::new(DaiHostOsFamily::Windows);
+        endpoint.apply(&[start(2, 1, MINUTE / 2), start(1, 2, MINUTE)]);
+        endpoint.apply(&[Record::LastBoot(boot)]);
+        // The table is usable no longer when the start that parts them arrives.
+        endpoint.last_boot = None;
+        endpoint.apply(&[start(1, 2, 0)]);
+        let reboot = Some((boot, DaiLogonEndReason::Reboot));
+        assert_eq!(
+            endpoint.ends(DAY),
+            Ends::from([
+                (
+                    [(0, 1), (MINUTE / 2, 2)].into(),
+                    Some((MINUTE, DaiLogonEndReason::Reused))
+                ),
+                ([(MINUTE, 1)].into(), reboot),
             ])
         );
     }

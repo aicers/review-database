@@ -213,6 +213,128 @@ fn a_session_counts_once_on_the_date_of_its_start() {
     assert!(rows.iter().all(|(_, row)| row.first_seen == row.last_seen));
 }
 
+/// Returns four starts, 50 seconds apart, of which each is near enough to the
+/// next to be one logon with it, the first two by `alice` and the others by
+/// `bob`. The first is at `first`.
+fn chain(first: i64) -> [Rec; 4] {
+    let at = |n: i64| first + n * 50 * NS;
+    [
+        start(X, at(0)).linked(Y),
+        start(Y, at(1)).linked(X),
+        start(X, at(2)).linked(Y).by("bob").from(OUTSIDE),
+        start(Y, at(3)).linked(X).by("bob").from(OUTSIDE),
+    ]
+}
+
+#[test]
+fn a_chain_of_linked_starts_counts_two_logons_in_every_order() {
+    let midnight = (NOON / DAY + 1) * DAY;
+    let now = midnight + HOUR;
+    let date = date_of(NOON).unwrap();
+    // The date of each logon: the second starts before midnight, or after it.
+    for (first, dates) in [
+        (midnight - 100 * NS, [date, date + 1]),
+        (midnight - HOUR, [date, date]),
+    ] {
+        let recs = chain(first);
+        let f = hosts();
+        let cases = orders(4)
+            .into_iter()
+            .flat_map(|order| [(order.clone(), false), (order, true)]);
+        for (n, (order, at_once)) in (100..).zip(cases) {
+            put_endpoint(&f, n, CUSTOMER);
+            let device = f.on_device(n, NOON);
+            for send in 1..=2 {
+                for &at in &order {
+                    f.send_record(&recs[at].on(n), send, now);
+                    if !at_once {
+                        f.apply_records(now);
+                    }
+                }
+                f.apply_records(now);
+            }
+
+            let (alice, bob) = (f.id_of_account(ALICE), f.id_of_account("CORP\\BOB"));
+            let mut sessions: Vec<_> = f
+                .session_rows()
+                .into_iter()
+                .filter(|((endpoint, ..), _)| *endpoint == id(n))
+                .map(|((_, start, _), row)| {
+                    let second = row.second.expect("a second start");
+                    let starts = (start.min(second.start), start.max(second.start));
+                    assert_eq!(second.account, row.account);
+                    assert_eq!(second.remote_subject, row.remote_subject);
+                    let end = row.end.map(|end| (end.time, end.reason));
+                    (starts, row.account, end)
+                })
+                .collect();
+            sessions.sort_unstable_by_key(|(starts, ..)| *starts);
+            let time = |at: usize| recs[at].first;
+            let expected = [
+                ((time(0), time(1)), alice, Some((time(2), Reused))),
+                ((time(2), time(3)), bob, None),
+            ];
+            assert_eq!(sessions, expected, "{order:?} {at_once}");
+
+            let mut counted: Vec<_> = f
+                .logon_rows()
+                .into_iter()
+                .filter(|(key, _)| key.target == dev(device))
+                .map(|(key, row)| (key.account, key.date, key.source, row.success))
+                .collect();
+            counted.sort_unstable_by_key(|(account, ..)| *account != alice);
+            let expected = [
+                (alice, dates[0], String::new(), 1),
+                (bob, dates[1], format!("ip:{OUTSIDE}"), 1),
+            ];
+            assert_eq!(counted, expected, "{order:?} {at_once}");
+        }
+        f.assert_consistent();
+        // Two for each endpoint.
+        assert_eq!(f.use_count(), 96);
+    }
+}
+
+#[test]
+fn a_chain_of_linked_starts_without_a_device_leaves_two_logons_out() {
+    let recs = chain(NOON);
+    let f = hosts();
+    let mut expected = 0;
+    for (n, order) in (100..).zip(orders(4)) {
+        put_endpoint(&f, n, CUSTOMER);
+        for &at in &order {
+            f.at_now(NOON, &recs[at].on(n));
+        }
+        expected += 2;
+        let left_out: Vec<_> = f.left_out().iter().map(|day| day.count).collect();
+        assert_eq!(left_out, [expected], "{order:?}");
+    }
+    assert_eq!(f.session_rows().len(), 48);
+    assert_eq!(f.counted(), []);
+}
+
+#[test]
+fn a_logon_counted_for_another_start_stays_on_its_device() {
+    let recs = chain(NOON);
+    let f = hosts();
+    let old = f.on_device(1, NOON);
+    // Those of `bob` are counted, and one of them for `alice` in the end.
+    for at in [2, 1, 3] {
+        f.at_now(NOON, &recs[at]);
+    }
+    let survivor = f.on_device(2, NOON);
+    f.merge_two(survivor, old);
+    f.at_now(NOON, &recs[0]);
+    let (alice, bob) = (f.id_of_account(ALICE), f.id_of_account("CORP\\BOB"));
+    let mut counted: Vec<_> = f
+        .logon_rows()
+        .into_iter()
+        .map(|(key, row)| (key.account, key.target, row.success))
+        .collect();
+    counted.sort_unstable_by_key(|(account, ..)| *account != alice);
+    assert_eq!(counted, [(alice, dev(old), 1), (bob, dev(old), 1)]);
+}
+
 #[test]
 fn network_logons_and_sudo_count_what_their_observations_do() {
     let f = hosts();

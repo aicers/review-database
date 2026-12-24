@@ -41,13 +41,29 @@ use super::{
     cursor::date_of,
     device::{Identifier, device_key},
     host::{ObservationId, ObservationRow},
-    host_account::{HostAccount, HostAccounts},
-    logon_session::{EndpointSessions, SessionRow, session_record},
+    host_account::HostAccounts,
+    logon_session::{EndpointSessions, Recount, SessionRow, session_record},
     observation::DaiCounterKind,
     resolve::site_ip_subject,
 };
 
-/// Logons to be counted.
+/// Returns the key of the logon row that counts the session `row`, by the start in
+/// its key, `start`, or `None` if it was left out for want of a device.
+fn session_logon_key(row: &SessionRow, start: i64) -> Result<Option<LogonKey>> {
+    let protocol = LogonProtocol::of_host(row.system, row.way);
+    let (Some(device), Some(protocol)) = (row.counted_on, protocol) else {
+        return Ok(None);
+    };
+    Ok(Some(LogonKey {
+        account: row.account,
+        date: date_of(start)?,
+        source: row.remote_subject.clone().unwrap_or_default(),
+        target: format!("dev:{device}"),
+        protocol: protocol.number(),
+    }))
+}
+
+/// Logons over the network or uses of `sudo` to be counted.
 struct Counted {
     protocol: LogonProtocol,
     /// The remote subject; empty without a remote IP.
@@ -166,7 +182,7 @@ impl<'a> HostLogons<'a> {
                         first,
                         last,
                     };
-                    self.count(endpoint, account.id, counted)?;
+                    self.count(endpoint, account, counted)?;
                 }
             }
             DaiHostObservationBody::Logon { .. } => {
@@ -181,7 +197,7 @@ impl<'a> HostLogons<'a> {
                 if let Some(account) = account
                     && self
                         .dai
-                        .touch_existing_account(self.txn, self.customer, account.id)?
+                        .touch_existing_account(self.txn, self.customer, account)?
                 {
                     let counted = Counted {
                         protocol: LogonProtocol::Sudo,
@@ -190,7 +206,7 @@ impl<'a> HostLogons<'a> {
                         first: row.first_seen,
                         last: row.last_seen,
                     };
-                    self.count(endpoint, account.id, counted)?;
+                    self.count(endpoint, account, counted)?;
                 }
             }
             DaiHostObservationBody::DcKerberos { .. }
@@ -227,14 +243,14 @@ impl<'a> HostLogons<'a> {
             .context("the sessions of an endpoint were not read")
     }
 
-    /// Makes the session whose start `body` tells, of `account` on `endpoint`,
-    /// and counts it, unless it is no start of a session, the session is stored
-    /// already, or the start is the second one of a logon.
+    /// Takes the start of a session that `body` tells, of `account` on `endpoint`,
+    /// unless it is none or is stored already: makes the session and counts it, or
+    /// has the start join the session of the same logon.
     fn start_session(
         &mut self,
         endpoint: Uuid,
         body: &DaiHostObservationBody,
-        account: HostAccount,
+        account: Uuid,
     ) -> Result<()> {
         let DaiHostObservationBody::Logon {
             os,
@@ -249,42 +265,69 @@ impl<'a> HostLogons<'a> {
         let Some((number, start)) = session_record(body, DaiHostLogonPhase::Start) else {
             return Ok(());
         };
-        let Some(protocol) = LogonProtocol::of_host(*os, *way) else {
-            return Ok(());
-        };
-        if self
-            .sessions(endpoint)?
-            .takes_start(number, *linked_session, start)
+        if LogonProtocol::of_host(*os, *way).is_none()
+            || self.sessions(endpoint)?.has_start(number, start)
         {
             return Ok(());
         }
-        let remote_subject = self.remote_subject(endpoint, *remote_ip, start, start)?;
         let row = SessionRow {
-            account: account.id,
+            account,
             system: *os,
             way: *way,
             number,
             linked: *linked_session,
             second: None,
             remote_ip: *remote_ip,
-            remote_subject: remote_subject.clone(),
+            remote_subject: self.remote_subject(endpoint, *remote_ip, start, start)?,
+            counted_on: self.device(endpoint),
             end: None,
         };
-        self.sessions(endpoint)?.add_session(start, row)?;
-        let counted = Counted {
-            protocol,
-            source: remote_subject.unwrap_or_default(),
-            logons: 1,
-            first: start,
-            last: start,
-        };
-        self.count(endpoint, account.id, counted)?;
-        if !account.is_local
-            && let Some(device) = self.device(endpoint)
-        {
-            self.use_device(account.id, device, start)?;
+        let recount = self.sessions(endpoint)?.add_start(start, row)?;
+        self.recount(endpoint, &recount)
+    }
+
+    /// Counts the sessions of `endpoint` that `recount` adds and records the use of
+    /// its device by them, and takes back those it removes.
+    ///
+    /// A start that arrives late can change which starts are one logon, and so
+    /// which are counted. There are never fewer sessions after it. Those left out
+    /// for want of a device are counted per date of application and not by start, so
+    /// only as many are added there as there are more.
+    fn recount(&self, endpoint: Uuid, recount: &Recount) -> Result<()> {
+        let (dai, txn, customer) = (self.dai, self.txn, self.customer);
+        for (start, row) in &recount.removed {
+            if let Some(key) = session_logon_key(row, *start)? {
+                dai.touch_existing_account(txn, customer, row.account)?;
+                dai.take_back_logon(txn, customer, &key)?;
+            }
         }
-        Ok(())
+        let mut left_out: u64 = 0;
+        for (start, row) in &recount.added {
+            // Written by now, as for any count.
+            dai.touch_existing_account(txn, customer, row.account)?;
+            match session_logon_key(row, *start)? {
+                Some(key) => {
+                    let one = Some((LogonOutcome::Success, 1));
+                    dai.put_logon(txn, customer, &key, one, *start, *start)?;
+                }
+                None => left_out += 1,
+            }
+            if let Some(device) = self.device(endpoint)
+                && !dai.is_local_account(txn, customer, row.account)?
+            {
+                self.use_device(row.account, device, *start)?;
+            }
+        }
+        for (_, row) in &recount.removed {
+            if row.counted_on.is_none() {
+                left_out = left_out.saturating_sub(1);
+            }
+        }
+        if left_out == 0 {
+            return Ok(());
+        }
+        let kind = DaiCounterKind::LogonsWithoutDevice;
+        dai.add_counter(txn, customer, kind, self.now, left_out)
     }
 
     fn device(&self, endpoint: Uuid) -> Option<Uuid> {

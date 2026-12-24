@@ -187,6 +187,10 @@ impl Dai<'_> {
             let key = session_key(customer, endpoint, start, &session);
             let row: SessionRow = Self::value_in(&snapshot, &self.logon_sessions, &key)?
                 .context("a DAI account session has no session")?;
+            if row.account != current {
+                // Only its second start names the account.
+                continue;
+            }
             push_overlapping(&mut sessions, (start, endpoint, session), row, range, now);
         }
         self.session_page(&snapshot, customer, sessions, request, now)
