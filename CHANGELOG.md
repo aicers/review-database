@@ -5,6 +5,24 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.102.0](https://github.com/aicers/review-database/compare/0.101.0...0.102.0) - 2026-12-24
+
+### Added
+
+- [**breaking**] bind DHCPv6 leases in DAI to the PC that reported an address of the same client, where its client id holds no known MAC ([#1419](https://github.com/aicers/review-database/pull/1419))
+- [**breaking**] mark DAI accounts in privileged domain groups as privileged, let operators overrule it, and keep a change history of each account ([#1415](https://github.com/aicers/review-database/pull/1415))
+- [**breaking**] suggest unregistered ranges in DAI from domain controller, logon and server address evidence ([#1416](https://github.com/aicers/review-database/pull/1416))
+- [**breaking**] bind the address of a docking station or network adapter shared by several PCs to the PC using it in DAI, with low certainty when that cannot be decided ([#1410](https://github.com/aicers/review-database/pull/1410))
+
+### Fixed
+
+- return the SID of DAI host administrators who are administrators through a domain group ([#1427](https://github.com/aicers/review-database/pull/1427))
+
+### Other
+
+- cover bound and unbound sensor evidence of another device in DAI certainty ([#1418](https://github.com/aicers/review-database/pull/1418))
+- update shared instruction blocks to 0.7.4 ([#1414](https://github.com/aicers/review-database/pull/1414))
+
 ## [0.101.0](https://github.com/aicers/review-database/compare/0.100.0...0.101.0) - 2026-12-24
 
 ### Added
