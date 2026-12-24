@@ -5,6 +5,24 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.100.0](https://github.com/aicers/review-database/compare/0.99.1...0.100.0) - 2026-12-24
+
+### Added
+
+- [**breaking**] bind IP addresses to DAI devices from the addresses endpoints report, and give static addresses high certainty when confirmed reports support it ([#1402](https://github.com/aicers/review-database/pull/1402))
+- [**breaking**] record who was logged on to Windows and Linux hosts and count their logons and sudo use in DAI ([#1398](https://github.com/aicers/review-database/pull/1398))
+- [**breaking**] classify devices from what their hosts report, read classification pack format 3, and add reads of host details, installed software and open ports ([#1401](https://github.com/aicers/review-database/pull/1401))
+- [**breaking**] give each endpoint that reports its interfaces a DAI device, and merge devices of one machine automatically when it is safe ([#1394](https://github.com/aicers/review-database/pull/1394))
+- [**breaking**] create DAI accounts from endpoint logons and keep local accounts separate for each endpoint ([#1393](https://github.com/aicers/review-database/pull/1393))
+
+### Fixed
+
+- leave no DAI rows behind when an operator splits or merges devices during a customer's deletion ([#1399](https://github.com/aicers/review-database/pull/1399))
+
+### Other
+
+- cover DAI endpoint linking and the safety checks of automatic device merges ([#1400](https://github.com/aicers/review-database/pull/1400))
+
 ## [0.99.1](https://github.com/aicers/review-database/compare/0.99.0...0.99.1) - 2026-12-23
 
 ### Upgrading
