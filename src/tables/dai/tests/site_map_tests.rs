@@ -342,6 +342,10 @@ fn a_row_can_name_a_removed_site() {
 fn a_sensor_is_listed_once_whatever_names_it() {
     let f = setup();
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+    // A is known only from its node, as one stored before names had entries.
+    let entries = Map::open(f.db(), super::super::super::SENSOR_CUSTOMERS).unwrap();
+    assert!(entries.get(A.as_bytes()).unwrap().is_some());
+    entries.delete(A.as_bytes()).unwrap();
     // B is known only from the latest entry of its name: it was never assigned,
     // and its node is gone.
     remove_node(&f, "b");
@@ -363,11 +367,7 @@ fn a_sensor_is_listed_once_whatever_names_it() {
     })
     .unwrap();
     let map = f.map_from(CUSTOMER, at(0, 0));
-    assert_eq!(
-        listed(&map),
-        [channel_only, row_only, site_only, A, B, C],
-        "A is known only from its node"
-    );
+    assert_eq!(listed(&map), [channel_only, row_only, site_only, A, B, C]);
     // The other customer has a site, but nothing of these.
     f.store.ensure_default_site(OTHER_CUSTOMER).unwrap();
     assert_eq!(listed(&f.map_from(OTHER_CUSTOMER, at(0, 0))), [D]);
