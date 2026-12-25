@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
     net::IpAddr,
+    ops::RangeInclusive,
 };
 
 use anyhow::Result;
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{FlowKind, StoredDetectionEvent, TrafficDirection, TriageScore};
 use crate::{
-    EventCategory, Network, TriagePolicyInput, properties,
+    ChannelMember, EventCategory, Network, TriagePolicyInput, properties,
     types::{Endpoint, HostNetworkGroup},
 };
 
@@ -144,6 +145,52 @@ impl TimeSeriesPolicySensors {
 /// A non-empty `triage_policies` selects an event only when at least one
 /// policy qualifies, as [`StoredDetectionEvent::score_against_policies`]
 /// scores it.
+///
+/// # Ports, protocols, VLANs and channels
+///
+/// `resp_ports`, `protocols`, `vlans` and `channels` each select an event
+/// when any one value of the list matches it. `None` is no condition, whereas
+/// an empty list selects no event. An event that lacks the value a condition
+/// reads never matches it, whatever the list holds. Values are compared as
+/// stored; none is corrected or validated.
+///
+/// - `resp_ports` matches when the destination port lies in a listed range,
+///   both ends included. A range whose start is after its end holds no port.
+/// - `protocols` matches when the transport protocol number is listed.
+/// - `vlans` matches when the VLAN of the original network, `origin.vlan`, is
+///   listed. `origin.channel_vlan` is never read for it, and an untagged
+///   event does not match VLAN 0.
+/// - `channels` matches when the sensor, the input port and the channel VLAN
+///   tag of the event all equal those of one listed [`ChannelMember`]. A
+///   `channel_vlan` of `None` means no channel tag, not any, and an empty
+///   `input_port` equals only an empty one. The filter knows no channel IDs:
+///   the caller turns a channel into its members.
+///
+/// The values of an event about one raw event ([`Target::RawEvent`]) are read
+/// from its body. Of the event itself only its `sensor` is read, as the sensor
+/// of the channel; its own `origin` is not.
+///
+/// | Body | Destination port | Protocol | VLAN and channel |
+/// | --- | --- | --- | --- |
+/// | Network bodies other than `Icmp` and `Arp` | `resp_port` | `proto` | `origin` |
+/// | `Icmp` | none | `proto` | `origin` |
+/// | `Arp` | none | none | `origin` |
+/// | `Netflow5` | `dst_port` | `prot` | none |
+/// | `Netflow9` | `resp_port` | `proto` | none |
+/// | `NetworkConnect` | `destination_port` | `protocol`: `tcp` is 6 and `udp` is 17, ignoring case; any other text is none | none |
+/// | All others | none | none | none |
+///
+/// A body with no `origin` is of no channel, not even of a member with an
+/// empty `input_port` and no `channel_vlan`.
+///
+/// An event about several raw events ([`Target::Subject`]) can match
+/// `channels` only, through its `sensor` and its own `origin`, and does not
+/// when either is `None`. It never matches `resp_ports`, `protocols` or
+/// `vlans`, even if its detail holds ports, a protocol or a representative raw
+/// event.
+///
+/// [`Target::RawEvent`]: review_protocol::types::Target::RawEvent
+/// [`Target::Subject`]: review_protocol::types::Target::Subject
 #[allow(clippy::module_name_repetitions)]
 pub struct EventFilter {
     pub(super) endpoints: Option<Vec<Endpoint>>,
@@ -159,6 +206,10 @@ pub struct EventFilter {
     pub(super) score_min: Option<f64>,
     pub(super) score_max: Option<f64>,
     pub(super) triage_policies: Option<Vec<TriagePolicyInput>>,
+    pub(super) resp_ports: Option<Vec<RangeInclusive<u16>>>,
+    pub(super) protocols: Option<Vec<u8>>,
+    pub(super) vlans: Option<Vec<u16>>,
+    pub(super) channels: Option<Vec<ChannelMember>>,
 }
 
 impl EventFilter {
@@ -179,6 +230,10 @@ impl EventFilter {
         score_min: Option<f64>,
         score_max: Option<f64>,
         triage_policies: Option<Vec<TriagePolicyInput>>,
+        resp_ports: Option<Vec<RangeInclusive<u16>>>,
+        protocols: Option<Vec<u8>>,
+        vlans: Option<Vec<u16>>,
+        channels: Option<Vec<ChannelMember>>,
     ) -> Self {
         Self {
             endpoints,
@@ -194,6 +249,10 @@ impl EventFilter {
             score_min,
             score_max,
             triage_policies,
+            resp_ports,
+            protocols,
+            vlans,
+            channels,
         }
     }
 
@@ -354,6 +413,45 @@ impl StoredDetectionEvent {
                 }),
             };
             if !selected {
+                return false;
+            }
+        }
+
+        let traffic = self.traffic();
+
+        if let Some(ranges) = &filter.resp_ports
+            && !traffic
+                .resp_port
+                .is_some_and(|port| ranges.iter().any(|range| range.contains(&port)))
+        {
+            return false;
+        }
+
+        if let Some(protocols) = &filter.protocols
+            && !traffic
+                .proto
+                .is_some_and(|proto| protocols.contains(&proto))
+        {
+            return false;
+        }
+
+        if let Some(vlans) = &filter.vlans
+            && !traffic.vlan.is_some_and(|vlan| vlans.contains(&vlan))
+        {
+            return false;
+        }
+
+        if let Some(members) = &filter.channels {
+            let (Some(sensor), Some((input_port, channel_vlan))) =
+                (event.sensor.as_deref(), traffic.capture_point)
+            else {
+                return false;
+            };
+            if !members.iter().any(|member| {
+                member.sensor == sensor
+                    && member.input_port == input_port
+                    && member.channel_vlan == channel_vlan
+            }) {
                 return false;
             }
         }
@@ -685,7 +783,8 @@ mod tests {
 
     fn empty() -> EventFilter {
         EventFilter::new(
-            None, None, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None,
         )
     }
 

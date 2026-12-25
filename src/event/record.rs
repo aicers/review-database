@@ -6,7 +6,7 @@ use std::{borrow::Cow, net::IpAddr};
 use anyhow::{Context, Result, bail};
 use review_protocol::types::{
     Detail, DetectionEvent, EndpointRole, PrimarySubject, RawEventBody, RelatedIp, SlotDeviation,
-    Target,
+    Target, raw_event::CaptureOrigin,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,12 @@ const NEGATIVE_ZERO_BITS: u64 = 0x8000_0000_0000_0000;
 
 /// The bit pattern of `-0.0_f32`.
 const NEGATIVE_ZERO_BITS_F32: u32 = 0x8000_0000;
+
+/// The IP protocol number of TCP.
+const PROTO_TCP: u8 = 6;
+
+/// The IP protocol number of UDP.
+const PROTO_UDP: u8 = 17;
 
 /// What the receiver of a detection event records about it at receive time.
 ///
@@ -155,6 +161,26 @@ impl StoredDetectionEvent {
         &self.country_codes
     }
 
+    /// Returns the ports, protocol and capture point the event is filtered by.
+    ///
+    /// An event about a raw event has those of the body, whose `origin` alone
+    /// is read and not the event's own. An event about a subject has no more
+    /// than a capture point, that of the event's `origin`: nothing in its
+    /// detail is read.
+    pub(super) fn traffic(&self) -> Traffic<'_> {
+        match &self.event.target {
+            Target::RawEvent { body, .. } => body_traffic(body),
+            Target::Subject { .. } => Traffic {
+                capture_point: self
+                    .event
+                    .origin
+                    .as_ref()
+                    .map(|origin| (origin.input_port.as_str(), origin.channel_vlan)),
+                ..Traffic::default()
+            },
+        }
+    }
+
     /// Returns whether the record is about `raw_event`.
     pub(super) fn is_about_raw_event(&self, raw_event: &RawEventKey) -> bool {
         let event = &self.event;
@@ -222,6 +248,118 @@ pub(super) fn body_endpoints(body: &RawEventBody) -> Option<(IpAddr, IpAddr)> {
         | RawEventBody::Etw(_)
         | RawEventBody::Auditd(_)
         | RawEventBody::EndpointVerdict(_) => None,
+    }
+}
+
+/// The destination port, transport protocol, VLAN and capture point of an
+/// event, each `None` when the event has no such value.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(super) struct Traffic<'a> {
+    pub(super) resp_port: Option<u16>,
+    pub(super) proto: Option<u8>,
+    pub(super) vlan: Option<u16>,
+    /// The input port and the channel VLAN tag, which with the event's sensor
+    /// are its capture channel. An inner `None` is traffic with no channel
+    /// tag.
+    pub(super) capture_point: Option<(&'a str, Option<u16>)>,
+}
+
+impl<'a> Traffic<'a> {
+    /// Creates the values of a network body captured at `origin`.
+    fn captured(resp_port: Option<u16>, proto: Option<u8>, origin: &'a CaptureOrigin) -> Self {
+        Self {
+            resp_port,
+            proto,
+            vlan: origin.vlan,
+            capture_point: Some((&origin.input_port, origin.channel_vlan)),
+        }
+    }
+
+    /// Creates the values of a body with no origin.
+    fn uncaptured(resp_port: u16, proto: Option<u8>) -> Self {
+        Self {
+            resp_port: Some(resp_port),
+            proto,
+            ..Self::default()
+        }
+    }
+}
+
+/// Returns the destination port, transport protocol, VLAN and capture point
+/// of a body, as stored.
+///
+/// The match has no wildcard, so a body added to review-protocol must be
+/// placed here.
+pub(super) fn body_traffic(body: &RawEventBody) -> Traffic<'_> {
+    match body {
+        RawEventBody::Conn(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Dns(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::MalformedDns(b) => {
+            Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin)
+        }
+        RawEventBody::Http(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Rdp(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Smtp(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Ntlm(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Kerberos(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Ssh(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::DceRpc(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Ftp(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Mqtt(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Ldap(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Tls(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Smb(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Nfs(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Bootp(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Dhcp(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Radius(b) => Traffic::captured(Some(b.resp_port), Some(b.proto), &b.origin),
+        RawEventBody::Icmp(b) => Traffic::captured(None, Some(b.proto), &b.origin),
+        RawEventBody::Arp(b) => Traffic::captured(None, None, &b.origin),
+        RawEventBody::Netflow5(b) => Traffic::uncaptured(b.dst_port, Some(b.prot)),
+        RawEventBody::Netflow9(b) => Traffic::uncaptured(b.resp_port, Some(b.proto)),
+        RawEventBody::NetworkConnect(b) => {
+            Traffic::uncaptured(b.destination_port, protocol_number(&b.protocol))
+        }
+        RawEventBody::ProcessCreate(_)
+        | RawEventBody::FileCreateTime(_)
+        | RawEventBody::ProcessTerminate(_)
+        | RawEventBody::ImageLoad(_)
+        | RawEventBody::FileCreate(_)
+        | RawEventBody::RegistryValueSet(_)
+        | RawEventBody::RegistryKeyRename(_)
+        | RawEventBody::FileCreateStreamHash(_)
+        | RawEventBody::PipeEvent(_)
+        | RawEventBody::DnsQuery(_)
+        | RawEventBody::FileDelete(_)
+        | RawEventBody::ProcessTamper(_)
+        | RawEventBody::FileDeleteDetected(_)
+        | RawEventBody::DriverLoad(_)
+        | RawEventBody::CreateRemoteThread(_)
+        | RawEventBody::RawAccessRead(_)
+        | RawEventBody::ProcessAccess(_)
+        | RawEventBody::RegistryObjectAddDel(_)
+        | RawEventBody::WindowsEventLog(_)
+        | RawEventBody::Journald(_)
+        | RawEventBody::SysmonServiceStateChange(_)
+        | RawEventBody::SysmonConfigChange(_)
+        | RawEventBody::SysmonError(_)
+        | RawEventBody::Amsi(_)
+        | RawEventBody::Etw(_)
+        | RawEventBody::Auditd(_)
+        | RawEventBody::EndpointVerdict(_) => Traffic::default(),
+    }
+}
+
+/// Returns the protocol number of the `protocol` text of a Sysmon
+/// network-connect body, `tcp` or `udp` in any case, or `None` for any other
+/// text.
+fn protocol_number(protocol: &str) -> Option<u8> {
+    if protocol.eq_ignore_ascii_case("tcp") {
+        Some(PROTO_TCP)
+    } else if protocol.eq_ignore_ascii_case("udp") {
+        Some(PROTO_UDP)
+    } else {
+        None
     }
 }
 
