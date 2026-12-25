@@ -26,7 +26,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use review_protocol::types::{
-    DaiDhcpMsg, DaiObservationBody, DaiObservationKind, DaiSide, DaiSoftwareSource,
+    DaiChannel, DaiDhcpMsg, DaiObservationBody, DaiObservationKind, DaiSide, DaiSoftwareSource,
 };
 use uuid::Uuid;
 
@@ -39,7 +39,7 @@ pub(super) use self::{
     ticket::TicketApplied,
 };
 use super::{
-    Dai, DaiSettings, FIVE_MINUTES, KINDS, KeyWriter, Txn,
+    Dai, DaiSettings, FIVE_MINUTES, KINDS, KeyWriter, SensorSite, Txn,
     binding::{Bindings, Claim, NewBinding},
     change_feed::{FeedChange, is_learning, is_learning_since},
     classify::Classifier,
@@ -231,7 +231,7 @@ enum O4Mode {
 
 /// What one application reads once: the customer, its settings, its relay
 /// site table, whether it is multi-site, its internal networks, and the
-/// sensor's site.
+/// sensor's assignment at the slot start.
 struct Env<'e> {
     dai: &'e Dai<'e>,
     txn: &'e Txn<'e>,
@@ -240,7 +240,9 @@ struct Env<'e> {
     relays: HashMap<(IpAddr, IpAddr), String>,
     multi_site: bool,
     internal: Vec<HostNetworkGroup>,
-    sensor_site: Option<String>,
+    /// The site of the sensor and those of its listed channels, or `None` if the
+    /// customer has no default site.
+    assignment: Option<SensorSite>,
     now: i64,
     classifier: Classifier,
 }
@@ -251,6 +253,9 @@ struct Pending<'p> {
     slot_start: i64,
     kind: DaiObservationKind,
     hash: &'p IdHash,
+    /// The channel the observation names, which decides its site only: evidence
+    /// of one site is merged whatever its channel.
+    channel: Option<&'p DaiChannel>,
     order: OrderKey,
     row: &'p SeenRow,
 }
@@ -279,7 +284,7 @@ impl<'e> Env<'e> {
     /// Reads, within `txn`, what an application of `sensor`'s slot starting
     /// at `slot_start` for `customer` reads once: first the customer's guard
     /// for update, without incrementing it, then the settings, the sites,
-    /// the relay site table and the sensor's site.
+    /// the relay site table and the sensor's assignment.
     fn new(
         dai: &'e Dai<'e>,
         txn: &'e Txn<'e>,
@@ -297,7 +302,7 @@ impl<'e> Env<'e> {
             .into_iter()
             .map(|entry| ((entry.dhcp_server, entry.giaddr), entry.site))
             .collect();
-        let sensor_site = dai.sensor_site_in(txn, customer, sensor, slot_start)?;
+        let assignment = dai.assignment_at(txn, customer, sensor, slot_start)?;
         let internal = OwnedNetworkTable::open(dai.db)
             .context("customer network table must be present")?
             .get_with(txn, customer)?
@@ -310,7 +315,7 @@ impl<'e> Env<'e> {
             relays,
             multi_site,
             internal,
-            sensor_site,
+            assignment,
             now,
             classifier: Classifier::new(now),
         })
@@ -332,14 +337,15 @@ impl<'e> Env<'e> {
             relays: HashMap::new(),
             multi_site: false,
             internal: Vec::new(),
-            sensor_site: None,
+            assignment: None,
             now,
             classifier: Classifier::new(now),
         })
     }
 
-    /// Returns the site an observation of `body` is applied at.
-    fn site_of(&self, body: &DaiObservationBody) -> SiteOf {
+    /// Returns the site an observation of `body` that names `channel` is applied
+    /// at.
+    fn site_of(&self, body: &DaiObservationBody, channel: Option<&DaiChannel>) -> SiteOf {
         let relay = match body {
             DaiObservationBody::DhcpLease {
                 server_ip, giaddr, ..
@@ -361,8 +367,8 @@ impl<'e> Env<'e> {
                 return SiteOf::RelayUnknown;
             }
         }
-        match &self.sensor_site {
-            Some(site) => SiteOf::Site(site.clone()),
+        match &self.assignment {
+            Some(assignment) => SiteOf::Site(assignment.observation_site(channel).to_string()),
             None => SiteOf::None,
         }
     }
@@ -467,7 +473,7 @@ impl<'e> Env<'e> {
     ///
     /// What a replay it causes changes is not among them.
     fn apply(&self, addresses: &mut Addresses, pending: &Pending<'_>) -> Result<()> {
-        let site = match self.site_of(&pending.row.body) {
+        let site = match self.site_of(&pending.row.body, pending.channel) {
             SiteOf::Site(site) => site,
             SiteOf::RelayUnknown => {
                 return self.dai.add_counter(
@@ -1926,11 +1932,13 @@ impl Dai<'_> {
         self.resolver_point_in(txn, sensor)?;
 
         // The rows of the slot, by the order key of their scanned content;
-        // each taken row is read again for update below.
+        // each taken row is read again for update below. Rows that differ only
+        // in channel can have one order key, and their row keys order them, so
+        // that the order does not depend on how many rows a call takes.
         let prefix = KeyWriter::default().str(sensor).i64(slot_start).finish();
         let mut candidates = Vec::new();
         for (key, value) in Self::scan(&self.pending, txn, &prefix)? {
-            let (_, _, _, hash) = decode_pending_key(&key)?;
+            let (_, _, _, hash, _) = decode_pending_key(&key)?;
             let row: SeenRow = super::super::deserialize(&value)?;
             candidates.push((OrderKey::of(&row.body, row.first_seen, &hash), key));
         }
@@ -1952,15 +1960,15 @@ impl Dai<'_> {
             let Some(row) = Self::get_row::<SeenRow>(txn, &self.pending, &key)? else {
                 continue;
             };
-            let (_, _, kind, hash) = decode_pending_key(&key)?;
+            let (_, _, kind, hash, channel) = decode_pending_key(&key)?;
             let order = OrderKey::of(&row.body, row.first_seen, &hash);
-            taken.push((order, kind, hash, key, row));
+            taken.push((order, key, kind, hash, channel, row));
         }
-        taken.sort_unstable_by_key(|(order, ..)| *order);
+        taken.sort_unstable_by(|(a, a_key, ..), (b, b_key, ..)| (a, a_key).cmp(&(b, b_key)));
 
         let mut kinds = BTreeSet::new();
         let mut addresses = Addresses::default();
-        for (order, kind, hash, key, row) in &taken {
+        for (order, key, kind, hash, channel, row) in &taken {
             Self::delete_row(txn, &self.pending, key)?;
             kinds.insert(*kind);
             if let Some(env) = &env {
@@ -1971,6 +1979,7 @@ impl Dai<'_> {
                         slot_start,
                         kind: *kind,
                         hash,
+                        channel: channel.as_ref(),
                         order: *order,
                         row,
                     },

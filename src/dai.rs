@@ -62,11 +62,9 @@
 //!   of it. Once none does, it counts for the times before the removal of its
 //!   last channel took effect, and for no later time.
 //!
-//! The observations keep the site of their sensor, whatever channel they were
-//! captured on, and relayed DHCP that of the relay site table. An online restore
-//! refuses an older backup, whose sites and history have another form and were
-//! in other tables, and a database that still has those tables does not open.
-//! There is no format-version change and no migration.
+//! An online restore refuses an older backup, whose sites and history have
+//! another form and were in other tables, and a database that still has those
+//! tables does not open. There is no format-version change and no migration.
 //!
 //! # Observations
 //!
@@ -78,6 +76,37 @@
 //! confirmed stored, the **read floor**, before which no record is counted,
 //! and the slots marked for re-extraction. A **restore generation** tells
 //! the agent that a backup was restored and its state is stale.
+//!
+//! ## Channels of observations
+//!
+//! An agent can count some channels of a sensor apart. An observation of one of
+//! those names its channel in
+//! [`DaiObservation::channel`](review_protocol::types::DaiObservation::channel).
+//! Those of all other channels are merged and name none.
+//!
+//! - **Kept apart.** The channel is part of what identifies a row of
+//!   `dai observations`, `dai observation summaries` and `dai pending`, with the
+//!   sensor, the kind, the identifier and, but for a summary, the slot. No
+//!   channel, an untagged channel (a `channel_vlan` of `None`) and a tagged one
+//!   are three different things.
+//! - **Site.** The site of an observation is looked up at the start of its slot,
+//!   in the sensor site history row of the sensor and the customer in effect
+//!   then: with a channel, the site of exactly that channel, or that of the
+//!   sensor if the row does not list it; without one, the site of the sensor,
+//!   also if the sensor has listed channels. Without such a row it is the
+//!   default site. When the observation arrives does not matter. Relayed DHCP
+//!   goes by the relay site table first; see [`Store::apply_dai_slot`].
+//! - **Use.** The site is that of the stored observation, of the address activity
+//!   and of everything applying the observation derives. Observations of one
+//!   sensor, slot, kind and identifier that differ only in channel are evidence
+//!   of their own at each site if their sites differ, and merge into one piece
+//!   of evidence if their site is the same, as those of two sensors of one site
+//!   do.
+//! - **Per sensor.** Cursors, sends of slots, late slots and re-extraction
+//!   marks, the catch-up, evidence gaps, configuration epochs, earliest pending
+//!   slots, resolver points and range days know no channel. So **a loss of
+//!   records on a single channel does not show as an evidence gap**: progress is
+//!   kept per sensor, and goes on while other channels of it deliver.
 //!
 //! A sensor's customer is the customer of the node carrying it, when the
 //! node table names the sensor for exactly one customer; a name it gives
@@ -2922,7 +2951,7 @@ impl Store {
     ///   `user`) records the logon (DOMAIN, NAME), and an accepted O4 whose
     ///   canonical name is `NAME@REALM` (REALM from its `realm` or from an
     ///   `@` in its `cname`) records (REALM, NAME), each trimmed and
-    ///   ASCII-uppercased, at (the sensor's site, the client IP, the
+    ///   ASCII-uppercased, at (the observation's site, the client IP, the
     ///   observation's slot start) with the device of the binding covering
     ///   the observation, as for logon subjects, and that binding's start.
     ///   Any other observation, or canonical form (`NAME`, an LDAP DN, an
@@ -3260,20 +3289,27 @@ impl Store {
     ///    instead of a per-slot row, first folding into it the slot's
     ///    per-slot row that retention has not folded yet.
     ///
+    /// Observations that differ only in the channel they name, or in whether they
+    /// name one, are stored apart, on every path. Each is stored, and its address
+    /// activity recorded, at the site its channel had at the slot start, or that
+    /// of the sensor if it names none or one that no site listed then; see
+    /// "Channels of observations" in the module documentation of `dai`.
+    ///
     /// Finishing a send filters out, one at a time, each observation whose
     /// body variant is not of the batch kind; whose first or last seen time,
     /// or the `time` of a `DhcpLease`, `RadiusSession` or `Dhcpv6Lease`, is
     /// outside the slot; or that has a string field, a byte field
-    /// (`Vec<u8>`) or an element of a string list longer than 512 bytes. If
+    /// (`Vec<u8>`) or an element of a string list longer than 512 bytes, or a
+    /// channel whose input port is. If
     /// the batch kind is a settable kind the customer has off when the send
     /// finishes, every observation of the send is filtered out, and nothing
     /// of it is stored or applied; the send is otherwise handled as any
     /// other. Every filtered observation counts in the date's
     /// filtered-at-receipt count, and the warnings logged name the sensor,
-    /// the kind number and the slot, never a value of the body.
+    /// the kind number and the slot, never a value of the body or the channel.
     ///
     /// The method reads the customer's `dai site policy guard` row for update
-    /// before it reads the settings, the configuration epoch, the site or
+    /// before it reads the settings, the configuration epoch, the sites or
     /// the networks, so a store racing a configuration write of the customer
     /// conflicts with it and is checked again.
     ///
@@ -3307,7 +3343,7 @@ impl Store {
     /// its name, the period is 180 days.
     ///
     /// It folds the per-slot observations whose slot started more than 7
-    /// days ago into the summaries; deletes the pending observations whose
+    /// days ago into the summaries, those of each channel apart; deletes the pending observations whose
     /// slot started more than 30 days ago, counting each as not applied for
     /// its sensor's current customer, and, in the transaction that deletes a
     /// sensor's expired pending observations, recomputes its earliest
@@ -3516,18 +3552,23 @@ impl Store {
     /// - **Order.** Observations apply by order key (time, rank, identifier
     ///   hash): the time is the body `time` for O1, O27 and O31 and the first seen
     ///   time otherwise; O1 messages rank DECLINE, RELEASE, ACK, INFORM ACK, and
-    ///   the other kinds after them by kind number.
-    /// - **Site.** An observation's site is the sensor's site at the slot
-    ///   start. A relayed O1 (a `giaddr` that is not unspecified) takes the
+    ///   the other kinds after them by kind number. Those of one order key, which
+    ///   differ only in channel, apply without a channel first and then by input
+    ///   port, the untagged channel before the tagged ones. So the result does
+    ///   not depend on how the slot is split over calls.
+    /// - **Site.** An observation's site is, at the slot start, that of the
+    ///   channel it names, or the sensor's site if it names none or one that no
+    ///   site listed then. One call can apply observations at several sites; each
+    ///   has its own addresses, bindings and evidence. A relayed O1 (a `giaddr` that is not unspecified) takes the
     ///   relay site table's entry for its `server_ip` and `giaddr`, else,
-    ///   for a customer that is not multi-site, the sensor's site; a
+    ///   for a customer that is not multi-site, the site just described; a
     ///   multi-site customer without an entry does not apply it and counts it
     ///   as relay DHCP whose site could not be determined. A customer without
     ///   a default site does not apply it and counts it as not applied.
     ///   A relayed O31 (`link_addr` set and not unspecified) uses the same
     ///   lookup with (`server_ip`, `link_addr`) and the same missing-entry
     ///   rule. A multicast O31 `server_ip` never matches a relay entry.
-    ///   An unrelayed O31 uses the sensor's site; an address record writes
+    ///   An unrelayed O31 uses the site just described; an address record writes
     ///   evidence at the determined site, and a prefix writes no evidence.
     /// - **Evidence.** Every O1, O4 and O5 applied is indexed at its site and
     ///   IP, and so is every O20 at its `ip`, every O27 at every IP its generation has bound and at its
@@ -3535,7 +3576,7 @@ impl Store {
     ///   every O6 that matches an account (see **Accounts**) at its
     ///   `client_ip`;
     ///   the same observation applied again (stored again with a filled
-    ///   value or wider times, or from another sensor of the site) merges
+    ///   value or wider times, or from another sensor or channel of the site) merges
     ///   into the evidence of its slot, kind and identifier hash and changes
     ///   no binding, except that an O20 whose merged times widen extends
     ///   what it bound as a replay of the merged row would.
@@ -3656,7 +3697,7 @@ impl Store {
     ///     its evidence row whether it was excluded (virtual MAC or
     ///     threshold), not bound because of the cap, and whether it switched
     ///     a binding. The same O20 applied again (re-sent, or from another
-    ///     sensor of the site) keeps that record and acts by it, deciding
+    ///     sensor or channel of the site) keeps that record and acts by it, deciding
     ///     nothing again and creating no device, except that a recomputation
     ///     decides a switch again, and records it, where the stored rows
     ///     decide it; if the merge makes its last
@@ -3812,7 +3853,7 @@ impl Store {
     ///   and body identifier hash, even without a device holding that MAC.
     ///   It touches no device or binding. O19 with services or TXT, every
     ///   O21 and every O29 store attributes on the device of the binding
-    ///   covering the whole sighting at the sensor's site and body IP.
+    ///   covering the whole sighting at its site and body IP.
     ///   Without a covering binding they attach nothing. Repeated bodies
     ///   widen first and last seen; attributes keep the attachment site and
     ///   IP of the latest sighting. O19 and O29 touch the covered device.
@@ -3903,7 +3944,7 @@ impl Store {
     ///     unknown to the logon row of its account keyed by the UTC date of
     ///     its first seen time, a source subject, a target subject and a
     ///     protocol, and widens the row's first and last seen times. A
-    ///     subject is that of an address at the sensor's site when the
+    ///     subject is that of an address at the observation's site when the
     ///     observation is applied: `dev:<device id>` of the device of the
     ///     binding covering the observation's first-to-last-seen range, else
     ///     the IP subject id [`dai_resolve`](Self::dai_resolve) gives. The
@@ -3917,10 +3958,10 @@ impl Store {
     ///     `Rdp`, `Http` or `Ftp` is unknown whatever `success` holds. Logon
     ///     rows are not rewritten when a device they name is merged or split.
     ///   - *Once per observation.* An observation counts only when its
-    ///     evidence row of its slot, kind and identifier hash at (sensor's
+    ///     evidence row of its slot, kind and identifier hash at (its
     ///     site, client IP) was not there yet; that evidence row then records
     ///     the logon row it counted on. The same observation applied again,
-    ///     from the same or another sensor of the site, only widens the
+    ///     from the same or another sensor or channel of the site, only widens the
     ///     first and last seen times of that recorded logon row, if there is
     ///     one, whatever the account, subjects or bare-name match would be
     ///     now (after a merge or split of a device it named, or once its
@@ -3932,7 +3973,7 @@ impl Store {
     ///     survivor's.
     ///   - *Account evidence.* An accepted O4 and a successful O5 that count
     ///     on a non-machine account write one account evidence row at
-    ///     (sensor's site, client IP, the observation's last seen time, the
+    ///     (its site, client IP, the observation's last seen time, the
     ///     account, the source), of source Kerberos or NTLM.
     ///   - *Devices used.* `dai account devices` holds the first and last
     ///     time each account used each device, by an accepted O4 or a

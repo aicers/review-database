@@ -943,6 +943,7 @@ fn syn_receipt_filter_applies_at_receipt_and_not_at_application() {
                     last_seen: NOON,
                     count: 1,
                     body: syn(window),
+                    channel: None,
                 })
                 .collect(),
             last_record_time: None,

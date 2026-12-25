@@ -1,9 +1,8 @@
 //! Stored-format baseline of detection events.
 //!
-//! The fixtures under `tests/fixtures/detection_event_review_protocol_0_52/`
-//! were generated on review-protocol 0.52.0, whose detection event and
-//! network raw event bodies carry their capture origin, by the ignored test
-//! [`generate_detection_event_fixtures`]:
+//! The fixtures under `tests/fixtures/detection_event_review_protocol_0_53/`
+//! were generated on review-protocol 0.53.0, whose detection event carries its
+//! site, by the ignored test [`generate_detection_event_fixtures`]:
 //!
 //! ```sh
 //! cargo test --all-features --lib generate_detection_event_fixtures -- --ignored
@@ -19,25 +18,23 @@
 //!   `LOG` file was deleted from `data/states.db/` before the commit; nothing
 //!   reads it.
 //!
-//! `data/` and `backup/` were generated again when [`DetectionEventStamp`]
-//! got its `customer_id`; the `.bin` files came out as they were, since the
-//! serialized event inside a record did not change.
-//!
 //! The tests compare against the committed files and never regenerate them;
 //! the generator stays only to document how they were made.
 //!
-//! The database has two empty column families that were renamed since,
-//! [`RETIRED_FAMILIES`]. No store with them opens, so the tests drop them from
-//! their copy first. The stored events stay as they were generated.
+//! The `.bin` files of [`EARLIER_FIXTURES`] are older. They hold events of
+//! this baseline whose body layout did not change since, and tie the layout to
+//! bytes the present types did not produce:
 //!
-//! The `.bin` files under `tests/fixtures/detection_event_v0_63/` are older:
-//! they were generated at commit 266599f, on review-protocol 0.32.0. They
-//! hold the events of that baseline whose body layout did not change since,
-//! and tie the layout to bytes the present types did not produce:
-//! review-protocol 0.52.0 appended `origin` to `DetectionEvent`, so an event
-//! without one has its earlier bytes followed by one zero byte. Those bytes
-//! alone can no longer be read, and there is no reader for them: the format
-//! is deployed by a fresh install.
+//! - `tests/fixtures/detection_event_review_protocol_0_52/` was generated on
+//!   review-protocol 0.52.0. Release 0.53.0 appended `site` to
+//!   `DetectionEvent`, so an event without one has its bytes from there
+//!   followed by one zero byte;
+//! - `tests/fixtures/detection_event_v0_63/` was generated at commit 266599f,
+//!   on review-protocol 0.32.0. Release 0.52.0 appended `origin`, so an event
+//!   with neither has its bytes from there followed by two zero bytes.
+//!
+//! Those bytes alone can no longer be read, and there is no reader for them:
+//! the format is deployed by a fresh install.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -63,17 +60,27 @@ use super::{
 use crate::{ClusteringModelTypeRef, ModelInstance, Store};
 
 /// The fixture directory, relative to the crate root.
-const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_52";
+const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_53";
 
-/// The directory of the fixtures from before `DetectionEvent` had an origin,
-/// relative to the crate root.
-const EARLIER_FIXTURE_DIR: &str = "tests/fixtures/detection_event_v0_63";
+/// The fixture directories of earlier releases, relative to the crate root,
+/// each with the bytes later releases appended to an event with neither an
+/// origin added since nor a site.
+const EARLIER_FIXTURES: [(&str, &[u8]); 2] = [
+    (
+        "tests/fixtures/detection_event_review_protocol_0_52",
+        // `site`
+        &[0],
+    ),
+    (
+        "tests/fixtures/detection_event_v0_63",
+        // `origin` and `site`
+        &[0, 0],
+    ),
+];
 
-/// The column families of the baseline database that no store has any more.
-const RETIRED_FAMILIES: [&str; 2] = ["dai sensor sites", "dai sites"];
-
-/// The events of [`EARLIER_FIXTURE_DIR`].
-const EARLIER_EVENTS: [&str; 6] = [
+/// The events of the older directory of [`EARLIER_FIXTURES`]. The other one has
+/// every event of [`events_without_site`].
+const OLDEST_EVENTS: [&str; 6] = [
     "subject_host",
     "subject_cluster",
     "subject_sensor",
@@ -81,9 +88,6 @@ const EARLIER_EVENTS: [&str; 6] = [
     "body_netflow5",
     "body_netflow9",
 ];
-
-/// The bytes review-protocol 0.52.0 appends to an event without an origin.
-const NO_ORIGIN: [u8; 1] = [0];
 
 /// The format marker the data directory was written with.
 const FORMAT_MARKER: &str = "0.63.0";
@@ -124,11 +128,32 @@ fn filled_netflow5_body() -> RawEventBody {
     })
 }
 
-/// The events of the baseline, each with its fixture name: four subjects,
-/// one of them with each form of the event's own origin, network bodies with
-/// unknown values, the Netflow bodies, and every network body with every
-/// field filled.
+/// The events of the baseline, each with its fixture name: those without a
+/// site, and two subjects and a network body with one.
 fn baseline_events() -> Vec<(String, DetectionEvent)> {
+    let mut events = events_without_site();
+    let with_site = [
+        ("subject_host", "subject_site"),
+        ("subject_origin_tagged", "subject_origin_site"),
+        ("filled_conn", "filled_conn_site"),
+    ]
+    .map(|(name, with_site)| {
+        let (_, event) = events
+            .iter()
+            .find(|(of, _)| of == name)
+            .expect("the baseline has the event");
+        let mut event = event.clone();
+        event.site = Some("k3x9q0ab".to_string());
+        (with_site.to_string(), event)
+    });
+    events.extend(with_site);
+    events
+}
+
+/// The events of the baseline without a site: four subjects, one of them with
+/// each form of the event's own origin, network bodies with unknown values, the
+/// Netflow bodies, and every network body with every field filled.
+fn events_without_site() -> Vec<(String, DetectionEvent)> {
     let tagged = DetectionOrigin {
         input_port: "0000:3b:00.0".to_string(),
         channel_vlan: Some(300),
@@ -169,8 +194,8 @@ fn baseline_events() -> Vec<(String, DetectionEvent)> {
     events
 }
 
-/// The events of the baseline that already were in the one of
-/// [`EARLIER_FIXTURE_DIR`], where some fields have no or equal values.
+/// The events of the baseline that already were in the one on review-protocol
+/// 0.32.0, where some fields have no or equal values.
 fn unfilled_events() -> Vec<(&'static str, DetectionEvent)> {
     let host_ip = ip("10.0.0.1");
     let peer = ip("198.51.100.7");
@@ -258,7 +283,7 @@ fn stored_baseline_events() -> Vec<DetectionEvent> {
 }
 
 #[test]
-#[ignore = "run once to generate tests/fixtures/detection_event_review_protocol_0_52"]
+#[ignore = "run once to generate tests/fixtures/detection_event_review_protocol_0_53"]
 fn generate_detection_event_fixtures() {
     let dir = crate_path(FIXTURE_DIR);
     assert!(!dir.exists(), "remove {} first", dir.display());
@@ -316,26 +341,29 @@ fn encode_event_matches_the_baseline() {
 
 /// The layout follows from bytes the present types did not produce.
 #[test]
-fn an_event_without_origin_is_its_earlier_bytes_and_a_zero_byte() {
-    let dir = crate_path(EARLIER_FIXTURE_DIR);
-    assert_eq!(
-        fixture_names(&dir),
-        EARLIER_EVENTS.map(str::to_string).into()
-    );
-    let events: BTreeMap<_, _> = unfilled_events().into_iter().collect();
-    for name in EARLIER_EVENTS {
-        let event = events.get(name).unwrap();
-        assert_eq!(event.origin, None, "{name}");
-        let earlier = read_fixture(&dir, name);
-        assert_eq!(
-            record::encode_event(event).unwrap(),
-            [earlier.as_slice(), &NO_ORIGIN].concat(),
-            "encode_event bytes of {name}"
-        );
-        assert!(
-            bincode::deserialize::<DetectionEvent>(&earlier).is_err(),
-            "the earlier bytes of {name} must not decode"
-        );
+fn an_event_without_later_fields_is_its_earlier_bytes_and_zero_bytes() {
+    let events: BTreeMap<_, _> = events_without_site().into_iter().collect();
+    let names = [
+        events.keys().cloned().collect(),
+        BTreeSet::from(OLDEST_EVENTS.map(str::to_string)),
+    ];
+    for ((dir, appended), names) in EARLIER_FIXTURES.into_iter().zip(names) {
+        let path = crate_path(dir);
+        assert_eq!(fixture_names(&path), names, "{dir}");
+        for name in names {
+            let event = events.get(&name).unwrap();
+            assert_eq!(event.site, None, "{name}");
+            let earlier = read_fixture(&path, &name);
+            assert_eq!(
+                record::encode_event(event).unwrap(),
+                [earlier.as_slice(), appended].concat(),
+                "encode_event bytes of {name} in {dir}"
+            );
+            assert!(
+                bincode::deserialize::<DetectionEvent>(&earlier).is_err(),
+                "the bytes of {name} in {dir} must not decode"
+            );
+        }
     }
 }
 
@@ -526,21 +554,6 @@ fn assert_holds_the_baseline(events: &EventDb<'_>) {
     assert_eq!(arrival, baseline);
 }
 
-/// Drops [`RETIRED_FAMILIES`], which must be empty, from the database in the
-/// data directory `data`.
-fn drop_retired_families(data: &Path) {
-    let path = data.join(crate::DEFAULT_STATES);
-    let options = rocksdb::Options::default();
-    let families = rocksdb::DB::list_cf(&options, &path).unwrap();
-    let mut db = rocksdb::DB::open_cf(&options, &path, families).unwrap();
-    for name in RETIRED_FAMILIES {
-        let family = db.cf_handle(name).unwrap();
-        let rows = db.iterator_cf(family, rocksdb::IteratorMode::Start);
-        assert_eq!(rows.count(), 0, "{name}");
-        db.drop_cf(name).unwrap();
-    }
-}
-
 #[test]
 fn the_baseline_data_directory_reads_unchanged() {
     let _permit = crate::test::acquire_db_permit();
@@ -549,7 +562,6 @@ fn the_baseline_data_directory_reads_unchanged() {
     let backup = dir.path().join("backup");
     copy_dir(&crate_path(FIXTURE_DIR).join("data"), &data);
     copy_dir(&crate_path(FIXTURE_DIR).join("backup"), &backup);
-    drop_retired_families(&data);
 
     crate::migrate_data_dir(&data, &backup, None).unwrap();
     for marker_dir in [&data, &backup] {
@@ -576,7 +588,6 @@ fn the_baseline_backup_restores_unchanged() {
     copy_dir(&crate_path(FIXTURE_DIR).join("backup"), &backup);
 
     crate::backup::restore_states_offline(&data, &backup, BACKUP_ID).unwrap();
-    drop_retired_families(&data);
     let store = Store::new(&data, &backup, None).unwrap();
     assert_holds_the_baseline(&store.events());
 }

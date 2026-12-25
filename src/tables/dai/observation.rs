@@ -6,6 +6,10 @@
 //! arrival of the last missing part applies them: the observations are
 //! filtered and upserted, the cursor, the marks, the gaps and the counters
 //! move, and the send is marked finished with the marks it returned.
+//!
+//! The rows of observations are keyed by the channel an observation names too,
+//! or by its naming none, and each is stored at the site of its channel. All else
+//! is kept per sensor.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,15 +18,15 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use review_protocol::types::{
-    DaiLateSlot, DaiObservation, DaiObservationBatch, DaiObservationBody, DaiObservationKind,
-    DaiReextractMark,
+    DaiChannel, DaiLateSlot, DaiObservation, DaiObservationBatch, DaiObservationBody,
+    DaiObservationKind, DaiReextractMark,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
-    Dai, FIVE_MINUTES, KeyReader, KeyWriter, SensorState, Txn,
+    Dai, FIVE_MINUTES, KeyReader, KeyWriter, SensorSite, SensorState, Txn,
     cursor::{CursorRow, DAY, date_of, pair_key, slot_floor},
     customer_key, dai_network_digest,
     hash::{IDENTIFIER_HASH_LEN, identifier_hash},
@@ -39,7 +43,8 @@ const MAX_CONFIRMED: usize = 2_016;
 /// The age of a slot start after which its observations are kept only in
 /// the summaries: 7 days.
 pub(super) const PER_SLOT_AGE: i64 = 7 * DAY;
-/// The longest string, in bytes, an observation body may hold.
+/// The longest string, in bytes, an observation body or the input port of its
+/// channel may hold.
 pub(super) const MAX_STRING_LEN: usize = 512;
 
 /// An identifier hash.
@@ -394,38 +399,47 @@ pub(super) fn decode_counter_key(key: &[u8]) -> Result<(u32, u8, i32, CounterSub
     Ok((customer_id, counter, date, subject))
 }
 
-fn observation_key(
+pub(super) fn observation_key(
     sensor: &str,
     kind: DaiObservationKind,
     slot_start: i64,
     hash: &IdHash,
+    channel: Option<&DaiChannel>,
 ) -> Vec<u8> {
     KeyWriter::default()
         .str(sensor)
         .dai_kind(kind)
         .i64(slot_start)
         .hash(hash)
+        .dai_channel(channel)
         .finish()
 }
 
 /// Decodes the key of a `dai observations` row.
 pub(super) fn decode_observation_key(
     key: &[u8],
-) -> Result<(String, DaiObservationKind, i64, IdHash)> {
+) -> Result<(String, DaiObservationKind, i64, IdHash, Option<DaiChannel>)> {
     let mut reader = KeyReader::new(key);
     let sensor = reader.str()?;
     let kind = reader.dai_kind()?;
     let slot_start = reader.i64()?;
     let hash = reader.hash()?;
+    let channel = reader.dai_channel()?;
     reader.finish()?;
-    Ok((sensor, kind, slot_start, hash))
+    Ok((sensor, kind, slot_start, hash, channel))
 }
 
-pub(super) fn summary_key(sensor: &str, kind: DaiObservationKind, hash: &IdHash) -> Vec<u8> {
+pub(super) fn summary_key(
+    sensor: &str,
+    kind: DaiObservationKind,
+    hash: &IdHash,
+    channel: Option<&DaiChannel>,
+) -> Vec<u8> {
     KeyWriter::default()
         .str(sensor)
         .dai_kind(kind)
         .hash(hash)
+        .dai_channel(channel)
         .finish()
 }
 
@@ -434,24 +448,29 @@ pub(super) fn pending_key(
     slot_start: i64,
     kind: DaiObservationKind,
     hash: &IdHash,
+    channel: Option<&DaiChannel>,
 ) -> Vec<u8> {
     KeyWriter::default()
         .str(sensor)
         .i64(slot_start)
         .dai_kind(kind)
         .hash(hash)
+        .dai_channel(channel)
         .finish()
 }
 
 /// Decodes the key of a `dai pending` row.
-pub(super) fn decode_pending_key(key: &[u8]) -> Result<(String, i64, DaiObservationKind, IdHash)> {
+pub(super) fn decode_pending_key(
+    key: &[u8],
+) -> Result<(String, i64, DaiObservationKind, IdHash, Option<DaiChannel>)> {
     let mut reader = KeyReader::new(key);
     let sensor = reader.str()?;
     let slot_start = reader.i64()?;
     let kind = reader.dai_kind()?;
     let hash = reader.hash()?;
+    let channel = reader.dai_channel()?;
     reader.finish()?;
-    Ok((sensor, slot_start, kind, hash))
+    Ok((sensor, slot_start, kind, hash, channel))
 }
 
 fn ip_activity_key(customer_id: u32, site: &str, ip: IpAddr) -> Vec<u8> {
@@ -637,6 +656,11 @@ fn rejection(
         return Some(
             "a string, byte field or string list element of its body is longer than 512 bytes",
         );
+    }
+    if let Some(channel) = &observation.channel
+        && channel.input_port.len() > MAX_STRING_LEN
+    {
+        return Some("the input port of its channel is longer than 512 bytes");
     }
     None
 }
@@ -937,7 +961,9 @@ impl Dai<'_> {
     ) -> Result<Vec<DaiReextractMark>> {
         let sensor = batch.sensor.as_str();
         let kind = batch.kind;
-        let site = self.site_at(txn, customer, sensor, slot.start)?;
+        let assignment = self
+            .assignment_at(txn, customer, sensor, slot.start)?
+            .ok_or_else(|| anyhow!("customer {customer} has no default DAI site"))?;
         let summary_only = slot.start < now.saturating_sub(PER_SLOT_AGE);
 
         // Filter and upsert.
@@ -964,7 +990,7 @@ impl Dai<'_> {
                     kind,
                     slot_start: slot.start,
                     customer,
-                    site: &site,
+                    assignment: &assignment,
                     summary_only,
                 },
                 observation,
@@ -1048,13 +1074,6 @@ impl Dai<'_> {
         Ok(marks)
     }
 
-    /// Returns the token of the site `sensor` was in, in the customer's
-    /// network, at the time `time`, as `txn` sees it.
-    fn site_at(&self, txn: &Txn<'_>, customer: u32, sensor: &str, time: i64) -> Result<String> {
-        self.sensor_site_in(txn, customer, sensor, time)?
-            .ok_or_else(|| anyhow!("customer {customer} has no default DAI site"))
-    }
-
     /// Widens, within `txn`, the summary of an observation of a slot that
     /// started more than 7 days ago, and returns the body and times to
     /// enqueue if it changed.
@@ -1070,11 +1089,12 @@ impl Dai<'_> {
         observation: &DaiObservation,
     ) -> Result<Option<(DaiObservationBody, i64, i64)>> {
         let (sensor, kind) = (at.sensor, at.kind);
+        let channel = observation.channel.as_ref();
         let first = observation.first_seen;
         let last = observation.last_seen;
-        let key = summary_key(sensor, kind, hash);
+        let key = summary_key(sensor, kind, hash, channel);
         let summary: Option<SeenRow> = Self::get_row(txn, &self.summaries, &key)?;
-        let slot_key = observation_key(sensor, kind, at.slot_start, hash);
+        let slot_key = observation_key(sensor, kind, at.slot_start, hash, channel);
         let slot_row: Option<ObservationRow> = Self::get_row(txn, &self.observations, &slot_key)?;
         let stored = match (&summary, &slot_row) {
             (Some(summary), Some(row)) => {
@@ -1111,21 +1131,24 @@ impl Dai<'_> {
     }
 
     /// Upserts one observation within `txn`, enqueues it if it changed, and
-    /// widens the address activity of an `IpActivity` observation.
+    /// widens the address activity of an `IpActivity` observation. Its channel is
+    /// part of what tells it from the others of its slot, and decides its site.
     fn upsert(&self, txn: &Txn<'_>, at: &Upsert<'_>, observation: &DaiObservation) -> Result<()> {
         let hash = identifier_hash(&observation.body)?;
         let (sensor, kind) = (at.sensor, at.kind);
+        let channel = observation.channel.as_ref();
+        let site = at.assignment.observation_site(channel);
         let first = observation.first_seen;
         let last = observation.last_seen;
         let enqueued = if at.summary_only {
             self.upsert_summary(txn, at, &hash, observation)?
         } else {
-            let key = observation_key(sensor, kind, at.slot_start, &hash);
+            let key = observation_key(sensor, kind, at.slot_start, &hash, channel);
             let existing: Option<ObservationRow> = Self::get_row(txn, &self.observations, &key)?;
             let merged = match &existing {
                 None => ObservationRow {
                     customer_id: at.customer,
-                    site: at.site.to_string(),
+                    site: site.to_string(),
                     body: observation.body.clone(),
                     first_seen: first,
                     last_seen: last,
@@ -1152,7 +1175,7 @@ impl Dai<'_> {
         };
 
         if let DaiObservationBody::IpActivity { ip, .. } = observation.body {
-            let key = ip_activity_key(at.customer, at.site, ip);
+            let key = ip_activity_key(at.customer, site, ip);
             let existing: Option<ActivityRow> = Self::get_row(txn, &self.ip_activity, &key)?;
             let widened = existing.map_or(
                 ActivityRow {
@@ -1168,7 +1191,7 @@ impl Dai<'_> {
                 Self::put_row(txn, &self.ip_activity, &key, &widened)?;
             }
         } else if let Some((body, first, last)) = enqueued {
-            let key = pending_key(sensor, at.slot_start, kind, &hash);
+            let key = pending_key(sensor, at.slot_start, kind, &hash, channel);
             let existing: Option<SeenRow> = Self::get_row(txn, &self.pending, &key)?;
             let mut pending = SeenRow {
                 body,
@@ -1361,7 +1384,8 @@ struct Upsert<'a> {
     kind: DaiObservationKind,
     slot_start: i64,
     customer: u32,
-    site: &'a str,
+    /// The assignment of the sensor at the start of the slot.
+    assignment: &'a SensorSite,
     /// Whether the slot is old enough to go to the summaries only.
     summary_only: bool,
 }

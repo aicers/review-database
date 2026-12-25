@@ -418,7 +418,10 @@ impl<'a> EventDb<'a> {
     /// Stores a detection event and its stamp, and returns the record's key.
     ///
     /// The event is stored as given: it is not validated, and a record
-    /// already holding the same event is not looked for. The country code of
+    /// already holding the same event is not looked for. Its `site` too is
+    /// stored and returned exactly as received, `None` included: it is not
+    /// checked against the customer's sites, corrected or filled in, and a later
+    /// change of the sites does not change it. The country code of
     /// each endpoint address is looked up and stored with the record; without
     /// a country lookup every one is [`crate::COUNTRY_CODE_UNRESOLVED`].
     ///
@@ -453,9 +456,10 @@ impl<'a> EventDb<'a> {
     ///
     /// The event is already stored when a record of the same time and
     /// detection model holds a `DetectionEvent` serialized to identical
-    /// bytes, with the same `engine_instance` and `clustering_model_id` in
-    /// its stamp; the other stamp fields, `customer_id` among them, and the
-    /// country codes are not compared. Then nothing is written and the
+    /// bytes, its `site` included, with the same `engine_instance` and
+    /// `clustering_model_id` in its stamp; the other stamp fields,
+    /// `customer_id` among them, and the country codes are not compared. Then
+    /// nothing is written and the
     /// outcome is [`PutOutcome::AlreadyStored`]. Otherwise the event is stored
     /// as [`EventDb::put`] stores it and the outcome is [`PutOutcome::Stored`]
     /// with its key. An event that can never be stored — it cannot be

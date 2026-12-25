@@ -1100,6 +1100,7 @@ pub(crate) fn raw_event_event(time: Timestamp, sensor: &str, body: RawEventBody)
         score: 0.75,
         detail: Detail::NonBrowser,
         origin: None,
+        site: None,
     }
 }
 
@@ -1208,6 +1209,7 @@ pub(crate) fn subject_event(
             proto: 6,
         }),
         origin: None,
+        site: None,
     }
 }
 

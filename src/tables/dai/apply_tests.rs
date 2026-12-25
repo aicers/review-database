@@ -4,8 +4,8 @@
 use std::{cell::Cell, collections::BTreeMap, net::IpAddr, rc::Rc, sync::LazyLock};
 
 use review_protocol::types::{
-    DaiDhcpMsg, DaiDnsNameSource, DaiObservation, DaiObservationBatch, DaiObservationBody,
-    DaiObservationKind as Kind, DaiSide, DaiSoftwareSource,
+    DaiChannel, DaiDhcpMsg, DaiDnsNameSource, DaiObservation, DaiObservationBatch,
+    DaiObservationBody, DaiObservationKind as Kind, DaiSide, DaiSoftwareSource,
 };
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -616,9 +616,22 @@ fn enqueue_in(
     first: i64,
     last: i64,
 ) {
+    enqueue_channel_in(dai, sensor, slot, None, body, first, last);
+}
+
+/// Queues, as [`enqueue_in`] does, an observation that names `channel`.
+fn enqueue_channel_in(
+    dai: &Dai<'_>,
+    sensor: &str,
+    slot: i64,
+    channel: Option<&DaiChannel>,
+    body: &DaiObservationBody,
+    first: i64,
+    last: i64,
+) {
     let kind = super::observation::body_kind(body);
     let hash = identifier_hash(body).unwrap();
-    let key = pending_key(sensor, slot, kind, &hash);
+    let key = pending_key(sensor, slot, kind, &hash, channel);
     dai.write(|txn| {
         let row = match Dai::get_row::<SeenRow>(txn, &dai.pending, &key)? {
             Some(stored) => stored.widened(body, first, last),
@@ -734,6 +747,7 @@ fn a_folded_slot_is_applied() {
         last_seen: t(10),
         count: 1,
         body: Lease::ack(t(10), "10.0.0.1", 1).body(),
+        channel: None,
     };
     let batch = DaiObservationBatch {
         restore_generation: f.store.dai_restore_generation().unwrap(),
@@ -2638,6 +2652,7 @@ fn customer_deletion_deletes_an_address_over_several_transactions() {
 mod account_tests;
 mod address_site_tests;
 mod arp_tests;
+mod channel_tests;
 mod classify_tests;
 mod coverage_tests;
 mod dhcpv6_tests;

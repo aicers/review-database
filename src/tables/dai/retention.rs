@@ -205,12 +205,12 @@ impl Dai<'_> {
     }
 
     /// Folds the per-slot observations whose slot started more than 7 days
-    /// before `now` into the summaries, deleting them; each row's summary
-    /// write and deletion are one transaction.
+    /// before `now` into the summaries, each into that of its channel, deleting
+    /// them; each row's summary write and deletion are one transaction.
     fn fold_observations(&self, now: i64) -> Result<()> {
         let oldest = now.saturating_sub(PER_SLOT_AGE);
         let old = |key: &[u8]| -> Result<bool> {
-            let (_, _, slot_start, _) = decode_observation_key(key)?;
+            let (_, _, slot_start, _, _) = decode_observation_key(key)?;
             Ok(slot_start < oldest)
         };
         let rows = self.scan_rows(&self.observations, &[], |key, _| old(key))?;
@@ -221,8 +221,8 @@ impl Dai<'_> {
                     else {
                         continue;
                     };
-                    let (sensor, kind, _, hash) = decode_observation_key(key)?;
-                    let summary = summary_key(&sensor, kind, &hash);
+                    let (sensor, kind, _, hash, channel) = decode_observation_key(key)?;
+                    let summary = summary_key(&sensor, kind, &hash, channel.as_ref());
                     let folded = match Self::get_row::<SeenRow>(txn, &self.summaries, &summary)? {
                         Some(stored) => stored.widened(&row.body, row.first_seen, row.last_seen),
                         None => SeenRow {
@@ -248,12 +248,12 @@ impl Dai<'_> {
     fn expire_pending(&self, now: i64) -> Result<()> {
         let oldest = now.saturating_sub(RECENT_AGE);
         let rows = self.scan_rows(&self.pending, &[], |key, _| {
-            let (_, slot_start, _, _) = decode_pending_key(key)?;
+            let (_, slot_start, _, _, _) = decode_pending_key(key)?;
             Ok(slot_start < oldest)
         })?;
         let mut by_sensor: BTreeMap<String, Vec<Box<[u8]>>> = BTreeMap::new();
         for (key, _) in rows {
-            let (sensor, _, _, _) = decode_pending_key(&key)?;
+            let (sensor, ..) = decode_pending_key(&key)?;
             by_sensor.entry(sensor).or_default().push(key);
         }
         for (sensor, keys) in by_sensor {
@@ -265,7 +265,7 @@ impl Dai<'_> {
                         if Self::get_row::<SeenRow>(txn, &self.pending, key)?.is_none() {
                             continue;
                         }
-                        let (_, _, kind, _) = decode_pending_key(key)?;
+                        let (_, _, kind, _, _) = decode_pending_key(key)?;
                         Self::delete_row(txn, &self.pending, key)?;
                         deleted += 1;
                         kinds.insert(super::kind_number(kind));
@@ -305,7 +305,7 @@ impl Dai<'_> {
         Self::get_row::<i64>(txn, &self.earliest_pending, &key)?;
         let mut earliest = None;
         for (pending, _) in Self::scan(&self.pending, txn, &sensor_key(sensor))? {
-            let (_, slot_start, row_kind, _) = decode_pending_key(&pending)?;
+            let (_, slot_start, row_kind, _, _) = decode_pending_key(&pending)?;
             if row_kind == kind {
                 earliest = Some(slot_start);
                 break;
@@ -442,7 +442,7 @@ impl Dai<'_> {
                     if Self::get_row::<SeenRow>(txn, &self.pending, key)?.is_none() {
                         continue;
                     }
-                    let (_, _, kind, _) = decode_pending_key(key)?;
+                    let (_, _, kind, _, _) = decode_pending_key(key)?;
                     Self::delete_row(txn, &self.pending, key)?;
                     kinds.insert(super::kind_number(kind));
                 }

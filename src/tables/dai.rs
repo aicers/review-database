@@ -44,7 +44,9 @@
 //! - `dai earliest pending`: the earliest slot start among the `dai pending`
 //!   rows of each (sensor, kind);
 //! - `dai observations`, `dai observation summaries` and `dai pending`: the
-//!   observations per slot, folded out of their slots, and not yet applied;
+//!   observations per slot, folded out of their slots, and not yet applied, each
+//!   keyed by sensor, kind, identifier hash and the channel it names, if any, and
+//!   the first and the last by slot start too;
 //! - `dai ip activity`: when each address of each customer's site was
 //!   active.
 //!
@@ -419,7 +421,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use ipnet::IpNet;
-use review_protocol::types::DaiObservationKind;
+use review_protocol::types::{DaiChannel, DaiObservationKind};
 use rocksdb::{IteratorMode, OptimisticTransactionDB, Transaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -1131,6 +1133,14 @@ impl SensorSite {
                 channel.input_port == input_port && channel.channel_vlan == channel_vlan
             })
             .map_or(&self.site, |channel| &channel.site)
+    }
+
+    /// Returns the site of an observation of the sensor: that of `channel`, the
+    /// channel it names, or of the sensor if it names none.
+    fn observation_site(&self, channel: Option<&DaiChannel>) -> &str {
+        channel.map_or(&self.site, |channel| {
+            self.channel_site(&channel.input_port, channel.channel_vlan)
+        })
     }
 
     /// Returns the sites of the sensor and of its listed channels, which can
@@ -2679,6 +2689,25 @@ impl<'d> Dai<'d> {
             .map(|(_, row)| row))
     }
 
+    /// Returns the assignment of `sensor` in the customer's network at the time
+    /// `time`, as `txn` sees it: that of its history, or the default site for the
+    /// sensor and all its channels if it has none at or before `time`. Returns
+    /// `None` if the customer has no default site either.
+    fn assignment_at(
+        &self,
+        txn: &Txn<'_>,
+        customer_id: u32,
+        sensor: &str,
+        time: i64,
+    ) -> Result<Option<SensorSite>> {
+        match self.history_site(txn, customer_id, sensor, time)? {
+            Some(row) => Ok(Some(row)),
+            None => Ok(self
+                .default_site_in(txn, customer_id)?
+                .map(|site| sensor_only(&site))),
+        }
+    }
+
     /// Returns the site token of `sensor` in the customer's network at the
     /// time `time`, or `None` if the customer has no default site.
     pub(crate) fn sensor_site(
@@ -2687,23 +2716,11 @@ impl<'d> Dai<'d> {
         sensor: &str,
         time: i64,
     ) -> Result<Option<String>> {
-        self.read(|txn| self.sensor_site_in(txn, customer_id, sensor, time))
-    }
-
-    /// Returns the site token of `sensor` in the customer's network at the
-    /// time `time`, as `txn` sees it, or `None` if the customer has no
-    /// default site.
-    fn sensor_site_in(
-        &self,
-        txn: &Txn<'_>,
-        customer_id: u32,
-        sensor: &str,
-        time: i64,
-    ) -> Result<Option<String>> {
-        match self.history_site(txn, customer_id, sensor, time)? {
-            Some(row) => Ok(Some(row.site)),
-            None => self.default_site_in(txn, customer_id),
-        }
+        self.read(|txn| {
+            Ok(self
+                .assignment_at(txn, customer_id, sensor, time)?
+                .map(|assignment| assignment.site))
+        })
     }
 
     /// Returns the site token of the channel of `sensor`, `input_port` and
@@ -2717,12 +2734,15 @@ impl<'d> Dai<'d> {
         channel_vlan: Option<u16>,
         time: i64,
     ) -> Result<Option<String>> {
-        self.read(
-            |txn| match self.history_site(txn, customer_id, sensor, time)? {
-                Some(row) => Ok(Some(row.channel_site(input_port, channel_vlan).to_string())),
-                None => self.default_site_in(txn, customer_id),
-            },
-        )
+        self.read(|txn| {
+            Ok(self
+                .assignment_at(txn, customer_id, sensor, time)?
+                .map(|assignment| {
+                    assignment
+                        .channel_site(input_port, channel_vlan)
+                        .to_string()
+                }))
+        })
     }
 
     /// Returns the token of the customer's default site as `txn` sees it, or
@@ -3233,8 +3253,7 @@ fn check_site_name(name: &str) -> Result<(), DaiConfigError> {
     Ok(())
 }
 
-/// The assignment of a sensor in `site` without listed channels.
-#[cfg(test)]
+/// Returns the assignment of a sensor in `site` without listed channels.
 fn sensor_only(site: &str) -> SensorSite {
     SensorSite {
         site: site.to_string(),
