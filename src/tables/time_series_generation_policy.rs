@@ -16,11 +16,51 @@
 //! The spec of a policy is checked as it is inserted and as a draft is
 //! updated, against the network raw event kinds, the time-series type
 //! catalog, the customer's networks and the customer's device identification
-//! (DAI) sites, within which its `sensors` must lie; see
-//! [`TimeSeriesGenerationPolicyError`]. The site check reads and increments
-//! the customer's `dai site policy guard` row first, as every write of the
-//! customer's sites does, so a policy save and a site change racing for one
-//! customer conflict and the retried one checks again.
+//! (DAI) sites; see [`TimeSeriesGenerationPolicyError`].
+//!
+//! # The site of a policy
+//!
+//! Every policy has one site of its customer, whose records alone it is meant
+//! to count, and a history of that site: rows of an effective time and a site
+//! ([`PolicySite`]). The site of the policy is that of the last row, which can
+//! be scheduled, that is, effective only later. This crate stores the site;
+//! the generator filters the records by it.
+//!
+//! A policy counts, of each of its sensors, the channels its site lists and,
+//! if the sensor itself is in the site, the channels no site lists. Its
+//! sensors can be in several sites, but each must be in the policy's site or
+//! have a listed channel in it. This is checked against the site table as
+//! stored, which includes changes scheduled for the next 5-minute boundary,
+//! and not against the assignment in effect.
+//!
+//! - **Insert.** The site is the one given, or else the only one that the
+//!   sensors and all their listed channels are in. If they are in several, a
+//!   site must be given. The history is one row effective at `i64::MIN`,
+//!   because a policy counts stored records from the beginning.
+//! - **Update of a draft.** The site changes to the one given. If none is
+//!   given, a draft whose sensors stay as they are keeps its site, and one
+//!   whose sensors change gets it as an insert does. Changing the site or the
+//!   sensors replaces the whole history with one row at `i64::MIN`; any other
+//!   update keeps the history. The order of the sensors does not count as a
+//!   change of them here.
+//! - **Update of a fixed policy.** The site cannot change.
+//! - **Write of the customer's site table.** A policy, draft or fixed, keeps
+//!   its site, follows its records to another one, or blocks the write; see
+//!   [`DaiSiteWriteCheck`](crate::DaiSiteWriteCheck). Following
+//!   adds a row effective at the next 5-minute boundary and replaces one
+//!   already there.
+//!
+//! The history is not trimmed. A save for a customer that has no stored site
+//! creates its default site in the same transaction.
+//!
+//! The site check reads and increments the customer's `dai site policy guard`
+//! row first, as every write of the customer's sites does, so a policy save
+//! and a site change racing for one customer conflict and the retried one
+//! checks again. Assigning, fixing and deleting a policy, and renaming a fixed
+//! one, do not take the guard. A site write reads each policy it moves for
+//! update, so these conflict with it on the policy itself.
+//!
+//! # Transactions
 //!
 //! Every writer is one optimistic transaction, retried from the start on a
 //! commit conflict; a refusal returns without committing and changes
@@ -51,9 +91,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{
-    Clock, Dai, EngineInstanceRow, EngineInstances, IndexedRefusal, Model, ModelInstance,
-    ModelMethod, OwnedNetworkTable, TrainingDefinition, TrainingDefinitions, UniqueKey,
-    engine_instance_key, now_nanos,
+    Dai, EngineInstanceRow, EngineInstances, IndexedRefusal, Model, ModelInstance, ModelMethod,
+    OwnedNetworkTable, TrainingDefinition, TrainingDefinitions, UniqueKey, engine_instance_key,
 };
 use crate::{
     Agent, AgentConfig, AgentKind, EXCLUSIVE, Indexable, IndexedMap, IndexedMapUpdate,
@@ -147,6 +186,62 @@ pub struct TimeSeriesGenerationPolicy {
     pub data_store: Option<String>,
     #[serde(with = "crate::timestamp::ts_nanoseconds_saturating")]
     pub creation_time: Timestamp,
+    /// The token of the policy's site, the one of the last row of
+    /// `site_history`. It can be scheduled, and not be in effect yet.
+    // The site and its history are last, so that a row stored without them
+    // always ends early when read.
+    pub site: String,
+    /// The sites the policy has had, in the order of their effective times,
+    /// which are distinct. The first row of a new policy is effective at
+    /// `i64::MIN`.
+    pub site_history: Vec<PolicySite>,
+}
+
+impl TimeSeriesGenerationPolicy {
+    /// Gives the policy the site `site` from the beginning, in place of its
+    /// whole history.
+    fn reset_site(&mut self, site: String) {
+        self.site_history = vec![PolicySite {
+            effective_time: i64::MIN,
+            site: site.clone(),
+        }];
+        self.site = site;
+    }
+
+    /// Gives the policy the site `site` from `effective_time` on, in place of
+    /// any row effective then or later.
+    fn move_to_site(&mut self, site: &str, effective_time: i64) {
+        self.site_history
+            .retain(|row| row.effective_time < effective_time);
+        self.site_history.push(PolicySite {
+            effective_time,
+            site: site.to_string(),
+        });
+        self.site = site.to_string();
+    }
+
+    /// Returns whether `site` is the policy's site in the row in effect at
+    /// `now` or in a later one.
+    pub(super) fn has_site_from(&self, site: &str, now: i64) -> bool {
+        let in_effect = self
+            .site_history
+            .partition_point(|row| row.effective_time <= now)
+            .saturating_sub(1);
+        self.site_history
+            .iter()
+            .skip(in_effect)
+            .any(|row| row.site == site)
+    }
+}
+
+/// A row of the site history of a time series generation policy.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PolicySite {
+    /// When the site takes effect, in nanoseconds since the UNIX epoch;
+    /// `i64::MIN` for a site the policy has from the beginning.
+    pub effective_time: i64,
+    /// The token of the site.
+    pub site: String,
 }
 
 impl FromKeyValue for TimeSeriesGenerationPolicy {
@@ -216,8 +311,8 @@ pub enum PolicyState {
     Fixed,
 }
 
-/// A time series generation policy to insert: its name, its generation spec
-/// and its customer.
+/// A time series generation policy to insert: its name, its generation spec,
+/// its customer and its site.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NewTimeSeriesGenerationPolicy {
     pub name: String,
@@ -234,6 +329,11 @@ pub struct NewTimeSeriesGenerationPolicy {
     pub sensors: Vec<String>,
     pub time_series_type: Option<TimeSeriesTypeRef>,
     pub customer_id: u32,
+    /// The token of the policy's site. `None` for the only site the sensors
+    /// and all their listed channels are in; if they are in several, the
+    /// policy is refused with
+    /// [`SiteRequired`](TimeSeriesGenerationPolicyError::SiteRequired).
+    pub site: Option<String>,
 }
 
 /// What uses a time series generation policy, by naming its decimal ID as a
@@ -323,11 +423,11 @@ fn list_uses(uses: &[PolicyUse]) -> String {
 ///
 /// The spec checks run as a policy is inserted and as a draft is updated, in
 /// the order of the variants from `UnsupportedRawEventKind` to
-/// `SensorsSpanSites`, and the first that fails is returned. The site
-/// condition, `SensorsSpanSites`, is the last of them, checked inside the
-/// transaction that writes the policy; an update that leaves a fixed
-/// policy's spec as it is does not check it, and neither do the other
-/// writers.
+/// `SiteRequired`, and the first that fails is returned. The site checks,
+/// `UnknownSite`, `SensorsNotInSite` and `SiteRequired`, are the last of
+/// them, made inside the transaction that writes the policy; an update that
+/// leaves a fixed policy's spec as it is does not make them, and neither do
+/// the other writers.
 ///
 /// The name checks, `EmptyName` and then `NameTaken`, run after every spec
 /// check. [`IndexedTable::update`] says where `NotFound`, `Changed` and
@@ -346,7 +446,7 @@ pub enum TimeSeriesGenerationPolicyError {
          updating it"
     )]
     Changed { id: u32 },
-    /// An update changes the generation spec of a fixed policy.
+    /// An update changes the generation spec or the site of a fixed policy.
     #[error("time series generation policy {id} is fixed; only its name can change")]
     SpecFixed { id: u32 },
     /// An assignment names a draft without fixing it.
@@ -436,18 +536,35 @@ pub enum TimeSeriesGenerationPolicyError {
     /// `Intranet` or `Gateway` network.
     #[error("customer {customer_id} has no Intranet or Gateway network to group by")]
     NoInternalNetwork { customer_id: u32 },
-    /// The policy's sensors are in more than one site of its customer, under
-    /// the assignment in effect at the time of the save or under the one the
-    /// site table states, which takes effect at the next 5-minute boundary.
+    /// The site given is not a site of the policy's customer.
+    #[error("customer {customer_id} has no site {site:?}")]
+    UnknownSite { customer_id: u32, site: String },
+    /// Sensors of the policy are not in the policy's site and have no listed
+    /// channel in it, as the customer's site table is stored, which includes
+    /// changes that take effect at the next 5-minute boundary.
     #[error(
-        "the sensors of the policy are in more than one site of customer {customer_id}: {}",
+        "neither the sensor nor a channel of it is in site {site:?} of customer {customer_id}: {}",
+        sensors.join(", ")
+    )]
+    SensorsNotInSite {
+        customer_id: u32,
+        site: String,
+        /// Each such sensor, in the policy's order.
+        sensors: Vec<String>,
+    },
+    /// No site is given, and the policy's sensors and their listed channels
+    /// are in more than one site of its customer, as the site table is
+    /// stored: one of the sites has to be chosen.
+    #[error(
+        "the sensors of the policy and their channels are in more than one site of customer \
+         {customer_id}: {}; choose one",
         list_sites(sites)
     )]
-    SensorsSpanSites {
+    SiteRequired {
         customer_id: u32,
-        /// Each site token of the failing assignment, the one in effect when
-        /// both fail, with the policy's sensors in it; sites ordered by
-        /// token, sensors in the policy's order.
+        /// Each site token with the policy's sensors that are in the site or
+        /// have a listed channel in it; sites ordered by token, sensors in
+        /// the policy's order.
         sites: Vec<(String, Vec<String>)>,
     },
     /// The name of a new policy, or the new name of a policy, is empty.
@@ -496,8 +613,11 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// Data Store, and returns its ID.
     ///
     /// The spec is checked first; the customer's networks, and its DAI sites
-    /// for the site condition, are read in the transaction that writes the
-    /// policy.
+    /// for the site of the policy, are read in the transaction that writes
+    /// the policy. The policy gets the site given, or else the only one its
+    /// sensors and all their listed channels are in, from the beginning: its
+    /// history is one row effective at `i64::MIN`. If the customer has no
+    /// stored site, its default site is created in the same transaction.
     ///
     /// # Errors
     ///
@@ -507,17 +627,15 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// any customer, has the name. Returns an error, and changes nothing, if
     /// the database operation fails.
     pub fn insert(&self, policy: NewTimeSeriesGenerationPolicy) -> Result<u32> {
-        self.insert_with_catalog(policy, time_series_types(), &now_nanos)
+        self.insert_with_catalog(policy, time_series_types())
     }
 
     /// Inserts a new policy as [`insert`](Self::insert) does, checking a
-    /// policy made from a type against `catalog` and the site condition at
-    /// the time `clock` gives in each attempt of the transaction.
+    /// policy made from a type against `catalog`.
     pub(crate) fn insert_with_catalog(
         &self,
         policy: NewTimeSeriesGenerationPolicy,
         catalog: &[TimeSeriesType],
-        clock: &dyn Clock,
     ) -> Result<u32> {
         let networks = self.customer_networks()?;
         let dai = self.dai()?;
@@ -541,15 +659,24 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
             assignee: None,
             data_store: None,
             creation_time: Timestamp::now(),
+            // Set in the transaction, which reads the customer's sites.
+            site: String::new(),
+            site_history: Vec::new(),
         };
         check_spec(&record, catalog)?;
         self.write(|txn| {
             dai.lock_customer(txn, record.customer_id)?;
-            let now = clock.now()?;
             check_internal_network(&networks, txn, &record)?;
-            dai.check_policy_sites(txn, record.customer_id, &record.sensors, now)?;
+            let site = dai.policy_site(
+                txn,
+                record.customer_id,
+                &record.sensors,
+                policy.site.as_deref(),
+            )?;
+            let mut placed = record.clone();
+            placed.reset_site(site);
             self.indexed_map
-                .insert_with_transaction(record.clone(), txn)
+                .insert_with_transaction(placed, txn)
                 .map_err(|error| name_refusal(error, &record.name))
         })
     }
@@ -557,11 +684,19 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// Updates the `TimeSeriesGenerationPolicy` from `old` to `new`, given
     /// `id`.
     ///
-    /// Only the name and the generation spec change. The stored policy is
-    /// read first, as its state and customer decide the checks. The spec of
-    /// a [`PolicyState::Draft`] policy is checked as [`insert`](Self::insert)
-    /// checks it, in the same transaction as the write. The spec of a
-    /// [`PolicyState::Fixed`] policy cannot change, and is not checked.
+    /// Only the name, the generation spec and the site change. The stored
+    /// policy is read first, as its state and customer decide the checks. The
+    /// spec of a [`PolicyState::Draft`] policy is checked as
+    /// [`insert`](Self::insert) checks it, in the same transaction as the
+    /// write. The spec and the site of a [`PolicyState::Fixed`] policy cannot
+    /// change, and are not checked.
+    ///
+    /// If `new` gives no site, a policy whose sensors stay as they are keeps
+    /// its site, and a draft whose sensors change gets it as
+    /// [`insert`](Self::insert) finds it. A change of the site or of the
+    /// sensors of a draft replaces its whole site history with one row
+    /// effective at `i64::MIN`; any other update keeps the history. If `old`
+    /// gives no site, the stored one is not compared.
     ///
     /// # Errors
     ///
@@ -572,26 +707,25 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// Otherwise, checked in this order: `EmptyName`; `NotFound` if no
     /// policy has the ID; `Changed` if the stored policy is not `old`;
     /// `NameTaken`; `SpecFixed` if the policy is fixed and `new` has another
-    /// spec. Returns an error, and changes nothing, if the database
-    /// operation fails.
+    /// spec or gives another site. Returns an error, and changes nothing, if
+    /// the database operation fails.
     pub fn update(&mut self, id: u32, old: &Update, new: &Update) -> Result<()> {
-        self.update_with_catalog(id, old, new, time_series_types(), &now_nanos)
+        self.update_with_catalog(id, old, new, time_series_types())
     }
 
     /// Updates the policy as [`update`](Self::update) does, checking a draft
-    /// made from a type against `catalog` and the site condition of a draft
-    /// at the time `clock` gives in each attempt of the transaction.
+    /// made from a type against `catalog`.
     pub(crate) fn update_with_catalog(
         &self,
         id: u32,
         old: &Update,
         new: &Update,
         catalog: &[TimeSeriesType],
-        clock: &dyn Clock,
     ) -> Result<()> {
         let networks = self.customer_networks()?;
         let dai = self.dai()?;
-        self.write_by_index(|txn| {
+        self.write_by_id(id, |txn| {
+            let mut new = Cow::Borrowed(new);
             // An unknown ID, a stored policy that is not `old`, and an empty
             // or a taken name are refused by the write below, whose refusals
             // `update_refusal` gives their types; a fixed policy's spec is
@@ -600,15 +734,21 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
                 && stored.state == PolicyState::Draft
                 && old.verify(&stored)
             {
+                let kept = same_sensors(&new.sensors, &stored.sensors).then(|| stored.site.clone());
                 let updated = new.apply(stored)?;
                 check_spec(&updated, catalog)?;
                 dai.lock_customer(txn, updated.customer_id)?;
-                let now = clock.now()?;
                 check_internal_network(&networks, txn, &updated)?;
-                dai.check_policy_sites(txn, updated.customer_id, &updated.sensors, now)?;
+                let site = dai.policy_site(
+                    txn,
+                    updated.customer_id,
+                    &updated.sensors,
+                    new.site.as_deref().or(kept.as_deref()),
+                )?;
+                new.to_mut().site = Some(site);
             }
             self.indexed_map
-                .update_with_transaction(id, old, new, txn)
+                .update_with_transaction(id, old, new.as_ref(), txn)
                 .map_err(|error| update_refusal(error, id, &new.name))
         })
     }
@@ -816,6 +956,29 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
         Ok(())
     }
 
+    /// Gives the policy `id` the site `site` from `effective_time` on, within
+    /// `txn`, and leaves everything else of it as it is.
+    ///
+    /// The index and the policy are read for update, so a concurrent change,
+    /// rename or deletion of the policy conflicts with `txn` whichever
+    /// commits first. A policy deleted before is left deleted.
+    pub(super) fn move_in_transaction(
+        &self,
+        txn: &Txn<'_>,
+        id: u32,
+        site: &str,
+        effective_time: i64,
+    ) -> Result<()> {
+        let Some(mut policy) = self
+            .get_by_id_in_transaction(id, txn)
+            .with_context(|| format!("cannot read time series generation policy {id}"))?
+        else {
+            return Ok(());
+        };
+        policy.move_to_site(site, effective_time);
+        self.put_row(txn, &policy)
+    }
+
     /// Returns the policies assigned to `instance`, in name order.
     pub(crate) fn assigned_to(
         &self,
@@ -981,20 +1144,26 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
         })
     }
 
-    /// Runs `attempt` as [`write`](Self::write) does, and also from the
-    /// start if it fails after the index changed during it.
+    /// Runs `attempt`, a write of the policy `id`, as [`write`](Self::write)
+    /// does, and also from the start if it fails after the index or the
+    /// policy changed during it.
     ///
-    /// The index and the row it leads to are read one after the other. If
-    /// the policy is renamed or deleted in between, the row is missing or
-    /// another policy's, and what `attempt` returns is not a refusal of
-    /// either state. A commit would find the conflict; a refusal never gets
-    /// there.
-    fn write_by_index<T>(&self, mut attempt: impl FnMut(&Txn<'_>) -> Result<T>) -> Result<T> {
+    /// The index, the row it leads to and the customer's sites are read one
+    /// after the other. If the policy is renamed or deleted in between, the
+    /// row is missing or another policy's, and if a site write moves it, the
+    /// sites are not those its stored site is of. What `attempt` returns is
+    /// then not a refusal of either state. A commit would find the conflict;
+    /// a refusal never gets there.
+    fn write_by_id<T>(&self, id: u32, mut attempt: impl FnMut(&Txn<'_>) -> Result<T>) -> Result<T> {
+        // An ID the index does not have reads as an error, and is refused by
+        // the write.
+        let stored = || self.get_by_id(id).ok().flatten();
         self.write(|txn| {
             let index = self.index_row(txn)?;
+            let policy = stored();
             attempt(txn).or_else(|error| {
-                if self.index_row(txn).is_ok_and(|now| now != index) {
-                    bail!("Resource busy: the time series generation policy index changed");
+                if self.index_row(txn).is_ok_and(|now| now != index) || stored() != policy {
+                    bail!("Resource busy: the time series generation policy changed");
                 }
                 Err(error)
             })
@@ -1337,7 +1506,16 @@ fn collect_uses(
     uses
 }
 
-/// The name and the generation spec of a policy, for
+/// Returns whether two lists of distinct sensors name the same ones, in
+/// whatever order.
+fn same_sensors(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && {
+        let names: HashSet<&String> = a.iter().collect();
+        b.iter().all(|sensor| names.contains(sensor))
+    }
+}
+
+/// The name, the generation spec and the site of a policy, for
 /// [`IndexedTable::update`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Update {
@@ -1354,11 +1532,17 @@ pub struct Update {
     pub dst_ip: Option<IpAddr>,
     pub sensors: Vec<String>,
     pub time_series_type: Option<TimeSeriesTypeRef>,
+    /// The token of the policy's site.
+    ///
+    /// `None` in the old value does not compare the site. In the new value it
+    /// keeps the site while the sensors stay as they are, and otherwise finds
+    /// it as [`NewTimeSeriesGenerationPolicy::site`] describes.
+    pub site: Option<String>,
 }
 
 impl Update {
-    /// Returns whether the generation spec is that of `value`; the name is
-    /// not part of it.
+    /// Returns whether the generation spec is that of `value`, and the site
+    /// too if one is given; the name is not part of it.
     fn same_spec(&self, value: &TimeSeriesGenerationPolicy) -> bool {
         self.raw_event_kind == value.raw_event_kind
             && self.measure == value.measure
@@ -1372,6 +1556,7 @@ impl Update {
             && self.dst_ip == value.dst_ip
             && self.sensors == value.sensors
             && self.time_series_type == value.time_series_type
+            && self.site.as_ref().is_none_or(|site| *site == value.site)
     }
 }
 
@@ -1391,6 +1576,7 @@ impl From<TimeSeriesGenerationPolicy> for Update {
             dst_ip: input.dst_ip,
             sensors: input.sensors,
             time_series_type: input.time_series_type,
+            site: Some(input.site),
         }
     }
 }
@@ -1402,11 +1588,17 @@ impl IndexedMapUpdate for Update {
         Some(Cow::Borrowed(self.name.as_bytes()))
     }
 
-    /// Applies the name and the generation spec to the stored `value`,
-    /// refusing a change of a fixed policy's spec.
+    /// Applies the name, the generation spec and the site, if one is given, to
+    /// the stored `value`, refusing a change of a fixed policy's spec or site.
+    ///
+    /// A change of the site or of the sensors restarts the site history.
     fn apply(&self, mut value: Self::Entry) -> Result<Self::Entry, anyhow::Error> {
         if value.state == PolicyState::Fixed && !self.same_spec(&value) {
             return Err(TimeSeriesGenerationPolicyError::SpecFixed { id: value.id }.into());
+        }
+        let site = self.site.as_ref().unwrap_or(&value.site);
+        if *site != value.site || !same_sensors(&self.sensors, &value.sensors) {
+            value.reset_site(site.clone());
         }
         value.name.clone_from(&self.name);
         value.raw_event_kind = self.raw_event_kind;
@@ -1669,6 +1861,7 @@ mod test {
             sensors: vec![SENSOR_NAME.to_string()],
             time_series_type: None,
             customer_id: CUSTOMER,
+            site: None,
         }
     }
 
@@ -1709,6 +1902,17 @@ mod test {
             assignee: Some(instance(5, "crusher@sensor-node-1")),
             data_store: Some("001.giganto.store-node".to_string()),
             creation_time,
+            site: "k3v9x2ab".to_string(),
+            site_history: vec![
+                PolicySite {
+                    effective_time: i64::MIN,
+                    site: "a0b1c2d3".to_string(),
+                },
+                PolicySite {
+                    effective_time: 1_700_000_100_000_000_000,
+                    site: "k3v9x2ab".to_string(),
+                },
+            ],
         }
     }
 
@@ -1764,6 +1968,15 @@ mod test {
         assert_eq!(policy.data_store, None);
         assert_eq!(policy.customer_id, CUSTOMER);
         assert_eq!(policy.sensors, [SENSOR_NAME]);
+        let sites = f.store.dai_sites(CUSTOMER).unwrap();
+        let default = sites.first().unwrap().token.clone();
+        assert_eq!(
+            policy.site_history,
+            [PolicySite {
+                effective_time: i64::MIN,
+                site: default.clone(),
+            }]
+        );
         let new = new_policy("a");
         let stored: TimeSeriesGenerationPolicyUpdate = policy.into();
         assert_eq!(
@@ -1782,6 +1995,7 @@ mod test {
                 dst_ip: new.dst_ip,
                 sensors: new.sensors,
                 time_series_type: new.time_series_type,
+                site: Some(default),
             }
         );
     }
@@ -1805,6 +2019,7 @@ mod test {
             dst_ip: None,
             sensors: vec![OTHER_SENSOR_NAME.to_string(), SENSOR_NAME.to_string()],
             time_series_type: None,
+            site: None,
         };
 
         f.table().update(id, &old, &new).unwrap();
@@ -1845,7 +2060,8 @@ mod test {
         f.table().fix(id).unwrap();
         let old: TimeSeriesGenerationPolicyUpdate = f.policy(id).into();
 
-        let changes: [fn(&mut TimeSeriesGenerationPolicyUpdate); 12] = [
+        let changes: [fn(&mut TimeSeriesGenerationPolicyUpdate); 13] = [
+            |u| u.site = Some("nosuch00".to_string()),
             |u| u.raw_event_kind = RawEventKind::Http,
             |u| u.measure = Measure::Sum(ConnField::OrigBytes),
             |u| u.group_by = None,
@@ -2577,7 +2793,7 @@ mod test {
 
     /// Inserts `policy`, checked against [`TEST_TYPES`].
     fn try_insert(f: &Fixture, policy: NewTimeSeriesGenerationPolicy) -> Result<u32> {
-        f.table().insert_with_catalog(policy, TEST_TYPES, &0)
+        f.table().insert_with_catalog(policy, TEST_TYPES)
     }
 
     /// Inserts `policy`, checked against [`TEST_TYPES`], asserting that it
@@ -2889,6 +3105,7 @@ mod test {
                     version: t.version,
                 }),
                 customer_id: CUSTOMER,
+                site: None,
             };
             let id = f
                 .table()
@@ -2930,6 +3147,7 @@ mod test {
                     version: 1,
                 }),
                 customer_id: CUSTOMER,
+                site: None,
             };
             let policy_id = f
                 .table()
@@ -3335,7 +3553,7 @@ mod test {
         let old: TimeSeriesGenerationPolicyUpdate = f.policy(id).into();
         let stored = f.policy(id);
         let update = |new: &TimeSeriesGenerationPolicyUpdate| {
-            f.table().update_with_catalog(id, &old, new, TEST_TYPES, &0)
+            f.table().update_with_catalog(id, &old, new, TEST_TYPES)
         };
         let ip = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
         let type_ref = typed_policy("").time_series_type;
@@ -3457,7 +3675,7 @@ mod test {
             ..ungrouped.clone()
         };
         f.table()
-            .update_with_catalog(id, &ungrouped, &typed_update, TEST_TYPES, &0)
+            .update_with_catalog(id, &ungrouped, &typed_update, TEST_TYPES)
             .unwrap();
         let policy = f.policy(id);
         assert!(typed_update.verify(&policy));

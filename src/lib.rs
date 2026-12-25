@@ -153,27 +153,28 @@ pub use self::tables::{
     DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage,
     DaiFeedRequest, DaiFieldChange, DaiFingerprintExport, DaiFingerprintExportRow,
     DaiFingerprintKind, DaiFingerprintLabel, DaiFingerprintLabelError, DaiFingerprintLabelFields,
-    DaiFingerprintPageKey, DaiGapCause, DaiGradeFloor, DaiHostAdministrator, DaiHostAdministrators,
-    DaiHostBacklog, DaiHostCollectionStatus, DaiHostEndpointCount, DaiHostExtractor, DaiHostGap,
-    DaiHostGapCause, DaiHostPage, DaiHostPort, DaiHostReadError, DaiHostSnapshotOutcome,
-    DaiHostSoftware, DaiHostState, DaiHostTableRows, DaiHostTableSource, DaiIdentifier,
-    DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome, DaiImportRow, DaiImportRowError,
-    DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter, DaiIpDeviceRow, DaiKindReceipt,
-    DaiLocalAccount, DaiLogon, DaiLogonEndReason, DaiLogonKey, DaiLogonSession, DaiLogonSessionKey,
-    DaiMacEndpoint, DaiMergeRun, DaiMergeValue, DaiMobileInServerRangeSettings, DaiNameById,
-    DaiNameSource, DaiNames, DaiNamesByIdError, DaiNetbiosLearned, DaiNetbiosRealm,
-    DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites, DaiNetworks, DaiNotJudgedReason,
-    DaiObservationKindSetting, DaiObservedAttribute, DaiOperatorPrivilege, DaiOrigin, DaiPage,
-    DaiPageDirection, DaiPageRequest, DaiPastIp, DaiPendingHead, DaiPrivilegedDomain,
-    DaiPrivilegedGroup, DaiPrivilegedGroupAddedSettings, DaiRangeCandidate,
-    DaiRangeCandidateEvidence, DaiRangeError, DaiRecomputeState, DaiRelaySite, DaiRelaySites,
-    DaiReportedEndpoint, DaiResolveAnswer, DaiResolveError, DaiResolveItem, DaiResolveItemError,
-    DaiResolveOptions, DaiResolveWhen, DaiResolvedAccount, DaiResolvedEndpoint, DaiSearchMatch,
-    DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount,
-    DaiServerRange, DaiService, DaiSettings, DaiSettingsUpdate, DaiSharedFingerprint, DaiSharedIp,
-    DaiSharedIpCandidate, DaiSharedIpCandidateError, DaiSharedIpCandidateState, DaiSharedIpEntry,
-    DaiSharedIps, DaiSharedMac, DaiSharedName, DaiSite, DaiSiteActiveQuery, DaiSiteCollection,
-    DaiSiteCoverage, DaiSiteUpdate, DaiSitesInUse, DaiSoftware, DaiSoftwareProduct,
+    DaiFingerprintPageKey, DaiFollowedSite, DaiFollowingPolicy, DaiGapCause, DaiGradeFloor,
+    DaiHostAdministrator, DaiHostAdministrators, DaiHostBacklog, DaiHostCollectionStatus,
+    DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause, DaiHostPage, DaiHostPort,
+    DaiHostReadError, DaiHostSnapshotOutcome, DaiHostSoftware, DaiHostState, DaiHostTableRows,
+    DaiHostTableSource, DaiIdentifier, DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome,
+    DaiImportRow, DaiImportRowError, DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter,
+    DaiIpDeviceRow, DaiKindReceipt, DaiLocalAccount, DaiLogon, DaiLogonEndReason, DaiLogonKey,
+    DaiLogonSession, DaiLogonSessionKey, DaiMacEndpoint, DaiMergeRun, DaiMergeValue,
+    DaiMobileInServerRangeSettings, DaiNameById, DaiNameSource, DaiNames, DaiNamesByIdError,
+    DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites,
+    DaiNetworks, DaiNotJudgedReason, DaiObservationKindSetting, DaiObservedAttribute,
+    DaiOperatorPrivilege, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiPastIp,
+    DaiPendingHead, DaiPrivilegedDomain, DaiPrivilegedGroup, DaiPrivilegedGroupAddedSettings,
+    DaiRangeCandidate, DaiRangeCandidateEvidence, DaiRangeError, DaiRecomputeState, DaiRelaySite,
+    DaiRelaySites, DaiReportedEndpoint, DaiResolveAnswer, DaiResolveError, DaiResolveItem,
+    DaiResolveItemError, DaiResolveOptions, DaiResolveWhen, DaiResolvedAccount,
+    DaiResolvedEndpoint, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget,
+    DaiSensorCollection, DaiServerDailyCount, DaiServerRange, DaiService, DaiSettings,
+    DaiSettingsUpdate, DaiSharedFingerprint, DaiSharedIp, DaiSharedIpCandidate,
+    DaiSharedIpCandidateError, DaiSharedIpCandidateState, DaiSharedIpEntry, DaiSharedIps,
+    DaiSharedMac, DaiSharedName, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSiteCoverage,
+    DaiSiteUpdate, DaiSiteWriteCheck, DaiSitesInUse, DaiSoftware, DaiSoftwareProduct,
     DaiSoftwareProductVersion, DaiStatedDomain, DaiStoreOutcome, DaiSubjectKind, DaiSubnetCoverage,
     DaiTimeRange, DaiUnknownFingerprint, DaiUnknownSiteNetwork, DaiValueChange, DaiVdiState,
     DaiVerdict, DetectorSourceStatus, DetectorState, DetectorStatus, EngineDetectorRef,
@@ -189,17 +190,18 @@ pub use self::tables::{
     OperationOnFailure, OperationOutcome, OperationPhase, OperationRetentionBound,
     OperationRetryPolicy, OutlierInfo, OutlierInfoKey, OutlierInfoValue, OwnedNetwork,
     OwnedNetworkSet, OwnedNetworkTable, PacketAttr, PacketHold, PacketHoldError, PacketHoldTable,
-    PolicyState, PolicyUse, PortAllocation, PortAllocationError, PortOwner, PreviousTraining,
-    PreviousTrainingResults, ProtocolPorts, ReplaceOutcome, ReplacedModel, ReportedRunState,
-    RequestKeyError, Response, ResponseKind, RetentionConfig, RetentionConfigUpdate, RoundOutcome,
-    RunId, RunKind, RunState, ScoreCondition, SensorRole, SentaEndpoint, SentaEndpointActiveList,
-    SentaEndpointActiveListEntry, SentaEndpointActiveListTable, SentaEndpointAddressRoot,
-    SentaEndpointCommand, SentaEndpointCommandState, SentaEndpointCurrentDocument,
-    SentaEndpointCustomer, SentaEndpointDeletionState, SentaEndpointDocumentResult,
-    SentaEndpointDocumentResultKey, SentaEndpointDocumentResultTable,
-    SentaEndpointEnrollmentAttempt, SentaEndpointEnrollmentResult, SentaEndpointError,
-    SentaEndpointEvent, SentaEndpointEventKey, SentaEndpointEventSource, SentaEndpointEventTable,
-    SentaEndpointGigantoEntry, SentaEndpointGigantoEntryTable, SentaEndpointGigantoLastReceived,
+    PolicySite, PolicyState, PolicyUse, PortAllocation, PortAllocationError, PortOwner,
+    PreviousTraining, PreviousTrainingResults, ProtocolPorts, ReplaceOutcome, ReplacedModel,
+    ReportedRunState, RequestKeyError, Response, ResponseKind, RetentionConfig,
+    RetentionConfigUpdate, RoundOutcome, RunId, RunKind, RunState, ScoreCondition, SensorRole,
+    SentaEndpoint, SentaEndpointActiveList, SentaEndpointActiveListEntry,
+    SentaEndpointActiveListTable, SentaEndpointAddressRoot, SentaEndpointCommand,
+    SentaEndpointCommandState, SentaEndpointCurrentDocument, SentaEndpointCustomer,
+    SentaEndpointDeletionState, SentaEndpointDocumentResult, SentaEndpointDocumentResultKey,
+    SentaEndpointDocumentResultTable, SentaEndpointEnrollmentAttempt,
+    SentaEndpointEnrollmentResult, SentaEndpointError, SentaEndpointEvent, SentaEndpointEventKey,
+    SentaEndpointEventSource, SentaEndpointEventTable, SentaEndpointGigantoEntry,
+    SentaEndpointGigantoEntryTable, SentaEndpointGigantoLastReceived,
     SentaEndpointGigantoLastReceivedKey, SentaEndpointGigantoLastReceivedTable,
     SentaEndpointGigantoLoss, SentaEndpointGigantoLossKey, SentaEndpointGigantoLossTable,
     SentaEndpointGigantoNode, SentaEndpointInstall, SentaEndpointIpHistory,
@@ -1020,6 +1022,13 @@ impl Store {
 
     /// Returns the table of time series generation policies.
     ///
+    /// Every policy has a site of its customer, whose records alone it is meant
+    /// to count, and a history of it. A save takes the site it is given, if each
+    /// sensor of the policy is in it or has a listed channel in it, or else the
+    /// only site the sensors and their listed channels are in. A write of the
+    /// customer's sites moves a policy to the site its records move to, or is
+    /// refused; see [`DaiSiteWriteCheck`].
+    ///
     /// A policy is inserted only as a draft with no assignee, with its spec
     /// checked, through the table's `insert`; the generic `put` writers,
     /// which store a record as the caller built it, are not available for
@@ -1046,7 +1055,8 @@ impl Store {
     /// ```
     ///
     /// A policy is changed only through the table's `update`, which checks a
-    /// draft's spec as `insert` does and refuses a fixed policy's spec change;
+    /// draft's spec as `insert` does and refuses a change of a fixed policy's
+    /// spec or site;
     /// the generic `update_with_transaction`, which writes the new value
     /// without either, is not available for this table:
     ///

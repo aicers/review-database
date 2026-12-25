@@ -8,8 +8,8 @@
 //! a commit conflict, and a refusal commits nothing. Every write of a
 //! customer's core DAI configuration first reads and increments the customer's
 //! `dai site policy guard` row, as does every time series generation policy
-//! save, so two of them for one customer conflict and the retried one checks
-//! again against the new state.
+//! save that checks the policy's site, so two of them for one customer conflict
+//! and the retried one checks again against the new state.
 //!
 //! Times are nanoseconds since the UNIX epoch (UTC). A site change takes
 //! effect at the first 5-minute boundary (a whole multiple of 300 seconds)
@@ -38,9 +38,9 @@
 //!   the same transaction. Moving a sensor moves no channel of it that a site
 //!   lists, not even one listed in the site the sensor leaves. The default site
 //!   can list channels, and nothing else of it can be changed.
-//! - **Policies.** The sensors of a time series generation policy must be in one
-//!   site. Only the sites of the sensors themselves count, and a site write is
-//!   judged by the state of all sites after it.
+//! - **Policies.** A time series generation policy has one site, and each of its
+//!   sensors is in that site or has a listed channel in it. A site write keeps
+//!   this so; see "Sites of policies" below.
 //! - **History.** `dai sensor site history` holds, per sensor, effective time
 //!   and customer, the whole assignment of the sensor: its own site and the site
 //!   of each of its listed channels. A write adds a row for each sensor whose
@@ -81,6 +81,41 @@
 //! refuses an older backup, whose sites and history have another form and were
 //! in other tables, and a database that still has those tables does not open.
 //! There is no format-version change and no migration.
+//!
+//! # Sites of policies
+//!
+//! A time series generation policy counts records of one site, its own
+//! ([`TimeSeriesGenerationPolicy::site`](crate::TimeSeriesGenerationPolicy::site)).
+//! *What it counts* are, for each of its sensors, the channels of the sensor that
+//! its site lists and, as one more item, all the channels no site lists together,
+//! if the sensor itself is in the site.
+//!
+//! [`Store::create_dai_site`] and [`Store::update_dai_site`] judge every policy of
+//! the customer, drafts too, by what it counts before and after the write. Before
+//! is the site table just before this write, scheduled changes included, with the
+//! policy's latest site, scheduled or not. The first rule that applies decides:
+//!
+//! 1. **Unchanged.** The policy's site has the same items as before. Nothing
+//!    happens to the policy.
+//! 2. **Follow.** Another site has now exactly the items the policy counted. The
+//!    policy's site becomes that site, even if it could keep the old one.
+//! 3. **Block.** A sensor of the policy is no longer in the policy's site and has
+//!    no listed channel in it. The whole write is refused, with every such policy.
+//! 4. **Count changes.** Otherwise the policy stays as it is and counts more or
+//!    fewer channels from then on.
+//!
+//! A policy that follows gets a row in its site history, effective when the new
+//! assignment is, at the next 5-minute boundary, in the transaction of the site
+//! write. A row already at that boundary is replaced, so that the site in effect
+//! until then stays if the table changes again. A fixed policy follows too, and
+//! keeps its state, assignee and Data Store.
+//!
+//! [`Store::check_dai_site_creation`] and [`Store::check_dai_site_update`] tell what
+//! a write would do to the policies without writing.
+//!
+//! [`Store::remove_dai_site`] refuses a site that is the site of a policy in the row
+//! of the policy's site history in effect or in a later one. Earlier rows do not
+//! count, so a history can name a site that is no longer stored.
 //!
 //! # Observations
 //!
@@ -2372,8 +2407,8 @@ use crate::{
     DaiPageRequest, DaiPendingHead, DaiPrivilegedDomain, DaiRecomputeState, DaiRelaySite,
     DaiRelaySites, DaiReportedEndpoint, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
     DaiResolveOptions, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry,
-    DaiSharedIps, DaiSharedMac, DaiSite, DaiSiteUpdate, DaiSitesInUse, DaiStoreOutcome,
-    DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
+    DaiSharedIps, DaiSharedMac, DaiSite, DaiSiteUpdate, DaiSiteWriteCheck, DaiSitesInUse,
+    DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -2562,6 +2597,12 @@ impl Store {
     /// Moving a sensor moves no listed channel of it. A caller that wants a
     /// confirmation before a site loses one asks for it itself.
     ///
+    /// Each time series generation policy of the customer keeps its site,
+    /// follows its records to another site, or blocks the write, by the rules
+    /// of [`DaiSiteWriteCheck`].
+    /// [`check_dai_site_creation`](Self::check_dai_site_creation) tells which
+    /// without writing.
+    ///
     /// Each sensor whose assignment changes, its own site or that of a listed
     /// channel, gets a sensor site history row with the whole new assignment,
     /// effective from the first 5-minute boundary after the write; a change
@@ -2579,9 +2620,11 @@ impl Store {
     /// empty; `ChannelVlanOutOfRange` if a `channel_vlan` is neither `None` nor
     /// 1 to 4094; `DuplicateChannel` if `channels` names one twice;
     /// `ChannelNotOfCustomer` if the sensor of a channel is not a sensor of the
-    /// customer; `PolicyWouldSpanSites` if, with all sites as they are after
-    /// the write, a time series generation policy of the customer would read
-    /// sensors of two sites. Returns an error if the database operation fails.
+    /// customer; `PoliciesLoseSensors`, listing every such policy, if a time
+    /// series generation policy of the customer does not follow its records to
+    /// another site and one of its sensors would neither be in the policy's
+    /// site nor have a listed channel in it. Returns an error if the database
+    /// operation fails.
     pub fn create_dai_site(
         &self,
         customer_id: u32,
@@ -2591,6 +2634,33 @@ impl Store {
     ) -> Result<String> {
         self.dai()
             .create_site(customer_id, name, sensors, channels, &now_nanos)
+    }
+
+    /// Returns what [`create_dai_site`](Self::create_dai_site) with the same
+    /// arguments would do to the time series generation policies of the
+    /// customer, and writes nothing.
+    ///
+    /// A policy that would block the creation is part of the result, not an
+    /// error. The state is read as one that was stored at some moment of the
+    /// call. A later creation judges the policies again by itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns every refusal of [`create_dai_site`](Self::create_dai_site) but
+    /// `PoliciesLoseSensors`. Returns an error if the database operation fails.
+    pub fn check_dai_site_creation(
+        &self,
+        customer_id: u32,
+        name: &str,
+        sensors: &[String],
+        channels: &[ChannelMember],
+    ) -> Result<DaiSiteWriteCheck> {
+        let update = DaiSiteUpdate {
+            name: Some(name),
+            sensors: Some(sensors),
+            channels: Some(channels),
+        };
+        self.dai().check_site_write(customer_id, None, &update)
     }
 
     /// Replaces the display name, the sensors and the channels of the
@@ -2608,6 +2678,10 @@ impl Store {
     /// configuration epoch of every sensor of the customer, including one
     /// removed from the site, is incremented, also if only channels change.
     ///
+    /// The time series generation policies of the customer are judged as in
+    /// [`create_dai_site`](Self::create_dai_site), also if only channels of the
+    /// default site change.
+    ///
     /// # Errors
     ///
     /// Returns a [`DaiConfigError`](crate::DaiConfigError) inside the error,
@@ -2623,6 +2697,26 @@ impl Store {
     ) -> Result<()> {
         self.dai()
             .update_site(customer_id, token, update, &now_nanos)
+    }
+
+    /// Returns what [`update_dai_site`](Self::update_dai_site) with the same
+    /// arguments would do to the time series generation policies of the
+    /// customer, and writes nothing, as
+    /// [`check_dai_site_creation`](Self::check_dai_site_creation) does for a
+    /// creation.
+    ///
+    /// # Errors
+    ///
+    /// Returns every refusal of [`update_dai_site`](Self::update_dai_site) but
+    /// `PoliciesLoseSensors`. Returns an error if the database operation fails.
+    pub fn check_dai_site_update(
+        &self,
+        customer_id: u32,
+        token: &str,
+        update: &DaiSiteUpdate<'_>,
+    ) -> Result<DaiSiteWriteCheck> {
+        self.dai()
+            .check_site_write(customer_id, Some(token), update)
     }
 
     /// Removes the customer's site `token`, incrementing the configuration
@@ -2642,8 +2736,10 @@ impl Store {
     /// it; `SiteInNetworkTable` while a row of the network-to-site table names
     /// it; `SiteHasSharedIps` while a shared IP declaration names it;
     /// `SiteStillAssigned` while the assignment in effect, or one
-    /// scheduled, still puts a sensor or a channel in it. Returns an error if
-    /// the database operation fails.
+    /// scheduled, still puts a sensor or a channel in it; `SiteHasPolicies`,
+    /// listing them, while it is the site of a time series generation policy in
+    /// the row of the policy's site history in effect or in a later one. Returns
+    /// an error if the database operation fails.
     pub fn remove_dai_site(&self, customer_id: u32, token: &str) -> Result<()> {
         self.dai().remove_site(customer_id, token, &now_nanos)
     }
