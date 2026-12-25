@@ -27,6 +27,7 @@ impl Fixture {
                 CUSTOMER,
                 &[DaiResolveItem {
                     sensors: Vec::new(),
+                    channels: Vec::new(),
                     site: Some(self.site.clone()),
                     ip: ip(address),
                     when,
@@ -710,6 +711,7 @@ fn resolve_only_enriches_ip_and_gap_explanations() {
             CUSTOMER,
             &[DaiResolveItem {
                 sensors: Vec::new(),
+                channels: Vec::new(),
                 site: Some(f.site.clone()),
                 ip: ip("10.0.0.1"),
                 when: DaiResolveWhen::At(NOW),
@@ -1136,6 +1138,7 @@ fn active_answer_reads_propagate_corrupt_stored_rows() {
     assert!(f.store.dai_search(CUSTOMER, "stored", false, NOW).is_err());
     let item = DaiResolveItem {
         sensors: Vec::new(),
+        channels: Vec::new(),
         site: Some(f.site.clone()),
         ip: ip("10.0.0.1"),
         when: DaiResolveWhen::At(NOW),

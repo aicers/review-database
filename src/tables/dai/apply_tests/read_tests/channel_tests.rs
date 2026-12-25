@@ -2,7 +2,6 @@
 //! whose channels are in other sites.
 
 use super::*;
-use crate::ChannelMember;
 
 pub(super) fn channel(sensor: &str) -> ChannelMember {
     ChannelMember {
@@ -93,17 +92,6 @@ fn a_skipped_range_is_a_gap_at_the_sites_of_the_channels() {
         skipped(&east, |site| at(Some(site), "10.0.0.1", m(5))),
         gaps[1..2]
     );
-}
-
-#[test]
-fn the_sensors_of_an_item_stand_for_their_own_sites() {
-    let (f, default, _) = channel_setup();
-    for item in [
-        at(None, "10.0.0.1", m(20)),
-        window(None, "10.0.0.1", m(0), m(20)),
-    ] {
-        assert_eq!(answer(&f, with_sensors(item, &[A])).site, default);
-    }
 }
 
 #[test]
@@ -365,4 +353,267 @@ fn active_query_targets_wait_for_a_sensor_until_its_last_channel_leaves() {
     assert_eq!(targets(), [ip("10.0.0.2")]);
     collecting(&f, A, NOW);
     assert_eq!(targets(), [ip("10.0.0.1"), ip("10.0.0.2")]);
+}
+
+// ---- Items by sensor and by channel ----
+
+const PORT: &str = "0000:3b:00.0";
+
+/// The channel of `sensor` at `port` with the tag `vlan`.
+fn port(sensor: &str, port: &str, vlan: Option<u16>) -> ChannelMember {
+    ChannelMember {
+        sensor: sensor.to_string(),
+        input_port: port.to_string(),
+        channel_vlan: vlan,
+    }
+}
+
+/// Returns the answer of [`CUSTOMER`] to `item`.
+pub(super) fn outcome(
+    f: &Fixture,
+    item: DaiResolveItem,
+) -> Result<DaiResolveAnswer, DaiResolveItemError> {
+    f.store
+        .dai_resolve(CUSTOMER, &[item], crate::DaiResolveOptions::default(), NOW)
+        .unwrap()
+        .remove(0)
+}
+
+/// Asserts that `item` is resolved at `site`, or refused with the error, with
+/// device identification on and off.
+fn assert_site(f: &Fixture, item: &DaiResolveItem, site: Result<&str, DaiResolveItemError>) {
+    let site = site.map(ToString::to_string);
+    for is_on in [true, false] {
+        switch(f, is_on);
+        let found = outcome(f, item.clone()).map(|answer| answer.site);
+        assert_eq!(found, site, "{item:?}, on: {is_on}");
+    }
+}
+
+/// Channel items at times and over windows around the time the channel joins the
+/// second site, 12:05, and leaves it, 12:35.
+#[test]
+fn a_channel_of_an_item_gives_the_site_it_had() {
+    let (f, default, east) = channel_setup();
+    take_out(&f, &east);
+    let ambiguous = Err(DaiResolveItemError::SiteAmbiguous);
+    let (default, east) = (Ok(default.as_str()), Ok(east.as_str()));
+    for (from, to, listed, unlisted) in [
+        (m(5) - 1, m(5) - 1, &default, &default),
+        (m(5), m(5), &east, &default),
+        (m(5) + 1, m(5) + 1, &east, &default),
+        (m(35) - 1, m(35) - 1, &east, &default),
+        (m(35), m(35), &default, &default),
+        (m(0), m(5) - 1, &default, &default),
+        (m(0), m(5), &ambiguous, &default),
+        (m(5), m(35) - 1, &east, &default),
+        (m(20), m(35), &ambiguous, &default),
+        (m(35), m(40), &default, &default),
+        // It is at one site at both ends, and at another in between.
+        (m(0), m(40), &ambiguous, &default),
+    ] {
+        let item = window(None, "10.0.0.1", from, to);
+        assert_site(
+            &f,
+            &with_channels(item.clone(), &[channel(A)]),
+            listed.clone(),
+        );
+        assert_site(
+            &f,
+            &with_channels(item.clone(), &[port(A, PORT, None)]),
+            unlisted.clone(),
+        );
+        // The sensor is in its own site and in that of the channel.
+        let of_sensor = if from < m(35) && to >= m(5) {
+            &ambiguous
+        } else {
+            &default
+        };
+        assert_site(&f, &with_sensors(item.clone(), &[A]), of_sensor.clone());
+        assert_site(&f, &with_sensors(item, &[B]), default.clone());
+    }
+}
+
+#[test]
+fn a_channel_of_an_item_matches_a_listed_one_exactly() {
+    let f = setup();
+    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+    // Only for an internal address can a name be an endpoint id.
+    super::disabled_tests::internal(&f, CUSTOMER);
+    let [uuid, unknown] = [77, 78].map(|n| Uuid::from_u128(n).to_string());
+    let create = |name: &str, sensors: &[String], channels: &[ChannelMember]| {
+        f.dai()
+            .create_site(CUSTOMER, name, sensors, channels, &m(-10))
+            .unwrap()
+    };
+    let east = create("east", &[A.to_string()], &[port(A, PORT, Some(3))]);
+    let west = create("west", &[], &[port(A, PORT, None)]);
+    f.put(
+        super::super::super::super::DAI_SENSOR_SITE_HISTORY,
+        &sensor_site_key(&uuid, m(-10), CUSTOMER),
+        &sensor_only(&west),
+    );
+    let update = DaiSiteUpdate {
+        channels: Some(&[port(A, PORT, Some(4))]),
+        ..DaiSiteUpdate::default()
+    };
+    f.dai()
+        .update_site(CUSTOMER, &default, &update, &m(-10))
+        .unwrap();
+    let ambiguous = || Err(DaiResolveItemError::SiteAmbiguous);
+    let check = |channels: &[ChannelMember], site: Result<&str, DaiResolveItemError>| {
+        assert_site(
+            &f,
+            &with_channels(at(None, "10.0.0.1", m(2)), channels),
+            site,
+        );
+    };
+    let tagged = |vlan| port(A, PORT, Some(vlan));
+    // Listed in the sensor's own site, in the default one, in a third one, and
+    // not listed.
+    check(&[tagged(3)], Ok(&east));
+    check(&[tagged(4)], Ok(&default));
+    check(&[port(A, PORT, None)], Ok(&west));
+    for channel in [tagged(5), port(A, "eth1", None), port(A, "", None)] {
+        check(&[channel], Ok(&east));
+    }
+    // Sensors without history, also one whose name is an endpoint id among the
+    // sensors, and one with history whose name is a UUID.
+    for sensor in [B, "unknown.example", &unknown] {
+        check(&[port(sensor, PORT, None)], Ok(&default));
+    }
+    let as_endpoint = with_sensors(at(None, "10.0.0.1", m(2)), &[&unknown]);
+    assert_site(&f, &as_endpoint, Err(DaiResolveItemError::NoSite));
+    check(&[port(&uuid, PORT, None)], Ok(&west));
+    // Several channels.
+    check(&[tagged(3), tagged(5), port(A, "", None)], Ok(&east));
+    check(&[tagged(4), port(B, PORT, None)], Ok(&default));
+    check(&[tagged(3), tagged(4)], ambiguous());
+    check(&[tagged(5), port(A, PORT, None)], ambiguous());
+}
+
+#[test]
+fn a_listed_channel_in_the_own_site_of_a_sensor_adds_none() {
+    let (f, default, _) = channel_setup();
+    let update = DaiSiteUpdate {
+        channels: Some(&[port(B, PORT, None)]),
+        ..DaiSiteUpdate::default()
+    };
+    f.dai()
+        .update_site(CUSTOMER, &default, &update, &m(2))
+        .unwrap();
+    for item in [
+        at(None, "10.0.0.1", m(20)),
+        window(None, "10.0.0.1", m(0), m(20)),
+    ] {
+        assert_site(&f, &with_sensors(item.clone(), &[B]), Ok(&default));
+        let both = with_sensors(item, &[B, A]);
+        assert_site(&f, &both, Err(DaiResolveItemError::SiteAmbiguous));
+    }
+}
+
+#[test]
+fn a_channel_without_a_site_gives_none() {
+    let f = setup();
+    // The other customer has no site, but history from 12:02 on.
+    f.put(
+        super::super::super::super::DAI_SENSOR_SITE_HISTORY,
+        &sensor_site_key(D, m(2), OTHER),
+        &sensor_only("pastsite"),
+    );
+    let resolve = |item: DaiResolveItem, channels: &[ChannelMember]| {
+        f.store
+            .dai_resolve(
+                OTHER,
+                &[with_channels(item, channels)],
+                crate::DaiResolveOptions::default(),
+                NOW,
+            )
+            .unwrap()
+            .remove(0)
+            .map(|answer| answer.site)
+    };
+    let (of_d, unknown) = (port(D, PORT, None), port("unknown.example", PORT, None));
+    let none = Err(DaiResolveItemError::NoSite);
+    assert_eq!(
+        resolve(at(None, "10.0.0.1", m(2)), std::slice::from_ref(&of_d)),
+        Ok("pastsite".to_string())
+    );
+    for (item, channels) in [
+        (at(None, "10.0.0.1", m(1)), vec![of_d.clone()]),
+        // A later assignment does not fill in for the start.
+        (window(None, "10.0.0.1", m(1), m(3)), vec![of_d.clone()]),
+        (at(None, "10.0.0.1", m(2)), vec![of_d, unknown]),
+    ] {
+        assert_eq!(resolve(item, &channels), none);
+    }
+}
+
+#[test]
+fn two_channels_of_a_sensor_name_the_hosts_of_their_sites() {
+    let (f, default, east) = channel_setup();
+    let update = DaiSiteUpdate {
+        sensors: Some(&[B.to_string()]),
+        ..DaiSiteUpdate::default()
+    };
+    f.dai()
+        .update_site(CUSTOMER, &east, &update, &m(2))
+        .unwrap();
+    super::disabled_tests::internal(&f, CUSTOMER);
+    f.applied(A, &long_ack(m(10), "10.0.0.1", 1));
+    f.applied(B, &long_ack(m(10), "10.0.0.1", 2));
+    let resolve = |addr: &str, vlan| {
+        let item = at(None, addr, m(20));
+        outcome(&f, with_channels(item, &[port(A, PORT, vlan)])).unwrap()
+    };
+    for (vlan, site, n) in [(None, &default, 1), (Some(210), &east, 2)] {
+        switch(&f, true);
+        let found = resolve("10.0.0.1", vlan);
+        assert_eq!((&found.site, found.devices), (site, vec![f.owner(n)]));
+        let without_device = resolve("10.0.0.2", vlan);
+        assert_eq!(without_device.subject, format!("ip:{site}/10.0.0.2"));
+        switch(&f, false);
+        let found = resolve("10.0.0.1", vlan);
+        assert_eq!(found.subject, format!("ip:{site}/10.0.0.1"));
+        assert_eq!((&found.site, found.devices), (site, Vec::new()));
+        assert_eq!(resolve("10.0.0.2", vlan), without_device);
+    }
+}
+
+#[test]
+fn an_item_gives_at_most_one_of_a_site_sensors_and_channels() {
+    let (f, default, east) = channel_setup();
+    let mut items = Vec::new();
+    let mut expected = Vec::new();
+    for has_site in [false, true] {
+        for has_sensors in [false, true] {
+            for has_channels in [false, true] {
+                let mut item = at(has_site.then_some(&*east), "10.0.0.1", m(20));
+                if has_sensors {
+                    item = with_sensors(item, &[B]);
+                }
+                if has_channels {
+                    item = with_channels(item, &[channel(A)]);
+                }
+                items.push(item);
+                expected.push(match (has_site, has_sensors, has_channels) {
+                    (false, false, false) => Err(DaiResolveItemError::SiteRequired),
+                    (true, false, false) | (false, false, true) => Ok(east.clone()),
+                    (false, true, false) => Ok(default.clone()),
+                    _ => Err(DaiResolveItemError::SiteAndSensors),
+                });
+            }
+        }
+    }
+    for is_on in [true, false] {
+        switch(&f, is_on);
+        let answers: Vec<_> = f
+            .store
+            .dai_resolve(CUSTOMER, &items, crate::DaiResolveOptions::default(), NOW)
+            .unwrap()
+            .into_iter()
+            .map(|answer| answer.map(|answer| answer.site))
+            .collect();
+        assert_eq!(answers, expected);
+    }
 }

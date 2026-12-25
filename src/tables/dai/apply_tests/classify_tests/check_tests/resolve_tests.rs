@@ -85,6 +85,7 @@ fn resolved(f: &Fixture, addr: &str, when: DaiResolveWhen) -> DaiResolveAnswer {
     let item = DaiResolveItem {
         site: None,
         sensors: Vec::new(),
+        channels: Vec::new(),
         ip: ip(addr),
         when,
     };

@@ -1083,6 +1083,7 @@ fn the_reads_return_values_conflicts_and_devices_never_computed() {
             &["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"].map(|addr| DaiResolveItem {
                 site: None,
                 sensors: Vec::new(),
+                channels: Vec::new(),
                 ip: ip(addr),
                 when: DaiResolveWhen::At(m(2)),
             }),
@@ -1259,6 +1260,7 @@ fn service_roles_are_read_filtered_and_removed_in_one_history_step() {
             &[DaiResolveItem {
                 site: None,
                 sensors: Vec::new(),
+                channels: Vec::new(),
                 ip: ip(ADDR),
                 when: DaiResolveWhen::At(m(1)),
             }],
@@ -1516,6 +1518,7 @@ fn mdns_role_changes_are_recorded_and_reads_preserve_all_role_metadata() {
             &[DaiResolveItem {
                 site: None,
                 sensors: Vec::new(),
+                channels: Vec::new(),
                 ip: ip(ADDR),
                 when: DaiResolveWhen::At(m(3)),
             }],

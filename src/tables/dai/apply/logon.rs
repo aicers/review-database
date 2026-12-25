@@ -388,7 +388,8 @@ impl Env<'_> {
 
     /// Returns the subject id of (`site`, `ip`) for an observation seen from
     /// `first` to `last`: `dev:<device id>` of the device of the binding
-    /// covering it, else the IP subject id resolve gives.
+    /// covering it, else an IP subject id, the one resolve gives while device
+    /// identification is on and never with the site while it is off.
     fn subject(
         &self,
         addresses: &mut Addresses,

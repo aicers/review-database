@@ -787,6 +787,7 @@ fn resolve_and_the_first_use_go_by_the_effective_privilege() {
             let item = crate::DaiResolveItem {
                 site: None,
                 sensors: Vec::new(),
+                channels: Vec::new(),
                 ip: ip("10.0.0.1"),
                 when: crate::DaiResolveWhen::At(m(1)),
             };

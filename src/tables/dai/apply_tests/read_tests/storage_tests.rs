@@ -1,7 +1,7 @@
 //! Tests of the reads that leave storage sensors out: the evidence gap, the
 //! active query targets and the collection status.
 
-use super::channel_tests::{channel, move_a_away, query};
+use super::channel_tests::{channel, move_a_away, outcome, query};
 use super::*;
 use crate::{DaiCollectionStatus, NodeUpdate, SensorRole, sensor_role};
 
@@ -38,8 +38,9 @@ fn set_agents(f: &Fixture, name: &str, configs: &[&str]) {
 #[derive(Debug, PartialEq)]
 struct Answers {
     resolved: DaiResolveAnswer,
-    /// Resolved at the site of A, which the item names.
-    named: DaiResolveAnswer,
+    /// Resolved at the site of A, which the item names, or refused if a channel
+    /// of A is in another site.
+    named: Result<DaiResolveAnswer, DaiResolveItemError>,
     targets: Vec<IpAddr>,
     status: DaiCollectionStatus,
     sites_in_use: crate::DaiSitesInUse,
@@ -49,7 +50,7 @@ impl Answers {
     fn read(f: &Fixture, site: &str) -> Self {
         Self {
             resolved: answer(f, at(Some(site), "10.0.0.1", m(20))),
-            named: answer(f, with_sensors(at(None, "10.0.0.1", m(20)), &[A])),
+            named: outcome(f, with_sensors(at(None, "10.0.0.1", m(20)), &[A])),
             targets: f
                 .store
                 .dai_active_query_targets(CUSTOMER, site, NOW, 10)
@@ -137,14 +138,15 @@ fn check_a_change_to_storage_and_back(f: &Fixture, site: &str) {
     assert_eq!(of_b(&storage), of_b(&before));
     // So is everything about the sites and the subject.
     assert_eq!(storage.sites_in_use, before.sites_in_use);
-    for (now, then) in [
-        (&storage.resolved, &before.resolved),
-        (&storage.named, &before.named),
-    ] {
-        assert_eq!(now.multi_site, then.multi_site);
-        assert_eq!(now.site, then.site);
-        assert_eq!(now.subject, then.subject);
-    }
+    let place = |answer: DaiResolveAnswer| (answer.multi_site, answer.site, answer.subject);
+    assert_eq!(
+        place(storage.resolved.clone()),
+        place(before.resolved.clone())
+    );
+    assert_eq!(
+        storage.named.clone().map(place),
+        before.named.clone().map(place)
+    );
 
     set_agents(f, "a", &[INTEGRATED]);
     assert_eq!(Answers::read(f, site), before);
@@ -178,6 +180,18 @@ fn a_storage_sensor_with_a_listed_channel_is_left_out() {
         .create_site(CUSTOMER, "east", &[B.to_string()], &[channel(A)], &m(2))
         .unwrap();
     check_a_change_to_storage_and_back(&f, &east);
+
+    // It is in two sites whatever its role is, and its channel in one.
+    for role in [INTEGRATED, STORAGE] {
+        set_agents(&f, "a", &[role]);
+        let item = at(None, "10.0.0.1", m(20));
+        assert_eq!(
+            outcome(&f, with_sensors(item.clone(), &[A])),
+            Err(DaiResolveItemError::SiteAmbiguous)
+        );
+        let of_channel = outcome(&f, with_channels(item, &[channel(A)]));
+        assert_eq!(of_channel.unwrap().site, east);
+    }
 }
 
 #[test]
@@ -225,7 +239,7 @@ fn a_site_with_only_storage_sensors_makes_no_gap_and_stays_in_use() {
     assert!(storage.resolved.multi_site);
     assert_eq!(storage.sites_in_use, before.sites_in_use);
     assert_eq!(storage.resolved.subject, format!("ip:{east}/10.0.0.1"));
-    assert_eq!(storage.named.site, east);
+    assert_eq!(storage.named.unwrap().site, east);
     // The other site is judged by its own sensor.
     let other = answer(&f, at(Some(&default), "10.0.0.1", m(20)));
     assert_eq!(other.kind, DaiSubjectKind::Ip);
@@ -244,7 +258,7 @@ fn a_customer_with_only_storage_sensors_keeps_its_site_in_use() {
     }
     let answers = Answers::read(&f, &default);
     assert_eq!(answers.resolved.kind, DaiSubjectKind::Ip);
-    assert_eq!(answers.named.site, default);
+    assert_eq!(answers.named.unwrap().site, default);
     assert_none(&answers.status.sensors);
     assert_none(&answers.status.catchup_gaps);
     assert!(!answers.sites_in_use.multi_site);

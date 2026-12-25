@@ -9,12 +9,13 @@ use super::super::device::{FixedIpRow, alias_key};
 use super::super::observation::ActivityRow;
 use super::*;
 use crate::{
-    DAI_RESOLVE_MAX_ITEMS, DAI_SEARCH_MAX_MATCHES, DaiActivity, DaiActivityChange, DaiAliasReason,
-    DaiBindingSpan, DaiComparedValue, DaiCurrentIp, DaiDeviceFilter, DaiEvidenceSource,
-    DaiGapCause, DaiIdentifier, DaiIdentifierKind, DaiImportOutcome, DaiImportRow,
-    DaiIpDeviceFilter, DaiPageDirection, DaiPageRequest, DaiResolveAnswer, DaiResolveError,
-    DaiResolveItem, DaiResolveItemError, DaiResolveWhen, DaiSearchMatch, DaiSearchMatchKind,
-    DaiSearchTarget, DaiSubjectKind, DaiTimeRange, DaiVerdict, OwnedNetwork, event::NetworkType,
+    ChannelMember, DAI_RESOLVE_MAX_ITEMS, DAI_SEARCH_MAX_MATCHES, DaiActivity, DaiActivityChange,
+    DaiAliasReason, DaiBindingSpan, DaiComparedValue, DaiCurrentIp, DaiDeviceFilter,
+    DaiEvidenceSource, DaiGapCause, DaiIdentifier, DaiIdentifierKind, DaiImportOutcome,
+    DaiImportRow, DaiIpDeviceFilter, DaiPageDirection, DaiPageRequest, DaiResolveAnswer,
+    DaiResolveError, DaiResolveItem, DaiResolveItemError, DaiResolveWhen, DaiSearchMatch,
+    DaiSearchMatchKind, DaiSearchTarget, DaiSubjectKind, DaiTimeRange, DaiVerdict, OwnedNetwork,
+    event::NetworkType,
 };
 
 /// Asserts that `list` is empty, showing it if not.
@@ -30,6 +31,7 @@ const C: &str = "piglet.c.example";
 fn at(site: Option<&str>, addr: &str, time: i64) -> DaiResolveItem {
     DaiResolveItem {
         sensors: Vec::new(),
+        channels: Vec::new(),
         site: site.map(ToString::to_string),
         ip: ip(addr),
         when: DaiResolveWhen::At(time),
@@ -39,6 +41,7 @@ fn at(site: Option<&str>, addr: &str, time: i64) -> DaiResolveItem {
 fn window(site: Option<&str>, addr: &str, from: i64, to: i64) -> DaiResolveItem {
     DaiResolveItem {
         sensors: Vec::new(),
+        channels: Vec::new(),
         site: site.map(ToString::to_string),
         ip: ip(addr),
         when: DaiResolveWhen::Window { from, to },
@@ -628,7 +631,7 @@ fn each_item_fails_alone_and_too_many_items_refuse_the_call() {
 }
 
 #[test]
-fn the_ip_subject_carries_the_site_only_for_internal_ips_of_an_enabled_multi_site_customer() {
+fn the_ip_subject_carries_the_site_only_for_internal_ips_of_a_multi_site_customer() {
     let f = setup();
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
     f.store
@@ -679,9 +682,15 @@ fn the_ip_subject_carries_the_site_only_for_internal_ips_of_an_enabled_multi_sit
     assert_eq!(subject(Some(&east), "172.16.0.1"), "ip:172.16.0.1");
     assert_eq!(subject(Some(&east), "192.168.0.1"), "ip:192.168.0.1");
 
-    // Multi-site with the setting off.
+    // Multi-site with the setting off: the same rule.
     f.update_settings(|update| update.device_account_identification = false);
-    assert_eq!(subject(Some(&default), "10.0.0.50"), "ip:10.0.0.50");
+    for site in [&default, &east] {
+        assert_eq!(
+            subject(Some(site), "10.0.0.50"),
+            format!("ip:{site}/10.0.0.50")
+        );
+        assert_eq!(subject(Some(site), "172.16.0.1"), "ip:172.16.0.1");
+    }
 }
 
 // ---- Resolve: the evidence gap ----
@@ -2123,6 +2132,16 @@ fn with_sensors(mut item: DaiResolveItem, sensors: &[&str]) -> DaiResolveItem {
     item
 }
 
+fn with_channels(mut item: DaiResolveItem, channels: &[ChannelMember]) -> DaiResolveItem {
+    item.channels = channels.to_vec();
+    item
+}
+
+/// Turns device identification of [`CUSTOMER`] on or off.
+fn switch(f: &Fixture, is_on: bool) {
+    f.update_settings(|update| update.device_account_identification = is_on);
+}
+
 #[test]
 fn sensor_sites_choose_from_history_over_a_closed_window() {
     let f = setup();
@@ -2140,16 +2159,9 @@ fn sensor_sites_choose_from_history_over_a_closed_window() {
     f.applied(A, &long_ack(m(0), "10.0.0.1", 1));
     // Retain earlier evidence in the explanation of a zero-length window.
     f.applied(A, &long_ack(m(1), "10.0.0.1", 1));
-    let item = |when| {
-        with_sensors(
-            DaiResolveItem {
-                site: None,
-                sensors: Vec::new(),
-                ip: ip("10.0.0.1"),
-                when,
-            },
-            &[A, B],
-        )
+    let item = |when| DaiResolveItem {
+        when,
+        ..with_sensors(at(None, "10.0.0.1", 0), &[A, B])
     };
     let before = answer(&f, item(DaiResolveWhen::At(m(2))));
     assert_eq!(before.site, east);
@@ -2251,6 +2263,7 @@ fn sensors_without_history_use_the_default_or_fail_without_one() {
             DaiResolveItem {
                 site: None,
                 sensors: Vec::new(),
+                channels: Vec::new(),
                 ip: ip("10.0.0.1"),
                 when,
             },
@@ -3086,6 +3099,7 @@ fn certainty_reads_actual_evidence_conflicts_and_fixed_ips() {
 
 mod channel_tests;
 mod conflict_tests;
+mod disabled_tests;
 mod endpoint_tests;
 mod enrichment_tests;
 mod storage_tests;

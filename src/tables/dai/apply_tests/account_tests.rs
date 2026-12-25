@@ -524,6 +524,17 @@ fn unbound_subjects_carry_the_site_for_internal_ips_of_a_multi_site_customer() {
             AccountEvidenceSource::Ntlm
         )]
     );
+
+    // With device identification off they do not, unlike the subjects of a resolve.
+    f.update_settings(|update| update.device_account_identification = false);
+    f.observed(B, &o5("10.0.0.8", "CORP", "bob", true, KDC), m(2), m(2));
+    let (bob, _) = f.account("CORP\\BOB");
+    let sources: Vec<_> = f
+        .logons_of(bob)
+        .into_iter()
+        .map(|(key, _)| key.source)
+        .collect();
+    assert_eq!(sources, ["ip:10.0.0.8"]);
 }
 
 #[test]

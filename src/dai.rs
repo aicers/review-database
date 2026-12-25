@@ -51,6 +51,15 @@
 //! - **Sites in use.** They are the sites of the customer's sensors and the site
 //!   of every listed channel. A customer is *multi-site* if there are two or
 //!   more. [`Store::dai_sites_in_use`] reads them.
+//! - **Resolving an address.** [`Store::dai_resolve`] takes at most one of a site
+//!   token, sensors and channels to choose the site. A sensor stands for its own
+//!   site and those of its listed channels, and gives no answer if they differ,
+//!   so an address seen on a sensor of several sites is resolved by its channel.
+//!   An internal address of a multi-site customer without a device is
+//!   `ip:<site token>/<IP>`, whether device identification is on or off. While
+//!   it is off every answer is such an IP subject or `ip:<IP>`, and nothing
+//!   stored about devices and addresses is read; turning it on again brings the
+//!   answers from the stored data back.
 //! - **Sensors of a site.** Where a method asks which sensors belong to a site,
 //!   it takes each sensor whose own site it is and each that has a listed
 //!   channel in it, so one sensor can belong to several sites. This decides the
@@ -443,9 +452,10 @@
 //! - The **remote subject** is decided once, when the `start` is applied. The site
 //!   of the remote IP is that of an address in a server's record; see "The sites of
 //!   endpoint addresses" below. The subject is `dev:<device id>` of the binding that
-//!   covers the start there, else the IP subject id that [`Store::dai_resolve`]
-//!   gives there. It is `ip:<IP>` if the address is not internal, and also if its
-//!   site is unknown, which is then recorded.
+//!   covers the start there, else, while device identification is on, the IP subject
+//!   id that [`Store::dai_resolve`] gives there. While it is off, the stored id is
+//!   `ip:<IP>` and never carries the site. It is that too if the address is not
+//!   internal, and also if its site is unknown, which is then recorded.
 //!
 //! ## How a session ends
 //!
@@ -2893,7 +2903,8 @@ impl Store {
     /// entry under `classification.roles`; an unchanged list produces neither.
     /// A merge transfers ownership; a split keeps it on the original device.
     /// Missing owners read as absent. Resolve still returns an IP subject with
-    /// only the owner's current id and representative name added.
+    /// only the owner's current id and representative name added, and without
+    /// them while device identification is off.
     ///
     /// Only `shared_ip_revision` increments; other revisions and epochs stay put.
     ///
@@ -4143,10 +4154,12 @@ impl Store {
     ///     protocol, and widens the row's first and last seen times. A
     ///     subject is that of an address at the observation's site when the
     ///     observation is applied: `dev:<device id>` of the device of the
-    ///     binding covering the observation's first-to-last-seen range, else
-    ///     the IP subject id [`dai_resolve`](Self::dai_resolve) gives. The
-    ///     source is the client IP; the target the `server_ip` of an O5 or
-    ///     O6, and empty for an O4. The protocol is `Kerberos` for O4,
+    ///     binding covering the observation's first-to-last-seen range, else,
+    ///     while device identification is on, the IP subject id
+    ///     [`dai_resolve`](Self::dai_resolve) gives at that site. While it is
+    ///     off it is `ip:<IP>`, never with the site. The source is the client
+    ///     IP; the target the `server_ip` of an O5 or O6, and empty for an O4.
+    ///     The protocol is `Kerberos` for O4,
     ///     `Ntlm` for O5 and the O6 `source` (`Rdp`, `Ldap`, `Http` or
     ///     `Ftp`). An accepted O4 is a success, an O4 with an `error_code` a
     ///     failure and any other O4 unknown; an O5 is a success or a failure
@@ -4939,16 +4952,41 @@ impl Store {
     /// with an explanation if `with_explanation`.
     ///
     /// The whole call reads one database snapshot. Each item gets its own
-    /// answer or [`DaiResolveItemError`]. A site token and non-empty sensor
-    /// list together give `SiteAndSensors`; an unknown token gives `UnknownSite`.
-    /// With sensors and no token, the site is chosen from their site histories:
-    /// at a time, each sensor's site at that time; over `[from, to]`, its site
-    /// at `from` and every assignment effective in `(from, to]`. These are the
-    /// sites of the sensors themselves, not those of their channels. No site at
-    /// the start gives `NoSite`; two or more candidate sites give `SiteAmbiguous`.
-    /// A sensor without history uses the default site, including an unknown name.
-    /// A window with equal endpoints is treated as that time; `from > to`
-    /// gives `InvertedWindow`.
+    /// answer or [`DaiResolveItemError`]. An item gives at most one of a site
+    /// token, sensors and channels: any two or all three give `SiteAndSensors`,
+    /// where an empty list counts as not given. An unknown token gives
+    /// `UnknownSite`. A window with equal endpoints is treated as that time;
+    /// `from > to` gives `InvertedWindow`.
+    ///
+    /// **Device identification off.** What follows about devices, bindings,
+    /// accounts and evidence gaps holds only for a customer whose
+    /// [`DaiSettings::device_account_identification`] is on as the call is made,
+    /// whatever time an item asks about. While it is off, every answer is a
+    /// [`DaiSubjectKind::Ip`], never an evidence gap, with the IP subject id
+    /// below. Its site is chosen, and an item refused, by the same rules,
+    /// endpoint ids included, and `site`, `site_name` and `multi_site` are
+    /// filled in the same way. No binding, fixed IP, shared IP, device, account,
+    /// logon session or active query value is read. The certainty and all fields
+    /// of devices and owners are `None` or empty, `shared_adapter` is `false`, and
+    /// the accounts, past IPs and explanation are present exactly when `options`
+    /// asks for them, and empty. Once it is on again, the stored data answers as
+    /// before; the evidence gaps go by the cursors, which turning it on moves.
+    ///
+    /// **Sensors and channels.** With sensors or channels, the site is chosen
+    /// from the site history of each sensor, or of the sensor of each channel:
+    ///
+    /// - a sensor gives its own site and those of its listed channels, so a
+    ///   sensor with a channel in another site than its own gives several;
+    /// - a channel gives its own site if a site listed exactly this one, else
+    ///   that of its sensor, as [`dai_channel_site`](Self::dai_channel_site)
+    ///   does. An empty input port matches no listed channel;
+    /// - at a time, these are the sites of the history row in effect then, or the
+    ///   default site if the sensor has no such row, as one with an unknown name.
+    ///   Over `[from, to]`, they are those at `from` and those of every row that
+    ///   took effect in `(from, to]`.
+    ///
+    /// A sensor or channel without a site at the start gives `NoSite`; two or
+    /// more sites in all give `SiteAmbiguous`.
     ///
     /// **Endpoint ids.** An entry of the sensors that has the form of a UUID and
     /// is not a sensor of the customer, neither one it has now nor one with site
@@ -4969,10 +5007,11 @@ impl Store {
     ///
     /// If every entry has a site, and the sites of the sensors and endpoints
     /// differ, the item gets `SiteAmbiguous`. For any other IP an endpoint id
-    /// counts as a sensor without history.
+    /// counts as a sensor without history. The sensor of a channel is always
+    /// taken as a sensor, never as an endpoint id.
     ///
-    /// With no sensors, the token chooses the site if supplied. Otherwise a
-    /// multi-site customer gets `SiteRequired` (its sensors and the listed
+    /// Without sensors and channels, the token chooses the site if supplied.
+    /// Otherwise a multi-site customer gets `SiteRequired` (its sensors and the listed
     /// channels fall in two or more sites under the current site table, an
     /// unassigned sensor counting in the default site). A single-site customer
     /// uses its one site in use; see
@@ -5003,9 +5042,9 @@ impl Store {
     /// Verdicts and activities change no answer. Open and acknowledged
     /// identifier conflicts lower certainty without changing the subject. A
     /// device's subject id is `dev:<device id>`; any other is
-    /// `ip:<site token>/<IP>` for a multi-site customer with device
-    /// identification on and the IP in one of its Intranet or Gateway
-    /// networks, else `ip:<IP>`, the IP in canonical text form. The evidence
+    /// `ip:<site token>/<IP>` for a multi-site customer and the IP in one of
+    /// its Intranet or Gateway networks, else `ip:<IP>`, the IP in canonical
+    /// text form, whether device identification is on or off. The evidence
     /// sources are the distinct evidence kinds of the deciding bindings,
     /// `EndpointReport` for one a report of an endpoint opened, with [`DaiEvidenceSource::OperatorFixedIp`] when a fixed IP's device
     /// counted.
@@ -5176,6 +5215,7 @@ impl Store {
     /// operation fails.
     ///
     /// [`DaiResolveItemError`]: crate::DaiResolveItemError
+    /// [`DaiSubjectKind::Ip`]: crate::DaiSubjectKind::Ip
     /// [`DaiSubjectKind::Ambiguous`]: crate::DaiSubjectKind::Ambiguous
     /// [`DaiSubjectKind::EvidenceGap`]: crate::DaiSubjectKind::EvidenceGap
     /// [`DaiEvidenceSource::OperatorFixedIp`]: crate::DaiEvidenceSource::OperatorFixedIp

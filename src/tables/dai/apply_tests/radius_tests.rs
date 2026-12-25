@@ -1948,6 +1948,7 @@ fn radius_certainty_is_high_only_before_its_estimated_tail() {
     ] {
         let item = crate::DaiResolveItem {
             sensors: Vec::new(),
+            channels: Vec::new(),
             site: Some(site.clone()),
             ip: ip(Y),
             when,
