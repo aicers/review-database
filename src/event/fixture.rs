@@ -1327,22 +1327,61 @@ pub(crate) fn device_history_events(history: Option<&DeviceHistory>) -> [Detecti
 /// `range_changed` in its detail. No field of the detail but that one is empty
 /// or zero, and no two are equal.
 pub(crate) fn host_time_of_week_event(range_changed: Option<Timestamp>) -> DetectionEvent {
-    let at = |seconds| {
-        time()
-            .checked_add(jiff::SignedDuration::from_secs(seconds))
-            .expect("in range")
-    };
-    let mut event = subject_event(
+    time_of_week_event(
         PrimarySubject::Host {
             ip: ip("192.0.2.9"),
             role: ThreatRole::Actor,
         },
         vec![related("198.51.100.7", EndpointRole::Destination)],
-    );
-    event.sensor = None;
-    event.detection_model = DetectionModel::TimeOfWeekDeviation;
-    event.category = Some(EventCategory::Exfiltration);
-    event.detail = Detail::TimeOfWeekDeviation(TimeOfWeekDeviationDetail {
+        host_time_of_week_detail(range_changed),
+    )
+}
+
+/// Returns a `TimeOfWeekDeviation` event about a customer network, as an engine
+/// sends it, with `range_changed` in its detail.
+pub(crate) fn network_time_of_week_event(range_changed: Option<Timestamp>) -> DetectionEvent {
+    let name = "본사 1층/A";
+    time_of_week_event(
+        PrimarySubject::Network {
+            customer: STAMP_CUSTOMER,
+            name: name.to_string(),
+            role: ThreatRole::Actor,
+        },
+        Vec::new(),
+        TimeOfWeekDeviationDetail {
+            time_series_id: format!("7/{}", encode_network_series(name)),
+            basis: DeviationBasis::DayTotal,
+            history: DeviationHistory::WeekdayOrWeekend,
+            pcap_truncated: None,
+            device_history: None,
+            ..host_time_of_week_detail(range_changed)
+        },
+    )
+}
+
+/// Returns a `TimeOfWeekDeviation` event about `primary` with `detail`.
+fn time_of_week_event(
+    primary: PrimarySubject,
+    related_ips: Vec<RelatedIp>,
+    detail: TimeOfWeekDeviationDetail,
+) -> DetectionEvent {
+    DetectionEvent {
+        sensor: None,
+        detection_model: DetectionModel::TimeOfWeekDeviation,
+        category: Some(EventCategory::Exfiltration),
+        detail: Detail::TimeOfWeekDeviation(detail),
+        ..subject_event(primary, related_ips)
+    }
+}
+
+/// Returns the detail of [`host_time_of_week_event`].
+fn host_time_of_week_detail(range_changed: Option<Timestamp>) -> TimeOfWeekDeviationDetail {
+    let at = |seconds| {
+        time()
+            .checked_add(jiff::SignedDuration::from_secs(seconds))
+            .expect("in range")
+    };
+    TimeOfWeekDeviationDetail {
         time_series_id: "7/192.0.2.9".to_string(),
         window_start: at(-86_400),
         basis: DeviationBasis::Slot,
@@ -1374,35 +1413,7 @@ pub(crate) fn host_time_of_week_event(range_changed: Option<Timestamp>) -> Detec
             shared_adapter: true,
         }),
         range_changed,
-    });
-    event
-}
-
-/// Returns a `TimeOfWeekDeviation` event about a customer network, as an engine
-/// sends it, with `range_changed` in its detail.
-pub(crate) fn network_time_of_week_event(range_changed: Option<Timestamp>) -> DetectionEvent {
-    let mut event = host_time_of_week_event(range_changed);
-    if let Target::Subject {
-        primary,
-        related_ips,
-        ..
-    } = &mut event.target
-    {
-        *primary = PrimarySubject::Network {
-            customer: STAMP_CUSTOMER,
-            name: "본사 1층/A".to_string(),
-            role: ThreatRole::Actor,
-        };
-        related_ips.clear();
     }
-    if let Detail::TimeOfWeekDeviation(detail) = &mut event.detail {
-        detail.time_series_id = format!("7/{}", encode_network_series("본사 1층/A"));
-        detail.basis = DeviationBasis::DayTotal;
-        detail.history = DeviationHistory::WeekdayOrWeekend;
-        detail.pcap_truncated = None;
-        detail.device_history = None;
-    }
-    event
 }
 
 /// The time the ranges of the network changed in the events above, some days

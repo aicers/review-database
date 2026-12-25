@@ -11,7 +11,7 @@ use crate::{
         decided_internal, ip, network, owned, random_set, range, range_network, set_of,
         setup_store, v4_entries,
     },
-    test::DbGuard,
+    test::{DbGuard, acquire_db_permit, corrupt_new_sst, sst_files},
 };
 
 const CUSTOMER: u32 = 7;
@@ -243,6 +243,59 @@ fn a_time_that_cannot_be_decoded_fails_the_whole_write() {
     f.assert_times(&[]);
     f.save(1, &[]);
     f.assert_times(&[("office", &[1])]);
+}
+
+/// A row that the database fails to read is an error, not a network that never
+/// changed, and nothing is written or deleted without it.
+#[test]
+fn a_time_that_cannot_be_read_fails_every_operation() {
+    let _permit = acquire_db_permit();
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = rocksdb::Options::default();
+    options.create_if_missing(true);
+    options.create_missing_column_families(true);
+    let open = || -> OptimisticTransactionDB {
+        let tables = [
+            crate::tables::CUSTOMER_NETWORKS,
+            crate::tables::CUSTOMER_NETWORK_CHANGES,
+        ];
+        OptimisticTransactionDB::open_cf(&options, dir.path(), tables).unwrap()
+    };
+    let networks = vec![office(Intranet)];
+    {
+        let db = open();
+        let table = OwnedNetworkTable::open(&db).unwrap();
+        table.replace(CUSTOMER, 1, networks.clone()).unwrap();
+        // So many that the row fills the middle of the file, which is damaged.
+        let times: Vec<i64> = (0..100_000).map(|n| i64::MAX - n).collect();
+        let value = crate::tables::serialize(&times).unwrap();
+        let map = &table.changes.map;
+        map.put(&key(CUSTOMER, "office"), &value).unwrap();
+        let before = sst_files(dir.path());
+        db.flush_cf(map.cf).unwrap();
+        drop(db);
+        corrupt_new_sst(dir.path(), &before);
+    }
+
+    let db = open();
+    let table = OwnedNetworkTable::open(&db).unwrap();
+    let errors = [
+        table
+            .last_change(CUSTOMER, "office", all_time())
+            .unwrap_err(),
+        table.replace(CUSTOMER, 2, Vec::new()).unwrap_err(),
+        table.remove(CUSTOMER).unwrap_err(),
+        table.forget_changes(CUSTOMER).unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(error.to_string(), read_error(CUSTOMER));
+        assert_eq!(
+            error.downcast_ref::<rocksdb::Error>().unwrap().kind(),
+            rocksdb::ErrorKind::Corruption
+        );
+    }
+    let stored = table.get(CUSTOMER).unwrap().unwrap();
+    assert_eq!((stored.revision, stored.networks), (1, networks));
 }
 
 #[test]
