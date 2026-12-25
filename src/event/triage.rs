@@ -1063,6 +1063,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 HttpAttr::Body => AttrValue::VecRaw(&b.body),
                 HttpAttr::State => AttrValue::String(&b.state),
                 HttpAttr::FileSha256 => AttrValue::VecString(Cow::Borrowed(&b.file_sha256)),
+                HttpAttr::OmittedFiles => AttrValue::UInt(b.omitted_files),
             })
         }
         RawEventAttrKind::Rdp(attr) => {
@@ -1174,6 +1175,8 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 DceRpcAttr::RequestOpnum => AttrValue::VecUInt(Cow::Owned(
                     collect_request_part(&b.request, false)?,
                 )),
+                DceRpcAttr::OmittedContexts => AttrValue::UInt(b.omitted_contexts),
+                DceRpcAttr::OmittedRequests => AttrValue::UInt(b.omitted_requests),
             })
         }
         RawEventAttrKind::Ftp(attr) => {
@@ -1222,6 +1225,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 FtpAttr::CommandUser => AttrValue::VecString(Cow::Owned(
                     non_empty(&b.commands, |c| c.user.clone())?,
                 )),
+                FtpAttr::Part => AttrValue::UInt(b.part.into()),
             })
         }
         RawEventAttrKind::Mqtt(attr) => {
@@ -1235,6 +1239,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 MqttAttr::ConnackReason => AttrValue::UInt(b.connack_reason.into()),
                 MqttAttr::Subscribe => AttrValue::VecString(Cow::Borrowed(&b.subscribe)),
                 MqttAttr::SubackReason => AttrValue::VecUInt(widened(&b.suback_reason)),
+                MqttAttr::OmittedSubscriptions => AttrValue::UInt(b.omitted_subscriptions),
             })
         }
         RawEventAttrKind::Ldap(attr) => {
@@ -1252,6 +1257,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 LdapAttr::Object => AttrValue::VecString(Cow::Borrowed(&b.object)),
                 LdapAttr::Argument => AttrValue::VecString(Cow::Borrowed(&b.argument)),
                 LdapAttr::Times => AttrValue::VecSInt(Cow::Borrowed(&b.times)),
+                LdapAttr::OmittedOperations => AttrValue::UInt(b.omitted_operations),
             })
         }
         RawEventAttrKind::Tls(attr) => {
@@ -1327,6 +1333,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
             network_attr!(attr, NfsAttr, b, {
                 NfsAttr::ReadFiles => AttrValue::VecString(Cow::Borrowed(&b.read_files)),
                 NfsAttr::WriteFiles => AttrValue::VecString(Cow::Borrowed(&b.write_files)),
+                NfsAttr::Part => AttrValue::UInt(b.part.into()),
             })
         }
         RawEventAttrKind::Bootp(attr) => {
@@ -3222,6 +3229,7 @@ mod tests {
             user: "anonymous".to_string(),
             password: "synthetic".to_string(),
             commands: Vec::new(),
+            part: 1,
             origin: raw_event::CaptureOrigin::default(),
         });
         assert!(

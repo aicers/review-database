@@ -2690,6 +2690,22 @@ mod tests {
         columns
     }
 
+    /// Returns the columns of [`network_body_columns`] of `Http` without
+    /// `omitted_files`, which no built-in type reads yet: it is not in the
+    /// rows of the Giganto release their columns match.
+    ///
+    /// It is the only field exempted, so any other difference between a type
+    /// and its body still shows.
+    fn http_body_columns() -> Vec<&'static str> {
+        let mut columns = network_body_columns::<raw_event::Http>();
+        let unread = columns
+            .iter()
+            .position(|column| *column == "omitted_files")
+            .expect("an HTTP body has the field");
+        columns.remove(unread);
+        columns
+    }
+
     #[test]
     fn format_matches_the_body_struct() {
         for t in clustering_model_types() {
@@ -2714,7 +2730,7 @@ mod tests {
             let columns = match t.raw_event_kind {
                 RawEventKind::Conn => network_body_columns::<raw_event::Conn>(),
                 RawEventKind::Dns => network_body_columns::<raw_event::Dns>(),
-                RawEventKind::Http => network_body_columns::<raw_event::Http>(),
+                RawEventKind::Http => http_body_columns(),
                 RawEventKind::Tls => network_body_columns::<raw_event::Tls>(),
                 other => panic!("{}: no body struct for {other:?}", t.id),
             };
@@ -2722,7 +2738,7 @@ mod tests {
         }
         assert_eq!(network_body_columns::<raw_event::Conn>(), CONN_COLUMNS);
         assert_eq!(network_body_columns::<raw_event::Dns>(), DNS_COLUMNS);
-        assert_eq!(network_body_columns::<raw_event::Http>(), HTTP_COLUMNS);
+        assert_eq!(http_body_columns(), HTTP_COLUMNS);
         assert_eq!(network_body_columns::<raw_event::Tls>(), TLS_COLUMNS);
     }
 

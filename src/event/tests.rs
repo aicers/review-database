@@ -4,9 +4,9 @@ use jiff::Timestamp;
 use review_protocol::types::EndpointRole::{Destination, Source};
 use review_protocol::types::{
     ArpDhcpLease, ArpDhcpMismatchDetail, DayTotal, Detail, DetectionEvent, DetectionModel,
-    DetectionOrigin, DeviatingSlot, DeviationBasis, DeviationHistory, LabelDbMatchDetail,
-    PrimarySubject, RawEventBody, RawEventKind, RogueDhcpServerDetail, SlotDeviation, Target,
-    ThreatRole, TimeOfWeekDeviationDetail, TimeSeriesFirstSeenDetail,
+    DetectionOrigin, DeviatingSlot, DeviationBasis, DeviationHistory, DeviceHistory,
+    LabelDbMatchDetail, PrimarySubject, RawEventBody, RawEventKind, RogueDhcpServerDetail,
+    SlotDeviation, Target, ThreatRole, TimeOfWeekDeviationDetail, TimeSeriesFirstSeenDetail,
     UnusualDestinationPatternDetail, WindowClusterNoveltyDetail, WindowClusterShiftDetail,
     WindowOutlierDetail, raw_event,
 };
@@ -20,7 +20,7 @@ use super::{
         raw_event_event, related, setup_store, setup_store_with_lookup, stamp, stamp_of_customer,
         subject_event, time,
     },
-    network_fixture::{network_bodies, origin_mut},
+    network_fixture::{NUMBER_FIELDS, body_of, network_bodies, origin_mut},
 };
 use crate::{
     ClusteringModelTypeRef, ModelInstance, Store,
@@ -243,21 +243,8 @@ fn assert_holds(store: &Store, events: &[DetectionEvent]) {
 /// also after the store is reopened and after a backup is restored.
 #[test]
 fn origins_and_network_fields_survive_a_reopen_and_a_restore() {
-    let _permit = acquire_db_permit();
-    let data_dir = tempfile::tempdir().unwrap();
-    let backup_dir = tempfile::tempdir().unwrap();
-    let open = || Store::new(data_dir.path(), backup_dir.path(), None).unwrap();
     let events = events_with_origins();
-    {
-        let store = open();
-        for event in &events {
-            store.events().put(event, &stamp()).unwrap();
-        }
-        assert_holds(&store, &events);
-    }
-
-    let mut store = open();
-    assert_holds(&store, &events);
+    assert_survive_a_reopen_and_a_restore(&events);
     let Detail::ArpDhcpMismatch(detail) = &events.last().unwrap().detail else {
         panic!("the last event is an ArpDhcpMismatch");
     };
@@ -269,12 +256,100 @@ fn origins_and_network_fields_survive_a_reopen_and_a_restore() {
             vlan: Some(42),
         }
     );
+}
+
+/// Stores `events`, which are in key order, and checks that they read back
+/// equal, also after the store is reopened and after a backup is restored.
+fn assert_survive_a_reopen_and_a_restore(events: &[DetectionEvent]) {
+    let _permit = acquire_db_permit();
+    let data_dir = tempfile::tempdir().unwrap();
+    let backup_dir = tempfile::tempdir().unwrap();
+    let open = || Store::new(data_dir.path(), backup_dir.path(), None).unwrap();
+    {
+        let store = open();
+        for event in events {
+            store.events().put(event, &stamp()).unwrap();
+        }
+        assert_holds(&store, events);
+    }
+
+    let mut store = open();
+    assert_holds(&store, events);
 
     store.backup(true, 1).unwrap();
     store.events().remove_before(Timestamp::MAX).unwrap();
     assert_holds(&store, &[]);
     store.restore_from_backup(1).unwrap();
-    assert_holds(&store, &events);
+    assert_holds(&store, events);
+}
+
+/// Returns bodies of the six kinds with a part number or counts of omitted
+/// entries: for each such field, the filled body and that body with only the
+/// field at its unknown value and at its maximum.
+fn bodies_with_number_fields() -> Vec<RawEventBody> {
+    let mut bodies = Vec::new();
+    for field in &NUMBER_FIELDS {
+        // `DceRpc` has two of the fields, but one filled body.
+        if !bodies.contains(&body_of(field.kind)) {
+            bodies.push(body_of(field.kind));
+        }
+        for value in [field.unknown, field.max] {
+            let mut body = body_of(field.kind);
+            (field.set)(&mut body, value);
+            bodies.push(body);
+        }
+    }
+    bodies
+}
+
+/// Part numbers and counts of omitted entries are returned as received,
+/// whatever they hold, also after the store is reopened and after a backup is
+/// restored.
+#[test]
+fn part_numbers_and_omitted_counts_survive_a_reopen_and_a_restore() {
+    let mut events: Vec<_> = bodies_with_number_fields()
+        .into_iter()
+        .map(|body| raw_event_event(time(), SENSOR, body))
+        .collect();
+    for (event, offset) in events.iter_mut().zip(0..) {
+        event.time = event
+            .time
+            .checked_add(jiff::SignedDuration::from_secs(offset))
+            .unwrap();
+    }
+    assert_survive_a_reopen_and_a_restore(&events);
+}
+
+/// Events that differ only in a part number or a count of omitted entries are
+/// different events, and each is stored once.
+#[test]
+fn put_unless_stored_tells_apart_part_numbers_and_omitted_counts() {
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let mut bodies = bodies_with_number_fields();
+    // The two counts of a `DceRpc` body, swapped.
+    let mut swapped = body_of(RawEventKind::DceRpc);
+    if let RawEventBody::DceRpc(body) = &mut swapped {
+        std::mem::swap(&mut body.omitted_contexts, &mut body.omitted_requests);
+    }
+    bodies.push(swapped);
+    let events: Vec<_> = bodies
+        .into_iter()
+        .map(|body| raw_event_event(time(), SENSOR, body))
+        .collect();
+    for event in &events {
+        assert!(matches!(
+            db.put_unless_stored(event, &stamp()).unwrap(),
+            PutOutcome::Stored(_)
+        ));
+    }
+    for event in &events {
+        assert_eq!(
+            db.put_unless_stored(event, &stamp()).unwrap(),
+            PutOutcome::AlreadyStored
+        );
+    }
+    assert_eq!(db.raw_count(), events.len());
 }
 
 /// Events that differ only in the origin of the event, or in one part of the
@@ -963,6 +1038,7 @@ fn time_series_event(model: DetectionModel, values: &[f64]) -> DetectionEvent {
                 }],
                 truncated: 0,
                 pcap_truncated: Some(0),
+                device_history: None,
             })
         }
         DetectionModel::TimeOfWeekDeviation => {
@@ -992,6 +1068,7 @@ fn time_series_event(model: DetectionModel, values: &[f64]) -> DetectionEvent {
                 co_deviating_hosts: 0,
                 truncated: 0,
                 pcap_truncated: None,
+                device_history: None,
             })
         }
         DetectionModel::TimeSeriesFirstSeen => {
@@ -1006,6 +1083,7 @@ fn time_series_event(model: DetectionModel, values: &[f64]) -> DetectionEvent {
                 new_hosts: 1,
                 truncated: 0,
                 pcap_truncated: None,
+                device_history: None,
             })
         }
         other => panic!("{other:?} is not a time-series model with a new detail"),
@@ -1086,6 +1164,54 @@ fn time_series_detail_negative_zeros_encode_as_zeros() {
             PutOutcome::AlreadyStored,
             "{model:?}"
         );
+    }
+}
+
+/// The device history of a time-series detail is stored and returned as
+/// received, also one [`DetectionEvent::validate`] would refuse.
+#[test]
+fn a_device_history_reads_back_as_received() {
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let history = DeviceHistory {
+        other_ips: vec![ip("198.51.100.7"); 17],
+        other_ip_count: 3,
+        shared_adapter: true,
+    };
+    for (model, floats) in [
+        (
+            DetectionModel::WindowClusterShift,
+            WINDOW_CLUSTER_SHIFT_FLOATS,
+        ),
+        (
+            DetectionModel::TimeOfWeekDeviation,
+            TIME_OF_WEEK_DEVIATION_FLOATS,
+        ),
+        (
+            DetectionModel::TimeSeriesFirstSeen,
+            TIME_SERIES_FIRST_SEEN_FLOATS,
+        ),
+    ] {
+        let without = time_series_event(model, &vec![1.0; floats]);
+        let mut with = without.clone();
+        match &mut with.detail {
+            Detail::WindowClusterShift(detail) => detail.device_history = Some(history.clone()),
+            Detail::TimeOfWeekDeviation(detail) => detail.device_history = Some(history.clone()),
+            Detail::TimeSeriesFirstSeen(detail) => detail.device_history = Some(history.clone()),
+            other => panic!("no device history in {other:?}"),
+        }
+        assert!(with.validate().is_err(), "{model:?}");
+        for event in [&without, &with] {
+            let outcome = db.put_unless_stored(event, &stamp()).unwrap();
+            let PutOutcome::Stored(key) = outcome else {
+                panic!("{model:?}: {outcome:?}");
+            };
+            let (_, record) = records(&db)
+                .into_iter()
+                .find(|(stored, _)| *stored == key)
+                .unwrap();
+            assert_eq!(&record.into_parts().0, event, "{model:?}");
+        }
     }
 }
 

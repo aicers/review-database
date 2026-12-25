@@ -7,14 +7,14 @@
 //! compared there.
 
 use review_protocol::types::{
-    RawEventBody,
+    RawEventBody, RawEventKind,
     raw_event::{
         self, CaptureOrigin, DceRpcContext, DnsEdns, DnsEdnsOption, DnsRecordData,
         DnsResourceRecord, FtpCommand,
     },
 };
 
-use super::fixture::ip;
+use super::fixture::{ip, kind_of};
 
 /// The input port of [`origin`].
 pub(super) const INPUT_PORT: &str = "0000:3b:00.0";
@@ -260,6 +260,7 @@ fn http() -> RawEventBody {
         pragma: "x-pragma".to_string(),
         // The hash of the second file is unknown.
         file_sha256: texts(&["http-hash-a", "", "http-hash-c"]),
+        omitted_files: 333,
     })
 }
 
@@ -338,6 +339,8 @@ fn dce_rpc() -> RawEventBody {
             reason: 357,
         }],
         request: texts(&["1:15", "2:16"]),
+        omitted_contexts: 358,
+        omitted_requests: 359,
     })
 }
 
@@ -378,6 +381,7 @@ fn ftp() -> RawEventBody {
                 user: String::new(),
             },
         ],
+        part: 366,
     })
 }
 
@@ -389,6 +393,7 @@ fn mqtt() -> RawEventBody {
         connack_reason: 3,
         subscribe: texts(&["topic/a", "topic/b"]),
         suback_reason: vec![1, 2],
+        omitted_subscriptions: 346,
     })
 }
 
@@ -402,6 +407,7 @@ fn ldap() -> RawEventBody {
         object: texts(&["object-a", "object-b"]),
         argument: texts(&["argument-a", "argument-b"]),
         times: vec![1_700_000_000_000_000_372, -373],
+        omitted_operations: 374,
     })
 }
 
@@ -472,6 +478,7 @@ fn nfs() -> RawEventBody {
     network_body!(Nfs {
         read_files: texts(&["read-a", "read-b"]),
         write_files: texts(&["write-a"]),
+        part: 401,
     })
 }
 
@@ -613,6 +620,60 @@ pub(super) fn flag_variants() -> Vec<RawEventBody> {
         dns_with_flags([false, false, false, true, true, true]),
         smb_with_flags([false, true, true]),
     ]
+}
+
+/// A part number or a count of omitted entries of a network body.
+pub(super) struct NumberField {
+    /// The kind whose body has the field.
+    pub(super) kind: RawEventKind,
+    /// The display name of the triage attribute that reads the field.
+    pub(super) attr: &'static str,
+    /// The value in the body of [`network_bodies`].
+    pub(super) filled: u64,
+    /// The value that stands for "unknown".
+    pub(super) unknown: u64,
+    /// The maximum of the field's type.
+    pub(super) max: u64,
+    /// Sets the field of a body of `kind`.
+    pub(super) set: fn(&mut RawEventBody, u64),
+}
+
+/// Expands to the [`NumberField`] `$field`, of type `$type`, of kind `$kind`.
+macro_rules! number_field {
+    ($kind:ident, $field:ident: $type:ty, $attr:expr, $filled:expr, $unknown:expr) => {
+        NumberField {
+            kind: RawEventKind::$kind,
+            attr: $attr,
+            filled: $filled,
+            unknown: $unknown,
+            max: <$type>::MAX as u64, // `u32` or `u64`, so lossless; `From` is not const.
+            set: |body, value| {
+                let RawEventBody::$kind(body) = body else {
+                    panic!("not the kind of the field: {body:?}");
+                };
+                body.$field = value.try_into().expect("fits the field");
+            },
+        }
+    };
+}
+
+/// Every part number and count of omitted entries.
+pub(super) const NUMBER_FIELDS: [NumberField; 7] = [
+    number_field!(Ftp, part: u32, "Part Number", 366, 1),
+    number_field!(Nfs, part: u32, "Part Number", 401, 1),
+    number_field!(DceRpc, omitted_contexts: u64, "Omitted Presentation Contexts", 358, 0),
+    number_field!(DceRpc, omitted_requests: u64, "Omitted Requests", 359, 0),
+    number_field!(Ldap, omitted_operations: u64, "Omitted Operations", 374, 0),
+    number_field!(Mqtt, omitted_subscriptions: u64, "Omitted Subscriptions", 346, 0),
+    number_field!(Http, omitted_files: u64, "Omitted Files", 333, 0),
+];
+
+/// Returns the filled body of `kind`.
+pub(super) fn body_of(kind: RawEventKind) -> RawEventBody {
+    network_bodies()
+        .into_iter()
+        .find(|body| kind_of(body) == kind)
+        .expect("a network kind")
 }
 
 /// Returns the origin of a network body.

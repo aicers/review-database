@@ -1,8 +1,10 @@
 //! Stored-format baseline of detection events.
 //!
-//! The fixtures under `tests/fixtures/detection_event_review_protocol_0_53/`
-//! were generated on review-protocol 0.53.0, whose detection event carries its
-//! site, by the ignored test [`generate_detection_event_fixtures`]:
+//! The fixtures under `tests/fixtures/detection_event_review_protocol_0_56/`
+//! were generated on review-protocol 0.56.0, whose `Ftp` and `Nfs` bodies have a
+//! part number and whose `DceRpc`, `Ldap`, `Mqtt` and `Http` bodies count the
+//! entries left out of their lists, by the ignored test
+//! [`generate_detection_event_fixtures`]:
 //!
 //! ```sh
 //! cargo test --all-features --lib generate_detection_event_fixtures -- --ignored
@@ -29,6 +31,10 @@
 //! this baseline whose body layout did not change since, and tie the layout to
 //! bytes the present types did not produce:
 //!
+//! - `tests/fixtures/detection_event_review_protocol_0_53/` was generated on
+//!   review-protocol 0.53.0. No later release appended a field to
+//!   `DetectionEvent`, so an event has its bytes from there. Those about the six
+//!   bodies release 0.56.0 changed ([`has_changed_body`]) are not among them;
 //! - `tests/fixtures/detection_event_review_protocol_0_52/` was generated on
 //!   review-protocol 0.52.0. Release 0.53.0 appended `site` to
 //!   `DetectionEvent`, so an event without one has its bytes from there
@@ -37,8 +43,8 @@
 //!   on review-protocol 0.32.0. Release 0.52.0 appended `origin`, so an event
 //!   with neither has its bytes from there followed by two zero bytes.
 //!
-//! Those bytes alone can no longer be read, and there is no reader for them:
-//! the format is deployed by a fresh install.
+//! The bytes of the last two alone can no longer be read, and there is no reader
+//! for them: the format is deployed by a fresh install.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,8 +53,8 @@ use std::{
 
 use jiff::SignedDuration;
 use review_protocol::types::{
-    DetectionEvent, DetectionOrigin, EndpointRole, PrimarySubject, RawEventBody, ThreatRole,
-    raw_event,
+    DetectionEvent, DetectionOrigin, EndpointRole, PrimarySubject, RawEventBody, Target,
+    ThreatRole, raw_event,
 };
 use serde_json::Value;
 
@@ -64,12 +70,13 @@ use super::{
 use crate::{ClusteringModelTypeRef, ModelInstance, Store};
 
 /// The fixture directory, relative to the crate root.
-const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_53";
+const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_56";
 
 /// The fixture directories of earlier releases, relative to the crate root,
-/// each with the bytes later releases appended to an event with neither an
-/// origin added since nor a site.
-const EARLIER_FIXTURES: [(&str, &[u8]); 2] = [
+/// each with the bytes later releases appended to an event that has none of the
+/// fields they added.
+const EARLIER_FIXTURES: [(&str, &[u8]); 3] = [
+    ("tests/fixtures/detection_event_review_protocol_0_53", &[]),
     (
         "tests/fixtures/detection_event_review_protocol_0_52",
         // `site`
@@ -85,8 +92,9 @@ const EARLIER_FIXTURES: [(&str, &[u8]); 2] = [
 /// The column families of the baseline database that no store has any more.
 const RETIRED_FAMILIES: [&str; 2] = ["engine exclusion counts", "signature truncation daily"];
 
-/// The events of the older directory of [`EARLIER_FIXTURES`]. The other one has
-/// every event of [`events_without_site`].
+/// The events of the oldest directory of [`EARLIER_FIXTURES`]. Of the events
+/// without a [changed body](has_changed_body), the newest has every one of
+/// [`baseline_events`], and the other every one of [`events_without_site`].
 const OLDEST_EVENTS: [&str; 6] = [
     "subject_host",
     "subject_cluster",
@@ -276,10 +284,10 @@ fn stored_baseline_events() -> Vec<DetectionEvent> {
             let shift = SignedDuration::from_secs(index);
             event.time = event.time.checked_add(shift).expect("in range");
             match &mut event.target {
-                review_protocol::types::Target::RawEvent { time, .. } => {
+                Target::RawEvent { time, .. } => {
                     *time = time.checked_add(shift).expect("in range");
                 }
-                review_protocol::types::Target::Subject { window, .. } => {
+                Target::Subject { window, .. } => {
                     window.start = window.start.checked_add(shift).expect("in range");
                     window.end = window.end.checked_add(shift).expect("in range");
                 }
@@ -290,7 +298,7 @@ fn stored_baseline_events() -> Vec<DetectionEvent> {
 }
 
 #[test]
-#[ignore = "run once to generate tests/fixtures/detection_event_review_protocol_0_53"]
+#[ignore = "run once to generate tests/fixtures/detection_event_review_protocol_0_56"]
 fn generate_detection_event_fixtures() {
     let dir = crate_path(FIXTURE_DIR);
     assert!(!dir.exists(), "remove {} first", dir.display());
@@ -346,12 +354,36 @@ fn encode_event_matches_the_baseline() {
     }
 }
 
+/// Returns whether `event` is about a body whose layout changed after the
+/// releases of [`EARLIER_FIXTURES`]: release 0.56.0 added the part numbers and
+/// the counts of omitted entries.
+fn has_changed_body(event: &DetectionEvent) -> bool {
+    matches!(
+        &event.target,
+        Target::RawEvent {
+            body: RawEventBody::Ftp(_)
+                | RawEventBody::Nfs(_)
+                | RawEventBody::DceRpc(_)
+                | RawEventBody::Ldap(_)
+                | RawEventBody::Mqtt(_)
+                | RawEventBody::Http(_),
+            ..
+        }
+    )
+}
+
 /// The layout follows from bytes the present types did not produce.
 #[test]
 fn an_event_without_later_fields_is_its_earlier_bytes_and_zero_bytes() {
-    let events: BTreeMap<_, _> = events_without_site().into_iter().collect();
+    let mut events: BTreeMap<_, _> = baseline_events().into_iter().collect();
+    events.retain(|_, event| !has_changed_body(event));
     let names = [
         events.keys().cloned().collect(),
+        events_without_site()
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| events.contains_key(name))
+            .collect(),
         BTreeSet::from(OLDEST_EVENTS.map(str::to_string)),
     ];
     for ((dir, appended), names) in EARLIER_FIXTURES.into_iter().zip(names) {
@@ -359,16 +391,16 @@ fn an_event_without_later_fields_is_its_earlier_bytes_and_zero_bytes() {
         assert_eq!(fixture_names(&path), names, "{dir}");
         for name in names {
             let event = events.get(&name).unwrap();
-            assert_eq!(event.site, None, "{name}");
             let earlier = read_fixture(&path, &name);
             assert_eq!(
                 record::encode_event(event).unwrap(),
                 [earlier.as_slice(), appended].concat(),
                 "encode_event bytes of {name} in {dir}"
             );
-            assert!(
-                bincode::deserialize::<DetectionEvent>(&earlier).is_err(),
-                "the bytes of {name} in {dir} must not decode"
+            assert_eq!(
+                bincode::deserialize::<DetectionEvent>(&earlier).is_ok(),
+                appended.is_empty(),
+                "the bytes of {name} in {dir} decode only if no field came after"
             );
         }
     }
