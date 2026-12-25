@@ -326,12 +326,7 @@ fn hostnames_there_and_back_with_moves_in_between_mix_no_time() {
     f.rename(400, id, "h");
     assert_eq!(
         f.history("h"),
-        [
-            (i64::MIN, None),
-            (100, Some(A)),
-            (300, None),
-            (400, Some(B))
-        ]
+        [(100, Some(A)), (300, None), (400, Some(B))]
     );
     f.move_to(500, id, A);
     // The disk was that of B from 300 to 500.
@@ -342,7 +337,7 @@ fn hostnames_there_and_back_with_moves_in_between_mix_no_time() {
 }
 
 #[test]
-fn a_hostname_another_node_had_keeps_only_the_time_common_to_both() {
+fn a_hostname_another_node_had_gives_no_time_of_another_customer() {
     let f = Fixture::new();
     let other = f.put(150, &node(A, "h2"));
     f.move_to(250, other, B);
@@ -352,9 +347,9 @@ fn a_hostname_another_node_had_keeps_only_the_time_common_to_both() {
     f.rename(500, id, "h2");
     assert_eq!(f.parts(A, "h2"), [(150, 250), (350, i64::MAX)]);
     assert_eq!(f.parts(B, "h2"), []);
-    assert_eq!(f.registered_since("h2"), None, "the time before is closed");
+    assert_eq!(f.registered_since("h2"), Some(150));
 
-    // Nothing is common to a name that never had a sensor.
+    // A name that never had a sensor closes nothing.
     let bare = f.put(600, &node_without_sensor(A, "bare"));
     let other = f.put(600, &node(A, "h3"));
     f.remove(700, other);
@@ -362,7 +357,125 @@ fn a_hostname_another_node_had_keeps_only_the_time_common_to_both() {
         profile(node).hostname = "h3".into();
         add_sensor(node);
     });
-    assert_eq!(f.history("h3"), [(i64::MIN, None), (800, Some(A))]);
+    assert_eq!(f.history("h3"), [(600, Some(A))]);
+}
+
+#[test]
+fn a_customer_that_replaces_a_box_over_a_temporary_hostname_keeps_its_time() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "sensor1"));
+    f.remove(200, id);
+    let id = f.put(300, &node(A, "tmp"));
+    f.rename(400, id, "sensor1");
+    assert_eq!(f.history("sensor1"), [(100, Some(A))]);
+    assert_eq!(f.parts(A, "sensor1"), [(100, i64::MAX)]);
+    assert_eq!(f.registered_since("sensor1"), Some(100));
+    assert_eq!(f.history("tmp"), [(300, Some(A))], "the old entries stay");
+
+    // The name had its time from before the table existed.
+    let old = node(A, "sensor2");
+    let id = f.put_before_the_table(&old);
+    f.remove(200, id);
+    let id = f.put(300, &node(A, "tmp2"));
+    f.rename(400, id, "sensor2");
+    assert_eq!(f.history("sensor2"), [(i64::MIN, Some(A))]);
+}
+
+#[test]
+fn an_older_box_of_the_same_customer_closes_nothing() {
+    let f = Fixture::new();
+    let older = f.put(50, &node(A, "older"));
+    let id = f.put(100, &node(A, "sensor1"));
+    f.remove(200, id);
+    f.rename(300, older, "sensor1");
+    assert_eq!(f.history("sensor1"), [(100, Some(A))]);
+    assert_eq!(f.registered_since("sensor1"), Some(100));
+}
+
+#[test]
+fn a_host_that_comes_back_to_its_name_for_another_customer_leaves_the_earlier_time() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    f.remove(200, id);
+    let id = f.put(300, &node(B, "h2"));
+    f.rename(400, id, "h");
+    assert_eq!(
+        f.history("h"),
+        [(100, Some(A)), (300, None), (400, Some(B))]
+    );
+    assert_eq!(f.parts(A, "h"), [(100, 300)]);
+    assert_eq!(f.parts(B, "h"), [(400, i64::MAX)]);
+}
+
+#[test]
+fn time_of_another_customer_under_the_old_name_is_closed_under_the_new_one() {
+    let f = Fixture::new();
+    // After the first entry of the new name.
+    let id = f.put(50, &node(A, "h"));
+    f.remove(80, id);
+    let id = f.put(100, &node(B, "h2"));
+    f.move_to(200, id, A);
+    f.rename(300, id, "h");
+    assert_eq!(f.history("h"), [(50, Some(A)), (100, None), (200, Some(A))]);
+    assert_eq!(f.parts(A, "h"), [(50, 100), (200, i64::MAX)]);
+    assert_eq!(f.parts(B, "h"), []);
+
+    // Before it. The time from 200 on, which was A's, cannot be unregistered
+    // after closed time.
+    let id = f.put(300, &node(A, "g"));
+    f.remove(350, id);
+    let id = f.put(100, &node(B, "g2"));
+    f.move_to(200, id, A);
+    f.rename(400, id, "g");
+    assert_eq!(f.history("g"), [(100, None), (300, Some(A))]);
+    assert_eq!(f.parts(A, "g"), [(300, i64::MAX)]);
+    assert_eq!(f.parts(B, "g"), []);
+    assert_eq!(f.registered_since("g"), Some(100));
+
+    // Before it, after time of the customer of that entry, which stays
+    // unregistered.
+    let id = f.put(300, &node(A, "k"));
+    f.remove(350, id);
+    let id = f.put(50, &node(A, "k2"));
+    f.move_to(100, id, B);
+    f.move_to(200, id, A);
+    f.rename(400, id, "k");
+    assert_eq!(f.history("k"), [(100, None), (300, Some(A))]);
+}
+
+#[test]
+fn time_closed_under_either_name_stays_closed_after_a_change_of_the_hostname() {
+    let f = Fixture::new();
+    // Closed under the old name: before, and after, the first entry of the new.
+    let before = f.put(100, &node(C, "old1"));
+    f.move_to(200, before, A);
+    let after = f.put(150, &node(C, "old2"));
+    f.move_to(200, after, A);
+    for (time, hostname) in [(180, "new1"), (120, "new2")] {
+        let id = f.put(time, &node(A, hostname));
+        f.remove(250, id);
+    }
+    // Closed under the new name, also by its first entry.
+    let id = f.put(100, &node(C, "new3"));
+    f.move_to(200, id, A);
+    f.remove(250, id);
+    let same = f.put(50, &node(A, "old3"));
+    f.table().forget_customer(C).unwrap();
+
+    f.rename(300, before, "new1");
+    assert_eq!(f.history("new1"), [(100, None), (200, Some(A))]);
+    f.rename(300, after, "new2");
+    assert_eq!(
+        f.history("new2"),
+        [(120, Some(A)), (150, None), (200, Some(A))]
+    );
+    // The time before 100 was A's under the old name, but the first entry of the
+    // new one names nobody, so it is closed too.
+    f.rename(300, same, "new3");
+    assert_eq!(f.history("new3"), [(50, None), (200, Some(A))]);
+    for hostname in ["new1", "new2", "new3"] {
+        assert_eq!(f.parts(C, hostname), []);
+    }
 }
 
 #[test]
@@ -377,14 +490,21 @@ fn a_hostname_changes_the_history_without_a_sensor_agent_too() {
     f.edit(500, id, add_sensor);
     assert_eq!(f.history("h2"), [(100, Some(A)), (500, Some(B))]);
 
-    // The old name has no history, so nothing is common to it and the new one.
+    // The old name has no history, so it closes nothing.
     let other = f.put(100, &node(B, "h3"));
     f.remove(200, other);
     let bare = f.put(300, &node_without_sensor(B, "bare"));
     f.rename(400, bare, "h3");
-    assert_eq!(f.history("h3"), [(i64::MIN, None)]);
+    assert_eq!(f.history("h3"), [(100, Some(B))]);
     f.edit(500, bare, add_sensor);
-    assert_eq!(f.history("h3"), [(i64::MIN, None), (500, Some(B))]);
+    assert_eq!(f.history("h3"), [(100, Some(B))]);
+    // Also for another customer, which gets only the time from its write on.
+    let bare = f.put(300, &node_without_sensor(A, "bare2"));
+    let id = f.put(100, &node(B, "h4"));
+    f.remove(200, id);
+    f.rename(400, bare, "h4");
+    f.edit(500, bare, add_sensor);
+    assert_eq!(f.history("h4"), [(100, Some(B)), (500, Some(A))]);
 
     // Without any history there is nothing to take over.
     let bare = f.put(100, &node_without_sensor(A, "none"));
@@ -483,7 +603,7 @@ fn a_node_from_before_the_table_keeps_all_its_time() {
 }
 
 #[test]
-fn a_node_from_before_the_table_takes_over_only_the_time_common_to_both_names() {
+fn a_node_from_before_the_table_opens_no_time_of_another_customer() {
     let f = Fixture::new();
     let other = f.put(150, &node(A, "h2"));
     f.move_to(250, other, B);
@@ -493,12 +613,7 @@ fn a_node_from_before_the_table_takes_over_only_the_time_common_to_both_names() 
     assert_eq!(f.history("h"), [(i64::MIN, Some(A))]);
     assert_eq!(
         f.history("h2"),
-        [
-            (i64::MIN, None),
-            (150, Some(A)),
-            (250, None),
-            (400, Some(A))
-        ]
+        [(150, Some(A)), (250, None), (400, Some(A))]
     );
 }
 

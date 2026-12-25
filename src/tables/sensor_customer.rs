@@ -98,12 +98,21 @@ pub(super) struct SensorHost {
 ///
 /// 1. If the node gets another hostname, whether or not it has a sensor agent,
 ///    the name of the new hostname takes over the history of the old one,
-///    because the disk is the same. Before the time of the write, a time
-///    belongs to a customer under the new name only if it did so under the old
-///    name and, if the new name has entries, under the new name too. Other time
-///    before the write is closed, except that a new name without entries takes
-///    over the first entry of the old one, and so its unregistered time. The
-///    entries of the old name stay.
+///    because the disk is the same. The entries of the old name stay.
+///    * If the new name has no entries, it takes over those of the old name,
+///      and so its unregistered time.
+///    * If the new name has entries, a time before the write belongs to a
+///      customer under it only if its own entries give it to that customer, and
+///      the history of the old name gives it to the same customer or does not
+///      reach back to it: the time is before the first entry of the old name,
+///      or the old name has no entry. Other time from the first entry of the
+///      new name on is closed. So a customer that replaces the box of a sensor,
+///      and adds the new box under a temporary hostname first, keeps its time.
+///    * The time before the first entry of the new name stays unregistered,
+///      unless the history of the old name gives a part of it to a customer
+///      other than the one of that entry, or closes it. Such a part is closed,
+///      and the history then starts with it, so any time between it and that
+///      entry is closed too.
 /// 2. If the name has no entry, it gets one. If a node gave the name before the
 ///    write, so that the node was stored before this table existed, the entry
 ///    holds from the beginning of time, for the customer the name had then, and
@@ -133,6 +142,11 @@ pub(super) struct SensorHost {
 ///   removed and added under another hostname, also for the same customer, a
 ///   new installation of this server without a restored backup, and a node that
 ///   was added after the backup that was restored.
+/// * What a sensor stored before it was registered here is not known to this
+///   history. If a box that holds packets of somebody else from that time is
+///   renamed to a name with earlier entries, those packets count as that name's:
+///   the customer the name belonged to at their time is given that time, and
+///   so can be shown them.
 /// * Packets from a replayed capture count by the times they were captured, not
 ///   by when they were replayed, so a capture from before the registration falls
 ///   into unregistered time.
@@ -360,12 +374,12 @@ impl<'d> SensorCustomerTable<'d> {
         } else if stored.is_empty() {
             old.clone()
         } else {
-            common(&old, &stored)
+            take_over(&old, &stored)
         };
         if after.has_sensor
             && history.last().and_then(|entry| entry.customer_id) != Some(after.customer_id)
         {
-            // `common` can drop the latest entry of either history.
+            // `take_over` can drop the latest entry of either history.
             let latest = stored
                 .last()
                 .into_iter()
@@ -427,35 +441,45 @@ fn from_beginning(customer_id: u32) -> Entry {
     }
 }
 
-/// Returns the history in which time belongs to a customer only if it does so
-/// in both `one` and `other`, and is closed otherwise.
-fn common(one: &[Entry], other: &[Entry]) -> Vec<Entry> {
-    let mut times: Vec<i64> = iter::once(BEGINNING)
-        .chain(one.iter().chain(other).map(|entry| entry.time))
-        .collect();
+/// Returns the history of a name with the entries `new`, at least one, after it
+/// took over the history `old` of another name, by rule 1 of
+/// [`SensorCustomerTable`].
+fn take_over(old: &[Entry], new: &[Entry]) -> Vec<Entry> {
+    let first_customer = new.first().and_then(|entry| entry.customer_id);
+    let mut times: Vec<i64> = old.iter().chain(new).map(|entry| entry.time).collect();
     times.sort_unstable();
     times.dedup();
-    let mut common: Vec<Entry> = Vec::new();
+    let mut history: Vec<Entry> = Vec::new();
     for time in times {
-        let customer_id =
-            customer_at(one, time).filter(|customer| customer_at(other, time) == Some(*customer));
-        if common
+        let before = entry_at(old, time);
+        let customer_id = if let Some(own) = entry_at(new, time) {
+            // Time the old name does not reach back to is that of the new one.
+            own.customer_id
+                .filter(|customer| before.is_none_or(|old| old.customer_id == Some(*customer)))
+        } else if history.is_empty()
+            && first_customer.is_some()
+            && before.and_then(|old| old.customer_id) == first_customer
+        {
+            // The time before the first entry of the new name stays
+            // unregistered.
+            continue;
+        } else {
+            None
+        };
+        if history
             .last()
             .is_none_or(|last| last.customer_id != customer_id)
         {
-            common.push(Entry { time, customer_id });
+            history.push(Entry { time, customer_id });
         }
     }
-    common
+    history
 }
 
-/// Returns the customer `time` belongs to in `history`, if any.
-fn customer_at(history: &[Entry], time: i64) -> Option<u32> {
-    history
-        .iter()
-        .rev()
-        .find(|entry| entry.time <= time)
-        .and_then(|entry| entry.customer_id)
+/// Returns the entry of `history` that holds at `time`, or `None` if the time is
+/// unregistered.
+fn entry_at(history: &[Entry], time: i64) -> Option<&Entry> {
+    history.iter().rev().find(|entry| entry.time <= time)
 }
 
 /// Decodes the stored history of `name`.
