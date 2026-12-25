@@ -455,6 +455,12 @@ pub struct DaiDeviceIdentifier {
     pub identifier: DaiIdentifier,
     /// `None` if the identifier has no ownership row.
     pub last_confirmed: Option<i64>,
+    /// Whether it is a MAC that endpoints of two or more devices reported in the
+    /// last 30 days, as [`Store::dai_shared_macs`](crate::Store::dai_shared_macs)
+    /// counts them: that of an adapter several computers use, such as a docking
+    /// station. The device that holds it need not have an endpoint. `false` for
+    /// every other kind.
+    pub shared_adapter: bool,
     /// The devices that held it before, the latest first, and of two it left
     /// at the same time the one that held it later first.
     ///
@@ -517,6 +523,12 @@ pub struct DaiDeviceBinding {
     /// lease whose client id (DUID) was linked to that; see "DUIDs of endpoints"
     /// there.
     pub evidence_identifier: DaiIdentifier,
+    /// Whether that observation carried a MAC that endpoints of several devices
+    /// had, and whose it was is not decided: the binding is of the device that
+    /// held the MAC then, and another may have used the address. It is `false` if
+    /// one of the endpoints was chosen, although the MAC is shared, and stays `true`
+    /// while reports of the device's own endpoint extend the binding.
+    pub shared_adapter: bool,
 }
 
 /// A service of a device.
@@ -1260,7 +1272,7 @@ impl Dai<'_> {
             return Ok(None);
         };
 
-        let identifiers = self.device_identifiers(&snapshot, customer, &row.identifiers)?;
+        let identifiers = self.device_identifiers(&snapshot, customer, &row.identifiers, now)?;
 
         let mut ip_history: Vec<DaiDeviceBinding> = self
             .device_bindings_in(&snapshot, customer, current)?
@@ -1275,6 +1287,7 @@ impl Dai<'_> {
                     end_estimated,
                     evidence_kind: kind_from_number(binding.evidence_kind),
                     evidence_identifier: DaiIdentifier::from(&binding.evidence_identifier),
+                    shared_adapter: binding.shared_mac,
                 }
             })
             .collect();
@@ -1337,12 +1350,14 @@ impl Dai<'_> {
         }))
     }
 
-    /// Returns the identifiers `held` of a device in detail, in their order.
+    /// Returns the identifiers `held` of a device in detail at `now`, in their
+    /// order.
     fn device_identifiers(
         &self,
         snapshot: &Snapshot<'_>,
         customer: u32,
         held: &[Identifier],
+        now: i64,
     ) -> Result<Vec<DaiDeviceIdentifier>> {
         held.iter()
             .map(|id| {
@@ -1366,6 +1381,8 @@ impl Dai<'_> {
                     },
                     identifier: DaiIdentifier::from(id),
                     last_confirmed: row.map(|row| row.last_confirmed),
+                    shared_adapter: id.kind == IdentifierKind::Mac
+                        && self.is_lately_shared(snapshot, customer, &id.value, now)?,
                     earlier_owners,
                 })
             })

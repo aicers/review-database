@@ -15,7 +15,7 @@ use super::super::super::super::super::{
 use super::super::super::super::{arp_tests::arp, kind_tests::dhcpv6, radius_tests::radius};
 use super::*;
 use crate::{
-    DaiSharedIpEntry, HostNetworkGroup,
+    DaiDeviceDetail, DaiResolveOptions, DaiSharedIpEntry, HostNetworkGroup,
     tables::{DAI_EVIDENCE, DAI_HOST_EVIDENCE, DAI_IP_STATE},
 };
 
@@ -298,6 +298,47 @@ impl World {
             .collect();
         results.sort_by_key(|(time, ..)| *time);
         results
+    }
+
+    /// Returns the answer for `addr` over the minutes `from` to `to` as of minute
+    /// `now`, with an explanation, which is all that differs without one.
+    fn answered(&self, addr: &str, (from, to): (i64, i64), now: i64) -> DaiResolveAnswer {
+        let item = window(None, addr, m(from), m(to));
+        let [explained, plain] = [true, false].map(|with_explanation| {
+            let options = DaiResolveOptions {
+                with_explanation,
+                ..DaiResolveOptions::default()
+            };
+            self.store
+                .dai_resolve(CUSTOMER, std::slice::from_ref(&item), options, m(now))
+                .unwrap()
+                .remove(0)
+                .unwrap()
+        });
+        let without = DaiResolveAnswer {
+            explanation: None,
+            ..explained.clone()
+        };
+        assert_eq!(plain, without);
+        explained
+    }
+
+    /// Returns the detail of `device` as of `now`.
+    fn detail_at(&self, device: Uuid, now: i64) -> DaiDeviceDetail {
+        self.store
+            .dai_device(CUSTOMER, device, now)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Returns the start minute of each binding of `device` at `addr`, by start, and
+    /// whether the detail of the device marks it.
+    fn marks_of(&self, device: Uuid, addr: &str) -> Vec<(i64, bool)> {
+        let history = self.detail_at(device, NOON).ip_history;
+        let of_addr = history.iter().rev().filter(|it| it.ip == ip(addr));
+        of_addr
+            .map(|it| (minute(it.start), it.shared_adapter))
+            .collect()
     }
 
     fn unused(&self) -> u64 {

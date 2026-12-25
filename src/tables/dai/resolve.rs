@@ -176,6 +176,11 @@ pub struct DaiDecidingBinding {
     /// The kind of the observation that started the binding, `EndpointReport` for
     /// a report of an endpoint; `None` for a kind number no kind has.
     pub evidence_kind: Option<DaiObservationKind>,
+    /// Whether the evidence that started the binding carried a MAC that endpoints
+    /// of several devices had, and whose it was is not decided: `device` is the
+    /// one that held the MAC then, and another may have used the address. See "MACs
+    /// several devices share" in the module documentation of `dai`.
+    pub shared_adapter: bool,
     /// Up to [`DAI_EXPLANATION_EVIDENCE_ROWS`] evidence rows at the address
     /// last seen within the binding and at or before the time (within the
     /// window), newest first.
@@ -287,6 +292,11 @@ pub struct DaiResolveAnswer {
     pub multi_site: bool,
     /// The device certainty; absent for IP and ambiguous subjects.
     pub certainty: Option<DaiCertainty>,
+    /// Whether `subject` names a device and at least one of the bindings that
+    /// decided it has [`DaiDecidingBinding::shared_adapter`], so that another
+    /// device may have used the address. It does not depend on whether an
+    /// explanation was asked for.
+    pub shared_adapter: bool,
     pub kind: DaiSubjectKind,
     /// `dev:<device id>` for a device; otherwise `ip:<site token>/<IP>` for
     /// a multi-site customer with device identification on and the IP in
@@ -701,6 +711,7 @@ impl Dai<'_> {
             past_ips,
             multi_site: view.multi_site,
             certainty,
+            shared_adapter: device.is_some() && has_undecided(&deciding),
             kind,
             subject,
             site,
@@ -769,9 +780,16 @@ impl Dai<'_> {
             end,
             end_estimated,
             evidence_kind: kind_from_number(row.evidence_kind),
+            shared_adapter: row.shared_mac,
             evidence,
         })
     }
+}
+
+/// Returns whether one of `bindings` was started by evidence with a MAC endpoints of
+/// several devices had, and whose it was is not decided.
+fn has_undecided(bindings: &[(i64, BindingRow)]) -> bool {
+    bindings.iter().any(|(_, row)| row.shared_mac)
 }
 
 /// Computes device certainty centrally. `static_ip` tells whether the reports of
@@ -791,8 +809,11 @@ fn certainty(
     if !device_subject || kind == DaiSubjectKind::Ambiguous {
         return None;
     }
-    let undecided = bindings.iter().any(|(_, row)| row.shared_mac);
-    if kind != DaiSubjectKind::Device || disputed || undecided || !covers(bindings, from, to) {
+    if kind != DaiSubjectKind::Device
+        || disputed
+        || has_undecided(bindings)
+        || !covers(bindings, from, to)
+    {
         return Some(DaiCertainty::Low);
     }
     if static_ip {
