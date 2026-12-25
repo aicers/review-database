@@ -1,6 +1,6 @@
 {
-  "giganto": "0.40.1",
-  "gigantoClient": "0.37.0",
+  "giganto": "0.42.0",
+  "gigantoClient": "0.39.0",
   "kinds": {
     "conn": [
       "time",
@@ -19,7 +19,13 @@
       "orig_pkts",
       "resp_pkts",
       "orig_l2_bytes",
-      "resp_l2_bytes"
+      "resp_l2_bytes",
+      "continued",
+      "orig_missed_bytes",
+      "resp_missed_bytes",
+      "input_port",
+      "channel_vlan",
+      "vlan"
     ],
     "dns": [
       "time",
@@ -50,7 +56,10 @@
       "answers",
       "authorities",
       "additionals",
-      "edns"
+      "edns",
+      "input_port",
+      "channel_vlan",
+      "vlan"
     ],
     "http": [
       "time",
@@ -91,7 +100,11 @@
       "connection",
       "accept_encoding",
       "accept_language",
-      "pragma"
+      "pragma",
+      "file_sha256",
+      "input_port",
+      "channel_vlan",
+      "vlan"
     ],
     "process_create": [
       "time",
@@ -170,7 +183,11 @@
       "issuer_org_name",
       "issuer_org_unit_name",
       "issuer_common_name",
-      "last_alert"
+      "last_alert",
+      "ja4",
+      "input_port",
+      "channel_vlan",
+      "vlan"
     ]
   }
 }
