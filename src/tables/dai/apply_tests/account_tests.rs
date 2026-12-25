@@ -495,7 +495,7 @@ fn unbound_subjects_carry_the_site_for_internal_ips_of_a_multi_site_customer() {
         .unwrap();
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &[B.to_string()], &(NOON - HOUR))
+        .create_site(CUSTOMER, "east", &[B.to_string()], &[], &(NOON - HOUR))
         .unwrap();
     // An internal client and an external server, at B's site.
     f.observed(

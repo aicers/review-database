@@ -39,7 +39,7 @@ fn office(multi_site: bool) -> Office {
     let f = checked();
     if multi_site {
         f.dai()
-            .create_site(CUSTOMER, "Other", &[B.to_string()], &(NOW - 60 * DAY))
+            .create_site(CUSTOMER, "Other", &[B.to_string()], &[], &(NOW - 60 * DAY))
             .unwrap();
     }
     f.report("192.0.2.200", NOW);

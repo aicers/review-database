@@ -2,16 +2,21 @@
 //!
 //! Device identification resolves sensor observations to devices per customer
 //! and per *site*, a part of a customer's network in which an IP address names
-//! one device at a time. Six column families hold its configuration:
+//! one device at a time. A site lists sensors and *channels*, a combination of
+//! sensor, input port and channel VLAN tag ([`ChannelMember`]), so that one
+//! sensor can see several sites. A sensor no site lists is in the default site,
+//! and a channel no site lists is in the site of its sensor. Six column
+//! families hold the configuration:
 //!
 //! - `dai customer settings`: the settings of each customer, keyed by
 //!   customer id;
-//! - `dai sites`: the sites of each customer, keyed by customer id and site
-//!   token;
+//! - `dai customer sites`: the sites of each customer with the sensors and the
+//!   channels each lists, keyed by customer id and site token;
 //! - `dai relay sites`: the site of each DHCP relay of a customer, keyed by
 //!   customer id, DHCP server IP and `giaddr`;
-//! - `dai sensor sites`: the history of each sensor's site, keyed by sensor
-//!   name and effective time;
+//! - `dai sensor site history`: the history of each sensor's assignment, its
+//!   own site and the site of each of its listed channels, keyed by sensor
+//!   name, effective time and customer id;
 //! - `dai site policy guard`: a revision per customer that every write of the
 //!   customer's DAI configuration, and every time series generation policy
 //!   save, reads for update and increments;
@@ -408,7 +413,7 @@ mod status;
 mod view;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::IpAddr,
 };
 
@@ -530,7 +535,7 @@ pub use self::status::{
 pub use self::view::DaiComparedValue;
 use super::senta_endpoint::{KeyReader, KeyWriter};
 use crate::{
-    EXCLUSIVE, IndexedTable, Map, NodeTable, TimeSeriesGenerationPolicy,
+    ChannelMember, EXCLUSIVE, IndexedTable, Map, NodeTable, TimeSeriesGenerationPolicy,
     TimeSeriesGenerationPolicyError, classification::Classification,
 };
 
@@ -852,8 +857,47 @@ pub struct DaiSite {
     /// The sensors listed in the site. The default site lists none: a sensor
     /// of the customer that no site lists is in the default site.
     pub sensors: Vec<String>,
+    /// The channels listed in the site; the default site can list some too. A
+    /// channel that no site lists is in the site of its sensor.
+    ///
+    /// Two channels are the same only if all three parts are equal: a
+    /// `channel_vlan` of `None` is a value of its own, not a wildcard. Within
+    /// a customer a channel is in at most one site, and is listed there once.
+    /// It can be listed in the site its sensor is in, and stays there when the
+    /// sensor moves. It need not have a name in the `channels` table. Its
+    /// `input_port` is not empty, and its `channel_vlan` is `None` or 1 to 4094.
+    pub channels: Vec<ChannelMember>,
     /// Whether this is the customer's default site.
     pub is_default: bool,
+}
+
+/// What an update of a site replaces. A field that is `None` leaves what is
+/// stored as it is.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DaiSiteUpdate<'a> {
+    /// The display name. The default site has none, so it must be `None` for
+    /// that site.
+    pub name: Option<&'a str>,
+    /// All sensors the site is to list. The default site lists none, so it
+    /// must be `None` for that site, not an empty list.
+    pub sensors: Option<&'a [String]>,
+    /// All channels the site is to list; an empty list removes them all.
+    pub channels: Option<&'a [ChannelMember]>,
+}
+
+/// The sites in use of a customer.
+///
+/// They are the site of each sensor of the customer, one it has in the node
+/// table or one its sites list, and the site of each listed channel. A sensor
+/// known only because a channel names it does not add its own site.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DaiSitesInUse {
+    /// Whether the customer is multi-site: two or more sites are in use.
+    pub multi_site: bool,
+    /// The token of the one site in use of a customer that is not multi-site,
+    /// the default site if it has neither a sensor nor a listed channel.
+    /// `None` for a multi-site customer and for one without a stored site.
+    pub single_site: Option<String>,
 }
 
 /// An entry of a customer's relay site table: the site of the hosts whose
@@ -917,8 +961,9 @@ pub enum DaiConfigError {
     /// Another site of the customer has the display name.
     #[error("another site is named {name:?}")]
     DuplicateSiteName { name: String },
-    /// The default site cannot be updated or removed.
-    #[error("site {token:?} is the default site, which cannot be updated or removed")]
+    /// The site is the default site, which cannot be removed or be given a
+    /// name or sensors. Only its channels can be updated.
+    #[error("site {token:?} is the default site, whose channels alone can be changed")]
     DefaultSiteFixed { token: String },
     /// The customer has no site of the token.
     #[error("no site has token {token:?}")]
@@ -929,25 +974,33 @@ pub enum DaiConfigError {
     /// A list names the sensor twice.
     #[error("sensor {sensor:?} is listed twice")]
     DuplicateSensor { sensor: String },
-    /// Another site of the customer lists the sensor.
-    #[error("sensor {sensor:?} is in site {site_name:?} ({site_token})")]
-    SensorInOtherSite {
-        sensor: String,
-        site_token: String,
-        site_name: String,
-    },
+    /// The `input_port` of a listed channel is empty.
+    #[error("the input port of {channel:?} is empty")]
+    EmptyChannelInputPort { channel: ChannelMember },
+    /// The `channel_vlan` of a listed channel is neither `None` nor 1 to 4094.
+    #[error("the channel VLAN of {channel:?} is not from 1 through 4094")]
+    ChannelVlanOutOfRange { channel: ChannelMember },
+    /// A list names the channel twice.
+    #[error("{channel:?} is listed twice")]
+    DuplicateChannel { channel: ChannelMember },
+    /// The sensor of a listed channel is not a sensor of the customer.
+    #[error("the sensor of {channel:?} is not a sensor of the customer")]
+    ChannelNotOfCustomer { channel: ChannelMember },
     /// The site to remove lists sensors.
     #[error("site {token:?} still lists sensors")]
     SiteHasSensors { token: String },
+    /// The site to remove lists channels.
+    #[error("site {token:?} still lists channels")]
+    SiteHasChannels { token: String },
     /// The relay site table names the site to remove.
     #[error("the relay site table names site {token:?}")]
     SiteInRelayTable { token: String },
     /// The network-to-site table names the site to remove.
     #[error("the network-to-site table names site {token:?}")]
     SiteInNetworkTable { token: String },
-    /// The assignment in effect, or a scheduled one, still puts a sensor in
-    /// the site to remove.
-    #[error("a sensor is still assigned to site {token:?}")]
+    /// The assignment in effect, or a scheduled one, still puts a sensor or a
+    /// channel in the site to remove.
+    #[error("a sensor or channel is still assigned to site {token:?}")]
     SiteStillAssigned { token: String },
     /// A relay entry's `giaddr` is unspecified (`0.0.0.0` or `::`).
     #[error("the giaddr of the relay entry for DHCP server {dhcp_server} is unspecified")]
@@ -1042,15 +1095,55 @@ fn list_policies(policies: &[(u32, String)]) -> String {
 struct SiteValue {
     name: String,
     sensors: Vec<String>,
+    channels: Vec<ChannelMember>,
     is_default: bool,
 }
 
-/// The stored value of a `dai sensor sites` row: the sensor's site from the
-/// row's effective time on.
+/// The stored value of a `dai sensor site history` row: the whole assignment
+/// of the sensor in the customer's network from the row's effective time on.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct SensorSite {
-    customer_id: u32,
+    /// The site of the sensor itself.
     site: String,
+    /// The site of each listed channel of the sensor, ordered by input port
+    /// and channel VLAN tag.
+    channels: Vec<ChannelSite>,
+}
+
+/// The site of a listed channel of a sensor.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct ChannelSite {
+    input_port: String,
+    channel_vlan: Option<u16>,
+    site: String,
+}
+
+impl SensorSite {
+    /// Returns the site of the sensor's channel: its own if it is listed, else
+    /// that of the sensor.
+    ///
+    /// No listed channel has an empty input port, so one gives the site of the
+    /// sensor.
+    fn channel_site(&self, input_port: &str, channel_vlan: Option<u16>) -> &str {
+        self.channels
+            .iter()
+            .find(|channel| {
+                channel.input_port == input_port && channel.channel_vlan == channel_vlan
+            })
+            .map_or(&self.site, |channel| &channel.site)
+    }
+
+    /// Returns whether a listed channel of the sensor is in `site`.
+    fn has_channel_in(&self, site: &str) -> bool {
+        self.channels.iter().any(|channel| channel.site == site)
+    }
+
+    /// Returns the sites of the sensor and of its listed channels, which can
+    /// repeat.
+    fn sites(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.site.as_str())
+            .chain(self.channels.iter().map(|channel| channel.site.as_str()))
+    }
 }
 
 /// The stored value of a `dai sensor state` row.
@@ -1162,34 +1255,73 @@ impl CustomerSensors {
     }
 }
 
-/// A site table: the site each sensor is in, as the sites list them.
-struct Assignment {
+/// A site table: the site each sensor and each listed channel is in, as the
+/// sites list them.
+struct Assignment<'a> {
     /// The default site's token; empty if the customer has none.
-    default: String,
+    default: &'a str,
     /// The site of each listed sensor.
-    listed: HashMap<String, String>,
+    listed: HashMap<&'a str, &'a str>,
+    /// The listed channels of each sensor, each with its site.
+    channels: HashMap<&'a str, Vec<(&'a ChannelMember, &'a str)>>,
 }
 
-impl Assignment {
-    fn new(sites: &[DaiSite]) -> Self {
-        let mut default = String::new();
+impl<'a> Assignment<'a> {
+    fn new(sites: &'a [DaiSite]) -> Self {
+        let mut default = "";
         let mut listed = HashMap::new();
+        let mut channels: HashMap<_, Vec<_>> = HashMap::new();
         for site in sites {
+            let token = site.token.as_str();
             if site.is_default {
-                default.clone_from(&site.token);
+                default = token;
             }
             for sensor in &site.sensors {
-                listed.insert(sensor.clone(), site.token.clone());
+                listed.insert(sensor.as_str(), token);
+            }
+            for channel in &site.channels {
+                channels
+                    .entry(channel.sensor.as_str())
+                    .or_default()
+                    .push((channel, token));
             }
         }
-        Self { default, listed }
+        Self {
+            default,
+            listed,
+            channels,
+        }
     }
 
-    /// Returns the site of `sensor`.
-    fn site(&self, sensor: &str) -> &str {
-        self.listed
+    /// Returns the site of `sensor` itself.
+    fn site(&self, sensor: &str) -> &'a str {
+        self.listed.get(sensor).copied().unwrap_or(self.default)
+    }
+
+    /// Returns the sensors that are listed or have a listed channel, which can
+    /// repeat.
+    fn sensors(&self) -> impl Iterator<Item = &'a str> {
+        self.listed.keys().chain(self.channels.keys()).copied()
+    }
+
+    /// Returns the whole assignment of `sensor`.
+    fn of(&self, sensor: &str) -> SensorSite {
+        let mut channels: Vec<ChannelSite> = self
+            .channels
             .get(sensor)
-            .map_or(&self.default, String::as_str)
+            .into_iter()
+            .flatten()
+            .map(|(channel, site)| ChannelSite {
+                input_port: channel.input_port.clone(),
+                channel_vlan: channel.channel_vlan,
+                site: (*site).to_string(),
+            })
+            .collect();
+        channels.sort_unstable();
+        SensorSite {
+            site: self.site(sensor).to_string(),
+            channels,
+        }
     }
 }
 
@@ -1448,8 +1580,12 @@ fn sensor_key(sensor: &str) -> Vec<u8> {
     KeyWriter::default().str(sensor).finish()
 }
 
-fn sensor_site_key(sensor: &str, effective: i64) -> Vec<u8> {
-    KeyWriter::default().str(sensor).i64(effective).finish()
+fn sensor_site_key(sensor: &str, effective: i64, customer_id: u32) -> Vec<u8> {
+    KeyWriter::default()
+        .str(sensor)
+        .i64(effective)
+        .u32(customer_id)
+        .finish()
 }
 
 /// Decodes a site row.
@@ -1465,6 +1601,7 @@ fn decode_site(key: &[u8], value: &[u8]) -> Result<(u32, DaiSite)> {
             token,
             name: value.name,
             sensors: value.sensors,
+            channels: value.channels,
             is_default: value.is_default,
         },
     ))
@@ -1484,13 +1621,15 @@ fn decode_relay(key: &[u8], value: &[u8]) -> Result<DaiRelaySite> {
     })
 }
 
-/// Decodes a `dai sensor sites` row.
-fn decode_sensor_site(key: &[u8], value: &[u8]) -> Result<(String, i64, SensorSite)> {
+/// Decodes the key of a `dai sensor site history` row: the sensor, the
+/// effective time and the customer.
+fn decode_sensor_site_key(key: &[u8]) -> Result<(String, i64, u32)> {
     let mut reader = KeyReader::new(key);
     let sensor = reader.str()?;
     let effective = reader.i64()?;
+    let customer_id = reader.u32()?;
     reader.finish()?;
-    Ok((sensor, effective, super::deserialize(value)?))
+    Ok((sensor, effective, customer_id))
 }
 
 /// A database snapshot, which the reads that answer from one consistent
@@ -1672,14 +1811,14 @@ impl<'d> Dai<'d> {
             db,
             packs: None,
             settings: Map::open(db, super::DAI_CUSTOMER_SETTINGS)?,
-            sites: Map::open(db, super::DAI_SITES)?,
+            sites: Map::open(db, super::DAI_CUSTOMER_SITES)?,
             ip_os_families: Map::open(db, super::DAI_IP_OS_FAMILIES)?,
             shared_ip_candidates: Map::open(db, super::DAI_SHARED_IP_CANDIDATES)?,
             duplicate_candidates: Map::open(db, super::DAI_DUPLICATE_CANDIDATES)?,
             shared_ips: Map::open(db, super::DAI_SHARED_IPS)?,
             shared_ip_history: Map::open(db, super::DAI_SHARED_IP_HISTORY)?,
             relay_sites: Map::open(db, super::DAI_RELAY_SITES)?,
-            sensor_sites: Map::open(db, super::DAI_SENSOR_SITES)?,
+            sensor_sites: Map::open(db, super::DAI_SENSOR_SITE_HISTORY)?,
             guard: Map::open(db, super::DAI_SITE_POLICY_GUARD)?,
             sensor_state: Map::open(db, super::DAI_SENSOR_STATE)?,
             meta: Map::open(db, super::DAI_META)?,
@@ -2111,6 +2250,7 @@ impl<'d> Dai<'d> {
         let value = SiteValue {
             name: site.name.clone(),
             sensors: site.sensors.clone(),
+            channels: site.channels.clone(),
             is_default: site.is_default,
         };
         txn.put_cf(
@@ -2138,6 +2278,7 @@ impl<'d> Dai<'d> {
             token: token.clone(),
             name: String::new(),
             sensors: Vec::new(),
+            channels: Vec::new(),
             is_default: true,
         };
         self.put_site(txn, customer_id, &site)?;
@@ -2177,9 +2318,15 @@ impl<'d> Dai<'d> {
         customer_id: u32,
         name: &str,
         sensors: &[String],
+        channels: &[ChannelMember],
         clock: &dyn Clock,
     ) -> Result<String> {
-        self.write(|txn| self.write_site(txn, customer_id, None, name, sensors, clock))
+        let update = DaiSiteUpdate {
+            name: Some(name),
+            sensors: Some(sensors),
+            channels: Some(channels),
+        };
+        self.write(|txn| self.write_site(txn, customer_id, None, &update, clock))
     }
 
     /// Updates site `token` at the time `clock` gives.
@@ -2187,62 +2334,112 @@ impl<'d> Dai<'d> {
         &self,
         customer_id: u32,
         token: &str,
-        name: &str,
-        sensors: &[String],
+        update: &DaiSiteUpdate<'_>,
         clock: &dyn Clock,
     ) -> Result<()> {
         self.write(|txn| {
-            self.write_site(txn, customer_id, Some(token), name, sensors, clock)
+            self.write_site(txn, customer_id, Some(token), update, clock)
                 .map(|_| ())
         })
     }
 
     /// Creates a site, or updates site `token`, within `txn` at the time
     /// `clock` gives once the guard is read, and returns its token.
+    ///
+    /// The sensors and channels `update` gives leave the other sites.
     fn write_site(
         &self,
         txn: &Txn<'_>,
         customer_id: u32,
         token: Option<&str>,
-        name: &str,
-        sensors: &[String],
+        update: &DaiSiteUpdate<'_>,
         clock: &dyn Clock,
     ) -> Result<String> {
         self.lock_customer(txn, customer_id)?;
         let now = clock.now()?;
         let mut before = self.sites_in(txn, customer_id)?;
         self.ensure_default_site_in(txn, customer_id, &mut before)?;
-        if let Some(token) = token {
-            match before.iter().find(|site| site.token == token) {
-                None => {
-                    return Err(DaiConfigError::SiteNotFound {
-                        token: token.to_string(),
-                    }
-                    .into());
-                }
-                Some(site) if site.is_default => {
-                    return Err(DaiConfigError::DefaultSiteFixed {
-                        token: token.to_string(),
-                    }
-                    .into());
-                }
-                Some(_) => {}
-            }
-        }
-        check_site_name(name)?;
-        let others = || {
-            before
+        let mut site = match token {
+            None => DaiSite {
+                token: new_site_token(|token| before.iter().any(|site| site.token == token)),
+                name: String::new(),
+                sensors: Vec::new(),
+                channels: Vec::new(),
+                is_default: false,
+            },
+            Some(token) => before
                 .iter()
-                .filter(move |site| Some(site.token.as_str()) != token)
+                .find(|site| site.token == token)
+                .cloned()
+                .ok_or_else(|| DaiConfigError::SiteNotFound {
+                    token: token.to_string(),
+                })?,
         };
-        if others().any(|site| site.name == name) {
-            return Err(DaiConfigError::DuplicateSiteName {
-                name: name.to_string(),
-            }
-            .into());
+        if site.is_default && (update.name.is_some() || update.sensors.is_some()) {
+            return Err(DaiConfigError::DefaultSiteFixed { token: site.token }.into());
         }
+
+        let mut others: Vec<DaiSite> = before
+            .iter()
+            .filter(|other| other.token != site.token)
+            .cloned()
+            .collect();
+        if let Some(name) = update.name {
+            check_site_name(name)?;
+            if others.iter().any(|other| other.name == name) {
+                return Err(DaiConfigError::DuplicateSiteName {
+                    name: name.to_string(),
+                }
+                .into());
+            }
+            site.name = name.to_string();
+        }
+        if let Some(sensors) = update.sensors {
+            let given = self.check_site_sensors(txn, customer_id, sensors)?;
+            for other in &mut others {
+                other
+                    .sensors
+                    .retain(|sensor| !given.contains(sensor.as_str()));
+            }
+            site.sensors = sensors.to_vec();
+        }
+        if let Some(channels) = update.channels {
+            let given = self.check_site_channels(txn, customer_id, channels)?;
+            for other in &mut others {
+                other.channels.retain(|channel| !given.contains(channel));
+            }
+            site.channels = channels.to_vec();
+        }
+
+        let token = site.token.clone();
+        let mut after = others;
+        after.push(site);
+
+        let policies = self.policies_spanning_sites(txn, customer_id, &Assignment::new(&after))?;
+        #[cfg(test)]
+        run_after_checks_hook(self.db);
+        if !policies.is_empty() {
+            return Err(DaiConfigError::PolicyWouldSpanSites { policies }.into());
+        }
+
+        self.schedule_changes(txn, customer_id, &before, &after, now)?;
+        let sensors = self.customer_sensors(txn, customer_id, &before, &after)?;
+        self.bump_epochs(txn, &sensors)?;
+        for site in after.iter().filter(|site| !before.contains(site)) {
+            self.put_site(txn, customer_id, site)?;
+        }
+        Ok(token)
+    }
+
+    /// Checks the sensors a site is to list, and returns them as a set.
+    fn check_site_sensors<'s>(
+        &self,
+        txn: &Txn<'_>,
+        customer_id: u32,
+        sensors: &'s [String],
+    ) -> Result<HashSet<&'s str>> {
         let nodes = self.nodes()?;
-        let mut seen = BTreeSet::new();
+        let mut seen = HashSet::with_capacity(sensors.len());
         for sensor in sensors {
             if !seen.insert(sensor.as_str()) {
                 return Err(DaiConfigError::DuplicateSensor {
@@ -2256,41 +2453,48 @@ impl<'d> Dai<'d> {
                 }
                 .into());
             }
-            if let Some(site) = others().find(|site| site.sensors.contains(sensor)) {
-                return Err(DaiConfigError::SensorInOtherSite {
-                    sensor: sensor.clone(),
-                    site_token: site.token.clone(),
-                    site_name: site.name.clone(),
-                }
-                .into());
+        }
+        Ok(seen)
+    }
+
+    /// Checks the channels a site is to list, and returns them as a set.
+    fn check_site_channels<'s>(
+        &self,
+        txn: &Txn<'_>,
+        customer_id: u32,
+        channels: &'s [ChannelMember],
+    ) -> Result<HashSet<&'s ChannelMember>> {
+        let nodes = self.nodes()?;
+        let mut seen = HashSet::with_capacity(channels.len());
+        // One sensor can have many channels, and each check scans the nodes.
+        let mut sensors = HashSet::new();
+        for channel in channels {
+            let refusal = if channel.input_port.is_empty() {
+                Some(DaiConfigError::EmptyChannelInputPort {
+                    channel: channel.clone(),
+                })
+            } else if !channel.has_valid_vlan() {
+                Some(DaiConfigError::ChannelVlanOutOfRange {
+                    channel: channel.clone(),
+                })
+            } else if !seen.insert(channel) {
+                Some(DaiConfigError::DuplicateChannel {
+                    channel: channel.clone(),
+                })
+            } else if sensors.insert(channel.sensor.as_str())
+                && !nodes.is_sensor_name_in_transaction(txn, customer_id, &channel.sensor)?
+            {
+                Some(DaiConfigError::ChannelNotOfCustomer {
+                    channel: channel.clone(),
+                })
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                return Err(refusal.into());
             }
         }
-
-        let token = token.map_or_else(
-            || new_site_token(|token| before.iter().any(|site| site.token == token)),
-            str::to_string,
-        );
-        let site = DaiSite {
-            token: token.clone(),
-            name: name.to_string(),
-            sensors: sensors.to_vec(),
-            is_default: false,
-        };
-        let mut after: Vec<DaiSite> = others().cloned().collect();
-        after.push(site.clone());
-
-        let policies = self.policies_spanning_sites(txn, customer_id, &Assignment::new(&after))?;
-        #[cfg(test)]
-        run_after_checks_hook(self.db);
-        if !policies.is_empty() {
-            return Err(DaiConfigError::PolicyWouldSpanSites { policies }.into());
-        }
-
-        self.schedule_changes(txn, customer_id, &before, &after, now)?;
-        let sensors = self.customer_sensors(txn, customer_id, &before, &after)?;
-        self.bump_epochs(txn, &sensors)?;
-        self.put_site(txn, customer_id, &site)?;
-        Ok(token)
+        Ok(seen)
     }
 
     /// Removes site `token` at the time `clock` gives.
@@ -2319,6 +2523,12 @@ impl<'d> Dai<'d> {
             }
             if !site.sensors.is_empty() {
                 return Err(DaiConfigError::SiteHasSensors {
+                    token: token.to_string(),
+                }
+                .into());
+            }
+            if !site.channels.is_empty() {
+                return Err(DaiConfigError::SiteHasChannels {
                     token: token.to_string(),
                 }
                 .into());
@@ -2377,7 +2587,7 @@ impl<'d> Dai<'d> {
     }
 
     /// Returns whether the assignment in effect at `now`, or one scheduled
-    /// after it, puts a sensor in the customer's site `token`.
+    /// after it, puts a sensor or a channel in the customer's site `token`.
     fn site_still_assigned(
         &self,
         txn: &Txn<'_>,
@@ -2385,30 +2595,33 @@ impl<'d> Dai<'d> {
         token: &str,
         now: i64,
     ) -> Result<bool> {
-        // The latest row at or before `now` naming the customer, per sensor.
-        let mut in_effect: BTreeMap<String, SensorSite> = BTreeMap::new();
+        // Whether the latest row at or before `now` naming the customer puts
+        // the sensor or a channel of it in the site, per sensor.
+        let mut in_effect: BTreeMap<String, bool> = BTreeMap::new();
         for (key, value) in Self::scan(&self.sensor_sites, txn, &[])? {
-            let (sensor, effective, row) = decode_sensor_site(&key, &value)?;
-            if row.customer_id != customer_id {
+            let (sensor, effective, customer) = decode_sensor_site_key(&key)?;
+            if customer != customer_id {
                 continue;
             }
+            let row: SensorSite = super::deserialize(&value)?;
+            let is_assigned = row.sites().any(|site| site == token);
             if effective > now {
-                if row.site == token {
+                if is_assigned {
                     return Ok(true);
                 }
             } else {
-                in_effect.insert(sensor, row);
+                in_effect.insert(sensor, is_assigned);
             }
         }
-        Ok(in_effect.values().any(|row| row.site == token))
+        Ok(in_effect.into_values().any(|is_assigned| is_assigned))
     }
 
     // ---- Sensor site history ----
 
-    /// Writes, within `txn`, a `dai sensor sites` row effective at the first
-    /// 5-minute boundary after `now` for each sensor whose site in `before`
-    /// is not its site in `after`, replacing a row scheduled at that
-    /// boundary.
+    /// Writes, within `txn`, a `dai sensor site history` row effective at the
+    /// first 5-minute boundary after `now` for each sensor whose assignment,
+    /// its own site and those of its listed channels, in `before` is not that
+    /// in `after`, replacing a row of the customer scheduled at that boundary.
     fn schedule_changes(
         &self,
         txn: &Txn<'_>,
@@ -2419,20 +2632,16 @@ impl<'d> Dai<'d> {
     ) -> Result<()> {
         let old = Assignment::new(before);
         let new = Assignment::new(after);
-        let sensors: BTreeSet<&String> = old.listed.keys().chain(new.listed.keys()).collect();
+        let sensors: BTreeSet<&str> = old.sensors().chain(new.sensors()).collect();
         let effective = next_boundary(now)?;
         for sensor in sensors {
-            let site = new.site(sensor);
-            if old.site(sensor) == site {
+            let row = new.of(sensor);
+            if old.of(sensor) == row {
                 continue;
             }
-            let row = SensorSite {
-                customer_id,
-                site: site.to_string(),
-            };
             txn.put_cf(
                 self.sensor_sites.cf,
-                sensor_site_key(sensor, effective),
+                sensor_site_key(sensor, effective, customer_id),
                 super::serialize(&row)?,
             )
             .context("cannot write DAI sensor site")?;
@@ -2440,27 +2649,39 @@ impl<'d> Dai<'d> {
         Ok(())
     }
 
-    /// Returns the site token of `sensor` at the time `time` from the
-    /// `dai sensor sites` rows naming the customer, or `None` if no row of
-    /// the sensor at or before `time` names it.
+    /// Returns the `dai sensor site history` rows of `sensor` of the customer
+    /// as `reader` sees them, each with its effective time, in time order.
+    fn sensor_history(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        customer_id: u32,
+        sensor: &str,
+    ) -> Result<Vec<(i64, SensorSite)>> {
+        let mut history = Vec::new();
+        for (key, value) in Self::scan(&self.sensor_sites, reader, &sensor_key(sensor))? {
+            let (_, effective, customer) = decode_sensor_site_key(&key)?;
+            if customer == customer_id {
+                history.push((effective, super::deserialize(&value)?));
+            }
+        }
+        Ok(history)
+    }
+
+    /// Returns the assignment of `sensor` at the time `time` from its history
+    /// rows of the customer, or `None` if it has none at or before `time`.
     fn history_site(
         &self,
         txn: &Txn<'_>,
         customer_id: u32,
         sensor: &str,
         time: i64,
-    ) -> Result<Option<String>> {
-        let mut site = None;
-        for (key, value) in Self::scan(&self.sensor_sites, txn, &sensor_key(sensor))? {
-            let (_, effective, row) = decode_sensor_site(&key, &value)?;
-            if effective > time {
-                break;
-            }
-            if row.customer_id == customer_id {
-                site = Some(row.site);
-            }
-        }
-        Ok(site)
+    ) -> Result<Option<SensorSite>> {
+        Ok(self
+            .sensor_history(txn, customer_id, sensor)?
+            .into_iter()
+            .take_while(|(effective, _)| *effective <= time)
+            .last()
+            .map(|(_, row)| row))
     }
 
     /// Returns the site token of `sensor` in the customer's network at the
@@ -2484,9 +2705,34 @@ impl<'d> Dai<'d> {
         sensor: &str,
         time: i64,
     ) -> Result<Option<String>> {
-        if let Some(site) = self.history_site(txn, customer_id, sensor, time)? {
-            return Ok(Some(site));
+        match self.history_site(txn, customer_id, sensor, time)? {
+            Some(row) => Ok(Some(row.site)),
+            None => self.default_site_in(txn, customer_id),
         }
+    }
+
+    /// Returns the site token of the channel of `sensor`, `input_port` and
+    /// `channel_vlan` in the customer's network at the time `time`, or `None`
+    /// if neither a history row nor a default site gives one.
+    pub(crate) fn channel_site(
+        &self,
+        customer_id: u32,
+        sensor: &str,
+        input_port: &str,
+        channel_vlan: Option<u16>,
+        time: i64,
+    ) -> Result<Option<String>> {
+        self.read(
+            |txn| match self.history_site(txn, customer_id, sensor, time)? {
+                Some(row) => Ok(Some(row.channel_site(input_port, channel_vlan).to_string())),
+                None => self.default_site_in(txn, customer_id),
+            },
+        )
+    }
+
+    /// Returns the token of the customer's default site as `txn` sees it, or
+    /// `None` if it has none.
+    fn default_site_in(&self, txn: &Txn<'_>, customer_id: u32) -> Result<Option<String>> {
         Ok(self
             .sites_in(txn, customer_id)?
             .into_iter()
@@ -2598,7 +2844,8 @@ impl<'d> Dai<'d> {
     // ---- Configuration epochs ----
 
     /// Returns the sensors of the customer: its sensors per the node table,
-    /// as `txn` sees it, and every sensor `before` or `after` lists.
+    /// as `txn` sees it, and every sensor `before` or `after` lists. A sensor
+    /// that only a channel names is none of them.
     fn customer_sensors(
         &self,
         txn: &Txn<'_>,
@@ -2724,7 +2971,7 @@ impl<'d> Dai<'d> {
         let in_effect = spanned_sites(sensors, |sensor| {
             Ok(self
                 .history_site(txn, customer_id, sensor, now)?
-                .unwrap_or_else(|| scheduled.default.clone()))
+                .map_or_else(|| scheduled.default.to_string(), |row| row.site))
         })?;
         let failing = match in_effect {
             Some(sites) => Some(sites),
@@ -2745,7 +2992,7 @@ impl<'d> Dai<'d> {
         &self,
         txn: &Txn<'_>,
         customer_id: u32,
-        assignment: &Assignment,
+        assignment: &Assignment<'_>,
     ) -> Result<Vec<(u32, String)>> {
         let mut policies = Vec::new();
         for policy in self.policies()?.scan(txn)? {
@@ -2800,14 +3047,16 @@ impl<'d> Dai<'d> {
     }
 
     /// Returns the sensor names a deletion of the customer works on:
-    /// `sensors`, the names the customer's sites list and the customer's
-    /// sensors per the node table, less the names the node table shows as a
-    /// sensor of another customer; and those other customers' names.
+    /// `sensors`, the names the customer's sites list, those the channels of
+    /// its sites name and the customer's sensors per the node table, less the
+    /// names the node table shows as a sensor of another customer; and those
+    /// other customers' names.
     fn deletion_names(&self, customer_id: u32, sensors: &[String]) -> Result<DeletionNames> {
         let (names, of_others) = self.read(|txn| {
             let mut names: BTreeSet<String> = sensors.iter().cloned().collect();
             for site in self.sites_in(txn, customer_id)? {
                 names.extend(site.sensors);
+                names.extend(site.channels.into_iter().map(|channel| channel.sensor));
             }
             let mut of_others = BTreeSet::new();
             for (customer, name) in self.nodes()?.sensor_names_in_transaction(txn)? {
@@ -2825,13 +3074,13 @@ impl<'d> Dai<'d> {
         })
     }
 
-    /// Deletes, in one transaction, every `dai sensor sites` row naming the
+    /// Deletes, in one transaction, every `dai sensor site history` row of the
     /// customer, and the `dai sensor state` rows of the names `names` owns.
     fn delete_sensor_rows(&self, customer_id: u32, names: &DeletionNames) -> Result<()> {
         self.write(|txn| {
-            for (key, value) in Self::scan(&self.sensor_sites, txn, &[])? {
-                let (_, _, row) = decode_sensor_site(&key, &value)?;
-                if row.customer_id == customer_id {
+            for (key, _) in Self::scan(&self.sensor_sites, txn, &[])? {
+                let (_, _, customer) = decode_sensor_site_key(&key)?;
+                if customer == customer_id {
                     txn.delete_cf(self.sensor_sites.cf, key)
                         .context("cannot delete DAI sensor site")?;
                 }
@@ -2987,6 +3236,26 @@ fn check_site_name(name: &str) -> Result<(), DaiConfigError> {
         });
     }
     Ok(())
+}
+
+/// The assignment of a sensor in `site` without listed channels.
+#[cfg(test)]
+fn sensor_only(site: &str) -> SensorSite {
+    SensorSite {
+        site: site.to_string(),
+        channels: Vec::new(),
+    }
+}
+
+/// Returns an update that gives a site its name and sensors, and leaves its
+/// channels as they are.
+#[cfg(test)]
+fn site_update<'a>(name: &'a str, sensors: &'a [String]) -> DaiSiteUpdate<'a> {
+    DaiSiteUpdate {
+        name: Some(name),
+        sensors: Some(sensors),
+        channels: None,
+    }
 }
 
 #[cfg(test)]

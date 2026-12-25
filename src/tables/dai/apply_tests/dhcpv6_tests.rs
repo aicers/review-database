@@ -181,7 +181,7 @@ fn relay_placement_applies_to_evidence_bindings_closes_and_prefixes() {
     );
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &[B.to_string()], &NOON)
+        .create_site(CUSTOMER, "east", &[B.to_string()], &[], &NOON)
         .unwrap();
     let evidence = f.evidence().len();
     f.observed(A, &relayed(m(2), None), m(2), m(2));

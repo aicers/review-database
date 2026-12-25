@@ -27,6 +27,9 @@ pub struct DaiKindReceipt {
 }
 
 /// The collection state of a site.
+///
+/// Its *current sensors* are those whose own site it is now and those with a
+/// listed channel in it now, so one sensor can count for several sites.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiSiteCollection {
     /// The site's active query state and counters.
@@ -60,8 +63,8 @@ pub struct DaiCursorLag {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiSensorCollection {
     pub sensor: String,
-    /// The sensor's current site; `None` if the customer has no default
-    /// site.
+    /// The current site of the sensor itself, whatever sites its channels are
+    /// in; `None` if the customer has no default site.
     pub site: Option<String>,
     pub last_record_time: Option<i64>,
     /// The cursor of each kind the customer has on with a cursor row, in

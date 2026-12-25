@@ -91,6 +91,14 @@ pub struct ChannelMember {
     pub channel_vlan: Option<u16>,
 }
 
+impl ChannelMember {
+    /// Returns whether `channel_vlan` is `None` or 1 to 4094.
+    pub(super) fn has_valid_vlan(&self) -> bool {
+        self.channel_vlan
+            .is_none_or(|vlan| (MIN_CHANNEL_VLAN..=MAX_CHANNEL_VLAN).contains(&vlan))
+    }
+}
+
 /// A refusal of a write to the `channels` table.
 ///
 /// It is returned inside the `anyhow::Error` of the refusing method, so a
@@ -356,11 +364,11 @@ fn check_fields(fields: &ChannelFields) -> Result<(), ChannelError> {
     if fields.name.is_empty() {
         return Err(ChannelError::EmptyName);
     }
-    if let Some(member) = fields.members.iter().find(|member| {
-        member
-            .channel_vlan
-            .is_some_and(|vlan| !(MIN_CHANNEL_VLAN..=MAX_CHANNEL_VLAN).contains(&vlan))
-    }) {
+    if let Some(member) = fields
+        .members
+        .iter()
+        .find(|member| !member.has_valid_vlan())
+    {
         return Err(ChannelError::ChannelVlanOutOfRange {
             member: member.clone(),
         });

@@ -506,7 +506,7 @@ fn resolve_explains_new_binding_kinds_and_multi_site() {
         );
     }
     f.dai()
-        .create_site(CUSTOMER, "east", &[B.to_string()], &NOON)
+        .create_site(CUSTOMER, "east", &[B.to_string()], &[], &NOON)
         .unwrap();
     for options in [OPTIONS, DaiResolveOptions::default()] {
         let result = f

@@ -561,7 +561,7 @@ fn replies_of_two_sites_link_only_if_they_give_one_duid() {
             let mut w = office();
             w.pc(1);
             w.dai()
-                .create_site(CUSTOMER, "east", &[B.to_string()], &(NOON - DAY))
+                .create_site(CUSTOMER, "east", &[B.to_string()], &[], &(NOON - DAY))
                 .unwrap();
             w.gives(&given(1, V, 0));
             let body = given(other, V, 30);

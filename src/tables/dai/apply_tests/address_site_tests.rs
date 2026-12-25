@@ -79,7 +79,7 @@ fn multi_setup() -> (Fixture, Sites) {
     let create = |name: &str, sensors: &[&str]| {
         let sensors: Vec<String> = sensors.iter().map(ToString::to_string).collect();
         f.dai()
-            .create_site(CUSTOMER, name, &sensors, &(NOON - DAY))
+            .create_site(CUSTOMER, name, &sensors, &[], &(NOON - DAY))
             .unwrap()
     };
     let (east, west) = (create("east", &[B]), create("west", &[]));
@@ -595,7 +595,7 @@ fn an_address_in_a_record_is_at_the_one_site_or_that_of_the_lookup() {
     let (f, default) = single_setup();
     let west = f
         .dai()
-        .create_site(CUSTOMER, "west", &[], &(NOON - DAY))
+        .create_site(CUSTOMER, "west", &[], &[], &(NOON - DAY))
         .unwrap();
     f.set_table(&[row("0.0.0.0/0", None, &west)]);
     // The one site in use comes before the table.
@@ -853,7 +853,7 @@ fn the_one_site_comes_after_the_just_seen_one_and_before_a_binding() {
     let ours = [mac_n(1)];
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &[B.to_string()], &(NOON - DAY))
+        .create_site(CUSTOMER, "east", &[B.to_string()], &[], &(NOON - DAY))
         .unwrap();
     let day = Lease {
         secs: Some(86_400),
@@ -862,7 +862,7 @@ fn the_one_site_comes_after_the_just_seen_one_and_before_a_binding() {
     f.applied(B, &day);
     assert_eq!(f.own_site(&ours, m(61)), site(&east));
     f.dai()
-        .update_site(CUSTOMER, &east, "east", &[], &m(1))
+        .update_site(CUSTOMER, &east, &site_update("east", &[]), &m(1))
         .unwrap();
     f.set_table(&[row("10.0.0.0/8", None, &east)]);
     assert_eq!(f.own_site(&ours, m(60)), site(&east));
@@ -934,7 +934,7 @@ fn an_endpoint_id_gives_the_one_site_in_use() {
     let all = [A, B, SHARED].map(String::from);
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &all, &(NOON - DAY))
+        .create_site(CUSTOMER, "east", &all, &[], &(NOON - DAY))
         .unwrap();
     assert_eq!(f.resolved(&[&ids[2]], X), Ok(east));
     assert_eq!(f.resolved(&[&ids[2]], EXTERNAL), Ok(default));
@@ -1094,12 +1094,9 @@ fn a_sensor_whose_name_is_a_uuid_is_no_endpoint() {
     let name = E1.to_string();
     let put = |customer_id| {
         f.put(
-            super::super::super::DAI_SENSOR_SITES,
-            &sensor_site_key(&name, m(0)),
-            &SensorSite {
-                customer_id,
-                site: sites.west.clone(),
-            },
+            super::super::super::DAI_SENSOR_SITE_HISTORY,
+            &sensor_site_key(&name, m(0), customer_id),
+            &sensor_only(&sites.west),
         );
     };
     // The history of another customer's sensor does not make it one of ours.
@@ -1111,11 +1108,12 @@ fn a_sensor_whose_name_is_a_uuid_is_no_endpoint() {
     let listed = Uuid::from_u128(77).to_string();
     assert_eq!(f.resolved(&[&listed], X), Err(DaiResolveItemError::NoSite));
     f.put(
-        super::super::super::DAI_SITES,
+        super::super::super::DAI_CUSTOMER_SITES,
         &site_key(CUSTOMER, &sites.east),
         &SiteValue {
             name: "east".to_string(),
             sensors: vec![B.to_string(), listed.clone()],
+            channels: Vec::new(),
             is_default: false,
         },
     );

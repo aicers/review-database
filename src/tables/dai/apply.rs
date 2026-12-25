@@ -39,7 +39,7 @@ pub(super) use self::{
     ticket::TicketApplied,
 };
 use super::{
-    Assignment, Dai, DaiSettings, FIVE_MINUTES, KINDS, KeyWriter, Txn,
+    Dai, DaiSettings, FIVE_MINUTES, KINDS, KeyWriter, Txn,
     binding::{Bindings, Claim, NewBinding},
     change_feed::{FeedChange, is_learning, is_learning_since},
     classify::Classifier,
@@ -55,6 +55,7 @@ use super::{
     kind_number,
     observation::{DaiCounterKind, IdHash, SeenRow, decode_pending_key, merge_body},
     observed::mac_text,
+    view::sites_in_use,
 };
 use crate::{EXCLUSIVE, HostNetworkGroup, OwnedNetworkTable};
 
@@ -2042,20 +2043,12 @@ impl Dai<'_> {
     }
 
     /// Returns, within `txn`, whether the customer is multi-site: under the
-    /// current site table its sensors (its sensors per the node table and
-    /// every sensor its sites list) fall in two or more sites, a sensor no
-    /// site lists counting as in the default site.
+    /// current site table two or more sites are in use, those of its sensors
+    /// and of its listed channels; see [`sites_in_use`].
     pub(crate) fn is_multi_site_in(&self, txn: &Txn<'_>, customer_id: u32) -> Result<bool> {
         let sites = self.sites_in(txn, customer_id)?;
-        let assignment = Assignment::new(&sites);
-        let mut seen = BTreeSet::new();
-        for sensor in self.customer_sensors(txn, customer_id, &sites, &[])? {
-            seen.insert(assignment.site(&sensor).to_string());
-            if seen.len() > 1 {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let sensors = self.customer_sensors(txn, customer_id, &sites, &[])?;
+        Ok(sites_in_use(&sites, &sensors).0)
     }
 }
 

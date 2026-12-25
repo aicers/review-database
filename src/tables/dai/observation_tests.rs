@@ -47,10 +47,10 @@ const SHARED: &str = "piglet.s.example";
 const FAMILIES: [&str; 18] = [
     super::super::DAI_CUSTOMER_SETTINGS,
     super::super::DAI_RELAY_SITES,
-    super::super::DAI_SENSOR_SITES,
+    super::super::DAI_SENSOR_SITE_HISTORY,
     super::super::DAI_SENSOR_STATE,
     super::super::DAI_SITE_POLICY_GUARD,
-    super::super::DAI_SITES,
+    super::super::DAI_CUSTOMER_SITES,
     super::super::DAI_META,
     super::super::DAI_CURSORS,
     super::super::DAI_SLOT_SENDS,
@@ -2462,7 +2462,7 @@ fn a_sensor_moved_to_another_site_stores_under_the_site_at_slot_start() {
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
     let seoul = f
         .dai()
-        .create_site(CUSTOMER, "Seoul", &[A.to_string()], &at(2))
+        .create_site(CUSTOMER, "Seoul", &[A.to_string()], &[], &at(2))
         .unwrap();
     f.stored(
         &f.batch(A, Kind::DnsName, at(0), vec![dns("old", at(1), at(1), 1)]),

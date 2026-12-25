@@ -1363,7 +1363,7 @@ mod tests {
                                       \"dai classification recompute\", \"dai conflicts\", \
                                       \"dai counters\", \"dai coverage daily\", \
                                       \"dai coverage state\", \"dai cursors\", \
-                                      \"dai customer settings\", \"dai device accounts\", \"dai device aliases\", \
+                                      \"dai customer settings\", \"dai customer sites\", \"dai device accounts\", \"dai device aliases\", \
                                       \"dai device attributes\", \"dai device bindings\", \"dai device changes\", \
                                       \"dai device classification\", \
                                       \"dai device identifiers\", \"dai devices\", \"dai dhcp fingerprints\", \
@@ -1377,10 +1377,10 @@ mod tests {
                                       \"dai range ignores\", \"dai range subnets\", \
                                       \"dai relay sites\", \"dai resolver points\", \
                                       \"dai send parts\", \
-                                      \"dai sensor kind state\", \"dai sensor sites\", \
+                                      \"dai sensor kind state\", \"dai sensor site history\", \
                                       \"dai sensor state\", \"dai services\", \
                                       \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \
-                                      \"dai site policy guard\", \"dai sites\", \
+                                      \"dai site policy guard\", \
                                       \"dai slot sends\", \"dai software products\", \"dai software strings\", \
                                       \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection event arrival\", \
                                       \"endpoint pack bytes\", \"endpoint pack guard\", \"endpoint pack markers\", \"endpoint packs\", \"endpoint target revision\", \"engine exclusion counts\", \
@@ -1522,6 +1522,23 @@ mod tests {
     /// The family of the channels of each customer, which every backup of the
     /// `0.102.0` release and earlier lacks.
     const CHANNEL_FAMILY: &str = "channels";
+    /// The families of the sites of each customer and of their history, which
+    /// every backup of the `0.103.0` release and earlier lacks.
+    const SITE_FAMILIES: [&str; 2] = ["dai customer sites", "dai sensor site history"];
+    /// The families that held them until then, in the order of
+    /// [`SITE_FAMILIES`]. Their rows cannot be read any more.
+    const RETIRED_SITE_FAMILIES: [&str; 2] = ["dai sites", "dai sensor sites"];
+    /// [`RETIRED_SITE_FAMILIES`], quoted and in the order a refusal lists them.
+    const UNEXPECTED_SITE_FAMILIES: &str = "\"dai sensor sites\", \"dai sites\"";
+
+    /// Returns the name the family `name` had up to the `0.103.0` release.
+    fn name_until_0_103_0(name: &'static str) -> &'static str {
+        SITE_FAMILIES
+            .into_iter()
+            .zip(RETIRED_SITE_FAMILIES)
+            .find_map(|(current, retired)| (current == name).then_some(retired))
+            .unwrap_or(name)
+    }
 
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
@@ -1550,6 +1567,7 @@ mod tests {
         names.extend(DUID_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(ALERT_FAMILIES.map(|name| format!("\"{name}\"")));
         names.push(format!("\"{CHANNEL_FAMILY}\""));
+        names.extend(SITE_FAMILIES.map(|name| format!("\"{name}\"")));
         // As the names sort, not the quoted ones: one can start another.
         names.sort_unstable_by(|a, b| a.trim_matches('"').cmp(b.trim_matches('"')));
         names.join(", ")
@@ -1939,34 +1957,42 @@ mod tests {
     }
 
     /// A store marked with the current format that still has
-    /// [`RETIRED_POLICY_AREA`] is not in the current format, and fails to
-    /// open; nothing migrates it.
+    /// [`RETIRED_POLICY_AREA`] or [`RETIRED_SITE_FAMILIES`] is not in the
+    /// current format, and fails to open; nothing migrates it.
     #[test]
-    fn a_current_format_store_with_the_retired_policy_area_fails_to_open() {
+    fn a_current_format_store_with_a_retired_family_fails_to_open() {
         let _permit = acquire_db_permit();
-        let data_dir = tempfile::tempdir().unwrap();
-        let backup_dir = tempfile::tempdir().unwrap();
-        crate::write_version_markers(data_dir.path(), backup_dir.path(), DATABASE_FORMAT_VERSION)
-            .unwrap();
-        {
-            let mut opts = rocksdb::Options::default();
-            opts.create_if_missing(true);
-            opts.create_missing_column_families(true);
-            rocksdb::DB::open_cf(
-                &opts,
-                data_dir.path().join(DEFAULT_STATES),
-                families_with_the_retired_policy_area(),
+        for (families, retired) in [
+            (families_with_the_retired_policy_area(), RETIRED_POLICY_AREA),
+            (
+                MAP_NAMES.into_iter().map(name_until_0_103_0).collect(),
+                RETIRED_SITE_FAMILIES[1],
+            ),
+        ] {
+            let data_dir = tempfile::tempdir().unwrap();
+            let backup_dir = tempfile::tempdir().unwrap();
+            crate::write_version_markers(
+                data_dir.path(),
+                backup_dir.path(),
+                DATABASE_FORMAT_VERSION,
             )
             .unwrap();
-        }
+            {
+                let mut opts = rocksdb::Options::default();
+                opts.create_if_missing(true);
+                opts.create_missing_column_families(true);
+                rocksdb::DB::open_cf(&opts, data_dir.path().join(DEFAULT_STATES), families)
+                    .unwrap();
+            }
 
-        let Err(err) = Store::new(data_dir.path(), backup_dir.path(), None) else {
-            panic!("a store with the retired policy area opened");
-        };
-        assert!(
-            format!("{err:#}").contains(RETIRED_POLICY_AREA),
-            "unexpected error: {err:#}"
-        );
+            let Err(err) = Store::new(data_dir.path(), backup_dir.path(), None) else {
+                panic!("a store with {retired:?} opened");
+            };
+            assert!(
+                format!("{err:#}").contains(retired),
+                "unexpected error: {err:#}"
+            );
+        }
     }
 
     /// A backup of the current format that has [`RETIRED_POLICY_AREA`] in
@@ -2058,6 +2084,8 @@ mod tests {
             ALERT_FAMILIES[0],
             ALERT_FAMILIES[1],
             CHANNEL_FAMILY,
+            SITE_FAMILIES[0],
+            SITE_FAMILIES[1],
         ] {
             let data_dir = tempfile::tempdir().unwrap();
             let backup_dir = tempfile::tempdir().unwrap();
@@ -2150,6 +2178,7 @@ mod tests {
                     && *name != SENTA_ENDPOINT_IP_HISTORY
                     && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
+            .map(name_until_0_103_0)
             .collect();
         assert_eq!(families.len(), 105);
         let mut missing: Vec<&str> = SIGNATURE_FAMILIES
@@ -2187,6 +2216,7 @@ mod tests {
         missing.extend(DUID_FAMILIES);
         missing.extend(ALERT_FAMILIES);
         missing.push(CHANNEL_FAMILY);
+        missing.extend(SITE_FAMILIES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2207,7 +2237,7 @@ mod tests {
 
         let expected = format!(
             "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [], missing column families [{missing}]; nothing was restored"
+             families [{UNEXPECTED_SITE_FAMILIES}], missing column families [{missing}]; nothing was restored"
         );
         let err = store
             .write()
@@ -2280,6 +2310,7 @@ mod tests {
                     && *name != SENTA_ENDPOINT_IP_HISTORY
                     && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
+            .map(name_until_0_103_0)
             .collect();
         assert_eq!(families.len(), 113);
         let mut missing: Vec<&str> = ACTIVE_QUERY_FAMILIES
@@ -2316,6 +2347,7 @@ mod tests {
         missing.extend(DUID_FAMILIES);
         missing.extend(ALERT_FAMILIES);
         missing.push(CHANNEL_FAMILY);
+        missing.extend(SITE_FAMILIES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2336,7 +2368,7 @@ mod tests {
 
         let expected = format!(
             "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [], missing column families [{missing}]; nothing was restored"
+             families [{UNEXPECTED_SITE_FAMILIES}], missing column families [{missing}]; nothing was restored"
         );
         let err = store
             .write()
@@ -2402,6 +2434,7 @@ mod tests {
                     && *name != SENTA_ENDPOINT_IP_HISTORY
                     && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
+            .map(name_until_0_103_0)
             .collect();
         assert_eq!(families.len(), 119);
         let missing = "\"indicator list archives\", \"indicator list definitions\", \
@@ -2424,7 +2457,7 @@ mod tests {
 
         let expected = format!(
             "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [], missing column families [{missing}]; nothing was restored"
+             families [{UNEXPECTED_SITE_FAMILIES}], missing column families [{missing}]; nothing was restored"
         );
         let err = store
             .write()
@@ -2488,6 +2521,7 @@ mod tests {
                     && !INDICATOR_FAMILIES.contains(name)
                     && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
+            .map(name_until_0_103_0)
             .collect();
         assert_eq!(families.len(), 121);
         let missing = "\"indicator list archives\", \"indicator list definitions\", \
@@ -2509,7 +2543,7 @@ mod tests {
 
         let expected = format!(
             "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [], missing column families [{missing}]; nothing was restored"
+             families [{UNEXPECTED_SITE_FAMILIES}], missing column families [{missing}]; nothing was restored"
         );
         let err = store
             .write()
@@ -2570,6 +2604,7 @@ mod tests {
                     && !NETBIOS_FAMILIES.contains(name)
                     && !ARP_FAMILIES.contains(name)
             })
+            .map(name_until_0_103_0)
             .collect();
         assert_eq!(families.len(), 136);
 
@@ -2582,7 +2617,7 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [], missing column families [\"channels\", \"dai account aliases\", \
+             families [{UNEXPECTED_SITE_FAMILIES}], missing column families [\"channels\", \"dai account aliases\", \
              \"dai account bare names\", \"dai account bindings\", \
              \"dai account changes\", \"dai account devices\", \"dai account evidence\", \"dai account names\", \"dai account sessions\", \"dai account sids\", \"dai accounts\", \
              \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
@@ -2590,10 +2625,10 @@ mod tests {
              \"dai check account matches\", \"dai check matches\", \"dai check settings\", \"dai check state\", \
              \"dai classification pack archives\", \"dai classification packs\", \
              \"dai classification recompute\", \"dai coverage daily\", \
-             \"dai coverage state\", \"dai device accounts\", \"dai device classification\", \
+             \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \"dai device classification\", \
              \"dai domains\", \"dai duid devices\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing \
+             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2648,6 +2683,7 @@ mod tests {
                     ]
                     .contains(name)
             })
+            .map(name_until_0_103_0)
             .collect();
         assert_eq!(families.len(), 148);
 
@@ -2660,13 +2696,13 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [], missing column families [\"channels\", \"dai account aliases\", \
+             families [{UNEXPECTED_SITE_FAMILIES}], missing column families [\"channels\", \"dai account aliases\", \
              \"dai account bindings\", \"dai account changes\", \"dai account devices\", \"dai account sessions\", \"dai account sids\", \"dai change feed\", \"dai change feed heads\", \
              \"dai check account matches\", \"dai check matches\", \"dai check settings\", \"dai check state\", \
-             \"dai coverage daily\", \"dai coverage state\", \"dai device accounts\", \
+             \"dai coverage daily\", \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \
              \"dai domains\", \"dai duid devices\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing was restored"
+             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);
@@ -3128,6 +3164,47 @@ mod tests {
             store.read().unwrap().channels_map().list(1).unwrap(),
             channels
         );
+        assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    /// A backup of the `0.103.0` release, which has the sites and their history
+    /// in the retired families, is refused by id and as the latest, naming the
+    /// families it lacks, and the sites of the running database stay.
+    #[test]
+    fn online_restore_refuses_a_backup_with_the_retired_site_families() {
+        let _permit = acquire_db_permit();
+        let families: Vec<_> = MAP_NAMES.into_iter().map(name_until_0_103_0).collect();
+        assert!(
+            RETIRED_SITE_FAMILIES
+                .iter()
+                .all(|name| families.contains(name) && !MAP_NAMES.contains(name))
+        );
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        put_event(&store);
+        let sites = || store.read().unwrap().dai_sites(1).unwrap();
+        store.read().unwrap().ensure_default_site(1).unwrap();
+        let stored = sites();
+        assert_eq!(stored.len(), 1);
+        add_backup_with_families(backup.path(), &families);
+        let before = RestoreState::read(&store, data.path(), backup.path());
+
+        let expected = format!(
+            "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
+             families [{UNEXPECTED_SITE_FAMILIES}], missing column families \
+             [\"dai customer sites\", \"dai sensor site history\"]; nothing was restored"
+        );
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let error = store
+            .write()
+            .unwrap()
+            .restore_from_latest_backup()
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(sites(), stored);
         assert_eq!(live_event_count(&store), 1);
         assert_still_open(&store, data.path(), backup.path(), &before);
     }

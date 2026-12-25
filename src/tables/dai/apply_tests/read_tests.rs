@@ -589,7 +589,7 @@ fn each_item_fails_alone_and_too_many_items_refuse_the_call() {
     // Multi-site: a site is required.
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &[B.to_string()], &(NOON - HOUR))
+        .create_site(CUSTOMER, "east", &[B.to_string()], &[], &(NOON - HOUR))
         .unwrap();
     let answers = f
         .store
@@ -666,7 +666,7 @@ fn the_ip_subject_carries_the_site_only_for_internal_ips_of_an_enabled_multi_sit
     // Multi-site with the setting on.
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &[B.to_string()], &(NOON - HOUR))
+        .create_site(CUSTOMER, "east", &[B.to_string()], &[], &(NOON - HOUR))
         .unwrap();
     assert_eq!(
         subject(Some(&default), "10.0.0.50"),
@@ -961,7 +961,7 @@ fn a_moved_sensor_counts_for_each_site_while_it_was_there() {
     // A moves to west at 12:05.
     let west = f
         .dai()
-        .create_site(CUSTOMER, "west", &[A.to_string()], &m(2))
+        .create_site(CUSTOMER, "west", &[A.to_string()], &[], &m(2))
         .unwrap();
     set_gap(&f, A, Kind::DhcpLease, m(1), m(4));
     set_gap(&f, A, Kind::DhcpLease, m(6), m(8));
@@ -1212,7 +1212,7 @@ fn the_device_list_shows_current_ips_and_filters_and_pages() {
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &[B.to_string()], &(NOON - HOUR))
+        .create_site(CUSTOMER, "east", &[B.to_string()], &[], &(NOON - HOUR))
         .unwrap();
     f.applied(
         A,
@@ -1974,7 +1974,7 @@ fn the_collection_status_reports_sites_sensors_gaps_and_counters() {
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &[C.to_string()], &(NOON - HOUR))
+        .create_site(CUSTOMER, "east", &[C.to_string()], &[], &(NOON - HOUR))
         .unwrap();
     collecting(&f, A, m(10));
     set_cursor(&f, A, Kind::DnsName, m(20), true);
@@ -2129,7 +2129,13 @@ fn sensor_sites_choose_from_history_over_a_closed_window() {
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &[A.to_string(), B.to_string()], &m(-10))
+        .create_site(
+            CUSTOMER,
+            "east",
+            &[A.to_string(), B.to_string()],
+            &[],
+            &m(-10),
+        )
         .unwrap();
     f.applied(A, &long_ack(m(0), "10.0.0.1", 1));
     // Retain earlier evidence in the explanation of a zero-length window.
@@ -2150,7 +2156,12 @@ fn sensor_sites_choose_from_history_over_a_closed_window() {
     assert_eq!(before.devices, [f.owner(1)]);
     // Moving B later must not change the site's choice for earlier records.
     f.dai()
-        .update_site(CUSTOMER, &east, "east", &[A.to_string()], &m(4))
+        .update_site(
+            CUSTOMER,
+            &east,
+            &site_update("east", &[A.to_string()]),
+            &m(4),
+        )
         .unwrap();
     assert_eq!(
         answer(&f, item(DaiResolveWhen::At(m(2)))),
@@ -2266,7 +2277,13 @@ fn sensors_without_history_use_the_default_or_fail_without_one() {
 fn a_sensor_chosen_site_compares_all_its_sensors() {
     let f = setup();
     f.dai()
-        .create_site(CUSTOMER, "east", &[A.to_string(), B.to_string()], &m(-10))
+        .create_site(
+            CUSTOMER,
+            "east",
+            &[A.to_string(), B.to_string()],
+            &[],
+            &m(-10),
+        )
         .unwrap();
     collecting(&f, A, m(10));
     collecting(&f, B, m(2));
@@ -2294,6 +2311,7 @@ fn resolve_names_follow_the_subject_and_current_site_configuration() {
             CUSTOMER,
             "east",
             &[A.to_string(), B.to_string(), SHARED.to_string()],
+            &[],
             &m(-10),
         )
         .unwrap();
@@ -2303,7 +2321,12 @@ fn resolve_names_follow_the_subject_and_current_site_configuration() {
         None
     );
     f.dai()
-        .update_site(CUSTOMER, &east, "East office", &[A.to_string()], &m(-5))
+        .update_site(
+            CUSTOMER,
+            &east,
+            &site_update("East office", &[A.to_string()]),
+            &m(-5),
+        )
         .unwrap();
     f.applied(A, &long_ack(m(0), "10.0.0.1", 1));
     f.applied(
@@ -2353,7 +2376,9 @@ fn resolve_names_follow_the_subject_and_current_site_configuration() {
     // History can still name a site whose current table row has disappeared.
     f.db()
         .delete_cf(
-            f.db().cf_handle(super::super::super::DAI_SITES).unwrap(),
+            f.db()
+                .cf_handle(super::super::super::DAI_CUSTOMER_SITES)
+                .unwrap(),
             site_key(CUSTOMER, &east),
         )
         .unwrap();
@@ -2505,17 +2530,14 @@ fn named_sensor_history_is_read_without_a_current_sensor_assignment() {
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &[A.to_string()], &m(-10))
+        .create_site(CUSTOMER, "east", &[A.to_string()], &[], &m(-10))
         .unwrap();
     let former = "former.example";
-    for (time, customer_id, site) in [
-        (m(0), CUSTOMER, east.clone()),
-        (m(1), OTHER, "other000".to_string()),
-    ] {
+    for (time, customer_id, site) in [(m(0), CUSTOMER, east.as_str()), (m(1), OTHER, "other000")] {
         f.put(
-            super::super::super::DAI_SENSOR_SITES,
-            &sensor_site_key(former, time),
-            &SensorSite { customer_id, site },
+            super::super::super::DAI_SENSOR_SITE_HISTORY,
+            &sensor_site_key(former, time, customer_id),
+            &sensor_only(site),
         );
     }
     let item = with_sensors(window(None, "10.0.0.1", m(0), m(2)), &[former]);
@@ -2531,12 +2553,9 @@ fn named_sensor_history_is_read_without_a_current_sensor_assignment() {
 fn a_later_sensor_assignment_cannot_fill_a_missing_site_at_the_window_start() {
     let f = setup();
     f.put(
-        super::super::super::DAI_SENSOR_SITES,
-        &sensor_site_key(D, m(2)),
-        &SensorSite {
-            customer_id: OTHER,
-            site: "pastsite".to_string(),
-        },
+        super::super::super::DAI_SENSOR_SITE_HISTORY,
+        &sensor_site_key(D, m(2), OTHER),
+        &sensor_only("pastsite"),
     );
     let items = [
         with_sensors(at(None, "10.0.0.1", m(1)), &[D]),
@@ -2573,7 +2592,7 @@ fn zero_length_windows_match_times_at_binding_and_site_transitions() {
     f.applied(A, &long_ack(m(2), "10.0.0.1", 2));
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &[A.to_string()], &m(4))
+        .create_site(CUSTOMER, "east", &[A.to_string()], &[], &m(4))
         .unwrap();
     for time in [m(0), m(2), m(5)] {
         for site in [Some(default.as_str()), None] {
@@ -3065,6 +3084,7 @@ fn certainty_reads_actual_evidence_conflicts_and_fixed_ips() {
     );
 }
 
+mod channel_tests;
 mod conflict_tests;
 mod endpoint_tests;
 mod enrichment_tests;

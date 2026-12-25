@@ -67,7 +67,9 @@ impl Fixture {
     }
 
     fn new_site(&self, name: &str) -> String {
-        self.store.create_dai_site(CUSTOMER, name, &[]).unwrap()
+        self.store
+            .create_dai_site(CUSTOMER, name, &[], &[])
+            .unwrap()
     }
 
     /// Makes `addr` last seen at `time`.

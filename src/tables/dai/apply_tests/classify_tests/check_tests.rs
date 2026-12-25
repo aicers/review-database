@@ -537,7 +537,7 @@ impl Fixture {
 
     fn other_site(&self) -> String {
         self.dai()
-            .create_site(CUSTOMER, "Other", &[], &(NOW - 60 * DAY))
+            .create_site(CUSTOMER, "Other", &[], &[], &(NOW - 60 * DAY))
             .unwrap()
     }
 }

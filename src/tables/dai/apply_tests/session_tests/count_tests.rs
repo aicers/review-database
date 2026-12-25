@@ -775,7 +775,7 @@ fn the_remote_subject_of_a_customer_with_several_sites() {
     let sensors = [B.to_string()];
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &sensors, &(NOON - DAY))
+        .create_site(CUSTOMER, "east", &sensors, &[], &(NOON - DAY))
         .unwrap();
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
     // The address has a device at each site.

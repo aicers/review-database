@@ -331,7 +331,7 @@ fn a_client_whose_site_is_unknown_counts_and_leads_to_nothing_else() {
     let dc = f.host_on(DC, 1, "10.0.0.250", NOON);
     let other = f
         .dai()
-        .create_site(CUSTOMER, "branch", &[B.to_string()], &(NOON - HOUR))
+        .create_site(CUSTOMER, "branch", &[B.to_string()], &[], &(NOON - HOUR))
         .unwrap();
     let machine = Tk {
         name: "PC1$",

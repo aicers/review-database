@@ -174,7 +174,7 @@ fn two_sites(w: &World) -> [String; 2] {
     let default = w.site();
     let east = w
         .dai()
-        .create_site(CUSTOMER, "east", &[B.to_string()], &(NOON - DAY))
+        .create_site(CUSTOMER, "east", &[B.to_string()], &[], &(NOON - DAY))
         .unwrap();
     [default, east]
 }

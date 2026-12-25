@@ -37,7 +37,7 @@ use super::{
     Dai, DaiRead, DaiStoreOutcome, FIVE_MINUTES, KeyReader, KeyWriter, SensorSite, SensorState,
     Txn,
     cursor::{DAY, LOOKBACK, RECENT_DAYS, RestoredCursor, date_of, is_recent},
-    customer_key, dai_network_digest, decode_sensor_site, sensor_key,
+    customer_key, dai_network_digest, sensor_key,
 };
 use crate::{EXCLUSIVE, OwnedNetworkTable, Store};
 
@@ -174,10 +174,11 @@ pub struct DaiRangeCandidate {
     pub first_date: i32,
     /// The last date of the window with any evidence.
     pub last_date: i32,
-    /// The tokens of the sites the contributing sensors were in on the dates
-    /// of their values, none if the customer has no default site, and of the
-    /// sites decided for the addresses of the host evidence when they were
-    /// counted; sorted and deduplicated. A site removed since can be among them.
+    /// The tokens of the sites the contributing sensors and their listed
+    /// channels were in on the dates of the sensors' values, none if the
+    /// customer has no default site, and of the sites decided for the
+    /// addresses of the host evidence when they were counted; sorted and
+    /// deduplicated. A site removed since can be among them.
     pub sites: Vec<String>,
     /// Whether the site of an address of the host evidence was unknown when it
     /// was counted. `sites` can have the sites of others.
@@ -1092,11 +1093,18 @@ impl Dai<'_> {
                         .context("the sensor site history is read")?;
                     let start = date_start(date);
                     let end = date_start(date.saturating_add(1));
-                    sites.insert(site_at(history, default, start));
-                    for (effective, _) in history {
-                        if (start..end).contains(effective) {
-                            sites.insert(site_at(history, default, *effective));
-                        }
+                    let at_start = history
+                        .iter()
+                        .take_while(|(effective, _)| *effective <= start)
+                        .last();
+                    if at_start.is_none() {
+                        sites.insert(default.clone());
+                    }
+                    let within = history
+                        .iter()
+                        .filter(|(effective, _)| *effective > start && *effective < end);
+                    for (_, row) in at_start.into_iter().chain(within) {
+                        sites.extend(row.sites().map(str::to_string));
                     }
                 }
             }
@@ -1116,24 +1124,6 @@ impl Dai<'_> {
             (candidate.range.network(), candidate.range.prefix_len())
         });
         Ok(candidates)
-    }
-
-    /// Returns the `dai sensor sites` rows of `sensor` naming the customer,
-    /// as `txn` sees them, in effective time order.
-    fn sensor_history(
-        &self,
-        txn: &(impl DaiRead + ?Sized),
-        customer_id: u32,
-        sensor: &str,
-    ) -> Result<Vec<(i64, SensorSite)>> {
-        let mut history = Vec::new();
-        for (key, value) in Self::scan(&self.sensor_sites, txn, &sensor_key(sensor))? {
-            let (_, effective, row) = decode_sensor_site(&key, &value)?;
-            if row.customer_id == customer_id {
-                history.push((effective, row));
-            }
-        }
-        Ok(history)
     }
 
     /// Ignores `range` for the customer at the time `now`, as
@@ -1190,18 +1180,6 @@ impl Dai<'_> {
                 .collect()
         })
     }
-}
-
-/// Returns the site at the time `time` by the sensor site lookup: the site
-/// of the latest row of `history` effective at or before `time`, or
-/// `default`.
-fn site_at(history: &[(i64, SensorSite)], default: &str, time: i64) -> String {
-    history
-        .iter()
-        .take_while(|(effective, _)| *effective <= time)
-        .last()
-        .map_or(default, |(_, row)| row.site.as_str())
-        .to_string()
 }
 
 impl Store {
@@ -1369,9 +1347,9 @@ impl Store {
     /// of the date: their distinct addresses (65,536 for a saturated block)
     /// and connections, saturating, and whether one is saturated. Only ranges
     /// within the *private prefixes* `10.0.0.0/8`, `172.16.0.0/12`,
-    /// `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7` count. A sensor's site on
-    /// a date is its site at the start of the date and at each change of its
-    /// site within the date.
+    /// `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7` count. The sites
+    /// of a sensor on a date are its own and those of its listed channels, at
+    /// the start of the date and from each change of them within the date.
     ///
     /// # Host evidence
     ///

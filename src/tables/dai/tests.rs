@@ -13,6 +13,8 @@ use crate::{
     event::NetworkType, sensor_name, time_series_types,
 };
 
+mod channel_tests;
+
 const NS: i64 = 1_000_000_000;
 /// "12:00", a 5-minute boundary: 1,700,000,100 is a multiple of 300.
 const NOON: i64 = 1_700_000_100 * NS;
@@ -31,10 +33,10 @@ const NOT_A_SENSOR: &str = "piglet.e.example";
 const FAMILIES: [&str; 6] = [
     super::super::DAI_CUSTOMER_SETTINGS,
     super::super::DAI_RELAY_SITES,
-    super::super::DAI_SENSOR_SITES,
+    super::super::DAI_SENSOR_SITE_HISTORY,
     super::super::DAI_SENSOR_STATE,
     super::super::DAI_SITE_POLICY_GUARD,
-    super::super::DAI_SITES,
+    super::super::DAI_CUSTOMER_SITES,
 ];
 
 /// Returns the time `minutes` and `seconds` after [`NOON`].
@@ -104,13 +106,17 @@ impl Fixture {
             .collect()
     }
 
-    /// Returns the `dai sensor sites` rows.
-    fn history(&self) -> Vec<(String, i64, SensorSite)> {
+    /// Returns the `dai sensor site history` rows.
+    fn history(&self) -> Vec<(String, i64, u32, SensorSite)> {
         let dai = self.dai();
         dai.read(|txn| {
             Dai::scan(&dai.sensor_sites, txn, &[])?
                 .into_iter()
-                .map(|(key, value)| decode_sensor_site(&key, &value))
+                .map(|(key, value)| {
+                    let (sensor, effective, customer) = decode_sensor_site_key(&key)?;
+                    let row = super::super::deserialize(&value)?;
+                    Ok((sensor, effective, customer, row))
+                })
                 .collect()
         })
         .unwrap()
@@ -132,12 +138,12 @@ impl Fixture {
 
     fn create(&self, name: &str, sensors: &[&str], now: i64) -> Result<String> {
         self.dai()
-            .create_site(CUSTOMER, name, &names(sensors), &now)
+            .create_site(CUSTOMER, name, &names(sensors), &[], &now)
     }
 
     fn update(&self, token: &str, name: &str, sensors: &[&str], now: i64) -> Result<()> {
         self.dai()
-            .update_site(CUSTOMER, token, name, &names(sensors), &now)
+            .update_site(CUSTOMER, token, &site_update(name, &names(sensors)), &now)
     }
 
     fn insert_policy(&self, policy: NewTimeSeriesGenerationPolicy, now: i64) -> Result<u32> {
@@ -1002,6 +1008,7 @@ fn the_default_site_is_created_once() {
     assert_eq!(
         f.store.dai_sites(CUSTOMER).unwrap(),
         vec![DaiSite {
+            channels: Vec::new(),
             token: token.clone(),
             name: String::new(),
             sensors: Vec::new(),
@@ -1078,6 +1085,7 @@ fn sites_are_created_updated_and_read() {
     assert_eq!(
         f.store.dai_site(CUSTOMER, &token).unwrap(),
         Some(DaiSite {
+            channels: Vec::new(),
             token: token.clone(),
             name: "Seoul".to_string(),
             sensors: names(&[A, B]),
@@ -1136,17 +1144,38 @@ fn display_names_are_checked() {
 }
 
 #[test]
-fn the_default_site_cannot_be_updated_or_removed() {
+fn the_default_site_cannot_be_named_given_sensors_or_removed() {
     let f = setup();
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
     let before = f.dump();
-    let err = f.update(&default, "named", &[], at(0, 0)).unwrap_err();
-    assert_eq!(
-        dai_error(&err),
-        &DaiConfigError::DefaultSiteFixed {
-            token: default.clone()
+    let sensors = names(&[A]);
+    let channels = [channel_tests::channel(A, "p0", None)];
+    for (name, sensors) in [
+        (Some("named"), Some(&[][..])),
+        (Some("named"), None),
+        // Not even what it has now.
+        (Some(""), None),
+        (None, Some(&[][..])),
+        (None, Some(&sensors[..])),
+    ] {
+        for channels in [None, Some(&channels[..])] {
+            let update = DaiSiteUpdate {
+                name,
+                sensors,
+                channels,
+            };
+            let err = f
+                .dai()
+                .update_site(CUSTOMER, &default, &update, &at(0, 0))
+                .unwrap_err();
+            assert_eq!(
+                dai_error(&err),
+                &DaiConfigError::DefaultSiteFixed {
+                    token: default.clone()
+                }
+            );
         }
-    );
+    }
     let err = f
         .dai()
         .remove_site(CUSTOMER, &default, &at(0, 0))
@@ -1181,20 +1210,6 @@ fn a_sensor_is_in_one_site_and_listed_once() {
     let seoul = f.create("Seoul", &[A], at(0, 0)).unwrap();
     let busan = f.create("Busan", &[B], at(0, 0)).unwrap();
     let before = f.dump();
-    let err = f.create("Daegu", &[C, A], at(0, 0)).unwrap_err();
-    assert_eq!(
-        dai_error(&err),
-        &DaiConfigError::SensorInOtherSite {
-            sensor: A.to_string(),
-            site_token: seoul.clone(),
-            site_name: "Seoul".to_string(),
-        }
-    );
-    let err = f.update(&busan, "Busan", &[B, A], at(0, 0)).unwrap_err();
-    assert!(matches!(
-        dai_error(&err),
-        DaiConfigError::SensorInOtherSite { sensor, .. } if sensor == A
-    ));
     let err = f.create("Daegu", &[C, C], at(0, 0)).unwrap_err();
     assert_eq!(
         dai_error(&err),
@@ -1212,9 +1227,14 @@ fn a_sensor_is_in_one_site_and_listed_once() {
         );
     }
     assert_eq!(f.dump(), before);
-    // A sensor moves between sites by leaving one and joining the other.
-    f.update(&seoul, "Seoul", &[], at(0, 0)).unwrap();
+    // A sensor another site lists leaves it for the site written.
+    let listed = |token: &str| f.store.dai_site(CUSTOMER, token).unwrap().unwrap().sensors;
     f.update(&busan, "Busan", &[B, A], at(0, 0)).unwrap();
+    assert_eq!(listed(&seoul), names(&[]));
+    assert_eq!(listed(&busan), names(&[B, A]));
+    let daegu = f.create("Daegu", &[C, A], at(0, 0)).unwrap();
+    assert_eq!(listed(&busan), names(&[B]));
+    assert_eq!(listed(&daegu), names(&[C, A]));
 }
 
 #[test]
@@ -1314,14 +1334,7 @@ fn a_site_change_takes_effect_at_the_next_boundary() {
     let site = f.create("Seoul", &[A], at(2, 0)).unwrap();
     assert_eq!(
         f.history(),
-        [(
-            A.to_string(),
-            at(5, 0),
-            SensorSite {
-                customer_id: CUSTOMER,
-                site: site.clone()
-            }
-        )]
+        [(A.to_string(), at(5, 0), CUSTOMER, sensor_only(&site))]
     );
     for time in [at(0, 0), at(2, 0), at(4, 59)] {
         assert_eq!(f.site_at(A, time), default);
@@ -1352,14 +1365,7 @@ fn a_second_change_before_the_boundary_replaces_the_scheduled_row() {
     f.update(&busan, "Busan", &[A], at(3, 30)).unwrap();
     assert_eq!(
         f.history(),
-        [(
-            A.to_string(),
-            at(5, 0),
-            SensorSite {
-                customer_id: CUSTOMER,
-                site: busan.clone()
-            }
-        )]
+        [(A.to_string(), at(5, 0), CUSTOMER, sensor_only(&busan))]
     );
     assert_eq!(f.site_at(A, at(4, 0)), default);
     assert_eq!(f.site_at(A, at(5, 0)), busan);
@@ -1370,25 +1376,11 @@ fn a_second_change_before_the_boundary_replaces_the_scheduled_row() {
     assert_eq!(history.len(), 2);
     assert_eq!(
         history[0],
-        (
-            A.to_string(),
-            at(5, 0),
-            SensorSite {
-                customer_id: CUSTOMER,
-                site: busan.clone()
-            }
-        )
+        (A.to_string(), at(5, 0), CUSTOMER, sensor_only(&busan))
     );
     assert_eq!(
         history[1],
-        (
-            A.to_string(),
-            at(10, 0),
-            SensorSite {
-                customer_id: CUSTOMER,
-                site: default.clone()
-            }
-        )
+        (A.to_string(), at(10, 0), CUSTOMER, sensor_only(&default))
     );
     assert_eq!(f.site_at(A, at(9, 59)), busan);
     assert_eq!(f.site_at(A, at(10, 0)), default);
@@ -1507,7 +1499,7 @@ fn invalid_relay_tables_are_refused() {
     let site = f.create("Seoul", &[], at(0, 0)).unwrap();
     let other = f
         .dai()
-        .create_site(OTHER_CUSTOMER, "Other", &[], &at(0, 0))
+        .create_site(OTHER_CUSTOMER, "Other", &[], &[], &at(0, 0))
         .unwrap();
     dai.replace_relay_sites(CUSTOMER, 0, &[relay("10.0.0.1", "10.1.0.1", &site)])
         .unwrap();
@@ -1879,7 +1871,12 @@ fn a_policy_save_racing_a_site_change_is_checked_again() {
     set_after_checks_hook(Box::new(move |db| {
         Dai::open(db)
             .unwrap()
-            .update_site(CUSTOMER, &token, "Seoul", &names(&[A]), &at(10, 0))
+            .update_site(
+                CUSTOMER,
+                &token,
+                &site_update("Seoul", &names(&[A])),
+                &at(10, 0),
+            )
             .unwrap();
     }));
     let err = f
@@ -1948,10 +1945,20 @@ fn a_retried_policy_save_checks_at_the_time_of_the_retry() {
     // effective 12:05, and then B effective 12:10.
     set_after_checks_hook(Box::new(move |db| {
         let dai = Dai::open(db).unwrap();
-        dai.update_site(CUSTOMER, &token, "Seoul", &names(&[A]), &at(4, 59))
-            .unwrap();
-        dai.update_site(CUSTOMER, &token, "Seoul", &names(&[A, B]), &at(5, 0))
-            .unwrap();
+        dai.update_site(
+            CUSTOMER,
+            &token,
+            &site_update("Seoul", &names(&[A])),
+            &at(4, 59),
+        )
+        .unwrap();
+        dai.update_site(
+            CUSTOMER,
+            &token,
+            &site_update("Seoul", &names(&[A, B])),
+            &at(5, 0),
+        )
+        .unwrap();
     }));
     // The retry runs at 12:05:01, when A is in Seoul and B still in the
     // default site. Checked at 12:04:58 again, both would be in the default
@@ -1997,28 +2004,14 @@ fn a_retried_site_write_schedules_at_the_boundary_after_the_retry() {
     // row as it is rather than rewriting it.
     let clock = SequenceClock::new(&[at(4, 58), at(5, 1)]);
     f.dai()
-        .update_site(CUSTOMER, &seoul, "Seoul", &[], &clock)
+        .update_site(CUSTOMER, &seoul, &site_update("Seoul", &[]), &clock)
         .unwrap();
     assert_eq!(clock.samples(), 2);
     assert_eq!(
         f.history(),
         [
-            (
-                A.to_string(),
-                at(5, 0),
-                SensorSite {
-                    customer_id: CUSTOMER,
-                    site: seoul.clone()
-                }
-            ),
-            (
-                A.to_string(),
-                at(10, 0),
-                SensorSite {
-                    customer_id: CUSTOMER,
-                    site: default.clone()
-                }
-            ),
+            (A.to_string(), at(5, 0), CUSTOMER, sensor_only(&seoul)),
+            (A.to_string(), at(10, 0), CUSTOMER, sensor_only(&default)),
         ]
     );
     assert_eq!(f.site_at(A, at(5, 0)), seoul);
@@ -2095,7 +2088,7 @@ fn deleting_a_customer_removes_its_rows_only() {
     dai.set_settings(OTHER_CUSTOMER, 0, &settings_update(true), &at(0, 0))
         .unwrap();
     let other_site = dai
-        .create_site(OTHER_CUSTOMER, "Other", &names(&[D]), &at(0, 0))
+        .create_site(OTHER_CUSTOMER, "Other", &names(&[D]), &[], &at(0, 0))
         .unwrap();
     dai.replace_relay_sites(
         OTHER_CUSTOMER,
@@ -2136,7 +2129,7 @@ fn deleting_a_customer_removes_its_rows_only() {
     assert!(
         f.history()
             .iter()
-            .all(|(_, _, row)| row.customer_id != CUSTOMER)
+            .all(|(_, _, customer, _)| *customer != CUSTOMER)
     );
 
     // A repeated call changes nothing.
@@ -2184,8 +2177,8 @@ fn other_rows(f: &Fixture) -> Vec<(usize, RawRow)> {
     for (i, family) in dump.into_iter().enumerate().take(FAMILIES.len()) {
         for (key, value) in family {
             let ours = match FAMILIES[i] {
-                super::super::DAI_SENSOR_SITES => {
-                    decode_sensor_site(&key, &value).unwrap().2.customer_id == OTHER_CUSTOMER
+                super::super::DAI_SENSOR_SITE_HISTORY => {
+                    decode_sensor_site_key(&key).unwrap().2 == OTHER_CUSTOMER
                 }
                 super::super::DAI_SENSOR_STATE => {
                     key.as_ref() == sensor_key(C) || key.as_ref() == sensor_key(D)
@@ -2208,8 +2201,8 @@ fn customer_rows(f: &Fixture, customer_id: u32) -> Vec<(usize, RawRow)> {
     for (i, family) in dump.into_iter().enumerate().take(FAMILIES.len()) {
         for (key, value) in family {
             let ours = match FAMILIES[i] {
-                super::super::DAI_SENSOR_SITES => {
-                    decode_sensor_site(&key, &value).unwrap().2.customer_id == customer_id
+                super::super::DAI_SENSOR_SITE_HISTORY => {
+                    decode_sensor_site_key(&key).unwrap().2 == customer_id
                 }
                 super::super::DAI_SENSOR_STATE => {
                     key.as_ref() == sensor_key(A) || key.as_ref() == sensor_key(B)
@@ -2253,8 +2246,10 @@ fn site_tokens_are_eight_lowercase_alphanumerics() {
 
 #[test]
 fn keys_order_by_their_components() {
-    assert!(sensor_site_key("a", -1) < sensor_site_key("a", 0));
-    assert!(sensor_site_key("a", i64::MAX) < sensor_site_key("a\u{1}", i64::MIN));
+    assert!(sensor_site_key("a", -1, 1) < sensor_site_key("a", 0, 1));
+    assert!(sensor_site_key("a", i64::MAX, 1) < sensor_site_key("a\u{1}", i64::MIN, 1));
+    assert!(sensor_site_key("a", 0, 1) < sensor_site_key("a", 0, 2));
+    assert!(sensor_site_key("a", 0, 2) < sensor_site_key("a", 1, 1));
     assert!(site_key(1, "zzzzzzzz") < site_key(2, "aaaaaaaa"));
     let ipv4 = ip("10.0.0.1");
     let ipv6 = ip("::1");
@@ -2265,8 +2260,8 @@ fn keys_order_by_their_components() {
     assert!(relay_key(7, ipv4, ipv6) < key);
     assert!(key.starts_with(&customer_key(7)));
     // A prefix read by sensor name covers that sensor's rows only.
-    assert!(!sensor_site_key("ab", 0).starts_with(&sensor_key("a")));
-    assert!(sensor_site_key("a", 0).starts_with(&sensor_key("a")));
+    assert!(!sensor_site_key("ab", 0, 1).starts_with(&sensor_key("a")));
+    assert!(sensor_site_key("a", 0, 1).starts_with(&sensor_key("a")));
 }
 
 #[test]

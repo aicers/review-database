@@ -783,7 +783,7 @@ fn the_learning_period_ends_7_days_after_the_last_enabling() {
     // Neither a site, nor a sensor in it, nor an observation kind starts
     // another one.
     f.store
-        .create_dai_site(CUSTOMER, "east", &[B.to_string()])
+        .create_dai_site(CUSTOMER, "east", &[B.to_string()], &[])
         .unwrap();
     f.update_settings(|update| update.observation_kinds.push(Kind::SynFingerprint));
     assert_eq!(f.writes(&ack_at(m(1), "10.0.0.4", acme(4)), m(1)).len(), 1);

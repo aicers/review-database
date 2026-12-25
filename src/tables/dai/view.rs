@@ -19,10 +19,10 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use super::{
-    Assignment, CustomerSensors, Dai, DaiRead, DaiSettings, DaiSite, KINDS, KeyReader, KeyWriter,
-    Map, RawRow, SensorState, Snapshot,
+    Assignment, CustomerSensors, Dai, DaiRead, DaiSettings, DaiSite, DaiSitesInUse, KINDS,
+    KeyReader, KeyWriter, Map, RawRow, SensorSite, SensorState, Snapshot,
     cursor::{CursorRow, DAY, pair_key},
-    customer_key, decode_sensor_site,
+    customer_key,
     device::{AliasRow, BindingRow, address_key, alias_key, decode_binding_key, device_key},
     host::{after_prefix, within},
     observation::decode_gap_key,
@@ -132,21 +132,22 @@ pub(super) struct CustomerView {
     pub(super) sites: Vec<DaiSite>,
     /// The default site's token, if the customer has one.
     pub(super) default_site: Option<String>,
-    /// Whether the customer is multi-site, as `Dai::is_multi_site_in`
-    /// computes it.
+    /// Whether the customer is multi-site; see [`sites_in_use`].
     pub(super) multi_site: bool,
-    /// The one site in use of a customer that is not multi-site: the site
-    /// holding its sensors, or the default site if it has none.
+    /// The one site in use of a customer that is not multi-site.
     pub(super) single_site: Option<String>,
     /// The customer's sensors: the customer sensors of the customer (a name
-    /// the node table gives for this customer only) and every sensor its
-    /// sites list.
+    /// the node table gives for this customer only), every sensor its sites
+    /// list and every sensor a channel of its sites names.
     pub(super) sensors: BTreeSet<String>,
+    /// Those of `sensors` that only a channel names. They belong to the sites
+    /// of their channels, and not to their own.
+    channel_only: BTreeSet<String>,
     /// The groups of the customer's internal networks.
     pub(super) internal: Vec<HostNetworkGroup>,
-    /// The `dai sensor sites` rows of each sensor naming the customer, as
-    /// (effective time, site token), in time order.
-    histories: BTreeMap<String, Vec<(i64, String)>>,
+    /// The customer's `dai sensor site history` rows of each sensor, each with
+    /// its effective time, in time order.
+    histories: BTreeMap<String, Vec<(i64, SensorSite)>>,
 }
 
 impl CustomerView {
@@ -155,46 +156,64 @@ impl CustomerView {
         self.sites.iter().any(|site| site.token == token)
     }
 
-    /// Returns the site `sensor` was in at the time `time`: the site of its
-    /// latest sensor site row naming the customer effective at or before
-    /// `time`, else the default site, as `Dai::sensor_site` gives it.
-    pub(super) fn site_at(&self, sensor: &str, time: i64) -> Option<&str> {
+    /// Returns the latest history row of `sensor` effective at or before
+    /// `time`.
+    fn row_at(&self, sensor: &str, time: i64) -> Option<&SensorSite> {
         self.histories
-            .get(sensor)
-            .and_then(|rows| {
-                rows.iter()
-                    .take_while(|(effective, _)| *effective <= time)
-                    .last()
-                    .map(|(_, site)| site.as_str())
-            })
+            .get(sensor)?
+            .iter()
+            .take_while(|(effective, _)| *effective <= time)
+            .last()
+            .map(|(_, row)| row)
+    }
+
+    /// Returns the site `sensor` itself was in at the time `time`: the site of
+    /// its latest history row effective at or before `time`, else the default
+    /// site, as `Dai::sensor_site` gives it.
+    pub(super) fn site_at(&self, sensor: &str, time: i64) -> Option<&str> {
+        self.row_at(sensor, time)
+            .map(|row| row.site.as_str())
             .or(self.default_site.as_deref())
     }
 
-    /// Returns the sites of `sensor` over the closed window `[from, to]`,
-    /// or `None` if it has no site at `from`. Equal endpoints name one time.
+    /// Returns the sites of `sensor` itself, not those of its channels, over
+    /// the closed window `[from, to]`, or `None` if it has no site at `from`.
+    /// Equal endpoints name one time.
     pub(super) fn sites_during(&self, sensor: &str, from: i64, to: i64) -> Option<BTreeSet<&str>> {
         let mut sites = BTreeSet::from([self.site_at(sensor, from)?]);
         if let Some(rows) = self.histories.get(sensor) {
             sites.extend(
                 rows.iter()
                     .filter(|(effective, _)| *effective > from && *effective <= to)
-                    .map(|(_, site)| site.as_str()),
+                    .map(|(_, row)| row.site.as_str()),
             );
         }
         Some(sites)
     }
 
-    /// Returns whether `sensor` was in `site` at some time of `[from, to)`.
+    /// Returns whether `sensor`, assigned as `row` says, or to the default site
+    /// if there is none, belongs to `site`: its own site is `site`, or a
+    /// channel of it is in `site`.
+    fn belongs(&self, sensor: &str, row: Option<&SensorSite>, site: &str) -> bool {
+        let own = row
+            .map(|row| row.site.as_str())
+            .or(self.default_site.as_deref());
+        (own == Some(site) && !self.channel_only.contains(sensor))
+            || row.is_some_and(|row| row.has_channel_in(site))
+    }
+
+    /// Returns whether `sensor` belonged to `site`, by its own site or by a
+    /// channel, at some time of `[from, to)`.
     pub(super) fn in_site_during(&self, sensor: &str, site: &str, from: i64, to: i64) -> bool {
         if from >= to {
             return false;
         }
-        if self.site_at(sensor, from) == Some(site) {
+        if self.belongs(sensor, self.row_at(sensor, from), site) {
             return true;
         }
         self.histories.get(sensor).is_some_and(|rows| {
-            rows.iter().any(|(effective, row_site)| {
-                *effective > from && *effective < to && row_site == site
+            rows.iter().any(|(effective, row)| {
+                *effective > from && *effective < to && self.belongs(sensor, Some(row), site)
             })
         })
     }
@@ -219,22 +238,23 @@ impl CustomerView {
         self.internal.iter().any(|group| group.contains(ip))
     }
 
-    /// Returns the sensors whose site at `time` is `site`, in name order.
+    /// Returns the sensors that belong to `site` at `time`, by their own site
+    /// or by a channel, in name order. A sensor can belong to several sites.
     pub(super) fn sensors_in(&self, site: &str, time: i64) -> impl Iterator<Item = &str> {
         self.sensors
             .iter()
             .map(String::as_str)
-            .filter(move |sensor| self.site_at(sensor, time) == Some(site))
+            .filter(move |sensor| self.belongs(sensor, self.row_at(sensor, time), site))
     }
 
     /// Chooses the compared time of `site` at the time `time` among
     /// `collections`, the sensors' collection states, at `now`.
     ///
-    /// Of the sensors whose site at `time` is `site`, those whose last
+    /// Of the sensors that belong to `site` at `time`, those whose last
     /// received record time is within [`QUIET_AFTER`] before `now`, and not
-    /// after `now`, count,
-    /// and the earliest of their compared times is the site's; if none
-    /// does, the one with the latest last received record time decides.
+    /// after `now`, count, and the earliest of their compared times is the
+    /// site's; if none does, the one with the latest last received record time
+    /// decides.
     pub(super) fn select(
         &self,
         collections: &BTreeMap<String, SensorCollection>,
@@ -360,22 +380,22 @@ impl Dai<'_> {
             .find(|site| site.is_default)
             .map(|site| site.token.clone());
         let names = self.nodes()?.sensor_names_in_snapshot(snapshot)?;
-        let listed = sites.iter().flat_map(|site| site.sensors.iter().cloned());
-        // Multi-site counts every name the node table gives for the
-        // customer, as `Dai::is_multi_site_in` does.
-        let all_named: BTreeSet<String> = names
-            .iter()
-            .filter(|(owner, _)| *owner == customer)
-            .map(|(_, name)| name.clone())
-            .chain(listed.clone())
-            .collect();
-        let sensors: BTreeSet<String> = CustomerSensors::new(names)
+        let (multi_site, single_site) =
+            sites_in_use(&sites, &counted_sensors(&names, &sites, customer));
+        let mut sensors: BTreeSet<String> = CustomerSensors::new(names)
             .iter()
             .filter(|(_, owner)| *owner == customer)
             .map(|(name, _)| name.to_string())
-            .chain(listed)
+            .chain(sites.iter().flat_map(|site| site.sensors.iter().cloned()))
             .collect();
-        let (multi_site, single_site) = sites_in_use(&sites, &all_named);
+        let channel_only: BTreeSet<String> = sites
+            .iter()
+            .flat_map(|site| &site.channels)
+            .map(|channel| &channel.sensor)
+            .filter(|sensor| !sensors.contains(*sensor))
+            .cloned()
+            .collect();
+        sensors.extend(channel_only.iter().cloned());
         let internal = OwnedNetworkTable::open(self.db)
             .context("customer network table must be present")?
             .get_with(snapshot, customer)?
@@ -384,7 +404,7 @@ impl Dai<'_> {
         for sensor in &sensors {
             histories.insert(
                 sensor.clone(),
-                self.sensor_history_in(snapshot, customer, sensor)?,
+                self.sensor_history(snapshot, customer, sensor)?,
             );
         }
         Ok(CustomerView {
@@ -395,23 +415,32 @@ impl Dai<'_> {
             multi_site,
             single_site,
             sensors,
+            channel_only,
             internal,
             histories,
         })
     }
 
-    /// Returns whether the customer has one site in use as `snapshot` holds it.
-    pub(super) fn has_single_site(&self, snapshot: &Snapshot<'_>, customer: u32) -> Result<bool> {
+    /// Returns the customer's sites in use, as
+    /// [`Store::dai_sites_in_use`](crate::Store::dai_sites_in_use) describes.
+    pub(crate) fn sites_in_use(&self, customer: u32) -> Result<DaiSitesInUse> {
+        self.sites_in_use_in(&self.db.snapshot(), customer)
+    }
+
+    /// Returns the customer's sites in use as `snapshot` holds them.
+    pub(super) fn sites_in_use_in(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+    ) -> Result<DaiSitesInUse> {
         let sites = self.sites_in(snapshot, customer)?;
-        let sensors: BTreeSet<String> = self
-            .nodes()?
-            .sensor_names_in_snapshot(snapshot)?
-            .into_iter()
-            .filter(|(owner, _)| *owner == customer)
-            .map(|(_, name)| name)
-            .chain(sites.iter().flat_map(|site| site.sensors.iter().cloned()))
-            .collect();
-        Ok(sites_in_use(&sites, &sensors).1.is_some())
+        let names = self.nodes()?.sensor_names_in_snapshot(snapshot)?;
+        let (multi_site, single_site) =
+            sites_in_use(&sites, &counted_sensors(&names, &sites, customer));
+        Ok(DaiSitesInUse {
+            multi_site,
+            single_site,
+        })
     }
 
     /// Loads a named sensor's history even when it is no longer among the
@@ -423,27 +452,10 @@ impl Dai<'_> {
         sensor: &str,
     ) -> Result<()> {
         if !view.histories.contains_key(sensor) {
-            let rows = self.sensor_history_in(snapshot, view.customer, sensor)?;
+            let rows = self.sensor_history(snapshot, view.customer, sensor)?;
             view.histories.insert(sensor.to_string(), rows);
         }
         Ok(())
-    }
-
-    /// Returns the history rows naming `customer` for `sensor`, in time order.
-    fn sensor_history_in(
-        &self,
-        snapshot: &Snapshot<'_, impl rocksdb::DBAccess>,
-        customer: u32,
-        sensor: &str,
-    ) -> Result<Vec<(i64, String)>> {
-        let mut rows = Vec::new();
-        for (key, value) in Self::scan(&self.sensor_sites, snapshot, &sensor_key(sensor))? {
-            let (_, effective, row) = decode_sensor_site(&key, &value)?;
-            if row.customer_id == customer {
-                rows.push((effective, row.site));
-            }
-        }
-        Ok(rows)
     }
 
     /// Returns the collection state of each of the customer's sensors as
@@ -675,9 +687,29 @@ impl Dai<'_> {
     }
 }
 
+/// Returns the sensors that count toward the customer's sites in use: every
+/// name `names`, the (customer, name) pairs of the node table, gives for the
+/// customer and every sensor `sites`, its sites, list.
+fn counted_sensors(
+    names: &BTreeSet<(u32, String)>,
+    sites: &[DaiSite],
+    customer: u32,
+) -> BTreeSet<String> {
+    names
+        .iter()
+        .filter(|(owner, _)| *owner == customer)
+        .map(|(_, name)| name)
+        .chain(sites.iter().flat_map(|site| &site.sensors))
+        .cloned()
+        .collect()
+}
+
 /// Returns whether a customer whose sites are `sites` and whose sensors are
-/// `sensors` is multi-site, and, if it is not, its one site in use: the site
-/// holding its sensors, or the default site if it has none.
+/// `sensors` is multi-site, and, if it is not, its one site in use.
+///
+/// The sites in use are those of `sensors` and those that list a channel. If
+/// there is none, the default site is the one in use. `sensors` leaves out a
+/// sensor that only a channel names, since its own site does not count.
 pub(super) fn sites_in_use(
     sites: &[DaiSite],
     sensors: &BTreeSet<String>,
@@ -686,12 +718,18 @@ pub(super) fn sites_in_use(
     let in_use: BTreeSet<&str> = sensors
         .iter()
         .map(|sensor| assignment.site(sensor))
+        .chain(
+            sites
+                .iter()
+                .filter(|site| !site.channels.is_empty())
+                .map(|site| site.token.as_str()),
+        )
         .collect();
     if in_use.len() > 1 {
         return (true, None);
     }
     // The default site's token is empty if the customer has none.
-    let single_site = in_use.first().copied().unwrap_or(&assignment.default);
+    let single_site = in_use.first().copied().unwrap_or(assignment.default);
     (
         false,
         Some(single_site)
@@ -722,7 +760,7 @@ pub(super) fn reported_end(binding: &BindingRow, now: i64) -> (Option<i64>, bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tables::dai::device::Identifier;
+    use crate::tables::dai::{ChannelSite, device::Identifier};
 
     fn binding(end: Option<i64>, estimated: bool, last_strong: i64, inactivity: i64) -> BindingRow {
         BindingRow {
@@ -771,9 +809,25 @@ mod tests {
         );
     }
 
+    /// The assignment of a sensor in `site` with a channel in each of
+    /// `channels`.
+    fn row(site: &str, channels: &[&str]) -> SensorSite {
+        SensorSite {
+            site: site.to_string(),
+            channels: channels
+                .iter()
+                .map(|site| ChannelSite {
+                    input_port: format!("port of {site}"),
+                    channel_vlan: None,
+                    site: (*site).to_string(),
+                })
+                .collect(),
+        }
+    }
+
     #[test]
     fn site_history_reads_like_the_sensor_site_lookup() {
-        let view = CustomerView {
+        let mut view = CustomerView {
             customer: 1,
             settings: DaiSettings::default(),
             sites: Vec::new(),
@@ -782,9 +836,10 @@ mod tests {
             single_site: None,
             sensors: BTreeSet::from(["s".to_string()]),
             internal: Vec::new(),
+            channel_only: BTreeSet::new(),
             histories: BTreeMap::from([(
                 "s".to_string(),
-                vec![(10, "east".to_string()), (20, "west".to_string())],
+                vec![(10, row("east", &[])), (20, row("west", &["north"]))],
             )]),
         };
         assert_eq!(view.site_at("s", 9), Some("default"));
@@ -797,5 +852,25 @@ mod tests {
         assert!(!view.in_site_during("s", "west", 15, 20));
         assert!(!view.in_site_during("s", "default", 10, 30));
         assert!(view.in_site_during("s", "default", 5, 30));
+        // A channel puts the sensor in its site too, but gives it no other
+        // site of its own.
+        assert!(!view.in_site_during("s", "north", 0, 20));
+        assert!(view.in_site_during("s", "north", 0, 21));
+        assert!(view.in_site_during("s", "north", 25, 30));
+        assert_eq!(view.sensors_in("north", 19).count(), 0);
+        for site in ["north", "west"] {
+            assert_eq!(view.sensors_in(site, 20).collect::<Vec<_>>(), ["s"]);
+        }
+        assert_eq!(
+            view.sites_during("s", 10, 30),
+            Some(BTreeSet::from(["east", "west"]))
+        );
+        // A sensor that only a channel names belongs to the site of the
+        // channel alone.
+        view.channel_only = BTreeSet::from(["s".to_string()]);
+        assert_eq!(view.site_at("s", 25), Some("west"));
+        assert!(view.in_site_during("s", "north", 25, 30));
+        assert!(!view.in_site_during("s", "west", 25, 30));
+        assert!(!view.in_site_during("s", "default", 0, 5));
     }
 }

@@ -14,7 +14,58 @@
 //! Times are nanoseconds since the UNIX epoch (UTC). A site change takes
 //! effect at the first 5-minute boundary (a whole multiple of 300 seconds)
 //! strictly after the write: until then the change is scheduled, and the
-//! sensor's site in effect is the one before it.
+//! sites in effect are those before it.
+//!
+//! # Sites and channels
+//!
+//! A *site* is a part of a customer's network in which an IP address names one
+//! host at a time. It lists sensors, and each sensor is in one site: the one
+//! that lists it, else the customer's default site.
+//!
+//! A sensor can see several networks that use the same private range, one per
+//! *channel*, the combination of sensor, input port and channel VLAN tag
+//! ([`ChannelMember`](crate::ChannelMember)). A site can therefore list
+//! channels as well. A channel that no site lists is in the site of its sensor,
+//! so that a customer whose sensors each see one network assigns sensors only.
+//! Sites apply whether device identification is on or off.
+//!
+//! - **Identity.** Two channels are the same only if all three parts are equal.
+//!   A `channel_vlan` of `None`, no tag, is a value of its own, not a wildcard.
+//!   Within a customer a channel is in at most one site, and is listed there
+//!   once. It need not have a name in the `channels` table.
+//! - **Writes.** [`Store::create_dai_site`] and [`Store::update_dai_site`] take
+//!   the sensors and channels they are given from whatever site listed them, in
+//!   the same transaction. Moving a sensor moves no channel of it that a site
+//!   lists, not even one listed in the site the sensor leaves. The default site
+//!   can list channels, and nothing else of it can be changed.
+//! - **Policies.** The sensors of a time series generation policy must be in one
+//!   site. Only the sites of the sensors themselves count, and a site write is
+//!   judged by the state of all sites after it.
+//! - **History.** `dai sensor site history` holds, per sensor, effective time
+//!   and customer, the whole assignment of the sensor: its own site and the site
+//!   of each of its listed channels. A write adds a row for each sensor whose
+//!   assignment it changes, or replaces the customer's row at the same boundary.
+//!   [`Store::dai_sensor_site`] reads the site of a sensor from it, and
+//!   [`Store::dai_channel_site`] that of a channel. Stored observations and
+//!   detections are not assigned again.
+//! - **Sites in use.** They are the sites of the customer's sensors and the site
+//!   of every listed channel. A customer is *multi-site* if there are two or
+//!   more. [`Store::dai_sites_in_use`] reads them.
+//! - **Sensors of a site.** Where a method asks which sensors belong to a site,
+//!   it takes each sensor whose own site it is and each that has a listed
+//!   channel in it, so one sensor can belong to several sites. This decides the
+//!   evidence gaps of [`Store::dai_resolve`], the sites of
+//!   [`Store::dai_collection_status`], the targets of
+//!   [`Store::dai_active_query_targets`] and the sites of
+//!   [`Store::dai_range_candidates`]. A sensor that is no longer the customer's
+//!   and that only a channel still names belongs to the site of the channel, not
+//!   to its own.
+//!
+//! The observations keep the site of their sensor, whatever channel they were
+//! captured on, and relayed DHCP that of the relay site table. An online restore
+//! refuses an older backup, whose sites and history have another form and were
+//! in other tables, and a database that still has those tables does not open.
+//! There is no format-version change and no migration.
 //!
 //! # Observations
 //!
@@ -430,8 +481,8 @@
 //! one endpoint never decides an address of another.
 //!
 //! Only an address in one of the customer's internal networks is evidence of a
-//! device or an account. Two rules decide its site. *The one site in use* is that of a
-//! customer who is not multi-site, as [`Store::dai_resolve`] determines it.
+//! device or an account. Two rules decide its site. *The one site in use* is
+//! that of a customer who is not multi-site; see "Sites and channels" above.
 //!
 //! - **An address in a server's record**, such as the client of a logon, given
 //!   the endpoint that produced the record: the one site in use, else the
@@ -2269,23 +2320,24 @@ use review_protocol::types::{
 use uuid::Uuid;
 
 use crate::{
-    DaiAccountChange, DaiAccountChangeKey, DaiAccountDetail, DaiAccountFilter, DaiAccountKind,
-    DaiAccountListRow, DaiAccountMatch, DaiAccountMatchKey, DaiActivityChange, DaiBulkContextEdit,
-    DaiCheckMatch, DaiCheckMatchKey, DaiCheckSettings, DaiChecks, DaiCollectionStatus, DaiConflict,
-    DaiConflictKey, DaiConflictState, DaiCoverage, DaiCustomerChecks, DaiDeviceChange,
-    DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit, DaiDeviceDetail, DaiDeviceEndpoint,
-    DaiDeviceFilter, DaiDeviceHost, DaiDeviceListRow, DaiDeviceLogon, DaiDeviceLogonKey,
-    DaiDeviceTag, DaiDuplicateCandidate, DaiDuplicateCandidatePageKey, DaiEndpointAddress,
-    DaiEndpointReport, DaiEndpointReportTimes, DaiEndpointResolveAnswer, DaiEndpointResolveItem,
-    DaiFeedPage, DaiFeedRequest, DaiHostAdministrators, DaiHostBacklog, DaiHostCollectionStatus,
-    DaiHostGap, DaiHostPage, DaiHostPort, DaiHostSnapshotOutcome, DaiHostSoftware, DaiHostState,
-    DaiIdentifier, DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon,
-    DaiLogonKey, DaiLogonSession, DaiLogonSessionKey, DaiMergeRun, DaiNames, DaiNetbiosRealm,
-    DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites, DaiOperatorClassification,
-    DaiOperatorPrivilege, DaiPage, DaiPageRequest, DaiPendingHead, DaiPrivilegedDomain,
-    DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiReportedEndpoint, DaiResolveAnswer,
-    DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiSearchResult, DaiSettings,
-    DaiSettingsUpdate, DaiSharedIpEntry, DaiSharedIps, DaiSharedMac, DaiSite, DaiStoreOutcome,
+    ChannelMember, DaiAccountChange, DaiAccountChangeKey, DaiAccountDetail, DaiAccountFilter,
+    DaiAccountKind, DaiAccountListRow, DaiAccountMatch, DaiAccountMatchKey, DaiActivityChange,
+    DaiBulkContextEdit, DaiCheckMatch, DaiCheckMatchKey, DaiCheckSettings, DaiChecks,
+    DaiCollectionStatus, DaiConflict, DaiConflictKey, DaiConflictState, DaiCoverage,
+    DaiCustomerChecks, DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit,
+    DaiDeviceDetail, DaiDeviceEndpoint, DaiDeviceFilter, DaiDeviceHost, DaiDeviceListRow,
+    DaiDeviceLogon, DaiDeviceLogonKey, DaiDeviceTag, DaiDuplicateCandidate,
+    DaiDuplicateCandidatePageKey, DaiEndpointAddress, DaiEndpointReport, DaiEndpointReportTimes,
+    DaiEndpointResolveAnswer, DaiEndpointResolveItem, DaiFeedPage, DaiFeedRequest,
+    DaiHostAdministrators, DaiHostBacklog, DaiHostCollectionStatus, DaiHostGap, DaiHostPage,
+    DaiHostPort, DaiHostSnapshotOutcome, DaiHostSoftware, DaiHostState, DaiIdentifier,
+    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
+    DaiLogonSession, DaiLogonSessionKey, DaiMergeRun, DaiNames, DaiNetbiosRealm, DaiNetbiosRealms,
+    DaiNetworkSite, DaiNetworkSites, DaiOperatorClassification, DaiOperatorPrivilege, DaiPage,
+    DaiPageRequest, DaiPendingHead, DaiPrivilegedDomain, DaiRecomputeState, DaiRelaySite,
+    DaiRelaySites, DaiReportedEndpoint, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
+    DaiResolveOptions, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry,
+    DaiSharedIps, DaiSharedMac, DaiSite, DaiSiteUpdate, DaiSitesInUse, DaiStoreOutcome,
     DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
@@ -2432,9 +2484,10 @@ impl Store {
     /// token.
     ///
     /// The default site has an empty display name and lists no sensor: a
-    /// sensor of the customer that no site lists is in it. Concurrent calls
-    /// leave one default site. Creating it increments no configuration epoch
-    /// and writes no sensor site history.
+    /// sensor of the customer that no site lists is in it. It is created
+    /// without channels, and [`update_dai_site`](Self::update_dai_site) can
+    /// give it some. Concurrent calls leave one default site. Creating it
+    /// increments no configuration epoch and writes no sensor site history.
     ///
     /// # Errors
     ///
@@ -2465,13 +2518,20 @@ impl Store {
     }
 
     /// Creates a site of the customer with the display name `name` listing
-    /// `sensors`, and returns its token, 8 random characters of `[a-z0-9]`.
+    /// `sensors` and `channels`, and returns its token, 8 random characters of
+    /// `[a-z0-9]`. Without channels, pass an empty slice.
     ///
-    /// The default site is created first if the customer has none. Each
-    /// listed sensor moves out of the default site: a sensor site history row
-    /// puts it in the new site from the first 5-minute boundary after the
-    /// write. The configuration epoch of every sensor of the customer is
-    /// incremented.
+    /// The default site is created first if the customer has none. A sensor or
+    /// channel that another site lists, the default site's channels included,
+    /// moves to the new site and leaves the other one, in the same transaction.
+    /// Moving a sensor moves no listed channel of it. A caller that wants a
+    /// confirmation before a site loses one asks for it itself.
+    ///
+    /// Each sensor whose assignment changes, its own site or that of a listed
+    /// channel, gets a sensor site history row with the whole new assignment,
+    /// effective from the first 5-minute boundary after the write; a change
+    /// before that boundary replaces the one scheduled at it. The configuration
+    /// epoch of every sensor of the customer is incremented.
     ///
     /// # Errors
     ///
@@ -2480,45 +2540,54 @@ impl Store {
     /// one of `|`, `;`, `,` and `"`; `DuplicateSiteName` if another site of
     /// the customer has the name; `DuplicateSensor` if `sensors` names one
     /// twice; `NotSensorOfCustomer` if a name is not a sensor of the
-    /// customer; `SensorInOtherSite` if another site lists one;
-    /// `PolicyWouldSpanSites` if a time series generation policy of the
-    /// customer would read sensors of two sites. Returns an error if the
-    /// database operation fails.
+    /// customer; `EmptyChannelInputPort` if the `input_port` of a channel is
+    /// empty; `ChannelVlanOutOfRange` if a `channel_vlan` is neither `None` nor
+    /// 1 to 4094; `DuplicateChannel` if `channels` names one twice;
+    /// `ChannelNotOfCustomer` if the sensor of a channel is not a sensor of the
+    /// customer; `PolicyWouldSpanSites` if, with all sites as they are after
+    /// the write, a time series generation policy of the customer would read
+    /// sensors of two sites. Returns an error if the database operation fails.
     pub fn create_dai_site(
         &self,
         customer_id: u32,
         name: &str,
         sensors: &[String],
+        channels: &[ChannelMember],
     ) -> Result<String> {
         self.dai()
-            .create_site(customer_id, name, sensors, &now_nanos)
+            .create_site(customer_id, name, sensors, channels, &now_nanos)
     }
 
-    /// Replaces the display name and the sensors of the customer's site
-    /// `token`.
+    /// Replaces the display name, the sensors and the channels of the
+    /// customer's site `token`, each only if `update` gives it.
     ///
-    /// A sensor added moves out of the default site, and one removed returns
-    /// to it, from the first 5-minute boundary after the write; a change
-    /// before that boundary replaces the one scheduled at it. The
+    /// What `update` leaves out stays as it is stored, and an empty list
+    /// removes all sensors or all channels. The default site takes channels
+    /// only: its `name` and `sensors` must be `None`.
+    ///
+    /// A sensor or channel added leaves the site that listed it, as in
+    /// [`create_dai_site`](Self::create_dai_site). A sensor removed returns to
+    /// the default site, and a channel removed to the site of its sensor. All
+    /// of this takes effect at the first 5-minute boundary after the write; a
+    /// change before that boundary replaces the one scheduled at it. The
     /// configuration epoch of every sensor of the customer, including one
-    /// removed from the site, is incremented.
+    /// removed from the site, is incremented, also if only channels change.
     ///
     /// # Errors
     ///
     /// Returns a [`DaiConfigError`](crate::DaiConfigError) inside the error,
     /// changing nothing: `SiteNotFound` if the customer has no such site;
-    /// `DefaultSiteFixed` if it is the default site; otherwise as
-    /// [`create_dai_site`](Self::create_dai_site). Returns an error if the
-    /// database operation fails.
+    /// `DefaultSiteFixed` if it is the default site and `update` gives a name
+    /// or sensors; otherwise as [`create_dai_site`](Self::create_dai_site), of
+    /// what `update` gives. Returns an error if the database operation fails.
     pub fn update_dai_site(
         &self,
         customer_id: u32,
         token: &str,
-        name: &str,
-        sensors: &[String],
+        update: &DaiSiteUpdate<'_>,
     ) -> Result<()> {
         self.dai()
-            .update_site(customer_id, token, name, sensors, &now_nanos)
+            .update_site(customer_id, token, update, &now_nanos)
     }
 
     /// Removes the customer's site `token`, incrementing the configuration
@@ -2533,12 +2602,13 @@ impl Store {
     /// Returns a [`DaiConfigError`](crate::DaiConfigError) inside the error,
     /// changing nothing: `SiteNotFound` if the customer has no such site;
     /// `DefaultSiteFixed` if it is the default site; `SiteHasSensors` while
-    /// it lists sensors; `SiteInRelayTable` while the relay site table names
+    /// it lists sensors; `SiteHasChannels` while it lists channels;
+    /// `SiteInRelayTable` while the relay site table names
     /// it; `SiteInNetworkTable` while a row of the network-to-site table names
     /// it; `SiteHasSharedIps` while a shared IP declaration names it;
     /// `SiteStillAssigned` while the assignment in effect, or one
-    /// scheduled, still puts a sensor in it. Returns an error if the
-    /// database operation fails.
+    /// scheduled, still puts a sensor or a channel in it. Returns an error if
+    /// the database operation fails.
     pub fn remove_dai_site(&self, customer_id: u32, token: &str) -> Result<()> {
         self.dai().remove_site(customer_id, token, &now_nanos)
     }
@@ -2649,6 +2719,9 @@ impl Store {
     /// Returns the token of the site `sensor` was in, in the customer's
     /// network, at the time `time`.
     ///
+    /// It is the site of the sensor itself. A channel of it can be in another;
+    /// see [`dai_channel_site`](Self::dai_channel_site).
+    ///
     /// It is the site of the latest sensor site history row of the sensor
     /// effective at or before `time` that names the customer, or else the
     /// customer's default site. Returns `None` only if neither exists.
@@ -2663,6 +2736,53 @@ impl Store {
         time: i64,
     ) -> Result<Option<String>> {
         self.dai().sensor_site(customer_id, sensor, time)
+    }
+
+    /// Returns the token of the site a channel, the combination of `sensor`,
+    /// `input_port` and `channel_vlan`, was in, in the customer's network, at
+    /// the time `time`, which can be one a change is scheduled for.
+    ///
+    /// In the latest sensor site history row of the sensor and the customer
+    /// effective at or before `time`, it is the site of the channel, if a site
+    /// listed exactly this one, else the site of the sensor. Without such a row
+    /// it is the customer's default site. Returns `None` only if neither
+    /// exists. A `channel_vlan` of `None` stands for no tag, not for any, and
+    /// an empty `input_port`, as in imported data, matches no channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_channel_site(
+        &self,
+        customer_id: u32,
+        sensor: &str,
+        input_port: &str,
+        channel_vlan: Option<u16>,
+        time: i64,
+    ) -> Result<Option<String>> {
+        self.dai()
+            .channel_site(customer_id, sensor, input_port, channel_vlan, time)
+    }
+
+    /// Returns whether the customer is multi-site and, if it is not, the token
+    /// of its one site in use.
+    ///
+    /// The sites in use are, by the sites as they are stored now and not by the
+    /// assignment in effect, the site of each sensor of the customer, whether
+    /// the node table gives it or a site lists it, and the site of each listed
+    /// channel. A sensor that is known only because a channel names it does not
+    /// add its own site. Two or more make the customer multi-site. With none,
+    /// the default site is the one in use. A customer without a stored site is
+    /// not multi-site and has no token.
+    ///
+    /// It answers the same with device identification on and off, and reads one
+    /// database snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_sites_in_use(&self, customer_id: u32) -> Result<DaiSitesInUse> {
+        self.dai().sites_in_use(customer_id)
     }
 
     /// Returns the customer's relay site table and its revision.
@@ -2945,12 +3065,12 @@ impl Store {
     /// Deletes the customer's rows from the DAI tables.
     ///
     /// The sensor names it works on are fixed as it starts: `sensors`, the
-    /// names the customer's sites list, and the customer's sensors per the
-    /// node table. A name of `sensors` with no row is not an error; pass the
-    /// names of the customer's sensors whose agents a customer data deletion
-    /// has already removed from the node table. The names it *owns* are
-    /// those, except a name the node table shows, as the method starts, as a
-    /// sensor of another customer.
+    /// names the customer's sites list, those the channels of its sites name,
+    /// and the customer's sensors per the node table. A name of `sensors` with
+    /// no row is not an error; pass the names of the customer's sensors whose
+    /// agents a customer data deletion has already removed from the node table.
+    /// The names it *owns* are those, except a name the node table shows, as
+    /// the method starts, as a sensor of another customer.
     ///
     /// It deletes, in this order and in separate transactions: the cursors,
     /// sends, staged parts, catch-up gaps, sensor kind states, earliest
@@ -2958,7 +3078,7 @@ impl Store {
     /// observations of the names it owns, each name's resolver point after
     /// its pending observations, and, for a name it collected that the node
     /// table shows as a sensor of another customer, the observations naming
-    /// this customer; every sensor site history row naming the customer, and
+    /// this customer; every sensor site history row of the customer, and
     /// the sensor state rows of the names it owns; the customer's address
     /// activity, range blocks, range subnets and ignored ranges; the
     /// customer's devices, device identifiers and device aliases; its
@@ -2976,9 +3096,10 @@ impl Store {
     /// not created with its counters); then the customer's active query
     /// settings, site settings, IP state, answers and daily counts; its daily
     /// coverage counts and coverage alerts; then, in one transaction, its
-    /// settings, check settings, sites, relay site table, network-to-site table
-    /// with its revision, shared IPs with their candidates, duplicate
-    /// candidates, site policy guard and recompute progress, with any
+    /// settings, check settings, sites with their channels, relay site table,
+    /// network-to-site table with its revision, shared IPs with their
+    /// candidates, duplicate candidates, site policy guard and recompute
+    /// progress, with any
     /// coverage or change feed row an evaluation of the coverage
     /// ([`evaluate_dai_coverage`](Self::evaluate_dai_coverage)) or of the
     /// checks ([`evaluate_dai_checks`](Self::evaluate_dai_checks)) wrote
@@ -4581,7 +4702,8 @@ impl Store {
     /// list together give `SiteAndSensors`; an unknown token gives `UnknownSite`.
     /// With sensors and no token, the site is chosen from their site histories:
     /// at a time, each sensor's site at that time; over `[from, to]`, its site
-    /// at `from` and every assignment effective in `(from, to]`. No site at
+    /// at `from` and every assignment effective in `(from, to]`. These are the
+    /// sites of the sensors themselves, not those of their channels. No site at
     /// the start gives `NoSite`; two or more candidate sites give `SiteAmbiguous`.
     /// A sensor without history uses the default site, including an unknown name.
     /// A window with equal endpoints is treated as that time; `from > to`
@@ -4609,10 +4731,11 @@ impl Store {
     /// counts as a sensor without history.
     ///
     /// With no sensors, the token chooses the site if supplied. Otherwise a
-    /// multi-site customer gets `SiteRequired` (its sensors fall in two or more
-    /// sites under the current site table, an unassigned sensor counting in
-    /// the default site). A single-site customer uses its one site in use:
-    /// the site holding its sensors, or the default site if none does.
+    /// multi-site customer gets `SiteRequired` (its sensors and the listed
+    /// channels fall in two or more sites under the current site table, an
+    /// unassigned sensor counting in the default site). A single-site customer
+    /// uses its one site in use; see
+    /// [`dai_sites_in_use`](Self::dai_sites_in_use).
     /// With no site at all it gets `NoSite`.
     ///
     /// The answer includes the resolved site's display name only for a
@@ -4670,14 +4793,16 @@ impl Store {
     ///   resolver point that only earliest pending slots of kinds the
     ///   customer has off hold back (no kind on has one at or before it)
     ///   is replaced the same way. A site's compared time at a
-    ///   time `u` is the earliest compared time among the sensors whose site
-    ///   at `u` is the site and whose last received record time is within
+    ///   time `u` is the earliest compared time among the sensors that belong
+    ///   to the site at `u`, by their own site or by that of a listed channel,
+    ///   and whose last received record time is within
     ///   24 hours before `now` (and not after it), or, if none is, that of
     ///   the one with the
     ///   latest last received record time.
     /// - `t` (a part of the window) lies in a catch-up gap of a pair of a gap
-    ///   kind of one of the customer's sensors whose site at that time
-    ///   was the item's site, even if a binding was opened there later.
+    ///   kind of one of the customer's sensors that belonged at that time to
+    ///   the item's site, by its own site or by a channel, even if a binding
+    ///   was opened there later.
     ///
     /// **Explanation.** Each deciding binding with its start, end, whether
     /// the end is estimated, its evidence kind and up to
@@ -5737,21 +5862,24 @@ impl Store {
     /// of O20, O27 and O31 the customer has on, in kind number order; see
     /// [`dai_resolve`](Self::dai_resolve)) the latest time a send carrying
     /// observations of it finished for one of its current sensors, with that
-    /// sensor, active query enable state, DNS availability, last query,
-    /// daily and thirty-day counts and up to 10,000 waiting targets, the
-    /// current sensors the evidence gap's 24-hour rule leaves out of the
-    /// site's compared time, and the pairs of the gap kinds left out because
-    /// their first send has not finished; per sensor of the customer, its
-    /// current site, last received record time, and the cursor and lag
-    /// (`now` minus the cursor) of each kind the customer has on; the catch-up
-    /// gaps still stored; the daily counts of slots skipped by the catch-up
-    /// limit, relay DHCP whose site could not be determined, observations
-    /// filtered at receipt, observations not applied and devices O20 (ARP)
-    /// did not create because its per-site hourly creation cap was reached;
-    /// the daily counts of account creations refused by the per-server
-    /// daily cap, per date and responding server, in date and then server
-    /// IP order (see [`apply_dai_slot`](Self::apply_dai_slot)); and the
-    /// number of candidate ranges, those from host evidence included, as
+    /// sensor, active query enable state, DNS availability, last query, daily
+    /// and thirty-day counts and up to 10,000 waiting targets, the current
+    /// sensors the evidence gap's 24-hour rule leaves out of the site's
+    /// compared time, and the pairs of the gap kinds left out because their
+    /// first send has not finished. The current sensors of a site are those
+    /// whose own site it is and those with a listed channel in it, so a sensor
+    /// can be in the lists of several sites. Per sensor of the customer it
+    /// lists its own current site, not those of its channels, last received
+    /// record time, and the cursor and lag (`now` minus the cursor) of each
+    /// kind the customer has on; the catch-up gaps still stored; the daily
+    /// counts of slots skipped by the catch-up limit, relay DHCP whose site
+    /// could not be determined, observations filtered at receipt, observations
+    /// not applied and devices O20 (ARP) did not create because its per-site
+    /// hourly creation cap was reached; the daily counts of account creations
+    /// refused by the per-server daily cap, per date and responding server, in
+    /// date and then server IP order (see
+    /// [`apply_dai_slot`](Self::apply_dai_slot)); and the number of candidate
+    /// ranges, those from host evidence included, as
     /// [`dai_range_candidates`](Self::dai_range_candidates) computes them.
     ///
     /// # Errors
@@ -6714,7 +6842,9 @@ impl Store {
     /// Selects at most `max` IP device addresses eligible for querying at `now`.
     ///
     /// Uses one snapshot, applying internal and query ranges, exclusions, current bindings,
-    /// fixed IPs, resolution progress and the one-day or seven-day re-query windows.
+    /// fixed IPs, resolution progress and the one-day or seven-day re-query windows. The
+    /// progress is that of the sensors that belong to the site, by their own site or by a
+    /// listed channel.
     /// Orders never-queried addresses first, then oldest query, latest activity and IP.
     /// Writes no selection state. Times are UTC nanoseconds since the UNIX epoch.
     ///

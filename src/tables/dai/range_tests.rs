@@ -1868,7 +1868,7 @@ fn candidates_carry_the_sites_of_their_sensors() {
     let moved_at = i64::from(TODAY - 2) * DAY + 12 * HOUR;
     let site = f
         .dai()
-        .create_site(CUSTOMER, "east", &[A.to_string()], &moved_at)
+        .create_site(CUSTOMER, "east", &[A.to_string()], &[], &moved_at)
         .unwrap();
     store_on(
         &f,
@@ -1901,6 +1901,57 @@ fn candidates_carry_the_sites_of_their_sensors() {
     let [other] = f.candidates(OTHER).try_into().unwrap();
     assert_eq!(other.sites, Vec::<String>::new());
     assert_eq!(f.store.dai_sites(OTHER).unwrap(), []);
+}
+
+#[test]
+fn candidates_carry_the_sites_of_the_channels_of_their_sensors() {
+    let f = setup();
+    let default = f.store.dai_sites(CUSTOMER).unwrap()[0].token.clone();
+    let channel = |vlan| crate::ChannelMember {
+        sensor: A.to_string(),
+        input_port: "0000:3b:00.0".to_string(),
+        channel_vlan: Some(vlan),
+    };
+    let dai = f.dai();
+    let start = |date| i64::from(date) * DAY;
+    // A channel of A is in a site before the window, and another joins one at
+    // 12:05 on the middle date. A itself stays in the default site.
+    let before = dai
+        .create_site(CUSTOMER, "before", &[], &[channel(1)], &start(TODAY - 9))
+        .unwrap();
+    let joined = dai
+        .create_site(
+            CUSTOMER,
+            "joined",
+            &[],
+            &[channel(2)],
+            &(start(TODAY - 2) + 12 * HOUR),
+        )
+        .unwrap();
+    let blocks = [("10.1.0.0/24", 1)];
+    store_on(&f, A, &WINDOW[..1], &[blocks[0], ("10.2.0.0/24", 1)], &[]);
+    store_on(&f, A, &WINDOW[1..], &blocks, &[]);
+    store_on(&f, B, &[TODAY - 2, TODAY - 1], &[("10.2.0.0/24", 1)], &[]);
+    let sites = || -> Vec<Vec<String>> {
+        let candidates = f.candidates(CUSTOMER);
+        candidates.into_iter().map(|c| c.sites).collect()
+    };
+    let sorted = |mut sites: Vec<String>| {
+        sites.sort_unstable();
+        sites
+    };
+    // The second range was seen by A on the first date only.
+    let first = sorted(vec![default.clone(), before.clone()]);
+    let expected = [sorted(vec![default, before, joined.clone()]), first];
+    assert_eq!(sites(), expected);
+    // Leaving the site after the window changes nothing within it.
+    let update = DaiSiteUpdate {
+        channels: Some(&[]),
+        ..DaiSiteUpdate::default()
+    };
+    dai.update_site(CUSTOMER, &joined, &update, &start(TODAY))
+        .unwrap();
+    assert_eq!(sites(), expected);
 }
 
 #[test]
