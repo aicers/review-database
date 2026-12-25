@@ -1,6 +1,8 @@
 //! Tests of a sensor that moves to another customer: what its state starts anew
 //! with, and that nothing of the earlier customer reaches the new one.
 
+use rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
+
 use super::super::apply::{set_apply_scanned_hook, set_before_apply_commit_hook};
 use super::super::device::resolver_point_key;
 use super::*;
@@ -206,6 +208,83 @@ fn a_move_starts_the_state_anew_at_the_border() {
 }
 
 #[test]
+fn a_move_leaves_the_devices_and_their_history_as_they_are() {
+    for via in [Via::Update, Via::RemoveAndPut] {
+        for new_on in [true, false] {
+            let f = setup();
+            f.set_enabled(OTHER, new_on, at(-60));
+            f.collect_c();
+            // The lease is applied, and the name goes on waiting.
+            f.store.apply_dai_slot(C, at(25), 100, at(31)).unwrap();
+            assert_eq!(f.devices(CUSTOMER), 1);
+            let history = f.rows(super::super::super::DAI_DEVICE_CHANGES);
+            assert_ne!(history, []);
+            assert_ne!(f.rows(super::super::super::DAI_DEVICE_BINDINGS), []);
+            assert_eq!(f.pending().len(), 1);
+            let learned = f.learned();
+
+            give_c_to(f.db(), via, OTHER, MOVE);
+            assert_eq!(f.learned(), learned, "{via:?} {new_on}");
+
+            // Nor does what is done with the rest afterwards change them.
+            f.store.apply_dai_slot(C, at(0), 100, at(33)).unwrap();
+            assert!(f.pending().is_empty(), "{:?}", f.pending());
+            assert_eq!((f.devices(CUSTOMER), f.devices(OTHER)), (1, 0));
+            assert_eq!(f.rows(super::super::super::DAI_DEVICE_CHANGES), history);
+        }
+    }
+}
+
+#[test]
+fn a_move_drops_the_range_days_that_wait() {
+    let time = MOVE + 5 * DAY;
+    let day = date_of(NOON).unwrap();
+    for via in [Via::Update, Via::RemoveAndPut] {
+        let f = setup();
+        f.set_enabled(OTHER, true, at(-60));
+        f.collect_c();
+        let dates = |now| -> BTreeSet<i32> {
+            let days = f.cursors(&[C], now).range_days;
+            days.into_iter().map(|day| day.date).collect()
+        };
+        assert_eq!(dates(time), (day + 1..day + 5).collect());
+
+        give_c_to(f.db(), via, OTHER, time);
+        assert_eq!(dates(time), BTreeSet::new(), "{via:?}");
+        // The day of the move is not listed once it is over, either.
+        assert_eq!(dates(time + 3 * DAY), [day + 6, day + 7].into());
+    }
+}
+
+#[test]
+fn a_move_does_no_more_work_for_more_observations() {
+    // Returns the entries written and the keys stepped over by the node write.
+    let work = |observations: usize| {
+        let f = setup();
+        f.set_enabled(OTHER, true, at(-60));
+        f.collect_c();
+        let batch = (0..observations)
+            .map(|i| dns(&format!("host{i}"), at(6), at(7), 1))
+            .collect();
+        f.store_slot(Kind::DnsName, at(5), batch);
+        assert_eq!(f.pending().len(), observations + 2);
+
+        set_perf_stats(PerfStatsLevel::EnableCount);
+        let mut perf = PerfContext::default();
+        perf.reset();
+        let sequence = f.db().latest_sequence_number();
+        f.move_c(OTHER, MOVE);
+        let written = f.db().latest_sequence_number() - sequence;
+        let stepped = perf.metric(PerfMetric::InternalKeySkippedCount);
+        assert_eq!(f.row(C, Kind::DnsName).unwrap().cursor, BORDER);
+        (written, stepped)
+    };
+    let few = work(10);
+    assert!(few.0 > 0 && few.1 > 0, "nothing was counted: {few:?}");
+    assert_eq!(work(5_000), few);
+}
+
+#[test]
 fn a_move_covers_the_kinds_only_one_customer_has_on() {
     let f = setup();
     // CUSTOMER has ARP on and SYN off, OTHER the other way round.
@@ -315,6 +394,46 @@ fn a_slot_from_before_the_border_is_not_stored() {
 }
 
 #[test]
+fn a_slot_from_before_the_border_is_not_stored_with_the_new_customer_off() {
+    let f = setup();
+    f.set_enabled(OTHER, false, at(-60));
+    f.collect_c();
+    let mut parts = f.batch(C, Kind::DnsName, at(30), vec![dns("p", at(30), at(30), 1)]);
+    parts.part_count = 2;
+    assert!(matches!(
+        f.store(&parts, at(31)),
+        DaiStoreOutcome::Staged { .. }
+    ));
+    let finished = f.batch(C, Kind::Kerberos, at(25), Vec::new());
+    f.stored(&finished, at(31));
+    f.move_c(OTHER, MOVE);
+
+    // As for every sensor of a customer that has DAI off, whatever the slot.
+    let not_collected = DaiStoreOutcome::NotCollected {
+        restore_generation: f.generation(),
+    };
+    let before = f.dump();
+    parts.part = 1;
+    assert_eq!(f.store(&parts, at(36)), not_collected);
+    assert_eq!(f.store(&finished, at(36)), not_collected);
+    for slot in [at(5), at(25), at(30)] {
+        let batch = f.batch(C, Kind::DnsName, slot, vec![dns("q", slot, slot, 1)]);
+        assert_eq!(f.store(&batch, at(36)), not_collected);
+    }
+    assert_eq!(f.dump(), before);
+
+    // Turned on later, it still gets none of them.
+    f.set_enabled(OTHER, true, at(37));
+    let batch = f.batch(C, Kind::DnsName, at(30), vec![dns("q", at(30), at(30), 1)]);
+    let before = f.dump();
+    assert!(matches!(
+        f.store(&batch, at(38)),
+        DaiStoreOutcome::Resync { .. }
+    ));
+    assert_eq!(f.dump(), before);
+}
+
+#[test]
 fn no_row_is_set_to_a_time_before_a_border_ahead() {
     let mut with_syn = DaiSettings::default().enabled_observation_kinds();
     with_syn.push(Kind::SynFingerprint);
@@ -358,9 +477,9 @@ fn no_row_is_set_to_a_time_before_a_border_ahead() {
 fn waiting_observations_are_applied_for_their_own_customer_only() {
     // The sensor moves before the observations are applied, after they are
     // scanned, or before the application commits.
-    for moment in 0..3 {
+    for (moment, new_on) in (0..3).flat_map(|moment| [(moment, true), (moment, false)]) {
         let f = setup();
-        f.set_enabled(OTHER, true, at(-60));
+        f.set_enabled(OTHER, new_on, at(-60));
         f.collect_c();
         let hook: TestHook = Box::new(|db| give_c_to(db, Via::Update, OTHER, MOVE));
         match moment {
@@ -374,9 +493,12 @@ fn waiting_observations_are_applied_for_their_own_customer_only() {
         }
         assert!(f.pending().is_empty(), "{moment}: {:?}", f.pending());
         assert_eq!(f.earliest(C, Kind::DhcpLease), None);
-        assert_eq!(f.devices(OTHER), 0, "{moment}");
+        assert_eq!(f.devices(OTHER), 0, "{moment} {new_on}");
         // One applied before the move stays with the earlier customer.
         assert_eq!(f.devices(CUSTOMER), usize::from(moment == 2));
+        if !new_on {
+            continue;
+        }
 
         // The same lease seen for the new customer is applied to a device of it.
         let applied = f.devices(CUSTOMER);
