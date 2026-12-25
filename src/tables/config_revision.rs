@@ -55,6 +55,11 @@ pub(crate) enum HookPoint {
     /// After the uses of a time series generation policy are read within a
     /// policy write's transaction, before they are collected.
     PolicyUses,
+    /// Within a transaction updating an entry of an indexed map, between
+    /// reading the index and reading the entry's row.
+    IndexedUpdate,
+    /// Before the commit of a time series generation policy write.
+    PolicyCommit,
 }
 
 /// A test hook, run once on the thread that set it.
