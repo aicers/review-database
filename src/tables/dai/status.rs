@@ -130,7 +130,8 @@ pub struct DaiCollectionStatus {
     /// The devices O20 (ARP) and O37 (neighbor discovery) did not create because
     /// the creation cap they share was reached, per date.
     pub arp_device_cap_exceeded: Vec<DaiDailyCount>,
-    /// The number of candidate unregistered ranges, from sensors and endpoints.
+    /// The number of candidate unregistered ranges, from the addresses sensors
+    /// saw, router advertisements and endpoints.
     pub candidate_ranges: usize,
 }
 

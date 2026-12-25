@@ -350,7 +350,8 @@ pub(super) const DAI_PENDING: &str = "dai pending";
 pub(super) const DAI_IP_ACTIVITY: &str = "dai ip activity";
 // The unregistered range tables of device identification (DAI), one column
 // family each; see `dai`.
-/// The address block counts of each range day of each customer's sensors.
+/// The counts of the address blocks or advertised prefixes of each range day of
+/// each customer's sensors.
 pub(super) const DAI_RANGE_BLOCKS: &str = "dai range blocks";
 /// The DHCP subnets each customer's sensors saw on each date.
 pub(super) const DAI_RANGE_SUBNETS: &str = "dai range subnets";
