@@ -117,7 +117,7 @@ impl Fixture {
                     last_seen: NOON,
                 })
                 .collect(),
-            was_dhcp_server: false,
+            dhcp_server_seen: None,
             first_seen: last_seen,
             last_seen,
             created: NOON,

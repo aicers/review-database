@@ -799,7 +799,7 @@ impl Dai<'_> {
                     DeviceRow {
                         identifiers: Vec::new(),
                         names: Vec::new(),
-                        was_dhcp_server: false,
+                        dhcp_server_seen: None,
                         first_seen: None,
                         last_seen: None,
                         created: now,
@@ -1055,8 +1055,8 @@ impl Dai<'_> {
             for name in &row.names {
                 edit.add_name(&name.value, name.source, name.last_seen);
             }
-            if row.was_dhcp_server {
-                edit.set_dhcp_server();
+            if let Some(seen) = row.dhcp_server_seen {
+                edit.set_dhcp_server(seen);
             }
             edit.widen_seen(row.first_seen, row.last_seen);
             if edit.row.operator_asset_id.is_none()
@@ -1453,7 +1453,7 @@ impl Dai<'_> {
             DeviceRow {
                 identifiers: Vec::new(),
                 names: Vec::new(),
-                was_dhcp_server: false,
+                dhcp_server_seen: None,
                 first_seen: Some(first_seen),
                 last_seen: Some(last_seen),
                 created: now,

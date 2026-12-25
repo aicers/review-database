@@ -8,7 +8,8 @@
 //! a binding or evidence row first reads the address's `dai ip state` row
 //! for update and writes it back, as every writer of those rows does. The
 //! rows a device's classification rests on are deleted device by device
-//! instead, each deletion with the computation that does without the row.
+//! instead, each deletion with the computation that does without the row, and
+//! so is the time a device was last seen as a DHCP server cleared.
 //!
 //! A customer's deletion deletes its bindings with their reverse index
 //! rows, its evidence, that of its endpoints included, and its IP states
@@ -83,6 +84,22 @@ pub(super) fn set_inputs_deleted_hook(hook: super::TestHook) {
 #[cfg(test)]
 thread_local! {
     /// A hook the tests run once, in the thread that set it, in the next
+    /// transaction of the DHCP server expiry, after it computed the device
+    /// and before it commits.
+    static DHCP_SERVER_CLEARED: std::cell::RefCell<Option<super::TestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the hook the next DHCP server expiry transaction in this thread runs
+/// before it commits.
+#[cfg(test)]
+pub(super) fn set_dhcp_server_cleared_hook(hook: super::TestHook) {
+    DHCP_SERVER_CLEARED.with(|cell| *cell.borrow_mut() = Some(hook));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A hook the tests run once, in the thread that set it, in the next
     /// transaction of a customer deletion deleting an address's rows, after
     /// it read the address's bindings and evidence and before it deletes or
     /// writes any row.
@@ -152,6 +169,7 @@ impl Dai<'_> {
             Ok(super::super::deserialize::<ConflictRow>(value)?.last)
         })?;
         self.expire_inputs(now, starts)?;
+        self.expire_dhcp_servers(now, starts)?;
         self.delete_expired(&self.ip_state, starts, |value| {
             Ok(super::super::deserialize::<OrderKey>(value)?.time)
         })?;
@@ -422,6 +440,46 @@ impl Dai<'_> {
         #[cfg(test)]
         if let Some(hook) = INPUTS_DELETED.with(|cell| cell.borrow_mut().take()) {
             hook(self.db);
+        }
+        Ok(())
+    }
+
+    /// Clears the time each device was last seen as a DHCP server if that is
+    /// before its customer's history, each device in a transaction of its own
+    /// that computes its classification without the flag and writes one change
+    /// entry of source expiry, at `now`.
+    fn expire_dhcp_servers(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
+        let expired = |customer: u32, row: &DeviceRow| {
+            row.dhcp_server_seen
+                .is_some_and(|seen| seen < starts.of(customer))
+        };
+        let rows = self.scan_rows(&self.devices, &[], |key, value| {
+            let (customer, _) = decode_device_key(key)?;
+            Ok(expired(customer, &super::super::deserialize(value)?))
+        })?;
+        for (key, _) in &rows {
+            let (customer, device) = decode_device_key(key)?;
+            self.write(|txn| {
+                let mut edits = DeviceEdits::default();
+                if let Some(edit) = edits.get(self, txn, customer, device)?
+                    && expired(customer, &edit.row)
+                {
+                    edit.clear_dhcp_server();
+                }
+                edits.flush(
+                    self,
+                    txn,
+                    customer,
+                    ChangeSource::Expiry,
+                    now,
+                    &Classifier::new(now),
+                )?;
+                #[cfg(test)]
+                if let Some(hook) = DHCP_SERVER_CLEARED.with(|cell| cell.borrow_mut().take()) {
+                    hook(self.db);
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }

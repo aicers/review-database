@@ -277,7 +277,7 @@ impl Fixture {
         let mut row = DeviceRow {
             identifiers: Vec::new(),
             names: Vec::new(),
-            was_dhcp_server: false,
+            dhcp_server_seen: None,
             first_seen: Some(NOW - 60 * DAY),
             last_seen: Some(NOW),
             created: NOW - 60 * DAY,

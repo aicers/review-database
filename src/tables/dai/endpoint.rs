@@ -1532,7 +1532,7 @@ impl Dai<'_> {
             DeviceRow {
                 identifiers: Vec::new(),
                 names: Vec::new(),
-                was_dhcp_server: false,
+                dhcp_server_seen: None,
                 first_seen: Some(now),
                 last_seen: Some(now),
                 created: now,

@@ -325,8 +325,11 @@ pub(crate) struct DeviceRow {
     /// the names an import set, which leaves at most one; a merge keeps
     /// those of every device it merges.
     pub(crate) names: Vec<DeviceName>,
-    /// Whether the device was seen as a DHCP server.
-    pub(crate) was_dhcp_server: bool,
+    /// The latest time an observation saw the device as a DHCP server;
+    /// `None` until one does, and again once retention cleared it because it
+    /// was before the customer's history. The device's DHCP server flag, an
+    /// input of its classification, is whether it has one.
+    pub(crate) dhcp_server_seen: Option<i64>,
     /// The earliest time an observation applied to the device saw it;
     /// `None` until one does, as for a device an import created.
     pub(crate) first_seen: Option<i64>,
@@ -1801,17 +1804,41 @@ impl DeviceEdit {
         }
     }
 
-    pub(crate) fn set_dhcp_server(&mut self) {
-        if self.row.was_dhcp_server {
-            return;
+    /// Sets the time the device was last seen as a DHCP server to `seen`, or,
+    /// if it has one, moves it to `seen` if that is later.
+    ///
+    /// Only the first sets the device's DHCP server flag, which is a change
+    /// and has the classification computed again.
+    pub(crate) fn set_dhcp_server(&mut self, seen: i64) {
+        match self.row.dhcp_server_seen {
+            Some(held) if seen <= held => {}
+            Some(_) => {
+                self.row.dhcp_server_seen = Some(seen);
+                self.dirty = true;
+            }
+            None => {
+                self.row.dhcp_server_seen = Some(seen);
+                self.change_dhcp_server(true);
+            }
         }
-        self.row.was_dhcp_server = true;
+    }
+
+    /// Clears the time the device was last seen as a DHCP server, if it has
+    /// one, and with it the DHCP server flag.
+    pub(crate) fn clear_dhcp_server(&mut self) {
+        if self.row.dhcp_server_seen.take().is_some() {
+            self.change_dhcp_server(false);
+        }
+    }
+
+    /// Records that the DHCP server flag became `value`.
+    fn change_dhcp_server(&mut self, value: bool) {
         self.inputs_changed = true;
         self.change(
             "was_dhcp_server",
             ChangeOp::Set,
-            serde_json::Value::from(false).to_string(),
-            serde_json::Value::from(true).to_string(),
+            serde_json::Value::from(!value).to_string(),
+            serde_json::Value::from(value).to_string(),
         );
     }
 
@@ -1971,7 +1998,7 @@ impl DeviceEdits {
             DeviceRow {
                 identifiers: Vec::new(),
                 names: Vec::new(),
-                was_dhcp_server: false,
+                dhcp_server_seen: None,
                 first_seen: Some(time),
                 last_seen: Some(time),
                 created: time,
@@ -2274,7 +2301,7 @@ mod tests {
                 name("dns-new", NameSource::DnsQuery, 30),
                 name("dhcp-old", NameSource::Dhcp, 10),
             ],
-            was_dhcp_server: false,
+            dhcp_server_seen: None,
             first_seen: Some(0),
             last_seen: Some(0),
             created: 0,
@@ -2321,6 +2348,22 @@ mod tests {
             row.names.pop();
         }
         assert_eq!(row.representative_name(), None);
+    }
+
+    #[test]
+    fn a_row_of_an_earlier_version_is_read_only_without_the_dhcp_server_flag() {
+        use crate::tables::{deserialize, serialize};
+        let mut edits = DeviceEdits::default();
+        let id = Identifier::mac("02:00:00:00:00:01");
+        let (_, edit) = edits.create(&id, 1_766_000_000_000_000_000);
+        let mut row = edit.row.clone();
+        row.identifiers.clear();
+        // The two empty lists take a byte each; the flag was the next one.
+        let mut stored = serialize(&row).unwrap();
+        assert_eq!(stored[..3], [0, 0, 0]);
+        assert_eq!(deserialize::<DeviceRow>(&stored).unwrap(), row);
+        stored[2] = 1;
+        assert!(deserialize::<DeviceRow>(&stored).is_err());
     }
 
     #[test]

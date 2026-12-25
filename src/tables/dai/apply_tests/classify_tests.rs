@@ -2,6 +2,7 @@
 //! history it leaves, the races it survives and the reads that show it.
 
 mod check_tests;
+mod dhcp_server_tests;
 mod feed_tests;
 mod fingerprint_tests;
 mod override_tests;

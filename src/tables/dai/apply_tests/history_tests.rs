@@ -471,7 +471,7 @@ fn named_device(f: &Fixture, customer: u32, times: [i64; 2]) -> (Vec<u8>, Vec<u8
                 name("b", NameSource::Dhcp, times[1]),
                 name("operator", NameSource::Operator, 0),
             ],
-            was_dhcp_server: false,
+            dhcp_server_seen: None,
             first_seen: Some(NOON),
             last_seen: Some(NOON),
             created: NOON,
@@ -570,6 +570,37 @@ fn one_run_applies_to_each_customer_its_own_period_in_every_table() {
             [start],
             "customer {customer}"
         );
+    }
+}
+
+#[test]
+fn one_run_ends_the_dhcp_server_flag_by_the_period_of_each_customer() {
+    let f = periods();
+    let mut cases = Vec::new();
+    for (customer, days) in PERIODS {
+        let start = NOON - days * DAY;
+        let (named, _) = named_device(&f, customer, [NOON, NOON]);
+        for (n, seen, left) in [
+            (1, start - 1, None),
+            (2, start, Some(start)),
+            (3, start + 1, Some(start + 1)),
+        ] {
+            let mut device: DeviceRow = row(&f, tables::DAI_DEVICES, &named);
+            device.dhcp_server_seen = Some(seen);
+            let key = device_key(customer, uuid(customer, n, 9));
+            f.put(tables::DAI_DEVICES, &key, &device);
+            device.dhcp_server_seen = left;
+            device.version += u64::from(left.is_none());
+            cases.push((customer, key, device));
+        }
+    }
+    // The second run changes nothing.
+    for _ in 0..2 {
+        f.retention(NOON);
+        for (customer, key, expected) in &cases {
+            let device: DeviceRow = row(&f, tables::DAI_DEVICES, key);
+            assert_eq!(device, *expected, "customer {customer}");
+        }
     }
 }
 

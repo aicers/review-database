@@ -721,6 +721,10 @@ pub struct DaiDeviceDetail {
     pub earlier_identifiers: Vec<DaiEarlierIdentifier>,
     pub names: Vec<DaiDeviceName>,
     pub representative_name: Option<String>,
+    /// Whether the device was seen as a DHCP server. This ends with the
+    /// customer's history: retention clears it once the device was last seen
+    /// as one longer ago than the history period, and a later observation
+    /// sets it again.
     pub was_dhcp_server: bool,
     pub verdict: DaiVerdict,
     pub activity: DaiActivity,
@@ -1318,7 +1322,7 @@ impl Dai<'_> {
             earlier_identifiers: self.earlier_identifiers(&snapshot, customer, &ids)?,
             names: row.names.iter().map(DaiDeviceName::from).collect(),
             representative_name: row.representative_name().map(str::to_string),
-            was_dhcp_server: row.was_dhcp_server,
+            was_dhcp_server: row.dhcp_server_seen.is_some(),
             verdict: row.verdict.into(),
             activity: row.activity.into(),
             origin: row.origin.into(),

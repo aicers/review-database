@@ -482,7 +482,8 @@ impl<'m> DeviceInputs<'m> {
         self.services.insert((port, proto));
     }
 
-    /// Sets the device's DHCP server flag.
+    /// Sets the device's DHCP server flag: whether it was seen as a DHCP
+    /// server and retention has not ended that with the customer's history.
     pub(crate) fn set_dhcp_server(&mut self, value: bool) {
         self.dhcp_server = value;
     }

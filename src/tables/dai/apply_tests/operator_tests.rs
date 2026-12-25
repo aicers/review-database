@@ -725,7 +725,7 @@ fn a_merge_moves_everything_to_the_survivor() {
             .iter()
             .any(|name| name.value == "x-host" && name.source == NameSource::Dhcp)
     );
-    assert!(row.was_dhcp_server);
+    assert_eq!(row.dhcp_server_seen, Some(m(17)));
     assert_eq!(row.operator_asset_id.as_deref(), Some("asset-x"));
     assert_eq!(row.memo, "rack 3");
     assert_eq!((row.first_seen, row.last_seen), (Some(m(0)), Some(m(17))));

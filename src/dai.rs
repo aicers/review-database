@@ -3559,9 +3559,11 @@ impl Store {
     ///    binding with that identifier as its evidence identifier, as one made through
     ///    a DUID linked to an endpoint has the id of that, or started by
     ///    evidence for which the endpoint of that identifier was chosen;
-    /// 5. removes the names of every source except operator last seen longer
-    ///    ago than the history period, with one change entry of source expiry
-    ///    per device; a name an operator set never expires;
+    /// 5. ends the DHCP server flag of every device last seen as a DHCP server
+    ///    longer ago than the history period, and then removes the names of
+    ///    every source except operator last seen longer ago than it, each with
+    ///    one change entry of source expiry per device; a name an operator set
+    ///    never expires;
     /// 6. deletes the changes of the change feeds recorded longer ago than the
     ///    history period, whenever they were observed; the last number of each
     ///    customer stays (see [`dai_change_feed`](Self::dai_change_feed)), and the
@@ -3574,8 +3576,12 @@ impl Store {
     /// same transaction computes the device's [`DaiDeviceClassification`]
     /// without the rows it deletes, at `now`, so this call can change a
     /// device's version: a change of an inferred value is one version step
-    /// and one change entry of source expiry. The classifications themselves
-    /// never expire.
+    /// and one change entry of source expiry. The DHCP server flag is an input
+    /// like these: it ends device by device too, checked again in its
+    /// transaction, which computes the classification without it, so the role
+    /// that rests on it ends in the same change entry. Seen as a DHCP server
+    /// again, the device gets both back. The classifications themselves never
+    /// expire.
     ///
     /// Daily IP OS-family sets expire when their UTC date is more than seven
     /// days before the UTC date of `now`. Open shared-IP candidates expire when
@@ -3872,7 +3878,8 @@ impl Store {
     ///   device holds it, see below) and moves the binding's last strong
     ///   evidence time, alike when applied and when a recomputation replays
     ///   it; O3 sets
-    ///   the DHCP server flag, O7 widens a
+    ///   the DHCP server flag, or, if it is set, only moves forward the time the
+    ///   device was last seen as a DHCP server, O7 widens a
     ///   service, O8 a software string and O22 adds a DNS name. None of them
     ///   creates a device or a binding.
     ///   A verified O4 spanning a shared-IP declaration uses binding coverage
@@ -4305,7 +4312,8 @@ impl Store {
     /// MAC-keyed fingerprints do not move.
     ///
     /// The survivor takes the absorbed devices' bindings with their reverse
-    /// index rows, identifiers, names (the union), DHCP server flag (or),
+    /// index rows, identifiers, names (the union), DHCP server flag (or, with
+    /// the latest time any of the devices was seen as a DHCP server),
     /// services (a service both have widens its times, ors its external
     /// client flag and stays removed only if both were), software strings
     /// (widening times), observed attributes and fixed IPs; its first and
@@ -4438,12 +4446,13 @@ impl Store {
     /// that stays no longer extends a moved binding, nor one of a moved
     /// account a binding that stays. The new device's first and last seen
     /// times are the earliest start and the latest last strong evidence time
-    /// of its bindings, or the time of the split if it has none. Names,
-    /// services, software strings, fixed IPs, the tags, the owner, the
-    /// criticality, the memo and the operator's classification stay, the new
-    /// device having none. An attribute moves only when a binding of the new
-    /// device at its stored site and IP covers its last seen time;
-    /// otherwise it stays. MAC-keyed fingerprints do not move. Both devices
+    /// of its bindings, or the time of the split if it has none. Names, the
+    /// DHCP server flag with its time, services, software strings, fixed IPs,
+    /// the tags, the owner, the criticality, the memo and the operator's
+    /// classification stay, the new device having none. An attribute moves
+    /// only when a binding of the new device at its stored site and IP covers
+    /// its last seen time; otherwise it stays. MAC-keyed fingerprints do not
+    /// move. Both devices
     /// get one change entry of kind split, source operator, naming the other.
     /// The [`DaiDeviceClassification`] of each is computed from the
     /// inputs it has then, as part of its entry. Each account whose

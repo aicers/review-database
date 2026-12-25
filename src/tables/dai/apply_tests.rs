@@ -1874,7 +1874,7 @@ fn attributes_attach_through_the_covering_binding() {
         m(1),
         m(1),
     );
-    assert!(f.device(device).was_dhcp_server);
+    assert_eq!(f.device(device).dhcp_server_seen, Some(m(1)));
     assert_eq!(f.device(device).version, 2);
 
     let service = |external| DaiObservationBody::Service {
