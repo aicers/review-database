@@ -41,7 +41,7 @@ use std::{
     net::IpAddr,
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use jiff::Timestamp;
 use review_protocol::types::{
     CounterpartScope, EndpointRole, GroupByUnit, Measure, RawEventKind, TimeSeriesTypeRef,
@@ -51,9 +51,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{
-    Clock, Dai, EngineInstanceRow, EngineInstances, Model, ModelInstance, ModelMethod,
-    OwnedNetworkTable, TrainingDefinition, TrainingDefinitions, UniqueKey, engine_instance_key,
-    now_nanos,
+    Clock, Dai, EngineInstanceRow, EngineInstances, IndexedRefusal, Model, ModelInstance,
+    ModelMethod, OwnedNetworkTable, TrainingDefinition, TrainingDefinitions, UniqueKey,
+    engine_instance_key, now_nanos,
 };
 use crate::{
     Agent, AgentConfig, AgentKind, EXCLUSIVE, Indexable, IndexedMap, IndexedMapUpdate,
@@ -324,14 +324,28 @@ fn list_uses(uses: &[PolicyUse]) -> String {
 /// The spec checks run as a policy is inserted and as a draft is updated, in
 /// the order of the variants from `UnsupportedRawEventKind` to
 /// `SensorsSpanSites`, and the first that fails is returned. The site
-/// condition, `SensorsSpanSites`, is checked last, inside the transaction
-/// that writes the policy; an update that leaves a fixed policy's spec as it
-/// is does not check it, and neither do the other writers.
+/// condition, `SensorsSpanSites`, is the last of them, checked inside the
+/// transaction that writes the policy; an update that leaves a fixed
+/// policy's spec as it is does not check it, and neither do the other
+/// writers.
+///
+/// The name checks, `EmptyName` and then `NameTaken`, run after every spec
+/// check. [`IndexedTable::update`] says where `NotFound`, `Changed` and
+/// `SpecFixed` come in the order.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum TimeSeriesGenerationPolicyError {
     /// No time series generation policy has the ID.
     #[error("no time series generation policy has ID {id}")]
     NotFound { id: u32 },
+    /// The stored name or generation spec is not the `old` of an update:
+    /// somebody else changed the policy after it was read.
+    ///
+    /// It holds nothing of what is stored now.
+    #[error(
+        "time series generation policy {id} has changed since it was read; read it again before \
+         updating it"
+    )]
+    Changed { id: u32 },
     /// An update changes the generation spec of a fixed policy.
     #[error("time series generation policy {id} is fixed; only its name can change")]
     SpecFixed { id: u32 },
@@ -436,6 +450,18 @@ pub enum TimeSeriesGenerationPolicyError {
         /// token, sensors in the policy's order.
         sites: Vec<(String, Vec<String>)>,
     },
+    /// The name of a new policy, or the new name of a policy, is empty.
+    #[error("a time series generation policy must have a name; enter one")]
+    EmptyName,
+    /// Another policy has the name.
+    ///
+    /// Names are unique over all customers, so that policy may belong to a
+    /// customer the caller must not see. Only the name the caller sent is
+    /// held, and nothing else of that policy.
+    #[error(
+        "the time series generation policy name {name:?} is already in use; choose another name"
+    )]
+    NameTaken { name: String },
 }
 
 /// Lists `sites` for an error message.
@@ -475,10 +501,11 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     ///
     /// # Errors
     ///
-    /// Returns the first [`TimeSeriesGenerationPolicyError`] spec check that
-    /// fails inside the error, and changes nothing. Returns an error if a
-    /// policy has the name, the name is empty, or the database operation
-    /// fails.
+    /// Returns a [`TimeSeriesGenerationPolicyError`] inside the error, and
+    /// changes nothing, checked in this order: the first spec check that
+    /// fails; `EmptyName` if the name is empty; `NameTaken` if a policy, of
+    /// any customer, has the name. Returns an error, and changes nothing, if
+    /// the database operation fails.
     pub fn insert(&self, policy: NewTimeSeriesGenerationPolicy) -> Result<u32> {
         self.insert_with_catalog(policy, time_series_types(), &now_nanos)
     }
@@ -523,6 +550,7 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
             dai.check_policy_sites(txn, record.customer_id, &record.sensors, now)?;
             self.indexed_map
                 .insert_with_transaction(record.clone(), txn)
+                .map_err(|error| name_refusal(error, &record.name))
         })
     }
 
@@ -537,12 +565,15 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the `id` is invalid, the stored policy is not
-    /// `old`, the new name is empty or another policy's, or the database
-    /// operation fails. Returns, inside the error, and changes nothing:
-    /// [`TimeSeriesGenerationPolicyError::SpecFixed`] if the policy is fixed
-    /// and `new` has another spec; the first spec check that fails if the
-    /// policy is a draft.
+    /// Returns a [`TimeSeriesGenerationPolicyError`] inside the error, and
+    /// changes nothing. For a draft that is `old`, checked in this order:
+    /// the first spec check that fails; `EmptyName` if the new name is
+    /// empty; `NameTaken` if another policy, of any customer, has it.
+    /// Otherwise, checked in this order: `EmptyName`; `NotFound` if no
+    /// policy has the ID; `Changed` if the stored policy is not `old`;
+    /// `NameTaken`; `SpecFixed` if the policy is fixed and `new` has another
+    /// spec. Returns an error, and changes nothing, if the database
+    /// operation fails.
     pub fn update(&mut self, id: u32, old: &Update, new: &Update) -> Result<()> {
         self.update_with_catalog(id, old, new, time_series_types(), &now_nanos)
     }
@@ -560,10 +591,11 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     ) -> Result<()> {
         let networks = self.customer_networks()?;
         let dai = self.dai()?;
-        self.write(|txn| {
-            // An unknown ID, and a stored policy that is not `old`, are
-            // refused by the write below; a fixed policy's spec is refused
-            // by `Update::apply`.
+        self.write_by_index(|txn| {
+            // An unknown ID, a stored policy that is not `old`, and an empty
+            // or a taken name are refused by the write below, whose refusals
+            // `update_refusal` gives their types; a fixed policy's spec is
+            // refused by `Update::apply`.
             if let Some(stored) = self.get_by_id_in_transaction(id, txn)?
                 && stored.state == PolicyState::Draft
                 && old.verify(&stored)
@@ -575,7 +607,9 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
                 check_internal_network(&networks, txn, &updated)?;
                 dai.check_policy_sites(txn, updated.customer_id, &updated.sensors, now)?;
             }
-            self.indexed_map.update_with_transaction(id, old, new, txn)
+            self.indexed_map
+                .update_with_transaction(id, old, new, txn)
+                .map_err(|error| update_refusal(error, id, &new.name))
         })
     }
 
@@ -939,10 +973,69 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
         crate::util::retry_on_contention(|| {
             let txn = db.transaction();
             let value = attempt(&txn)?;
+            #[cfg(test)]
+            super::run_hook(super::HookPoint::PolicyCommit, db);
             txn.commit()
                 .context("failed to commit time series generation policy changes")?;
             Ok(value)
         })
+    }
+
+    /// Runs `attempt` as [`write`](Self::write) does, and also from the
+    /// start if it fails after the index changed during it.
+    ///
+    /// The index and the row it leads to are read one after the other. If
+    /// the policy is renamed or deleted in between, the row is missing or
+    /// another policy's, and what `attempt` returns is not a refusal of
+    /// either state. A commit would find the conflict; a refusal never gets
+    /// there.
+    fn write_by_index<T>(&self, mut attempt: impl FnMut(&Txn<'_>) -> Result<T>) -> Result<T> {
+        self.write(|txn| {
+            let index = self.index_row(txn)?;
+            attempt(txn).or_else(|error| {
+                if self.index_row(txn).is_ok_and(|now| now != index) {
+                    bail!("Resource busy: the time series generation policy index changed");
+                }
+                Err(error)
+            })
+        })
+    }
+
+    /// Returns the stored index row, which every insert, rename and delete
+    /// of a policy changes.
+    fn index_row(&self, txn: &Txn<'_>) -> Result<Option<Vec<u8>>> {
+        txn.get_cf(self.indexed_map.cf(), [])
+            .context("cannot read the time series generation policy index")
+    }
+}
+
+/// Returns the [`TimeSeriesGenerationPolicyError`] for a refusal of `name` by
+/// the indexed map, and any other `error` as it is.
+fn name_refusal(error: anyhow::Error, name: &str) -> anyhow::Error {
+    match error.downcast_ref() {
+        Some(IndexedRefusal::EmptyKey) => TimeSeriesGenerationPolicyError::EmptyName.into(),
+        Some(IndexedRefusal::KeyExists | IndexedRefusal::NewKeyExists) => {
+            TimeSeriesGenerationPolicyError::NameTaken {
+                name: name.to_string(),
+            }
+            .into()
+        }
+        _ => error,
+    }
+}
+
+/// Returns the [`TimeSeriesGenerationPolicyError`] for a refusal by the
+/// indexed map of an update of the policy `id` to `name`, and any other
+/// `error` as it is.
+fn update_refusal(error: anyhow::Error, id: u32, name: &str) -> anyhow::Error {
+    match error.downcast_ref() {
+        Some(IndexedRefusal::NoSuchId | IndexedRefusal::IdOutOfRange) => {
+            TimeSeriesGenerationPolicyError::NotFound { id }.into()
+        }
+        Some(IndexedRefusal::EntryChanged) => {
+            TimeSeriesGenerationPolicyError::Changed { id }.into()
+        }
+        _ => name_refusal(error, name),
     }
 }
 
@@ -3384,11 +3477,9 @@ mod test {
         };
 
         let error = f.table().update(id + 1, &old, &invalid).unwrap_err();
-        assert!(
-            error
-                .downcast_ref::<TimeSeriesGenerationPolicyError>()
-                .is_none(),
-            "{error:#}"
+        assert_eq!(
+            policy_error(&error),
+            &TimeSeriesGenerationPolicyError::NotFound { id: id + 1 }
         );
 
         let stale = TimeSeriesGenerationPolicyUpdate {
@@ -3396,35 +3487,395 @@ mod test {
             ..old.clone()
         };
         let error = f.table().update(id, &stale, &invalid).unwrap_err();
-        assert!(
-            error
-                .downcast_ref::<TimeSeriesGenerationPolicyError>()
-                .is_none(),
-            "{error:#}"
+        assert_eq!(
+            policy_error(&error),
+            &TimeSeriesGenerationPolicyError::Changed { id }
         );
         assert_eq!(f.policy(id).raw_event_kind, RawEventKind::Conn);
     }
 
-    /// The existing name refusals stay: an empty name, and another policy's
-    /// name, are refused on insert and update.
+    /// `old` changed by `change`.
+    fn changed(
+        old: &TimeSeriesGenerationPolicyUpdate,
+        change: impl FnOnce(&mut TimeSeriesGenerationPolicyUpdate),
+    ) -> TimeSeriesGenerationPolicyUpdate {
+        let mut new = old.clone();
+        change(&mut new);
+        new
+    }
+
+    /// Asserts that `write` is refused with a policy error and that nothing
+    /// at all is written to the database, and returns the error.
+    fn refused_unwritten<T: std::fmt::Debug>(
+        f: &Fixture,
+        write: impl FnOnce() -> Result<T>,
+    ) -> TimeSeriesGenerationPolicyError {
+        let db = f.store.states.db();
+        let before = db.latest_sequence_number();
+        let error = write().unwrap_err();
+        assert_eq!(db.latest_sequence_number(), before, "{error:#}");
+        let refusal = policy_error(&error).clone();
+        // Nothing around the refusal says more than the refusal itself. A
+        // changed fixed spec has the context `invalid update`.
+        if !matches!(refusal, TimeSeriesGenerationPolicyError::SpecFixed { .. }) {
+            assert_eq!(error.chain().count(), 1, "{error:#}");
+        }
+        refusal
+    }
+
+    /// An empty name, and the name of another policy of the same or another
+    /// customer, are refused on an insert and on an update of a draft and of
+    /// a fixed policy, and a refused insert uses no ID.
     #[test]
     fn empty_and_duplicate_names_are_refused() {
+        use TimeSeriesGenerationPolicyError as E;
+
+        let f = setup();
+        let draft = f.insert("draft");
+        let fixed = f.insert("fixed");
+        f.table().fix(fixed).unwrap();
+        f.insert("same");
+        let other = f
+            .table()
+            .insert(custom("other", |p| {
+                p.customer_id = OTHER_CUSTOMER;
+                p.sensors = vec![OTHER_SENSOR_NAME.to_string()];
+            }))
+            .unwrap();
+        let expected = |name: &str| match name {
+            "" => E::EmptyName,
+            _ => E::NameTaken {
+                name: name.to_string(),
+            },
+        };
+
+        for name in ["", "same", "other"] {
+            assert_eq!(
+                refused_unwritten(&f, || f.table().insert(new_policy(name))),
+                expected(name)
+            );
+            for id in [draft, fixed] {
+                let old: TimeSeriesGenerationPolicyUpdate = f.policy(id).into();
+                let new = changed(&old, |u| u.name = name.to_string());
+                assert_eq!(
+                    refused_unwritten(&f, || f.table().update(id, &old, &new)),
+                    expected(name)
+                );
+            }
+        }
+        assert_eq!(f.insert("next"), other + 1);
+    }
+
+    /// The texts are for a person, and hold no more than the ID or the name
+    /// the caller sent.
+    #[test]
+    fn name_and_changed_refusals_hold_only_what_the_caller_sent() {
+        use TimeSeriesGenerationPolicyError as E;
+
+        let cases = [
+            (
+                E::NameTaken {
+                    name: "other".to_string(),
+                },
+                "the time series generation policy name \"other\" is already in use; choose \
+                 another name",
+                "NameTaken { name: \"other\" }",
+            ),
+            (
+                E::EmptyName,
+                "a time series generation policy must have a name; enter one",
+                "EmptyName",
+            ),
+            (
+                E::Changed { id: 7 },
+                "time series generation policy 7 has changed since it was read; read it again \
+                 before updating it",
+                "Changed { id: 7 }",
+            ),
+        ];
+        for (error, text, debug) in cases {
+            assert_eq!(error.to_string(), text);
+            assert_eq!(format!("{error:?}"), debug);
+        }
+    }
+
+    /// An update of a draft or a fixed policy that was changed or deleted
+    /// after it was read, or that never was, is refused.
+    #[test]
+    fn an_update_of_a_changed_or_deleted_policy_is_refused() {
+        use TimeSeriesGenerationPolicyError as E;
+
+        for fix in [false, true] {
+            let f = setup();
+            let id = f.insert("a");
+            if fix {
+                f.table().fix(id).unwrap();
+            }
+            let old: TimeSeriesGenerationPolicyUpdate = f.policy(id).into();
+            let renamed = changed(&old, |u| u.name = "b".to_string());
+            f.table().update(id, &old, &renamed).unwrap();
+            let late = changed(&old, |u| u.name = "c".to_string());
+            assert_eq!(
+                refused_unwritten(&f, || f.table().update(id, &old, &late)),
+                E::Changed { id }
+            );
+
+            f.table().remove_unused(id).unwrap();
+            for id in [id, id + 1] {
+                assert_eq!(
+                    refused_unwritten(&f, || f.table().update(id, &renamed, &late)),
+                    E::NotFound { id }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_update_that_keeps_the_name_or_changes_nothing_succeeds() {
         let f = setup();
         let id = f.insert("a");
-        f.insert("b");
-        assert!(f.table().insert(new_policy("")).is_err());
-        assert!(f.table().insert(new_policy("a")).is_err());
-        assert_eq!(f.table().count().unwrap(), 2);
-
         let old: TimeSeriesGenerationPolicyUpdate = f.policy(id).into();
-        for name in ["", "b"] {
-            let new = TimeSeriesGenerationPolicyUpdate {
-                name: name.to_string(),
-                ..old.clone()
-            };
-            assert!(f.table().update(id, &old, &new).is_err());
-            assert_eq!(f.policy(id).name, "a");
+        let new = changed(&old, |u| u.utc_offset = 3600);
+        f.table().update(id, &old, &new).unwrap();
+        assert!(new.verify(&f.policy(id)));
+
+        for fix in [false, true] {
+            if fix {
+                f.table().fix(id).unwrap();
+            }
+            let stored = f.policy(id);
+            f.table().update(id, &new, &new).unwrap();
+            assert_eq!(f.policy(id), stored);
         }
+    }
+
+    /// A failing spec check, whether it reads the database or not, is
+    /// reported before an empty and a taken name.
+    #[test]
+    fn the_spec_checks_come_before_the_name_checks() {
+        use TimeSeriesGenerationPolicyError as E;
+
+        let f = setup();
+        let id = f.insert("a");
+        f.insert("taken");
+        let old: TimeSeriesGenerationPolicyUpdate = f.policy(id).into();
+        let assert_refused = |utc_offset: i32, expected: &E| {
+            for name in ["", "taken"] {
+                let insert = custom(name, |p| p.utc_offset = utc_offset);
+                assert_eq!(
+                    &refused_unwritten(&f, || f.table().insert(insert)),
+                    expected
+                );
+                let new = changed(&old, |u| {
+                    u.name = name.to_string();
+                    u.utc_offset = utc_offset;
+                });
+                assert_eq!(
+                    &refused_unwritten(&f, || f.table().update(id, &old, &new)),
+                    expected
+                );
+            }
+        };
+
+        assert_refused(1800, &E::InvalidUtcOffset { utc_offset: 1800 });
+        set_networks(&f.store, CUSTOMER, &[NetworkType::Extranet]);
+        assert_refused(
+            0,
+            &E::NoInternalNetwork {
+                customer_id: CUSTOMER,
+            },
+        );
+    }
+
+    /// When the stored policy is not a draft that is `old`, an update is
+    /// refused for the first of: an empty name, an unknown ID, a changed
+    /// policy, a taken name, a fixed spec.
+    #[test]
+    fn the_refusals_of_an_update_are_ordered() {
+        use TimeSeriesGenerationPolicyError as E;
+
+        let f = setup();
+        let draft = f.insert("draft");
+        let fixed = f.insert("fixed");
+        f.table().fix(fixed).unwrap();
+        let unknown = f.insert("taken") + 1;
+        let taken = || E::NameTaken {
+            name: "taken".to_string(),
+        };
+
+        for id in [draft, fixed, unknown] {
+            let old: TimeSeriesGenerationPolicyUpdate =
+                f.policy(if id == unknown { draft } else { id }).into();
+            let stale = changed(&old, |u| u.utc_offset = 3600);
+            let update = |old: &TimeSeriesGenerationPolicyUpdate, name: &str| {
+                let new = changed(old, |u| {
+                    u.name = name.to_string();
+                    u.utc_offset = 1800;
+                });
+                refused_unwritten(&f, || f.table().update(id, old, &new))
+            };
+            assert_eq!(update(&stale, ""), E::EmptyName);
+            let not_old = if id == unknown {
+                E::NotFound { id }
+            } else {
+                E::Changed { id }
+            };
+            for name in ["taken", "new"] {
+                assert_eq!(update(&stale, name), not_old);
+            }
+            if id == fixed {
+                assert_eq!(update(&old, ""), E::EmptyName);
+                assert_eq!(update(&old, "taken"), taken());
+                assert_eq!(update(&old, "new"), E::SpecFixed { id });
+            }
+        }
+    }
+
+    /// An insert that finds its name free, and then loses the commit to
+    /// another insert with the name, is retried and refused.
+    #[test]
+    fn of_two_concurrent_inserts_with_one_name_one_is_stored() {
+        let f = setup();
+        set_hook(HookPoint::PolicyCommit, |db| {
+            let id = IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+                .unwrap()
+                .insert(custom("a", |p| p.utc_offset = 3600))
+                .unwrap();
+            assert_eq!(id, 0);
+        });
+
+        let error = f.table().insert(new_policy("a")).unwrap_err();
+        assert_eq!(
+            policy_error(&error),
+            &TimeSeriesGenerationPolicyError::NameTaken {
+                name: "a".to_string()
+            }
+        );
+        assert_eq!(f.table().count().unwrap(), 1);
+        assert_eq!(f.policy(0).utc_offset, 3600);
+        assert_eq!(f.insert("b"), 1);
+    }
+
+    /// Of two updates from one `old`, the one that commits second is
+    /// refused, wherever in it the first commits: before its commit, or
+    /// between its reads of the index and of the policy, where a rename
+    /// leaves no policy under the name the index gave.
+    #[test]
+    fn of_two_concurrent_updates_from_one_old_one_is_stored() {
+        type Change = fn(&mut TimeSeriesGenerationPolicyUpdate);
+
+        let first: [Change; 2] = [|u| u.name = "b".to_string(), |u| u.utc_offset = 3600];
+        for point in [HookPoint::PolicyCommit, HookPoint::IndexedUpdate] {
+            for (change, fix) in [(first[0], false), (first[0], true), (first[1], false)] {
+                let f = setup();
+                let id = f.insert("a");
+                if fix {
+                    f.table().fix(id).unwrap();
+                }
+                let old: TimeSeriesGenerationPolicyUpdate = f.policy(id).into();
+                let winner = changed(&old, change);
+                let (hook_old, hook_new) = (old.clone(), winner.clone());
+                set_hook(point, move |db| {
+                    IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+                        .unwrap()
+                        .update(id, &hook_old, &hook_new)
+                        .unwrap();
+                });
+
+                // The second update takes the name the first may have taken,
+                // which is no other policy's.
+                let new = changed(&old, |u| u.name = "b".to_string());
+                let error = f.table().update(id, &old, &new).unwrap_err();
+                assert_eq!(
+                    policy_error(&error),
+                    &TimeSeriesGenerationPolicyError::Changed { id }
+                );
+                assert!(winner.verify(&f.policy(id)));
+                assert_eq!(f.table().count().unwrap(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn an_update_racing_the_delete_of_its_policy_is_refused() {
+        for point in [HookPoint::PolicyCommit, HookPoint::IndexedUpdate] {
+            let f = setup();
+            let id = f.insert("a");
+            let old: TimeSeriesGenerationPolicyUpdate = f.policy(id).into();
+            set_hook(point, move |db| {
+                IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+                    .unwrap()
+                    .remove_unused(id)
+                    .unwrap();
+            });
+
+            let new = changed(&old, |u| u.name = "b".to_string());
+            let error = f.table().update(id, &old, &new).unwrap_err();
+            assert_eq!(
+                policy_error(&error),
+                &TimeSeriesGenerationPolicyError::NotFound { id }
+            );
+            assert_eq!(f.table().count().unwrap(), 0);
+        }
+    }
+
+    /// An update to a name that was free when it started, and that an insert
+    /// takes before it ends, is refused, and leaves both policies as they
+    /// are.
+    #[test]
+    fn an_update_racing_an_insert_with_its_new_name_is_refused() {
+        for point in [HookPoint::PolicyCommit, HookPoint::IndexedUpdate] {
+            let f = setup();
+            let id = f.insert("a");
+            let old: TimeSeriesGenerationPolicyUpdate = f.policy(id).into();
+            set_hook(point, move |db| {
+                let inserted = IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+                    .unwrap()
+                    .insert(custom("b", |p| p.utc_offset = 3600))
+                    .unwrap();
+                assert_eq!(inserted, id + 1);
+            });
+
+            let new = changed(&old, |u| u.name = "b".to_string());
+            let error = f.table().update(id, &old, &new).unwrap_err();
+            assert_eq!(
+                policy_error(&error),
+                &TimeSeriesGenerationPolicyError::NameTaken {
+                    name: "b".to_string()
+                }
+            );
+            assert!(old.verify(&f.policy(id)));
+            assert_eq!(f.policy(id + 1).utc_offset, 3600);
+        }
+    }
+
+    /// A policy the index lists and that is not stored, and an index that
+    /// cannot be read, are damage of the database, not refusals.
+    #[test]
+    fn a_database_failure_has_no_policy_error() {
+        let f = setup();
+        let id = f.insert("a");
+        let old: TimeSeriesGenerationPolicyUpdate = f.policy(id).into();
+        let new = changed(&old, |u| u.name = "b".to_string());
+        let assert_untyped = |error: anyhow::Error| {
+            assert!(
+                error
+                    .downcast_ref::<TimeSeriesGenerationPolicyError>()
+                    .is_none(),
+                "{error:#}"
+            );
+        };
+        let db = f.store.states.db();
+        let cf = db
+            .cf_handle(crate::tables::TIME_SERIES_GENERATION_POLICY)
+            .unwrap();
+
+        db.delete_cf(cf, "a").unwrap();
+        assert_untyped(f.table().update(id, &old, &new).unwrap_err());
+
+        db.put_cf(cf, [], [0xff]).unwrap();
+        assert_untyped(f.table().update(id, &old, &new).unwrap_err());
+        assert_untyped(f.table().insert(new_policy("a")).unwrap_err());
     }
 
     /// The sensor of `second.example`, a node of [`CUSTOMER`].

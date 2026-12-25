@@ -7,10 +7,38 @@ use std::{borrow::Cow, cmp::Ordering, convert::TryFrom, mem};
 use anyhow::{Context, Result, bail};
 use bincode::Options;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 pub use self::{indexed_map::IndexedMap, indexed_set::IndexedSet, map::Map};
 use super::types::FromKeyValue;
 use crate::EXCLUSIVE;
+
+/// A refusal of an insert or update within a transaction that its arguments
+/// cause, rather than a failure or damage of the database.
+///
+/// It is returned inside the `anyhow::Error`, so that a table can
+/// `downcast_ref` it and return a refusal of its own.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub(crate) enum IndexedRefusal {
+    /// The key to insert or to change to is empty.
+    #[error("key shouldn't be empty")]
+    EmptyKey,
+    /// An entry has the key to insert.
+    #[error("key already exists")]
+    KeyExists,
+    /// Another entry has the key to change to.
+    #[error("new key already exists")]
+    NewKeyExists,
+    /// The stored entry is not the old one of the update.
+    #[error("entry changed")]
+    EntryChanged,
+    /// The ID was handed out, and no entry has it now.
+    #[error("no such ID")]
+    NoSuchId,
+    /// The ID was never handed out.
+    #[error("index out of range")]
+    IdOutOfRange,
+}
 
 #[derive(Deserialize, Serialize)]
 enum KeyIndexEntry {
@@ -164,9 +192,9 @@ impl KeyIndex {
         let key = match self.keys.get_mut(i) {
             Some(KeyIndexEntry::Key(old_key)) => mem::replace(old_key, key.to_vec()),
             Some(KeyIndexEntry::Inactive(_) | KeyIndexEntry::Index(_)) => {
-                bail!("no such ID");
+                bail!(IndexedRefusal::NoSuchId);
             }
-            None => bail!("index out of range"),
+            None => bail!(IndexedRefusal::IdOutOfRange),
         };
         Ok(key)
     }
@@ -437,7 +465,7 @@ pub trait Indexed {
         retire_free: bool,
     ) -> Result<u32> {
         if entry.key().is_empty() {
-            bail!("key shouldn't be empty");
+            bail!(IndexedRefusal::EmptyKey);
         }
         let mut index = self.index_in_transaction(txn)?;
         if retire_free {
@@ -450,7 +478,7 @@ pub trait Indexed {
             .context("cannot read from database")?
             .is_some()
         {
-            bail!("key already exists");
+            bail!(IndexedRefusal::KeyExists);
         }
         txn.put_cf(
             self.cf(),
@@ -631,9 +659,11 @@ pub trait Indexed {
         let mut index = self
             .index_in_transaction(txn)
             .context("cannot read index")?;
+        #[cfg(test)]
+        crate::tables::run_hook(crate::tables::HookPoint::IndexedUpdate, self.db());
         let cur_key = if let Some(key) = new.key() {
             if key.is_empty() {
-                bail!("key shouldn't be empty");
+                bail!(IndexedRefusal::EmptyKey);
             }
             index.update(id, &key).context("cannot update index")?
         } else {
@@ -644,7 +674,7 @@ pub trait Indexed {
         } else if let Some(key) = index.get(id).context("invalid ID")? {
             V::Entry::make_indexed_key(Cow::Borrowed(key), id)
         } else {
-            bail!("no such ID");
+            bail!(IndexedRefusal::NoSuchId);
         };
 
         let entry = if let Some(value) = txn
@@ -656,7 +686,7 @@ pub trait Indexed {
             bail!("corrupt index");
         };
         if !old.verify(&entry) {
-            bail!("entry changed");
+            bail!(IndexedRefusal::EntryChanged);
         }
         let new_key = if let Some(new_key) = new.key() {
             let new_key = V::Entry::make_indexed_key(new_key, id);
@@ -669,7 +699,7 @@ pub trait Indexed {
                     .context("cannot read from database")?
                     .is_some()
                 {
-                    bail!("new key already exists");
+                    bail!(IndexedRefusal::NewKeyExists);
                 }
             }
             new_key
