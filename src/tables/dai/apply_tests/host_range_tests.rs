@@ -155,7 +155,7 @@ fn multi() -> (Fixture, [String; 3]) {
     let create = |name: &str, sensors: &[&str]| {
         let sensors: Vec<String> = sensors.iter().map(ToString::to_string).collect();
         f.dai()
-            .create_site(CUSTOMER, name, &sensors, &(NOON - DAY))
+            .create_site(CUSTOMER, name, &sensors, &[], &(NOON - DAY))
             .unwrap()
     };
     let (east, west) = (create("east", &[B]), create("west", &[]));

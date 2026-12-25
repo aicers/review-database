@@ -127,7 +127,10 @@ fn diversity_keeps_observations_on_opposite_sides_of_utc_midnight_separate() {
 fn diversity_is_isolated_by_site_and_equal_dates_sort_by_site_token() {
     let f = diverse();
     let first_site = f.store.ensure_default_site(CUSTOMER).unwrap();
-    let second_site = f.dai().create_site(CUSTOMER, "other", &[], &NOW).unwrap();
+    let second_site = f
+        .dai()
+        .create_site(CUSTOMER, "other", &[], &[], &NOW)
+        .unwrap();
     let count = |site: &str, window| {
         f.dai()
             .write(|txn| {
@@ -879,7 +882,10 @@ fn candidates_and_daily_sets_survive_backup_and_online_restore() {
 fn candidates_are_ordered_and_removed_sites_are_omitted() {
     let f = diverse();
     let first_site = f.store.ensure_default_site(CUSTOMER).unwrap();
-    let second_site = f.dai().create_site(CUSTOMER, "other", &[], &NOW).unwrap();
+    let second_site = f
+        .dai()
+        .create_site(CUSTOMER, "other", &[], &[], &NOW)
+        .unwrap();
     for (site, addr, time) in [
         (&first_site, ADDR, NOON),
         (&second_site, ADDR, NOON + DAY_NS),

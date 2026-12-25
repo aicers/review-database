@@ -146,9 +146,10 @@ pub use self::dai::{
     DaiServerRange, DaiService, DaiSettings, DaiSettingsUpdate, DaiSharedFingerprint, DaiSharedIp,
     DaiSharedIpCandidate, DaiSharedIpCandidateError, DaiSharedIpCandidateState, DaiSharedIpEntry,
     DaiSharedIps, DaiSharedMac, DaiSharedName, DaiSite, DaiSiteActiveQuery, DaiSiteCollection,
-    DaiSiteCoverage, DaiSoftware, DaiSoftwareProduct, DaiSoftwareProductVersion, DaiStatedDomain,
-    DaiStoreOutcome, DaiSubjectKind, DaiSubnetCoverage, DaiTimeRange, DaiUnknownFingerprint,
-    DaiUnknownSiteNetwork, DaiValueChange, DaiVdiState, DaiVerdict, dai_network_digest,
+    DaiSiteCoverage, DaiSiteUpdate, DaiSitesInUse, DaiSoftware, DaiSoftwareProduct,
+    DaiSoftwareProductVersion, DaiStatedDomain, DaiStoreOutcome, DaiSubjectKind, DaiSubnetCoverage,
+    DaiTimeRange, DaiUnknownFingerprint, DaiUnknownSiteNetwork, DaiValueChange, DaiVdiState,
+    DaiVerdict, dai_network_digest,
 };
 pub(crate) use self::engine_instance::{
     DetectorIdMarks, EngineExclusionCounts, EngineInstances, Row as EngineInstanceRow,
@@ -291,16 +292,16 @@ pub(super) const DAI_SHARED_IPS: &str = "dai shared ips";
 pub(super) const DAI_SHARED_IP_HISTORY: &str = "dai shared ip history";
 /// The site of each DHCP relay of each customer.
 pub(super) const DAI_RELAY_SITES: &str = "dai relay sites";
-/// The history of the site of each sensor.
-pub(super) const DAI_SENSOR_SITES: &str = "dai sensor sites";
+/// The history of the site of each sensor and of its listed channels.
+pub(super) const DAI_SENSOR_SITE_HISTORY: &str = "dai sensor site history";
 /// The configuration epoch, configuration hash and observation state of each
 /// sensor.
 pub(super) const DAI_SENSOR_STATE: &str = "dai sensor state";
 /// The revision every write of a customer's DAI configuration, and every
 /// time series generation policy save, reads for update and increments.
 pub(super) const DAI_SITE_POLICY_GUARD: &str = "dai site policy guard";
-/// The sites of each customer.
-pub(super) const DAI_SITES: &str = "dai sites";
+/// The sites of each customer, with the sensors and channels each lists.
+pub(super) const DAI_CUSTOMER_SITES: &str = "dai customer sites";
 // The observation, cursor and restore tables of device identification (DAI),
 // one column family each; see `dai`.
 /// The restore generation.
@@ -748,10 +749,10 @@ pub(crate) const MAP_NAMES: [&str; 200] = [
     DAI_SHARED_IP_CANDIDATES,
     DAI_DUPLICATE_CANDIDATES,
     DAI_SHARED_IP_HISTORY,
-    DAI_SENSOR_SITES,
+    DAI_SENSOR_SITE_HISTORY,
     DAI_SENSOR_STATE,
     DAI_SITE_POLICY_GUARD,
-    DAI_SITES,
+    DAI_CUSTOMER_SITES,
     DAI_META,
     DAI_CURSORS,
     DAI_SLOT_SENDS,

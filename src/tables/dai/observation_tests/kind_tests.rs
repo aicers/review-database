@@ -693,7 +693,7 @@ fn turning_a_kind_on_leaves_the_rows_of_a_sensor_another_customer_now_has() {
     // C is listed on a site of the customer, reads its cursors, then moves
     // to the other customer; the site still lists it.
     f.dai()
-        .create_site(CUSTOMER, "east", &[C.to_string()], &at(-40))
+        .create_site(CUSTOMER, "east", &[C.to_string()], &[], &at(-40))
         .unwrap();
     f.cursors(&[A, C], at(-30));
     set_kinds(

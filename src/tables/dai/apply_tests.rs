@@ -1598,7 +1598,7 @@ fn relayed_dhcp_uses_the_relay_table_or_the_sensor_site() {
     // Multi-site without an entry: not applied, counted.
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &[B.to_string()], &NOON)
+        .create_site(CUSTOMER, "east", &[B.to_string()], &[], &NOON)
         .unwrap();
     assert!(
         f.dai()
@@ -1632,7 +1632,7 @@ fn relayed_dhcpv4_multicast_server_still_uses_the_relay_table() {
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &[B.to_string()], &NOON)
+        .create_site(CUSTOMER, "east", &[B.to_string()], &[], &NOON)
         .unwrap();
     let server = ip("239.1.2.3");
     let link = ip("10.9.0.1");
@@ -1671,7 +1671,7 @@ fn a_moved_sensor_applies_by_slot_and_sites_stay_apart() {
     // Written at 12:02, effective at 12:05.
     let west = f
         .dai()
-        .create_site(CUSTOMER, "west", &[A.to_string()], &m(2))
+        .create_site(CUSTOMER, "west", &[A.to_string()], &[], &m(2))
         .unwrap();
     f.applied(A, &Lease::ack(m(1), "10.0.0.1", 1));
     f.applied(A, &Lease::ack(m(6), "10.0.0.1", 2));
@@ -2945,7 +2945,9 @@ fn shared_ips_sort_across_sites_and_leave_sensor_epochs_unchanged() {
     let f = setup();
     let sites = [
         f.store.ensure_default_site(CUSTOMER).unwrap(),
-        f.store.create_dai_site(CUSTOMER, "Shared", &[]).unwrap(),
+        f.store
+            .create_dai_site(CUSTOMER, "Shared", &[], &[])
+            .unwrap(),
     ];
     let epochs = [
         f.store.dai_sensor_config_epoch(A).unwrap(),

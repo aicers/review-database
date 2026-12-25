@@ -309,7 +309,10 @@ fn nonqueryable_addresses_are_not_targets_in_ip_reads() {
 fn history_orders_all_kinds_and_survives_removed_site() {
     let f = Fixture::new();
     f.ready();
-    let token = f.store.create_dai_site(CUSTOMER, "temporary", &[]).unwrap();
+    let token = f
+        .store
+        .create_dai_site(CUSTOMER, "temporary", &[], &[])
+        .unwrap();
     f.store
         .set_dai_active_query_site(CUSTOMER, &token, 0, &[net("10.1.0.0/16")], &[], 20)
         .unwrap();
@@ -1007,8 +1010,11 @@ fn active_reads_isolate_customers_sites_and_addresses() {
     f.store
         .set_dai_active_query_site(CUSTOMER, &f.site, 1, &[], &[], 20)
         .unwrap();
-    let second = f.store.create_dai_site(CUSTOMER, "second", &[]).unwrap();
-    let other = f.store.create_dai_site(2, "other", &[]).unwrap();
+    let second = f
+        .store
+        .create_dai_site(CUSTOMER, "second", &[], &[])
+        .unwrap();
+    let other = f.store.create_dai_site(2, "other", &[], &[]).unwrap();
     for (customer, site, name, time) in [
         (CUSTOMER, &second, "second", NOW + 1),
         (2, &other, "other", NOW + 2),

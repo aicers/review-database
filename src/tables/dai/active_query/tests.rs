@@ -448,7 +448,7 @@ fn global_overlaps_reveal_only_narrower_ranges_and_dns_must_belong_to_this_site(
         f.store.dai_active_query_sites(CUSTOMER).unwrap()[0].revision,
         0
     );
-    let second = f.store.create_dai_site(2, "second", &[]).unwrap();
+    let second = f.store.create_dai_site(2, "second", &[], &[]).unwrap();
     assert_error(
         f.store
             .set_dai_active_query_site(2, &second, 0, &[net("10.2.3.0/24")], &[], 20),
@@ -1014,7 +1014,10 @@ fn removing_a_site_deletes_only_its_configuration_and_refused_removal_deletes_no
         f.store.dai_active_query_sites(CUSTOMER).unwrap()[0].revision,
         1
     );
-    let token = f.store.create_dai_site(CUSTOMER, "temporary", &[]).unwrap();
+    let token = f
+        .store
+        .create_dai_site(CUSTOMER, "temporary", &[], &[])
+        .unwrap();
     f.store
         .set_dai_active_query_site(CUSTOMER, &token, 0, &[net("10.1.0.0/16")], &[], 20)
         .unwrap();
@@ -1157,11 +1160,14 @@ fn answers_and_ip_states_follow_the_history_period_of_their_customer() {
 fn enabled_sites_keep_customer_token_order_and_send_parameters() {
     let f = Fixture::new();
     f.ready();
-    let second = f.store.create_dai_site(CUSTOMER, "second", &[]).unwrap();
+    let second = f
+        .store
+        .create_dai_site(CUSTOMER, "second", &[], &[])
+        .unwrap();
     let other = f.store.ensure_default_site(2).unwrap();
     let _unconfigured = f
         .store
-        .create_dai_site(CUSTOMER, "unconfigured", &[])
+        .create_dai_site(CUSTOMER, "unconfigured", &[], &[])
         .unwrap();
     f.store
         .set_dai_active_query_site(

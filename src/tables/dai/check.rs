@@ -782,7 +782,10 @@ impl Dai<'_> {
             last_enabled_time: dai_settings.last_enabled_time,
             learning: is_learning(&dai_settings, now),
             settings: self.check_settings_in(&snapshot, customer)?,
-            has_single_site: self.has_single_site(&snapshot, customer)?,
+            has_single_site: self
+                .sites_in_use_in(&snapshot, customer)?
+                .single_site
+                .is_some(),
             matcher: Matcher::new(tables),
         };
         #[cfg(test)]

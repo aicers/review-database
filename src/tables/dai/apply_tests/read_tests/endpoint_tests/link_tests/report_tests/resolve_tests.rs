@@ -116,7 +116,7 @@ fn pair() -> (World, [String; 2], Uuid) {
     let mut w = office();
     let east = w
         .dai()
-        .create_site(CUSTOMER, "east", &[B.to_string()], &(NOON - DAY))
+        .create_site(CUSTOMER, "east", &[B.to_string()], &[], &(NOON - DAY))
         .unwrap();
     let sites = [w.site(), east];
     let device = w.joins(1, &[], -600);

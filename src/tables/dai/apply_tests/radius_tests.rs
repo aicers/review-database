@@ -608,7 +608,7 @@ fn identical_nas_and_session_at_two_sites_are_independent() {
     f.store.ensure_default_site(CUSTOMER).unwrap();
     let remote = f
         .dai()
-        .create_site(CUSTOMER, "remote", &[B.into()], &m(-10))
+        .create_site(CUSTOMER, "remote", &[B.into()], &[], &m(-10))
         .unwrap();
     let start = radius(m(0), DaiAcctStatus::Start, Some(Y));
     for sensor in [A, B] {

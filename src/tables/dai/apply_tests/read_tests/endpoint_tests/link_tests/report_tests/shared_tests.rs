@@ -1363,7 +1363,7 @@ fn every_site_is_looked_at_and_each_has_its_own_evidence() {
     let (mut w, [a, b]) = dock();
     let east = w
         .dai()
-        .create_site(CUSTOMER, "east", &[B.to_string()], &(NOON - DAY))
+        .create_site(CUSTOMER, "east", &[B.to_string()], &[], &(NOON - DAY))
         .unwrap();
     w.told(1, X, -60, -2);
     w.told(1, Y, -60, -2);

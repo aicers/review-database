@@ -519,7 +519,13 @@ fn same_body_merge_widens_times_and_keeps_the_latest_attachment() {
     f.observed(A, &body, m(1), m(2));
     let east = f
         .dai()
-        .create_site(CUSTOMER, "east", &[B.to_string()], &(NOON - FIVE_MINUTES))
+        .create_site(
+            CUSTOMER,
+            "east",
+            &[B.to_string()],
+            &[],
+            &(NOON - FIVE_MINUTES),
+        )
         .unwrap();
     f.applied(B, &Lease::ack(m(3), "10.0.0.1", 8));
     let two = f.owner(8);
