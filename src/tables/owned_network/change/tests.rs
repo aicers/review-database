@@ -220,6 +220,31 @@ fn a_row_that_cannot_be_decoded_is_removed_without_a_change() {
     f.assert_times(&[]);
 }
 
+/// A write that cannot read the times stores neither the networks nor a time,
+/// and deleting the times, which does not read them, makes writes work again.
+#[test]
+fn a_time_that_cannot_be_decoded_fails_the_whole_write() {
+    let f = setup();
+    let table = f.table();
+    f.save(0, &[office(Intranet)]);
+    let stored = table.get(CUSTOMER).unwrap();
+    // Of a name the writes do not touch.
+    let lab = key(CUSTOMER, "lab");
+    table.changes.map.put(&lab, b"\xff").unwrap();
+
+    assert!(table.replace(CUSTOMER, 1, Vec::new()).is_err());
+    assert!(table.remove(CUSTOMER).is_err());
+    assert!(table.last_change(CUSTOMER, "lab", all_time()).is_err());
+    assert_eq!(table.get(CUSTOMER).unwrap(), stored);
+    let office_change = table.last_change(CUSTOMER, "office", all_time());
+    assert_eq!(office_change.unwrap(), None);
+
+    table.forget_changes(CUSTOMER).unwrap();
+    f.assert_times(&[]);
+    f.save(1, &[]);
+    f.assert_times(&[("office", &[1])]);
+}
+
 #[test]
 fn a_first_registration_is_not_a_change() {
     let f = setup();
