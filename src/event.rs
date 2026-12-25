@@ -28,6 +28,8 @@ mod key_baseline;
 mod network_attr_tests;
 #[cfg(test)]
 mod network_fixture;
+#[cfg(test)]
+mod traffic_filter_tests;
 
 use std::{collections::HashSet, sync::Arc};
 
@@ -699,6 +701,61 @@ impl<'a> EventDb<'a> {
             }
         }
         Ok(page)
+    }
+
+    /// Returns the arrival time of the latest event that has arrived, in epoch
+    /// nanoseconds as in [`ArrivalKey::arrival`], or `None` when no event is
+    /// stored and none has arrived before.
+    ///
+    /// For a returned time `t`:
+    ///
+    /// * every event that was readable before the call has an arrival time of
+    ///   at most `t`;
+    /// * every event that becomes readable after the call has an arrival time
+    ///   greater than `t`, including one whose write was in progress during
+    ///   the call.
+    ///
+    /// A caller can therefore repeat a query later and leave out the events
+    /// that arrived in between. The current time would not do: an event can be
+    /// stamped before it is read and become readable after.
+    ///
+    /// The time outlives its event, so removing events, even the latest or all
+    /// of them, does not change it, and neither does reopening the store. It
+    /// does not hold across a restore from a backup, which takes the arrival
+    /// times back to those of the backup.
+    ///
+    /// The call reads one stored value, without scanning the index or the
+    /// events, and does not wait for a write in progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database lacks the `meta` column family, if the
+    /// stored time cannot be decoded, if events are stored but none has an
+    /// arrival time, as in a database last written before the arrival index
+    /// was added, or if a database operation fails.
+    pub fn latest_arrival(&self) -> Result<Option<i64>> {
+        // The time is written in the transaction of every record, so that a
+        // snapshot holds it if and only if it holds the record. The records
+        // commit in the order of their times, under the arrival lock, so that
+        // it is the greatest of those in the snapshot, and any record
+        // committed later has a greater one.
+        let snapshot = self.inner.snapshot();
+        if let Some(value) = snapshot
+            .get_cf(self.meta_cf()?, LAST_DETECTION_EVENT_ARRIVAL)
+            .context("cannot read the last detection-event arrival time")?
+        {
+            return arrival::decode_last_arrival(&value).map(Some);
+        }
+        if snapshot
+            .iterator(IteratorMode::Start)
+            .next()
+            .transpose()
+            .context("cannot read from event database")?
+            .is_some()
+        {
+            bail!("detection events are stored without an arrival time");
+        }
+        Ok(None)
     }
 
     /// Removes all records whose timestamp is strictly before `before`.

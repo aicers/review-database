@@ -334,7 +334,8 @@ fn raw_record(store: &Store, key: i128) -> Vec<u8> {
 /// The event keys the arrival-order read returns.
 fn read_by_arrival(store: &Store) -> Vec<i128> {
     let all = EventFilter::new(
-        None, None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None,
     );
     store
         .events()

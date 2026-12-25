@@ -3554,6 +3554,10 @@ mod test {
             None,
             None,
             None,
+            None,
+            None,
+            None,
+            None,
         );
         event.matches(&filter).unwrap().0
     }

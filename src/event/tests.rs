@@ -83,7 +83,7 @@ fn put_round_trips_a_raw_event_record_and_its_stamp() {
 }
 
 /// An `ArpDhcpMismatch` detection whose representative is `arp`.
-fn arp_dhcp_mismatch_event(arp: &raw_event::Arp) -> DetectionEvent {
+pub(super) fn arp_dhcp_mismatch_event(arp: &raw_event::Arp) -> DetectionEvent {
     let mut mismatch = subject_event(host("192.0.2.1"), Vec::new());
     mismatch.detection_model = DetectionModel::ArpDhcpMismatch;
     mismatch.raw_event_kind = RawEventKind::Arp;
@@ -225,7 +225,8 @@ fn assert_holds(store: &Store, events: &[DetectionEvent]) {
         .collect();
     assert_eq!(by_key, events);
     let all = EventFilter::new(
-        None, None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None,
     );
     let by_arrival: Vec<_> = db
         .read_by_arrival(&all, None, usize::MAX, usize::MAX)

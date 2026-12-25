@@ -12,6 +12,11 @@
 //! reader can see are therefore always a prefix of the index in key order: a
 //! row committed after a read began sorts after every row that read saw, so
 //! a reader that goes on from the last row it scanned misses none.
+//!
+//! The same transaction writes the arrival time to the `meta` column family as
+//! the last one. [`EventDb::latest_arrival`](super::EventDb::latest_arrival)
+//! reads it there and not from the index, whose last row goes when its record
+//! is removed.
 
 #[cfg(test)]
 use std::sync::Arc;

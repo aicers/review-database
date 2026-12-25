@@ -66,7 +66,8 @@ fn record_keys(db: &EventDb) -> Vec<i128> {
 /// A filter with no condition.
 fn all() -> EventFilter {
     EventFilter::new(
-        None, None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None,
     )
 }
 
@@ -84,6 +85,10 @@ fn of_sensors(sensors: &[&str], policies: TimeSeriesPolicySensors) -> EventFilte
         None,
         None,
         Some((sensors.iter().map(ToString::to_string).collect(), policies)),
+        None,
+        None,
+        None,
+        None,
         None,
         None,
         None,
@@ -743,6 +748,7 @@ fn an_online_restore_reloads_the_last_arrival_time() {
     store.restore_from_backup(1).unwrap();
     let db = store.events();
     assert_eq!(index_rows(&db), [ArrivalKey::new(T0, backed_up)]);
+    assert_eq!(db.latest_arrival().unwrap(), Some(T0));
     let key = db.put(&sensor_event(SENSOR, 2), &stamp()).unwrap();
     assert_eq!(
         index_rows(&db),
@@ -894,4 +900,210 @@ fn remove_before_removes_a_row_left_without_its_record() {
     assert_eq!(db.remove_before(after(time(), 5)).unwrap(), 0);
     assert_eq!(index_event_keys(&db), [kept]);
     assert_eq!(record_keys(&db), [kept]);
+}
+
+/// Returns the arrival time of the latest event, which a test expects to
+/// have arrived.
+fn latest(db: &EventDb) -> i64 {
+    db.latest_arrival().unwrap().unwrap()
+}
+
+/// The latest arrival time follows the writes, and stays when the latest
+/// event or all events are removed.
+#[test]
+fn the_latest_arrival_time_outlives_its_event() {
+    let (_permit, store) = setup_store();
+    let now = manual_clock(&store, T0);
+    let db = store.events();
+    assert_eq!(db.latest_arrival().unwrap(), None);
+
+    db.put(&sensor_event("kept", 0), &stamp()).unwrap();
+    assert_eq!(latest(&db), T0);
+    now.fetch_add(SECOND, Ordering::SeqCst);
+    // The latest to arrive is not the one with the latest time.
+    db.put(&sensor_event("kept", -3600), &stamp()).unwrap();
+    now.fetch_add(SECOND, Ordering::SeqCst);
+    let removed = sensor_event("removed", 1);
+    db.put(&removed, &stamp()).unwrap();
+    assert_eq!(latest(&db), T0 + 2 * SECOND);
+
+    // An event already stored does not arrive again.
+    now.fetch_add(SECOND, Ordering::SeqCst);
+    assert_eq!(
+        db.put_unless_stored(&removed, &stamp()).unwrap(),
+        PutOutcome::AlreadyStored
+    );
+    assert_eq!(latest(&db), T0 + 2 * SECOND);
+
+    // The clock goes back, so that only the stored time keeps the next
+    // arrival after it.
+    now.store(T0, Ordering::SeqCst);
+    db.remove_by_sensors(&["removed".to_string()]).unwrap();
+    assert_eq!(index_rows(&db).last().unwrap().arrival(), T0 + SECOND);
+    assert_eq!(latest(&db), T0 + 2 * SECOND);
+    let key = db.put(&sensor_event("kept", 2), &stamp()).unwrap();
+    let row = ArrivalKey::new(T0 + 2 * SECOND + 1, key);
+    assert_eq!(index_rows(&db).last(), Some(&row));
+    assert_eq!(latest(&db), row.arrival());
+
+    assert_eq!(db.remove_before(after(time(), 3600)).unwrap(), 3);
+    assert_eq!(index_rows(&db), []);
+    assert_eq!(latest(&db), row.arrival());
+    let key = db.put(&sensor_event("kept", 3), &stamp()).unwrap();
+    let row = ArrivalKey::new(row.arrival() + 1, key);
+    assert_eq!(index_rows(&db), [row]);
+    assert_eq!(latest(&db), row.arrival());
+}
+
+/// A reopened store returns the time before its first write, also when the
+/// events were removed before.
+#[test]
+fn the_latest_arrival_time_is_read_after_reopening() {
+    let _permit = acquire_db_permit();
+    let data_dir = tempfile::tempdir().unwrap();
+    let backup_dir = tempfile::tempdir().unwrap();
+    let open = || Store::new(data_dir.path(), backup_dir.path(), None).unwrap();
+    {
+        let store = open();
+        manual_clock(&store, T0);
+        assert_eq!(store.events().latest_arrival().unwrap(), None);
+    }
+    {
+        let store = open();
+        manual_clock(&store, T0);
+        let db = store.events();
+        assert_eq!(db.latest_arrival().unwrap(), None);
+        db.put(&sensor_event(SENSOR, 0), &stamp()).unwrap();
+    }
+    {
+        let store = open();
+        manual_clock(&store, T0 - SECOND);
+        let db = store.events();
+        assert_eq!(latest(&db), T0);
+        db.put(&sensor_event(SENSOR, 1), &stamp()).unwrap();
+        assert_eq!(latest(&db), T0 + 1);
+        assert_eq!(db.remove_before(after(time(), 3600)).unwrap(), 2);
+    }
+    let store = open();
+    manual_clock(&store, T0 - SECOND);
+    let db = store.events();
+    assert_eq!(latest(&db), T0 + 1);
+    db.put(&sensor_event(SENSOR, 2), &stamp()).unwrap();
+    assert_eq!(latest(&db), T0 + 2);
+}
+
+/// While a write is stamped but not committed, the read returns without
+/// waiting for it, and the time returned is before the one stamped.
+#[test]
+fn the_latest_arrival_time_is_before_that_of_a_write_in_progress() {
+    let (_permit, store) = setup_store();
+    let now = manual_clock(&store, T0);
+    let (stamped_tx, stamped_rx) = mpsc::channel::<i64>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    store.states.arrival().set_hook(Some(Arc::new(move |point| {
+        if let ArrivalHookPoint::Stamped(arrival) = point {
+            stamped_tx.send(arrival).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }
+    })));
+
+    let store: &Store = &store;
+    let db = store.events();
+    let mut committed = None;
+    for offset in 0..3 {
+        let stamped = std::thread::scope(|scope| {
+            let write = scope.spawn(move || {
+                store
+                    .events()
+                    .put(&sensor_event(SENSOR, offset), &stamp())
+                    .unwrap()
+            });
+            let stamped = stamped_rx.recv().unwrap();
+            // The time the caller would read from a clock is after the one
+            // stamped.
+            now.fetch_add(SECOND, Ordering::SeqCst);
+            // The first write is in progress on an empty store.
+            let during = db.latest_arrival();
+            let readable = index_rows(&db);
+            release_tx.send(()).unwrap();
+            write.join().unwrap();
+
+            assert_eq!(during.unwrap(), committed);
+            assert_eq!(readable.last().map(ArrivalKey::arrival), committed);
+            stamped
+        });
+        assert!(committed.is_none_or(|before| before < stamped));
+        assert_eq!(index_rows(&db).last().unwrap().arrival(), stamped);
+        committed = db.latest_arrival().unwrap();
+        assert_eq!(committed, Some(stamped));
+    }
+    store.states.arrival().set_hook(None);
+}
+
+/// Beside several writers, every event readable before a call has an arrival
+/// time of at most the one returned, and every event not yet readable after
+/// it a greater one.
+#[test]
+fn the_latest_arrival_time_divides_the_events_beside_writers() {
+    const WRITERS: i64 = 3;
+    const WRITES: i64 = 40;
+
+    let (_permit, store) = setup_store();
+    let store: &Store = &store;
+    let total = usize::try_from(WRITERS * WRITES).unwrap();
+    let reads = std::thread::scope(|scope| {
+        for writer in 0..WRITERS {
+            scope.spawn(move || {
+                for write in 0..WRITES {
+                    let event = sensor_event(SENSOR, writer * WRITES + write);
+                    store.events().put(&event, &stamp()).unwrap();
+                }
+            });
+        }
+        let db = store.events();
+        let mut reads = Vec::new();
+        loop {
+            let before = index_rows(&db).last().map(ArrivalKey::arrival);
+            let latest = db.latest_arrival().unwrap();
+            let readable_after = index_rows(&db).len();
+            reads.push((before, latest, readable_after));
+            if readable_after == total {
+                break;
+            }
+        }
+        reads
+    });
+
+    // Rows are committed in key order, so those readable at a time are the
+    // first ones.
+    let rows = index_rows(&store.events());
+    assert_eq!(rows.len(), total);
+    for (before, latest, readable_after) in reads {
+        assert!(before <= latest, "{before:?} {latest:?}");
+        if let Some(later) = rows.get(readable_after) {
+            assert!(latest < Some(later.arrival()), "{latest:?} {later:?}");
+        }
+    }
+}
+
+/// `None` would say that no event is stored, so events stored with no
+/// arrival time, or an unreadable one, are an error.
+#[test]
+fn the_latest_arrival_time_is_an_error_when_stored_events_have_none() {
+    let fixture = UnreadableLastArrival::new();
+    let db = fixture.store.events();
+    let error = db.latest_arrival().unwrap_err();
+    assert!(format!("{error:#}").contains("must be 8 bytes, got 3"));
+
+    let meta = db.inner.cf_handle(META).unwrap();
+    db.inner
+        .delete_cf(meta, LAST_DETECTION_EVENT_ARRIVAL)
+        .unwrap();
+    let error = db.latest_arrival().unwrap_err();
+    assert!(format!("{error:#}").contains("without an arrival time"));
+
+    // The next event to arrive has one.
+    db.put(&sensor_event(SENSOR, 1), &stamp()).unwrap();
+    assert_eq!(latest(&db), index_rows(&db).last().unwrap().arrival());
 }
