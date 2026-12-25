@@ -130,6 +130,7 @@ fn uuid(customer: u32, n: u8, part: u8) -> Uuid {
 
 fn seen_row(n: u8, time: i64) -> SeenRow {
     SeenRow {
+        customer_id: CUSTOMER,
         body: dns(&format!("host{n}"), "10.1.0.1"),
         first_seen: time,
         last_seen: time,

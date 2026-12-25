@@ -1,0 +1,918 @@
+//! Tests of a sensor that moves to another customer: what its state starts anew
+//! with, and that nothing of the earlier customer reaches the new one.
+
+use rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
+
+use super::super::apply::{set_apply_scanned_hook, set_before_apply_commit_hook};
+use super::super::device::resolver_point_key;
+use super::*;
+
+/// The time [`C`] moves at in most tests, in the middle of a slot.
+const MOVE: i64 = NOON + 31 * MINUTE;
+/// The border of a move at [`MOVE`].
+const BORDER: i64 = NOON + 35 * MINUTE;
+
+/// How a test gives a sensor to another customer.
+#[derive(Clone, Copy, Debug)]
+enum Via {
+    /// By changing the customer of the node.
+    Update,
+    /// By removing the node and adding one with the same hostname.
+    RemoveAndPut,
+}
+
+fn node_table(db: &OptimisticTransactionDB, time: i64) -> NodeTable<'_> {
+    let mut nodes = NodeTable::open(db).unwrap();
+    nodes.set_clock(time);
+    nodes
+}
+
+fn node_named(db: &OptimisticTransactionDB, name: &str) -> Node {
+    node_table(db, 0)
+        .iter(rocksdb::Direction::Forward, None)
+        .map(Result::unwrap)
+        .find(|node| node.name == name)
+        .unwrap()
+}
+
+/// Writes the node named `name` as `edit` leaves it, at `time`.
+fn edit_node(
+    db: &OptimisticTransactionDB,
+    name: &str,
+    time: i64,
+    edit: impl FnOnce(&mut NodeProfile),
+) -> anyhow::Result<()> {
+    let node = node_named(db, name);
+    let old = crate::NodeUpdate::from(node.clone());
+    let mut new = crate::NodeUpdate::from(node.clone());
+    edit(new.profile.as_mut().unwrap());
+    node_table(db, time).update(node.id, &old, &new).map(|_| ())
+}
+
+fn replace_node(db: &OptimisticTransactionDB, name: &str, customer: u32, time: i64) {
+    let mut node = node_named(db, name);
+    node_table(db, time).remove(node.id).unwrap();
+    node.profile.as_mut().unwrap().customer_id = customer;
+    node_table(db, time).put(&node).unwrap();
+}
+
+fn give_c_to(db: &OptimisticTransactionDB, via: Via, customer: u32, time: i64) {
+    match via {
+        Via::Update => edit_node(db, "c", time, |profile| profile.customer_id = customer).unwrap(),
+        Via::RemoveAndPut => replace_node(db, "c", customer, time),
+    }
+}
+
+/// The families the write that moves a sensor may change.
+const STATE_FAMILIES: [&str; 4] = [
+    super::super::super::DAI_CURSORS,
+    super::super::super::DAI_SENSOR_STATE,
+    super::super::super::DAI_SENSOR_KIND_STATE,
+    super::super::super::DAI_CATCHUP_GAPS,
+];
+
+impl Fixture {
+    fn db(&self) -> &OptimisticTransactionDB {
+        self.store.states.db()
+    }
+
+    fn move_c(&self, customer: u32, time: i64) {
+        give_c_to(self.db(), Via::Update, customer, time);
+    }
+
+    fn state_rows(&self) -> Vec<Vec<RawRow>> {
+        STATE_FAMILIES.map(|family| self.rows(family)).to_vec()
+    }
+
+    /// Returns every row of the DAI families but those of [`STATE_FAMILIES`].
+    fn learned(&self) -> Vec<(String, Vec<RawRow>)> {
+        rocksdb::DB::list_cf(&rocksdb::Options::default(), self.db().path())
+            .unwrap()
+            .into_iter()
+            .filter(|name| name.starts_with("dai ") && !STATE_FAMILIES.contains(&name.as_str()))
+            .map(|name| {
+                let rows = self.rows(&name);
+                (name, rows)
+            })
+            .collect()
+    }
+
+    /// Fills the state of [`C`] with slots up to 12:30: a cursor, a slot
+    /// confirmed out of order, marks, delays, a gap and pending observations.
+    fn collect_c(&self) {
+        self.cursors(&[C], at(-30));
+        let mut first = self.batch(C, Kind::DnsName, at(0), vec![dns("x", at(1), at(2), 1)]);
+        first.last_record_time = Some(at(4));
+        first.late_slots = vec![late(Kind::DnsName, at(-20), 7 * MINUTE)];
+        first.lost_before = Some(at(0));
+        self.stored(&first, at(6));
+        let mut second = self.batch(C, Kind::DnsName, at(25), vec![lease(at(26), None)]);
+        second.last_record_time = Some(at(29));
+        self.stored(&second, at(31));
+        self.stored(
+            &self.batch(C, Kind::DhcpLease, at(25), vec![lease(at(26), Some("pc"))]),
+            at(31),
+        );
+        let row = self.row(C, Kind::DnsName).unwrap();
+        assert_eq!(row.cursor, at(5));
+        assert!(!row.confirmed.is_empty() && !row.marks.is_empty() && !row.delays.is_empty());
+        assert_eq!(self.gaps(C, Kind::DnsName).len(), 1);
+    }
+
+    /// Stores a slot of [`C`] with `observations` and asserts it is stored.
+    fn store_slot(&self, kind: Kind, slot: i64, observations: Vec<DaiObservation>) {
+        self.stored(&self.batch(C, kind, slot, observations), slot + 6 * MINUTE);
+    }
+
+    /// Returns the times and the customer of each pending row of [`C`].
+    fn pending_times(&self) -> Vec<(u32, i64, i64)> {
+        self.pending()
+            .into_iter()
+            .map(|(_, _, _, row)| (row.customer_id, row.first_seen, row.last_seen))
+            .collect()
+    }
+
+    fn summary_times(&self) -> Vec<(u32, i64, i64)> {
+        self.summaries()
+            .into_iter()
+            .map(|row| (row.customer_id, row.first_seen, row.last_seen))
+            .collect()
+    }
+
+    /// Returns the number of devices of `customer`.
+    fn devices(&self, customer: u32) -> usize {
+        self.rows(super::super::super::DAI_DEVICES)
+            .iter()
+            .filter(|(key, _)| key.starts_with(&customer_key(customer)))
+            .count()
+    }
+
+    /// Asserts that every row and the state of [`C`] are as right after a move
+    /// at `time` with the border `border`.
+    fn assert_anew(&self, epoch: u64, time: i64, border: i64) {
+        let state = self.sensor_state(C);
+        assert_eq!(state.epoch, epoch);
+        assert_eq!(state.first_cursor_time, Some(time));
+        assert_eq!(state.last_record_time, None);
+        assert_eq!(state.last_store_time, None);
+        for kind in KINDS {
+            if let Some(row) = self.row(C, kind) {
+                assert_eq!(row, CursorRow::at(border).unwrap(), "{kind:?}");
+            }
+            assert!(self.gaps(C, kind).is_empty(), "{kind:?}");
+        }
+        assert!(
+            self.rows(super::super::super::DAI_SENSOR_KIND_STATE)
+                .iter()
+                .all(|(key, _)| !key.starts_with(&sensor_key(C)))
+        );
+    }
+}
+
+#[test]
+fn a_move_starts_the_state_anew_at_the_border() {
+    let mut states = Vec::new();
+    for via in [Via::Update, Via::RemoveAndPut] {
+        for (old_on, new_on) in [(true, true), (true, false), (false, true), (false, false)] {
+            let f = setup();
+            f.set_enabled(OTHER, true, at(-60));
+            f.collect_c();
+            f.set_enabled(CUSTOMER, old_on, at(30));
+            f.set_enabled(OTHER, new_on, at(30));
+            let epoch = f.sensor_state(C).epoch;
+            assert_eq!(f.row(C, Kind::SynFingerprint), None);
+            let learned = f.learned();
+
+            give_c_to(f.db(), via, OTHER, MOVE);
+            f.assert_anew(epoch + 1, MOVE, BORDER);
+            assert_eq!(f.row(C, Kind::SynFingerprint), None, "{via:?}");
+            // What the write does not go through, and what CUSTOMER has learned.
+            assert_eq!(f.learned(), learned);
+            states.push((old_on, new_on, f.state_rows()));
+
+            let cursors = f.cursors(&[C], at(32));
+            assert_eq!(cursors.entries.len(), default_kinds().len());
+            for entry in &cursors.entries {
+                assert_eq!((entry.cursor, entry.read_floor), (BORDER, BORDER));
+                assert!(entry.reextract.is_empty(), "{entry:?}");
+            }
+            assert_eq!(cursors.range_days, Vec::new());
+            // The first day is the one after the move.
+            let days = f.cursors(&[C], at(0) + 4 * DAY).range_days;
+            assert_eq!(days[0].date, date_of(MOVE).unwrap() + 1);
+        }
+    }
+    // The way the sensor moves makes no difference.
+    let (updated, replaced) = states.split_at(4);
+    assert_eq!(updated, replaced);
+}
+
+#[test]
+fn a_move_leaves_the_devices_and_their_history_as_they_are() {
+    for via in [Via::Update, Via::RemoveAndPut] {
+        for new_on in [true, false] {
+            let f = setup();
+            f.set_enabled(OTHER, new_on, at(-60));
+            f.collect_c();
+            // The lease is applied, and the name goes on waiting.
+            f.store.apply_dai_slot(C, at(25), 100, at(31)).unwrap();
+            assert_eq!(f.devices(CUSTOMER), 1);
+            let history = f.rows(super::super::super::DAI_DEVICE_CHANGES);
+            assert_ne!(history, []);
+            assert_ne!(f.rows(super::super::super::DAI_DEVICE_BINDINGS), []);
+            assert_eq!(f.pending().len(), 1);
+            let learned = f.learned();
+
+            give_c_to(f.db(), via, OTHER, MOVE);
+            assert_eq!(f.learned(), learned, "{via:?} {new_on}");
+
+            // Nor does what is done with the rest afterwards change them.
+            f.store.apply_dai_slot(C, at(0), 100, at(33)).unwrap();
+            assert!(f.pending().is_empty(), "{:?}", f.pending());
+            assert_eq!((f.devices(CUSTOMER), f.devices(OTHER)), (1, 0));
+            assert_eq!(f.rows(super::super::super::DAI_DEVICE_CHANGES), history);
+        }
+    }
+}
+
+#[test]
+fn a_move_drops_the_range_days_that_wait() {
+    let time = MOVE + 5 * DAY;
+    let day = date_of(NOON).unwrap();
+    for via in [Via::Update, Via::RemoveAndPut] {
+        let f = setup();
+        f.set_enabled(OTHER, true, at(-60));
+        f.collect_c();
+        let dates = |now| -> BTreeSet<i32> {
+            let days = f.cursors(&[C], now).range_days;
+            days.into_iter().map(|day| day.date).collect()
+        };
+        assert_eq!(dates(time), (day + 1..day + 5).collect());
+
+        give_c_to(f.db(), via, OTHER, time);
+        assert_eq!(dates(time), BTreeSet::new(), "{via:?}");
+        // The day of the move is not listed once it is over, either.
+        assert_eq!(dates(time + 3 * DAY), [day + 6, day + 7].into());
+    }
+}
+
+#[test]
+fn a_move_does_no_more_work_for_more_observations() {
+    // Returns the entries written and the keys stepped over by the node write.
+    let work = |observations: usize| {
+        let f = setup();
+        f.set_enabled(OTHER, true, at(-60));
+        f.collect_c();
+        let batch = (0..observations)
+            .map(|i| dns(&format!("host{i}"), at(6), at(7), 1))
+            .collect();
+        f.store_slot(Kind::DnsName, at(5), batch);
+        assert_eq!(f.pending().len(), observations + 2);
+
+        set_perf_stats(PerfStatsLevel::EnableCount);
+        let mut perf = PerfContext::default();
+        perf.reset();
+        let sequence = f.db().latest_sequence_number();
+        f.move_c(OTHER, MOVE);
+        let written = f.db().latest_sequence_number() - sequence;
+        let stepped = perf.metric(PerfMetric::InternalKeySkippedCount);
+        assert_eq!(f.row(C, Kind::DnsName).unwrap().cursor, BORDER);
+        (written, stepped)
+    };
+    let few = work(10);
+    assert!(few.0 > 0 && few.1 > 0, "nothing was counted: {few:?}");
+    assert_eq!(work(5_000), few);
+}
+
+#[test]
+fn a_move_covers_the_kinds_only_one_customer_has_on() {
+    let f = setup();
+    // CUSTOMER has ARP on and SYN off, OTHER the other way round.
+    let revision = f.dai().settings(OTHER).unwrap().revision;
+    let mut kinds = DaiSettings::default().enabled_observation_kinds();
+    kinds.retain(|kind| *kind != Kind::ArpPair);
+    kinds.push(Kind::SynFingerprint);
+    let update = DaiSettingsUpdate {
+        observation_kinds: kinds,
+        ..settings_update(true)
+    };
+    f.dai()
+        .set_settings(OTHER, revision, &update, &at(-60))
+        .unwrap();
+    f.collect_c();
+    f.move_c(OTHER, MOVE);
+    assert_eq!(f.row(C, Kind::ArpPair).unwrap().cursor, BORDER);
+    let kinds: Vec<Kind> = f
+        .cursors(&[C], at(32))
+        .entries
+        .iter()
+        .map(|entry| entry.kind)
+        .collect();
+    assert!(kinds.contains(&Kind::SynFingerprint) && !kinds.contains(&Kind::ArpPair));
+    assert_eq!(f.row(C, Kind::SynFingerprint).unwrap().cursor, BORDER);
+}
+
+#[test]
+fn the_border_and_the_first_day_follow_the_time_of_the_move() {
+    // 00:00 UTC of the next day.
+    let midnight = (i64::from(date_of(NOON).unwrap()) + 1) * DAY;
+    for (time, border) in [
+        (at(35), at(35)),
+        (at(35) + 1, at(40)),
+        (at(40) - 1, at(40)),
+        (midnight - 2 * MINUTE, midnight),
+        (midnight, midnight),
+    ] {
+        let f = setup();
+        f.collect_c();
+        f.move_c(OTHER, time);
+        let cursors = f.cursors(&[C], time);
+        assert!(cursors.entries.iter().all(|entry| entry.cursor == border));
+        let days = f.cursors(&[C], time + 5 * DAY).range_days;
+        assert_eq!(days[0].date, date_of(time).unwrap() + 1);
+    }
+}
+
+#[test]
+fn a_slot_from_before_the_border_is_not_stored() {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    f.collect_c();
+    // The first of two parts arrives before the move, and a finished send is
+    // repeated after it.
+    let mut parts = f.batch(C, Kind::DnsName, at(30), vec![dns("p", at(30), at(30), 1)]);
+    parts.part_count = 2;
+    assert!(matches!(
+        f.store(&parts, at(31)),
+        DaiStoreOutcome::Staged { .. }
+    ));
+    let finished = f.batch(C, Kind::Kerberos, at(25), Vec::new());
+    f.stored(&finished, at(31));
+    f.move_c(OTHER, MOVE);
+
+    parts.part = 1;
+    let resync = DaiStoreOutcome::Resync {
+        restore_generation: f.generation(),
+    };
+    let before = f.dump();
+    assert_eq!(f.store(&parts, at(36)), resync);
+    assert_eq!(f.store(&finished, at(36)), resync);
+    // Counted from an old cursor, with every check value as it is now.
+    for slot in [at(5), at(25), at(30)] {
+        let batch = f.batch(C, Kind::DnsName, slot, vec![dns("q", slot, slot, 1)]);
+        assert_eq!(f.store(&batch, at(36)), resync);
+    }
+    parts.config_epoch = f.sensor_state(C).epoch;
+    parts.network_digest = f.batch(C, Kind::DnsName, at(30), Vec::new()).network_digest;
+    assert_eq!(f.store(&parts, at(36)), resync);
+    assert_eq!(f.dump(), before);
+
+    // The slot at the border is the first one stored, and nothing is to be sent
+    // again, also after a late slot of the earlier customer.
+    let mut batch = f.batch(C, Kind::DnsName, BORDER, vec![dns("r", BORDER, BORDER, 1)]);
+    batch.late_slots = vec![
+        late(Kind::DnsName, at(20), 3 * HOUR),
+        late(Kind::Kerberos, at(30), 3 * HOUR),
+    ];
+    let marks = f.stored(&batch, at(41));
+    let slots: Vec<i64> = marks.iter().map(|mark| mark.slot_start).collect();
+    assert_eq!(slots, [at(20), at(30)]);
+    for entry in f.cursors(&[C], at(41)).entries {
+        assert!(entry.reextract.is_empty(), "{entry:?}");
+    }
+    let row = f.row(C, Kind::DnsName).unwrap();
+    assert_eq!(row.cursor, at(40));
+    assert!(row.delays.is_empty(), "{:?}", row.delays);
+
+    // One of its own does get both.
+    let mut batch = f.batch(C, Kind::DnsName, at(40), Vec::new());
+    batch.late_slots = vec![late(Kind::DnsName, BORDER, MINUTE)];
+    f.stored(&batch, at(46));
+    let row = f.row(C, Kind::DnsName).unwrap();
+    assert_eq!(row.marks.into_keys().collect::<Vec<_>>(), [BORDER]);
+    assert_eq!(row.delays.into_values().collect::<Vec<_>>(), [MINUTE]);
+}
+
+#[test]
+fn a_slot_from_before_the_border_is_not_stored_with_the_new_customer_off() {
+    let f = setup();
+    f.set_enabled(OTHER, false, at(-60));
+    f.collect_c();
+    let mut parts = f.batch(C, Kind::DnsName, at(30), vec![dns("p", at(30), at(30), 1)]);
+    parts.part_count = 2;
+    assert!(matches!(
+        f.store(&parts, at(31)),
+        DaiStoreOutcome::Staged { .. }
+    ));
+    let finished = f.batch(C, Kind::Kerberos, at(25), Vec::new());
+    f.stored(&finished, at(31));
+    f.move_c(OTHER, MOVE);
+
+    // As for every sensor of a customer that has DAI off, whatever the slot.
+    let not_collected = DaiStoreOutcome::NotCollected {
+        restore_generation: f.generation(),
+    };
+    let before = f.dump();
+    parts.part = 1;
+    assert_eq!(f.store(&parts, at(36)), not_collected);
+    assert_eq!(f.store(&finished, at(36)), not_collected);
+    for slot in [at(5), at(25), at(30)] {
+        let batch = f.batch(C, Kind::DnsName, slot, vec![dns("q", slot, slot, 1)]);
+        assert_eq!(f.store(&batch, at(36)), not_collected);
+    }
+    assert_eq!(f.dump(), before);
+
+    // Turned on later, it still gets none of them.
+    f.set_enabled(OTHER, true, at(37));
+    let batch = f.batch(C, Kind::DnsName, at(30), vec![dns("q", at(30), at(30), 1)]);
+    let before = f.dump();
+    assert!(matches!(
+        f.store(&batch, at(38)),
+        DaiStoreOutcome::Resync { .. }
+    ));
+    assert_eq!(f.dump(), before);
+}
+
+#[test]
+fn no_row_is_set_to_a_time_before_a_border_ahead() {
+    let mut with_syn = DaiSettings::default().enabled_observation_kinds();
+    with_syn.push(Kind::SynFingerprint);
+    // The sensor had cursor rows before the move, or gets its first ones after.
+    for collected in [true, false] {
+        let f = setup();
+        if collected {
+            f.collect_c();
+        }
+        f.move_c(OTHER, MOVE);
+        if !collected {
+            assert_eq!(f.sensor_state(C).first_cursor_time, None);
+            f.cursors(&[C], at(31));
+        }
+        assert_eq!(f.row(C, Kind::DnsName).unwrap().read_floor, BORDER);
+        f.set_enabled(OTHER, true, at(32));
+        assert_eq!(f.row(C, Kind::DnsName).unwrap().read_floor, BORDER);
+        let update = DaiSettingsUpdate {
+            observation_kinds: with_syn.clone(),
+            ..settings_update(true)
+        };
+        let revision = f.dai().settings(OTHER).unwrap().revision;
+        f.dai()
+            .set_settings(OTHER, revision, &update, &at(33))
+            .unwrap();
+        for kind in [Kind::DnsName, Kind::SynFingerprint] {
+            let row = f.row(C, kind).unwrap();
+            assert_eq!((row.cursor, row.read_floor), (BORDER, BORDER), "{kind:?}");
+        }
+        f.store_slot(Kind::DnsName, BORDER, vec![dns("x", BORDER, BORDER, 1)]);
+        assert_eq!(f.row(C, Kind::DnsName).unwrap().cursor, at(40));
+
+        // Past the border, turning it on moves the rows on as ever.
+        f.set_enabled(OTHER, false, at(50));
+        f.set_enabled(OTHER, true, at(62));
+        assert_eq!(f.row(C, Kind::DnsName).unwrap().read_floor, at(62));
+    }
+}
+
+#[test]
+fn waiting_observations_are_applied_for_their_own_customer_only() {
+    // The sensor moves before the observations are applied, after they are
+    // scanned, or before the application commits.
+    for (moment, new_on) in (0..3).flat_map(|moment| [(moment, true), (moment, false)]) {
+        let f = setup();
+        f.set_enabled(OTHER, new_on, at(-60));
+        f.collect_c();
+        let hook: TestHook = Box::new(|db| give_c_to(db, Via::Update, OTHER, MOVE));
+        match moment {
+            0 => hook(f.db()),
+            1 => set_apply_scanned_hook(hook),
+            _ => set_before_apply_commit_hook(hook),
+        }
+        assert_eq!(f.pending().len(), 2);
+        for slot in [at(25), at(0)] {
+            f.store.apply_dai_slot(C, slot, 100, at(33)).unwrap();
+        }
+        assert!(f.pending().is_empty(), "{moment}: {:?}", f.pending());
+        assert_eq!(f.earliest(C, Kind::DhcpLease), None);
+        assert_eq!(f.devices(OTHER), 0, "{moment} {new_on}");
+        // One applied before the move stays with the earlier customer.
+        assert_eq!(f.devices(CUSTOMER), usize::from(moment == 2));
+        if !new_on {
+            continue;
+        }
+
+        // The same lease seen for the new customer is applied to a device of it.
+        let applied = f.devices(CUSTOMER);
+        f.store_slot(Kind::DhcpLease, BORDER, vec![lease(at(36), Some("pc"))]);
+        f.store.apply_dai_slot(C, BORDER, 100, at(41)).unwrap();
+        assert_eq!((f.devices(OTHER), f.devices(CUSTOMER)), (1, applied));
+    }
+}
+
+#[test]
+fn summaries_of_two_customers_are_not_merged() {
+    let old = at(0) + 8 * DAY;
+    let of_other = (OTHER, at(36), at(37));
+    let observation = || vec![dns("x", at(36), at(37), 1)];
+    let moved = || {
+        let f = setup();
+        f.set_enabled(OTHER, true, at(-60));
+        f.collect_c();
+        f.clear_pending();
+        f.move_c(OTHER, MOVE);
+        f
+    };
+
+    // Both fold in one run.
+    let f = moved();
+    f.store_slot(Kind::DnsName, BORDER, observation());
+    assert_eq!(f.pending_times(), [of_other]);
+    f.store.apply_dai_retention(old).unwrap();
+    assert_eq!(
+        f.summary_times(),
+        [(CUSTOMER, at(26), at(26)), of_other],
+        "the lease of CUSTOMER alone stays as it is"
+    );
+
+    // An old slot replaces the folded summary.
+    let f = moved();
+    f.store.apply_dai_retention(old).unwrap();
+    assert!(f.summary_times().contains(&(CUSTOMER, at(1), at(2))));
+    f.stored(&f.batch(C, Kind::DnsName, BORDER, observation()), old);
+    assert!(f.summary_times().contains(&of_other));
+    assert!(!f.summary_times().contains(&(CUSTOMER, at(1), at(2))));
+    assert_eq!(f.pending_times(), [of_other]);
+
+    // An observation of the earlier customer folded late leaves it alone.
+    let f = moved();
+    f.stored(&f.batch(C, Kind::DnsName, BORDER, observation()), old);
+    assert_eq!(f.summary_times(), [of_other]);
+    f.store.apply_dai_retention(old).unwrap();
+    assert!(f.summary_times().contains(&of_other));
+    assert!(!f.summary_times().contains(&(CUSTOMER, at(1), at(2))));
+}
+
+#[test]
+fn a_row_the_earlier_customer_left_in_a_later_slot_is_replaced() {
+    // The clock of the sensor was ahead of the server's at the move.
+    for now in [at(41), at(0) + 8 * DAY] {
+        let f = setup();
+        f.set_enabled(OTHER, true, at(-60));
+        f.cursors(&[C], at(-30));
+        f.store_slot(Kind::DnsName, BORDER, vec![dns("x", at(35), at(39), 1)]);
+        f.move_c(OTHER, MOVE);
+        let observation = vec![dns("x", at(36), at(37), 1)];
+        f.stored(&f.batch(C, Kind::DnsName, BORDER, observation), now);
+        assert_eq!(f.pending_times(), [(OTHER, at(36), at(37))]);
+        let stored: Vec<_> = f
+            .observations()
+            .into_iter()
+            .map(|(_, _, _, row)| (row.customer_id, row.first_seen, row.last_seen))
+            .chain(f.summary_times())
+            .collect();
+        assert_eq!(stored, [(OTHER, at(36), at(37))]);
+    }
+}
+
+#[test]
+fn the_collection_status_shows_nothing_from_before_the_move() {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    f.collect_c();
+    let status = |now| f.store.dai_collection_status(OTHER, now).unwrap();
+    f.move_c(OTHER, MOVE);
+    let assert_none = |now| {
+        let status = status(now);
+        let sensor = status.sensors.iter().find(|s| s.sensor == C).unwrap();
+        assert_eq!(sensor.last_record_time, None);
+        assert!(sensor.cursors.iter().all(|cursor| cursor.cursor >= BORDER));
+        assert!(status.catchup_gaps.is_empty(), "{:?}", status.catchup_gaps);
+        status
+    };
+    let status_now = assert_none(at(32));
+    for receipt in status_now.sites.iter().flat_map(|site| &site.receipts) {
+        assert_eq!((receipt.time, &receipt.sensor), (None, &None));
+    }
+
+    // The agent goes on sending the last record time it knows.
+    let mut batch = f.batch(C, Kind::DhcpLease, BORDER, vec![lease(at(36), None)]);
+    batch.last_record_time = Some(at(29));
+    f.stored(&batch, at(41));
+    assert_none(at(41));
+    let mut batch = f.batch(C, Kind::DhcpLease, at(40), Vec::new());
+    batch.last_record_time = Some(at(41));
+    f.stored(&batch, at(46));
+    let sensors = status(at(46)).sensors;
+    let sensor = sensors.iter().find(|s| s.sensor == C).unwrap();
+    assert_eq!(sensor.last_record_time, Some(at(41)));
+}
+
+#[test]
+fn an_evidence_gap_names_no_time_from_before_the_move() {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    f.collect_c();
+    // The resolver point is that of a waiting observation, too.
+    f.store.apply_dai_slot(C, at(-60), 1, at(31)).unwrap();
+    let compared = |customer| {
+        let dai = f.dai();
+        let snapshot = f.db().snapshot();
+        let view = dai.customer_view(&snapshot, customer).unwrap();
+        dai.collections(&snapshot, &view).unwrap()[C].compared
+    };
+    let time_of = |customer| compared(customer).map(|(time, _)| time);
+    // The cursor of the leases, whose slots before 12:25 were not sent.
+    assert_eq!(time_of(CUSTOMER), Some(at(-30)));
+    f.move_c(OTHER, MOVE);
+    assert_eq!(time_of(OTHER), None);
+
+    // A finished send lets the sensor count, while those of CUSTOMER still wait.
+    let mut batch = f.batch(C, Kind::DhcpLease, BORDER, vec![lease(at(36), None)]);
+    batch.last_record_time = Some(at(39));
+    f.stored(&batch, at(41));
+    assert_eq!(f.earliest(C, Kind::DnsName), Some(at(0)));
+    assert_eq!(time_of(OTHER), Some(BORDER));
+
+    // Nothing holds it back once all are applied.
+    for slot in [at(0), at(25), BORDER] {
+        f.store.apply_dai_slot(C, slot, 100, at(42)).unwrap();
+    }
+    assert_eq!(time_of(OTHER), Some(at(39)));
+}
+
+#[test]
+fn no_value_of_the_earlier_customer_is_merged() {
+    // In a slot of its own, in the summaries, and when retention folds.
+    let old = at(0) + 8 * DAY;
+    for (now, folded) in [(at(41), false), (old, false), (old, true)] {
+        let f = setup();
+        f.set_enabled(OTHER, true, at(-60));
+        f.cursors(&[C], at(-30));
+        // The clock of the sensor was ahead, so that the content, the time of the
+        // message included, can be the same.
+        let named = vec![lease(at(36), Some("pc"))];
+        f.store_slot(Kind::DhcpLease, BORDER, named);
+        if folded {
+            f.store.apply_dai_retention(old).unwrap();
+            assert_eq!(f.summary_times(), [(CUSTOMER, at(36), at(36))]);
+        }
+        f.move_c(OTHER, MOVE);
+        let unnamed = vec![lease(at(36), None)];
+        f.stored(&f.batch(C, Kind::DhcpLease, BORDER, unnamed), now);
+        let bodies: Vec<_> = f
+            .pending()
+            .into_iter()
+            .map(|(_, _, _, row)| row)
+            .chain(f.summaries())
+            .map(|row| (row.customer_id, row.body))
+            .chain(
+                f.observations()
+                    .into_iter()
+                    .map(|(_, _, _, row)| (row.customer_id, row.body)),
+            )
+            .collect();
+        let own = (OTHER, lease_body(at(36), None));
+        assert_eq!(bodies, [own.clone(), own], "{now} {folded}");
+    }
+}
+
+#[test]
+fn a_move_back_gives_nothing_of_the_time_between() {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    f.collect_c();
+    f.move_c(OTHER, MOVE);
+    f.cursors(&[C], at(32));
+    f.store_slot(Kind::DhcpLease, BORDER, vec![lease(at(36), Some("theirs"))]);
+    let epoch = f.sensor_state(C).epoch;
+    f.move_c(CUSTOMER, at(51));
+    f.assert_anew(epoch + 1, at(51), at(55));
+    let batch = f.batch(C, Kind::DhcpLease, at(40), vec![lease(at(41), None)]);
+    assert!(matches!(
+        f.store(&batch, at(52)),
+        DaiStoreOutcome::Resync { .. }
+    ));
+
+    // What was waiting for CUSTOMER from before is still its own.
+    for slot in [at(0), at(25), BORDER] {
+        f.store.apply_dai_slot(C, slot, 100, at(56)).unwrap();
+    }
+    assert!(f.pending().is_empty(), "{:?}", f.pending());
+    assert_eq!((f.devices(CUSTOMER), f.devices(OTHER)), (1, 0));
+}
+
+#[test]
+fn two_moves_within_one_slot_have_one_border() {
+    let f = setup();
+    f.collect_c();
+    let epoch = f.sensor_state(C).epoch;
+    f.move_c(OTHER, MOVE);
+    f.move_c(3, MOVE + MINUTE);
+    f.assert_anew(epoch + 2, MOVE + MINUTE, BORDER);
+    f.move_c(CUSTOMER, MOVE + 2 * MINUTE);
+    f.assert_anew(epoch + 3, MOVE + 2 * MINUTE, BORDER);
+    f.store_slot(Kind::DnsName, BORDER, vec![dns("x", at(36), at(36), 1)]);
+}
+
+#[test]
+fn a_rename_to_a_name_another_customer_had_starts_it_anew() {
+    let f = setup();
+    f.cursors(&[C, GONE], at(-30));
+    f.stored(&f.batch(GONE, Kind::DnsName, at(0), Vec::new()), at(6));
+    let gone = node_named(f.db(), "g");
+    node_table(f.db(), at(20)).remove(gone.id).unwrap();
+    let epoch = f.sensor_state(GONE).epoch;
+    let before_c = f.sensor_state(C).epoch;
+    edit_node(f.db(), "c", MOVE, |profile| {
+        profile.hostname = "g.example".to_string();
+        profile.customer_id = OTHER;
+    })
+    .unwrap();
+    assert_eq!(f.sensor_state(GONE).epoch, epoch + 1);
+    assert_eq!(f.sensor_state(GONE).first_cursor_time, Some(MOVE));
+    assert_eq!(f.row(GONE, Kind::DnsName).unwrap().cursor, BORDER);
+    assert_eq!(f.sensor_state(C).epoch, before_c);
+
+    // A name of its own takes the history of the old one, and so is one that
+    // moved, without rows.
+    let f = setup();
+    edit_node(f.db(), "c", MOVE, |profile| {
+        profile.hostname = "new.example".to_string();
+        profile.customer_id = OTHER;
+    })
+    .unwrap();
+    let new = "piglet.new.example";
+    assert_eq!(f.row(new, Kind::DnsName), None);
+    let entries = f.cursors(&[new], at(32)).entries;
+    assert!(!entries.is_empty() && entries.iter().all(|entry| entry.cursor == BORDER));
+}
+
+#[test]
+fn a_closed_name_starts_anew_when_a_node_gives_it_again() {
+    let f = setup();
+    f.collect_c();
+    let of_c = || {
+        let mut rows = f.state_rows().concat();
+        rows.retain(|(key, _)| key.starts_with(&sensor_key(C)));
+        rows
+    };
+    let before = of_c();
+    let epoch = f.sensor_state(C).epoch;
+    // The write closes the old name, which no node gives after it.
+    edit_node(f.db(), "c", MOVE - 10 * MINUTE, |profile| {
+        profile.hostname = "new.example".to_string();
+        profile.customer_id = OTHER;
+    })
+    .unwrap();
+    assert_eq!(of_c(), before);
+
+    // The closed time belongs to nobody, so the earlier customer doesn't go on
+    // from where it was.
+    node_table(f.db(), MOVE)
+        .put(&node("again", CUSTOMER, "c.example"))
+        .unwrap();
+    f.assert_anew(epoch + 1, MOVE, BORDER);
+}
+
+#[test]
+fn only_a_move_changes_the_state() {
+    let f = setup();
+    f.collect_c();
+    let before = f.state_rows();
+    edit_node(f.db(), "c", MOVE, |profile| {
+        profile.description = "moved to another rack".to_string();
+    })
+    .unwrap();
+    assert_eq!(f.state_rows(), before);
+    // Removed, and added again for the same customer.
+    replace_node(f.db(), "c", CUSTOMER, MOVE);
+    assert_eq!(f.state_rows(), before);
+    // Renamed for the same customer.
+    edit_node(f.db(), "c", MOVE, |profile| {
+        profile.hostname = "c2.example".to_string();
+    })
+    .unwrap();
+    assert_eq!(f.state_rows(), before);
+    edit_node(f.db(), "c", MOVE, |profile| {
+        profile.hostname = "c.example".to_string();
+    })
+    .unwrap();
+    assert_eq!(f.state_rows(), before);
+    // A new name.
+    node_table(f.db(), MOVE)
+        .put(&node("n", OTHER, "n.example"))
+        .unwrap();
+    assert_eq!(f.state_rows(), before);
+    // A removal alone.
+    let id = node_named(f.db(), "c").id;
+    node_table(f.db(), MOVE).remove(id).unwrap();
+    assert_eq!(f.state_rows(), before);
+}
+
+#[test]
+fn a_node_write_that_does_not_commit_changes_nothing() {
+    let f = setup();
+    f.collect_c();
+    let before = f.dump();
+    // Refused, as the hostname is in use.
+    let refused = edit_node(f.db(), "c", MOVE, |profile| {
+        profile.customer_id = OTHER;
+        profile.hostname = "a.example".to_string();
+    });
+    assert!(refused.is_err());
+    assert_eq!(f.dump(), before);
+
+    // Failed before the commit.
+    let node = node_named(f.db(), "c");
+    let old = crate::NodeUpdate::from(node.clone());
+    let mut new = crate::NodeUpdate::from(node.clone());
+    new.profile.as_mut().unwrap().customer_id = OTHER;
+    let mut nodes = node_table(f.db(), MOVE);
+    nodes.set_before_commit_hook(Some(Box::new(|| anyhow::bail!("the disk is full"))));
+    assert!(nodes.update(node.id, &old, &new).is_err());
+    assert_eq!(f.dump(), before);
+}
+
+#[test]
+fn deleting_a_customer_removes_what_waits_of_a_moved_sensor() {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    f.collect_c();
+    // A summary of CUSTOMER, and a resolver point at its earliest slot.
+    let old = at(0) - 8 * DAY;
+    f.stored(
+        &f.batch(C, Kind::Kerberos, old, vec![kerberos(old, old)]),
+        at(31),
+    );
+    f.store.apply_dai_slot(C, at(-60), 1, at(31)).unwrap();
+    f.move_c(OTHER, MOVE);
+    f.store_slot(Kind::DnsName, BORDER, vec![dns("x", at(36), at(36), 1)]);
+    f.store_slot(Kind::DnsName, at(40), vec![dns("y", at(41), at(41), 1)]);
+    let point = || -> Option<i64> {
+        let dai = f.dai();
+        dai.read(|txn| Dai::get_row(txn, &dai.resolver_points, &resolver_point_key(C)))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(point(), Some(old));
+    assert_eq!(f.summary_times(), [(CUSTOMER, old, old)]);
+
+    // Neither the caller nor a site names C.
+    f.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
+    assert_eq!(
+        f.pending_times(),
+        [(OTHER, at(36), at(36)), (OTHER, at(41), at(41))]
+    );
+    assert_eq!(f.summary_times(), []);
+    assert_eq!(f.earliest(C, Kind::Kerberos), None);
+    assert_eq!(f.earliest(C, Kind::DhcpLease), None);
+    assert_eq!(f.earliest(C, Kind::DnsName), Some(BORDER));
+    assert_eq!(point(), Some(BORDER));
+    // Nor does retention make a summary of it later.
+    f.store.apply_dai_retention(at(0) + 8 * DAY).unwrap();
+    assert!(
+        f.summary_times()
+            .iter()
+            .all(|(customer, ..)| *customer == OTHER)
+    );
+    assert_eq!(f.summary_times().len(), 2);
+}
+
+#[test]
+fn a_restore_moves_no_cursor_before_the_border() {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    f.collect_c();
+    f.move_c(OTHER, MOVE);
+    f.cursors(&[C], at(32));
+    for slot in [BORDER, at(40), at(45)] {
+        f.store_slot(Kind::DnsName, slot, Vec::new());
+    }
+    assert_eq!(f.row(C, Kind::DnsName).unwrap().cursor, at(50));
+    f.dai().after_restore(at(60)).unwrap();
+    for entry in f.cursors(&[C], at(60)).entries {
+        assert_eq!((entry.cursor, entry.read_floor), (BORDER, BORDER));
+    }
+}
+
+#[test]
+fn a_store_and_a_cursor_read_racing_a_move_follow_it() {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    f.collect_c();
+    let batch = f.batch(C, Kind::DnsName, at(5), vec![dns("z", at(6), at(6), 1)]);
+    set_before_commit_hook(Box::new(|db| give_c_to(db, Via::Update, OTHER, MOVE)));
+    assert!(matches!(
+        f.store(&batch, at(31)),
+        DaiStoreOutcome::Resync { .. }
+    ));
+    assert_eq!(
+        f.row(C, Kind::DnsName),
+        Some(CursorRow::at(BORDER).unwrap())
+    );
+
+    let f = setup();
+    set_before_commit_hook(Box::new(|db| give_c_to(db, Via::Update, OTHER, MOVE)));
+    let entries = f.cursors(&[C], at(30)).entries;
+    assert!(!entries.is_empty() && entries.iter().all(|entry| entry.cursor == BORDER));
+    assert_eq!(f.sensor_state(C).first_cursor_time, Some(MOVE));
+}

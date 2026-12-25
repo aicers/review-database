@@ -22,6 +22,7 @@ use super::{
     ModelRuns, SensorCustomerTable, TableIter as TI, TimeSeriesGenerationPolicy,
     TrainingDefinitions,
     agent::{SensorRole, sensor_hostname, sensor_role},
+    dai::Dai,
     engine_instance::{self, EngineDetectorRef, EngineDocumentError, EngineDocumentWrite},
     sensor_customer::SensorHost,
 };
@@ -395,6 +396,27 @@ impl<'d> Table<'d> {
         }))
     }
 
+    /// Records, within `txn`, a write of a node that gave the sensor name
+    /// `before` and gives `after`, in the history of [`SensorCustomerTable`]. If
+    /// that moves the name to another customer, the device identification of the
+    /// sensor starts anew.
+    fn record_sensor_host(
+        &self,
+        txn: &rocksdb::Transaction<OptimisticTransactionDB>,
+        before: Option<&SensorHost>,
+        after: Option<&SensorHost>,
+    ) -> Result<()> {
+        let moved = self
+            .sensor_customers
+            .record(txn, before, after, || self.now())?;
+        if let Some((after, time)) = after.zip(moved) {
+            Dai::open(self.node.raw().db())
+                .context("the device identification tables must exist")?
+                .start_sensor_anew(txn, &after.name, time)?;
+        }
+        Ok(())
+    }
+
     /// Detaches, within `txn`, the records an agent leaves behind when it is
     /// removed from node `node_id`: the runs its instance performs fail with
     /// the reason "instance removed", a clone among them removing the target
@@ -761,7 +783,8 @@ impl<'d> Table<'d> {
     /// the customer of the node's applied profile, else of its draft profile.
     ///
     /// The customer of the node's sensor name is recorded, in the same
-    /// transaction, as [`SensorCustomerTable`] describes.
+    /// transaction, as [`SensorCustomerTable`] describes. If the name had another
+    /// customer before, the device identification of the sensor starts anew in it.
     ///
     /// # Errors
     ///
@@ -845,8 +868,7 @@ impl<'d> Table<'d> {
                 entry.profile.as_ref(),
                 entry.agents.iter().map(|agent| &agent.key),
             )?;
-            self.sensor_customers
-                .record(&txn, None, after.as_ref(), || self.now())?;
+            self.record_sensor_host(&txn, None, after.as_ref())?;
 
             #[cfg(test)]
             self.run_before_commit_hook()?;
@@ -927,8 +949,7 @@ impl<'d> Table<'d> {
                 .get_by_id_in_transaction(id, &txn)?
                 .ok_or_else(|| anyhow::anyhow!("No such id"))?;
             let before = self.sensor_host(&txn, id, inner.profile.as_ref(), &inner.agents)?;
-            self.sensor_customers
-                .record(&txn, before.as_ref(), None, || self.now())?;
+            self.record_sensor_host(&txn, before.as_ref(), None)?;
             for agent in &inner.agents {
                 let mut key = id.to_be_bytes().to_vec();
                 key.extend(agent.as_bytes());
@@ -994,7 +1015,9 @@ impl<'d> Table<'d> {
     /// its `config` completed where completion ran.
     ///
     /// A change of the customer of the node's sensor name, or of the name, is
-    /// recorded in the same transaction as [`SensorCustomerTable`] describes.
+    /// recorded in the same transaction as [`SensorCustomerTable`] describes. If the
+    /// name thereby gets another customer than the last it had, the device
+    /// identification of the sensor starts anew in that transaction too.
     ///
     /// # Errors
     ///
@@ -1457,8 +1480,7 @@ impl<'d> Table<'d> {
 
             let after =
                 self.sensor_host(&txn, id, new_inner.profile.as_ref(), &new_inner.agents)?;
-            self.sensor_customers
-                .record(&txn, before.as_ref(), after.as_ref(), || self.now())?;
+            self.record_sensor_host(&txn, before.as_ref(), after.as_ref())?;
 
             #[cfg(test)]
             self.run_before_commit_hook()?;

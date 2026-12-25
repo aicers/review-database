@@ -161,6 +161,40 @@
 //! node table names the sensor for exactly one customer; a name it gives
 //! for no customer, or for two or more, is not a *customer sensor*.
 //!
+//! ## Moving a sensor to another customer
+//!
+//! A sensor name *moves* when a write of a node gives it to another customer than
+//! the last one it had: when [`SensorCustomerTable`](crate::SensorCustomerTable)
+//! gets a new entry for a name with an earlier entry of another customer, or of
+//! none. A new name, a removal alone and the same customer again are no move. The
+//! records of the time before the move are those of the earlier customer, and are
+//! never stored for the new one.
+//!
+//! The **time of the move** is that of the entry. The **border** is the start of
+//! the first slot that begins at or after it, so that no slot holds records of
+//! both customers.
+//!
+//! - **At once,** in the transaction of the write of the node: every cursor row of
+//!   the sensor, of whatever kind, is set to the border as if created there; the
+//!   first cursor time, if there is one, becomes the time of the move, so that the
+//!   range days to collect begin with the day after it; the configuration epoch is
+//!   incremented; and the last record time, the last store times and the catch-up
+//!   gaps are cleared.
+//! - **Slots.** A part of a slot from before the border is answered with a resync,
+//!   and nothing of it is stored. No cursor row is ever created at or moved to a
+//!   time before the border.
+//! - **Range days.** Nothing is stored or recorded for the day of the move and
+//!   those before it.
+//! - **Pending observations and summaries** name the customer they belong to. A
+//!   pending one of another customer than the sensor has now is deleted unapplied,
+//!   and a summary of another customer is replaced, never merged with.
+//!
+//! What the earlier customer has learned stays: its devices, their history, its
+//! counts per day and its coverage. Slots and days from before the move that were
+//! not read by then are collected for nobody. The state that is cleared is cleared
+//! for the earlier customer too: while a site of it still lists a channel of the
+//! sensor, its evidence gaps and collection status go by the state since the move.
+//!
 //! # Host evidence
 //!
 //! Evidence also comes from the records endpoints produce, which one agent
@@ -2529,6 +2563,9 @@ impl Store {
     /// The customer's sensors here are those the node table gives the
     /// customer at the write; a sensor a site of the customer still lists
     /// but the node table gives another customer keeps its rows as they are.
+    /// While the border of a sensor's move to the customer lies after the time
+    /// of the write, its rows are set to the border instead; see "Moving a
+    /// sensor to another customer" in the module documentation of `dai`.
     ///
     /// Turning `device_account_identification` on also clears, in the same
     /// transaction, the customer's recompute progress, so that
@@ -3236,9 +3273,11 @@ impl Store {
     /// sends, staged parts, catch-up gaps, sensor kind states, earliest
     /// pending slots, observations, summaries, range days and pending
     /// observations of the names it owns, each name's resolver point after
-    /// its pending observations, and, for a name it collected that the node
-    /// table shows as a sensor of another customer, the observations naming
-    /// this customer; every sensor site history row of the customer, and
+    /// its pending observations, and then the observations, summaries and
+    /// pending observations that name this customer of every other sensor, as
+    /// one that has moved to another customer, whose earliest pending slots and
+    /// resolver point, if it has one, it determines anew in the same
+    /// transaction; every sensor site history row of the customer, and
     /// the sensor state rows of the names it owns; the customer's address
     /// activity, range blocks, range subnets and ignored ranges; the
     /// customer's devices, device identifiers and device aliases; its
@@ -3358,9 +3397,14 @@ impl Store {
     /// effective enable time of the kind (the later of the kind's
     /// `enabled_at` and the last-enabled time; see
     /// [`dai_settings`](Self::dai_settings)), and its cursor the start of the
-    /// slot holding the read floor. The first
-    /// time a sensor gets cursor rows, `now` is recorded as its first cursor
-    /// time. The read reads the settings of each customer of the sensors for
+    /// slot holding the read floor. While the border of the sensor's last move
+    /// to another customer lies after that read floor, both are the border. The
+    /// first time a sensor gets cursor rows, `now` is recorded as its first
+    /// cursor time. A move of the sensor to another customer sets its existing
+    /// rows to the border, with no mark, and its first cursor time to the time
+    /// of the move, so no slot, mark or range day from before the move is
+    /// listed; see "Moving a sensor to another customer" in the module
+    /// documentation of `dai`. The read reads the settings of each customer of the sensors for
     /// update, and, before it creates a row for a customer's sensor, reads
     /// and increments the customer's `dai site policy guard` row, so a
     /// creation racing a settings write that turns device identification or
@@ -3376,6 +3420,9 @@ impl Store {
 
     /// Returns the first cursor time of `sensor`: the `now` of the cursor
     /// read that created its first cursor row, or `None` if none did.
+    ///
+    /// It changes afterwards only when the sensor moves to another customer, to
+    /// the time of the move.
     ///
     /// # Errors
     ///
@@ -3393,15 +3440,17 @@ impl Store {
     /// 1. If the send (sensor, kind, slot start, `send_id`) is finished under
     ///    the current restore generation, the outcome is
     ///    [`DaiStoreOutcome::Stored`] with the marks it returned, and nothing
-    ///    is written.
+    ///    is written. This does not hold for a slot from before the border of
+    ///    the sensor's last move to another customer.
     /// 2. If the sensor is not a customer sensor, or its customer has device
     ///    identification off, the outcome is
     ///    [`DaiStoreOutcome::NotCollected`], and nothing is written.
     /// 3. An invalid field is refused with a
     ///    [`DaiBatchError`](crate::DaiBatchError), writing nothing.
     /// 4. If the batch's restore generation, configuration epoch or network
-    ///    digest is not the current one, or the sensor has no cursor row for
-    ///    the batch kind or the kind of a late slot, the outcome is
+    ///    digest is not the current one, or its slot starts before the border
+    ///    of the sensor's last move to another customer, or the sensor has no
+    ///    cursor row for the batch kind or the kind of a late slot, the outcome is
     ///    [`DaiStoreOutcome::Resync`], and nothing is written.
     /// 5. If the send has earlier parts whose part count, check values or
     ///    send metadata differ from this part's, the send and its staged
@@ -3417,7 +3466,14 @@ impl Store {
     ///    with the marks assigned to the late slots. An observation of a slot
     ///    that started more than 7 days before `now` widens the summary
     ///    instead of a per-slot row, first folding into it the slot's
-    ///    per-slot row that retention has not folded yet.
+    ///    per-slot row that retention has not folded yet. A stored row of
+    ///    another customer is replaced and not merged with.
+    ///
+    /// A late slot from before the border of the sensor's last move to another
+    /// customer gets a mark in the answer too, but neither the mark nor the delay
+    /// is stored, so no cursor read lists it. A last record time from before that
+    /// move is ignored. See "Moving a sensor to another customer" in the module
+    /// documentation of `dai`.
     ///
     /// Observations that differ only in the channel they name, or in whether they
     /// name one, are stored apart, on every path. Each is stored, and its address
@@ -3473,9 +3529,12 @@ impl Store {
     /// its name, the period is 180 days.
     ///
     /// It folds the per-slot observations whose slot started more than 7
-    /// days ago into the summaries, those of each channel apart; deletes the pending observations whose
+    /// days ago into the summaries, those of each channel apart, and never merges
+    /// those of two customers: a summary of another customer is replaced, but one of
+    /// the sensor's current customer stays and the observation of an earlier one is
+    /// dropped; deletes the pending observations whose
     /// slot started more than 30 days ago, counting each as not applied for
-    /// its sensor's current customer, and, in the transaction that deletes a
+    /// the customer it belongs to, and, in the transaction that deletes a
     /// sensor's expired pending observations, recomputes its earliest
     /// pending slots and rewrites its resolver point, if it has one, as
     /// [`apply_dai_slot`](Self::apply_dai_slot) computes it; deletes the
@@ -3681,7 +3740,8 @@ impl Store {
     /// seen), so the observations of a slot already folded into the
     /// summaries apply too. The customer is the sensor's current customer;
     /// the pending observations of a sensor that is not a customer sensor
-    /// are deleted unapplied with a warning. The customer's settings are
+    /// are deleted unapplied with a warning, and so are those of an earlier
+    /// customer of the sensor. The customer's settings are
     /// read at apply time and apply to this application only; device
     /// identification being off does not stop it.
     ///
@@ -4973,7 +5033,9 @@ impl Store {
     ///   earliest pending slots of the kinds the customer has on. A stored
     ///   resolver point that only earliest pending slots of kinds the
     ///   customer has off hold back (no kind on has one at or before it)
-    ///   is replaced the same way. A site's compared time at a
+    ///   is replaced the same way. A resolver point or an earliest pending slot
+    ///   from before the border of the sensor's last move to another customer
+    ///   counts as the border. A site's compared time at a
     ///   time `u` is the earliest compared time among the sensors that belong
     ///   to the site at `u`, by their own site or by that of a listed channel,
     ///   and whose last received record time is within
@@ -6086,6 +6148,9 @@ impl Store {
     /// [`apply_dai_slot`](Self::apply_dai_slot)); and the number of candidate
     /// ranges, those from host evidence included, as
     /// [`dai_range_candidates`](Self::dai_range_candidates) computes them.
+    ///
+    /// A sensor that has moved to another customer has no last received record
+    /// time, no receipt and no catch-up gap from before the move, as a new one.
     ///
     /// Storage sensors, as [`dai_resolve`](Self::dai_resolve) tells them, are
     /// left out of the sensors, the catch-up gaps and each site's receipts,

@@ -136,7 +136,9 @@ fn populate(store: &Store) {
         ("s1", CUSTOMER, "s.example"),
         ("s2", OTHER, "s2.example"),
     ] {
-        store.node_map().put(&node(name, customer, host)).unwrap();
+        let mut nodes = store.node_map();
+        nodes.set_clock(NOW - 60 * DAY);
+        nodes.put(&node(name, customer, host)).unwrap();
     }
     // The node table refuses a hostname in use, so the second node giving
     // the shared name is written as a stored row would hold it.
@@ -1145,7 +1147,8 @@ fn blocks_are_stored_under_the_customer_at_the_send() {
     let f = setup();
     let date = TODAY - 1;
     let (version, token) = f.grant(C, date, NOW);
-    change_node(&f, "c", OTHER);
+    // A day after that of the move is OTHER's.
+    change_node(&f, "c", OTHER, NOW - 2 * DAY);
     f.stored(
         &f.day(
             C,
@@ -2112,9 +2115,10 @@ fn retention_removes_the_rows_older_than_30_days() {
     assert_eq!(days, [TODAY - 30]);
 }
 
-/// Moves the node named `name` to `customer`.
-fn change_node(f: &Fixture, name: &str, customer: u32) {
+/// Moves the node named `name` to `customer` at `time`.
+fn change_node(f: &Fixture, name: &str, customer: u32, time: i64) {
     let mut nodes = f.store.node_map();
+    nodes.set_clock(time);
     let node = nodes
         .iter(rocksdb::Direction::Forward, None)
         .map(Result::unwrap)
@@ -2148,8 +2152,8 @@ fn deleting_a_customer_removes_its_range_rows_only() {
     f.store
         .ignore_dai_range(OTHER, net("10.1.0.0/24"), "bob", NOW)
         .unwrap();
-    // C moves to OTHER's node: its unit rows are OTHER's now.
-    change_node(&f, "c", OTHER);
+    // C moves to OTHER's node: its unit rows stay with it.
+    change_node(&f, "c", OTHER, NOW);
     let c_day = f.day_row(C, date);
     let d_day = f.day_row(D, date);
     let of = |family: &str, customer: u32| -> Vec<RawRow> {
@@ -2193,4 +2197,115 @@ fn deleting_a_customer_removes_its_range_rows_only() {
     let after = f.dump();
     f.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
     assert_eq!(f.dump(), after);
+}
+
+// ---- Moving a sensor to another customer ----
+
+#[test]
+fn a_day_up_to_that_of_the_move_is_not_stored() {
+    let f = setup();
+    let moved = TODAY - 2;
+    let counts = || vec![block("10.1.0.0/24", 1, 1, false)];
+    f.store_day(C, moved - 1, counts(), &["10.1.0.0/23"], NOW);
+    let of_customer = f.blocks(CUSTOMER, C, moved - 1);
+    let (version, token) = f.grant(C, moved, NOW);
+    // Two minutes before midnight, when the border lies in the next day.
+    change_node(&f, "c", OTHER, (i64::from(moved) + 1) * DAY - 2 * MINUTE);
+
+    let before = f.dump();
+    f.stored(
+        &f.day(C, moved, version, token, counts(), &["10.1.0.0/23"]),
+        NOW,
+    );
+    assert_eq!(f.dump(), before);
+    // Also under a lease of the new customer, and as a replacement.
+    f.store_day(C, moved, counts(), &["10.1.0.0/23"], NOW + HOUR);
+    f.store_day(C, moved - 1, counts(), &["10.1.0.0/23"], NOW + HOUR);
+    assert_eq!(f.day_row(C, moved).unwrap().stored_version, None);
+    for date in [moved - 1, moved] {
+        assert_eq!(f.blocks(OTHER, C, date), Vec::new());
+        assert_eq!(f.subnets(OTHER, C, date), Vec::new());
+    }
+    assert_eq!(f.blocks(CUSTOMER, C, moved - 1), of_customer);
+
+    f.store_day(C, moved + 1, counts(), &["10.1.0.0/23"], NOW);
+    assert_eq!(f.blocks(OTHER, C, moved + 1).len(), 1);
+}
+
+#[test]
+fn a_late_report_records_nothing_of_a_day_up_to_that_of_the_move() {
+    let f = setup();
+    let moved = TODAY - 2;
+    change_node(&f, "c", OTHER, i64::from(moved) * DAY + 12 * HOUR);
+    let before = f.dump();
+    let earlier = [(moved - 1, HOUR), (moved, HOUR)];
+    let subnets = [(moved - 1, "10.1.0.0/22"), (moved, "10.1.0.0/22")];
+    assert_eq!(f.late(C, &earlier, &subnets), Vec::new());
+    assert_eq!(f.dump(), before);
+
+    let days = [(moved, HOUR), (moved + 1, HOUR)];
+    let subnets = [(moved, "10.1.0.0/22"), (moved + 1, "10.2.0.0/22")];
+    let marks = f.late(C, &days, &subnets);
+    let dates: Vec<i32> = marks.iter().map(|mark| mark.date).collect();
+    assert_eq!(dates, [moved + 1]);
+    assert_eq!(f.day_row(C, moved), None);
+    assert_eq!(
+        f.day_row(C, moved + 1).unwrap().late_subnets,
+        BTreeSet::from([net("10.2.0.0/22")])
+    );
+}
+
+#[test]
+fn a_late_subnet_widens_only_the_ranges_of_the_customer_of_its_day() {
+    let f = setup();
+    let blocks = [("10.1.1.0/24", 1)];
+    let of = |customer| ranges(&f.store.dai_range_candidates(customer, NOW).unwrap());
+    let noon = |date: i32| i64::from(date) * DAY + 12 * HOUR;
+    // C is CUSTOMER's up to TODAY - 9, OTHER's up to TODAY - 5, and CUSTOMER's
+    // again. Each reports a late subnet of its last day of its own, that of a
+    // move, before the move.
+    store_on(&f, C, &[TODAY - 12, TODAY - 11, TODAY - 10], &blocks, &[]);
+    f.late(C, &[], &[(TODAY - 12, "10.1.0.0/20")]);
+    f.late(C, &[], &[(TODAY - 9, "10.1.0.0/19")]);
+    let own = of(CUSTOMER);
+    assert_eq!(own, [net("10.1.0.0/20")]);
+
+    change_node(&f, "c", OTHER, noon(TODAY - 9));
+    assert_eq!(of(CUSTOMER), own);
+    store_on(&f, C, &[TODAY - 8, TODAY - 7, TODAY - 6], &blocks, &[]);
+    assert_eq!(of(OTHER), [net("10.1.1.0/24")]);
+    f.late(C, &[], &[(TODAY - 8, "10.1.0.0/22")]);
+    f.late(C, &[], &[(TODAY - 5, "10.1.0.0/18")]);
+    assert_eq!(of(OTHER), [net("10.1.0.0/22")]);
+    assert_eq!(of(CUSTOMER), own);
+
+    change_node(&f, "c", CUSTOMER, noon(TODAY - 5));
+    store_on(&f, C, &[TODAY - 4, TODAY - 3, TODAY - 2], &blocks, &[]);
+    // From TODAY - 9 on, also the subnet of that day counts for CUSTOMER.
+    assert_eq!(of(CUSTOMER), [net("10.1.0.0/19"), net("10.1.0.0/20")]);
+    assert_eq!(of(OTHER), [net("10.1.0.0/22")]);
+}
+
+#[test]
+fn a_restore_marks_no_day_up_to_that_of_the_move() {
+    let f = setup();
+    let moved = TODAY - 2;
+    f.store
+        .dai_cursors(&[C.to_string()], NOW - 10 * DAY)
+        .unwrap();
+    store_on(&f, C, &[moved - 1, moved], &[("10.1.1.0/24", 1)], &[]);
+    change_node(&f, "c", OTHER, i64::from(moved) * DAY + 12 * HOUR);
+    store_on(&f, C, &[moved + 1], &[("10.1.1.0/24", 1)], &[]);
+    f.dai().after_restore(NOW).unwrap();
+    let marked: Vec<bool> = [moved - 1, moved, moved + 1]
+        .iter()
+        .map(|date| f.day_row(C, *date).unwrap().mark.is_some())
+        .collect();
+    assert_eq!(marked, [false, false, true]);
+    let listed = f
+        .store
+        .dai_cursors(&[C.to_string()], NOW)
+        .unwrap()
+        .range_days;
+    assert_eq!(listed_dates(&listed, C), [moved + 1]);
 }

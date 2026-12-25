@@ -266,16 +266,19 @@ pub(super) struct ObservationRow {
 /// The stored value of a `dai observation summaries` or `dai pending` row.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct SeenRow {
+    /// The customer the sensor belonged to when the observation was stored.
+    pub(super) customer_id: u32,
     pub(super) body: DaiObservationBody,
     pub(super) first_seen: i64,
     pub(super) last_seen: i64,
 }
 
 impl SeenRow {
-    /// Returns `self` widened by an observation of `body` seen from `first`
-    /// to `last`, by the upsert rules.
+    /// Returns `self` widened by an observation of the same customer, of `body`
+    /// and seen from `first` to `last`, by the upsert rules.
     pub(super) fn widened(&self, body: &DaiObservationBody, first: i64, last: i64) -> Self {
         Self {
+            customer_id: self.customer_id,
             body: merge_body(&self.body, body),
             first_seen: self.first_seen.min(first),
             last_seen: self.last_seen.max(last),
@@ -787,10 +790,14 @@ impl Dai<'_> {
         let restore_generation = self.current_generation(txn)?;
         let stored: Option<SendRow> = Self::get_row(txn, &self.slot_sends, send)?;
 
-        // 1. A repeated part of a send finished under this generation.
+        // 1. A repeated part of a send finished under this generation, unless
+        // the sensor has moved to another customer since its slot.
         if let Some(row) = &stored
             && row.finished
             && row.restore_generation == restore_generation
+            && !self
+                .sensor_state_for_update(txn, &batch.sensor)?
+                .is_before_border(batch.slot_start)
         {
             let marks = row.marks.clone();
             return Ok((
@@ -817,7 +824,9 @@ impl Dai<'_> {
         // 3. Invalid fields.
         let slot_end = check_batch(batch)?;
 
-        // 4. A part counted against another state.
+        // 4. A part counted against another state, or of a slot from before the
+        // sensor moved to this customer. An agent can count such a slot under
+        // the new epoch, as it takes that before it has new cursors.
         let resync = Ok((DaiStoreOutcome::Resync { restore_generation }, false));
         let mut state = self.sensor_state_for_update(txn, &batch.sensor)?;
         let networks = OwnedNetworkTable::open(self.db)
@@ -827,6 +836,7 @@ impl Dai<'_> {
         if batch.restore_generation != restore_generation
             || batch.config_epoch != state.epoch
             || batch.network_digest != digest
+            || state.is_before_border(batch.slot_start)
         {
             return resync;
         }
@@ -947,6 +957,7 @@ impl Dai<'_> {
     /// With `kind_enabled` false, the batch kind is disabled for the
     /// customer and every observation of the send is filtered.
     #[allow(clippy::too_many_arguments)] // The state of one send, passed apart to borrow it.
+    #[allow(clippy::too_many_lines)] // The steps of one send, in their documented order.
     fn finish(
         &self,
         txn: &Txn<'_>,
@@ -1048,10 +1059,17 @@ impl Dai<'_> {
             let (_, row) = cursors
                 .get_mut(&kind_number(late.kind))
                 .context("the cursor row of a late-slot kind is read")?;
-            row.record_delay(today, late.delay_ns.max(0));
+            // A slot of an earlier customer is not to be sent again. It gets a
+            // mark only because the protocol asks for one per late slot.
+            let is_of_earlier_customer = state.is_before_border(late.slot_start);
+            if !is_of_earlier_customer {
+                row.record_delay(today, late.delay_ns.max(0));
+            }
             if marked.insert((kind_number(late.kind), late.slot_start)) {
                 let mark = state.take_mark();
-                row.marks.insert(late.slot_start, mark);
+                if !is_of_earlier_customer {
+                    row.marks.insert(late.slot_start, mark);
+                }
                 marks.push(DaiReextractMark {
                     kind: late.kind,
                     slot_start: late.slot_start,
@@ -1060,8 +1078,12 @@ impl Dai<'_> {
             }
         }
 
-        // State.
-        state.last_record_time = match (state.last_record_time, batch.last_record_time) {
+        // State. An agent goes on sending the last record time it knows, also
+        // one from before the sensor moved to this customer.
+        let last_record_time = batch
+            .last_record_time
+            .filter(|time| !state.is_before_move(*time));
+        state.last_record_time = match (state.last_record_time, last_record_time) {
             (Some(stored), Some(new)) => Some(stored.max(new)),
             (stored, new) => stored.or(new),
         };
@@ -1081,6 +1103,9 @@ impl Dai<'_> {
     /// A per-slot row retention has not folded yet is folded here first, so
     /// the summary and the pending row start from what the slot already
     /// stored rather than losing a filled value to this observation.
+    ///
+    /// A summary or a per-slot row of another customer is replaced and gives
+    /// nothing to the observation.
     fn upsert_summary(
         &self,
         txn: &Txn<'_>,
@@ -1096,12 +1121,18 @@ impl Dai<'_> {
         let summary: Option<SeenRow> = Self::get_row(txn, &self.summaries, &key)?;
         let slot_key = observation_key(sensor, kind, at.slot_start, hash, channel);
         let slot_row: Option<ObservationRow> = Self::get_row(txn, &self.observations, &slot_key)?;
+        if slot_row.is_some() {
+            Self::delete_row(txn, &self.observations, &slot_key)?;
+        }
+        let summary = summary.filter(|row| row.customer_id == at.customer);
+        let slot_row = slot_row.filter(|row| row.customer_id == at.customer);
         let stored = match (&summary, &slot_row) {
             (Some(summary), Some(row)) => {
                 Some(summary.widened(&row.body, row.first_seen, row.last_seen))
             }
             (Some(summary), None) => Some(summary.clone()),
             (None, Some(row)) => Some(SeenRow {
+                customer_id: at.customer,
                 body: row.body.clone(),
                 first_seen: row.first_seen,
                 last_seen: row.last_seen,
@@ -1110,15 +1141,13 @@ impl Dai<'_> {
         };
         let merged = stored.as_ref().map_or_else(
             || SeenRow {
+                customer_id: at.customer,
                 body: observation.body.clone(),
                 first_seen: first,
                 last_seen: last,
             },
             |stored| stored.widened(&observation.body, first, last),
         );
-        if slot_row.is_some() {
-            Self::delete_row(txn, &self.observations, &slot_key)?;
-        }
         if summary.as_ref() != Some(&merged) {
             Self::put_row(txn, &self.summaries, &key, &merged)?;
         }
@@ -1144,7 +1173,9 @@ impl Dai<'_> {
             self.upsert_summary(txn, at, &hash, observation)?
         } else {
             let key = observation_key(sensor, kind, at.slot_start, &hash, channel);
-            let existing: Option<ObservationRow> = Self::get_row(txn, &self.observations, &key)?;
+            // A row of another customer is replaced, not merged with.
+            let existing = Self::get_row::<ObservationRow>(txn, &self.observations, &key)?
+                .filter(|row| row.customer_id == at.customer);
             let merged = match &existing {
                 None => ObservationRow {
                     customer_id: at.customer,
@@ -1194,12 +1225,13 @@ impl Dai<'_> {
             let key = pending_key(sensor, at.slot_start, kind, &hash, channel);
             let existing: Option<SeenRow> = Self::get_row(txn, &self.pending, &key)?;
             let mut pending = SeenRow {
+                customer_id: at.customer,
                 body,
                 first_seen: first,
                 last_seen: last,
             };
             if at.summary_only
-                && let Some(existing) = existing
+                && let Some(existing) = existing.filter(|row| row.customer_id == at.customer)
             {
                 pending.first_seen = pending.first_seen.min(existing.first_seen);
                 pending.last_seen = pending.last_seen.max(existing.last_seen);

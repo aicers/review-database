@@ -820,8 +820,7 @@ fn deleting_a_customer_removes_its_channels_and_history() {
     )
     .unwrap();
     let names = dai.deletion_names(CUSTOMER, &[]).unwrap();
-    assert_eq!(names.own, BTreeSet::from([A.to_string(), B.to_string()]));
-    assert_eq!(names.collected_of_others, BTreeSet::from([C.to_string()]));
+    assert_eq!(names, BTreeSet::from([A.to_string(), B.to_string()]));
     let others = other_rows(&f);
     assert!(f.store.dai_sensor_config_epoch(B).unwrap() > 0);
 
