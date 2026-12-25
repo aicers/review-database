@@ -402,10 +402,10 @@ impl Dai<'_> {
 
     // ---- Customer deletion ----
 
-    /// Deletes the sensor-keyed observation and range day rows of `names`, the
-    /// names the deletion owns, with their resolver points after their pending
-    /// rows, and then the observations, summaries and pending observations of
-    /// the customer that are left, of whatever sensor.
+    /// Deletes the sensor-keyed observation rows of `names`, the names the
+    /// deletion owns, with their resolver points after their pending rows, then
+    /// their range days, and then the late subnets, observations, summaries and
+    /// pending observations of the customer that are left, of whatever sensor.
     pub(super) fn delete_observation_rows(
         &self,
         customer_id: u32,
@@ -419,7 +419,6 @@ impl Dai<'_> {
             &self.sensor_kind_state,
             &self.observations,
             &self.summaries,
-            &self.range_days,
         ];
         for name in names {
             let prefix = sensor_key(name);
@@ -429,6 +428,7 @@ impl Dai<'_> {
             self.delete_pending_of(name)?;
             self.delete_resolver_point(name)?;
         }
+        self.delete_range_days(customer_id, names)?;
         self.delete_observations_naming(customer_id)
     }
 

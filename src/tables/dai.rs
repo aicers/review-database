@@ -60,9 +60,9 @@
 //!   (customer, sensor, date, evidence, block);
 //! - `dai range subnets`: the DHCP subnets seen, keyed by (customer, sensor,
 //!   date, subnet);
-//! - `dai range days`: the lease, version, recollect mark, late subnets and
-//!   longest reported delay of each range day, keyed by (sensor, date,
-//!   evidence);
+//! - `dai range days`: the lease, version, recollect mark, late subnets, by the
+//!   customer they were reported for, and longest reported delay of each range
+//!   day, keyed by (sensor, date, evidence);
 //! - `dai range ignores`: the ranges each customer ignores, keyed by
 //!   (customer, range).
 //!
@@ -1396,7 +1396,8 @@ thread_local! {
     /// A hook the tests run once, in the thread that set it, right before
     /// the next cursor read that creates rows, the next store of a part
     /// that stages or finishes it, the next range day send that stores its
-    /// counts, the next coverage evaluation that writes, the next store of
+    /// counts, the next report of late range records, the next coverage
+    /// evaluation that writes, the next store of
     /// host observations or of an extractor status that writes, the next
     /// store of a part or confirmation of host snapshots that writes, the next
     /// application of host observations, the next store of an endpoint's
