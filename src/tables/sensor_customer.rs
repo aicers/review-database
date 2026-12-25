@@ -1,0 +1,496 @@
+//! The `sensor_customers` table.
+//!
+//! The history of a sensor name is one row, keyed by the name. Two writes that
+//! touch the history of one name therefore always conflict, and the retried
+//! one decides again on what the other has stored.
+
+use std::{collections::BTreeSet, iter, ops::Range};
+
+use anyhow::{Context, Result};
+use rocksdb::{IteratorMode, OptimisticTransactionDB, Transaction};
+use serde::{Deserialize, Serialize};
+
+use super::NodeTable;
+use crate::{EXCLUSIVE, Map};
+
+/// The time of an entry that holds from the beginning of time.
+const BEGINNING: i64 = i64::MIN;
+
+type Txn<'d> = Transaction<'d, OptimisticTransactionDB>;
+
+/// An entry of the history of a sensor name. It holds from its time until the
+/// next entry of the name.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct Entry {
+    /// In nanoseconds since 1970 (UTC).
+    time: i64,
+    /// The customer the name belongs to, or `None` for closed time.
+    customer_id: Option<u32>,
+}
+
+/// The parts of a time range in which a sensor name belonged to a customer.
+///
+/// All times are in nanoseconds since 1970 (UTC).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SensorCustomerParts {
+    /// The parts, in order of time, each with its start included and its end
+    /// excluded. None is empty, and no two of them touch.
+    pub parts: Vec<Range<i64>>,
+    /// Since when the name is registered: the time of its first entry. Time
+    /// before it is unregistered: it belongs to nobody because this server did
+    /// not know the sensor yet. Time from it on that is not in `parts` is
+    /// closed or that of another customer.
+    ///
+    /// `None` if the first entry holds from the beginning of time, and if the
+    /// name has no entry.
+    pub registered_since: Option<i64>,
+}
+
+/// What the applied profile and the agents of a node say about a sensor name,
+/// before or after a write of the node.
+pub(super) struct SensorHost {
+    /// The sensor name of the hostname, whether or not the node gives it.
+    pub(super) name: String,
+    /// The customer of the applied profile.
+    pub(super) customer_id: u32,
+    /// Whether the node has a sensor agent, and so gives the name.
+    pub(super) has_sensor: bool,
+}
+
+/// The `sensor_customers` table, holding which customer each sensor name
+/// belonged to at which time.
+///
+/// # Purpose
+///
+/// A sensor can store the packets it receives, and keeps them on its disk when
+/// its node moves to another customer. This history tells to which customer the
+/// sensor belonged at the time of a packet, so that a caller can keep the
+/// packets of one customer from another. It is meant for packets only, and
+/// limits nothing by itself.
+///
+/// **The caller checks whose the sensor is now.** No method checks who asks or
+/// whether the sensor still belongs to the customer: one that no longer has
+/// the sensor is still given the parts of the time in which it had it.
+///
+/// # History
+///
+/// The history goes by sensor name, as [`sensor_name`](crate::sensor_name)
+/// makes it, and not by node: a node can be removed and added again for another
+/// customer while the disk of the sensor stays. A name belongs to the customer
+/// of the *applied* profile of the node that gives it; a draft profile does
+/// not count.
+///
+/// An entry has a time and a customer, and holds until the next entry of the
+/// same name. Time can belong to nobody in two ways:
+///
+/// * **Unregistered** is the time before the first entry of the name. This
+///   server did not know the sensor yet.
+/// * **Closed** is the time of an entry without a customer. It was that of a
+///   customer who must not be named any more, or it is not clear whose it was.
+///
+/// # Rules
+///
+/// [`NodeTable::put`], [`NodeTable::update`],
+/// [`NodeTable::update_with_engine_documents`] and [`NodeTable::remove`] keep
+/// the history up to date, in the transaction of the write and with these
+/// rules, in this order. A direct write of an agent, through
+/// [`Store::agents_map`](crate::Store::agents_map), does not.
+///
+/// 1. If the node gets another hostname, whether or not it has a sensor agent,
+///    the name of the new hostname takes over the history of the old one,
+///    because the disk is the same. The entries of the old name stay.
+///    * If the new name has no entries, it takes over those of the old name,
+///      and so its unregistered time.
+///    * If the new name has entries, a time before the write belongs to a
+///      customer under it only if its own entries give it to that customer, and
+///      the history of the old name gives it to the same customer or does not
+///      reach back to it: the time is before the first entry of the old name,
+///      or the old name has no entry. Other time from the first entry of the
+///      new name on is closed. So a customer that replaces the box of a sensor,
+///      and adds the new box under a temporary hostname first, keeps its time.
+///    * The time before the first entry of the new name stays unregistered,
+///      unless the history of the old name gives a part of it to a customer
+///      other than the one of that entry, or closes it. Such a part is closed,
+///      and the history then starts with it, so any time between it and that
+///      entry is closed too.
+/// 2. If the name has no entry, it gets one. If a node gave the name before the
+///    write, so that the node was stored before this table existed, the entry
+///    holds from the beginning of time, for the customer the name had then, and
+///    the next rules follow. Otherwise the name is new here, and the entry holds
+///    from the time of the write, for the customer the name has after it.
+/// 3. If the customer the name has after the write is not the one of its latest
+///    entry, also if that has none, the name gets a new entry with the time of
+///    the write, or one nanosecond after the latest entry if that has the same
+///    time or a later one.
+/// 4. In every other case nothing changes. In particular, the entries stay when
+///    no node gives the name any more and when the same customer gets the name
+///    back, so a customer that adds its node again under the same name keeps
+///    its time.
+///
+/// So a customer that gets a sensor back also gets the time in which it had the
+/// sensor before, but not the time in between.
+///
+/// A name without an entry, as one stored before this table existed, belongs to
+/// the customer whose node gives it now, for all time, and to nobody if no node
+/// gives it.
+///
+/// # Limits
+///
+/// * Time before the node of a sensor was added here belongs to nobody. What
+///   follows for the packets of that time is for the caller to decide. This
+///   concerns a sensor that ran before it was registered, a node that was
+///   removed and added under another hostname, also for the same customer, a
+///   new installation of this server without a restored backup, and a node that
+///   was added after the backup that was restored.
+/// * What a sensor stored before it was registered here is not known to this
+///   history. If a box that holds packets of somebody else from that time is
+///   renamed to a name with earlier entries, those packets count as that name's:
+///   the customer the name belonged to at their time is given that time, and
+///   so can be shown them.
+/// * Packets from a replayed capture count by the times they were captured, not
+///   by when they were replayed, so a capture from before the registration falls
+///   into unregistered time.
+/// * After a backup was restored, the history is that of the backup. A move made
+///   after the backup is unknown until the node is saved for the other customer
+///   again, and then counts from that save on.
+/// * The time of a move is that of the clock of this server, and the time of a
+///   packet that of the sensor. A difference between the clocks moves the border
+///   by as much.
+#[derive(Clone)]
+pub struct SensorCustomerTable<'d> {
+    map: Map<'d>,
+}
+
+impl<'d> SensorCustomerTable<'d> {
+    /// Opens the `sensor_customers` table in the database.
+    ///
+    /// Returns `None` if it does not exist.
+    pub(super) fn open(db: &'d OptimisticTransactionDB) -> Option<Self> {
+        Some(Self {
+            map: Map::open(db, super::SENSOR_CUSTOMERS)?,
+        })
+    }
+
+    /// Returns the parts of `range`, its start included and its end excluded,
+    /// in which the sensor name `sensor` belonged to the customer
+    /// `customer_id`, and since when the name is registered.
+    ///
+    /// The times are in nanoseconds since 1970 (UTC). A range that is empty, or
+    /// ends before it starts, has no parts.
+    ///
+    /// Whether the sensor belongs to the customer now is left to the caller:
+    /// see [`SensorCustomerTable`]. The result never tells whose the time
+    /// outside the parts was.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails or a stored record cannot
+    /// be decoded.
+    pub fn parts(
+        &self,
+        customer_id: u32,
+        sensor: &str,
+        range: Range<i64>,
+    ) -> Result<SensorCustomerParts> {
+        // The history and the nodes are read as of one moment.
+        let snapshot = self.map.db.snapshot();
+        let mut history = snapshot
+            .get_cf(self.map.cf, sensor)
+            .with_context(|| format!("failed to read the customers of sensor {sensor}"))?
+            .map_or_else(|| Ok(Vec::new()), |row| decode(sensor.as_bytes(), &row))?;
+        if history.is_empty() {
+            let customers: BTreeSet<u32> = self
+                .nodes()?
+                .sensor_names_in_snapshot(&snapshot)?
+                .into_iter()
+                .filter(|(_, name)| name == sensor)
+                .map(|(customer_id, _)| customer_id)
+                .collect();
+            // With nodes of two customers it is not clear whose the name is.
+            if customers.len() == 1 {
+                history.extend(customers.into_iter().map(from_beginning));
+            }
+        }
+
+        let mut parts: Vec<Range<i64>> = Vec::new();
+        let ends = history
+            .iter()
+            .skip(1)
+            .map(|next| next.time)
+            .chain(iter::once(range.end));
+        for (entry, end) in history.iter().zip(ends) {
+            let start = entry.time.max(range.start);
+            let end = end.min(range.end);
+            if entry.customer_id != Some(customer_id) || start >= end {
+                continue;
+            }
+            match parts.last_mut() {
+                Some(last) if last.end == start => last.end = end,
+                _ => parts.push(start..end),
+            }
+        }
+        Ok(SensorCustomerParts {
+            parts,
+            registered_since: history
+                .first()
+                .map(|entry| entry.time)
+                .filter(|time| *time != BEGINNING),
+        })
+    }
+
+    /// Forgets the customer `customer_id`, for the deletion of its data.
+    ///
+    /// Every entry of the customer stays, but without the customer, so its time
+    /// is closed to the customers that come after. A name without an entry that
+    /// a node of the customer gives gets a closed entry from the beginning of
+    /// time, since all its time was that of the customer.
+    ///
+    /// It succeeds when there are none, so an interrupted deletion can run
+    /// again. If a node of the customer still gives a name, the next write of
+    /// that node gives the customer an entry again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails or a stored record
+    /// cannot be decoded.
+    pub fn forget_customer(&self, customer_id: u32) -> Result<()> {
+        self.forget_customer_with(customer_id, || (), || Ok(()))
+    }
+
+    /// Forgets a customer as [`Self::forget_customer`] does, calling
+    /// `between_scans` after each scan of the histories and before that of the
+    /// nodes, and `before_commit` before each commit.
+    fn forget_customer_with(
+        &self,
+        customer_id: u32,
+        between_scans: impl Fn(),
+        before_commit: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        // A concurrent change of a hostname can copy an entry of the customer to
+        // a row the scan does not see. It either read the row it copies before
+        // the commit below, and then conflicts with it, or committed before, and
+        // then the next scan sees the copy.
+        while crate::util::retry_on_contention(|| {
+            self.forget_found(customer_id, &between_scans, &before_commit)
+        })? {}
+        Ok(())
+    }
+
+    /// Takes the customer out of every history that names it, in one
+    /// transaction. Returns whether there was any.
+    fn forget_found(
+        &self,
+        customer_id: u32,
+        between_scans: impl Fn(),
+        before_commit: impl Fn() -> Result<()>,
+    ) -> Result<bool> {
+        // The histories and the nodes are read as of one moment. Otherwise a
+        // node without an entry could leave the customer between the two scans:
+        // the first would miss the entry that write stores, and the second the
+        // node. A write after that moment is seen below, where the rows are read
+        // for update.
+        let snapshot = self.map.db.snapshot();
+        let mut names: Vec<Box<[u8]>> = Vec::new();
+        for item in snapshot.iterator_cf(self.map.cf, IteratorMode::Start) {
+            let (name, row) = item.context("failed to read the customers of the sensors")?;
+            if decode(&name, &row)?
+                .iter()
+                .any(|entry| entry.customer_id == Some(customer_id))
+            {
+                names.push(name);
+            }
+        }
+        between_scans();
+        for (customer, name) in self.nodes()?.sensor_names_in_snapshot(&snapshot)? {
+            if customer == customer_id
+                && snapshot
+                    .get_cf(self.map.cf, &name)
+                    .with_context(|| format!("failed to read the customers of sensor {name}"))?
+                    .is_none()
+            {
+                names.push(name.into_bytes().into());
+            }
+        }
+        if names.is_empty() {
+            return Ok(false);
+        }
+        let txn = self.map.db.transaction();
+        for name in names {
+            let mut history = self.read_for_update(&txn, &name)?;
+            if history.is_empty() {
+                history.push(from_beginning(customer_id));
+            }
+            for entry in &mut history {
+                if entry.customer_id == Some(customer_id) {
+                    entry.customer_id = None;
+                }
+            }
+            self.write(&txn, &name, &history)?;
+        }
+        before_commit()?;
+        txn.commit()
+            .with_context(|| format!("failed to forget customer {customer_id} of the sensors"))?;
+        Ok(true)
+    }
+
+    /// Records, within `txn`, a write of a node that had the applied hostname
+    /// and customer `before` and has `after`, by the rules of
+    /// [`SensorCustomerTable`]. Either is `None` if the node does not exist then
+    /// or has no applied hostname.
+    ///
+    /// `now` is called at most once, after everything the decision depends on
+    /// was read for update, so that an attempt that commits never stores a time
+    /// from before a write it had to wait for.
+    pub(super) fn record(
+        &self,
+        txn: &Txn<'_>,
+        before: Option<&SensorHost>,
+        after: Option<&SensorHost>,
+        now: impl FnOnce() -> Result<i64>,
+    ) -> Result<()> {
+        let renamed = before
+            .zip(after)
+            .is_some_and(|(before, after)| before.name != after.name);
+
+        // The history of the name the node had, with the entry it is owed if
+        // the node was stored before this table existed.
+        let mut old = Vec::new();
+        if let Some(before) = before
+            && (renamed || before.has_sensor)
+        {
+            old = self.read_for_update(txn, before.name.as_bytes())?;
+            if old.is_empty() && before.has_sensor {
+                old.push(from_beginning(before.customer_id));
+                self.write(txn, before.name.as_bytes(), &old)?;
+            }
+        }
+
+        let Some(after) = after.filter(|after| renamed || after.has_sensor) else {
+            return Ok(());
+        };
+        let stored = self.read_for_update(txn, after.name.as_bytes())?;
+        let mut history = if !renamed {
+            stored.clone()
+        } else if stored.is_empty() {
+            old.clone()
+        } else {
+            take_over(&old, &stored)
+        };
+        if after.has_sensor
+            && history.last().and_then(|entry| entry.customer_id) != Some(after.customer_id)
+        {
+            // `take_over` can drop the latest entry of either history.
+            let latest = stored
+                .last()
+                .into_iter()
+                .chain(old.last().filter(|_| renamed))
+                .map(|entry| entry.time)
+                .max();
+            let mut time = now()?;
+            if let Some(latest) = latest.filter(|latest| *latest >= time) {
+                time = latest
+                    .checked_add(1)
+                    .with_context(|| format!("no time is left after {latest}"))?;
+            }
+            history.push(Entry {
+                time,
+                customer_id: Some(after.customer_id),
+            });
+        }
+        if history != stored {
+            self.write(txn, after.name.as_bytes(), &history)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the entries of `name`, in order of time, read for update within
+    /// `txn`; none if the name has no row.
+    fn read_for_update(&self, txn: &Txn<'_>, name: &[u8]) -> Result<Vec<Entry>> {
+        txn.get_for_update_cf(self.map.cf, name, EXCLUSIVE)
+            .with_context(|| {
+                format!(
+                    "failed to read the customers of sensor {}",
+                    name.escape_ascii()
+                )
+            })?
+            .map_or_else(|| Ok(Vec::new()), |row| decode(name, &row))
+    }
+
+    fn write(&self, txn: &Txn<'_>, name: &[u8], history: &[Entry]) -> Result<()> {
+        self.map
+            .put_with_transaction(name, &super::serialize(&history)?, txn)
+            .with_context(|| {
+                format!(
+                    "failed to write the customers of sensor {}",
+                    name.escape_ascii()
+                )
+            })
+    }
+
+    fn nodes(&self) -> Result<NodeTable<'d>> {
+        NodeTable::open(self.map.db).context("the node tables do not exist")
+    }
+}
+
+/// Returns the entry of a name that belongs to `customer_id` from the beginning
+/// of time.
+fn from_beginning(customer_id: u32) -> Entry {
+    Entry {
+        time: BEGINNING,
+        customer_id: Some(customer_id),
+    }
+}
+
+/// Returns the history of a name with the entries `new`, at least one, after it
+/// took over the history `old` of another name, by rule 1 of
+/// [`SensorCustomerTable`].
+fn take_over(old: &[Entry], new: &[Entry]) -> Vec<Entry> {
+    let first_customer = new.first().and_then(|entry| entry.customer_id);
+    let mut times: Vec<i64> = old.iter().chain(new).map(|entry| entry.time).collect();
+    times.sort_unstable();
+    times.dedup();
+    let mut history: Vec<Entry> = Vec::new();
+    for time in times {
+        let before = entry_at(old, time);
+        let customer_id = if let Some(own) = entry_at(new, time) {
+            // Time the old name does not reach back to is that of the new one.
+            own.customer_id
+                .filter(|customer| before.is_none_or(|old| old.customer_id == Some(*customer)))
+        } else if history.is_empty()
+            && first_customer.is_some()
+            && before.and_then(|old| old.customer_id) == first_customer
+        {
+            // The time before the first entry of the new name stays
+            // unregistered.
+            continue;
+        } else {
+            None
+        };
+        if history
+            .last()
+            .is_none_or(|last| last.customer_id != customer_id)
+        {
+            history.push(Entry { time, customer_id });
+        }
+    }
+    history
+}
+
+/// Returns the entry of `history` that holds at `time`, or `None` if the time is
+/// unregistered.
+fn entry_at(history: &[Entry], time: i64) -> Option<&Entry> {
+    history.iter().rev().find(|entry| entry.time <= time)
+}
+
+/// Decodes the stored history of `name`.
+fn decode(name: &[u8], row: &[u8]) -> Result<Vec<Entry>> {
+    super::deserialize(row).with_context(|| {
+        format!(
+            "failed to decode the customers of sensor {}",
+            name.escape_ascii()
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests;

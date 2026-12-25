@@ -34,6 +34,7 @@ mod previous_training;
 mod qualifier;
 mod retention_config;
 mod scores;
+mod sensor_customer;
 mod senta_endpoint;
 mod status;
 mod system_log_collector;
@@ -201,6 +202,7 @@ pub use self::port_allocation::{
 };
 pub use self::previous_training::PreviousTrainingResults;
 pub use self::retention_config::{RetentionConfig, RetentionConfigUpdate};
+pub use self::sensor_customer::{SensorCustomerParts, SensorCustomerTable};
 pub(crate) use self::senta_endpoint::shell_close_statement::key as shell_close_statement_key;
 pub use self::senta_endpoint::trust::{
     SentaEndpoint, SentaEndpointAddressRoot, SentaEndpointCommand, SentaEndpointCommandState,
@@ -579,6 +581,8 @@ pub(super) const PREVIOUS_TIME_SERIES: &str = "previous time series";
 pub(super) const QUALIFIERS: &str = "qualifiers";
 pub(super) const EXTERNAL_SERVICES: &str = "external services";
 pub(super) const SCORES: &str = "scores";
+/// The history of the customer of each sensor name.
+pub(super) const SENSOR_CUSTOMERS: &str = "sensor_customers";
 // The observation tables of Clumit Endpoint (`senta`) agents, one column
 // family each; see `senta_endpoint`.
 /// The active list `REview` applied: a single row.
@@ -675,7 +679,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 201] = [
+pub(crate) const MAP_NAMES: [&str; 202] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -721,6 +725,7 @@ pub(crate) const MAP_NAMES: [&str; 201] = [
     EXTERNAL_SERVICES,
     FORMAT_0_63,
     SCORES,
+    SENSOR_CUSTOMERS,
     SENTA_ACTIVE_LIST,
     SENTA_DOCUMENT_RESULTS,
     SENTA_ENDPOINT_EVENTS,
@@ -1144,6 +1149,12 @@ impl StateDb {
     pub(crate) fn packet_holds(&self) -> PacketHoldTable<'_> {
         PacketHoldTable::open(self.db())
             .expect("StateDb::open creates the packet holds column family")
+    }
+
+    #[must_use]
+    pub(crate) fn sensor_customers(&self) -> SensorCustomerTable<'_> {
+        SensorCustomerTable::open(self.db())
+            .expect("StateDb::open creates the sensor customers column family")
     }
 
     #[must_use]

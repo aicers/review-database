@@ -647,8 +647,9 @@ mod tests {
     use super::{OfflineRestoreError, create, list, restore, restore_states_offline};
     use crate::test::acquire_db_permit;
     use crate::{
-        ChannelFields, ChannelMember, ChannelSegment, DEFAULT_STATES, DetectionEventStamp,
-        ModelInstance, PacketHold, Store,
+        Agent, AgentKind, AgentStatus, ChannelFields, ChannelMember, ChannelSegment,
+        DEFAULT_STATES, DetectionEventStamp, Lifecycle, ModelInstance, Node, NodeProfile,
+        PacketHold, SensorCustomerParts, Store,
         migration::DATABASE_FORMAT_VERSION,
         tables::{
             CONFIG_REVISIONS, DAI_ACCOUNT_ALIASES, DAI_ACCOUNT_BARE_NAMES, DAI_ACCOUNT_EVIDENCE,
@@ -1390,7 +1391,8 @@ mod tests {
                                       \"indicator list definitions\", \
                                       \"indicator list sets\", \"indicator list versions\", \
                                       \"indicator lists\", \"indicator push revision\", \
-                                      \"packet_holds\", \"senta active list\", \
+                                      \"packet_holds\", \"sensor_customers\", \
+                                      \"senta active list\", \
                                       \"senta document results\", \
                                       \"senta endpoint address roots\", \
                                       \"senta endpoint commands\", \
@@ -1544,6 +1546,9 @@ mod tests {
             .find_map(|(current, retired)| (current == name).then_some(retired))
             .unwrap_or(name)
     }
+    /// The family of the history of the customer of each sensor name, which every
+    /// backup of the `0.103.0` release and earlier lacks.
+    const SENSOR_CUSTOMER_FAMILY: &str = "sensor_customers";
 
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
@@ -1574,6 +1579,7 @@ mod tests {
         names.push(format!("\"{CHANNEL_FAMILY}\""));
         names.push(format!("\"{PACKET_HOLD_FAMILY}\""));
         names.extend(SITE_FAMILIES.map(|name| format!("\"{name}\"")));
+        names.push(format!("\"{SENSOR_CUSTOMER_FAMILY}\""));
         // As the names sort, not the quoted ones: one can start another.
         names.sort_unstable_by(|a, b| a.trim_matches('"').cmp(b.trim_matches('"')));
         names.join(", ")
@@ -2093,6 +2099,7 @@ mod tests {
             PACKET_HOLD_FAMILY,
             SITE_FAMILIES[0],
             SITE_FAMILIES[1],
+            SENSOR_CUSTOMER_FAMILY,
         ] {
             let data_dir = tempfile::tempdir().unwrap();
             let backup_dir = tempfile::tempdir().unwrap();
@@ -2141,7 +2148,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 201);
+        assert_eq!(MAP_NAMES.len(), 202);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2169,6 +2176,7 @@ mod tests {
                     || ALERT_FAMILIES.contains(name)
                     || *name == CHANNEL_FAMILY
                     || *name == PACKET_HOLD_FAMILY
+                    || *name == SENSOR_CUSTOMER_FAMILY
                 {
                     return false;
                 }
@@ -2226,6 +2234,7 @@ mod tests {
         missing.push(CHANNEL_FAMILY);
         missing.push(PACKET_HOLD_FAMILY);
         missing.extend(SITE_FAMILIES);
+        missing.push(SENSOR_CUSTOMER_FAMILY);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2276,7 +2285,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // Every family group, one after the other.
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 201);
+        assert_eq!(MAP_NAMES.len(), 202);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2304,6 +2313,7 @@ mod tests {
                     || ALERT_FAMILIES.contains(name)
                     || *name == CHANNEL_FAMILY
                     || *name == PACKET_HOLD_FAMILY
+                    || *name == SENSOR_CUSTOMER_FAMILY
                 {
                     return false;
                 }
@@ -2359,6 +2369,7 @@ mod tests {
         missing.push(CHANNEL_FAMILY);
         missing.push(PACKET_HOLD_FAMILY);
         missing.extend(SITE_FAMILIES);
+        missing.push(SENSOR_CUSTOMER_FAMILY);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2408,7 +2419,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 201);
+        assert_eq!(MAP_NAMES.len(), 202);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2431,6 +2442,7 @@ mod tests {
                     || ALERT_FAMILIES.contains(name)
                     || *name == CHANNEL_FAMILY
                     || *name == PACKET_HOLD_FAMILY
+                    || *name == SENSOR_CUSTOMER_FAMILY
                 {
                     return false;
                 }
@@ -2498,7 +2510,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 201);
+        assert_eq!(MAP_NAMES.len(), 202);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2521,6 +2533,7 @@ mod tests {
                     || ALERT_FAMILIES.contains(name)
                     || *name == CHANNEL_FAMILY
                     || *name == PACKET_HOLD_FAMILY
+                    || *name == SENSOR_CUSTOMER_FAMILY
                 {
                     return false;
                 }
@@ -2609,6 +2622,7 @@ mod tests {
                     || ALERT_FAMILIES.contains(name)
                     || *name == CHANNEL_FAMILY
                     || *name == PACKET_HOLD_FAMILY
+                    || *name == SENSOR_CUSTOMER_FAMILY
                 {
                     return false;
                 }
@@ -2642,7 +2656,7 @@ mod tests {
              \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \"dai device classification\", \
              \"dai domains\", \"dai duid devices\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"packet_holds\"]; nothing \
+             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"packet_holds\", \"sensor_customers\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2685,6 +2699,7 @@ mod tests {
                     || ALERT_FAMILIES.contains(name)
                     || *name == CHANNEL_FAMILY
                     || *name == PACKET_HOLD_FAMILY
+                    || *name == SENSOR_CUSTOMER_FAMILY
                 {
                     return false;
                 }
@@ -2717,7 +2732,7 @@ mod tests {
              \"dai coverage daily\", \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \
              \"dai domains\", \"dai duid devices\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"packet_holds\"]; nothing was restored"
+             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"packet_holds\", \"sensor_customers\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);
@@ -3366,6 +3381,137 @@ mod tests {
         restore(&store, Some(1)).unwrap();
 
         assert_eq!([list(1), list(2)], backed_up);
+    }
+
+    fn sensor_node(customer_id: u32, hostname: &str) -> Node {
+        Node {
+            id: 0,
+            name: hostname.to_string(),
+            name_draft: None,
+            profile: Some(NodeProfile {
+                customer_id,
+                description: String::new(),
+                hostname: hostname.to_string(),
+            }),
+            profile_draft: None,
+            agents: vec![Agent {
+                node_id: 0,
+                key: "piglet".to_string(),
+                kind: AgentKind::Sensor,
+                status: AgentStatus::Enabled,
+                config: None,
+                draft: None,
+                installed_version: None,
+                installed_commit: None,
+                lifecycle: Lifecycle::NotInstalled,
+                bound_addrs: Vec::new(),
+                instance: None,
+                run_as_root: false,
+                run_as_root_draft: None,
+                privilege_profile: None,
+            }],
+            external_services: Vec::new(),
+            creation_time: jiff::Timestamp::UNIX_EPOCH,
+            host_address: None,
+        }
+    }
+
+    /// Stores nodes `a` and `b` of customer 1 and returns the ID of `a`.
+    fn put_sensor_nodes(store: &Arc<RwLock<Store>>) -> u32 {
+        let store = store.read().unwrap();
+        let nodes = store.node_map();
+        let id = nodes.put(&sensor_node(1, "a")).unwrap();
+        nodes.put(&sensor_node(1, "b")).unwrap();
+        id
+    }
+
+    /// Moves the node `id` of [`put_sensor_nodes`] to customer 2.
+    fn move_sensor_node(store: &Arc<RwLock<Store>>, id: u32) {
+        let store = store.read().unwrap();
+        let mut nodes = store.node_map();
+        let (old, _, _) = nodes.get_by_id(id).unwrap().unwrap();
+        let mut new = old.clone();
+        new.profile.as_mut().unwrap().customer_id = 2;
+        nodes.update(id, &old.into(), &new.into()).unwrap();
+    }
+
+    /// Returns what the history says of customers 1 and 2 and of each of three
+    /// names, over all time.
+    fn sensor_customers(store: &Arc<RwLock<Store>>) -> Vec<SensorCustomerParts> {
+        let store = store.read().unwrap();
+        let table = store.sensor_customers_map();
+        ["piglet.a", "piglet.b", "piglet.c"]
+            .into_iter()
+            .flat_map(|name| [(1, name), (2, name)])
+            .map(|(customer, name)| table.parts(customer, name, i64::MIN..i64::MAX).unwrap())
+            .collect()
+    }
+
+    /// A backup without the family of the sensor customers is refused by id and
+    /// as the latest, naming it, and the history of the running database stays.
+    #[test]
+    fn online_restore_refuses_a_backup_before_the_sensor_customers() {
+        let _permit = acquire_db_permit();
+        let families: Vec<_> = MAP_NAMES
+            .into_iter()
+            .filter(|name| *name != SENSOR_CUSTOMER_FAMILY)
+            .collect();
+        assert_eq!(families.len(), MAP_NAMES.len() - 1);
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        put_event(&store);
+        let id = put_sensor_nodes(&store);
+        move_sensor_node(&store, id);
+        let history = sensor_customers(&store);
+        add_backup_with_families(backup.path(), &families);
+        let before = RestoreState::read(&store, data.path(), backup.path());
+
+        let expected = format!(
+            "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
+             column families [], missing column families [\"sensor_customers\"]; nothing was \
+             restored"
+        );
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let error = store
+            .write()
+            .unwrap()
+            .restore_from_latest_backup()
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(sensor_customers(&store), history);
+        assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    /// A backup holds the history of the customers of the sensors, and restoring
+    /// it brings back what was changed, closed or added since.
+    #[test]
+    fn restoring_a_backup_brings_back_the_sensor_customers() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        let id = put_sensor_nodes(&store);
+        let backed_up = sensor_customers(&store);
+        // Customer 1 has one part of each of the two names, customer 2 none.
+        let counts: Vec<_> = backed_up.iter().map(|of| of.parts.len()).collect();
+        assert_eq!(counts, [1, 0, 1, 0, 0, 0]);
+        create(&store, true, 3).unwrap();
+        move_sensor_node(&store, id);
+        {
+            let store = store.read().unwrap();
+            store.node_map().put(&sensor_node(2, "c")).unwrap();
+            store.sensor_customers_map().forget_customer(1).unwrap();
+        }
+        let changed = sensor_customers(&store);
+        let counts: Vec<_> = changed.iter().map(|of| of.parts.len()).collect();
+        assert_eq!(counts, [0, 1, 0, 0, 0, 1]);
+
+        restore(&store, Some(1)).unwrap();
+
+        assert_eq!(sensor_customers(&store), backed_up);
     }
 
     /// A backup that has every family of the current format and the

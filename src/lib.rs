@@ -193,15 +193,15 @@ pub use self::tables::{
     PolicySite, PolicyState, PolicyUse, PortAllocation, PortAllocationError, PortOwner,
     PreviousTraining, PreviousTrainingResults, ProtocolPorts, ReplaceOutcome, ReplacedModel,
     ReportedRunState, RequestKeyError, Response, ResponseKind, RetentionConfig,
-    RetentionConfigUpdate, RoundOutcome, RunId, RunKind, RunState, ScoreCondition, SensorRole,
-    SentaEndpoint, SentaEndpointActiveList, SentaEndpointActiveListEntry,
-    SentaEndpointActiveListTable, SentaEndpointAddressRoot, SentaEndpointCommand,
-    SentaEndpointCommandState, SentaEndpointCurrentDocument, SentaEndpointCustomer,
-    SentaEndpointDeletionState, SentaEndpointDocumentResult, SentaEndpointDocumentResultKey,
-    SentaEndpointDocumentResultTable, SentaEndpointEnrollmentAttempt,
-    SentaEndpointEnrollmentResult, SentaEndpointError, SentaEndpointEvent, SentaEndpointEventKey,
-    SentaEndpointEventSource, SentaEndpointEventTable, SentaEndpointGigantoEntry,
-    SentaEndpointGigantoEntryTable, SentaEndpointGigantoLastReceived,
+    RetentionConfigUpdate, RoundOutcome, RunId, RunKind, RunState, ScoreCondition,
+    SensorCustomerParts, SensorCustomerTable, SensorRole, SentaEndpoint, SentaEndpointActiveList,
+    SentaEndpointActiveListEntry, SentaEndpointActiveListTable, SentaEndpointAddressRoot,
+    SentaEndpointCommand, SentaEndpointCommandState, SentaEndpointCurrentDocument,
+    SentaEndpointCustomer, SentaEndpointDeletionState, SentaEndpointDocumentResult,
+    SentaEndpointDocumentResultKey, SentaEndpointDocumentResultTable,
+    SentaEndpointEnrollmentAttempt, SentaEndpointEnrollmentResult, SentaEndpointError,
+    SentaEndpointEvent, SentaEndpointEventKey, SentaEndpointEventSource, SentaEndpointEventTable,
+    SentaEndpointGigantoEntry, SentaEndpointGigantoEntryTable, SentaEndpointGigantoLastReceived,
     SentaEndpointGigantoLastReceivedKey, SentaEndpointGigantoLastReceivedTable,
     SentaEndpointGigantoLoss, SentaEndpointGigantoLossKey, SentaEndpointGigantoLossTable,
     SentaEndpointGigantoNode, SentaEndpointInstall, SentaEndpointIpHistory,
@@ -870,6 +870,20 @@ impl Store {
     #[allow(clippy::missing_panics_doc)]
     pub fn packet_holds_map(&self) -> PacketHoldTable<'_> {
         self.states.packet_holds()
+    }
+
+    /// Returns the history of the customer of each sensor name, which tells to
+    /// which customer a sensor belonged at the time of a packet it stored.
+    ///
+    /// The table does not check whether a sensor belongs to the customer now; a
+    /// caller must check it. See [`SensorCustomerTable`] for the rules and the
+    /// limits.
+    #[must_use]
+    // `StateDb::open` creates the column family the table opens, so the
+    // getter's `expect` cannot fire on an opened store.
+    #[allow(clippy::missing_panics_doc)]
+    pub fn sensor_customers_map(&self) -> SensorCustomerTable<'_> {
+        self.states.sensor_customers()
     }
 
     /// Returns the table of the operational-log collector `REview` owns on each
