@@ -1,7 +1,7 @@
 //! Stored-format baseline of detection events.
 //!
 //! The fixtures under `tests/fixtures/detection_event_review_protocol_0_52/`
-//! were generated once, on review-protocol 0.52.0, whose detection event and
+//! were generated on review-protocol 0.52.0, whose detection event and
 //! network raw event bodies carry their capture origin, by the ignored test
 //! [`generate_detection_event_fixtures`]:
 //!
@@ -18,6 +18,10 @@
 //!   second apart, in [`baseline_events`] order. RocksDB's informational
 //!   `LOG` file was deleted from `data/states.db/` before the commit; nothing
 //!   reads it.
+//!
+//! `data/` and `backup/` were generated again when [`DetectionEventStamp`]
+//! got its `customer_id`; the `.bin` files came out as they were, since the
+//! serialized event inside a record did not change.
 //!
 //! The tests compare against the committed files and never regenerate them;
 //! the generator stays only to document how they were made.
@@ -44,7 +48,7 @@ use review_protocol::types::{
 use serde_json::Value;
 
 use super::{
-    EventDb, EventFilter,
+    DetectionEventStamp, EventDb, EventFilter,
     fixture::{
         arp_body, conn_body, dns_body, host, http_body, ip, kind_of, netflow5_body, netflow9_body,
         raw_event_event, related, stamp, subject_event, time,
@@ -52,7 +56,7 @@ use super::{
     network_fixture::{flag_variants, network_bodies},
     record,
 };
-use crate::Store;
+use crate::{ClusteringModelTypeRef, ModelInstance, Store};
 
 /// The fixture directory, relative to the crate root.
 const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_52";
@@ -328,6 +332,74 @@ fn an_event_without_origin_is_its_earlier_bytes_and_a_zero_byte() {
     }
 }
 
+/// The stored value of a record, written out by hand, so that a stamp field
+/// that is removed, added, moved or retyped shows here by its name.
+#[test]
+fn a_record_is_its_event_its_stamp_and_its_country_codes() {
+    let trained_at = time();
+    let stamp = DetectionEventStamp {
+        engine_instance: ModelInstance {
+            node_id: 0x1112_1314,
+            agent_key: "agent".to_string(),
+        },
+        customer_id: 0x2122_2324,
+        clustering_model_id: Some(0x3132_3334),
+        trained_at: Some(trained_at),
+        installed_version: Some("1.2.3".to_string()),
+        installed_commit: Some("0123abcd".to_string()),
+        config_revision: Some(0x4142_4344_4546_4748),
+        clustering_model_type: Some(ClusteringModelTypeRef::Catalog {
+            id: "http_url".to_string(),
+            version: 0x5152_5354,
+        }),
+    };
+    // The serialized event is a byte string, whatever its layout.
+    let event = b"event";
+    let codes = [*b"KR", *b"US"];
+    let expected = [
+        &5_u64.to_le_bytes()[..],
+        b"event",
+        // `engine_instance`
+        &[0x14, 0x13, 0x12, 0x11],
+        &5_u64.to_le_bytes(),
+        b"agent",
+        // `customer_id`
+        &[0x24, 0x23, 0x22, 0x21],
+        // `clustering_model_id`
+        &[1, 0x34, 0x33, 0x32, 0x31],
+        // `trained_at`
+        &[1],
+        &trained_at.as_nanosecond().to_le_bytes(),
+        // `installed_version`
+        &[1],
+        &5_u64.to_le_bytes(),
+        b"1.2.3",
+        // `installed_commit`
+        &[1],
+        &8_u64.to_le_bytes(),
+        b"0123abcd",
+        // `config_revision`
+        &[1, 0x48, 0x47, 0x46, 0x45, 0x44, 0x43, 0x42, 0x41],
+        // `clustering_model_type`
+        &[1, 0, 0, 0, 0],
+        &8_u64.to_le_bytes(),
+        b"http_url",
+        &[0x54, 0x53, 0x52, 0x51],
+        // The country codes
+        &2_u64.to_le_bytes(),
+        b"KRUS",
+    ]
+    .concat();
+    assert_eq!(
+        record::encode_record(event, &stamp, &codes).unwrap(),
+        expected
+    );
+    assert_eq!(
+        record::decode_customer_id(&expected).unwrap(),
+        stamp.customer_id
+    );
+}
+
 /// Returns whether `value` is one that no zero byte or empty length stands
 /// for.
 fn is_filled(value: &Value) -> bool {
@@ -405,7 +477,7 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 /// A stored record as read: its event, stamp and country codes.
-type ReadRecord = (DetectionEvent, super::DetectionEventStamp, Vec<[u8; 2]>);
+type ReadRecord = (DetectionEvent, DetectionEventStamp, Vec<[u8; 2]>);
 
 /// Checks that `events` holds exactly the stored baseline events, with their
 /// stamp and country codes, in key order and in arrival order.

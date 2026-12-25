@@ -2244,10 +2244,7 @@ fn customer_data_deletion_leaves_the_signature_records() {
         .unwrap();
     store.network_lists_map().remove(customer_id).unwrap();
     store.customer_networks_map().remove(customer_id).unwrap();
-    store
-        .events()
-        .remove_by_sensors(&["piglet.node.example".to_owned()])
-        .unwrap();
+    store.events().remove_by_customer(customer_id).unwrap();
 
     assert_eq!(snapshot(store), before);
 }

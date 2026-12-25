@@ -17,7 +17,8 @@ use super::{
     fixture::{
         FakeCountryLookup, HEADER_DEFAULT_ROUTE, HEADER_IPS, SENSOR, endpoint_event,
         endpoint_sensor, header_bodies, host, ip, kind_of, raw_event_event, related, setup_store,
-        setup_store_with_lookup, stamp, stored, stored_with, subject_event, time,
+        setup_store_with_lookup, stamp, stamp_of_customer, stored, stored_with, subject_event,
+        time,
     },
 };
 use crate::{HostNetworkGroup, types::Endpoint};
@@ -449,7 +450,7 @@ fn sensors(sensors: &[&str]) -> EventFilter {
 }
 
 #[test]
-fn endpoint_events_are_selected_looked_up_and_removed_by_the_endpoint_id() {
+fn endpoint_events_are_selected_and_looked_up_by_the_endpoint_id_and_removed_by_customer() {
     let (_permit, store) = setup_store();
     let db = store.events();
     let endpoint = endpoint_sensor();
@@ -460,21 +461,24 @@ fn endpoint_events_are_selected_looked_up_and_removed_by_the_endpoint_id() {
     };
 
     let subject = endpoint_event(&[A], None, Vec::new());
-    db.put(&subject, &stamp()).unwrap();
+    db.put(&subject, &stamp_of_customer(1)).unwrap();
     let raw_times: Vec<_> = header_bodies()
         .into_iter()
         .zip(1..)
         .map(|(body, offset)| {
             let time = after(offset);
             let kind = kind_of(&body);
-            db.put(&raw_event_event(time, &endpoint, body), &stamp())
-                .unwrap();
+            db.put(
+                &raw_event_event(time, &endpoint, body),
+                &stamp_of_customer(1),
+            )
+            .unwrap();
             (kind, time)
         })
         .collect();
     let mut other = subject_event(host(A), Vec::new());
     other.time = after(100);
-    db.put(&other, &stamp()).unwrap();
+    db.put(&other, &stamp_of_customer(2)).unwrap();
 
     let page = db
         .read_by_arrival(&sensors(&[&endpoint]), None, usize::MAX, usize::MAX)
@@ -515,8 +519,7 @@ fn endpoint_events_are_selected_looked_up_and_removed_by_the_endpoint_id() {
         assert_eq!(list[0].1.event().time, key.time);
     }
 
-    db.remove_by_sensors(std::slice::from_ref(&endpoint))
-        .unwrap();
+    db.remove_by_customer(1).unwrap();
     let left: Vec<_> = db
         .iter_forward()
         .map(|item| item.unwrap().1.into_parts().0)

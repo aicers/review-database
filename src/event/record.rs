@@ -27,11 +27,31 @@ const PROTO_UDP: u8 = 17;
 
 /// What the receiver of a detection event records about it at receive time.
 ///
-/// It is stored verbatim with the event; nothing in it is checked.
+/// It is stored verbatim with the event and never changes afterwards.
+/// [`EventDb::put`] and [`EventDb::put_unless_stored`] check nothing in it;
+/// [`Store::put_endpoint_detection_event`] and
+/// [`Store::put_endpoint_detection_event_unless_stored`] refuse a stamp of
+/// another customer than the endpoint's.
+///
+/// [`EventDb::put`]: super::EventDb::put
+/// [`EventDb::put_unless_stored`]: super::EventDb::put_unless_stored
+/// [`Store::put_endpoint_detection_event`]: crate::Store::put_endpoint_detection_event
+/// [`Store::put_endpoint_detection_event_unless_stored`]: crate::Store::put_endpoint_detection_event_unless_stored
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DetectionEventStamp {
     /// The engine instance that sent the event.
     pub engine_instance: ModelInstance,
+    /// The customer whose event this is: the customer of the node that the
+    /// engine which sent the event ran on, when the event was received.
+    ///
+    /// It stays as stored when the node, the sensor, the endpoint or the
+    /// policy later moves to another customer or is removed. The deletion of
+    /// a customer's data relies on it:
+    /// [`EventDb::remove_by_customer`](super::EventDb::remove_by_customer)
+    /// finds the customer's events by this field alone, so an event stored
+    /// with a wrong customer is not deleted with its own customer's data, and
+    /// is deleted with the other one's.
+    pub customer_id: u32,
     /// The clustering model the event is about, if one.
     pub clustering_model_id: Option<u32>,
     /// When the model that made the detection was trained, if known.
@@ -641,6 +661,15 @@ pub(super) fn decode_record(value: &[u8]) -> Result<StoredDetectionEvent> {
         stamp: record.stamp,
         country_codes: record.country_codes,
     })
+}
+
+/// Returns the customer in the stamp of the stored record `value`.
+///
+/// The event is not decoded, so the customer of a record whose event cannot
+/// be decoded is returned as well.
+pub(super) fn decode_customer_id(value: &[u8]) -> Result<u32> {
+    let record: RecordIn = bincode::deserialize(value).context("invalid event record")?;
+    Ok(record.stamp.customer_id)
 }
 
 /// Returns whether the stored record `value` holds the event serialized as

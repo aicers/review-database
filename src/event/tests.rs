@@ -15,9 +15,10 @@ use super::{
     DetectionEventStamp, Direction, EVENT_DELETION_BATCH_SIZE, EventDb, EventFilter, InvalidEvent,
     MAX_RAW_EVENT_KEYS, PutOutcome, RawEventKey, StoredDetectionEvent,
     fixture::{
-        FakeCountryLookup, SENSOR, arp_body, at, conn_body, conn_event, dns_body, host, http_body,
-        ip, netflow5_body, netflow9_body, network_connect_body, raw_event_event, related,
-        setup_store, setup_store_with_lookup, stamp, subject_event, time,
+        FakeCountryLookup, SENSOR, STAMP_CUSTOMER, arp_body, at, conn_body, conn_event, dns_body,
+        endpoint, host, http_body, ip, netflow5_body, netflow9_body, network_connect_body,
+        raw_event_event, related, setup_store, setup_store_with_lookup, stamp, stamp_of_customer,
+        subject_event, time,
     },
     network_fixture::{network_bodies, origin_mut},
 };
@@ -540,13 +541,15 @@ fn put_unless_stored_ignores_the_receive_time_stamp_fields() {
     version.installed_commit = None;
     let mut trained = stamp();
     trained.trained_at = None;
-    for stamp in [revision, version, trained] {
+    let customer = stamp_of_customer(STAMP_CUSTOMER + 1);
+    for stamp in [revision, version, trained, customer] {
         assert_eq!(
             db.put_unless_stored(&event, &stamp).unwrap(),
             PutOutcome::AlreadyStored
         );
     }
     assert_eq!(db.raw_count(), 1);
+    assert_eq!(records(&db)[0].1.stamp(), &stamp());
 }
 
 /// Two puts that differ only in the stamp's clustering model type store one
@@ -1474,121 +1477,223 @@ fn remove_before_multiple_batches() {
     assert_eq!(db.iter_forward().count(), 0);
 }
 
-fn sensors_of(db: &EventDb) -> Vec<Option<String>> {
-    records(db)
-        .into_iter()
-        .map(|(_, record)| record.event().sensor.clone())
-        .collect()
-}
-
+/// Deleting by the names of a customer's sensors left its events without a
+/// sensor, and found another customer's events of a sensor of the same name.
 #[test]
-fn remove_by_sensors_deletes_listed_sensors_and_keeps_no_sensor() {
+fn remove_by_customer_goes_by_the_customer_and_not_by_the_sensor() {
     let (_permit, store) = setup_store();
     let db = store.events();
-    let base = crate::test::utc(2025, 1, 1, 0, 0, 0);
-    let after = |secs| {
-        base.checked_add(jiff::SignedDuration::from_secs(secs))
-            .unwrap()
-    };
-
-    db.put(&event_with_sensor(Some("target.example"), base), &stamp())
-        .unwrap();
-    db.put(
-        &event_with_sensor(Some("other-target.example"), after(1)),
-        &stamp(),
-    )
-    .unwrap();
-    db.put(&event_with_sensor(Some("keep.example"), after(2)), &stamp())
-        .unwrap();
-    db.put(&event_with_sensor(None, after(3)), &stamp())
-        .unwrap();
-    let mut subject = subject_event(host("192.0.2.9"), Vec::new());
-    subject.sensor = Some("target.example".to_string());
-    subject.time = after(4);
-    db.put(&subject, &stamp()).unwrap();
-
-    db.remove_by_sensors(&[
-        "target.example".to_string(),
-        "target.example".to_string(),
-        "other-target.example".to_string(),
-    ])
-    .unwrap();
-    assert_eq!(sensors_of(&db), [Some("keep.example".to_string()), None]);
-
-    db.remove_by_sensors(&[]).unwrap();
-    assert_eq!(db.iter_forward().count(), 2);
-}
-
-#[test]
-fn remove_by_sensors_requires_exact_sensor_match() {
-    let (_permit, store) = setup_store();
-    let db = store.events();
-    let base = crate::test::utc(2025, 1, 1, 0, 0, 0);
-
-    db.put(&event_with_sensor(Some("target.example"), base), &stamp())
-        .unwrap();
-    db.put(
-        &event_with_sensor(
-            Some("target.example.extra"),
-            base.checked_add(jiff::SignedDuration::from_secs(1))
-                .unwrap(),
-        ),
-        &stamp(),
-    )
-    .unwrap();
-
-    db.remove_by_sensors(&["target.example".to_string()])
-        .unwrap();
-    assert_eq!(sensors_of(&db), [Some("target.example.extra".to_string())]);
-}
-
-#[test]
-fn remove_by_sensors_writes_all_batches() {
-    let (_permit, store) = setup_store();
-    let db = store.events();
-    let base = crate::test::utc(2025, 1, 1, 0, 0, 0);
-    let total = 1_001;
-
-    for offset in 0..total {
+    for (nanos, sensor, customer) in [
+        (0, Some("a1"), 1),
+        (1, None, 1),
+        (2, Some("shared"), 1),
+        (3, Some("b1"), 2),
+        (4, None, 2),
+        (5, Some("shared"), 2),
+    ] {
         db.put(
-            &event_with_sensor(
-                Some("target.example"),
-                base.checked_add(jiff::SignedDuration::from_secs(offset))
-                    .unwrap(),
-            ),
-            &stamp(),
+            &event_with_sensor(sensor, at(nanos)),
+            &stamp_of_customer(customer),
         )
         .unwrap();
     }
-    db.put(
-        &event_with_sensor(
-            Some("keep.example"),
-            base.checked_add(jiff::SignedDuration::from_secs(total))
-                .unwrap(),
-        ),
-        &stamp(),
-    )
-    .unwrap();
 
-    db.remove_by_sensors(&["target.example".to_string()])
-        .unwrap();
-    assert_eq!(sensors_of(&db), [Some("keep.example".to_string())]);
+    db.remove_by_customer(1).unwrap();
+    let left: Vec<_> = records(&db)
+        .into_iter()
+        .map(|(key, record)| (key_timestamp(key), record.stamp().customer_id))
+        .collect();
+    assert_eq!(left, [(3, 2), (4, 2), (5, 2)]);
+}
+
+/// Each kind of target is stored for two customers, with and without a
+/// sensor, at a negative and a non-negative time. Several of these events
+/// share their time and detection model.
+#[test]
+fn remove_by_customer_removes_the_events_about_every_target() {
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let mut events = vec![conn_event("192.0.2.1", "198.51.100.1")];
+    events.extend(
+        [
+            PrimarySubject::Sensor,
+            host("192.0.2.9"),
+            PrimarySubject::Cluster {
+                clustering_model: 4,
+                cluster_id: 17,
+            },
+            // The customer an event is about is not the one it belongs to.
+            PrimarySubject::Network {
+                customer: 2,
+                name: "office".to_string(),
+                role: ThreatRole::Target,
+            },
+            endpoint(&["10.0.0.1"], None),
+        ]
+        .map(|primary| subject_event(primary, Vec::new())),
+    );
+    let mut stored = Vec::new();
+    for time in [at(-1), at(0), time()] {
+        for event in &events {
+            for sensor in [Some(SENSOR.to_string()), None] {
+                let event = DetectionEvent {
+                    time,
+                    sensor,
+                    ..event.clone()
+                };
+                for customer in [1, 2] {
+                    let key = db.put(&event, &stamp_of_customer(customer)).unwrap();
+                    stored.push((key, customer, event.clone()));
+                }
+            }
+        }
+    }
+    assert_eq!(db.raw_count(), 72);
+
+    db.remove_by_customer(1).unwrap();
+    let mut expected: Vec<_> = stored
+        .into_iter()
+        .filter(|(_, customer, _)| *customer == 2)
+        .collect();
+    expected.sort_unstable_by_key(|(key, ..)| *key);
+    let left: Vec<_> = records(&db)
+        .into_iter()
+        .map(|(key, record)| {
+            let (event, stamp) = record.into_parts();
+            (key, stamp.customer_id, event)
+        })
+        .collect();
+    assert_eq!(left, expected);
+
+    db.remove_by_customer(2).unwrap();
+    assert_eq!(db.raw_count(), 0);
 }
 
 #[test]
-fn remove_by_sensors_rejects_invalid_keys_and_values() {
-    let sensors = ["target.example".to_string()];
-
+fn remove_by_customer_succeeds_when_it_finds_nothing() {
     let (_permit, store) = setup_store();
     let db = store.events();
-    db.put_raw(&[0xAB; 8], b"invalid");
-    assert!(db.remove_by_sensors(&sensors).is_err());
+    db.remove_by_customer(1).unwrap();
 
-    let (_permit, store) = setup_store();
-    let db = store.events();
+    db.put(&event_at_nanos(0), &stamp_of_customer(2)).unwrap();
+    let before = records(&db);
+    for customer in [0, 1, 3, u32::MAX] {
+        db.remove_by_customer(customer).unwrap();
+    }
+    assert_eq!(records(&db), before);
+}
+
+#[test]
+fn remove_by_customer_rejects_invalid_keys_and_values() {
     let key = i128::from(1_000_000_000) << 64;
-    db.put_raw(&key.to_be_bytes(), b"invalid");
-    assert!(db.remove_by_sensors(&sensors).is_err());
+    for invalid in [&[0xAB; 8][..], &key.to_be_bytes()] {
+        let (_permit, store) = setup_store();
+        let db = store.events();
+        db.put(&event_at_nanos(0), &stamp_of_customer(1)).unwrap();
+        db.put_raw(invalid, b"invalid");
+        assert!(db.remove_by_customer(1).is_err());
+        assert_eq!(db.raw_count(), 2);
+    }
+}
+
+/// A record the reads skip or refuse, for its detection model or its event,
+/// is removed by the customer in its stamp all the same.
+#[test]
+fn remove_by_customer_removes_records_the_reads_do_not_return() {
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let kept = db.put(&event_at_nanos(0), &stamp_of_customer(2)).unwrap();
+    for (nanos, customer) in [(1_i128, 1), (2, 2)] {
+        let value =
+            super::record::encode_record(b"no event", &stamp_of_customer(customer), &[]).unwrap();
+        let key = (nanos << 64) | (9999 << 32);
+        db.put_raw(&key.to_be_bytes(), &value);
+    }
+    db.remove_by_customer(1).unwrap();
+    assert_eq!(db.raw_count(), 2);
+    db.remove_by_customer(2).unwrap();
+    assert_eq!(db.raw_count(), 0);
+    assert!(db.inner.get(kept.to_be_bytes()).unwrap().is_none());
+}
+
+/// Checks that every way to read the events returns `expected`, given in key
+/// and arrival order, each with its customer.
+fn assert_customers(store: &Store, expected: &[(i128, u32)]) {
+    let db = store.events();
+    let customer = |(key, record): (i128, StoredDetectionEvent)| (key, record.stamp().customer_id);
+    let forward: Vec<_> = records(&db).into_iter().map(customer).collect();
+    assert_eq!(forward, expected);
+    let mut reverse: Vec<_> = db
+        .iter_reverse()
+        .map(|item| customer(item.unwrap()))
+        .collect();
+    reverse.reverse();
+    assert_eq!(reverse, expected);
+    for &(key, id) in expected {
+        for direction in [Direction::Forward, Direction::Reverse] {
+            let read = db.iter_from(key, direction).next().unwrap().unwrap();
+            assert_eq!(customer(read), (key, id));
+        }
+    }
+    let keys: Vec<_> = expected
+        .iter()
+        .map(|(key, _)| raw_key(RawEventKind::Conn, SENSOR, at(key_timestamp(*key))))
+        .collect();
+    let by_raw_event: Vec<_> = db
+        .find_by_raw_event_keys(&keys)
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .map(customer)
+        .collect();
+    assert_eq!(by_raw_event, expected);
+    let all = EventFilter::new(
+        None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None,
+    );
+    let by_arrival: Vec<_> = db
+        .read_by_arrival(&all, None, usize::MAX, usize::MAX)
+        .unwrap()
+        .events
+        .into_iter()
+        .map(customer)
+        .collect();
+    assert_eq!(by_arrival, expected);
+}
+
+/// Every read returns a record with its customer, also after the store is
+/// reopened and after a backup is restored, and the restored records are
+/// removed by it.
+#[test]
+fn the_customer_survives_a_reopen_and_a_restore() {
+    let _permit = acquire_db_permit();
+    let data_dir = tempfile::tempdir().unwrap();
+    let backup_dir = tempfile::tempdir().unwrap();
+    let open = || Store::new(data_dir.path(), backup_dir.path(), None).unwrap();
+    let expected = {
+        let store = open();
+        let expected: Vec<_> = [(-2, 1), (-1, u32::MAX), (0, 0), (1, 1)]
+            .into_iter()
+            .map(|(nanos, customer)| {
+                let stamp = stamp_of_customer(customer);
+                let key = store.events().put(&event_at_nanos(nanos), &stamp).unwrap();
+                (key, customer)
+            })
+            .collect();
+        assert_customers(&store, &expected);
+        expected
+    };
+
+    let mut store = open();
+    assert_customers(&store, &expected);
+
+    store.backup(true, 1).unwrap();
+    store.events().remove_by_customer(1).unwrap();
+    assert_customers(&store, &expected[1..3]);
+    store.restore_from_backup(1).unwrap();
+    assert_customers(&store, &expected);
+    store.events().remove_by_customer(1).unwrap();
+    assert_customers(&store, &expected[1..3]);
 }
 
 fn raw_key(kind: RawEventKind, sensor: &str, time: Timestamp) -> RawEventKey {
@@ -1844,6 +1949,7 @@ fn put_stores_the_stamp_verbatim() {
                 node_id: u32::MAX,
                 agent_key: String::new(),
             },
+            customer_id: u32::MAX,
             clustering_model_id: Some(u32::MAX),
             trained_at: None,
             installed_version: None,

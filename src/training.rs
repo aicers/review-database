@@ -2732,6 +2732,7 @@ mod tests {
 
         let stamp = crate::DetectionEventStamp {
             engine_instance: engine.clone(),
+            customer_id: 1,
             clustering_model_id: Some(created.id),
             trained_at: None,
             installed_version: None,

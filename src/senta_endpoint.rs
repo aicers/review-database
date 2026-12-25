@@ -29,8 +29,9 @@
 //! [`Store::create_customer_data_deletion_job`] writes that job row, so a
 //! store racing it conflicts, retries and is refused, and a store committed
 //! before it is removed by the deletion's
-//! [`EventDb::remove_by_sensors`](crate::EventDb::remove_by_sensors) on the
-//! customer's endpoint IDs. A job creation that no longer wrote the job row
+//! [`EventDb::remove_by_customer`](crate::EventDb::remove_by_customer), which
+//! finds it because both methods refuse a stamp whose `customer_id` is not the
+//! endpoint's customer. A job creation that no longer wrote the job row
 //! would let an endpoint detection event of the customer survive its
 //! deletion. These two methods also hold the arrival lock from before their
 //! first attempt until their commit, as [`EventDb::put`](crate::EventDb::put)
@@ -121,8 +122,10 @@ pub enum EndpointDetectionEventError {
     /// The endpoint has no row.
     #[error("no senta endpoint {endpoint_id}")]
     UnknownEndpoint { endpoint_id: Uuid },
-    /// The endpoint's customer is not the current customer of the engine's
-    /// node, which is `None` when the node has no row or no applied profile.
+    /// The endpoint's customer is not the engine's. `engine_customer` is the
+    /// current customer of the engine's node, or `None` when the node has no
+    /// row or no applied profile; or, when that is the endpoint's customer, the
+    /// other customer the event's stamp names.
     #[error(
         "senta endpoint {endpoint_id} of customer {endpoint_customer} does not belong to the \
          engine's customer {}",
@@ -909,11 +912,11 @@ impl Store {
     /// for update: a store of an endpoint detection event of the customer
     /// racing this creation conflicts, retries and is refused, and one
     /// committed before it is removed by the deletion's
-    /// [`EventDb::remove_by_sensors`] on the job's `endpoint_ids`. Changing
+    /// [`EventDb::remove_by_customer`] on the job's customer. Changing
     /// this method so that it no longer writes that row breaks this rule, and
     /// an endpoint detection event of the customer could survive its deletion.
     ///
-    /// [`EventDb::remove_by_sensors`]: crate::EventDb::remove_by_sensors
+    /// [`EventDb::remove_by_customer`]: crate::EventDb::remove_by_customer
     ///
     /// # Errors
     ///
@@ -972,9 +975,10 @@ impl Store {
     /// event's `sensor`. The event is stored only if the endpoint has
     /// a row, whatever its standing; its customer is the current customer of
     /// the engine's node, which is the customer of the applied profile of
-    /// node `stamp.engine_instance.node_id`; and that customer has no data
-    /// deletion job. The node's customer is read within the write, never
-    /// taken from the caller.
+    /// node `stamp.engine_instance.node_id`; `stamp.customer_id`, by which the
+    /// deletion of a customer's data finds the event, is that customer too; and
+    /// that customer has no data deletion job. The node's customer is read
+    /// within the write, never taken from the caller.
     ///
     /// The write is one optimistic transaction. It reads the endpoint row,
     /// then the node row and the customer's deletion job row, each for
@@ -990,9 +994,10 @@ impl Store {
     /// [`Store::create_customer_data_deletion_job`], which writes it: a store
     /// racing the job's creation conflicts, retries and is refused, and one
     /// committed before it is removed by the deletion's
-    /// [`EventDb::remove_by_sensors`] on the customer's endpoint IDs. So no
-    /// endpoint detection event of a customer survives its deletion. Changing
-    /// the job creation so that it no longer writes that row breaks this rule.
+    /// [`EventDb::remove_by_customer`], which goes by `stamp.customer_id`. So
+    /// no endpoint detection event of a customer survives its deletion.
+    /// Changing the job creation so that it no longer writes that row breaks
+    /// this rule.
     /// [`Store::put_endpoint_detection_event_unless_stored`] is the
     /// request-path form of this method.
     ///
@@ -1006,7 +1011,7 @@ impl Store {
     /// refusals.
     ///
     /// [`EventDb::put`]: crate::EventDb::put
-    /// [`EventDb::remove_by_sensors`]: crate::EventDb::remove_by_sensors
+    /// [`EventDb::remove_by_customer`]: crate::EventDb::remove_by_customer
     ///
     /// # Errors
     ///
@@ -1015,8 +1020,8 @@ impl Store {
     /// - [`EndpointDetectionEventError::UnknownEndpoint`] if the endpoint has
     ///   no row;
     /// - [`EndpointDetectionEventError::EndpointOfAnotherCustomer`] if the
-    ///   node has no row or no applied profile, or its profile's customer is
-    ///   not the endpoint's;
+    ///   node has no row or no applied profile, or its profile's customer or
+    ///   `stamp.customer_id` is not the endpoint's;
     /// - [`EndpointDetectionEventError::EndpointCustomerDeleted`] if the
     ///   endpoint's customer has a data deletion job, unfinished or done;
     /// - [`EndpointDetectionEventError::Database`] if the event cannot be
@@ -1054,19 +1059,19 @@ impl Store {
     /// [`Store::create_customer_data_deletion_job`]: that job creation writes
     /// the deletion job row this method reads for update, so a store racing it
     /// is refused on its retry, and one committed before it is removed by the
-    /// deletion's [`EventDb::remove_by_sensors`] on the customer's endpoint
-    /// IDs. Changing the job creation so that it no longer writes that row
-    /// breaks this rule.
+    /// deletion's [`EventDb::remove_by_customer`]. Changing the job creation so
+    /// that it no longer writes that row breaks this rule.
     ///
-    /// Once the endpoint, node and deletion job pass, the outcome is the one
-    /// [`EventDb::put_unless_stored`] returns: [`PutOutcome::AlreadyStored`]
-    /// if the same event is stored, [`PutOutcome::Rejected`] if it can never
-    /// be stored, and [`PutOutcome::Stored`] with its key otherwise. Only a
-    /// stored event gets a row in the arrival index, and records a newly opened
-    /// port as [`Store::put_endpoint_detection_event`] tells.
+    /// Once the endpoint, node, stamp and deletion job pass, the outcome is
+    /// the one [`EventDb::put_unless_stored`] returns:
+    /// [`PutOutcome::AlreadyStored`] if the same event is stored,
+    /// [`PutOutcome::Rejected`] if it can never be stored, and
+    /// [`PutOutcome::Stored`] with its key otherwise. Only a stored event gets
+    /// a row in the arrival index, and records a newly opened port as
+    /// [`Store::put_endpoint_detection_event`] tells.
     ///
     /// [`EventDb::put_unless_stored`]: crate::EventDb::put_unless_stored
-    /// [`EventDb::remove_by_sensors`]: crate::EventDb::remove_by_sensors
+    /// [`EventDb::remove_by_customer`]: crate::EventDb::remove_by_customer
     ///
     /// # Errors
     ///
@@ -1075,8 +1080,8 @@ impl Store {
     /// - [`EndpointDetectionEventError::UnknownEndpoint`] if the endpoint has
     ///   no row;
     /// - [`EndpointDetectionEventError::EndpointOfAnotherCustomer`] if the
-    ///   node has no row or no applied profile, or its profile's customer is
-    ///   not the endpoint's;
+    ///   node has no row or no applied profile, or its profile's customer or
+    ///   `stamp.customer_id` is not the endpoint's;
     /// - [`EndpointDetectionEventError::EndpointCustomerDeleted`] if the
     ///   endpoint's customer has a data deletion job, unfinished or done;
     /// - [`EndpointDetectionEventError::Database`] if a database operation
@@ -1119,15 +1124,17 @@ impl Store {
                 return Err(EndpointDetectionEventError::UnknownEndpoint { endpoint_id });
             };
             let endpoint_customer = endpoint.customer_id;
-            let engine_customer = nodes
+            let node_customer = nodes
                 .applied_profile_in_transaction(node_id, &txn)?
                 .map(|profile| profile.customer_id);
-            if engine_customer != Some(endpoint_customer) {
-                return Err(EndpointDetectionEventError::EndpointOfAnotherCustomer {
-                    endpoint_id,
-                    endpoint_customer,
-                    engine_customer,
-                });
+            for engine_customer in [node_customer, Some(stamp.customer_id)] {
+                if engine_customer != Some(endpoint_customer) {
+                    return Err(EndpointDetectionEventError::EndpointOfAnotherCustomer {
+                        endpoint_id,
+                        endpoint_customer,
+                        engine_customer,
+                    });
+                }
             }
             if self
                 .deletion_job_state(&txn, endpoint_customer)

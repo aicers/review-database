@@ -113,13 +113,14 @@ fn set_node_customer(store: &Store, node_id: u32, customer_id: u32) {
         .unwrap();
 }
 
-/// A stamp of an engine on node `node_id`.
+/// A stamp of an engine on node `node_id`, received for [`CUSTOMER`].
 fn stamp_of(node_id: u32) -> DetectionEventStamp {
     DetectionEventStamp {
         engine_instance: ModelInstance {
             node_id,
             ..stamp().engine_instance
         },
+        customer_id: CUSTOMER,
         ..stamp()
     }
 }
@@ -420,6 +421,43 @@ fn refusals_write_nothing() {
     }
 }
 
+/// An event whose stamp names another customer than the endpoint's, though
+/// the engine's node is of the endpoint's, is refused, also when the same
+/// event is stored: the deletion of the endpoint's customer would keep it.
+#[test]
+fn a_stamp_of_another_customer_is_refused() {
+    for event in EVENTS {
+        for way in WAYS {
+            let f = setup();
+            let store = &*f.store;
+            let other = DetectionEventStamp {
+                customer_id: OTHER_CUSTOMER,
+                ..stamp_of(f.node)
+            };
+            let refused = |store: &Store| match put(store, way, &event(A), &other, ENDPOINT_ID) {
+                Err(EndpointDetectionEventError::EndpointOfAnotherCustomer {
+                    endpoint_id,
+                    endpoint_customer,
+                    engine_customer,
+                }) => {
+                    assert_eq!(endpoint_id, ENDPOINT_ID);
+                    assert_eq!(endpoint_customer, CUSTOMER);
+                    assert_eq!(engine_customer, Some(OTHER_CUSTOMER));
+                }
+                outcome => panic!("{way:?}: expected another customer, got {outcome:?}"),
+            };
+            refused(store);
+            assert_unchanged(store, &[], None);
+
+            let key =
+                stored_key(put(store, way, &event(A), &stamp_of(f.node), ENDPOINT_ID).unwrap());
+            let last = last_arrival(store);
+            refused(store);
+            assert_unchanged(store, &[key], last.as_deref());
+        }
+    }
+}
+
 #[test]
 fn a_customer_with_a_deletion_job_is_refused() {
     for event in EVENTS {
@@ -493,7 +531,6 @@ fn stores_what_put_stores() {
         insert_endpoint(&store, CUSTOMER, "active");
         let event = event(A);
         let stamp = stamp_of(node);
-        let sensors = [endpoint_sensor()];
 
         let mut written = Vec::new();
         for way in WAYS {
@@ -514,11 +551,11 @@ fn stores_what_put_stores() {
                 .unwrap()
                 .arrival();
             assert_eq!(last_arrival(&store).unwrap(), arrival.to_be_bytes());
-            store.events().remove_by_sensors(&sensors).unwrap();
+            store.events().remove_by_customer(CUSTOMER).unwrap();
         }
         let key = store.events().put(&event, &stamp).unwrap();
         written.push((key, raw_record(&store, key)));
-        store.events().remove_by_sensors(&sensors).unwrap();
+        store.events().remove_by_customer(CUSTOMER).unwrap();
         let key = stored_key(store.events().put_unless_stored(&event, &stamp).unwrap());
         written.push((key, raw_record(&store, key)));
 
@@ -644,7 +681,7 @@ fn a_deletion_job_created_before_the_commit_refuses_the_store() {
 }
 
 /// (b) An event stored before the deletion job is created is removed by the
-/// deletion's removal of the job's endpoints.
+/// deletion's removal of the customer's events.
 #[test]
 fn an_event_stored_before_the_deletion_job_is_removed_by_the_deletion() {
     for event in EVENTS {
@@ -658,8 +695,7 @@ fn an_event_stored_before_the_deletion_job_is_removed_by_the_deletion() {
             let job = create_job(store, CUSTOMER, CustomerDataDeletionStatus::InProgress);
             assert_eq!(job.endpoint_ids, [ENDPOINT_ID]);
 
-            let sensors: Vec<String> = job.endpoint_ids.iter().map(Uuid::to_string).collect();
-            store.events().remove_by_sensors(&sensors).unwrap();
+            store.events().remove_by_customer(CUSTOMER).unwrap();
             assert_eq!(record_keys(store), [] as [i128; 0]);
             assert_eq!(index_keys(store), [] as [i128; 0]);
             assert!(matches!(
