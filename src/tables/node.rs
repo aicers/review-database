@@ -15,11 +15,15 @@ use rocksdb::{Direction, OptimisticTransactionDB};
 use serde::{Deserialize, Serialize};
 use strum_macros::EnumString;
 
+#[cfg(test)]
+use super::dai::Clock;
 use super::{
     CustomerOf, DetectorIdMarks, EngineExclusionCounts, EngineInstances, Model, ModelInstance,
-    ModelRuns, TableIter as TI, TimeSeriesGenerationPolicy, TrainingDefinitions,
+    ModelRuns, SensorCustomerTable, TableIter as TI, TimeSeriesGenerationPolicy,
+    TrainingDefinitions,
     agent::{SensorRole, sensor_hostname, sensor_role},
     engine_instance::{self, EngineDetectorRef, EngineDocumentError, EngineDocumentWrite},
+    sensor_customer::SensorHost,
 };
 use crate::{
     Agent, AgentKind, EXCLUSIVE, ExternalService, Indexable, IndexedMap, IndexedMapUpdate,
@@ -266,6 +270,10 @@ pub struct Table<'d> {
     model_runs: ModelRuns<'d>,
     time_series_generation_policies: IndexedTable<'d, TimeSeriesGenerationPolicy>,
     training_definitions: TrainingDefinitions<'d>,
+    sensor_customers: SensorCustomerTable<'d>,
+    /// The clock of the writers, in place of the system clock.
+    #[cfg(test)]
+    clock: Option<Box<dyn Clock + 'd>>,
     /// Run by every writer after its checks and before its commit.
     #[cfg(test)]
     before_commit_hook: Option<BeforeCommitHook<'d>>,
@@ -301,6 +309,7 @@ impl<'d> Table<'d> {
         let model_runs = ModelRuns::open(db)?;
         let time_series_generation_policies = IndexedTable::<TimeSeriesGenerationPolicy>::open(db)?;
         let training_definitions = TrainingDefinitions::open(db)?;
+        let sensor_customers = SensorCustomerTable::open(db)?;
         Some(Self {
             node,
             agent,
@@ -314,6 +323,9 @@ impl<'d> Table<'d> {
             model_runs,
             time_series_generation_policies,
             training_definitions,
+            sensor_customers,
+            #[cfg(test)]
+            clock: None,
             #[cfg(test)]
             before_commit_hook: None,
         })
@@ -331,6 +343,56 @@ impl<'d> Table<'d> {
         self.before_commit_hook
             .as_ref()
             .map_or(Ok(()), |hook| hook())
+    }
+
+    /// Sets the clock every writer takes the time of its write from.
+    #[cfg(test)]
+    pub(crate) fn set_clock(&mut self, clock: impl Clock + 'd) {
+        self.clock = Some(Box::new(clock));
+    }
+
+    /// Returns the current time, in nanoseconds since 1970 (UTC).
+    #[cfg_attr(not(test), allow(clippy::unused_self))] // Only the tests set a clock.
+    fn now(&self) -> Result<i64> {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock.now();
+        }
+        super::now_nanos()
+    }
+
+    /// Returns what `profile` and the agents under `agent_keys`, the applied
+    /// profile and the agents of node `node_id`, say about a sensor name as
+    /// `txn` sees the agent rows now, reading them for update; `None` if the
+    /// profile is missing or has no hostname.
+    fn sensor_host<'a>(
+        &self,
+        txn: &rocksdb::Transaction<OptimisticTransactionDB>,
+        node_id: u32,
+        profile: Option<&Profile>,
+        agent_keys: impl IntoIterator<Item = &'a String>,
+    ) -> Result<Option<SensorHost>> {
+        let Some((profile, name)) =
+            profile.and_then(|profile| Some((profile, sensor_name_of(&profile.hostname)?)))
+        else {
+            return Ok(None);
+        };
+        let mut has_sensor = false;
+        for agent_key in agent_keys {
+            let key = engine_instance::key(node_id, agent_key);
+            // A row that cannot be decoded is not taken for a sensor agent. An
+            // error would keep the operator from removing it.
+            has_sensor |= txn
+                .get_for_update_cf(self.agent.raw().cf, &key, EXCLUSIVE)
+                .context("cannot read agent")?
+                .and_then(|value| Agent::from_key_value(&key, &value).ok())
+                .is_some_and(|agent| agent.kind == AgentKind::Sensor);
+        }
+        Ok(Some(SensorHost {
+            name,
+            customer_id: profile.customer_id,
+            has_sensor,
+        }))
     }
 
     /// Detaches, within `txn`, the records an agent leaves behind when it is
@@ -656,6 +718,9 @@ impl<'d> Table<'d> {
     /// first configuration revision is recorded in the same transaction, with
     /// the customer of the node's applied profile, else of its draft profile.
     ///
+    /// The customer of the node's sensor name is recorded, in the same
+    /// transaction, as [`SensorCustomerTable`] describes.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database operation fails or if the hostname is already in use.
@@ -732,6 +797,18 @@ impl<'d> Table<'d> {
                     .put_with_transaction(&external_service, &txn)?;
             }
 
+            let after = self.sensor_host(
+                &txn,
+                node_id,
+                entry.profile.as_ref(),
+                entry.agents.iter().map(|agent| &agent.key),
+            )?;
+            self.sensor_customers
+                .record(&txn, None, after.as_ref(), || self.now())?;
+
+            #[cfg(test)]
+            self.run_before_commit_hook()?;
+
             // Commit the entire transaction atomically
             txn.commit()
                 .context("failed to insert node and associated data")?;
@@ -792,7 +869,9 @@ impl<'d> Table<'d> {
     ///
     /// The node's id is retired, so no later [`Table::put`] is given it. The
     /// configuration revision history of its agents stays, readable by the
-    /// id, and their keys have no current revision afterwards.
+    /// id, and their keys have no current revision afterwards. The history of
+    /// the customer of the node's sensor name stays too: see
+    /// [`SensorCustomerTable`].
     ///
     /// # Errors
     ///
@@ -805,6 +884,9 @@ impl<'d> Table<'d> {
                 .node
                 .get_by_id_in_transaction(id, &txn)?
                 .ok_or_else(|| anyhow::anyhow!("No such id"))?;
+            let before = self.sensor_host(&txn, id, inner.profile.as_ref(), &inner.agents)?;
+            self.sensor_customers
+                .record(&txn, before.as_ref(), None, || self.now())?;
             for agent in &inner.agents {
                 let mut key = id.to_be_bytes().to_vec();
                 key.extend(agent.as_bytes());
@@ -868,6 +950,9 @@ impl<'d> Table<'d> {
     /// agent whose `config` bytes and kind stay as stored runs no completion
     /// and records nothing. The returned node holds each agent as committed,
     /// its `config` completed where completion ran.
+    ///
+    /// A change of the customer of the node's sensor name, or of the name, is
+    /// recorded in the same transaction as [`SensorCustomerTable`] describes.
     ///
     /// # Errors
     ///
@@ -1204,6 +1289,13 @@ impl<'d> Table<'d> {
                 None => bail!("no such id"),
             };
 
+            let before = self.sensor_host(
+                &txn,
+                id,
+                existing_inner.profile.as_ref(),
+                &existing_inner.agents,
+            )?;
+
             self.check_engine_documents_in_transaction(&txn, id, old, new, documents)?;
 
             self.node
@@ -1320,6 +1412,11 @@ impl<'d> Table<'d> {
             }
 
             self.write_engine_documents(&txn, id, new, documents)?;
+
+            let after =
+                self.sensor_host(&txn, id, new_inner.profile.as_ref(), &new_inner.agents)?;
+            self.sensor_customers
+                .record(&txn, before.as_ref(), after.as_ref(), || self.now())?;
 
             #[cfg(test)]
             self.run_before_commit_hook()?;
