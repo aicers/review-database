@@ -69,7 +69,8 @@ fn only_what_rests_on_undecided_evidence_is_marked() {
     for kind in BINDING_KINDS {
         let (w, [a, b]) = dock();
         // Evidence at minute 0 is B's, that at 30 and 36 of nobody known, and that at
-        // 70 A's. An O20 has the address of B with its second slot only.
+        // 70 A's. An O20 or O37 has the address of B with its second slot
+        // only.
         w.told(2, X, -100, 5);
         w.told(1, X, 60, 100);
         for time in [0, 30, 36, 70] {
@@ -79,7 +80,7 @@ fn only_what_rests_on_undecided_evidence_is_marked() {
         assert_eq!(results, [chosen(2), Undecided, Undecided, chosen(1)]);
         let context = format!("{kind:?}");
         let expected: &[(i64, bool)] = match kind {
-            Kind::ArpPair => &[(36, true), (70, false)],
+            Kind::ArpPair | Kind::NeighborDiscovery => &[(36, true), (70, false)],
             // A session has a binding of its own.
             Kind::RadiusSession => &[(30, true), (36, true), (70, false)],
             _ => &[(30, true), (70, false)],

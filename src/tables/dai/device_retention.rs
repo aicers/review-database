@@ -152,6 +152,7 @@ impl Dai<'_> {
         self.expire_host_macs(starts)?;
         self.retain_pairs()?;
         self.apply_arp_retention(now)?;
+        self.expire_ndp_exclusions(starts)?;
         self.estimate_binding_ends(now)?;
         self.expire_activity(now)?;
         self.apply_endpoint_retention(now)?;
@@ -638,6 +639,8 @@ impl Dai<'_> {
             &self.arp_macs,
             &self.arp_ips,
             &self.arp_creations,
+            &self.ndp_macs,
+            &self.ndp_exclusions,
         ] {
             self.delete_prefix(map, &prefix)?;
         }

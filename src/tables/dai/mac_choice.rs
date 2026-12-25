@@ -2,8 +2,8 @@
 //! as a docking station or a USB network adapter that is passed around.
 //!
 //! *Evidence* here is a stored observation that carries a MAC: an O1, an O20, an
-//! O27 other than of a VPN, or an O31 of an address whose DUID holds a MAC. When
-//! it is first applied, [`Dai::choose_endpoint`] gives it a result, a
+//! O27 other than of a VPN, an O31 of an address whose DUID holds a MAC, or an O37.
+//! When it is first applied, [`Dai::choose_endpoint`] gives it a result, a
 //! [`MacChoice`], which is stored in its row. Everything that uses the evidence
 //! afterwards goes by that result, since the addresses it was decided from are
 //! deleted after 30 days. Only the processing of endpoints chooses again, for the
@@ -95,6 +95,7 @@ impl Subject {
         let ip = match body {
             DaiObservationBody::DhcpLease { ip, .. }
             | DaiObservationBody::ArpPair { ip, .. }
+            | DaiObservationBody::NeighborDiscovery { ip, .. }
             | DaiObservationBody::Dhcpv6Lease {
                 ip,
                 prefix_len: None,

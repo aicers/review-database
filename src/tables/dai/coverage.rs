@@ -103,24 +103,39 @@ pub struct DaiCoverageCounts {
     /// Resolved by a device binding a report of an endpoint opened.
     // Added after release 0.99.1.
     pub endpoint_report: u64,
+    /// Resolved by a device binding neighbor discovery (`IPv6`) opened.
+    // Added after release 0.103.0.
+    pub ndp: u64,
 }
 
 impl DaiCoverageCounts {
-    /// Decodes a stored value, also one of release 0.99.1 or earlier, which has
-    /// no count of the IPs resolved by reports: there were none.
+    /// Decodes a stored value, also one of release 0.103.0 or earlier, which has
+    /// no count of the IPs resolved by neighbor discovery, and one of release
+    /// 0.99.1 or earlier, which has none of those resolved by reports either:
+    /// there were none.
     ///
-    /// The older form ends where the newer one has its last field, and a count
-    /// of 0 is one zero byte.
+    /// An older form ends where a newer one has its next field, and a count of 0
+    /// is one zero byte.
     fn decode(value: &[u8]) -> Result<Self> {
-        super::super::deserialize(value)
-            .or_else(|error| super::super::deserialize(&[value, &[0]].concat()).map_err(|_| error))
+        super::super::deserialize(value).or_else(|error| {
+            [&[0][..], &[0, 0]]
+                .into_iter()
+                .find_map(|missing| super::super::deserialize(&[value, missing].concat()).ok())
+                .ok_or(error)
+        })
     }
 
     /// Returns the number of IPs that resolve to a device: the sum of
-    /// `dhcp`, `dhcpv6`, `arp`, `radius`, `endpoint_report` and `fixed`.
+    /// `dhcp`, `dhcpv6`, `arp`, `ndp`, `radius`, `endpoint_report` and `fixed`.
     #[must_use]
     pub fn resolved(&self) -> u64 {
-        self.dhcp + self.dhcpv6 + self.arp + self.radius + self.endpoint_report + self.fixed
+        self.dhcp
+            + self.dhcpv6
+            + self.arp
+            + self.ndp
+            + self.radius
+            + self.endpoint_report
+            + self.fixed
     }
 
     /// Returns the number of IPs the coverage is a share of: the resolved
@@ -145,6 +160,7 @@ impl DaiCoverageCounts {
             Group::Dhcp => &mut self.dhcp,
             Group::Dhcpv6 => &mut self.dhcpv6,
             Group::Arp => &mut self.arp,
+            Group::Ndp => &mut self.ndp,
             Group::Radius => &mut self.radius,
             Group::EndpointReport => &mut self.endpoint_report,
             Group::Fixed => &mut self.fixed,
@@ -207,6 +223,7 @@ enum Group {
     Dhcp,
     Dhcpv6,
     Arp,
+    Ndp,
     Radius,
     EndpointReport,
     Fixed,
@@ -297,6 +314,7 @@ fn binding_group(binding: &BindingRow) -> Result<Group> {
         Some(DaiObservationKind::DhcpLease) => Group::Dhcp,
         Some(DaiObservationKind::Dhcpv6Lease) => Group::Dhcpv6,
         Some(DaiObservationKind::ArpPair) => Group::Arp,
+        Some(DaiObservationKind::NeighborDiscovery) => Group::Ndp,
         Some(DaiObservationKind::RadiusSession) => Group::Radius,
         Some(DaiObservationKind::EndpointReport) => Group::EndpointReport,
         _ => bail!(

@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 
-use review_protocol::types::{DaiAcctStatus, DaiDhcpv6Msg};
+use review_protocol::types::{DaiAcctStatus, DaiDhcpv6Msg, DaiNeighborClaim};
 
 use super::super::super::super::super::{
     PrefixStep, clear_prefix_hook,
@@ -17,6 +17,7 @@ use super::super::super::super::super::{
     operator::set_before_operation_commit_hook,
     set_prefix_hook,
 };
+use super::super::super::super::ndp_tests::ndp;
 use super::*;
 use crate::{
     DAI_DEVICE_MAX_TAGS, DAI_MERGE_DEFAULT_MAX_COUNT, DaiChangeKind, DaiCriticality,
@@ -771,12 +772,16 @@ fn evidence_of_each_kind_that_carries_the_mac_counts() {
         valid_lifetime: 600,
         preferred_lifetime: 300,
     };
+    let neighbor = |claim| ndp(1, "10.0.0.5", claim);
     for (name, body, counts) in [
         ("lease", lease, true),
         ("inform", inform, true),
         ("radius", radius, true),
         ("dhcpv6", dhcpv6, true),
         ("arp", arp("10.0.0.5"), true),
+        ("claimed", neighbor(DaiNeighborClaim::Claimed), true),
+        ("confirmed", neighbor(DaiNeighborClaim::Confirmed), true),
+        ("tentative", neighbor(DaiNeighborClaim::Tentative), true),
         ("dns", dns("pc", "10.0.0.5"), false),
     ] {
         let effect = seen(|w| {

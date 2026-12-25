@@ -12,6 +12,7 @@ use super::{
     },
     arp_tests::arp,
     kind_tests::dhcpv6,
+    ndp_tests::ndp,
     radius_tests::radius,
     *,
 };
@@ -269,6 +270,7 @@ fn every_active_ip_counts_in_the_first_group_that_applies() {
         "10.0.0.8",
     );
     let (shared_bound, shared_pool) = ("10.0.0.10", "10.0.0.11");
+    let (by_ndp, tentative) = ("fd00::3", "fd00::4");
     f.applied(A, &Lease::ack(t(10), dhcp, 1));
     f.applied(A, &Lease::ack(t(10), bound_and_fixed, 6));
     f.applied(A, &Lease::ack(t(10), shared_bound, 10));
@@ -276,6 +278,13 @@ fn every_active_ip_counts_in_the_first_group_that_applies() {
     f.applied(A, &Lease::ack(t(10), "10.0.0.99", 9));
     f.observed(A, &dhcpv6(t(20), v6, None), t(20), t(20));
     f.observed(A, &arp(3, by_arp), t(10), t(10));
+    f.observed(A, &ndp(3, by_ndp, DaiNeighborClaim::Claimed), t(10), t(10));
+    f.observed(
+        A,
+        &ndp(4, tentative, DaiNeighborClaim::Tentative),
+        t(10),
+        t(10),
+    );
     f.observed(
         A,
         &radius(t(10), DaiAcctStatus::Start, Some(session)),
@@ -320,6 +329,8 @@ fn every_active_ip_counts_in_the_first_group_that_applies() {
         plain,
         shared_bound,
         shared_pool,
+        by_ndp,
+        tentative,
     ];
     for addr in every {
         f.seen(CUSTOMER, &site, ip(addr), last_seen);
@@ -338,10 +349,11 @@ fn every_active_ip_counts_in_the_first_group_that_applies() {
             account_only: 1,
             unresolved: 1,
             endpoint_report: 0,
+            ndp: 2,
         }
     );
-    assert_eq!((found.resolved(), found.base()), (6, 7));
-    assert_eq!(found.percent(), Some(85));
+    assert_eq!((found.resolved(), found.base()), (8, 9));
+    assert_eq!(found.percent(), Some(88));
     let grouped = found.base() + found.shared + found.account_only;
     assert_eq!(grouped, u64::try_from(every.len()).unwrap());
 

@@ -606,7 +606,7 @@
 //!      that carries one of the MACs, first seen at or before `t` and last seen
 //!      at or after `t` minus 1 hour, if all of it is at one site. Evidence
 //!      that led to no binding, such as an INFORM ACK or an excluded or capped
-//!      ARP pair, counts too;
+//!      ARP pair or neighbor discovery, counts too;
 //!   2. the one site in use;
 //!   3. the site of the bindings of the address that are in effect at `t` and
 //!      that one of the MACs started, if all of them are at one site. An O1
@@ -1310,8 +1310,8 @@
 //! sensor covers has none. An enrolled endpoint reports its own addresses about
 //! every five minutes. Such a *report* says for sure that the device uses the
 //! address, but not in which network: a PC at home can have the private address
-//! of a server in the office. So the evidence of the *sensors*, O1, O20, O27 and
-//! O31, wins over reports, and a report alone makes an answer certain only if it
+//! of a server in the office. So the evidence of the *sensors*, O1, O20, O27, O31 and
+//! O37, wins over reports, and a report alone makes an answer certain only if it
 //! is *confirmed*, see below. [`Store::process_dai_endpoints`] applies them.
 //!
 //! One table holds them, `dai host evidence`, for binding evidence that does not
@@ -1388,7 +1388,7 @@
 //! endpoints at one time have a fixed order, by the hash of the endpoint id. One
 //! that turns out to be earlier than what was applied before has the address
 //! recomputed, also if it is the end of a period, which can change what later
-//! reports and ARP sightings of other devices did.
+//! reports and ARP or neighbor discovery sightings of other devices did.
 //!
 //! ## Confirmed reports
 //!
@@ -1425,15 +1425,16 @@
 //! | Open at the site and address | New | Effect |
 //! | --- | --- | --- |
 //! | nothing | report | a self-report binding opens. If another device reports the address too, only if this one is the only one to report it confirmed |
-//! | same device, O1, O20 or O31 | confirmed report | stays, and its last confirmation moves to the report, but not past the lease end |
+//! | same device, O1, O20, O31 or O37 | confirmed report | stays, and its last confirmation moves to the report, but not past the lease end |
 //! | same device, O27 | confirmed report | stays and is not extended |
 //! | same device, any sensor | unconfirmed report | stays and is not extended |
 //! | other device, any sensor | report | the report is stored but not used, and counted ([`Store::dai_host_collection_status`]) |
 //! | same device, self-report, also of another endpoint | report | extended |
 //! | other device, self-report | report | see below |
 //! | self-report, any device | O1, O27 or O31 | closes, and the new evidence opens a binding |
-//! | self-report, same device | O20 | closes, and the O20 opens a binding |
-//! | self-report, other device | O20 | stays until an O20 switches it, see below, whether or not the reports are confirmed |
+//! | self-report, same device | O20 or `Claimed` O37 | closes, and the O20 or O37 opens a binding |
+//! | self-report, other device | O20 or `Claimed` O37 | stays until one switches it, see below, whether or not the reports are confirmed |
+//! | self-report, any device | `Confirmed` or `Tentative` O37 | stays |
 //!
 //! When the binding of a sensor ends, the next report opens a self-report
 //! binding. An O27 binding is not extended because its session closes it 24 hours
@@ -1466,6 +1467,12 @@
 //! every recomputation, and its row records the result, which counts once
 //! retention has deleted the reports and that evidence.
 //!
+//! The same holds for O37 and its rows. Only a `Claimed` switches a binding and
+//! counts as the earlier sighting that takes, while an O37 of the open binding's
+//! device counts whatever its claim. The rows then also decide in every recomputation
+//! whether an earlier `Confirmed` lets another one open a binding. "Neighbor
+//! discovery" below has the rules of O37.
+//!
 //! An O20 is of the device that held its MAC at its time, or of that of the endpoint
 //! chosen for it. So where the stored evidence decides and a MAC changes its holder
 //! between two of its O20s, by a detachment or by evidence aging, that of the earlier
@@ -1494,8 +1501,8 @@
 //! - Boundaries can move by up to 15 minutes: the start and end of a row or of a
 //!   self-report binding, and a change between confirmed and not. If other
 //!   evidence lies within 15 minutes of a boundary, the device can differ too.
-//! - A late O20 from before the first report of the address keeps whether it
-//!   switched a binding as recorded.
+//! - A late O20 or O37 from before the first report of the address keeps whether it
+//!   switched a binding, or a `Confirmed` opened one, as recorded.
 //!
 //! ## Certainty
 //!
@@ -1533,6 +1540,98 @@
 //!   within an hour after leaving the office or for a server with a static
 //!   address.
 //!
+//! # Neighbor discovery
+//!
+//! DHCP and ARP say nothing of a host that makes its own `IPv6` addresses and changes
+//! temporary ones regularly. O37 (`NeighborDiscovery`) ties such an address to the MAC
+//! that used it in an `ICMPv6` neighbor solicitation or advertisement, so that all
+//! addresses of the host become those of one device. It is weak evidence like O20
+//! (ARP), as neither is authenticated, and what this section does not say is as for
+//! O20: its time is its first seen time, and its last seen time is what it extends a
+//! binding to; O1, O27 and O31 replace its bindings and it leaves theirs alone; a
+//! binding ends after the no-lease inactivity time; and the same O37 applied again,
+//! late evidence, addresses declared shared, MACs several devices share and the
+//! touching of the device are handled alike. [`Store::apply_dai_slot`] has these rules.
+//! "Same device" below means the device of the evidence, which for a shared MAC is
+//! that of the endpoint chosen for it.
+//!
+//! How strongly an O37 ties the address to the MAC is its *claim*:
+//!
+//! - `Claimed`: the host says it uses the address, or sends from it.
+//! - `Confirmed`: the host answers a peer that already knows the address. A device
+//!   that answers for another host can send it too, mostly a router, which sets
+//!   `router`.
+//! - `Tentative`: the host checks whether the address is free before using it, and may
+//!   never get it.
+//!
+//! An O37 of any claim creates the device of a MAC nobody holds, unless it is excluded
+//! or the creation cap, 200 devices per site and hour for O20 and O37 together, is
+//! reached.
+//!
+//! ## What each claim does
+//!
+//! A binding is *tentative* as long as only `Tentative` O37s of its device were seen
+//! since it started. No read shows that.
+//!
+//! | Open at the site and address | `Claimed` | `Confirmed` | `Tentative` |
+//! | --- | --- | --- | --- |
+//! | nothing | opens a binding | opens one only as below | opens a tentative binding |
+//! | O37, same device | extends it; it is no longer tentative | extends it; it is no longer tentative | extends it, tentative or not |
+//! | O37, other device, tentative | closes it and opens a binding | closes it, and goes on as with nothing open | nothing |
+//! | O37, other device | switches it as an O20 does, with the MAC seen as `Claimed` in two slots | nothing | nothing |
+//! | self-report, same device | closes it and opens a binding | nothing | nothing |
+//! | self-report, other device | switches it as an O20 does | nothing | nothing |
+//! | O1, O27 or O31 | nothing | nothing | nothing |
+//!
+//! With nothing open, a `Confirmed` opens a binding
+//!
+//! - if the last binding of the address was an O37 binding of the same device that
+//!   ended by inactivity: a server that only answers is bound again after a silence.
+//!   Bindings that ended while tentative are passed over, and one that an exclusion or
+//!   other evidence ended is not reopened; or
+//! - if `router` is false and another `Confirmed` of the same MAC and device with
+//!   `router` false, from a different slot, was first seen within the hour before: a
+//!   server that ran before device identification was turned on may send nothing else.
+//!
+//! An O37 of the device of the open binding, whatever its claim, between the two
+//! sightings of another device prevents a switch. Where an O37 would extend a binding
+//! that is marked as resting on a shared MAC and the O37 is not, or the reverse, it
+//! closes that one and opens its own, which is tentative only if the O37 is `Tentative`
+//! and the closed one was.
+//!
+//! The first application of an O37 records in its evidence row whether it was excluded
+//! or capped, whether it switched a binding, and whether an earlier `Confirmed` let it
+//! open one. A recomputation acts by that record, but for what the stored rows decide
+//! (see "Addresses endpoints report" above).
+//!
+//! ## MACs with many addresses
+//!
+//! Temporary addresses must not make a host look like a router, so the addresses of O37
+//! are counted apart from those of O20. The O37s of a MAC are excluded while 64 or more
+//! distinct addresses of its (site, MAC, VLAN) were last seen within 24 hours, whatever
+//! the claims. The one that reaches 64 closes the open O37 bindings of the MAC at the
+//! site, on any VLAN, and no binding of another kind. An exclusion by the addresses of
+//! O20 does not affect O37, and the reverse. The MACs of virtual routers are excluded
+//! for both.
+//!
+//! ## Settings and tables
+//!
+//! `NeighborDiscovery` is a settable observation kind, on by default; settings stored
+//! before it was added have it off. It decides no evidence gap: an answer is the same
+//! however late O37 is collected. The 64 addresses, 200 devices, two slots and 1 hour
+//! are fixed, not settings. O37 shares the switch candidates and the creation counts of
+//! O20, and has two tables of its own:
+//!
+//! - `dai ndp macs`, by (customer, site, MAC, VLAN): the `IPv6` addresses last seen in
+//!   the last 24 hours, at most 128, past which the oldest is replaced;
+//! - `dai ndp exclusions`, by (customer, site, MAC, slot start): the first seen times of
+//!   the earliest and the latest O37 of the slot that reached 64 addresses, whether or
+//!   not a binding was closed. A row is deleted when the latest is older than the
+//!   customer's history period.
+//!
+//! Backups and online restores preserve both, and an online restore refuses an older
+//! backup lacking one of them, without a format-version change or migration.
+//!
 //! # MACs several devices share
 //!
 //! A docking station or a USB network adapter is passed around between PCs, so its
@@ -1544,8 +1643,8 @@
 //! printer does not take over the printer's evidence.
 //!
 //! *Evidence* here is a stored observation that carries a MAC: O1, O20, O27 other
-//! than of a VPN, or O31 of an address whose DUID holds a MAC. Its time is that in
-//! its body, and for O20 the first seen time.
+//! than of a VPN, O31 of an address whose DUID holds a MAC, or O37 of any claim. Its
+//! time is that in its body, and for O20 and O37 the first seen time.
 //!
 //! An endpoint *has* a MAC at a time `t` if `dai host macs` has it with a first
 //! time no later than 1 hour after `t`, as an interface table arrives after the
@@ -1605,8 +1704,8 @@
 //! binding of its device only if both are marked or neither is. Otherwise it closes
 //! the binding and opens one of its own, so that one undecided renewal does not make
 //! the days before and after it uncertain. Where evidence neither extends nor closes
-//! a binding of its device anyway, as an O20 at one of O1, O27 or O31 or an O27 at
-//! one of O1 or O31, that stays so. Reports and a verified O4 extend a marked binding
+//! a binding of its device anyway, as an O20 or O37 at one of O1, O27 or O31 or an O27
+//! at one of O1 or O31, that stays so. Reports and a verified O4 extend a marked binding
 //! as any other, and it stays marked.
 //!
 //! **The endpoint carries the binding.** A binding started by evidence with a chosen
@@ -1614,8 +1713,8 @@
 //! a split moves it if the `EndpointId` moves, and not if only the MAC does; a
 //! detachment of the endpoint ends it if it is open; and retention keeps the earlier
 //! owner of the `EndpointId` as long as the binding is stored. A DHCP RELEASE or
-//! DECLINE, an INFORM ACK and an ARP exclusion still find it by its MAC, which stays
-//! its evidence identifier.
+//! DECLINE, an INFORM ACK and an O20 or O37 exclusion still find it by its MAC, which
+//! stays its evidence identifier.
 //!
 //! ## What the reads show
 //!
@@ -1655,8 +1754,8 @@
 //! [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) keeps in memory what it
 //! last ran with; with an empty one, a MAC or a period first seen in that hour counts
 //! as new. If a result changes, the bindings of the address are recomputed from that
-//! evidence on, and whether the O20s there switch a binding is decided anew. For an
-//! O27, so are those of every address of its session, and the RADIUS accounts. An
+//! evidence on, and whether the O20s and O37s there switch a binding is decided anew.
+//! For an O27, so are those of every address of its session, and the RADIUS accounts. An
 //! address where no result changed is not recomputed, and choosing again with the same
 //! rows changes nothing. An O31 that has a stored endpoint its DUID was linked to is
 //! left alone.
@@ -2266,16 +2365,16 @@
 //!
 //! The *coverage* of a site is the share of its active IP addresses that
 //! resolve to a device. It shows how much of a network neither DHCP,
-//! `DHCPv6`, ARP nor RADIUS evidence nor the reports of endpoints reach, where
-//! addresses stay plain IPs.
+//! `DHCPv6`, ARP, neighbor discovery nor RADIUS evidence nor the reports of
+//! endpoints reach, where addresses stay plain IPs.
 //!
 //! The active IPs of a site at a time are those last seen within the 24
 //! hours up to it. Each is in exactly one group, by the first line that
 //! applies:
 //!
 //! - *shared*: declared as a shared IP now;
-//! - *resolved* by DHCP, `DHCPv6`, ARP, RADIUS or a report of an endpoint: with a
-//!   device binding in effect at its last seen time, by the kind of evidence that
+//! - *resolved* by DHCP, `DHCPv6`, ARP, neighbor discovery, RADIUS or a report of an
+//!   endpoint: with a device binding in effect at its last seen time, by the kind of evidence that
 //!   opened the binding;
 //! - *resolved* by a fixed IP: fixed to a device by an operator now;
 //! - *account only*: with an account binding in effect at its last seen time,
@@ -2291,8 +2390,9 @@
 //! keeps the counts of each site per UTC date, for 30 dates, and writes to
 //! the change feed when the coverage of a site falls below the customer's
 //! threshold, [`DaiSettings::coverage_alert_percent`], and when it recovers.
-//! Counts stored by release 0.99.1 or earlier are not converted, and are read
-//! with none resolved by a report.
+//! Counts stored by release 0.103.0 or earlier are not converted, and are read
+//! with none resolved by neighbor discovery, and those of release 0.99.1 or earlier
+//! with none resolved by a report either.
 //! [`Store::dai_coverage`] reads the counts now, the stored dates and the
 //! alerts, and [`Store::dai_coverage_subnets`] the subnets of a site. Dates
 //! before the first evaluation are not filled in. Backups and online restores
@@ -2491,11 +2591,14 @@ impl Store {
     /// every host kind on except `SynFingerprint`, none with an enable time.
     ///
     /// The observation kinds O1, O3, O4, O5, O7, O8, O22 and O34 are always
-    /// on. The nine others (`DhcpFingerprint` 2, `AccountString` 6,
+    /// on. The ten others (`DhcpFingerprint` 2, `AccountString` 6,
     /// `MdnsAdvert` 19, `ArpPair` 20, `SynFingerprint` 21, `RadiusSession`
-    /// 27, `NbnsLlmnrName` 28, `SsdpAdvert` 29 and `Dhcpv6Lease` 31) are
-    /// settable, and [`DaiSettings::observation_kinds`] lists all nine in
+    /// 27, `NbnsLlmnrName` 28, `SsdpAdvert` 29, `Dhcpv6Lease` 31 and
+    /// `NeighborDiscovery` 37) are
+    /// settable, and [`DaiSettings::observation_kinds`] lists all ten in
     /// number order with whether each is on and when it was last turned on.
+    /// One that settings stored before it was added lack is off, with no enable
+    /// time.
     /// [`DaiSettings::enabled_observation_kinds`] gives those on, in number
     /// order: the `kinds` of the customer's sensors in the extractor
     /// configuration. The *effective enable time* of a kind,
@@ -3289,8 +3392,9 @@ impl Store {
     /// of the address racing the deletion conflicts; its fixed IPs,
     /// conflicts, services, software strings, DHCP fingerprints, observed
     /// attributes, device classifications and device changes; its change
-    /// feed with the feed's last number; its O20 (ARP) counting
-    /// rows, switch candidates and device creation counts (its "ARP
+    /// feed with the feed's last number; its O20 (ARP) and O37 (neighbor
+    /// discovery) counting rows, switch candidates and device creation counts
+    /// and the times of the O37 exclusions (its "ARP
     /// exclusion end" rows go with its evidence, and its counts of devices
     /// not created with its counters); then the customer's active query
     /// settings, site settings, IP state, answers and daily counts; its daily
@@ -3579,11 +3683,14 @@ impl Store {
     ///
     /// Then, for the device tables, it:
     ///
-    /// 1. deletes the O20 (ARP) state that is no longer read: the IP
+    /// 1. deletes the O20 (ARP) and O37 (neighbor discovery) state that is no
+    ///    longer read: the IP
     ///    addresses of each (site, MAC, VLAN) counting row last seen more
     ///    than 24 hours before `now`, and a row with none left; the switch
     ///    candidates written more than 1 hour before `now`; and the device
-    ///    creation counts of the UTC hours before the hour of `now`;
+    ///    creation counts of the UTC hours before the hour of `now`; and
+    ///    deletes the exclusions of O37 whose latest time is longer ago than the
+    ///    history period;
     /// 2. gives every binding with no end whose last strong evidence time
     ///    plus inactivity time is before `now` that time as its end, marked
     ///    estimated (a rule applying an observation timed before it treats
@@ -3767,14 +3874,14 @@ impl Store {
     ///   An unrelayed O31 uses the site just described; an address record writes
     ///   evidence at the determined site, and a prefix writes no evidence.
     /// - **Evidence.** Every O1, O4 and O5 applied is indexed at its site and
-    ///   IP, and so is every O20 at its `ip`, every O27 at every IP its generation has bound and at its
+    ///   IP, and so is every O20 and O37 at its `ip`, every O27 at every IP its generation has bound and at its
     ///   `framed_ip` when set, every O31 of an address (with no `prefix_len`) at its `ip` and
     ///   every O6 that matches an account (see **Accounts**) at its
     ///   `client_ip`;
     ///   the same observation applied again (stored again with a filled
     ///   value or wider times, or from another sensor or channel of the site) merges
     ///   into the evidence of its slot, kind and identifier hash and changes
-    ///   no binding, except that an O20 whose merged times widen extends
+    ///   no binding, except that an O20 or O37 whose merged times widen extends
     ///   what it bound as a replay of the merged row would.
     ///   With evidence that carries a MAC is stored whose it is, decided when it is
     ///   first applied, if endpoints of several devices reported the MAC. Below, "the
@@ -3787,16 +3894,18 @@ impl Store {
     ///   endpoint stored before it, and has the bindings of its address derived
     ///   again if there are any; see "Addresses endpoints report" in the module
     ///   documentation of `dai`.
-    /// - **Bindings.** O1 ACK, RELEASE and DECLINE, a verified O4, O20, non-VPN O27 and
-    ///   O31 address records are binding evidence, the only observations that start, extend or
+    /// - **Bindings.** O1 ACK, RELEASE and DECLINE, a verified O4, O20, non-VPN O27,
+    ///   O31 address records and O37 are binding evidence, the only observations that
+    ///   start, extend or
     ///   close bindings. The reports of endpoints do so too
     ///   ([`process_dai_endpoints`](Self::process_dai_endpoints)). A binding's evidence kind is that of the strongest
     ///   evidence holding it: an O1 (DHCP) binding is *strong* (as are the
-    ///   RADIUS and `DHCPv6` kinds), an O20 (ARP) binding is weak. An ACK whose
+    ///   RADIUS and `DHCPv6` kinds), an O20 (ARP) or O37 (neighbor discovery)
+    ///   binding is weak. An ACK whose
     ///   `chaddr` is a MAC (6 bytes, not all `00` or `FF`, group bit 0)
     ///   creates the MAC's device if no device holds it, extends that
     ///   device's open strong binding at the address, or closes the open
-    ///   binding (another device's, or the device's own O20 or self-report
+    ///   binding (another device's, or the device's own O20, O37 or self-report
     ///   binding) and starts its own, with its `server_id` and an inactivity time fixed
     ///   from its `lease_secs` and the settings; an ACK with any other
     ///   `chaddr` closes the open binding. RELEASE and DECLINE close the open
@@ -3843,7 +3952,8 @@ impl Store {
     ///   strong evidence time. It is applied as follows.
     ///   - *Exclusion.* An O20 whose MAC is a virtual router MAC (VRRP
     ///     `00:00:5e:00:01:xx` and `00:00:5e:00:02:xx`, HSRP
-    ///     `00:00:0c:07:ac:xx` and `00:00:0c:9f:fx:xx`) or not a unicast MAC
+    ///     `00:00:0c:07:ac:xx`, `00:00:0c:9f:fx:xx` and, for `IPv6`,
+    ///     `00:05:73:a0:0x:xx`) or not a unicast MAC
     ///     (6 bytes, not all `00` or `FF`, group bit 0) is excluded. Every
     ///     other O20 adds its `ip`, with its last seen time, to the IP
     ///     addresses of its (site, MAC, VLAN), a missing VLAN being a value of
@@ -3863,7 +3973,7 @@ impl Store {
     ///   - *Device.* An O20 that is not excluded applies to the device
     ///     holding its MAC at its time. If none does, it creates one holding
     ///     the MAC from its time, last confirmed then, unless 200 devices were
-    ///     already created from O20 in the site in the UTC hour of `now`;
+    ///     already created from O20 and O37 in the site in the UTC hour of `now`;
     ///     past that cap it creates no device, binds nothing and counts one
     ///     device not created for the date of `now`. An O20 changes no other
     ///     last confirmed time and runs no evidence aging.
@@ -3907,19 +4017,34 @@ impl Store {
     ///     Repeated application and replay follow the same rule.
     ///     The 16 addresses, 24 hours, 200 devices per hour, two slots and 1 hour
     ///     are fixed, not settings.
+    /// - **O37 (neighbor discovery).** An O37 ties an `IPv6` address to a MAC. A
+    ///   `Claimed` one is applied as an O20 is, with O37 bindings in place of O20 ones,
+    ///   except that a single one replaces another device's tentative binding. A
+    ///   `Confirmed` one extends an O37 binding of its device, closes another
+    ///   device's tentative one, and opens a binding only where the last one was its
+    ///   device's and ended by inactivity or after an earlier one from another slot. A
+    ///   `Tentative` one extends an O37 binding of its device and else opens a
+    ///   tentative binding where none is open. Neither replaces a self-report
+    ///   binding. The O37s of a MAC are excluded from 64 distinct addresses on,
+    ///   counted apart from those of O20, and the time of each exclusion is stored.
+    ///   Devices are created under the cap O20 and O37 share, and those not created are
+    ///   counted together. "Neighbor discovery" in the module documentation of `dai`
+    ///   has the rules, and what is recorded in the evidence row.
     /// - **Late evidence.** Binding evidence earlier in order than the latest
     ///   applied at its address recomputes that address's bindings from the
     ///   binding in effect at its time, replaying the stored evidence, the
     ///   "ARP exclusion end" rows and the reports of endpoints, so the bindings equal those of applying
     ///   everything in order under the identifier ownership history. A late
-    ///   O20 is decided in its place in that replay. The replay acts by the
-    ///   decisions each O20 recorded, but for the switches the stored rows
+    ///   O20 or O37 is decided in its place in that replay. The replay acts by the
+    ///   decisions each O20 and O37 recorded, but for the switches the stored rows
     ///   decide, and by the endpoints chosen for shared MACs and stored for DUIDs, never
     ///   deciding again from the current
     ///   counting rows or switch candidates, binds with the device holding
-    ///   the MAC at the O20's time, and changes no device and no O20 state;
+    ///   the MAC at the O20's or O37's time, and changes no device and no O20 or O37
+    ///   state;
     ///   each "ARP exclusion end" row closes, with an estimated end, the
-    ///   open O20 binding of its MAC, after every observation of its time,
+    ///   open O20 or O37 binding, by its kind, of its MAC, after every observation of
+    ///   its time,
     ///   so a binding opened at that time is closed as the crossing closed
     ///   it.
     /// - **Evidence aging.** An ACK whose MAC was last confirmed more than the
@@ -3933,7 +4058,7 @@ impl Store {
     ///   in effect over their whole first-to-last-seen range: they confirm
     ///   it, and a verified O4, when that binding's evidence kind is
     ///   `DhcpLease`, `RadiusSession`, `Dhcpv6Lease` or `EndpointReport` (never
-    ///   `ArpPair`),
+    ///   `ArpPair` or `NeighborDiscovery`),
     ///   attaches its machine account (or records a conflict if another
     ///   device holds it, see below) and moves the binding's last strong
     ///   evidence time, alike when applied and when a recomputation replays
@@ -3995,7 +4120,8 @@ impl Store {
     ///     its server id and inactivity. O27 over its own device's O1 or O31
     ///     binding touches only the device, leaving that binding's last strong
     ///     time unchanged, while still making account products. O27 replaces
-    ///     O20 and self-report bindings. Between different devices the later strong evidence wins;
+    ///     O20, O37 and self-report bindings. Between different devices the later strong
+    ///     evidence wins;
     ///     displacement also closes the session's account binding there, and
     ///     the next session record may reopen both. A Stop never closes O1.
     ///     If sessions produce the same address/start key for a device binding
@@ -4256,13 +4382,13 @@ impl Store {
     /// when a send finishes. Turning one off leaves already queued rows
     /// applicable and stored attributes and fingerprints until retention.
     /// Turning `AccountString` off deletes no account or logon; they expire
-    /// by retention. Turning O20 off neither stops O20 stored while it was
-    /// on from being applied nor closes O20 bindings or deletes O20 state,
+    /// by retention. Turning O20 or O37 off neither stops what was stored while it
+    /// was on from being applied nor closes its bindings or deletes its state,
     /// which end and expire by the rules above and retention. New tables
     /// receive only newly applied observations, without migration or
     /// backfill. Backups and online restores preserve the fingerprint,
     /// attribute, account, `dai account devices`, `NetBIOS` learning,
-    /// `NetBIOS` realm, account alias and O20 tables, the change feeds
+    /// `NetBIOS` realm, account alias, O20 and O37 tables, the change feeds
     /// and the checks.
     ///
     /// The transaction reads the customer's `dai site policy guard` row for
@@ -5013,8 +5139,8 @@ impl Store {
     /// **Lease expiry.** A binding stores `lease_end` from the latest O1 ACK
     /// or positive O31 Reply: time plus lease seconds converted to nanoseconds
     /// with saturation. A zero O1 lease expires at its ACK time, and an absent
-    /// lease gives no expiry. O4, O20, O21, INFORM ACKs, O27 and fixed IPs
-    /// leave it unchanged; O20 and O27 bindings start without it. Replay
+    /// lease gives no expiry. O4, O20, O21, INFORM ACKs, O27, O37 and fixed IPs
+    /// leave it unchanged; O20, O27 and O37 bindings start without it. Replay
     /// reproduces the same expiry.
     ///
     /// **Evidence gap.** An item is a [`DaiSubjectKind::EvidenceGap`], with
@@ -5023,7 +5149,9 @@ impl Store {
     /// - `t` (a window's `to`) is after its site's compared time at that
     ///   time. The *gap kinds* are O1, O4 and O5, and each of O20, O27 and
     ///   O31 the customer has on; a kind it has off never makes or delays a
-    ///   gap. A sensor's compared time is the earliest of the cursors of its
+    ///   gap, and nor does O37, on or off, of which pending slots count below as
+    ///   those of a kind that is off. A sensor's compared time is the earliest of
+    ///   the cursors of its
     ///   pairs of the gap kinds, its last received record time, its resolver
     ///   point and the earliest pending slots of its pairs of the gap kinds,
     ///   each pair whose first send has not finished since its cursor row
@@ -5399,7 +5527,8 @@ impl Store {
     /// [`DaiCoverageCounts`](crate::DaiCoverageCounts), the first that applies
     /// of: declared shared; with a device binding in effect at its last seen
     /// time, by the kind of evidence that opened it (DHCP, `DHCPv6`, ARP,
-    /// RADIUS or a report of an endpoint); fixed to a device; with an account binding in effect at its
+    /// neighbor discovery, RADIUS or a report of an endpoint); fixed to a device; with
+    /// an account binding in effect at its
     /// last seen time; and unresolved. The coverage is the share of the base,
     /// the resolved and unresolved IPs, that is resolved, a whole percent
     /// rounded down. Shared and account-only IPs are left out of it.
@@ -6141,8 +6270,9 @@ impl Store {
     /// kind the customer has on; the catch-up gaps still stored; the daily
     /// counts of slots skipped by the catch-up limit, relay DHCP whose site
     /// could not be determined, observations filtered at receipt, observations
-    /// not applied and devices O20 (ARP) did not create because its per-site
-    /// hourly creation cap was reached; the daily counts of account creations
+    /// not applied and devices O20 (ARP) and O37 (neighbor discovery) did not
+    /// create because the per-site hourly creation cap they share was reached; the
+    /// daily counts of account creations
     /// refused by the per-server daily cap, per date and responding server, in
     /// date and then server IP order (see
     /// [`apply_dai_slot`](Self::apply_dai_slot)); and the number of candidate

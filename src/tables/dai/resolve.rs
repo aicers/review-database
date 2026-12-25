@@ -937,6 +937,7 @@ mod certainty_tests {
             inactivity: 100,
             end_estimated: false,
             exclusion_close: false,
+            tentative: false,
             lease_end: Some(50),
             dhcpv6_client: None,
             endpoint: None,

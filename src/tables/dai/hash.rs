@@ -235,6 +235,13 @@ pub(super) fn identifier_hash(body: &DaiObservationBody) -> Result<[u8; IDENTIFI
             vlan,
             gratuitous,
         } => encode(&(mac, ip, vlan, gratuitous)),
+        DaiObservationBody::NeighborDiscovery {
+            mac,
+            ip,
+            vlan,
+            claim,
+            router,
+        } => encode(&(mac, ip, vlan, claim, router)),
         DaiObservationBody::SynFingerprint {
             ip,
             mac,
@@ -338,7 +345,7 @@ pub(super) fn identifier_hash(body: &DaiObservationBody) -> Result<[u8; IDENTIFI
         .context("a SHA-256 digest is shorter than an identifier hash")
 }
 
-/// Returns the identifier hash of the "ARP exclusion end" rows an O20 whose
+/// Returns the identifier hash of the "ARP exclusion end" rows an O20 or O37 whose
 /// identifier hash is `crossing` writes: the first 16 bytes of SHA-256 over
 /// the bincode 2 `config::standard()` serde encoding of a fixed tag and
 /// `crossing`, so it is never the identifier hash of an observation body,

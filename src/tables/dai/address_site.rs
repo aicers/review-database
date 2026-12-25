@@ -181,7 +181,8 @@ impl SiteRules {
 pub(super) fn evidence_mac(body: &DaiObservationBody) -> Option<String> {
     match body {
         DaiObservationBody::DhcpLease { chaddr, .. } => valid_mac(chaddr),
-        DaiObservationBody::ArpPair { mac, .. } => Some(mac_text(*mac)),
+        DaiObservationBody::ArpPair { mac, .. }
+        | DaiObservationBody::NeighborDiscovery { mac, .. } => Some(mac_text(*mac)),
         DaiObservationBody::RadiusSession { calling_mac, .. } => calling_mac.map(mac_text),
         DaiObservationBody::Dhcpv6Lease { duid_mac, .. } => duid_mac.map(mac_text),
         // Of the other kinds, those stored as evidence carry no MAC.

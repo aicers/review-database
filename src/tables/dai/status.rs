@@ -127,8 +127,8 @@ pub struct DaiCollectionStatus {
     /// controller, per date and responding server, in date and then server
     /// IP order.
     pub account_cap_exceeded: Vec<DaiServerDailyCount>,
-    /// The devices O20 (ARP) did not create because its creation cap was
-    /// reached, per date.
+    /// The devices O20 (ARP) and O37 (neighbor discovery) did not create because
+    /// the creation cap they share was reached, per date.
     pub arp_device_cap_exceeded: Vec<DaiDailyCount>,
     /// The number of candidate unregistered ranges, from sensors and endpoints.
     pub candidate_ranges: usize,

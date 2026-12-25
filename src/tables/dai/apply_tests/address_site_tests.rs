@@ -9,6 +9,7 @@ use super::super::address_site::{AddressSite, AddressSource, SiteRules};
 use super::super::device::{ArpDecision, ArpExclusionEnd, evidence_key_prefix, valid_mac};
 use super::arp_tests::arp;
 use super::kind_tests::dhcpv6;
+use super::ndp_tests::{CLAIMS, ndp};
 use super::radius_tests::radius;
 use super::*;
 use crate::{
@@ -737,6 +738,16 @@ fn arp_evidence_counts_whatever_it_decided_but_an_exclusion_end_does_not() {
     };
     f.put(super::super::super::DAI_EVIDENCE, &key, &end);
     assert_eq!(f.own_site(&[mac_n(1)], m(1)), AddressSite::Unknown);
+}
+
+#[test]
+fn an_o37_of_any_claim_tells_the_site() {
+    for claim in CLAIMS {
+        let (f, sites) = multi_setup();
+        f.observed(B, &ndp(1, X, claim), m(0), m(0));
+        assert_eq!(f.own_site(&[mac_n(1)], m(1)), site(&sites.east));
+        assert_eq!(f.own_site(&[mac_n(2)], m(1)), AddressSite::Unknown);
+    }
 }
 
 #[test]

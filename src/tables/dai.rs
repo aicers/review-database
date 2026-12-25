@@ -66,7 +66,7 @@
 //! - `dai range ignores`: the ranges each customer ignores, keyed by
 //!   (customer, range).
 //!
-//! Nineteen more hold the devices that slot application derives from the
+//! Twenty-one more hold the devices that slot application derives from the
 //! pending observations and the operator operations change; see `device`
 //! (their rows and the IP state lock), `binding` (the binding rules),
 //! `apply` (slot application), `operator` (import, merge, split, state
@@ -101,7 +101,10 @@
 //!   (ARP) binding evidence decides from: the IP addresses each (customer,
 //!   site, MAC, VLAN) was last seen with, the switch candidate of each
 //!   (customer, site, IP), and the devices O20 created per (customer, site,
-//!   UTC hour).
+//!   UTC hour). O37 (neighbor discovery) shares the last two;
+//! - `dai ndp macs` and `dai ndp exclusions`: the `IPv6` addresses each (customer,
+//!   site, MAC, VLAN) was last seen with in O37, at most 128, and when their number
+//!   had a MAC excluded, keyed by (customer, site, MAC, slot start).
 //!
 //! Two more hold what changed across a customer, for a reader that follows
 //! it: new devices, changes of their type, OS family and roles, new services
@@ -574,7 +577,7 @@ const SITE_TOKEN_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 /// The characters a site's display name may not contain.
 const FORBIDDEN_SITE_NAME_CHARS: [char; 4] = ['|', ';', ',', '"'];
 /// The observation kinds sensors are read for, in the order of their numbers.
-const KINDS: [DaiObservationKind; 17] = [
+const KINDS: [DaiObservationKind; 18] = [
     DaiObservationKind::DhcpLease,
     DaiObservationKind::DhcpFingerprint,
     DaiObservationKind::DhcpServer,
@@ -592,10 +595,11 @@ const KINDS: [DaiObservationKind; 17] = [
     DaiObservationKind::SsdpAdvert,
     DaiObservationKind::Dhcpv6Lease,
     DaiObservationKind::IpActivity,
+    DaiObservationKind::NeighborDiscovery,
 ];
 /// The observation kinds a customer can turn on and off, in the order of
 /// their numbers; every other kind of [`KINDS`] is always on.
-const SETTABLE_KINDS: [DaiObservationKind; 9] = [
+const SETTABLE_KINDS: [DaiObservationKind; 10] = [
     DaiObservationKind::DhcpFingerprint,
     DaiObservationKind::AccountString,
     DaiObservationKind::MdnsAdvert,
@@ -605,6 +609,7 @@ const SETTABLE_KINDS: [DaiObservationKind; 9] = [
     DaiObservationKind::NbnsLlmnrName,
     DaiObservationKind::SsdpAdvert,
     DaiObservationKind::Dhcpv6Lease,
+    DaiObservationKind::NeighborDiscovery,
 ];
 /// The kinds of host evidence, taken from the records endpoints produce, in
 /// the order of their numbers. A customer can turn each on and off, and all
@@ -637,11 +642,12 @@ type RawRow = (Box<[u8]>, Box<[u8]>);
 /// with an enable time.
 ///
 /// The observation kinds O1, O3, O4, O5, O7, O8, O22 and O34 are always on.
-/// The nine others that sensors are read for (`DhcpFingerprint`,
+/// The ten others that sensors are read for (`DhcpFingerprint`,
 /// `AccountString`, `MdnsAdvert`, `ArpPair`, `SynFingerprint`,
-/// `RadiusSession`, `NbnsLlmnrName`, `SsdpAdvert` and `Dhcpv6Lease`) are
-/// settable per customer, in
-/// [`observation_kinds`](Self::observation_kinds).
+/// `RadiusSession`, `NbnsLlmnrName`, `SsdpAdvert`, `Dhcpv6Lease` and
+/// `NeighborDiscovery`) are settable per customer, in
+/// [`observation_kinds`](Self::observation_kinds). Settings stored before one of
+/// them was added are read with that kind off and without an enable time.
 ///
 /// The *host kinds* `DcLog` (O13), `WindowsLogon` (O14), `LinuxLogon` (O15)
 /// and `HostState` (O16) are what endpoints, not sensors, are read for. They
@@ -659,8 +665,9 @@ pub struct DaiSettings {
     /// nanoseconds since the UNIX epoch; `None` if it never was. Once set it
     /// never changes.
     pub first_enabled_time: Option<i64>,
-    /// Each settable observation kind with whether it is on, all nine in
+    /// Each settable observation kind with whether it is on, all ten in
     /// the order of their numbers.
+    #[serde(deserialize_with = "all_settable_kinds")]
     pub observation_kinds: Vec<DaiObservationKindSetting>,
     /// The multiple of a lease time after which a device with a lease is
     /// inactive.
@@ -1233,6 +1240,7 @@ pub(super) fn kind_number(kind: DaiObservationKind) -> u8 {
         DaiObservationKind::SsdpAdvert => 29,
         DaiObservationKind::Dhcpv6Lease => 31,
         DaiObservationKind::IpActivity => 34,
+        DaiObservationKind::NeighborDiscovery => 37,
     }
 }
 
@@ -1802,6 +1810,8 @@ pub(crate) struct Dai<'d> {
     arp_macs: Map<'d>,
     arp_ips: Map<'d>,
     arp_creations: Map<'d>,
+    ndp_macs: Map<'d>,
+    ndp_exclusions: Map<'d>,
     active_query_settings: Map<'d>,
     active_query_sites: Map<'d>,
     active_query_range_guard: Map<'d>,
@@ -1920,6 +1930,8 @@ impl<'d> Dai<'d> {
             arp_macs: Map::open(db, super::DAI_ARP_MACS)?,
             arp_ips: Map::open(db, super::DAI_ARP_IPS)?,
             arp_creations: Map::open(db, super::DAI_ARP_CREATIONS)?,
+            ndp_macs: Map::open(db, super::DAI_NDP_MACS)?,
+            ndp_exclusions: Map::open(db, super::DAI_NDP_EXCLUSIONS)?,
             active_query_settings: Map::open(db, super::DAI_ACTIVE_QUERY_SETTINGS)?,
             active_query_sites: Map::open(db, super::DAI_ACTIVE_QUERY_SITES)?,
             active_query_range_guard: Map::open(db, super::DAI_ACTIVE_QUERY_RANGE_GUARD)?,
@@ -3240,6 +3252,29 @@ fn check_settings(update: &DaiSettingsUpdate) -> Result<(), DaiConfigError> {
     field.map_or(Ok(()), |field| {
         Err(DaiConfigError::InvalidSettings { field })
     })
+}
+
+/// Reads the stored settings of the settable observation kinds, and returns that of
+/// every one in the order of their numbers: one the stored settings lack, as it was
+/// added after they were written, is off and has no enable time.
+fn all_settable_kinds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<DaiObservationKindSetting>, D::Error> {
+    let stored = Vec::<DaiObservationKindSetting>::deserialize(deserializer)?;
+    Ok(SETTABLE_KINDS
+        .into_iter()
+        .map(|kind| {
+            stored
+                .iter()
+                .find(|setting| setting.kind == kind)
+                .cloned()
+                .unwrap_or(DaiObservationKindSetting {
+                    kind,
+                    enabled: false,
+                    enabled_at: None,
+                })
+        })
+        .collect())
 }
 
 /// Returns whether `kinds` lists only kinds of `settable`, each at most once.

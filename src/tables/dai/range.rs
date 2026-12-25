@@ -21,6 +21,10 @@
 //! reported on these dates (see `host_range`). It lists those that one evidence
 //! alone has on at least 3 dates and that are not registered and not ignored.
 //! Sensors count only for private ranges.
+//!
+//! The one evidence of range days is `Sensor`. Agents can send
+//! `RouterAdvertisement` too, but it has no meaning here yet: every request with it
+//! is refused and writes nothing ([`check_evidence`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -66,7 +70,8 @@ const V4_BLOCK_LEN: u8 = 24;
 const V6_BLOCK_LEN: u8 = 64;
 /// The number of days after today a range day may be dated.
 const MAX_DAYS_AHEAD: i64 = 1;
-/// The range evidence variants, in the order of their numbers.
+/// The range evidence variants the store keeps, in the order of their numbers.
+/// `RouterAdvertisement` is not one: see [`check_evidence`].
 const EVIDENCES: [DaiRangeEvidence; 1] = [DaiRangeEvidence::Sensor];
 /// The CGNAT prefix, `100.64.0.0/10`.
 const CGNAT: IpNet = IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 0)), 10);
@@ -80,15 +85,26 @@ const PRIVATE: [IpNet; 5] = [
     IpNet::new_assert(IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
 ];
 
+/// Checks that the store keeps range days of `evidence`.
+fn check_evidence(evidence: DaiRangeEvidence) -> Result<(), DaiRangeError> {
+    if EVIDENCES.contains(&evidence) {
+        Ok(())
+    } else {
+        Err(DaiRangeError::UnsupportedEvidence { evidence })
+    }
+}
+
 /// Returns the number of a range evidence, the byte its keys hold.
 pub(in crate::tables) fn evidence_number(evidence: DaiRangeEvidence) -> u8 {
     match evidence {
         DaiRangeEvidence::Sensor => 1,
+        // In no stored key: see `check_evidence`.
+        DaiRangeEvidence::RouterAdvertisement => 2,
     }
 }
 
 /// Returns the range evidence of number `number`, or `None` if no evidence
-/// has it.
+/// the store keeps has it.
 pub(in crate::tables) fn evidence_from_number(number: u8) -> Option<DaiRangeEvidence> {
     EVIDENCES
         .into_iter()
@@ -119,6 +135,9 @@ pub enum DaiRangeError {
     /// The restore generation of a late report is not the current one.
     #[error("the restore generation {restore_generation} is not the current one")]
     StaleRestoreGeneration { restore_generation: u64 },
+    /// The store keeps no range days of the evidence.
+    #[error("range days of the evidence {evidence:?} are not collected")]
+    UnsupportedEvidence { evidence: DaiRangeEvidence },
 }
 
 /// What shows that a customer uses a range, in [`DaiRangeCandidate::values`].
@@ -143,10 +162,13 @@ impl DaiRangeCandidateEvidence {
     const ALL: [Self; 4] = [Self::Sensor, Self::DcLog, Self::Logon, Self::HostState];
 }
 
-impl From<DaiRangeEvidence> for DaiRangeCandidateEvidence {
-    fn from(evidence: DaiRangeEvidence) -> Self {
+impl DaiRangeCandidateEvidence {
+    /// Returns what a range day of `evidence` shows, or `None` if it makes no
+    /// candidate.
+    fn of(evidence: DaiRangeEvidence) -> Option<Self> {
         match evidence {
-            DaiRangeEvidence::Sensor => Self::Sensor,
+            DaiRangeEvidence::Sensor => Some(Self::Sensor),
+            DaiRangeEvidence::RouterAdvertisement => None,
         }
     }
 }
@@ -494,6 +516,7 @@ impl Dai<'_> {
         restore_generation: u64,
         now: i64,
     ) -> Result<Option<DaiRangeGrant>> {
+        check_evidence(unit.evidence)?;
         self.write_if(|txn| {
             if self
                 .customer_sensors_in(txn)?
@@ -547,6 +570,7 @@ impl Dai<'_> {
         lease_token: u64,
         now: i64,
     ) -> Result<Option<i64>> {
+        check_evidence(unit.evidence)?;
         let key = day_key(&unit.sensor, unit.date, unit.evidence);
         self.write_if(|txn| {
             let Some(mut row) = Self::get_row::<DayRow>(txn, &self.range_days, &key)? else {
@@ -565,6 +589,7 @@ impl Dai<'_> {
     /// Stores the counts of a range day, as [`Store::send_dai_range_day`]
     /// describes.
     pub(super) fn send_range_day(&self, day: &DaiRangeDay) -> Result<DaiStoreOutcome> {
+        check_evidence(day.unit.evidence)?;
         self.write_if(|txn| self.send_attempt(txn, day))
     }
 
@@ -712,6 +737,9 @@ impl Dai<'_> {
         late: &DaiRangeLate,
         now: i64,
     ) -> Result<Vec<DaiRangeMark>> {
+        for day in &late.late_days {
+            check_evidence(day.evidence)?;
+        }
         self.write_if(|txn| {
             if self
                 .customer_sensors_in(txn)?
@@ -1073,7 +1101,9 @@ impl Dai<'_> {
             }
             let mut dates = host.dates;
             for (_, date, evidence) in values.keys() {
-                let evidence = (*evidence).into();
+                let Some(evidence) = DaiRangeCandidateEvidence::of(*evidence) else {
+                    continue;
+                };
                 *counts.entry(evidence).or_default() += 1;
                 dates.entry(evidence).or_default().insert(*date);
             }
@@ -1219,9 +1249,11 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`DaiRangeError::FutureDate`] inside the error, writing
-    /// nothing, if the date is more than one day after today. Returns an
-    /// error if the database operation fails.
+    /// Returns, inside the error and writing nothing,
+    /// [`DaiRangeError::UnsupportedEvidence`], whatever the sensor, if the
+    /// evidence is `RouterAdvertisement`, and [`DaiRangeError::FutureDate`] if
+    /// the date is more than one day after today. Returns an error if the
+    /// database operation fails.
     pub fn begin_dai_range_day(
         &self,
         unit: &DaiRangeUnit,
@@ -1243,7 +1275,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns [`DaiRangeError::UnsupportedEvidence`] inside the error, writing
+    /// nothing, if the evidence is `RouterAdvertisement`. Returns an error if the
+    /// database operation fails.
     pub fn renew_dai_range_day(
         &self,
         unit: &DaiRangeUnit,
@@ -1296,9 +1330,10 @@ impl Store {
     /// # Errors
     ///
     /// Returns, inside the error and writing nothing, a [`DaiRangeError`]:
-    /// `ZeroVersion` if `version` is 0, `UngrantedVersion` if it is above
-    /// the unit's last granted version, `InvalidBlock` if a block is not an
-    /// `IPv4` /24 or `IPv6` /64 network address, and `DuplicateBlock` if a
+    /// `UnsupportedEvidence`, before any of the checks above, if the evidence is
+    /// `RouterAdvertisement`, `ZeroVersion` if `version` is 0, `UngrantedVersion`
+    /// if it is above the unit's last granted version, `InvalidBlock` if a block is
+    /// not an `IPv4` /24 or `IPv6` /64 network address, and `DuplicateBlock` if a
     /// block is listed twice. Returns an error if the customer's networks
     /// cannot be encoded or if the database operation fails.
     pub fn send_dai_range_day(&self, day: &DaiRangeDay, now: i64) -> Result<DaiStoreOutcome> {
@@ -1332,6 +1367,8 @@ impl Store {
     /// # Errors
     ///
     /// Returns, inside the error and writing nothing,
+    /// [`DaiRangeError::UnsupportedEvidence`], whatever the sensor, if a late day
+    /// is of the evidence `RouterAdvertisement`,
     /// [`DaiRangeError::StaleRestoreGeneration`] if the restore generation
     /// is not the current one, and [`DaiRangeError::FutureDate`] if a date
     /// is more than one day after the date of `now`. Returns an error if the
