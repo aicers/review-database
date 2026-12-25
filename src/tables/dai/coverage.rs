@@ -104,12 +104,12 @@ pub struct DaiCoverageCounts {
     // Added after release 0.99.1.
     pub endpoint_report: u64,
     /// Resolved by a device binding neighbor discovery (`IPv6`) opened.
-    // Added after release 0.103.0.
+    // Added after release 0.104.0.
     pub ndp: u64,
 }
 
 impl DaiCoverageCounts {
-    /// Decodes a stored value, also one of release 0.103.0 or earlier, which has
+    /// Decodes a stored value, also one of release 0.104.0 or earlier, which has
     /// no count of the IPs resolved by neighbor discovery, and one of release
     /// 0.99.1 or earlier, which has none of those resolved by reports either:
     /// there were none.

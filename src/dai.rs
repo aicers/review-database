@@ -2390,7 +2390,7 @@
 //! keeps the counts of each site per UTC date, for 30 dates, and writes to
 //! the change feed when the coverage of a site falls below the customer's
 //! threshold, [`DaiSettings::coverage_alert_percent`], and when it recovers.
-//! Counts stored by release 0.103.0 or earlier are not converted, and are read
+//! Counts stored by release 0.104.0 or earlier are not converted, and are read
 //! with none resolved by neighbor discovery, and those of release 0.99.1 or earlier
 //! with none resolved by a report either.
 //! [`Store::dai_coverage`] reads the counts now, the stored dates and the

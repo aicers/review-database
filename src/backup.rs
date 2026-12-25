@@ -1531,7 +1531,7 @@ mod tests {
     /// the `0.103.0` release and earlier lacks.
     const PACKET_HOLD_FAMILY: &str = "packet_holds";
     /// The families of the O37 (neighbor discovery) binding state, which every
-    /// backup of the `0.103.0` release and earlier lacks.
+    /// backup of the `0.104.0` release and earlier lacks.
     const NDP_FAMILIES: [&str; 2] = ["dai ndp exclusions", "dai ndp macs"];
     /// The families of the sites of each customer and of their history, which
     /// every backup of the `0.103.0` release and earlier lacks.
