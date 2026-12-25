@@ -1,6 +1,10 @@
 //! What may happen between two steps of a run, at four places of it, and what
 //! a run does while another one is under way.
 
+use super::super::super::super::{
+    Map, PrefixStep, ROWS_PER_TRANSACTION, clear_prefix_hook, observation::decode_observation_key,
+    set_prefix_hook,
+};
 use super::*;
 
 /// The places in a run at which the tests change something.
@@ -112,10 +116,10 @@ fn store_mut(f: &mut Fixture) -> &mut Store {
     Rc::get_mut(&mut f.store).expect("nothing else holds the store")
 }
 
-/// Stores an observation of [`A`] in the slot starting at `slot`, which it
-/// spans, at [`NOON`].
-fn store_observation(f: &Fixture, slot: i64) {
-    let batch = DaiObservationBatch {
+/// Returns a send of an observation of [`A`] in the slot starting at `slot`,
+/// which it spans.
+fn batch_of(f: &Fixture, slot: i64) -> DaiObservationBatch {
+    DaiObservationBatch {
         restore_generation: f.store.dai_restore_generation().unwrap(),
         config_epoch: f.store.dai_sensor_config_epoch(A).unwrap(),
         network_digest: dai_network_digest(None).unwrap().digest,
@@ -139,7 +143,12 @@ fn store_observation(f: &Fixture, slot: i64) {
         reextract_mark: None,
         lost_before: None,
         counted_from: slot,
-    };
+    }
+}
+
+/// Stores the observation of [`batch_of`] at [`NOON`].
+fn store_observation(f: &Fixture, slot: i64) {
+    let batch = batch_of(f, slot);
     let outcome = f.store.store_dai_observations(&batch, NOON).unwrap();
     assert!(
         matches!(outcome, DaiStoreOutcome::Stored { .. }),
@@ -202,6 +211,117 @@ fn a_customer_deleted_during_a_run_leaves_nothing_and_no_summary_appears() {
         finish(&f, &mut run);
         assert_eq!(observed(&f), expected, "{at:?}");
         assert!(summaries(&f).iter().all(|row| row.customer_id != CUSTOMER));
+    }
+}
+
+/// Returns the sensors and kinds with observations but no cursor row.
+fn without_cursor(f: &Fixture) -> Vec<Vec<u8>> {
+    let pairs: BTreeSet<Vec<u8>> = f
+        .rows(tables::DAI_OBSERVATIONS)
+        .iter()
+        .map(|(key, _)| {
+            let (sensor, kind, ..) = decode_observation_key(key).unwrap();
+            pair_key(&sensor, kind)
+        })
+        .collect();
+    let has_none = |pair: &Vec<u8>| !f.has(tables::DAI_CURSORS, pair);
+    pairs.into_iter().filter(has_none).collect()
+}
+
+/// Returns a store whose sensor [`A`] has more observations than one transaction
+/// deletes, and those of a second kind.
+fn many_observations() -> Fixture {
+    let f = history();
+    let mut rows = observations(DNS_OF_A, OLD - 10 * DAY, ROWS_PER_TRANSACTION + 1);
+    rows.extend(observations((A, Kind::Kerberos), OLD, 2));
+    store_with_cursors(&f, &rows);
+    f
+}
+
+#[test]
+fn a_run_finds_every_observation_an_interrupted_deletion_left() {
+    let sensors = [A.to_string(), B.to_string()];
+    let mut left = BTreeSet::new();
+    // The deletion stops at its first point, at its second, and so on.
+    for stop in 0_usize.. {
+        let f = many_observations();
+        let mut points = 0;
+        set_prefix_hook(Box::new(move |_, _, _| {
+            assert!(points < stop, "deletion interrupted");
+            points += 1;
+            false
+        }));
+        let deleted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.store.delete_dai_customer(CUSTOMER, &sensors)
+        }));
+        clear_prefix_hook();
+        left.insert(observation_count(&f));
+        assert_eq!(without_cursor(&f), Vec::<Vec<u8>>::new(), "{stop}");
+        let f = reopened(f);
+        f.retention(NOON);
+        // Only new ones are left.
+        for (key, _) in f.rows(tables::DAI_OBSERVATIONS) {
+            let (_, _, slot, ..) = decode_observation_key(&key).unwrap();
+            assert_eq!(slot, NOON, "{stop}");
+        }
+        // Repeated, the deletion removes the rest.
+        f.store.delete_dai_customer(CUSTOMER, &sensors).unwrap();
+        assert!(summaries(&f).iter().all(|row| row.customer_id != CUSTOMER));
+        assert_eq!(observation_count(&f), 2);
+        if let Ok(deleted) = deleted {
+            deleted.unwrap();
+            break;
+        }
+    }
+    // It stopped before, between and after the observations of the sensors.
+    assert!(left.len() > 2, "{left:?}");
+}
+
+#[test]
+fn an_observation_stored_during_a_deletion_goes_with_its_cursor() {
+    let sensors = [A.to_string(), B.to_string()];
+    let is_cursors = |db: &rocksdb::OptimisticTransactionDB, map: &Map<'_>| {
+        std::ptr::eq(map.cf, db.cf_handle(tables::DAI_CURSORS).unwrap())
+    };
+    // Stored after the observations are deleted, and once the transaction that
+    // deletes the cursor row has read what is left of them, which conflicts then.
+    for (family, step) in [
+        (tables::DAI_OBSERVATIONS, PrefixStep::Deleted),
+        (tables::DAI_CURSORS, PrefixStep::Listed),
+    ] {
+        let f = history();
+        let batch = batch_of(&f, NOON);
+        let mut since_stored = None;
+        set_prefix_hook(Box::new(move |db, map, at| {
+            match &mut since_stored {
+                None => {
+                    if at == step && std::ptr::eq(map.cf, db.cf_handle(family).unwrap()) {
+                        let outcome = open_dai(db).store_observations(&batch, NOON).unwrap();
+                        assert!(matches!(outcome, DaiStoreOutcome::Stored { .. }));
+                        since_stored = Some(0);
+                    }
+                }
+                // The transaction that deletes the cursor row, or its repetition.
+                Some(points @ 0) => {
+                    assert!(is_cursors(db, map), "the cursor row is deleted next");
+                    *points = 1;
+                }
+                // Before anything else is deleted.
+                Some(_) => panic!("deletion interrupted"),
+            }
+            false
+        }));
+        let deleted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.store.delete_dai_customer(CUSTOMER, &sensors)
+        }));
+        clear_prefix_hook();
+        assert!(deleted.is_err());
+        assert!(!f.has(tables::DAI_CURSORS, &pair_key(A, Kind::DnsName)));
+        // Those of the other sensors, whose deletion is still to come.
+        assert_eq!(observation_count(&f), 3 * (OLD_SLOTS + 1), "{family}");
+        assert_eq!(without_cursor(&f), Vec::<Vec<u8>>::new(), "{family}");
+        f.store.delete_dai_customer(CUSTOMER, &sensors).unwrap();
+        assert_eq!(observation_count(&f), 2 * (OLD_SLOTS + 1));
     }
 }
 
@@ -269,6 +389,8 @@ fn a_period_saved_during_a_run_counts_from_the_next_run() {
             save_days(&f.dai(), CUSTOMER, true, days);
             store_history(&f);
             f.store_rows(&others);
+            named_device(&f, CUSTOMER, [NOON; 2]);
+            store_vdi(&f, 40, time);
             let mut run = run_up_to(&f, at);
             save_days(&f.dai(), CUSTOMER, true, saved);
             finish(&f, &mut run);
@@ -277,11 +399,15 @@ fn a_period_saved_during_a_run_counts_from_the_next_run() {
             let stays = of_run == 365;
             assert!(all(&f, &rows, stays), "{days} to {saved} days, {at:?}");
             assert!(all(&f, &others, stays), "{days} to {saved} days, {at:?}");
+            let vdi = vdi_state(&f, 40);
+            assert_eq!(vdi, (stays, stays), "{days} to {saved} days, {at:?}");
             f.store_rows(&rows);
             f.store_rows(&others);
+            store_vdi(&f, 40, time);
             f.retention(NOON);
             assert!(all(&f, &rows, saved == 365));
             assert!(all(&f, &others, saved == 365));
+            assert_eq!(vdi_state(&f, 40), (saved == 365, saved == 365));
         }
     }
 }

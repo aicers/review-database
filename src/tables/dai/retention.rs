@@ -22,10 +22,12 @@
 //! - Folding deals with one sensor and kind in a step, at most
 //!   [`OBSERVATIONS_PER_STEP`] rows of it. The sensors and kinds are those of
 //!   `dai cursors`: storing an observation requires the cursor row of its
-//!   sensor and kind, and the deletion of a customer's data removes both. The
-//!   old rows of a sensor and kind are the first of it, and the search for them
-//!   is bounded on both sides, so it visits no other row, nor the markers
-//!   `RocksDB` keeps for the rows deleted of other sensors and kinds.
+//!   sensor and kind, and the deletion of a customer's data removes the cursor
+//!   row only together with the last observation of it, so one that is cut short
+//!   leaves no observation that a run does not find. The old rows of a sensor
+//!   and kind are the first of it, and the search for them is bounded on both
+//!   sides, so it visits no other row, nor the markers `RocksDB` keeps for the
+//!   rows deleted of other sensors and kinds.
 //! - Deleting the expired summaries visits at most
 //!   [`SUMMARIES_VISITED_PER_STEP`] rows in a step and deletes at most
 //!   [`SUMMARIES_DELETED_PER_STEP`].
@@ -783,15 +785,14 @@ impl Dai<'_> {
         names: &BTreeSet<String>,
     ) -> Result<()> {
         let maps = [
-            &self.cursors,
             &self.slot_sends,
             &self.send_parts,
             &self.catchup_gaps,
             &self.sensor_kind_state,
-            &self.observations,
             &self.summaries,
         ];
         for name in names {
+            self.delete_observations_and_cursors(name)?;
             let prefix = sensor_key(name);
             for map in maps {
                 self.delete_prefix(map, &prefix)?;
@@ -801,6 +802,32 @@ impl Dai<'_> {
         }
         self.delete_range_days(customer_id, names)?;
         self.delete_observations_naming(customer_id)
+    }
+
+    /// Deletes the per-slot observations of `sensor`, and then its cursor rows,
+    /// each in one transaction with what was stored of its kind meanwhile.
+    ///
+    /// Retention finds the observations by the cursor rows, so none may be left
+    /// without its own, also if the deletion is cut short. A store writes the
+    /// cursor row it needs. The row is read for update before the untracked scan
+    /// of the observations, so a store that commits after that read conflicts,
+    /// and the scan sees what one before it stored.
+    fn delete_observations_and_cursors(&self, sensor: &str) -> Result<()> {
+        let prefix = sensor_key(sensor);
+        self.delete_prefix(&self.observations, &prefix)?;
+        for pair in self.scan_keys(&self.cursors, &prefix)? {
+            self.write(|txn| {
+                txn.get_for_update_cf(self.cursors.cf, &pair, crate::EXCLUSIVE)
+                    .context("cannot read DAI cursors")?;
+                for (key, _) in Self::scan(&self.observations, txn, &pair)? {
+                    Self::delete_row(txn, &self.observations, &key)?;
+                }
+                #[cfg(test)]
+                super::run_prefix_hook(self.db, &self.cursors, super::PrefixStep::Listed);
+                Self::delete_row(txn, &self.cursors, &pair)
+            })?;
+        }
+        Ok(())
     }
 
     /// Deletes the observations, summaries and pending observations of the

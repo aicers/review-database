@@ -451,6 +451,68 @@ fn further_rows(n: u8, past: i64) -> Vec<Stored> {
     ]
 }
 
+/// Stores a VDI endpoint of [`CUSTOMER`] whose latest report was received at
+/// `received`, on a device of its own, a copy of that of [`named_device`], where
+/// an operator placed it.
+pub(super) fn store_vdi(f: &Fixture, n: u8, received: i64) {
+    let first = device_key(CUSTOMER, uuid(CUSTOMER, 0, 9));
+    let endpoint = uuid(CUSTOMER, n, 1);
+    let holder = uuid(CUSTOMER, n, 9);
+    let device = DeviceRow {
+        identifiers: vec![Identifier::endpoint(endpoint), mac_id(n)],
+        names: Vec::new(),
+        dhcp_server_seen: None,
+        last_seen: Some(NOON),
+        ..row(f, tables::DAI_DEVICES, &first)
+    };
+    f.put(tables::DAI_DEVICES, &device_key(CUSTOMER, holder), &device);
+    for id in &device.identifiers {
+        let owned = IdentifierRow {
+            device: Some(holder),
+            last_confirmed: NOON,
+            earlier_owners: Vec::new(),
+        };
+        let key = identifier_key(CUSTOMER, id);
+        f.put(tables::DAI_DEVICE_IDENTIFIERS, &key, &owned);
+    }
+    let key = endpoint_key(CUSTOMER, endpoint);
+    f.put(
+        tables::DAI_ENDPOINTS,
+        &key,
+        &EndpointRow {
+            vdi: DaiVdiState::Yes,
+            placed_by_operator: true,
+            ..EndpointRow::default()
+        },
+    );
+    f.put(
+        tables::DAI_ENDPOINT_REPORTS,
+        &key,
+        &ReportRow {
+            received_at: received,
+            first_received_at: received,
+            hardware: DaiEndpointHardware {
+                machine_id_hash: [n; 32],
+                smbios_uuid: None,
+                smbios_serial: None,
+            },
+            audit_policy: DaiAuditPolicyState::Applied,
+            os_family: DaiHostOsFamily::Windows,
+        },
+    );
+}
+
+/// Returns whether the endpoint that [`store_vdi`] stored with `n` is on its
+/// device, and whether it is still placed there by the operator.
+pub(super) fn vdi_state(f: &Fixture, n: u8) -> (bool, bool) {
+    let endpoint = uuid(CUSTOMER, n, 1);
+    let id = identifier_key(CUSTOMER, &Identifier::endpoint(endpoint));
+    let held: IdentifierRow = row(f, tables::DAI_DEVICE_IDENTIFIERS, &id);
+    let key = endpoint_key(CUSTOMER, endpoint);
+    let stored: EndpointRow = row(f, tables::DAI_ENDPOINTS, &key);
+    (held.device.is_some(), stored.placed_by_operator)
+}
+
 /// Stores the devices, and what refers to them, that a run changes rather than
 /// deletes: names, earlier owners, a DHCP server flag and an activity that
 /// expire, a binding and account products whose end is estimated, and a VDI
@@ -485,51 +547,8 @@ fn store_devices(f: &Fixture) {
     }
 
     // Two VDI endpoints, one with a report from before the history.
-    device.last_seen = Some(NOON);
-    for (n, received) in [(40_u8, HISTORY - 1), (41, HISTORY)] {
-        let endpoint = uuid(CUSTOMER, n, 1);
-        let holder = uuid(CUSTOMER, n, 9);
-        let id = Identifier::endpoint(endpoint);
-        device.identifiers = vec![id.clone(), mac_id(n)];
-        f.put(tables::DAI_DEVICES, &device_key(CUSTOMER, holder), &device);
-        for id in &device.identifiers {
-            let owned = IdentifierRow {
-                device: Some(holder),
-                earlier_owners: Vec::new(),
-                ..owned.clone()
-            };
-            f.put(
-                tables::DAI_DEVICE_IDENTIFIERS,
-                &identifier_key(CUSTOMER, id),
-                &owned,
-            );
-        }
-        let key = endpoint_key(CUSTOMER, endpoint);
-        f.put(
-            tables::DAI_ENDPOINTS,
-            &key,
-            &EndpointRow {
-                vdi: DaiVdiState::Yes,
-                placed_by_operator: true,
-                ..EndpointRow::default()
-            },
-        );
-        f.put(
-            tables::DAI_ENDPOINT_REPORTS,
-            &key,
-            &ReportRow {
-                received_at: received,
-                first_received_at: received,
-                hardware: DaiEndpointHardware {
-                    machine_id_hash: [n; 32],
-                    smbios_uuid: None,
-                    smbios_serial: None,
-                },
-                audit_policy: DaiAuditPolicyState::Applied,
-                os_family: DaiHostOsFamily::Windows,
-            },
-        );
-    }
+    store_vdi(f, 40, HISTORY - 1);
+    store_vdi(f, 41, HISTORY);
 
     // Open products of the first device, one of which has run out.
     for (n, last) in [(50_u8, NOON - HOUR - 1), (51, NOON - HOUR + 1)] {

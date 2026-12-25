@@ -5,7 +5,7 @@
 use rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
 
 use self::content_tests::{
-    EXPECTED, changes, content, cursors_of, every_row, observation, summary,
+    EXPECTED, changes, content, cursors_of, every_row, observation, store_vdi, summary, vdi_state,
 };
 use super::super::super::retention::{
     DaiRetentionRun, ExpiryLimits, OBSERVATIONS_VISITED, Place, StepLimits,

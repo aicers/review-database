@@ -3393,10 +3393,11 @@ impl Store {
     /// The names it *owns* are those, except a name the node table shows, as
     /// the method starts, as a sensor of another customer.
     ///
-    /// It deletes, in this order and in separate transactions: the cursors,
-    /// sends, staged parts, catch-up gaps, sensor kind states, earliest
-    /// pending slots, observations, summaries and pending observations of the
-    /// names it owns, each name's resolver point after its pending
+    /// It deletes, in this order and in separate transactions: the
+    /// observations, the cursors, each together with the observations of its
+    /// kind stored meanwhile, the sends, staged parts, catch-up gaps, sensor
+    /// kind states, summaries, pending observations and earliest pending slots
+    /// of the names it owns, each name's resolver point after its pending
     /// observations; the range days of the names it owns, except the late
     /// subnets reported for another customer, and the late subnets reported
     /// for this customer of every other sensor; the observations, summaries and
@@ -3471,6 +3472,7 @@ impl Store {
     /// the classification packs and the rest of the recompute, which belong to
     /// no customer, stay. An interrupted call repeated with the same names
     /// removes the rest, and a repeated call after success changes nothing.
+    /// Until then, retention finds every observation an interrupted call left.
     /// The customer's time series generation policies are left to
     /// [`IndexedTable::remove_customer_policies`](crate::IndexedTable::remove_customer_policies).
     ///
@@ -3771,9 +3773,7 @@ impl Store {
     ///    latest report is older than the history period off its device, with
     ///    one change entry of source expiry, and forgets that an operator
     ///    placed it: a VDI that is reset at each start leaves a new endpoint id
-    ///    behind every time. For this the history period is read when the
-    ///    endpoint is taken off, so a save of the settings during the run
-    ///    counts;
+    ///    behind every time;
     /// 4. deletes, when their time is longer ago than the history period: the
     ///    ended bindings (by end) with their reverse index rows; the evidence
     ///    (by last seen), except binding evidence and "ARP exclusion end" rows
