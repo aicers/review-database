@@ -489,6 +489,48 @@ impl<'d> Table<'d> {
         Ok(false)
     }
 
+    /// Returns whether a node of any customer gives the sensor name `name` as
+    /// `txn` sees the nodes. An agent row that cannot be decoded is not taken
+    /// for a sensor agent, as in [`sensor_host`](Self::sensor_host).
+    ///
+    /// The rows of each node with the hostname of `name` and of its agents are
+    /// read for update, so a concurrent change of one conflicts with `txn`; the
+    /// scan that finds the nodes is not tracked.
+    pub(super) fn gives_sensor_name_in_transaction(
+        &self,
+        txn: &rocksdb::Transaction<OptimisticTransactionDB>,
+        name: &str,
+    ) -> Result<bool> {
+        let Some(hostname) = sensor_hostname(name) else {
+            return Ok(false);
+        };
+        let cf = self.node.raw().cf();
+        for item in txn.iterator_cf(cf, rocksdb::IteratorMode::Start) {
+            let (key, value) = item.context("cannot read nodes")?;
+            if key.is_empty() {
+                continue;
+            }
+            let scanned: Inner = super::deserialize(&value)?;
+            if scanned.profile.is_none_or(|p| p.hostname != hostname) {
+                continue;
+            }
+            let Some(value) = txn
+                .get_for_update_cf(cf, &key, EXCLUSIVE)
+                .context("cannot read node")?
+            else {
+                continue;
+            };
+            let inner: Inner = super::deserialize(&value)?;
+            if self
+                .sensor_host(txn, inner.id, inner.profile.as_ref(), &inner.agents)?
+                .is_some_and(|host| host.has_sensor && host.name == name)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Returns every sensor name the nodes give as `txn` sees them, each with
     /// the customer of the node that gives it, ordered by customer and then
     /// name: for each node whose applied profile has a non-empty hostname and

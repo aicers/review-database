@@ -82,6 +82,35 @@ impl Fixture {
         self.edit(time, id, |node| profile(node).hostname = hostname.into());
     }
 
+    /// Changes the customer and the hostname of a node in one write.
+    fn move_and_rename(&self, time: i64, id: u32, customer_id: u32, hostname: &str) {
+        self.edit(time, id, |node| {
+            node.profile = Some(profile_of(customer_id, hostname));
+        });
+    }
+
+    /// Gives the node named `name` an applied profile without the checks of the
+    /// node writes, which let no two nodes share a hostname.
+    fn write_profile(&self, name: &str, profile: NodeProfile) {
+        let nodes = Map::open(self.table().map.db, crate::tables::NODES).unwrap();
+        let row = nodes.get(name.as_bytes()).unwrap().unwrap();
+        let mut inner: crate::tables::InnerNode = crate::tables::deserialize(row.as_ref()).unwrap();
+        inner.profile = Some(profile);
+        let row = crate::tables::serialize(&inner).unwrap();
+        nodes.put(name.as_bytes(), &row).unwrap();
+    }
+
+    /// Replaces the stored row of the sensor agent of a node, and returns the
+    /// one it had.
+    fn write_sensor_row(&self, id: u32, row: &[u8]) -> Vec<u8> {
+        let mut key = id.to_be_bytes().to_vec();
+        key.extend(b"piglet");
+        let agents = self.store.agents_map();
+        let stored = agents.raw().get(&key).unwrap().unwrap().as_ref().to_vec();
+        agents.raw().put(&key, row).unwrap();
+        stored
+    }
+
     /// Returns the entries of the sensor name of `hostname`.
     fn history(&self, hostname: &str) -> Vec<(i64, Option<u32>)> {
         let table = self.table();
@@ -311,10 +340,252 @@ fn a_new_hostname_takes_over_the_history() {
 fn a_new_hostname_and_customer_in_one_write_give_only_the_time_from_it_on() {
     let f = Fixture::new();
     let id = f.put(100, &node(A, "h1"));
-    f.edit(200, id, |node| node.profile = Some(profile_of(B, "h2")));
+    f.move_and_rename(200, id, B, "h2");
     assert_eq!(f.parts(B, "h2"), [(200, i64::MAX)]);
     assert_eq!(f.parts(A, "h2"), [(100, 200)]);
+    // The old name is closed, so what the sensor still sends under it is
+    // nobody's.
+    assert_eq!(f.history("h1"), [(100, Some(A)), (200, None)]);
+    assert_eq!(f.parts(A, "h1"), [(100, 200)]);
     assert_eq!(f.parts(B, "h1"), []);
+    assert_eq!(f.registered_since("h1"), Some(100));
+    assert_eq!(f.history("h2"), [(100, Some(A)), (200, Some(B))]);
+}
+
+#[test]
+fn a_hostname_and_a_customer_changed_in_two_writes_close_nothing() {
+    let f = Fixture::new();
+    // The customer first: the old name is the later customer's from then on.
+    let id = f.put(100, &node(A, "h1"));
+    f.move_to(200, id, B);
+    f.rename(300, id, "h2");
+    assert_eq!(f.history("h1"), [(100, Some(A)), (200, Some(B))]);
+    assert_eq!(f.history("h2"), f.history("h1"));
+
+    // The hostname first, and the customer first without a sensor agent: the
+    // old name stays with the earlier customer.
+    let id = f.put(100, &node(A, "g1"));
+    f.rename(200, id, "g2");
+    f.move_to(300, id, B);
+    assert_eq!(f.history("g1"), [(100, Some(A))]);
+    assert_eq!(f.history("g2"), [(100, Some(A)), (300, Some(B))]);
+    let id = f.put(100, &node(A, "k1"));
+    f.edit(150, id, |node| node.agents.clear());
+    f.move_to(200, id, B);
+    f.rename(300, id, "k2");
+    assert_eq!(f.history("k1"), [(100, Some(A))]);
+    assert_eq!(f.history("k2"), [(100, Some(A))]);
+
+    // A write that leaves no hostname gives no other one.
+    let id = f.put(100, &node(A, "m1"));
+    f.move_and_rename(200, id, B, "");
+    f.rename(300, id, "m2");
+    assert_eq!(f.history("m1"), [(100, Some(A))]);
+    assert_eq!(f.history("m2"), [(300, Some(B))]);
+}
+
+#[test]
+fn a_closed_name_belongs_to_the_next_customer_only_from_its_write_on() {
+    let f = Fixture::new();
+    for (customer, name) in [(A, "a"), (B, "b"), (C, "c")] {
+        for renamed in [false, true] {
+            let h1 = &format!("{name}-{renamed}");
+            let id = f.put(100, &node(A, h1));
+            f.move_and_rename(200, id, B, &format!("{h1}-2"));
+            if renamed {
+                let id = f.put(250, &node(customer, &format!("{h1}-3")));
+                f.rename(300, id, h1);
+            } else {
+                // The first node still has the hostname as its own name.
+                let mut next = node(customer, h1);
+                next.name = format!("{h1}-next");
+                f.put(300, &next);
+            }
+            assert_eq!(
+                f.history(h1),
+                [(100, Some(A)), (200, None), (300, Some(customer))]
+            );
+        }
+    }
+}
+
+#[test]
+fn hostname_and_customer_changed_there_and_back_close_both_names_in_turn() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h1"));
+    f.move_and_rename(200, id, B, "h2");
+    f.move_and_rename(300, id, A, "h1");
+    assert_eq!(
+        f.history("h1"),
+        [(100, Some(A)), (200, None), (300, Some(A))]
+    );
+    assert_eq!(
+        f.history("h2"),
+        [(100, Some(A)), (200, Some(B)), (300, None)]
+    );
+}
+
+#[test]
+fn an_old_name_that_another_node_gives_is_not_closed() {
+    let f = Fixture::new();
+    for customer in [A, B, C] {
+        let other = format!("other-{customer}");
+        f.put(100, &node(customer, &other));
+        let h1 = format!("h1-{customer}");
+        let id = f.put(100, &node(A, &h1));
+        f.write_profile(&other, profile_of(customer, &h1));
+        f.move_and_rename(200, id, B, &format!("h2-{customer}"));
+        assert_eq!(f.history(&h1), [(100, Some(A))]);
+        assert_eq!(
+            f.history(&format!("h2-{customer}")),
+            [(100, Some(A)), (200, Some(B))]
+        );
+    }
+
+    // From before the table: only the entry from the beginning of time.
+    f.put(100, &node(C, "other"));
+    let id = f.put_before_the_table(&node(A, "old"));
+    f.write_profile("other", profile_of(C, "old"));
+    f.move_and_rename(200, id, B, "new");
+    assert_eq!(f.history("old"), [(i64::MIN, Some(A))]);
+}
+
+#[test]
+fn another_node_without_a_readable_sensor_agent_keeps_no_name_open() {
+    let f = Fixture::new();
+    // No sensor agent.
+    f.put(100, &node_without_sensor(A, "bare"));
+    let id = f.put(100, &node(A, "h1"));
+    f.write_profile("bare", profile_of(A, "h1"));
+    f.move_and_rename(200, id, B, "h2");
+    assert_eq!(f.history("h1"), [(100, Some(A)), (200, None)]);
+
+    // One that cannot be decoded, of a node with the name and of one without.
+    let id = f.put(100, &node(A, "g1"));
+    for hostname in ["g1", "elsewhere"] {
+        let name = format!("broken-{hostname}");
+        let other = f.put(100, &node(A, &name));
+        f.write_sensor_row(other, &[0; 3]);
+        f.write_profile(&name, profile_of(A, hostname));
+    }
+    f.move_and_rename(200, id, B, "g2");
+    assert_eq!(f.history("g1"), [(100, Some(A)), (200, None)]);
+}
+
+#[test]
+fn an_old_name_that_was_not_the_earlier_customers_is_not_closed() {
+    let f = Fixture::new();
+    // Closed already.
+    let id = f.put(100, &node(A, "h1"));
+    f.table().forget_customer(A).unwrap();
+    f.move_and_rename(200, id, B, "h2");
+    assert_eq!(f.history("h1"), [(100, None)]);
+
+    // That of another customer: the node had no sensor agent when it moved.
+    let id = f.put(100, &node(A, "g1"));
+    f.edit(150, id, |node| node.agents.clear());
+    f.move_to(200, id, B);
+    f.move_and_rename(300, id, C, "g2");
+    assert_eq!(f.history("g1"), [(100, Some(A))]);
+}
+
+#[test]
+fn an_old_name_is_closed_without_a_sensor_agent_too() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h1"));
+    f.edit(150, id, |node| node.agents.clear());
+    f.move_and_rename(200, id, B, "h2");
+    assert_eq!(f.history("h1"), [(100, Some(A)), (200, None)]);
+    assert_eq!(f.history("h2"), [(100, Some(A))]);
+
+    // The write itself removes the agent.
+    let id = f.put_before_the_table(&node(A, "g1"));
+    f.edit(200, id, |node| {
+        node.profile = Some(profile_of(B, "g2"));
+        node.agents.clear();
+    });
+    assert_eq!(f.history("g1"), [(i64::MIN, Some(A)), (200, None)]);
+    assert_eq!(f.history("g2"), [(i64::MIN, Some(A))]);
+
+    // A name without an entry that the node did not give stays without one.
+    let id = f.put(100, &node_without_sensor(A, "bare"));
+    f.move_and_rename(200, id, B, "bare2");
+    assert_eq!(f.history("bare"), []);
+    assert_eq!(f.history("bare2"), []);
+}
+
+#[test]
+fn both_update_methods_close_an_old_name_when_they_apply_a_draft() {
+    let f = Fixture::new();
+    for (name, via) in [("a", Via::Update), ("b", Via::EngineDocuments)] {
+        for drafted in [false, true] {
+            let h1 = &format!("{name}-{drafted}");
+            let h2 = &format!("{h1}-2");
+            let id = f.put(100, &node(A, h1));
+            if drafted {
+                f.edit(150, id, |node| node.profile_draft = Some(profile_of(B, h2)));
+                assert_eq!(f.history(h1), [(100, Some(A))], "only the draft");
+            }
+            let (old, new) = f.edited(id, |node| {
+                node.profile = Some(profile_of(B, h2));
+                node.profile_draft = None;
+            });
+            let mut nodes = f.nodes(200);
+            match via {
+                Via::Update => nodes.update(id, &old, &new),
+                Via::EngineDocuments => nodes.update_with_engine_documents(id, &old, &new, &[]),
+            }
+            .unwrap();
+            assert_eq!(f.history(h1), [(100, Some(A)), (200, None)]);
+            assert_eq!(f.history(h2), [(100, Some(A)), (200, Some(B))]);
+        }
+    }
+}
+
+#[test]
+fn an_old_name_can_be_given_to_another_node_only_after_it_was_closed() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h1"));
+    let other = f.put(250, &node(C, "other"));
+    let (old, new) = f.edited(id, |node| node.profile = Some(profile_of(B, "h2")));
+    let mut nodes = f.nodes(200);
+    nodes.set_before_commit_hook(Some(Box::new(|| {
+        let (old, new) = f.edited(other, |node| profile(node).hostname = "h1".into());
+        f.nodes(300).update(other, &old, &new).unwrap_err();
+        let mut another = node(C, "h1");
+        another.name = "another".into();
+        let refused = f.nodes(300).put(&another).unwrap_err();
+        assert!(refused.to_string().contains("already in use"));
+        Ok(())
+    })));
+    nodes.update(id, &old, &new).unwrap();
+    f.rename(300, other, "h1");
+    assert_eq!(
+        f.history("h1"),
+        [(100, Some(A)), (200, None), (300, Some(C))]
+    );
+}
+
+#[test]
+fn a_sensor_agent_another_node_gets_meanwhile_keeps_the_old_name_open() {
+    let f = Fixture::new();
+    let other = f.put(100, &node(A, "other"));
+    let id = f.put(100, &node(A, "h1"));
+    f.write_profile("other", profile_of(A, "h1"));
+    let sensor_row = f.write_sensor_row(other, &[0; 3]);
+    let (old, new) = f.edited(id, |node| node.profile = Some(profile_of(B, "h2")));
+    let attempts = Cell::new(0);
+    let mut nodes = f.nodes(200);
+    nodes.set_before_commit_hook(Some(Box::new(|| {
+        attempts.set(attempts.get() + 1);
+        if attempts.get() == 1 {
+            f.write_sensor_row(other, &sensor_row);
+        }
+        Ok(())
+    })));
+    nodes.update(id, &old, &new).unwrap();
+    assert_eq!(attempts.get(), 2, "the write retried");
+    assert_eq!(f.history("h1"), [(100, Some(A))]);
 }
 
 #[test]
@@ -592,8 +863,10 @@ fn a_node_from_before_the_table_keeps_all_its_time() {
 
     // Moved under another hostname.
     let id = f.put_before_the_table(&node(A, "old"));
-    f.edit(200, id, |node| node.profile = Some(profile_of(B, "new")));
-    assert_eq!(f.history("old"), [(i64::MIN, Some(A))]);
+    f.move_and_rename(200, id, B, "new");
+    assert_eq!(f.history("old"), [(i64::MIN, Some(A)), (200, None)]);
+    assert_eq!(f.parts(A, "old"), [(i64::MIN, 200)]);
+    assert_eq!(f.registered_since("old"), None);
     assert_eq!(f.history("new"), f.history("h"));
 
     // Its sensor agent removed.
@@ -622,13 +895,7 @@ fn a_name_without_an_entry_that_two_customers_give_belongs_to_nobody() {
     let f = Fixture::new();
     f.put_before_the_table(&node(A, "h"));
     f.put_before_the_table(&node(B, "other"));
-    // No write of a node lets two share a hostname, so the row is written as is.
-    let nodes = Map::open(f.table().map.db, crate::tables::NODES).unwrap();
-    let row = nodes.get(b"other").unwrap().unwrap();
-    let mut inner: crate::tables::InnerNode = crate::tables::deserialize(row.as_ref()).unwrap();
-    inner.profile = Some(profile_of(B, "h"));
-    let row = crate::tables::serialize(&inner).unwrap();
-    nodes.put(b"other", &row).unwrap();
+    f.write_profile("other", profile_of(B, "h"));
     assert_eq!(f.parts(A, "h"), []);
     assert_eq!(f.parts(B, "h"), []);
 }
@@ -650,12 +917,29 @@ fn a_time_not_after_the_latest_entry_is_put_after_it() {
     assert_eq!(f.parts(A, "h"), [(100, 200), (201, 202)]);
 
     // Also after the latest entry of either name when the hostname changes.
-    f.edit(60, id, |node| node.profile = Some(profile_of(A, "h2")));
+    f.move_and_rename(60, id, A, "h2");
     assert_eq!(f.history("h2").last(), Some(&(203, Some(A))));
+    assert_eq!(f.history("h").last(), Some(&(203, None)));
     let other = f.put(900, &node(A, "h3"));
     f.remove(901, other);
-    f.edit(70, id, |node| node.profile = Some(profile_of(B, "h3")));
+    f.move_and_rename(70, id, B, "h3");
     assert_eq!(f.history("h3").last(), Some(&(901, Some(B))));
+    // The closed name goes by its own latest entry.
+    assert_eq!(f.history("h2").last(), Some(&(204, None)));
+
+    // Two writes of both at the same time.
+    let id = f.put(100, &node(A, "g1"));
+    f.move_and_rename(200, id, B, "g2");
+    f.move_and_rename(200, id, C, "g3");
+    assert_eq!(f.history("g1"), [(100, Some(A)), (200, None)]);
+    assert_eq!(
+        f.history("g2"),
+        [(100, Some(A)), (200, Some(B)), (201, None)]
+    );
+    assert_eq!(
+        f.history("g3"),
+        [(100, Some(A)), (200, Some(B)), (201, Some(C))]
+    );
 }
 
 #[test]
@@ -696,8 +980,10 @@ fn a_refused_or_failed_write_leaves_the_history() {
         .unwrap_err();
     unchanged(&f);
     f.lose_history(&node(A, "h"));
+    nodes.update(id, &old, &new).unwrap_err();
     nodes.remove(id).unwrap_err();
     assert_eq!(f.history("h"), []);
+    assert_eq!(f.history("new"), []);
 }
 
 #[test]
@@ -743,9 +1029,7 @@ fn a_retried_write_takes_its_time_again() {
 fn an_agent_that_cannot_be_decoded_does_not_keep_a_node_from_removal() {
     let f = Fixture::new();
     let id = f.put(100, &node(A, "h"));
-    let mut key = id.to_be_bytes().to_vec();
-    key.extend(b"piglet");
-    f.store.agents_map().raw().put(&key, &[0; 3]).unwrap();
+    f.write_sensor_row(id, &[0; 3]);
     f.remove(200, id);
     assert_eq!(f.history("h"), [(100, Some(A))]);
 }
@@ -874,7 +1158,7 @@ fn forgetting_a_customer_finds_the_first_entry_stored_between_its_scans() {
     let f = forget_during(|f, id| {
         f.edit(100, id, |node| *profile(node) = profile_of(B, "h2"));
     });
-    assert_eq!(f.history("h"), [(i64::MIN, None)]);
+    assert_eq!(f.history("h"), [(i64::MIN, None), (100, None)]);
     assert_eq!(f.history("h2"), [(i64::MIN, None), (100, Some(B))]);
 }
 

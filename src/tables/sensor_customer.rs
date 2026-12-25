@@ -86,7 +86,8 @@ pub(super) struct SensorHost {
 /// * **Unregistered** is the time before the first entry of the name. This
 ///   server did not know the sensor yet.
 /// * **Closed** is the time of an entry without a customer. It was that of a
-///   customer who must not be named any more, or it is not clear whose it was.
+///   customer who must not be named any more, it is not clear whose it was, or
+///   the name was given up in a write that also changed the customer, by rule 4.
 ///
 /// # Rules
 ///
@@ -98,7 +99,8 @@ pub(super) struct SensorHost {
 ///
 /// 1. If the node gets another hostname, whether or not it has a sensor agent,
 ///    the name of the new hostname takes over the history of the old one,
-///    because the disk is the same. The entries of the old name stay.
+///    because the disk is the same. The entries of the old name stay, and only
+///    rule 4 adds one to them.
 ///    * If the new name has no entries, it takes over those of the old name,
 ///      and so its unregistered time.
 ///    * If the new name has entries, a time before the write belongs to a
@@ -122,10 +124,28 @@ pub(super) struct SensorHost {
 ///    entry, also if that has none, the name gets a new entry with the time of
 ///    the write, or one nanosecond after the latest entry if that has the same
 ///    time or a later one.
-/// 4. In every other case nothing changes. In particular, the entries stay when
-///    no node gives the name any more and when the same customer gets the name
-///    back, so a customer that adds its node again under the same name keeps
-///    its time.
+/// 4. If one write gives the node another hostname and another customer, both by
+///    the applied profile, the old name is closed: it gets an entry without a
+///    customer, with the time that rule 3 would give it. The sensor can go on
+///    sending under its old name until it uses the new one. What it sends then
+///    is not the earlier customer's any more. It is not given to the later one
+///    either: if the node was reused for another machine, the old sensor may
+///    still see the traffic of the earlier customer.
+///    * This holds whether or not the node has a sensor agent. If the node gave
+///      the old name and that had no entry, it first gets the one from the
+///      beginning of time, as rule 2 says.
+///    * The old name is not closed if its latest entry is not that of the
+///      customer the node had before the write, or if it has no entry.
+///    * It is not closed either if another node, of any customer, gives it after
+///      the write. An agent that cannot be decoded gives no name here.
+///    * The new name takes over the history of the old one as it was before the
+///      write, without this entry.
+/// 5. In every other case nothing changes. In particular, the entries stay when
+///    a node is removed, when only its hostname changes, and when the same
+///    customer gets the name back while its entry is the latest, so a customer
+///    that adds its node again under the same name keeps its time. A name that
+///    rule 4 closed stays closed until a node gives it again, and then rule 3
+///    adds an entry, also for the earlier customer.
 ///
 /// So a customer that gets a sensor back also gets the time in which it had the
 /// sensor before, but not the time in between.
@@ -136,6 +156,17 @@ pub(super) struct SensorHost {
 ///
 /// # Limits
 ///
+/// * If the hostname of a node is changed first and its customer in a later
+///   write, the old name stays with the earlier customer, although the sensor
+///   may still use it: the second write does not know the old name. The same
+///   holds if the node is removed and the host is added under another name for
+///   another customer, and if the write that changes the customer leaves the
+///   node without a hostname.
+/// * If the customer is changed first and the hostname later, the old name
+///   belongs to the later customer from the first write on, which is right. So
+///   this is the order to recommend. It needs a sensor agent on the node at the
+///   first write. Without one, rule 3 adds no entry, and the old name stays with
+///   the earlier customer.
 /// * Time before the node of a sensor was added here belongs to nobody. What
 ///   follows for the packets of that time is for the caller to decide. This
 ///   concerns a sensor that ran before it was registered, a node that was
@@ -376,26 +407,44 @@ impl<'d> SensorCustomerTable<'d> {
         } else {
             take_over(&old, &stored)
         };
-        if after.has_sensor
-            && history.last().and_then(|entry| entry.customer_id) != Some(after.customer_id)
-        {
-            // `take_over` can drop the latest entry of either history.
-            let latest = stored
-                .last()
-                .into_iter()
-                .chain(old.last().filter(|_| renamed))
-                .map(|entry| entry.time)
-                .max();
-            let mut time = now()?;
-            if let Some(latest) = latest.filter(|latest| *latest >= time) {
-                time = latest
-                    .checked_add(1)
-                    .with_context(|| format!("no time is left after {latest}"))?;
+        let registers = after.has_sensor
+            && history.last().and_then(|entry| entry.customer_id) != Some(after.customer_id);
+        // The name to close, by rule 4 of `SensorCustomerTable`.
+        let closes = match before {
+            Some(before)
+                if renamed
+                    && before.customer_id != after.customer_id
+                    && old.last().and_then(|entry| entry.customer_id)
+                        == Some(before.customer_id)
+                    && !self
+                        .nodes()?
+                        .gives_sensor_name_in_transaction(txn, &before.name)? =>
+            {
+                Some(&before.name)
             }
-            history.push(Entry {
-                time,
-                customer_id: Some(after.customer_id),
-            });
+            _ => None,
+        };
+        if registers || closes.is_some() {
+            let now = now()?;
+            if registers {
+                // `take_over` can drop the latest entry of either history.
+                let latest = stored
+                    .last()
+                    .into_iter()
+                    .chain(old.last().filter(|_| renamed))
+                    .max_by_key(|entry| entry.time);
+                history.push(Entry {
+                    time: time_after(latest, now)?,
+                    customer_id: Some(after.customer_id),
+                });
+            }
+            if let Some(name) = closes {
+                old.push(Entry {
+                    time: time_after(old.last(), now)?,
+                    customer_id: None,
+                });
+                self.write(txn, name.as_bytes(), &old)?;
+            }
         }
         if history != stored {
             self.write(txn, after.name.as_bytes(), &history)?;
@@ -438,6 +487,18 @@ fn from_beginning(customer_id: u32) -> Entry {
     Entry {
         time: BEGINNING,
         customer_id: Some(customer_id),
+    }
+}
+
+/// Returns the time of a new entry written at `now` after the entry `latest`:
+/// `now`, or one nanosecond after `latest` if that has the same time or a later
+/// one.
+fn time_after(latest: Option<&Entry>, now: i64) -> Result<i64> {
+    match latest {
+        Some(Entry { time, .. }) if *time >= now => time
+            .checked_add(1)
+            .with_context(|| format!("no time is left after {time}")),
+        _ => Ok(now),
     }
 }
 
