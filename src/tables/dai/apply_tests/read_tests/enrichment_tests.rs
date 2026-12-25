@@ -519,23 +519,19 @@ fn resolve_explains_new_binding_kinds_and_multi_site() {
     }
 }
 
-#[test]
-#[cfg_attr(coverage, ignore)]
-fn resolve_thousand_items_with_accounts_and_past_ips_under_two_seconds() {
+/// Returns a store with the rows that the answers for `count` items are made of, each
+/// with 100 account evidence rows and 19 past IPs, and those items.
+fn items_with_accounts_and_past_ips(count: u16) -> (Fixture, Vec<DaiResolveItem>) {
     let f = setup();
     let site = f.store.ensure_default_site(CUSTOMER).unwrap();
     f.applied(A, &long_ack(NOON, "10.0.0.9", 9));
     let template = f.binding("10.0.0.9", NOON);
     let accounts: Vec<_> = (1..=100).map(|n| account(&f, n)).collect();
     let mut items = Vec::new();
-    for n in 0..1000_u16 {
+    for n in 0..count {
         let device = Uuid::from_u128(10000 + u128::from(n));
-        let addr = IpAddr::from([
-            10,
-            2,
-            u8::try_from(n / 256).unwrap(),
-            u8::try_from(n % 256).unwrap(),
-        ]);
+        let [high, low] = n.to_be_bytes();
+        let addr = IpAddr::from([10, 2, high, low]);
         for j in 0..20_u8 {
             let other = if j == 0 {
                 addr
@@ -565,27 +561,48 @@ fn resolve_thousand_items_with_accounts_and_past_ips_under_two_seconds() {
             when: DaiResolveWhen::At(NOON),
         });
     }
-    let start = std::time::Instant::now();
-    let results = f
-        .store
-        .dai_resolve(
-            CUSTOMER,
-            &items,
-            DaiResolveOptions {
-                with_explanation: false,
-                ..OPTIONS
-            },
-            NOW,
-        )
-        .unwrap();
-    let elapsed = start.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
-    assert_eq!(results.len(), 1000);
-    for result in results {
-        let result = result.unwrap();
-        assert_eq!(result.accounts.unwrap().len(), 16);
-        assert_eq!(result.past_ips.unwrap().len(), 19);
+    (f, items)
+}
+
+/// Ten times the stored rows leave the time for the same items as it is, unless a read
+/// goes through the rows of all items for each of them, which takes about ten times as
+/// long. The two stores are timed in turn, so that a slow machine slows both.
+#[test]
+#[cfg_attr(coverage, ignore)]
+fn resolve_with_accounts_and_past_ips_does_not_slow_with_the_rows_of_other_items() {
+    const ITEMS: u16 = 100;
+    const MAX_RATIO: f64 = 3.0;
+    const ROUNDS: usize = 5;
+
+    let few = items_with_accounts_and_past_ips(ITEMS);
+    let many = items_with_accounts_and_past_ips(10 * ITEMS);
+    let resolved = |f: &Fixture, items: &[DaiResolveItem]| {
+        let options = DaiResolveOptions {
+            with_explanation: false,
+            ..OPTIONS
+        };
+        let start = std::time::Instant::now();
+        let results = f.store.dai_resolve(CUSTOMER, items, options, NOW).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(results.len(), items.len());
+        for result in results {
+            let result = result.unwrap();
+            assert_eq!(result.accounts.unwrap().len(), 16);
+            assert_eq!(result.past_ips.unwrap().len(), 19);
+        }
+        elapsed
+    };
+    let mut best = [std::time::Duration::MAX; 2];
+    for _ in 0..ROUNDS {
+        for (best, (f, items)) in best.iter_mut().zip([&few, &many]) {
+            *best = resolved(f, &items[..usize::from(ITEMS)]).min(*best);
+        }
     }
+    let ratio = best[1].as_secs_f64() / best[0].as_secs_f64();
+    println!("{best:?}: {ratio:.2}");
+    assert!(ratio < MAX_RATIO, "{best:?}: {ratio:.2}");
+
+    resolved(&many.0, &many.1);
 }
 
 #[test]
