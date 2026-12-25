@@ -41,16 +41,19 @@ const PROTO_UDP: u8 = 17;
 pub struct DetectionEventStamp {
     /// The engine instance that sent the event.
     pub engine_instance: ModelInstance,
-    /// The customer whose event this is: the customer of the node that the
-    /// engine which sent the event ran on, when the event was received.
+    /// The customer the event belongs to, as the caller determines it when it
+    /// stores the event.
     ///
-    /// It stays as stored when the node, the sensor, the endpoint or the
-    /// policy later moves to another customer or is removed. The deletion of
-    /// a customer's data relies on it:
+    /// This crate checks it only for endpoint detection events. It stays as
+    /// stored when the node, the sensor, the endpoint or the policy later
+    /// moves to another customer or is removed.
+    ///
+    /// It decides who sees the event and with whose data it is deleted: the
+    /// `customers` condition of an [`EventFilter`](super::EventFilter) and
     /// [`EventDb::remove_by_customer`](super::EventDb::remove_by_customer)
-    /// finds the customer's events by this field alone, so an event stored
-    /// with a wrong customer is not deleted with its own customer's data, and
-    /// is deleted with the other one's.
+    /// find a customer's events by this field alone. So an event stored with
+    /// a wrong customer is seen by that one and deleted with its data, and
+    /// neither with its own customer's.
     pub customer_id: u32,
     /// The clustering model the event is about, if one.
     pub clustering_model_id: Option<u32>,

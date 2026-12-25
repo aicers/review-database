@@ -31,7 +31,7 @@ const FIRST_PROTO: u8 = 100;
 fn empty() -> EventFilter {
     EventFilter::new(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None,
+        None, None, None,
     )
 }
 
@@ -592,6 +592,7 @@ fn all_four(
         None,
         None,
         Some(vec![model]),
+        None,
         None,
         None,
         None,

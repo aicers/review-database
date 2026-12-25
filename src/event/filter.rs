@@ -32,48 +32,51 @@ pub enum LearningMethod {
 /// The networks whose addresses count as internal for the `directions` field
 /// of an [`EventFilter`].
 ///
-/// The groups of a sensor are its customer's internal addresses by the
-/// narrowest-network rule of
+/// The groups of a customer are its internal addresses by the narrowest-network
+/// rule of
 /// [`OwnedNetworkSet::internal_groups`](crate::OwnedNetworkSet::internal_groups):
 /// an address is internal when the narrowest owned network containing it is
 /// an `Intranet` or `Gateway` network, and no `Extranet` network contains it
 /// as narrowly.
 #[derive(Clone, Debug, PartialEq)]
 pub enum InternalNetworks {
-    /// Groups keyed by the event's sensor. An event whose sensor is not a key,
-    /// or that has no sensor, has no internal address.
-    PerSensor(HashMap<String, Vec<HostNetworkGroup>>),
+    /// Groups keyed by the customer the event is stored for, the
+    /// [`customer_id`](super::DetectionEventStamp::customer_id) of its stamp.
+    /// The event's `sensor` is not looked at, so an event from before its
+    /// sensor moved to another customer is tested against the networks of the
+    /// customer it belongs to. An event of a customer that is not a key has no
+    /// internal address.
+    PerCustomer(HashMap<u32, Vec<HostNetworkGroup>>),
 }
 
 impl InternalNetworks {
-    /// Returns the groups an event from `sensor` is tested against.
-    pub(crate) fn groups_for(&self, sensor: Option<&str>) -> &[HostNetworkGroup] {
-        let Some(sensor) = sensor else {
-            return &[];
-        };
+    /// Returns the groups an event stored for `customer_id` is tested against.
+    pub(crate) fn groups_for(&self, customer_id: u32) -> &[HostNetworkGroup] {
         match self {
-            Self::PerSensor(groups) => groups.get(sensor).map_or(&[], Vec::as_slice),
+            Self::PerCustomer(groups) => groups.get(&customer_id).map_or(&[], Vec::as_slice),
         }
     }
 }
 
-/// The sensors of each time-series generation policy that belong to the
-/// policy's customer, for the `sensors` field of an [`EventFilter`].
+/// All sensors of each time-series generation policy, for the `sensors` field
+/// of an [`EventFilter`].
 ///
 /// A header-less time-series event, which has no header `sensor` and whose
 /// detail has a time-series id, is selected by `sensors` through the policy
 /// its time-series id names. The lookup is built by
 /// [`Store::time_series_policy_sensors`](crate::Store::time_series_policy_sensors)
-/// from the policies and nodes as they are when it is called; a policy none
-/// of whose sensors belongs to its customer selects nothing.
+/// from the policies as they are when it is called.
+///
+/// A policy's sensors are all those it names, also one that has moved to
+/// another customer or whose node was removed. The lookup says nothing about
+/// whose an event is; the `customers` field of the filter selects by that.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimeSeriesPolicySensors {
     sensors: HashMap<u32, Vec<String>>,
 }
 
 impl TimeSeriesPolicySensors {
-    /// Creates the lookup from each policy id and that policy's sensors that
-    /// belong to its customer.
+    /// Creates the lookup from each policy id and that policy's sensors.
     pub(crate) fn new(sensors: HashMap<u32, Vec<String>>) -> Self {
         Self { sensors }
     }
@@ -116,27 +119,35 @@ impl TimeSeriesPolicySensors {
 ///   either (no direction).
 /// - `originator` and `responder` match when the address is on that side.
 /// - `directions` classifies an event by whether an originator-side and a
-///   responder-side address fall within the [`InternalNetworks`] of its
-///   sensor: both is `Internal`, only the originator side `Outbound`, and
-///   only the responder side `Inbound`. An event with neither side internal,
-///   including every event with no sensor, never matches.
+///   responder-side address fall within the [`InternalNetworks`] of the
+///   customer in its stamp, with or without a `sensor`: both is `Internal`,
+///   only the originator side `Outbound`, and only the responder side
+///   `Inbound`. An event with neither side internal, including every event of
+///   a customer with no networks given, never matches.
 /// - `countries` compares the stored two-byte codes of the endpoint
 ///   addresses directly. This includes the [`crate::COUNTRY_CODE_UNKNOWN`]
 ///   and [`crate::COUNTRY_CODE_UNRESOLVED`] placeholders, which callers may
 ///   filter explicitly.
 ///
-/// `detection_models`, `raw_event_kinds`, `categories`, `learning_methods`
-/// and `sensors` select an event exactly when its value is listed, so an
-/// empty list selects no event. `None` in `categories` selects an event with
-/// no category.
+/// `detection_models`, `raw_event_kinds`, `categories`, `learning_methods`,
+/// `customers` and `sensors` select an event exactly when its value is listed,
+/// so an empty list selects no event. `None` in `categories` selects an event
+/// with no category.
+///
+/// `customers` selects an event by the customer it is stored for, the
+/// [`customer_id`](super::DetectionEventStamp::customer_id) of its stamp, with
+/// or without a `sensor`. This alone says whose an event is: when a sensor
+/// moves to another customer, its events from before the move stay with the
+/// earlier customer, and only those stored for the new one are the new one's.
 ///
 /// `sensors` selects an event with a header `sensor` when that sensor is
 /// listed. An event without one whose detail has a time-series id is
 /// selected when at least one sensor that the [`TimeSeriesPolicySensors`]
-/// given with the list holds for the policy the id names is listed: the
-/// policy's sensors that belonged to its customer when the lookup was
-/// built. Every other event without a header `sensor` never matches
-/// `sensors`.
+/// given with the list holds for the policy the id names is listed: any of the
+/// policy's sensors when the lookup was built, whichever customer they belong
+/// to. Every other event without a header `sensor` never matches `sensors`.
+/// `sensors` is a choice of sensors only and says nothing about whose an event
+/// is.
 ///
 /// `learning_methods` reads the learning method of the event's detection
 /// model from [`properties`]. `score_min` and `score_max` are inclusive
@@ -202,6 +213,7 @@ pub struct EventFilter {
     pub(super) detection_models: Option<Vec<DetectionModel>>,
     pub(super) raw_event_kinds: Option<Vec<RawEventKind>>,
     pub(super) learning_methods: Option<Vec<LearningMethod>>,
+    pub(super) customers: Option<Vec<u32>>,
     pub(super) sensors: Option<(Vec<String>, TimeSeriesPolicySensors)>,
     pub(super) score_min: Option<f64>,
     pub(super) score_max: Option<f64>,
@@ -226,6 +238,7 @@ impl EventFilter {
         detection_models: Option<Vec<DetectionModel>>,
         raw_event_kinds: Option<Vec<RawEventKind>>,
         learning_methods: Option<Vec<LearningMethod>>,
+        customers: Option<Vec<u32>>,
         sensors: Option<(Vec<String>, TimeSeriesPolicySensors)>,
         score_min: Option<f64>,
         score_max: Option<f64>,
@@ -245,6 +258,7 @@ impl EventFilter {
             detection_models,
             raw_event_kinds,
             learning_methods,
+            customers,
             sensors,
             score_min,
             score_max,
@@ -402,6 +416,12 @@ impl StoredDetectionEvent {
             return false;
         }
 
+        if let Some(customers) = &filter.customers
+            && !customers.contains(&self.stamp.customer_id)
+        {
+            return false;
+        }
+
         if let Some((sensors, policies)) = &filter.sensors {
             let selected = match &event.sensor {
                 Some(sensor) => sensors.contains(sensor),
@@ -482,7 +502,7 @@ impl StoredDetectionEvent {
         }
 
         if let Some((kinds, internal)) = &filter.directions {
-            let internal = internal.groups_for(event.sensor.as_deref());
+            let internal = internal.groups_for(self.stamp.customer_id);
             let is_internal = |addr: IpAddr| internal.iter().any(|net| net.contains(addr));
             let flow = match (
                 self.originator_addrs().any(is_internal),
@@ -774,8 +794,9 @@ mod tests {
         event::{
             NetworkType, StoredDetectionEvent, TrafficDirection,
             fixture::{
-                SENSOR, conn_event, host, ip, network_connect_body, raw_event_event, related,
-                stored, stored_with, subject_event, time,
+                SENSOR, STAMP_CUSTOMER, conn_event, endpoint_event, host, ip, network_connect_body,
+                raw_event_event, related, stamp_of_customer, stored, stored_with, subject_event,
+                time,
             },
         },
         types::Endpoint,
@@ -784,7 +805,7 @@ mod tests {
     fn empty() -> EventFilter {
         EventFilter::new(
             None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         )
     }
 
@@ -1065,9 +1086,8 @@ mod tests {
         // An id without a `/` is all policy id.
         assert!(selects(&window_outlier(None, "7"), &sensors(&["s1"])));
 
-        // A policy the lookup does not hold, one with no sensor of its
-        // customer, and an id whose policy part is not a number select
-        // nothing.
+        // A policy the lookup does not hold, one it holds no sensor of, and
+        // an id whose policy part is not a number select nothing.
         for id in [
             "9/192.0.2.1",
             "8/192.0.2.1",
@@ -1089,23 +1109,169 @@ mod tests {
         assert!(!selects(&window_outlier(None, "a/7/b"), &sensors(&["s1"])));
     }
 
-    /// The other conditions are not affected: `directions` still finds no
-    /// internal network for a header-less event.
-    #[test]
-    fn directions_find_no_internal_network_for_a_header_less_time_series_event() {
-        let record = window_outlier(None, "7/192.0.2.1");
-        let internal = InternalNetworks::PerSensor(HashMap::from([
-            ("s1".to_string(), vec![group(&["192.0.2.0/24"])]),
-            (SENSOR.to_string(), vec![group(&["192.0.2.0/24"])]),
-        ]));
-        let filter = EventFilter {
-            directions: Some((
-                vec![FlowKind::Internal, FlowKind::Inbound, FlowKind::Outbound],
-                internal,
-            )),
-            ..sensors(&["s1"])
+    fn customers(customers: &[u32]) -> EventFilter {
+        EventFilter {
+            customers: Some(customers.to_vec()),
+            ..empty()
+        }
+    }
+
+    /// `record` as stored for `customer`.
+    fn of_customer(customer: u32, mut record: StoredDetectionEvent) -> StoredDetectionEvent {
+        record.stamp = stamp_of_customer(customer);
+        record
+    }
+
+    /// Events about a raw event, a sensor, a host, an endpoint, a cluster, and a
+    /// time series of policy 7, which [`policies`] holds, and of policy 9, which
+    /// it does not; each with and without a `sensor`.
+    fn events_about_every_target() -> Vec<StoredDetectionEvent> {
+        let cluster = PrimarySubject::Cluster {
+            clustering_model: 4,
+            cluster_id: 17,
         };
-        assert!(!selects(&record, &filter));
+        [
+            conn(),
+            sensor_subject(),
+            host_subject(),
+            stored(endpoint_event(&["10.0.0.1"], None, Vec::new())),
+            stored(subject_event(cluster, Vec::new())),
+            window_outlier(Some(SENSOR), "7/192.0.2.1"),
+            window_outlier(Some(SENSOR), "9/192.0.2.1"),
+        ]
+        .into_iter()
+        .flat_map(|record| {
+            let mut no_sensor = record.clone();
+            no_sensor.event.sensor = None;
+            [record, no_sensor]
+        })
+        .collect()
+    }
+
+    #[test]
+    fn customers_select_exactly_the_events_stored_for_them() {
+        for record in events_about_every_target() {
+            let about = format!("{:?}", record.event());
+            let record = of_customer(7, record);
+            assert!(selects(&record, &customers(&[7])), "{about}");
+            assert!(selects(&record, &customers(&[8, 7])), "{about}");
+            assert!(!selects(&record, &customers(&[8])), "{about}");
+            assert!(!selects(&record, &customers(&[8, 9])), "{about}");
+            assert!(!selects(&record, &customers(&[])), "{about}");
+            assert!(selects(&record, &empty()), "{about}");
+        }
+    }
+
+    /// The customer a target names is not the one the event is stored for.
+    #[test]
+    fn customers_do_not_go_by_the_customer_of_the_target() {
+        let network = PrimarySubject::Network {
+            customer: 8,
+            name: "office".to_string(),
+            role: ThreatRole::Target,
+        };
+        let record = of_customer(7, stored(subject_event(network, Vec::new())));
+        assert!(selects(&record, &customers(&[7])));
+        assert!(!selects(&record, &customers(&[8])));
+    }
+
+    #[test]
+    fn events_of_one_sensor_are_selected_for_their_own_customer_only() {
+        let before = of_customer(7, conn());
+        let after = of_customer(8, conn());
+        assert_eq!(before.event().sensor, after.event().sensor);
+        for (customer, selected) in [(7, [true, false]), (8, [false, true])] {
+            for filter in [
+                customers(&[customer]),
+                EventFilter {
+                    customers: Some(vec![customer]),
+                    ..sensors(&[SENSOR])
+                },
+            ] {
+                assert_eq!([&before, &after].map(|r| selects(r, &filter)), selected);
+            }
+        }
+        // Without customers, the sensor selects both.
+        assert!(selects(&before, &sensors(&[SENSOR])));
+        assert!(selects(&after, &sensors(&[SENSOR])));
+    }
+
+    #[test]
+    fn an_event_must_meet_both_customers_and_sensors() {
+        let both = |customers: &[u32], names: &[&str]| EventFilter {
+            customers: Some(customers.to_vec()),
+            ..sensors(names)
+        };
+        // The second is found by `s1` through its policy.
+        for (record, sensor) in [
+            (conn(), SENSOR),
+            (window_outlier(None, "7/192.0.2.1"), "s1"),
+        ] {
+            let record = of_customer(7, record);
+            assert!(selects(&record, &both(&[7], &[sensor])));
+            assert!(!selects(&record, &both(&[8], &[sensor])));
+            assert!(!selects(&record, &both(&[7], &["other"])));
+            assert!(!selects(&record, &both(&[8], &["other"])));
+            assert!(!selects(&record, &both(&[], &[sensor])));
+            assert!(!selects(&record, &both(&[7], &[])));
+        }
+        // The customer does not make up for a sensor `sensors` cannot find.
+        let gone = of_customer(7, window_outlier(None, "9/192.0.2.1"));
+        assert!(selects(&gone, &customers(&[7])));
+        assert!(!selects(&gone, &both(&[7], &["s1", "s2", SENSOR])));
+    }
+
+    /// Beside each other condition, the event has to meet both, and the
+    /// scores of the triage policies are returned for a listed customer only.
+    #[test]
+    fn customers_apply_beside_the_other_conditions() {
+        let record = of_customer(7, conn());
+        let filters = |models: &[DetectionModel], orig: &str, score: f64| {
+            [
+                EventFilter {
+                    detection_models: Some(models.to_vec()),
+                    ..empty()
+                },
+                EventFilter {
+                    originator: Some(ip(orig)),
+                    ..empty()
+                },
+                EventFilter {
+                    score_min: Some(score),
+                    ..empty()
+                },
+            ]
+        };
+        let with = |customer: u32, filter: EventFilter| EventFilter {
+            customers: Some(vec![customer]),
+            ..filter
+        };
+        for filter in filters(&[DetectionModel::NonBrowser], "192.0.2.1", 0.5) {
+            assert!(selects(&record, &with(7, filter)));
+        }
+        for filter in filters(&[DetectionModel::NonBrowser], "192.0.2.1", 0.5) {
+            assert!(!selects(&record, &with(8, filter)));
+        }
+        for filter in filters(&[DetectionModel::PortScan], "192.0.2.2", 0.8) {
+            assert!(!selects(&record, &with(7, filter)));
+        }
+
+        let triage = |customer: u32| EventFilter {
+            triage_policies: Some(vec![policy(1, &[0.0], Vec::new())]),
+            ..customers(&[customer])
+        };
+        let (matched, scores) = record.matches(&triage(7)).unwrap();
+        assert!(matched);
+        assert_eq!(scores.expect("the score of the policy").len(), 1);
+        assert_eq!(record.matches(&triage(8)).unwrap(), (false, None));
+
+        let mut models = HashMap::new();
+        for customer in [7, 8] {
+            record
+                .count_detection_model(&mut models, &customers(&[customer]))
+                .unwrap();
+        }
+        assert_eq!(models, HashMap::from([(DetectionModel::NonBrowser, 1)]));
     }
 
     #[test]
@@ -1179,12 +1345,14 @@ mod tests {
         assert!(!selects(&sysmon(), &endpoints(vec![any("0.0.0.0/0")])));
     }
 
+    /// A `directions` filter in which `internal` are the internal networks of
+    /// the customer the fixtures are stored for.
     fn directions(kinds: Vec<FlowKind>, internal: &[&str]) -> EventFilter {
         EventFilter {
             directions: Some((
                 kinds,
-                InternalNetworks::PerSensor(HashMap::from([(
-                    SENSOR.to_string(),
+                InternalNetworks::PerCustomer(HashMap::from([(
+                    STAMP_CUSTOMER,
                     vec![group(internal)],
                 )])),
             )),
@@ -1193,7 +1361,7 @@ mod tests {
     }
 
     #[test]
-    fn directions_classify_by_the_internal_networks_of_the_sensor() {
+    fn directions_classify_by_the_internal_networks_of_the_customer() {
         let all = || vec![FlowKind::Internal, FlowKind::Outbound, FlowKind::Inbound];
         let record = conn();
         let flow = |internal: &[&str]| -> Vec<FlowKind> {
@@ -1215,18 +1383,49 @@ mod tests {
             &host_subject(),
             &directions(vec![FlowKind::Internal], &["192.0.2.9/32"])
         ));
-        // An event from another sensor, or from none, has no internal
-        // address.
-        let mut other = conn_event("192.0.2.1", "198.51.100.1");
-        other.sensor = Some("sensor-2".to_string());
-        assert!(!selects(&stored(other), &directions(all(), &["0.0.0.0/0"])));
-        let mut no_sensor = conn_event("192.0.2.1", "198.51.100.1");
-        no_sensor.sensor = None;
-        assert!(!selects(
-            &stored(no_sensor),
-            &directions(all(), &["0.0.0.0/0"])
-        ));
+        // An event of another customer has no internal address, though it is
+        // from the same sensor.
+        let other = of_customer(STAMP_CUSTOMER + 1, conn());
+        assert!(!selects(&other, &directions(all(), &["0.0.0.0/0"])));
         assert!(!selects(&sysmon(), &directions(all(), &["0.0.0.0/0"])));
+    }
+
+    /// Customer 7 owns the originator's network and customer 8 the
+    /// responder's, so the direction tells whose networks an event was tested
+    /// against.
+    #[test]
+    fn directions_test_an_event_by_the_networks_of_its_own_customer() {
+        let flows = |record: &StoredDetectionEvent| -> Vec<FlowKind> {
+            [FlowKind::Internal, FlowKind::Outbound, FlowKind::Inbound]
+                .into_iter()
+                .filter(|kind| {
+                    let filter = EventFilter {
+                        directions: Some((
+                            vec![*kind],
+                            InternalNetworks::PerCustomer(HashMap::from([
+                                (7, vec![group(&["192.0.2.0/24"])]),
+                                (8, vec![group(&["198.51.100.0/24"])]),
+                            ])),
+                        )),
+                        ..empty()
+                    };
+                    selects(record, &filter)
+                })
+                .collect()
+        };
+        for sensor in [Some(SENSOR), Some("sensor-2"), None] {
+            let mut event = conn_event("192.0.2.1", "198.51.100.1");
+            event.sensor = sensor.map(ToString::to_string);
+            let record = |customer| of_customer(customer, stored(event.clone()));
+            assert_eq!(flows(&record(7)), [FlowKind::Outbound], "{sensor:?}");
+            assert_eq!(flows(&record(8)), [FlowKind::Inbound], "{sensor:?}");
+            assert_eq!(flows(&record(9)), [], "{sensor:?}");
+        }
+
+        // A time series event about a host, which has no sensor.
+        let series = |customer| of_customer(customer, window_outlier(None, "7/192.0.2.1"));
+        assert_eq!(flows(&series(7)), [FlowKind::Internal]);
+        assert_eq!(flows(&series(8)), []);
     }
 
     #[test]
@@ -1250,8 +1449,8 @@ mod tests {
         let filter = |kind: FlowKind| EventFilter {
             directions: Some((
                 vec![kind],
-                InternalNetworks::PerSensor(HashMap::from([(
-                    SENSOR.to_string(),
+                InternalNetworks::PerCustomer(HashMap::from([(
+                    STAMP_CUSTOMER,
                     set.internal_groups(),
                 )])),
             )),

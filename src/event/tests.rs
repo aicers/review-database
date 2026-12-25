@@ -227,7 +227,7 @@ fn assert_holds(store: &Store, events: &[DetectionEvent]) {
     assert_eq!(by_key, events);
     let all = EventFilter::new(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None,
+        None, None, None,
     );
     let by_arrival: Vec<_> = db
         .read_by_arrival(&all, None, usize::MAX, usize::MAX)
@@ -345,7 +345,7 @@ fn the_site_of_an_event_reads_back_as_received() {
     let events = site_events();
     let filter = EventFilter::new(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None,
+        None, None, None,
     );
     let store = Store::new(data.path(), backup.path(), None).unwrap();
     let mut keys: Vec<_> = events
@@ -1725,7 +1725,7 @@ fn assert_customers(store: &Store, expected: &[(i128, u32)]) {
     assert_eq!(by_raw_event, expected);
     let all = EventFilter::new(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None,
+        None, None, None,
     );
     let by_arrival: Vec<_> = db
         .read_by_arrival(&all, None, usize::MAX, usize::MAX)
