@@ -317,13 +317,21 @@
 //! Every writer is one optimistic transaction, retried from the start on a
 //! commit conflict, and a refusal commits nothing. Core DAI transactions take
 //! no snapshot, and a scan is not tracked, so every writer of a customer's
-//! core DAI configuration, and every policy save that checks the site
-//! condition, first reads the customer's `dai site policy guard` row for
+//! core DAI configuration, and every policy save that checks the policy's
+//! site, first reads the customer's `dai site policy guard` row for
 //! update and increments it, before it reads any site, sensor site, relay
 //! entry or policy its checks use. Two such writes for one customer
 //! therefore conflict whichever commits first, and the retried one checks
 //! again against the new state, at the time it reads after that guard in
-//! each attempt rather than at the time of the first.
+//! each attempt rather than at the time of the first. A refusal of a site
+//! write commits nothing and so finds no conflict; it counts only if the guard
+//! did not change while it was found.
+//!
+//! A site write also moves the time series generation policies whose records it
+//! moves; see `policy_site`. Assigning, fixing and deleting a policy, and
+//! renaming a fixed one, do not take the guard, so the site write reads the
+//! index and the row of each policy it moves for update, and conflicts with
+//! them there.
 //!
 //! A coverage evaluation takes the guard the same way, so that the alert
 //! states it writes and the ones a settings save, a site removal or a
@@ -393,6 +401,7 @@ mod network_site;
 mod observation;
 mod observed;
 mod operator;
+mod policy_site;
 mod port_alert;
 mod privileged_member;
 mod privileged_read;
@@ -419,7 +428,7 @@ use std::{
     net::IpAddr,
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
 use review_protocol::types::{DaiChannel, DaiObservationKind};
 use rocksdb::{IteratorMode, OptimisticTransactionDB, Transaction};
@@ -510,6 +519,7 @@ pub use self::operator::{
     DaiIdentifier, DaiIdentifierKind, DaiImportOutcome, DaiImportRow, DaiImportRowError,
     DaiVerdict,
 };
+pub use self::policy_site::{DaiFollowedSite, DaiFollowingPolicy, DaiSiteWriteCheck};
 pub(crate) use self::port_alert::PortAlert;
 pub use self::privileged_read::{DaiAccountGroup, DaiPrivilegedDomain};
 pub use self::range::{
@@ -538,7 +548,7 @@ pub use self::view::DaiComparedValue;
 use super::senta_endpoint::{KeyReader, KeyWriter};
 use crate::{
     ChannelMember, EXCLUSIVE, IndexedTable, Map, NodeTable, TimeSeriesGenerationPolicy,
-    TimeSeriesGenerationPolicyError, classification::Classification,
+    classification::Classification,
 };
 
 /// The length of a 5-minute period, in nanoseconds; a site change takes
@@ -1062,14 +1072,27 @@ pub enum DaiConfigError {
         /// The domain, trimmed and uppercased.
         domain: String,
     },
-    /// The site write would make time series generation policies of the
-    /// customer read sensors of two sites.
+    /// The site write would take sensors of time series generation policies
+    /// of the customer out of the site of the policy, together with their
+    /// channels in it, and no other site has exactly what the policy counted
+    /// for it to follow.
     #[error(
-        "the site change would make time series generation policies {} read sensors of more \
-         than one site",
+        "the site change would leave the time series generation policies {} without records of a \
+         sensor in their site",
         list_policies(.policies)
     )]
-    PolicyWouldSpanSites {
+    PoliciesLoseSensors {
+        /// The id and name of each such policy, ordered by id.
+        policies: Vec<(u32, String)>,
+    },
+    /// The site to remove is the site of time series generation policies, now
+    /// or from a scheduled time on.
+    #[error(
+        "site {token:?} is the site of the time series generation policies {}",
+        list_policies(.policies)
+    )]
+    SiteHasPolicies {
+        token: String,
         /// The id and name of each such policy, ordered by id.
         policies: Vec<(u32, String)>,
     },
@@ -1330,23 +1353,6 @@ impl<'a> Assignment<'a> {
     }
 }
 
-/// Groups `sensors` by the site `site_of` gives each, sites ordered by token
-/// and sensors in the given order, and returns the groups if there is more
-/// than one.
-fn spanned_sites(
-    sensors: &[String],
-    mut site_of: impl FnMut(&str) -> Result<String>,
-) -> Result<Option<SiteGroups>> {
-    let mut sites: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for sensor in sensors {
-        sites
-            .entry(site_of(sensor)?)
-            .or_default()
-            .push(sensor.clone());
-    }
-    Ok((sites.len() > 1).then(|| sites.into_iter().collect()))
-}
-
 /// A hook the tests run once, in the thread that set it, at a point of a
 /// write or a read, to commit a concurrent change there.
 #[cfg(test)]
@@ -1370,8 +1376,8 @@ type PrefixHook = Box<dyn FnMut(&OptimisticTransactionDB, &Map<'_>, PrefixStep) 
 #[cfg(test)]
 thread_local! {
     /// A hook the tests run once, in the thread that set it, right after the
-    /// next site condition check of a policy save or a site write, or the
-    /// checks of the next site removal or replacement of a network-to-site
+    /// next site check of a policy save or judgement of the policies by a site
+    /// write, or the checks of the next site removal or replacement of a network-to-site
     /// table, before that write commits.
     static AFTER_CHECKS: std::cell::RefCell<Option<TestHook>> =
         const { std::cell::RefCell::new(None) };
@@ -1389,7 +1395,8 @@ thread_local! {
     /// application of host observations, the next store of an endpoint's
     /// report that writes, the next processing of endpoints, the next
     /// transaction of the retention that takes VDI endpoints off their devices,
-    /// the next settings save that turns `HostState` on, or the last
+    /// the next settings save that turns `HostState` on, the next creation or
+    /// update of a site, or the last
     /// transaction of the next customer deletion that deletes its settings,
     /// commits.
     static BEFORE_COMMIT: std::cell::RefCell<Option<TestHook>> =
@@ -1480,7 +1487,8 @@ fn run_before_commit_hook(db: &OptimisticTransactionDB) {
     }
 }
 
-/// Sets the hook the next site condition check in this thread runs.
+/// Sets the hook the next of the checks [`AFTER_CHECKS`] names in this thread
+/// runs.
 #[cfg(test)]
 fn set_after_checks_hook(hook: TestHook) {
     AFTER_CHECKS.with(|cell| *cell.borrow_mut() = Some(hook));
@@ -1520,8 +1528,8 @@ pub(crate) fn now_nanos() -> Result<i64> {
 /// A writer samples it inside each attempt of its transaction, after it has
 /// read the customer's guard, so an attempt retried after a commit conflict
 /// checks at the time of the retry rather than at the time of the first
-/// attempt: a stale time could pass a policy the assignment in effect by
-/// then refuses, or schedule a change at a boundary that has already passed.
+/// attempt: a stale time could schedule a change at a boundary that has already
+/// passed, or remove a site a policy has by then.
 /// The store passes [`now_nanos`]; the tests pass fixed times and sequences.
 pub(crate) trait Clock {
     /// Returns the current time.
@@ -1562,6 +1570,18 @@ fn new_site_token(is_taken: impl Fn(&str) -> bool) -> String {
         if !is_taken(&token) {
             return token;
         }
+    }
+}
+
+/// Returns a site without a name, a sensor or a channel, with a token none of
+/// `sites` has.
+fn new_site(sites: &[DaiSite], is_default: bool) -> DaiSite {
+    DaiSite {
+        token: new_site_token(|token| sites.iter().any(|site| site.token == token)),
+        name: String::new(),
+        sensors: Vec::new(),
+        channels: Vec::new(),
+        is_default,
     }
 }
 
@@ -2080,7 +2100,7 @@ impl<'d> Dai<'d> {
     /// increments it within `txn`.
     ///
     /// Every write of the customer's DAI configuration, and every policy
-    /// save that checks the site condition, calls this before it reads any
+    /// save that checks the policy's site, calls this before it reads any
     /// site, sensor site, relay entry or policy its checks use, so two of
     /// them for one customer conflict whichever commits first.
     /// Device merges also take this guard before scanning shared declarations
@@ -2099,6 +2119,45 @@ impl<'d> Dai<'d> {
         let next = revision.wrapping_add(1);
         txn.put_cf(self.guard.cf, &key, super::serialize(&next)?)
             .context("cannot write the DAI site policy guard")
+    }
+
+    /// Returns the committed `dai site policy guard` row of the customer.
+    fn guard_row(&self, customer_id: u32) -> Result<Option<Vec<u8>>> {
+        self.db
+            .get_cf(self.guard.cf, customer_key(customer_id))
+            .context("cannot read the DAI site policy guard")
+    }
+
+    /// Returns an error [`retry_on_contention`](crate::util::retry_on_contention)
+    /// retries on if the customer's guard row is no longer `guard`, that is, if
+    /// a write that takes the guard committed since it was read.
+    fn check_guard_unchanged(&self, customer_id: u32, guard: Option<&Vec<u8>>) -> Result<()> {
+        if self.guard_row(customer_id)?.as_ref() == guard {
+            Ok(())
+        } else {
+            bail!("Resource busy: the DAI configuration of the customer changed")
+        }
+    }
+
+    /// Runs `attempt`, a write of the customer's site table that takes the
+    /// guard, as [`write`](Self::write) does, and also from the start if it is
+    /// refused while another write that takes the guard commits.
+    ///
+    /// The sites and the policies are read one after the other, so such a
+    /// write in between can make `attempt` refuse a state that never was. A
+    /// commit would find the conflict; a refusal never gets there.
+    fn write_sites<T>(
+        &self,
+        customer_id: u32,
+        mut attempt: impl FnMut(&Txn<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.write(|txn| {
+            let guard = self.guard_row(customer_id)?;
+            attempt(txn).or_else(|error| {
+                self.check_guard_unchanged(customer_id, guard.as_ref())?;
+                Err(error)
+            })
+        })
     }
 
     // ---- Settings ----
@@ -2278,14 +2337,8 @@ impl<'d> Dai<'d> {
         if let Some(site) = sites.iter().find(|site| site.is_default) {
             return Ok(site.token.clone());
         }
-        let token = new_site_token(|token| sites.iter().any(|site| site.token == token));
-        let site = DaiSite {
-            token: token.clone(),
-            name: String::new(),
-            sensors: Vec::new(),
-            channels: Vec::new(),
-            is_default: true,
-        };
+        let site = new_site(sites, true);
+        let token = site.token.clone();
         self.put_site(txn, customer_id, &site)?;
         sites.push(site);
         sites.sort_unstable_by(|a, b| a.token.cmp(&b.token));
@@ -2331,7 +2384,9 @@ impl<'d> Dai<'d> {
             sensors: Some(sensors),
             channels: Some(channels),
         };
-        self.write(|txn| self.write_site(txn, customer_id, None, &update, clock))
+        self.write_sites(customer_id, |txn| {
+            self.write_site(txn, customer_id, None, &update, clock)
+        })
     }
 
     /// Updates site `token` at the time `clock` gives.
@@ -2342,16 +2397,47 @@ impl<'d> Dai<'d> {
         update: &DaiSiteUpdate<'_>,
         clock: &dyn Clock,
     ) -> Result<()> {
-        self.write(|txn| {
+        self.write_sites(customer_id, |txn| {
             self.write_site(txn, customer_id, Some(token), update, clock)
                 .map(|_| ())
+        })
+    }
+
+    /// Returns what creating a site, or updating site `token`, with `update`
+    /// would do to the policies of the customer, and writes nothing.
+    ///
+    /// It judges as [`write_site`](Self::write_site) does. The guard is not
+    /// taken but compared before and after, and the read is repeated if it
+    /// changed, so what it returns, a refusal included, is of one state.
+    pub(crate) fn check_site_write(
+        &self,
+        customer_id: u32,
+        token: Option<&str>,
+        update: &DaiSiteUpdate<'_>,
+    ) -> Result<DaiSiteWriteCheck> {
+        crate::util::retry_on_contention(|| {
+            let guard = self.guard_row(customer_id)?;
+            let checked = self.read(|txn| {
+                let mut before = self.sites_in(txn, customer_id)?;
+                if !before.iter().any(|site| site.is_default) {
+                    before.push(new_site(&before, true));
+                }
+                self.plan_site_write(txn, customer_id, token, update, &before)
+            });
+            #[cfg(test)]
+            run_after_checks_hook(self.db);
+            self.check_guard_unchanged(customer_id, guard.as_ref())?;
+            let plan = checked?;
+            let created = token.is_none().then_some(plan.token.as_str());
+            Ok(plan.effects.into_check(created))
         })
     }
 
     /// Creates a site, or updates site `token`, within `txn` at the time
     /// `clock` gives once the guard is read, and returns its token.
     ///
-    /// The sensors and channels `update` gives leave the other sites.
+    /// The policies of the customer whose records the write moves to another
+    /// site get that site, from the time the new assignment takes effect.
     fn write_site(
         &self,
         txn: &Txn<'_>,
@@ -2364,14 +2450,51 @@ impl<'d> Dai<'d> {
         let now = clock.now()?;
         let mut before = self.sites_in(txn, customer_id)?;
         self.ensure_default_site_in(txn, customer_id, &mut before)?;
+        let SiteWritePlan {
+            token,
+            after,
+            effects,
+        } = self.plan_site_write(txn, customer_id, token, update, &before)?;
+        #[cfg(test)]
+        run_after_checks_hook(self.db);
+        if !effects.blocking.is_empty() {
+            return Err(DaiConfigError::PoliciesLoseSensors {
+                policies: effects.blocking,
+            }
+            .into());
+        }
+
+        let effective = next_boundary(now)?;
+        self.schedule_changes(txn, customer_id, &before, &after, effective)?;
+        let policies = self.policies()?;
+        for (id, _, site) in &effects.following {
+            policies.move_in_transaction(txn, *id, site, effective)?;
+        }
+        let sensors = self.customer_sensors(txn, customer_id, &before, &after)?;
+        self.bump_epochs(txn, &sensors)?;
+        for site in after.iter().filter(|site| !before.contains(site)) {
+            self.put_site(txn, customer_id, site)?;
+        }
+        #[cfg(test)]
+        run_before_commit_hook(self.db);
+        Ok(token)
+    }
+
+    /// Checks the creation of a site, or the update of site `token`, as `txn`
+    /// sees the state, and returns what it leaves, writing nothing. `before`
+    /// is the customer's sites, the default site among them.
+    ///
+    /// The sensors and channels `update` gives leave the other sites.
+    fn plan_site_write(
+        &self,
+        txn: &Txn<'_>,
+        customer_id: u32,
+        token: Option<&str>,
+        update: &DaiSiteUpdate<'_>,
+        before: &[DaiSite],
+    ) -> Result<SiteWritePlan> {
         let mut site = match token {
-            None => DaiSite {
-                token: new_site_token(|token| before.iter().any(|site| site.token == token)),
-                name: String::new(),
-                sensors: Vec::new(),
-                channels: Vec::new(),
-                is_default: false,
-            },
+            None => new_site(before, false),
             Some(token) => before
                 .iter()
                 .find(|site| site.token == token)
@@ -2420,20 +2543,12 @@ impl<'d> Dai<'d> {
         let mut after = others;
         after.push(site);
 
-        let policies = self.policies_spanning_sites(txn, customer_id, &Assignment::new(&after))?;
-        #[cfg(test)]
-        run_after_checks_hook(self.db);
-        if !policies.is_empty() {
-            return Err(DaiConfigError::PolicyWouldSpanSites { policies }.into());
-        }
-
-        self.schedule_changes(txn, customer_id, &before, &after, now)?;
-        let sensors = self.customer_sensors(txn, customer_id, &before, &after)?;
-        self.bump_epochs(txn, &sensors)?;
-        for site in after.iter().filter(|site| !before.contains(site)) {
-            self.put_site(txn, customer_id, site)?;
-        }
-        Ok(token)
+        let effects = self.policy_effects(txn, customer_id, before, &after)?;
+        Ok(SiteWritePlan {
+            token,
+            after,
+            effects,
+        })
     }
 
     /// Checks the sensors a site is to list, and returns them as a set.
@@ -2509,7 +2624,7 @@ impl<'d> Dai<'d> {
         token: &str,
         clock: &dyn Clock,
     ) -> Result<()> {
-        self.write(|txn| {
+        self.write_sites(customer_id, |txn| {
             self.lock_customer(txn, customer_id)?;
             let now = clock.now()?;
             let mut before = self.sites_in(txn, customer_id)?;
@@ -2575,6 +2690,14 @@ impl<'d> Dai<'d> {
                 }
                 .into());
             }
+            let policies = self.policies_of_site(txn, customer_id, token, now)?;
+            if !policies.is_empty() {
+                return Err(DaiConfigError::SiteHasPolicies {
+                    token: token.to_string(),
+                    policies,
+                }
+                .into());
+            }
             let after: Vec<DaiSite> = before
                 .iter()
                 .filter(|site| site.token != token)
@@ -2623,22 +2746,22 @@ impl<'d> Dai<'d> {
 
     // ---- Sensor site history ----
 
-    /// Writes, within `txn`, a `dai sensor site history` row effective at the
-    /// first 5-minute boundary after `now` for each sensor whose assignment,
-    /// its own site and those of its listed channels, in `before` is not that
-    /// in `after`, replacing a row of the customer scheduled at that boundary.
+    /// Writes, within `txn`, a `dai sensor site history` row effective at
+    /// `effective`, the first 5-minute boundary after the write, for each sensor
+    /// whose assignment, its own site and those of its listed channels, in
+    /// `before` is not that in `after`, replacing a row of the customer
+    /// scheduled at that boundary.
     fn schedule_changes(
         &self,
         txn: &Txn<'_>,
         customer_id: u32,
         before: &[DaiSite],
         after: &[DaiSite],
-        now: i64,
+        effective: i64,
     ) -> Result<()> {
         let old = Assignment::new(before);
         let new = Assignment::new(after);
         let sensors: BTreeSet<&str> = old.sensors().chain(new.sensors()).collect();
-        let effective = next_boundary(now)?;
         for sensor in sensors {
             let row = new.of(sensor);
             if old.of(sensor) == row {
@@ -2938,94 +3061,6 @@ impl<'d> Dai<'d> {
         })
     }
 
-    // ---- The site condition ----
-
-    /// Checks, within `txn` at the time `now`, the site condition of a
-    /// policy of the customer reading `sensors`: under the assignment in
-    /// effect at `now` and under the one the site table states, the sensors
-    /// are in one site of the customer. A customer with no stored site
-    /// passes.
-    ///
-    /// The caller has called [`lock_customer`](Self::lock_customer) in
-    /// `txn` before.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TimeSeriesGenerationPolicyError::SensorsSpanSites`] inside
-    /// the error if the condition fails, listing the sites of the assignment
-    /// in effect if that one fails and of the scheduled one otherwise.
-    pub(crate) fn check_policy_sites(
-        &self,
-        txn: &Txn<'_>,
-        customer_id: u32,
-        sensors: &[String],
-        now: i64,
-    ) -> Result<()> {
-        let sites = self.sites_in(txn, customer_id)?;
-        let checked = self.policy_sites(txn, customer_id, sensors, now, &sites);
-        #[cfg(test)]
-        run_after_checks_hook(self.db);
-        checked
-    }
-
-    /// Checks the site condition of a policy as
-    /// [`check_policy_sites`](Self::check_policy_sites) describes, given the
-    /// customer's sites.
-    fn policy_sites(
-        &self,
-        txn: &Txn<'_>,
-        customer_id: u32,
-        sensors: &[String],
-        now: i64,
-        sites: &[DaiSite],
-    ) -> Result<()> {
-        if sites.is_empty() {
-            return Ok(());
-        }
-        let scheduled = Assignment::new(sites);
-        let in_effect = spanned_sites(sensors, |sensor| {
-            Ok(self
-                .history_site(txn, customer_id, sensor, now)?
-                .map_or_else(|| scheduled.default.to_string(), |row| row.site))
-        })?;
-        let failing = match in_effect {
-            Some(sites) => Some(sites),
-            None => spanned_sites(sensors, |sensor| Ok(scheduled.site(sensor).to_string()))?,
-        };
-        match failing {
-            Some(sites) => {
-                Err(TimeSeriesGenerationPolicyError::SensorsSpanSites { customer_id, sites }.into())
-            }
-            None => Ok(()),
-        }
-    }
-
-    /// Returns the id and name of every policy of the customer, as `txn`
-    /// sees them, whose sensors are in more than one site under
-    /// `assignment`, ordered by id.
-    fn policies_spanning_sites(
-        &self,
-        txn: &Txn<'_>,
-        customer_id: u32,
-        assignment: &Assignment<'_>,
-    ) -> Result<Vec<(u32, String)>> {
-        let mut policies = Vec::new();
-        for policy in self.policies()?.scan(txn)? {
-            if policy.customer_id != customer_id {
-                continue;
-            }
-            if spanned_sites(&policy.sensors, |sensor| {
-                Ok(assignment.site(sensor).to_string())
-            })?
-            .is_some()
-            {
-                policies.push((policy.id, policy.name));
-            }
-        }
-        policies.sort_unstable();
-        Ok(policies)
-    }
-
     // ---- Customer deletion ----
 
     /// Deletes the customer's rows from the DAI tables, as
@@ -3156,6 +3191,16 @@ impl<'d> Dai<'d> {
             Ok(())
         })
     }
+}
+
+/// What the creation or the update of a site leaves.
+struct SiteWritePlan {
+    /// The token of the site.
+    token: String,
+    /// The customer's sites after the write.
+    after: Vec<DaiSite>,
+    /// What the write does to the policies of the customer.
+    effects: policy_site::PolicyEffects,
 }
 
 /// The sensor names a deletion of a customer works on.

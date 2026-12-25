@@ -83,9 +83,8 @@ pub use self::customer_data_deletion_job::{
     CustomerDataDeletionJob, CustomerDataDeletionService, CustomerDataDeletionServiceResult,
     CustomerDataDeletionStatus,
 };
-pub(crate) use self::dai::{
-    Clock, Dai, DaiRead, PortAlert, RECOMPUTE_KEY, RecomputeRow, mark_restored, now_nanos,
-};
+#[cfg(test)]
+pub(crate) use self::dai::Clock;
 pub use self::dai::{
     DAI_ACCOUNT_CHANGE_MAX_ROWS, DAI_ACCOUNT_HISTORY_MAX_ROWS, DAI_ACCOUNT_LOGON_DAYS,
     DAI_ACCOUNT_LOGON_MAX_ROWS, DAI_ACCOUNT_SEARCH_MIN_CHARS, DAI_ACCOUNTS_BY_ID_MAX_IDS,
@@ -127,30 +126,34 @@ pub use self::dai::{
     DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage,
     DaiFeedRequest, DaiFieldChange, DaiFingerprintExport, DaiFingerprintExportRow,
     DaiFingerprintKind, DaiFingerprintLabel, DaiFingerprintLabelError, DaiFingerprintLabelFields,
-    DaiFingerprintPageKey, DaiGapCause, DaiGradeFloor, DaiHostAdministrator, DaiHostAdministrators,
-    DaiHostBacklog, DaiHostCollectionStatus, DaiHostEndpointCount, DaiHostExtractor, DaiHostGap,
-    DaiHostGapCause, DaiHostPage, DaiHostPort, DaiHostReadError, DaiHostSnapshotOutcome,
-    DaiHostSoftware, DaiHostState, DaiHostTableRows, DaiHostTableSource, DaiIdentifier,
-    DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome, DaiImportRow, DaiImportRowError,
-    DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter, DaiIpDeviceRow, DaiKindReceipt,
-    DaiLocalAccount, DaiLogon, DaiLogonEndReason, DaiLogonKey, DaiLogonSession, DaiLogonSessionKey,
-    DaiMacEndpoint, DaiMergeRun, DaiMergeValue, DaiMobileInServerRangeSettings, DaiNameById,
-    DaiNameSource, DaiNames, DaiNamesByIdError, DaiNetbiosLearned, DaiNetbiosRealm,
-    DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites, DaiNetworks, DaiNotJudgedReason,
-    DaiObservationKindSetting, DaiObservedAttribute, DaiOperatorPrivilege, DaiOrigin, DaiPage,
-    DaiPageDirection, DaiPageRequest, DaiPastIp, DaiPendingHead, DaiPrivilegedDomain,
-    DaiPrivilegedGroup, DaiPrivilegedGroupAddedSettings, DaiRangeCandidate,
-    DaiRangeCandidateEvidence, DaiRangeError, DaiRecomputeState, DaiRelaySite, DaiRelaySites,
-    DaiReportedEndpoint, DaiResolveAnswer, DaiResolveError, DaiResolveItem, DaiResolveItemError,
-    DaiResolveOptions, DaiResolveWhen, DaiResolvedAccount, DaiResolvedEndpoint, DaiSearchMatch,
-    DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount,
-    DaiServerRange, DaiService, DaiSettings, DaiSettingsUpdate, DaiSharedFingerprint, DaiSharedIp,
-    DaiSharedIpCandidate, DaiSharedIpCandidateError, DaiSharedIpCandidateState, DaiSharedIpEntry,
-    DaiSharedIps, DaiSharedMac, DaiSharedName, DaiSite, DaiSiteActiveQuery, DaiSiteCollection,
-    DaiSiteCoverage, DaiSiteUpdate, DaiSitesInUse, DaiSoftware, DaiSoftwareProduct,
+    DaiFingerprintPageKey, DaiFollowedSite, DaiFollowingPolicy, DaiGapCause, DaiGradeFloor,
+    DaiHostAdministrator, DaiHostAdministrators, DaiHostBacklog, DaiHostCollectionStatus,
+    DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause, DaiHostPage, DaiHostPort,
+    DaiHostReadError, DaiHostSnapshotOutcome, DaiHostSoftware, DaiHostState, DaiHostTableRows,
+    DaiHostTableSource, DaiIdentifier, DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome,
+    DaiImportRow, DaiImportRowError, DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter,
+    DaiIpDeviceRow, DaiKindReceipt, DaiLocalAccount, DaiLogon, DaiLogonEndReason, DaiLogonKey,
+    DaiLogonSession, DaiLogonSessionKey, DaiMacEndpoint, DaiMergeRun, DaiMergeValue,
+    DaiMobileInServerRangeSettings, DaiNameById, DaiNameSource, DaiNames, DaiNamesByIdError,
+    DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites,
+    DaiNetworks, DaiNotJudgedReason, DaiObservationKindSetting, DaiObservedAttribute,
+    DaiOperatorPrivilege, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiPastIp,
+    DaiPendingHead, DaiPrivilegedDomain, DaiPrivilegedGroup, DaiPrivilegedGroupAddedSettings,
+    DaiRangeCandidate, DaiRangeCandidateEvidence, DaiRangeError, DaiRecomputeState, DaiRelaySite,
+    DaiRelaySites, DaiReportedEndpoint, DaiResolveAnswer, DaiResolveError, DaiResolveItem,
+    DaiResolveItemError, DaiResolveOptions, DaiResolveWhen, DaiResolvedAccount,
+    DaiResolvedEndpoint, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget,
+    DaiSensorCollection, DaiServerDailyCount, DaiServerRange, DaiService, DaiSettings,
+    DaiSettingsUpdate, DaiSharedFingerprint, DaiSharedIp, DaiSharedIpCandidate,
+    DaiSharedIpCandidateError, DaiSharedIpCandidateState, DaiSharedIpEntry, DaiSharedIps,
+    DaiSharedMac, DaiSharedName, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSiteCoverage,
+    DaiSiteUpdate, DaiSiteWriteCheck, DaiSitesInUse, DaiSoftware, DaiSoftwareProduct,
     DaiSoftwareProductVersion, DaiStatedDomain, DaiStoreOutcome, DaiSubjectKind, DaiSubnetCoverage,
     DaiTimeRange, DaiUnknownFingerprint, DaiUnknownSiteNetwork, DaiValueChange, DaiVdiState,
     DaiVerdict, dai_network_digest,
+};
+pub(crate) use self::dai::{
+    Dai, DaiRead, PortAlert, RECOMPUTE_KEY, RecomputeRow, mark_restored, now_nanos,
 };
 pub(crate) use self::engine_instance::{
     DetectorIdMarks, EngineExclusionCounts, EngineInstances, Row as EngineInstanceRow,
@@ -233,8 +236,9 @@ pub use self::time_series::{
 };
 pub(crate) use self::time_series_generation_policy::NETWORK_RAW_EVENT_KINDS;
 pub use self::time_series_generation_policy::{
-    NewTimeSeriesGenerationPolicy, PolicyState, PolicyUse, SlotSize, TimeSeriesGenerationPolicy,
-    TimeSeriesGenerationPolicyError, Update as TimeSeriesGenerationPolicyUpdate, WindowSize,
+    NewTimeSeriesGenerationPolicy, PolicySite, PolicyState, PolicyUse, SlotSize,
+    TimeSeriesGenerationPolicy, TimeSeriesGenerationPolicyError,
+    Update as TimeSeriesGenerationPolicyUpdate, WindowSize,
 };
 pub use self::tor_exit_node::TorExitNode;
 pub use self::traffic_filter::{ProtocolPorts, TrafficFilter};
@@ -1632,7 +1636,8 @@ mod plain_writes {
 /// `tables::TimeSeriesGenerationPolicy` is deliberately absent too: a time
 /// series generation policy is created as an unassigned draft with its spec
 /// checked by the table's own `insert`, changed by the table's own `update`,
-/// which checks a draft's spec and refuses a fixed policy's spec change, and
+/// which checks a draft's spec and refuses a change of a fixed policy's spec or
+/// site, moved to another site only by a write of its customer's sites, and
 /// assigned, unassigned, fixed and deleted only by the table's own methods,
 /// each of which checks what it writes. A generic writer stores a record as
 /// the caller built it, so a caller holding a transaction could otherwise

@@ -9,11 +9,13 @@ use super::*;
 use crate::test::{DbGuard, acquire_db_permit};
 use crate::{
     Agent, AgentKind, AgentStatus, HostNetworkGroup, Iterable, NewTimeSeriesGenerationPolicy, Node,
-    NodeProfile, OwnedNetwork, SlotSize, Store, TimeSeriesGenerationPolicyUpdate, WindowSize,
-    event::NetworkType, sensor_name, time_series_types,
+    NodeProfile, OwnedNetwork, SlotSize, Store, TimeSeriesGenerationPolicyError,
+    TimeSeriesGenerationPolicyUpdate, WindowSize, event::NetworkType, sensor_name,
+    time_series_types,
 };
 
 mod channel_tests;
+mod policy_site_tests;
 
 const NS: i64 = 1_000_000_000;
 /// "12:00", a 5-minute boundary: 1,700,000,100 is a multiple of 300.
@@ -146,10 +148,10 @@ impl Fixture {
             .update_site(CUSTOMER, token, &site_update(name, &names(sensors)), &now)
     }
 
-    fn insert_policy(&self, policy: NewTimeSeriesGenerationPolicy, now: i64) -> Result<u32> {
+    fn insert_policy(&self, policy: NewTimeSeriesGenerationPolicy) -> Result<u32> {
         self.store
             .time_series_generation_policy_map()
-            .insert_with_catalog(policy, time_series_types(), &now)
+            .insert(policy)
     }
 }
 
@@ -253,6 +255,7 @@ fn policy(name: &str, sensors: &[&str]) -> NewTimeSeriesGenerationPolicy {
         sensors: names(sensors),
         time_series_type: None,
         customer_id: CUSTOMER,
+        site: None,
     }
 }
 
@@ -291,6 +294,7 @@ fn typed_policy(f: &Fixture, name: &str, sensors: &[&str]) -> NewTimeSeriesGener
             version: ts_type.version,
         }),
         customer_id: CUSTOMER,
+        site: None,
     }
 }
 
@@ -1650,17 +1654,17 @@ fn recording_a_changed_hash_increments_the_epoch() {
     assert_eq!(f.store.record_dai_sensor_config_hash(A, b"").unwrap(), 4);
 }
 
-// ---- The site condition ----
+// ---- Policies and sites ----
 
 #[test]
 fn a_customer_with_no_site_accepts_any_policy() {
     let f = setup();
-    f.insert_policy(policy("any", &[A, B, D, "unknown"]), at(0, 0))
+    f.insert_policy(policy("any", &[A, B, D, "unknown"]))
         .unwrap();
 }
 
 #[test]
-fn a_policy_spanning_sites_in_effect_is_refused() {
+fn a_policy_over_several_sites_needs_a_site() {
     let f = setup();
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
     let seoul = f.create("Seoul", &[A], at(0, 0)).unwrap();
@@ -1669,7 +1673,7 @@ fn a_policy_spanning_sites_in_effect_is_refused() {
         typed_policy(&f, "typed", &[B, A, C]),
     ] {
         let before = f.dump();
-        let err = f.insert_policy(new, at(10, 0)).unwrap_err();
+        let err = f.insert_policy(new).unwrap_err();
         let mut expected = vec![
             (seoul.clone(), names(&[A])),
             (default.clone(), names(&[B, C])),
@@ -1677,7 +1681,7 @@ fn a_policy_spanning_sites_in_effect_is_refused() {
         expected.sort_unstable();
         assert_eq!(
             policy_error(&err),
-            &TimeSeriesGenerationPolicyError::SensorsSpanSites {
+            &TimeSeriesGenerationPolicyError::SiteRequired {
                 customer_id: CUSTOMER,
                 sites: expected,
             }
@@ -1685,122 +1689,31 @@ fn a_policy_spanning_sites_in_effect_is_refused() {
         assert_eq!(f.dump(), before);
     }
     // One site, or the default site alone, passes.
-    f.insert_policy(policy("seoul", &[A]), at(10, 0)).unwrap();
-    f.insert_policy(policy("default", &[B, C, "unknown"]), at(10, 0))
+    f.insert_policy(policy("seoul", &[A])).unwrap();
+    f.insert_policy(policy("default", &[B, C, "unknown"]))
         .unwrap();
-    f.insert_policy(typed_policy(&f, "typed default", &[B, C]), at(10, 0))
+    f.insert_policy(typed_policy(&f, "typed default", &[B, C]))
         .unwrap();
 }
 
 #[test]
-fn a_policy_spanning_the_scheduled_sites_is_refused() {
+fn a_policy_over_several_scheduled_sites_needs_a_site() {
     let f = setup();
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
     // At 12:02 A is scheduled to leave the default site at 12:05.
     let seoul = f.create("Seoul", &[A], at(2, 0)).unwrap();
-    let err = f.insert_policy(policy("p", &[A, B]), at(3, 0)).unwrap_err();
+    let err = f.insert_policy(policy("p", &[A, B])).unwrap_err();
     let mut expected = vec![(seoul.clone(), names(&[A])), (default, names(&[B]))];
     expected.sort_unstable();
     assert_eq!(
         policy_error(&err),
-        &TimeSeriesGenerationPolicyError::SensorsSpanSites {
+        &TimeSeriesGenerationPolicyError::SiteRequired {
             customer_id: CUSTOMER,
             sites: expected,
         }
     );
-    // A policy over A alone spans nothing either way.
-    f.insert_policy(policy("a", &[A]), at(3, 0)).unwrap();
-}
-
-#[test]
-fn sensors_moved_into_one_site_are_accepted_from_the_boundary() {
-    let f = setup();
-    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
-    let seoul = f.create("Seoul", &[A], at(-10, 0)).unwrap();
-    // At 12:02 B joins A.
-    f.update(&seoul, "Seoul", &[A, B], at(2, 0)).unwrap();
-    // At 12:03 the assignment in effect still puts them in two sites.
-    let err = f.insert_policy(policy("p", &[A, B]), at(3, 0)).unwrap_err();
-    let mut expected = vec![(seoul.clone(), names(&[A])), (default, names(&[B]))];
-    expected.sort_unstable();
-    assert_eq!(
-        policy_error(&err),
-        &TimeSeriesGenerationPolicyError::SensorsSpanSites {
-            customer_id: CUSTOMER,
-            sites: expected,
-        }
-    );
-    f.insert_policy(policy("p", &[A, B]), at(5, 0)).unwrap();
-}
-
-#[test]
-fn the_failing_assignment_in_effect_is_reported_when_both_fail() {
-    let f = setup();
-    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
-    let seoul = f.create("Seoul", &[A], at(-10, 0)).unwrap();
-    let busan = f.create("Busan", &[], at(-10, 0)).unwrap();
-    // In effect: A Seoul, B and C default. Scheduled: A Seoul, B Busan,
-    // C default.
-    f.update(&busan, "Busan", &[B], at(2, 0)).unwrap();
-    let err = f
-        .insert_policy(policy("p", &[A, B, C]), at(3, 0))
-        .unwrap_err();
-    let mut expected = vec![(seoul, names(&[A])), (default, names(&[B, C]))];
-    expected.sort_unstable();
-    assert_eq!(
-        policy_error(&err),
-        &TimeSeriesGenerationPolicyError::SensorsSpanSites {
-            customer_id: CUSTOMER,
-            sites: expected,
-        }
-    );
-}
-
-#[test]
-fn a_draft_update_checks_the_site_condition() {
-    let f = setup();
-    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
-    let mut table = f.store.time_series_generation_policy_map();
-    let id = f.insert_policy(policy("p", &[A, B]), at(0, 0)).unwrap();
-    let seoul = f.create("Seoul", &[C], at(0, 0)).unwrap();
-    let old = TimeSeriesGenerationPolicyUpdate::from(table.get_by_id(id).unwrap().unwrap());
-    let mut new = old.clone();
-    new.sensors = names(&[A, C]);
-    let before = f.dump();
-    let err = table
-        .update_with_catalog(id, &old, &new, time_series_types(), &at(10, 0))
-        .unwrap_err();
-    let mut expected = vec![(seoul, names(&[C])), (default, names(&[A]))];
-    expected.sort_unstable();
-    assert_eq!(
-        policy_error(&err),
-        &TimeSeriesGenerationPolicyError::SensorsSpanSites {
-            customer_id: CUSTOMER,
-            sites: expected,
-        }
-    );
-    assert_eq!(f.dump(), before);
-    // Under the scheduled assignment too: at 12:01 C is still in the
-    // default site, but scheduled for Seoul.
-    let err = table
-        .update_with_catalog(id, &old, &new, time_series_types(), &at(1, 0))
-        .unwrap_err();
-    assert!(matches!(
-        policy_error(&err),
-        TimeSeriesGenerationPolicyError::SensorsSpanSites { .. }
-    ));
-    new.sensors = names(&[A, B, "piglet.gone.example"]);
-    table.update(id, &old, &new).unwrap();
-
-    // A fixed policy's name change is not checked, and neither is the fix.
-    table.fix(id).unwrap();
-    let old = new.clone();
-    let mut renamed = old.clone();
-    renamed.name = "renamed".to_string();
-    table
-        .update_with_catalog(id, &old, &renamed, time_series_types(), &at(10, 0))
-        .unwrap();
-    assert_eq!(table.get_by_id(id).unwrap().unwrap().name, "renamed");
+    // A policy over A alone is in one site.
+    f.insert_policy(policy("a", &[A])).unwrap();
 }
 
 #[test]
@@ -1810,14 +1723,14 @@ fn other_policy_checks_come_first() {
     f.create("Seoul", &[A], at(-10, 0)).unwrap();
     let mut invalid = policy("p", &[A, B]);
     invalid.utc_offset = 1;
-    let err = f.insert_policy(invalid, at(0, 0)).unwrap_err();
+    let err = f.insert_policy(invalid).unwrap_err();
     assert!(matches!(
         policy_error(&err),
         TimeSeriesGenerationPolicyError::InvalidUtcOffset { .. }
     ));
     let mut grouped = policy("p", &[A, B]);
     grouped.group_by = Some(review_protocol::types::EndpointRole::Source);
-    let err = f.insert_policy(grouped, at(0, 0)).unwrap_err();
+    let err = f.insert_policy(grouped).unwrap_err();
     assert!(matches!(
         policy_error(&err),
         TimeSeriesGenerationPolicyError::NoInternalNetwork { .. }
@@ -1827,12 +1740,12 @@ fn other_policy_checks_come_first() {
 #[test]
 fn a_site_write_that_would_split_a_policy_is_refused() {
     let f = setup();
-    let first = f.insert_policy(policy("first", &[A, B]), at(0, 0)).unwrap();
-    let second = f.insert_policy(policy("second", &[B]), at(0, 0)).unwrap();
-    let third = f.insert_policy(policy("third", &[C, A]), at(0, 0)).unwrap();
+    let first = f.insert_policy(policy("first", &[A, B])).unwrap();
+    let second = f.insert_policy(policy("second", &[B])).unwrap();
+    let third = f.insert_policy(policy("third", &[C, A])).unwrap();
     let mut other = policy("other customer", &[D, A]);
     other.customer_id = OTHER_CUSTOMER;
-    f.insert_policy(other, at(0, 0)).unwrap();
+    f.insert_policy(other).unwrap();
     // A fixed policy counts as much as a draft.
     f.store
         .time_series_generation_policy_map()
@@ -1843,14 +1756,14 @@ fn a_site_write_that_would_split_a_policy_is_refused() {
     let err = f.update(&seoul, "Seoul", &[A], at(0, 0)).unwrap_err();
     assert_eq!(
         dai_error(&err),
-        &DaiConfigError::PolicyWouldSpanSites {
+        &DaiConfigError::PoliciesLoseSensors {
             policies: vec![(first, "first".to_string()), (third, "third".to_string())],
         }
     );
     let err = f.create("Busan", &[B], at(0, 0)).unwrap_err();
     assert_eq!(
         dai_error(&err),
-        &DaiConfigError::PolicyWouldSpanSites {
+        &DaiConfigError::PoliciesLoseSensors {
             policies: vec![(first, "first".to_string())],
         }
     );
@@ -1879,14 +1792,12 @@ fn a_policy_save_racing_a_site_change_is_checked_again() {
             )
             .unwrap();
     }));
-    let err = f
-        .insert_policy(policy("p", &[A, B]), at(10, 0))
-        .unwrap_err();
+    let err = f.insert_policy(policy("p", &[A, B])).unwrap_err();
     let mut expected = vec![(seoul.clone(), names(&[A])), (default, names(&[B]))];
     expected.sort_unstable();
     assert_eq!(
         policy_error(&err),
-        &TimeSeriesGenerationPolicyError::SensorsSpanSites {
+        &TimeSeriesGenerationPolicyError::SiteRequired {
             customer_id: CUSTOMER,
             sites: expected,
         }
@@ -1910,7 +1821,7 @@ fn a_site_change_racing_a_policy_save_is_checked_again() {
     set_after_checks_hook(Box::new(|db| {
         IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
             .unwrap()
-            .insert_with_catalog(policy("p", &[A, B]), time_series_types(), &at(10, 0))
+            .insert(policy("p", &[A, B]))
             .unwrap();
     }));
     let err = f.update(&seoul, "Seoul", &[A], at(10, 0)).unwrap_err();
@@ -1926,63 +1837,11 @@ fn a_site_change_racing_a_policy_save_is_checked_again() {
     assert_eq!(policies.len(), 1);
     assert_eq!(
         dai_error(&err),
-        &DaiConfigError::PolicyWouldSpanSites { policies }
+        &DaiConfigError::PoliciesLoseSensors { policies }
     );
     assert_eq!(
         f.store.dai_site(CUSTOMER, &seoul).unwrap().unwrap().sensors,
         Vec::<String>::new()
-    );
-}
-
-#[test]
-fn a_retried_policy_save_checks_at_the_time_of_the_retry() {
-    let f = setup();
-    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
-    let seoul = f.create("Seoul", &[], at(0, 0)).unwrap();
-    let token = seoul.clone();
-    // The first attempt, at 12:04:58, finds A and B in the default site both
-    // in effect and in the site table. Before it commits, A moves into Seoul
-    // effective 12:05, and then B effective 12:10.
-    set_after_checks_hook(Box::new(move |db| {
-        let dai = Dai::open(db).unwrap();
-        dai.update_site(
-            CUSTOMER,
-            &token,
-            &site_update("Seoul", &names(&[A])),
-            &at(4, 59),
-        )
-        .unwrap();
-        dai.update_site(
-            CUSTOMER,
-            &token,
-            &site_update("Seoul", &names(&[A, B])),
-            &at(5, 0),
-        )
-        .unwrap();
-    }));
-    // The retry runs at 12:05:01, when A is in Seoul and B still in the
-    // default site. Checked at 12:04:58 again, both would be in the default
-    // site in effect and in Seoul in the site table, and the policy would
-    // span two sites from 12:05 to 12:10.
-    let clock = SequenceClock::new(&[at(4, 58), at(5, 1)]);
-    let err = f
-        .store
-        .time_series_generation_policy_map()
-        .insert_with_catalog(policy("p", &[A, B]), time_series_types(), &clock)
-        .unwrap_err();
-    assert_eq!(clock.samples(), 2);
-    let mut expected = vec![(seoul, names(&[A])), (default, names(&[B]))];
-    expected.sort_unstable();
-    assert_eq!(
-        policy_error(&err),
-        &TimeSeriesGenerationPolicyError::SensorsSpanSites {
-            customer_id: CUSTOMER,
-            sites: expected,
-        }
-    );
-    assert_eq!(
-        f.store.time_series_generation_policy_map().count().unwrap(),
-        0
     );
 }
 
@@ -2025,7 +1884,7 @@ fn concurrent_policy_saves_and_site_changes_never_span_sites() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for i in 0..20 {
-                let _ = f.insert_policy(policy(&format!("p{i}"), &[A, B]), at(10, 0));
+                let _ = f.insert_policy(policy(&format!("p{i}"), &[A, B]));
             }
         });
         scope.spawn(|| {

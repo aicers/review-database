@@ -405,5 +405,10 @@ pub(super) fn test_policy(id: u32, sensors: &[&str]) -> TimeSeriesGenerationPoli
         assignee: None,
         data_store: None,
         creation_time: jiff::Timestamp::UNIX_EPOCH,
+        site: "site0000".to_owned(),
+        site_history: vec![crate::PolicySite {
+            effective_time: i64::MIN,
+            site: "site0000".to_owned(),
+        }],
     }
 }

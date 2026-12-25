@@ -2118,6 +2118,7 @@ mod tests {
                 sensors: sensors.iter().map(ToString::to_string).collect(),
                 time_series_type: None,
                 customer_id: CUSTOMER,
+                site: None,
             })
             .unwrap()
     }

@@ -4,8 +4,8 @@
 use super::*;
 
 /// The input ports of the channels.
-const P0: &str = "0000:3b:00.0";
-const P1: &str = "0000:3b:00.1";
+pub(super) const P0: &str = "0000:3b:00.0";
+pub(super) const P1: &str = "0000:3b:00.1";
 
 pub(super) fn channel(sensor: &str, input_port: &str, channel_vlan: Option<u16>) -> ChannelMember {
     ChannelMember {
@@ -16,7 +16,7 @@ pub(super) fn channel(sensor: &str, input_port: &str, channel_vlan: Option<u16>)
 }
 
 /// An update of the channels alone.
-fn channels_only(channels: &[ChannelMember]) -> DaiSiteUpdate<'_> {
+pub(super) fn channels_only(channels: &[ChannelMember]) -> DaiSiteUpdate<'_> {
     DaiSiteUpdate {
         channels: Some(channels),
         ..DaiSiteUpdate::default()
@@ -40,7 +40,7 @@ fn assigned(site: &str, channels: &[(&str, Option<u16>, &str)]) -> SensorSite {
 }
 
 impl Fixture {
-    fn create_with(
+    pub(super) fn create_with(
         &self,
         name: &str,
         sensors: &[&str],
@@ -51,12 +51,17 @@ impl Fixture {
             .create_site(CUSTOMER, name, &names(sensors), channels, &now)
     }
 
-    fn set_channels(&self, token: &str, channels: &[ChannelMember], now: i64) -> Result<()> {
+    pub(super) fn set_channels(
+        &self,
+        token: &str,
+        channels: &[ChannelMember],
+        now: i64,
+    ) -> Result<()> {
         self.dai()
             .update_site(CUSTOMER, token, &channels_only(channels), &now)
     }
 
-    fn stored(&self, token: &str) -> DaiSite {
+    pub(super) fn stored(&self, token: &str) -> DaiSite {
         self.store.dai_site(CUSTOMER, token).unwrap().unwrap()
     }
 
@@ -413,7 +418,7 @@ fn a_moved_sensor_leaves_its_listed_channels_where_they_are() {
 fn a_policy_looks_at_the_sites_of_its_sensors_after_the_whole_write() {
     let f = setup();
     let seoul = f.create("Seoul", &[A, B], at(0, 0)).unwrap();
-    let id = f.insert_policy(policy("p", &[A, B]), at(5, 0)).unwrap();
+    let id = f.insert_policy(policy("p", &[A, B])).unwrap();
     let before = f.dump();
     for err in [
         f.create("Busan", &[A], at(6, 0)).unwrap_err(),
@@ -421,7 +426,7 @@ fn a_policy_looks_at_the_sites_of_its_sensors_after_the_whole_write() {
     ] {
         assert_eq!(
             dai_error(&err),
-            &DaiConfigError::PolicyWouldSpanSites {
+            &DaiConfigError::PoliciesLoseSensors {
                 policies: vec![(id, "p".to_string())],
             }
         );
@@ -431,11 +436,18 @@ fn a_policy_looks_at_the_sites_of_its_sensors_after_the_whole_write() {
     let busan = f.create("Busan", &[B, A], at(6, 0)).unwrap();
     assert_eq!(f.stored(&seoul).sensors, names(&[]));
     assert_eq!(f.stored(&busan).sensors, names(&[B, A]));
-    // A channel of one of the sensors elsewhere is no matter, neither for the
-    // site write nor for a policy save.
+    // A channel of one of the sensors elsewhere refuses no site write, and a
+    // policy save only as long as it gives no site.
     f.set_channels(&seoul, &[channel(A, P0, None)], at(6, 0))
         .unwrap();
-    f.insert_policy(policy("q", &[A, B]), at(10, 0)).unwrap();
+    let mut other = policy("q", &[A, B]);
+    let err = f.insert_policy(other.clone()).unwrap_err();
+    assert!(matches!(
+        policy_error(&err),
+        TimeSeriesGenerationPolicyError::SiteRequired { .. }
+    ));
+    other.site = Some(busan);
+    f.insert_policy(other).unwrap();
 }
 
 #[test]
