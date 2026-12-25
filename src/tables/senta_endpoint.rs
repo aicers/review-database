@@ -325,6 +325,19 @@ impl KeyWriter {
         self.byte(super::dai::kind_number(kind))
     }
 
+    /// Writes the channel of a DAI observation: 0 for none, else 1, its input
+    /// port, and 0 if it is untagged or 1 and its VLAN tag.
+    pub(super) fn dai_channel(self, channel: Option<&review_protocol::types::DaiChannel>) -> Self {
+        let Some(channel) = channel else {
+            return self.byte(0);
+        };
+        let writer = self.byte(1).str(&channel.input_port);
+        match channel.channel_vlan {
+            None => writer.byte(0),
+            Some(vlan) => writer.byte(1).u16(vlan),
+        }
+    }
+
     /// Writes a DAI identifier hash as its 16 bytes.
     pub(super) fn hash(mut self, hash: &[u8; 16]) -> Self {
         self.0.extend_from_slice(hash);
@@ -402,8 +415,6 @@ impl<'a> KeyReader<'a> {
         Ok(Uuid::from_bytes(self.take()?))
     }
 
-    // Read by the DAI device reads of a later change.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn u16(&mut self) -> Result<u16> {
         Ok(u16::from_be_bytes(self.take()?))
     }
@@ -437,6 +448,33 @@ impl<'a> KeyReader<'a> {
         let number = self.byte()?;
         super::dai::kind_from_number(number)
             .ok_or_else(|| anyhow!("invalid DAI observation kind {number} in the key"))
+    }
+
+    /// Reads the channel of a DAI observation written by
+    /// [`KeyWriter::dai_channel`].
+    pub(super) fn dai_channel(&mut self) -> Result<Option<review_protocol::types::DaiChannel>> {
+        if !self.flag()? {
+            return Ok(None);
+        }
+        let input_port = self.str()?;
+        let channel_vlan = if self.flag()? {
+            Some(self.u16()?)
+        } else {
+            None
+        };
+        Ok(Some(review_protocol::types::DaiChannel {
+            input_port,
+            channel_vlan,
+        }))
+    }
+
+    /// Reads a byte that tells whether a value follows.
+    fn flag(&mut self) -> Result<bool> {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(anyhow!("invalid flag {other} in the key")),
+        }
     }
 
     /// Reads a DAI identifier hash written by [`KeyWriter::hash`].

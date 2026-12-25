@@ -717,6 +717,7 @@ mod tests {
             score: 0.8,
             detail: Detail::DnsCovertChannel,
             origin: None,
+            site: None,
         }
     }
 

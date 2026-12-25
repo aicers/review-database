@@ -16,7 +16,9 @@ use super::super::coverage::daily_key;
 use super::super::cursor::CursorRow;
 use super::super::device::{EarlierOwner, Origin, alias_key, change_key, software_key};
 use super::super::netbios::{AccountAliasRow, LearnedRealm, RealmsRow, account_alias_key};
-use super::super::observation::{ActivityRow, ObservationRow, counter_key, part_key, summary_key};
+use super::super::observation::{
+    ActivityRow, ObservationRow, counter_key, observation_key, part_key, summary_key,
+};
 use super::super::observed::{AttributeRow, ObservedRow, attribute_key, fingerprint_prefix};
 use super::super::radius::{RadiusAccountRow, RadiusSession, device_account_key};
 use super::super::range::{block_key, day_key, subnet_key};
@@ -146,7 +148,12 @@ fn sensor_rows(sensor: &str, n: u8, end: i64) -> [Stored; 2] {
     [
         (
             tables::DAI_OBSERVATION_SUMMARIES,
-            summary_key(sensor, Kind::DnsName, &identifier_hash(&row.body).unwrap()),
+            summary_key(
+                sensor,
+                Kind::DnsName,
+                &identifier_hash(&row.body).unwrap(),
+                None,
+            ),
             serialize(&row).unwrap(),
         ),
         (tables::DAI_CATCHUP_GAPS, gap, serialize(&end).unwrap()),
@@ -849,12 +856,8 @@ fn the_other_periods_do_not_follow_the_setting() {
         // Per-slot observations, by the start of their slot.
         let observation = |n: u8, slot: i64| {
             let seen = seen_row(n, slot);
-            let key = KeyWriter::default()
-                .str(A)
-                .dai_kind(Kind::DnsName)
-                .i64(slot)
-                .hash(&identifier_hash(&seen.body).unwrap())
-                .finish();
+            let hash = identifier_hash(&seen.body).unwrap();
+            let key = observation_key(A, Kind::DnsName, slot, &hash, None);
             f.put(
                 tables::DAI_OBSERVATIONS,
                 &key,

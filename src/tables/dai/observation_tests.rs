@@ -1,12 +1,13 @@
 //! Tests of the DAI observation, cursor and restore tables.
 
 use std::{
+    collections::BTreeSet,
     net::IpAddr,
     sync::{Arc, RwLock},
 };
 
 use review_protocol::types::{
-    DaiDhcpMsg, DaiDnsNameSource, DaiLateSlot, DaiObservation, DaiObservationBatch,
+    DaiChannel, DaiDhcpMsg, DaiDnsNameSource, DaiLateSlot, DaiObservation, DaiObservationBatch,
     DaiObservationBody, DaiObservationKind as Kind, DaiReextractMark, DaiSide, DaiSoftwareSource,
     HostNetworkGroup as ProtocolGroup,
 };
@@ -16,7 +17,7 @@ use super::cursor::{CursorRow, DAY, date_of, pair_key, slot_floor};
 use super::hash::identifier_hash;
 use super::observation::{
     ActivityRow, DaiCounterKind, ObservationRow, SeenRow, decode_observation_key,
-    decode_pending_key, summary_key,
+    decode_pending_key, observation_key, pending_key, summary_key,
 };
 use super::*;
 use crate::test::{DbGuard, acquire_db_permit};
@@ -285,7 +286,7 @@ impl Fixture {
         self.rows(super::super::DAI_OBSERVATIONS)
             .into_iter()
             .map(|(key, value)| {
-                let (sensor, kind, slot, _) = decode_observation_key(&key).unwrap();
+                let (sensor, kind, slot, _, _) = decode_observation_key(&key).unwrap();
                 (
                     sensor,
                     kind,
@@ -300,7 +301,7 @@ impl Fixture {
         self.rows(super::super::DAI_PENDING)
             .into_iter()
             .map(|(key, value)| {
-                let (sensor, slot, kind, _) = decode_pending_key(&key).unwrap();
+                let (sensor, slot, kind, _, _) = decode_pending_key(&key).unwrap();
                 (
                     sensor,
                     slot,
@@ -361,6 +362,15 @@ fn set_enabled(dai: &Dai<'_>, customer: u32, enabled: bool, now: i64) {
         .unwrap();
 }
 
+/// Returns the channel of `input_port` and `channel_vlan`.
+#[allow(clippy::unnecessary_wraps)] // An observation holds an optional channel.
+fn channel(input_port: &str, channel_vlan: Option<u16>) -> Option<DaiChannel> {
+    Some(DaiChannel {
+        input_port: input_port.to_string(),
+        channel_vlan,
+    })
+}
+
 fn dns(name: &str, first: i64, last: i64, count: u32) -> DaiObservation {
     DaiObservation {
         first_seen: first,
@@ -371,6 +381,7 @@ fn dns(name: &str, first: i64, last: i64, count: u32) -> DaiObservation {
             ip: ip("10.0.0.1"),
             source: DaiDnsNameSource::Query,
         },
+        channel: None,
     }
 }
 
@@ -398,6 +409,7 @@ fn lease(time: i64, hostname: Option<&str>) -> DaiObservation {
         last_seen: time,
         count: 1,
         body: lease_body(time, hostname),
+        channel: None,
     }
 }
 
@@ -410,6 +422,7 @@ fn activity(addr: &str, first: i64, last: i64) -> DaiObservation {
             ip: ip(addr),
             side: DaiSide::Client,
         },
+        channel: None,
     }
 }
 
@@ -429,6 +442,7 @@ fn kerberos(first: i64, last: i64) -> DaiObservation {
             error_code: None,
             server_ip: ip("10.0.0.250"),
         },
+        channel: None,
     }
 }
 
@@ -1879,6 +1893,7 @@ fn the_service_external_client_is_merged_with_or() {
             proto: 6,
             external_client,
         },
+        channel: None,
     };
     for external in [false, true, false] {
         f.stored(
@@ -2857,15 +2872,48 @@ fn an_interrupted_deletion_keeps_the_earliest_pending_slots() {
 #[test]
 fn observation_keys_read_back_and_order_by_their_components() {
     let hash = [7; 16];
-    let key = super::observation::pending_key("s", at(0), Kind::IpActivity, &hash);
-    assert_eq!(
-        decode_pending_key(&key).unwrap(),
-        ("s".to_string(), at(0), Kind::IpActivity, hash)
-    );
-    assert!(key.starts_with(&sensor_key("s")));
+    // No channel, an untagged one and a tagged one are three.
+    let channels = [
+        None,
+        channel("p", None),
+        channel("p", Some(0)),
+        channel("p", Some(300)),
+        channel("p\0", None),
+        channel("", None),
+    ];
+    let mut keys = BTreeSet::new();
+    for channel in &channels {
+        let key = pending_key("s", at(0), Kind::IpActivity, &hash, channel.as_ref());
+        assert_eq!(
+            decode_pending_key(&key).unwrap(),
+            (
+                "s".to_string(),
+                at(0),
+                Kind::IpActivity,
+                hash,
+                channel.clone()
+            )
+        );
+        assert!(key.starts_with(&sensor_key("s")));
+        assert!(keys.insert(key));
+        let key = observation_key("s", Kind::IpActivity, at(0), &hash, channel.as_ref());
+        assert_eq!(
+            decode_observation_key(&key).unwrap(),
+            (
+                "s".to_string(),
+                Kind::IpActivity,
+                at(0),
+                hash,
+                channel.clone()
+            )
+        );
+        assert!(keys.insert(key));
+        assert!(keys.insert(summary_key("s", Kind::IpActivity, &hash, channel.as_ref())));
+    }
+    assert_eq!(keys.len(), 3 * channels.len());
     assert!(
-        summary_key("s", Kind::DhcpLease, &[0xFF; 16])
-            < summary_key("s", Kind::DhcpServer, &[0; 16])
+        summary_key("s", Kind::DhcpLease, &[0xFF; 16], None)
+            < summary_key("s", Kind::DhcpServer, &[0; 16], None)
     );
     assert!(pair_key("s", Kind::DnsName) < pair_key("s", Kind::IpActivity));
     let counter = super::observation::counter_key(1, 4, -1);
@@ -2881,6 +2929,8 @@ fn observation_keys_read_back_and_order_by_their_components() {
     assert_eq!(kind_from_number(9), None);
 }
 
+#[cfg(test)]
+mod channel_tests;
 #[cfg(test)]
 mod host_tests;
 mod kind_tests;

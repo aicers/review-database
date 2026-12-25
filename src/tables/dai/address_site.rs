@@ -1,9 +1,9 @@
 //! The site of an address an endpoint reports, and the addresses whose site
 //! is unknown.
 //!
-//! What a sensor observes has the sensor's site. An endpoint has none: a
-//! laptop moves between sites, and a server's log names clients of other
-//! sites. Two rules decide the site instead, one for an address in a server's
+//! What a sensor observes has the site of the sensor or of the channel it
+//! names. An endpoint has none: a laptop moves between sites, and a server's
+//! log names clients of other sites. Two rules decide the site instead, one for an address in a server's
 //! record ([`SiteRules::record_site`]) and one for an endpoint's own address
 //! ([`Dai::own_address_site`]). Both keep no state, so what they answer
 //! follows the network-to-site table and the sensor evidence as they are at

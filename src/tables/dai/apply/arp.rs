@@ -354,7 +354,7 @@ impl Env<'_> {
     }
 
     /// Applies again an O20 whose evidence row recorded `decision`, the
-    /// same O20 re-sent or from another sensor of the site, merged into its
+    /// same O20 re-sent or from another sensor or channel of the site, merged into its
     /// row: it decides nothing again and creates no device.
     ///
     /// Every one whose MAC was not excluded as virtual or not unicast was

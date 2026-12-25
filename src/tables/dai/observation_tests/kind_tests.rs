@@ -172,6 +172,7 @@ fn observation(body: DaiObservationBody, first: i64, last: i64) -> DaiObservatio
         last_seen: last,
         count: 1,
         body,
+        channel: None,
     }
 }
 

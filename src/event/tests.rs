@@ -319,6 +319,82 @@ fn put_unless_stored_tells_apart_origins() {
     assert_eq!(db.raw_count(), events.len());
 }
 
+/// Events about a raw event and about a subject, each without a site, with an
+/// empty one and with two others.
+fn site_events() -> Vec<DetectionEvent> {
+    [
+        conn_event("192.0.2.1", "198.51.100.1"),
+        subject_event(host("192.0.2.9"), Vec::new()),
+    ]
+    .into_iter()
+    .flat_map(|event| {
+        [None, Some(""), Some("k3x9q0ab"), Some("K3X9Q0AB")].map(|site| DetectionEvent {
+            site: site.map(str::to_string),
+            ..event.clone()
+        })
+    })
+    .collect()
+}
+
+/// The site of an event is stored as received, whatever it holds, and reads
+/// back in key order and in arrival order, also after a reopen.
+#[test]
+fn the_site_of_an_event_reads_back_as_received() {
+    let _permit = acquire_db_permit();
+    let (data, backup) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let events = site_events();
+    let filter = EventFilter::new(
+        None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None,
+    );
+    let store = Store::new(data.path(), backup.path(), None).unwrap();
+    let mut keys: Vec<_> = events
+        .iter()
+        .map(|event| (store.events().put(event, &stamp()).unwrap(), event.clone()))
+        .collect();
+    keys.sort_unstable_by_key(|(key, _)| *key);
+    let check = |store: &Store| {
+        let db = store.events();
+        let stored: Vec<_> = records(&db)
+            .into_iter()
+            .map(|(key, record)| (key, record.into_parts().0))
+            .collect();
+        assert_eq!(stored, keys);
+        let arrived: Vec<_> = db
+            .read_by_arrival(&filter, None, usize::MAX, usize::MAX)
+            .unwrap()
+            .events
+            .into_iter()
+            .map(|(_, record)| record.into_parts().0)
+            .collect();
+        assert_eq!(arrived, events);
+    };
+    check(&store);
+    drop(store);
+    check(&Store::new(data.path(), backup.path(), None).unwrap());
+}
+
+/// Events that differ only in the site are different events.
+#[test]
+fn put_unless_stored_tells_apart_sites() {
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let events = site_events();
+    for event in &events {
+        assert!(matches!(
+            db.put_unless_stored(event, &stamp()).unwrap(),
+            PutOutcome::Stored(_)
+        ));
+    }
+    for event in &events {
+        assert_eq!(
+            db.put_unless_stored(event, &stamp()).unwrap(),
+            PutOutcome::AlreadyStored
+        );
+    }
+    assert_eq!(db.raw_count(), events.len());
+}
+
 #[test]
 fn put_round_trips_every_subject_shape() {
     let (_permit, store) = setup_store();
