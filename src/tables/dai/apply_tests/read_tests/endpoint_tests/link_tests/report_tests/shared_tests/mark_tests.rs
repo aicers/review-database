@@ -18,8 +18,14 @@ fn explained(answer: &DaiResolveAnswer) -> Vec<bool> {
 /// Asserts that every read marks the binding in effect at [`X`] at minute `time`, of
 /// `device`, or does not, as `marked` says.
 fn assert_marked(w: &World, time: i64, device: Uuid, marked: bool, context: &str) {
-    let now = time + 1;
-    let answer = w.answered(X, (time, time), now);
+    assert_marked_over(w, (time, time), device, marked, context);
+}
+
+/// Asserts what [`assert_marked`] does of the one binding in effect at [`X`] over the
+/// minutes of `window`, as of the minute after it.
+fn assert_marked_over(w: &World, window: (i64, i64), device: Uuid, marked: bool, context: &str) {
+    let context = format!("{context} {window:?}");
+    let answer = w.answered(X, window, window.1 + 1);
     assert_eq!(answer.devices, [device], "{context}");
     assert_eq!(answer.shared_adapter, marked, "{context}");
     assert_eq!(explained(&answer), [marked], "{context}");
@@ -156,19 +162,31 @@ fn an_answer_that_names_no_device_or_rests_on_a_fixed_address_is_not_marked() {
 fn a_binding_decided_within_the_hour_loses_its_mark() {
     for kind in BINDING_KINDS {
         for (now, decided) in [(60, true), (61, false)] {
-            let (mut w, [a, b]) = dock();
-            w.process(&[1, 2], m(-1));
-            seen_by(&w, A, &evidence_of(kind, DOCK, 0), 0);
-            let context = format!("{kind:?} {now}");
-            assert_marked(&w, 1, a, true, &context);
-            // The report of B arrives.
-            w.told(2, X, 5, 58);
-            w.process(&[2], m(now));
-            assert_eq!(w.result_at(0) == chosen(2), decided, "{context}");
-            assert_marked(&w, 1, if decided { b } else { a }, !decided, &context);
-            assert_eq!(w.marks_of(a, X).contains(&(0, true)), !decided);
-            w.recompute_at(X);
-            assert_marked(&w, 1, if decided { b } else { a }, !decided, &context);
+            for recomputed_before in [false, true] {
+                let (mut w, [a, b]) = dock();
+                w.process(&[1, 2], m(-1));
+                seen_by(&w, A, &evidence_of(kind, DOCK, 0), 0);
+                let context = format!("{kind:?} {now} {recomputed_before}");
+                let assert_all = |w: &World, device, marked| {
+                    assert_marked(w, 1, device, marked, &context);
+                    assert_marked_over(w, (1, 20), device, marked, &context);
+                    assert_eq!(w.marks_of(device, X), [(0, marked)], "{context}");
+                };
+                assert_all(&w, a, true);
+                if recomputed_before {
+                    w.recompute_at(X);
+                    assert_all(&w, a, true);
+                }
+                // The report of B arrives.
+                w.told(2, X, 5, 58);
+                w.process(&[2], m(now));
+                assert_eq!(w.result_at(0) == chosen(2), decided, "{context}");
+                let device = if decided { b } else { a };
+                assert_all(&w, device, !decided);
+                assert_eq!(w.marks_of(a, X).contains(&(0, true)), !decided);
+                w.recompute_at(X);
+                assert_all(&w, device, !decided);
+            }
         }
     }
 }
@@ -228,24 +246,35 @@ fn a_mac_that_endpoints_of_several_devices_reported_is_marked() {
 
 #[test]
 fn a_merge_ends_the_mark_of_the_mac_and_not_that_of_a_binding() {
-    for with_third in [false, true] {
-        let (mut w, [a, b]) = undecidable();
-        if with_third {
-            w.docks(3, -280);
+    for kind in [Kind::DhcpLease, Kind::ArpPair, Kind::RadiusSession] {
+        for with_third in [false, true] {
+            let (mut w, [a, b]) = undecidable();
+            if with_third {
+                w.docks(3, -280);
+            }
+            seen_by(&w, A, &evidence_of(kind, DOCK, 0), 0);
+            let context = format!("{kind:?} {with_third}");
+            let assert_all = |w: &World, device| {
+                assert_marked(w, 5, device, true, &context);
+                assert_marked_over(w, (1, 20), device, true, &context);
+                assert_eq!(w.marks_of(device, X), [(0, true)], "{context}");
+            };
+            assert_eq!(marked_macs(&w, a, m(1)), [mac_id(DOCK)], "{context}");
+            assert_all(&w, a);
+            merge_in(&w.dai(), b, &[a]).unwrap();
+            let expected = Vec::from_iter(with_third.then(|| mac_id(DOCK)));
+            // An old id names the survivor.
+            for device in [a, b] {
+                let detail = w.detail_at(device, m(1));
+                assert_eq!(detail.device, b, "{context}");
+            }
+            assert!(w.ids(b).contains(&mac_id(DOCK)), "{context}");
+            assert_eq!(marked_macs(&w, b, m(1)), expected, "{context}");
+            assert_all(&w, b);
+            w.recompute_at(X);
+            assert_eq!(marked_macs(&w, b, m(1)), expected, "{context}");
+            assert_all(&w, b);
         }
-        w.applied(A, &lease(DOCK, X, 0, 86_400));
-        assert_eq!(marked_macs(&w, a, m(1)), [mac_id(DOCK)]);
-        merge_in(&w.dai(), b, &[a]).unwrap();
-        let expected = Vec::from_iter(with_third.then(|| mac_id(DOCK)));
-        // An old id names the survivor.
-        for device in [a, b] {
-            let detail = w.detail_at(device, m(1));
-            assert_eq!(detail.device, b);
-        }
-        assert_eq!(marked_macs(&w, b, m(1)), expected);
-        assert_marked(&w, 5, b, true, "merged");
-        w.recompute_at(X);
-        assert_marked(&w, 5, b, true, "recomputed");
     }
 }
 
