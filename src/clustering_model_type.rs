@@ -312,6 +312,16 @@ const HTTP_URL_FORMAT: &[&[FixedValue]] = &[
     &column("mime_types", "utf8", 0.0),
     &column("body", "utf8", 0.0),
     &column("state", "utf8", 0.0),
+    &column("request_header_names", "utf8", 0.0),
+    &column("accept", "utf8", 0.0),
+    &column("connection", "utf8", 0.0),
+    &column("accept_encoding", "utf8", 0.0),
+    &column("accept_language", "utf8", 0.0),
+    &column("pragma", "utf8", 0.0),
+    &column("file_sha256", "utf8", 0.0),
+    &column("input_port", "utf8", 0.0),
+    &column("channel_vlan", "utf8", 0.0),
+    &column("vlan", "utf8", 0.0),
 ];
 
 const HTTP_URL_CSV: &[FixedValue] = &[
@@ -365,7 +375,7 @@ const HTTP_URL_FIXED: &[FixedValue] = &[
     },
     FixedValue {
         key: "numbers_of_top_n",
-        value: DefinitionValue::IntegerList(&[30; 33]),
+        value: DefinitionValue::IntegerList(&[30; 43]),
     },
     FixedValue {
         key: "precision",
@@ -450,7 +460,7 @@ const HTTP_URL_OPERATOR_VALUES: &[TypeOperatorValue] = &[
 
 const HTTP_URL: ClusteringModelType = ClusteringModelType {
     id: "http_url",
-    version: 2,
+    version: 3,
     order: 0,
     raw_event_kind: RawEventKind::Http,
     method: ModelMethod::Multidimension,
@@ -941,18 +951,22 @@ const TLS_SNI_FORMAT: &[&[FixedValue]] = &[
     &column("issuer_org_unit_name", "utf8", 0.0),
     &column("issuer_common_name", "utf8", 0.0),
     &column("last_alert", "utf8", 0.0),
+    &column("ja4", "utf8", 0.0),
+    &column("input_port", "utf8", 0.0),
+    &column("channel_vlan", "utf8", 0.0),
+    &column("vlan", "utf8", 0.0),
 ];
 
 const TLS_SNI_CSV: &[FixedValue] = &prefix_csv(TLS_SNI_FORMAT, &[13]);
 
 const TLS_SNI: ClusteringModelType = ClusteringModelType {
     id: "tls_sni",
-    version: 1,
+    version: 2,
     order: 1,
     raw_event_kind: RawEventKind::Tls,
     method: ModelMethod::Multidimension,
     approach: ClusteringApproach::Prefix,
-    fixed: &raw_event_fixed("tls", TLS_SNI_CSV, &[30; 34], RAW_EVENT_PREFIX_EPS),
+    fixed: &raw_event_fixed("tls", TLS_SNI_CSV, &[30; 38], RAW_EVENT_PREFIX_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_PREFIX_MODELS,
     ip_columns: &["orig_addr", "resp_addr"],
@@ -988,18 +1002,24 @@ const CONN_SHAPE_FORMAT: &[&[FixedValue]] = &[
     &log1p_column("resp_pkts", "int64", RAW_EVENT_FEATURE_WEIGHT),
     &column("orig_l2_bytes", "int64", 0.0),
     &column("resp_l2_bytes", "int64", 0.0),
+    &column("continued", "utf8", 0.0),
+    &column("orig_missed_bytes", "int64", 0.0),
+    &column("resp_missed_bytes", "int64", 0.0),
+    &column("input_port", "utf8", 0.0),
+    &column("channel_vlan", "utf8", 0.0),
+    &column("vlan", "utf8", 0.0),
 ];
 
 const CONN_SHAPE_CSV: &[FixedValue] = &centroid_csv(CONN_SHAPE_FORMAT);
 
 const CONN_SHAPE: ClusteringModelType = ClusteringModelType {
     id: "conn_shape",
-    version: 1,
+    version: 2,
     order: 2,
     raw_event_kind: RawEventKind::Conn,
     method: ModelMethod::Multidimension,
     approach: ClusteringApproach::Centroid,
-    fixed: &raw_event_fixed("conn", CONN_SHAPE_CSV, &[30; 17], RAW_EVENT_CENTROID_EPS),
+    fixed: &raw_event_fixed("conn", CONN_SHAPE_CSV, &[30; 23], RAW_EVENT_CENTROID_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_CENTROID_MODELS,
     ip_columns: &["orig_addr", "resp_addr"],
@@ -1007,12 +1027,14 @@ const CONN_SHAPE: ClusteringModelType = ClusteringModelType {
     description_en: "Groups Conn sessions around centroids of their protocol, connection state, \
         service, responder port and size: duration, bytes and packets in each direction. The \
         numeric features are compared on a log scale. The IP addresses, the originator port, the \
-        time and the layer-2 byte counts are not compared. The originator and responder IP \
-        addresses are kept but are not features. It needs a training window of at least 7 days.",
+        time, the layer-2 byte counts, the missed bytes, the continuation mark and the capture \
+        point are not compared. The originator and responder IP addresses are kept but are not \
+        features. It needs a training window of at least 7 days.",
     description_ko: "Conn 세션을 프로토콜, 연결 상태, 서비스, 응답 포트와 세션 크기(지속 시간, \
         방향별 바이트와 패킷 수)의 중심점으로 묶는다. 수치 특징은 로그 척도로 비교한다. IP 주소, \
-        출발 포트, 시각, L2 바이트 수는 비교하지 않는다. 출발지와 응답지 IP 주소는 남기지만 \
-        특징으로 쓰지 않는다. 학습 기간은 7일 이상이어야 한다.",
+        출발 포트, 시각, L2 바이트 수, 놓친 바이트 수, 이어짐 표시, 캡처 지점은 비교하지 않는다. \
+        출발지와 응답지 IP 주소는 남기지만 특징으로 쓰지 않는다. 학습 기간은 7일 이상이어야 \
+        한다.",
 };
 
 const HTTP_REQUEST_FORMAT: &[&[FixedValue]] = &[
@@ -1055,18 +1077,22 @@ const HTTP_REQUEST_FORMAT: &[&[FixedValue]] = &[
     &column("accept_encoding", "utf8", 0.0),
     &column("accept_language", "utf8", 0.0),
     &column("pragma", "utf8", 0.0),
+    &column("file_sha256", "utf8", 0.0),
+    &column("input_port", "utf8", 0.0),
+    &column("channel_vlan", "utf8", 0.0),
+    &column("vlan", "utf8", 0.0),
 ];
 
 const HTTP_REQUEST_CSV: &[FixedValue] = &centroid_csv(HTTP_REQUEST_FORMAT);
 
 const HTTP_REQUEST: ClusteringModelType = ClusteringModelType {
     id: "http_request",
-    version: 1,
+    version: 2,
     order: 3,
     raw_event_kind: RawEventKind::Http,
     method: ModelMethod::Multidimension,
     approach: ClusteringApproach::Centroid,
-    fixed: &raw_event_fixed("http", HTTP_REQUEST_CSV, &[30; 39], RAW_EVENT_CENTROID_EPS),
+    fixed: &raw_event_fixed("http", HTTP_REQUEST_CSV, &[30; 43], RAW_EVENT_CENTROID_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_CENTROID_MODELS,
     ip_columns: &["orig_addr", "resp_addr"],
@@ -1114,18 +1140,21 @@ const DNS_QUERY_FORMAT: &[&[FixedValue]] = &[
     &column("authorities", "utf8", 0.0),
     &column("additionals", "utf8", 0.0),
     &column("edns", "utf8", 0.0),
+    &column("input_port", "utf8", 0.0),
+    &column("channel_vlan", "utf8", 0.0),
+    &column("vlan", "utf8", 0.0),
 ];
 
 const DNS_QUERY_CSV: &[FixedValue] = &prefix_csv(DNS_QUERY_FORMAT, &[13]);
 
 const DNS_QUERY: ClusteringModelType = ClusteringModelType {
     id: "dns_query",
-    version: 1,
+    version: 2,
     order: 4,
     raw_event_kind: RawEventKind::Dns,
     method: ModelMethod::Multidimension,
     approach: ClusteringApproach::Prefix,
-    fixed: &raw_event_fixed("dns", DNS_QUERY_CSV, &[30; 29], RAW_EVENT_PREFIX_EPS),
+    fixed: &raw_event_fixed("dns", DNS_QUERY_CSV, &[30; 32], RAW_EVENT_PREFIX_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_PREFIX_MODELS,
     ip_columns: &["orig_addr", "resp_addr"],
@@ -1181,18 +1210,22 @@ const HTTP_USER_AGENT_FORMAT: &[&[FixedValue]] = &[
     &column("accept_encoding", "utf8", 0.0),
     &column("accept_language", "utf8", 0.0),
     &column("pragma", "utf8", 0.0),
+    &column("file_sha256", "utf8", 0.0),
+    &column("input_port", "utf8", 0.0),
+    &column("channel_vlan", "utf8", 0.0),
+    &column("vlan", "utf8", 0.0),
 ];
 
 const HTTP_USER_AGENT_CSV: &[FixedValue] = &prefix_csv(HTTP_USER_AGENT_FORMAT, &[18]);
 
 const HTTP_USER_AGENT: ClusteringModelType = ClusteringModelType {
     id: "http_user_agent",
-    version: 1,
+    version: 2,
     order: 5,
     raw_event_kind: RawEventKind::Http,
     method: ModelMethod::Multidimension,
     approach: ClusteringApproach::Prefix,
-    fixed: &raw_event_fixed("http", HTTP_USER_AGENT_CSV, &[30; 39], RAW_EVENT_PREFIX_EPS),
+    fixed: &raw_event_fixed("http", HTTP_USER_AGENT_CSV, &[30; 43], RAW_EVENT_PREFIX_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_PREFIX_MODELS,
     ip_columns: &["orig_addr", "resp_addr"],
@@ -1248,18 +1281,22 @@ const HTTP_URL_PROFILE_FORMAT: &[&[FixedValue]] = &[
     &column("accept_encoding", "utf8", 0.0),
     &column("accept_language", "utf8", 0.0),
     &column("pragma", "utf8", 0.0),
+    &column("file_sha256", "utf8", 0.0),
+    &column("input_port", "utf8", 0.0),
+    &column("channel_vlan", "utf8", 0.0),
+    &column("vlan", "utf8", 0.0),
 ];
 
 const HTTP_URL_PROFILE_CSV: &[FixedValue] = &joint_csv(HTTP_URL_PROFILE_FORMAT, &[14, 15]);
 
 const HTTP_URL_PROFILE: ClusteringModelType = ClusteringModelType {
     id: "http_url_profile",
-    version: 1,
+    version: 2,
     order: 8,
     raw_event_kind: RawEventKind::Http,
     method: ModelMethod::Multidimension,
     approach: ClusteringApproach::Joint,
-    fixed: &raw_event_fixed("http", HTTP_URL_PROFILE_CSV, &[30; 39], RAW_EVENT_JOINT_EPS),
+    fixed: &raw_event_fixed("http", HTTP_URL_PROFILE_CSV, &[30; 43], RAW_EVENT_JOINT_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_JOINT_MODELS,
     ip_columns: &["orig_addr", "resp_addr"],
@@ -1287,7 +1324,8 @@ mod tests {
 
     const SNAPSHOT: &str = include_str!("../data/csv-column-snapshot.json");
 
-    const HTTP_URL_COLUMNS: [&str; 33] = [
+    /// The `http` columns in Giganto 0.42.0 (giganto-client 0.39.0).
+    const HTTP_COLUMNS: [&str; 43] = [
         "time",
         "source",
         "orig_addr",
@@ -1321,28 +1359,27 @@ mod tests {
         "mime_types",
         "body",
         "state",
-    ];
-
-    const HTTP_URL_DATA_TYPES: [&str; 33] = [
-        "utf8", "utf8", "utf8", "enum", "utf8", "enum", "enum", "utf8", "int64", "int64", "int64",
-        "int64", "int64", "enum", "utf8", "utf8", "utf8", "utf8", "utf8", "int64", "int64",
-        "int64", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8",
-        "utf8",
-    ];
-
-    /// The `http` columns after `state` in Giganto 0.40.1 (giganto-client
-    /// 0.37.0), which `http_url` v2 does not read.
-    const HTTP_REQUEST_HEADER_COLUMNS: [&str; 6] = [
         "request_header_names",
         "accept",
         "connection",
         "accept_encoding",
         "accept_language",
         "pragma",
+        "file_sha256",
+        "input_port",
+        "channel_vlan",
+        "vlan",
     ];
 
-    /// The `dns` columns in Giganto 0.40.1 (giganto-client 0.37.0).
-    const DNS_COLUMNS: [&str; 29] = [
+    const HTTP_URL_DATA_TYPES: [&str; 43] = [
+        "utf8", "utf8", "utf8", "enum", "utf8", "enum", "enum", "utf8", "int64", "int64", "int64",
+        "int64", "int64", "enum", "utf8", "utf8", "utf8", "utf8", "utf8", "int64", "int64",
+        "int64", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8",
+        "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8",
+    ];
+
+    /// The `dns` columns in Giganto 0.42.0 (giganto-client 0.39.0).
+    const DNS_COLUMNS: [&str; 32] = [
         "time",
         "source",
         "orig_addr",
@@ -1372,10 +1409,13 @@ mod tests {
         "authorities",
         "additionals",
         "edns",
+        "input_port",
+        "channel_vlan",
+        "vlan",
     ];
 
-    /// The `conn` columns in Giganto 0.40.1 (giganto-client 0.37.0).
-    const CONN_COLUMNS: [&str; 17] = [
+    /// The `conn` columns in Giganto 0.42.0 (giganto-client 0.39.0).
+    const CONN_COLUMNS: [&str; 23] = [
         "time",
         "source",
         "orig_addr",
@@ -1393,10 +1433,16 @@ mod tests {
         "resp_pkts",
         "orig_l2_bytes",
         "resp_l2_bytes",
+        "continued",
+        "orig_missed_bytes",
+        "resp_missed_bytes",
+        "input_port",
+        "channel_vlan",
+        "vlan",
     ];
 
-    /// The `tls` columns in Giganto 0.40.1 (giganto-client 0.37.0).
-    const TLS_COLUMNS: [&str; 34] = [
+    /// The `tls` columns in Giganto 0.42.0 (giganto-client 0.39.0).
+    const TLS_COLUMNS: [&str; 38] = [
         "time",
         "source",
         "orig_addr",
@@ -1431,6 +1477,10 @@ mod tests {
         "issuer_org_unit_name",
         "issuer_common_name",
         "last_alert",
+        "ja4",
+        "input_port",
+        "channel_vlan",
+        "vlan",
     ];
 
     fn table_value<'a>(table: &'a [FixedValue], key: &str) -> &'a DefinitionValue {
@@ -1501,7 +1551,7 @@ mod tests {
         );
         let t = &types[0];
         assert_eq!(t.id, "http_url");
-        assert_eq!(t.version, 2);
+        assert_eq!(t.version, 3);
         assert_eq!(t.order, 0);
         assert_eq!(t.raw_event_kind, RawEventKind::Http);
         assert_eq!(t.method, ModelMethod::Multidimension);
@@ -1558,7 +1608,7 @@ mod tests {
         );
         assert_eq!(
             t.fixed_value("numbers_of_top_n"),
-            Some(&DefinitionValue::IntegerList(&[30; 33]))
+            Some(&DefinitionValue::IntegerList(&[30; 43]))
         );
         for (key, value) in [
             ("precision", 2),
@@ -1616,13 +1666,13 @@ mod tests {
         assert_eq!(integer_list(csv, "count_columns"), [0]);
 
         let format = format(t);
-        assert_eq!(format.len(), 33);
+        assert_eq!(format.len(), 43);
         for (i, column) in format.iter().enumerate() {
             let keys: Vec<_> = column.iter().map(|f| f.key).collect();
             assert_eq!(keys, ["name", "data_type", "weight"]);
-            assert_eq!(string(column, "name"), HTTP_URL_COLUMNS[i]);
+            assert_eq!(string(column, "name"), HTTP_COLUMNS[i]);
             assert_eq!(string(column, "data_type"), HTTP_URL_DATA_TYPES[i]);
-            let expected_weight = match HTTP_URL_COLUMNS[i] {
+            let expected_weight = match HTTP_COLUMNS[i] {
                 "host" => 1.0,
                 "uri" => 2_147_483_647.0,
                 _ => 0.0,
@@ -1631,7 +1681,7 @@ mod tests {
                 float(column, "weight").to_bits(),
                 f64::to_bits(expected_weight),
                 "{}",
-                HTTP_URL_COLUMNS[i]
+                HTTP_COLUMNS[i]
             );
         }
     }
@@ -2009,7 +2059,7 @@ mod tests {
                 "http_request" => &http_request_log1p,
                 _ => &[],
             };
-            assert_eq!((t.version, t.order), (1, order), "{id}");
+            assert_eq!((t.version, t.order), (2, order), "{id}");
             assert_eq!(t.raw_event_kind, kind, "{id}");
             assert_eq!(t.method, ModelMethod::Multidimension, "{id}");
             assert_eq!(t.approach, approach, "{id}");
@@ -2128,14 +2178,13 @@ mod tests {
                     {
                         "enum"
                     }
-                    (RawEventKind::Http, _) => {
-                        HTTP_URL_DATA_TYPES.get(i).copied().unwrap_or("utf8")
-                    }
+                    (RawEventKind::Http, _) => HTTP_URL_DATA_TYPES[i],
                     (_, "orig_port" | "resp_port" | "proto" | "conn_state" | "service") => "enum",
                     (
                         _,
                         "duration" | "orig_bytes" | "resp_bytes" | "orig_pkts" | "resp_pkts"
-                        | "orig_l2_bytes" | "resp_l2_bytes" | "rtt",
+                        | "orig_l2_bytes" | "resp_l2_bytes" | "orig_missed_bytes"
+                        | "resp_missed_bytes" | "rtt",
                     ) => "int64",
                     _ => "utf8",
                 };
@@ -2224,16 +2273,17 @@ mod tests {
             "Groups Conn sessions around centroids of their protocol, connection state, service, \
              responder port and size: duration, bytes and packets in each direction. The numeric \
              features are compared on a log scale. The IP addresses, the originator port, the \
-             time and the layer-2 byte counts are not compared. The originator and responder IP \
-             addresses are kept but are not features. It needs a training window of at least 7 \
-             days."
+             time, the layer-2 byte counts, the missed bytes, the continuation mark and the \
+             capture point are not compared. The originator and responder IP addresses are kept \
+             but are not features. It needs a training window of at least 7 days."
         );
         assert_eq!(
             t.description_ko,
             "Conn 세션을 프로토콜, 연결 상태, 서비스, 응답 포트와 세션 크기(지속 시간, 방향별 \
              바이트와 패킷 수)의 중심점으로 묶는다. 수치 특징은 로그 척도로 비교한다. IP 주소, \
-             출발 포트, 시각, L2 바이트 수는 비교하지 않는다. 출발지와 응답지 IP 주소는 남기지만 \
-             특징으로 쓰지 않는다. 학습 기간은 7일 이상이어야 한다."
+             출발 포트, 시각, L2 바이트 수, 놓친 바이트 수, 이어짐 표시, 캡처 지점은 비교하지 \
+             않는다. 출발지와 응답지 IP 주소는 남기지만 특징으로 쓰지 않는다. 학습 기간은 7일 \
+             이상이어야 한다."
         );
         let t = clustering_model_type("http_request").unwrap();
         assert_eq!(
@@ -2437,7 +2487,7 @@ mod tests {
             .collect();
         assert_eq!(centroid.as_slice(), without_prefix_columns);
 
-        let fixed = raw_event_fixed("http", HTTP_URL_CSV, &[30; 33], RAW_EVENT_PREFIX_EPS);
+        let fixed = raw_event_fixed("http", HTTP_URL_CSV, &[30; 43], RAW_EVENT_PREFIX_EPS);
         assert_eq!(fixed.as_slice(), HTTP_URL_FIXED);
     }
 
@@ -2563,8 +2613,8 @@ mod tests {
         let mut keys_sorted = keys.clone();
         keys_sorted.sort_unstable();
         assert_eq!(keys_sorted, expected_keys);
-        assert_eq!(snapshot["giganto"], "0.40.1");
-        assert_eq!(snapshot["gigantoClient"], "0.37.0");
+        assert_eq!(snapshot["giganto"], "0.42.0");
+        assert_eq!(snapshot["gigantoClient"], "0.39.0");
         let kinds: BTreeMap<String, Vec<String>> =
             serde_json::from_value(snapshot["kinds"].clone()).unwrap();
         assert_eq!(
@@ -2573,10 +2623,7 @@ mod tests {
         );
         assert_eq!(kinds["conn"], CONN_COLUMNS);
         assert_eq!(kinds["dns"], DNS_COLUMNS);
-        assert_eq!(
-            kinds["http"],
-            [HTTP_URL_COLUMNS.as_slice(), &HTTP_REQUEST_HEADER_COLUMNS].concat()
-        );
+        assert_eq!(kinds["http"], HTTP_COLUMNS);
         assert_eq!(kinds["tls"], TLS_COLUMNS);
 
         for t in clustering_model_types() {
@@ -2586,19 +2633,7 @@ mod tests {
             let columns = kinds
                 .get(*kind)
                 .unwrap_or_else(|| panic!("the snapshot has no {kind}"));
-            // `http_url` v2 reads the columns before the request header
-            // columns Giganto appends to `http` since 0.39.0; every other
-            // type reads all the columns of its kind.
-            let trailing: &[&str] = if t.id == "http_url" {
-                &HTTP_REQUEST_HEADER_COLUMNS
-            } else {
-                &[]
-            };
-            let names = column_names(t);
-            assert_eq!(names.len() + trailing.len(), columns.len(), "{}", t.id);
-            let (read, rest) = columns.split_at(names.len());
-            assert_eq!(names, read, "{}", t.id);
-            assert_eq!(trailing, rest, "{}", t.id);
+            assert_eq!(&column_names(t), columns, "{}", t.id);
         }
     }
 
@@ -2636,32 +2671,23 @@ mod tests {
         names.0.expect("the type deserializes as a struct")
     }
 
-    /// Returns `fields`, the fields of the body of `kind`, without those
-    /// review-protocol 0.52.0 added, which no built-in type reads yet.
-    ///
-    /// Each of them is named here and must be in the body, so any other
-    /// difference between a type and its body still shows.
-    fn without_unread_fields(kind: RawEventKind, fields: &[&'static str]) -> Vec<&'static str> {
-        let unread: &[&str] = match kind {
-            RawEventKind::Conn => &[
-                "continued",
-                "orig_missed_bytes",
-                "resp_missed_bytes",
-                "origin",
-            ],
-            RawEventKind::Dns => &["origin"],
-            RawEventKind::Http => &["file_sha256", "origin"],
-            RawEventKind::Tls => &["ja4", "origin"],
-            other => panic!("no body struct for {other:?}"),
-        };
-        for name in unread {
-            assert!(fields.contains(name), "{kind:?} has no field {name}");
+    /// Returns the columns of a row whose body is the network event body `T`:
+    /// `time`, `source` and the fields of `T`, with `origin` flattened into
+    /// its own fields.
+    fn network_body_columns<T: for<'de> Deserialize<'de>>() -> Vec<&'static str> {
+        let origin = serde_field_names::<raw_event::CaptureOrigin>();
+        assert_eq!(origin, ["input_port", "channel_vlan", "vlan"]);
+        let fields = serde_field_names::<T>();
+        assert!(fields.contains(&"origin"));
+        let mut columns = vec!["time", "source"];
+        for field in fields {
+            if *field == "origin" {
+                columns.extend(origin);
+            } else {
+                columns.push(field);
+            }
         }
-        fields
-            .iter()
-            .copied()
-            .filter(|name| !unread.contains(name))
-            .collect()
+        columns
     }
 
     #[test]
@@ -2685,55 +2711,69 @@ mod tests {
                 );
                 continue;
             }
-            let fields = match t.raw_event_kind {
-                RawEventKind::Conn => serde_field_names::<raw_event::Conn>(),
-                RawEventKind::Http => serde_field_names::<raw_event::Http>(),
-                RawEventKind::Tls => serde_field_names::<raw_event::Tls>(),
-                RawEventKind::Dns => serde_field_names::<raw_event::Dns>(),
+            let columns = match t.raw_event_kind {
+                RawEventKind::Conn => network_body_columns::<raw_event::Conn>(),
+                RawEventKind::Dns => network_body_columns::<raw_event::Dns>(),
+                RawEventKind::Http => network_body_columns::<raw_event::Http>(),
+                RawEventKind::Tls => network_body_columns::<raw_event::Tls>(),
                 other => panic!("{}: no body struct for {other:?}", t.id),
             };
-            let fields = without_unread_fields(t.raw_event_kind, fields);
-            let names = column_names(t);
-            assert_eq!(names.get(..2), Some(["time", "source"].as_slice()));
-            let body = names
-                .get(2..)
-                .expect("the format starts with time and source");
-            // `http_url` v2 reads the `Http` fields before the request
-            // header fields; every other type reads all of them.
-            let read = if t.id == "http_url" { 31 } else { fields.len() };
-            assert_eq!(body.len(), read, "{}", t.id);
-            assert_eq!(Some(body), fields.get(..read), "{}", t.id);
+            assert_eq!(column_names(t), columns, "{}", t.id);
         }
-        let fields =
-            without_unread_fields(RawEventKind::Conn, serde_field_names::<raw_event::Conn>());
-        assert_eq!(fields.len(), 15);
-        assert_eq!(Some(fields.as_slice()), CONN_COLUMNS.get(2..));
-        let fields =
-            without_unread_fields(RawEventKind::Dns, serde_field_names::<raw_event::Dns>());
-        assert_eq!(fields.len(), 27);
-        assert_eq!(Some(fields.as_slice()), DNS_COLUMNS.get(2..));
-        let fields =
-            without_unread_fields(RawEventKind::Tls, serde_field_names::<raw_event::Tls>());
-        assert_eq!(fields.len(), 32);
-        assert_eq!(Some(fields.as_slice()), TLS_COLUMNS.get(2..));
-        let fields =
-            without_unread_fields(RawEventKind::Http, serde_field_names::<raw_event::Http>());
-        assert_eq!(fields.len(), 37);
-        assert_eq!(fields.get(30), Some(&"state"));
-        assert_eq!(
-            fields.get(31..),
-            Some(
-                [
-                    "request_header_names",
-                    "accept",
-                    "connection",
-                    "accept_encoding",
-                    "accept_language",
-                    "pragma",
-                ]
-                .as_slice()
-            )
-        );
+        assert_eq!(network_body_columns::<raw_event::Conn>(), CONN_COLUMNS);
+        assert_eq!(network_body_columns::<raw_event::Dns>(), DNS_COLUMNS);
+        assert_eq!(network_body_columns::<raw_event::Http>(), HTTP_COLUMNS);
+        assert_eq!(network_body_columns::<raw_event::Tls>(), TLS_COLUMNS);
+    }
+
+    #[test]
+    fn network_types_keep_the_capture_origin_and_new_columns_unweighted() {
+        const HTTP: &[(&str, &str)] = &[
+            ("request_header_names", "utf8"),
+            ("accept", "utf8"),
+            ("connection", "utf8"),
+            ("accept_encoding", "utf8"),
+            ("accept_language", "utf8"),
+            ("pragma", "utf8"),
+            ("file_sha256", "utf8"),
+        ];
+        // Rows write `-` for untagged traffic, which a numeric column would
+        // read as VLAN 0.
+        const ORIGIN: &[(&str, &str)] = &[
+            ("input_port", "utf8"),
+            ("channel_vlan", "utf8"),
+            ("vlan", "utf8"),
+        ];
+        for t in clustering_model_types() {
+            let (total, added): (usize, &[(&str, &str)]) = match t.raw_event_kind {
+                RawEventKind::Conn => (
+                    23,
+                    &[
+                        ("continued", "utf8"),
+                        ("orig_missed_bytes", "int64"),
+                        ("resp_missed_bytes", "int64"),
+                    ],
+                ),
+                RawEventKind::Dns => (32, &[]),
+                RawEventKind::Http => (43, HTTP),
+                RawEventKind::Tls => (38, &[("ja4", "utf8")]),
+                _ => continue,
+            };
+            let expected: Vec<_> = added
+                .iter()
+                .chain(ORIGIN)
+                .map(|(name, data_type)| column(name, data_type, 0.0))
+                .collect();
+            let format = format(t);
+            assert_eq!(format.len(), total, "{}", t.id);
+            assert_eq!(format[total - expected.len()..], expected, "{}", t.id);
+            assert_eq!(
+                integer_list(t.fixed, "numbers_of_top_n"),
+                vec![30; total],
+                "{}",
+                t.id
+            );
+        }
     }
 
     #[test]
