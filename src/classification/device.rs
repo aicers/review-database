@@ -81,9 +81,11 @@ use super::{
 /// and protocol, `any_service` at least one; only services without the removed
 /// flag count (TCP is 6, UDP is 17). `any_mdns_service` requires an exact whole
 /// advertised service name, without stripping `.local`. `dhcp_server` equals
-/// the device flag. `dhcp_vendor_class` matches any nonempty option 60, read
-/// as UTF-8 or lowercase hex. An empty condition list never holds. Conditions
-/// may be met by different rows, without a time window.
+/// the device flag: whether the device was seen as a DHCP server, until
+/// retention ends that with the customer's history. `dhcp_vendor_class`
+/// matches any nonempty option 60, read as UTF-8 or lowercase hex. An empty
+/// condition list never holds. Conditions may be met by different rows,
+/// without a time window.
 ///
 /// Roles appear once in vocabulary order, with origin `Pack`, their highest
 /// matching rule grade (never raised for multiple input kinds), and evidence

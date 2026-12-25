@@ -667,7 +667,7 @@ impl<'e> Env<'e> {
                     && let Some(edit) = edits.get(self.dai, self.txn, self.customer, device)?
                 {
                     edit.touch(first, last);
-                    edit.set_dhcp_server();
+                    edit.set_dhcp_server(last);
                 }
             }
             DaiObservationBody::Service {

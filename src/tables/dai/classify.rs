@@ -198,7 +198,7 @@ impl Dai<'_> {
         now: i64,
     ) -> Result<ClassificationRow> {
         let mut inputs = matcher.inputs();
-        inputs.set_dhcp_server(row.was_dhcp_server);
+        inputs.set_dhcp_server(row.dhcp_server_seen.is_some());
         if matcher.has_rules() {
             for id in &row.identifiers {
                 if id.kind != IdentifierKind::Mac {
