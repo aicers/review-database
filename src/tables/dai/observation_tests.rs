@@ -143,7 +143,9 @@ fn populate(store: &Store, enabled_at: i64) {
         ("s1", CUSTOMER, "s.example"),
         ("s2", OTHER, "s2.example"),
     ] {
-        store.node_map().put(&node(name, customer, host)).unwrap();
+        let mut nodes = store.node_map();
+        nodes.set_clock(at(-24 * 60));
+        nodes.put(&node(name, customer, host)).unwrap();
     }
     // The node table refuses a hostname in use, so the second node giving
     // the shared name is written as a stored row would hold it.
@@ -2614,7 +2616,7 @@ fn retention_removes_what_aged_out() {
 }
 
 #[test]
-fn expiring_pending_rows_counts_for_the_current_customer_only() {
+fn expiring_pending_rows_counts_for_their_own_customer_only() {
     let f = setup();
     f.cursors(&[C], at(0));
     f.stored(
@@ -2622,12 +2624,12 @@ fn expiring_pending_rows_counts_for_the_current_customer_only() {
         at(6),
     );
     // C's node moves to OTHER's customer.
-    change_node(&f, "c", OTHER);
+    change_node(&f, "c", OTHER, at(7));
     let now = at(0) + 31 * DAY;
     f.store.apply_dai_retention(now).unwrap();
     assert!(f.pending().is_empty(), "{:?}", f.pending());
-    assert_eq!(f.counter(CUSTOMER, DaiCounterKind::NotApplied, now), 0);
-    assert_eq!(f.counter(OTHER, DaiCounterKind::NotApplied, now), 1);
+    assert_eq!(f.counter(CUSTOMER, DaiCounterKind::NotApplied, now), 1);
+    assert_eq!(f.counter(OTHER, DaiCounterKind::NotApplied, now), 0);
 }
 
 #[test]
@@ -2666,9 +2668,10 @@ fn expiring_pending_rows_conflicts_with_a_store_adding_an_earlier_one() {
 
 // ---- Customer deletion ----
 
-/// Moves the node named `name` to `customer`.
-fn change_node(f: &Fixture, name: &str, customer: u32) {
+/// Moves the node named `name` to `customer` at `time`.
+fn change_node(f: &Fixture, name: &str, customer: u32, time: i64) {
     let mut nodes = f.store.node_map();
+    nodes.set_clock(time);
     let node = nodes
         .iter(rocksdb::Direction::Forward, None)
         .map(Result::unwrap)
@@ -2744,7 +2747,7 @@ fn deleting_a_customer_removes_its_observation_rows_only() {
         full(sensor, at(0));
     }
     // C moves to OTHER's node; GONE's node is removed.
-    change_node(&f, "c", OTHER);
+    change_node(&f, "c", OTHER, at(5));
     let gone = f
         .store
         .node_map()
@@ -2790,20 +2793,29 @@ fn deleting_a_customer_removes_its_observation_rows_only() {
         assert!(sensor_rows(&f, sensor).is_empty(), "{sensor}");
     }
     assert_eq!(sensor_rows(&f, D), d_rows);
-    // C keeps every row but its observations naming CUSTOMER.
+    // C keeps every row but its observations, summaries and pending ones
+    // naming CUSTOMER, and the earliest slot of those.
     let c_after = sensor_rows(&f, C);
-    let removed: Vec<&RawRow> = c_rows.iter().filter(|row| !c_after.contains(row)).collect();
-    assert!(!removed.is_empty(), "{removed:?}");
-    for (key, value) in removed {
-        let row: ObservationRow = super::super::deserialize(value).unwrap();
-        assert_eq!(row.customer_id, CUSTOMER);
-        assert!(decode_observation_key(key).is_ok());
-    }
-    assert!(
-        f.observations()
-            .iter()
-            .any(|(sensor, _, _, row)| sensor == C && row.customer_id == OTHER)
-    );
+    let removed = c_rows.iter().filter(|row| !c_after.contains(row)).count();
+    // Two observations, a summary and two pending rows, and the earliest slot of
+    // the pending rows, which is now another.
+    assert_eq!(removed, 6);
+    assert_eq!(c_after.len(), c_rows.len() - 5);
+    assert_eq!(f.earliest(C, Kind::DnsName), Some(at(5)));
+    let of_c: Vec<u32> = f
+        .observations()
+        .iter()
+        .filter(|(sensor, ..)| sensor == C)
+        .map(|(_, _, _, row)| row.customer_id)
+        .chain(
+            f.pending()
+                .iter()
+                .filter(|(sensor, ..)| sensor == C)
+                .map(|(_, _, _, row)| row.customer_id),
+        )
+        .collect();
+    assert_eq!(of_c, [OTHER, OTHER]);
+    assert!(f.summaries().iter().all(|row| row.customer_id == OTHER));
     for family in [super::super::DAI_COUNTERS, super::super::DAI_IP_ACTIVITY] {
         assert!(
             f.rows(family)
@@ -2934,3 +2946,4 @@ mod channel_tests;
 #[cfg(test)]
 mod host_tests;
 mod kind_tests;
+mod move_tests;

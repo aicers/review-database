@@ -512,6 +512,12 @@ impl Dai<'_> {
     /// so does a stored resolver point that only earliest pending slots of
     /// kinds it has off hold back. The cursors and earliest pending slots of
     /// the kinds the customer has off are left out.
+    ///
+    /// The pending observations of an earlier customer stay until they are
+    /// applied. So a resolver point or an earliest pending slot from before the
+    /// border of the sensor's last move to another customer counts as the
+    /// border: it tells no time of that customer, and one of the sensor's
+    /// customer now can be hidden behind it.
     fn collection(
         &self,
         snapshot: &Snapshot<'_, impl rocksdb::DBAccess>,
@@ -535,6 +541,7 @@ impl Dai<'_> {
             let enabled = settings.is_kind_enabled(kind);
             if let Some(slot_start) = Self::value_in::<i64>(snapshot, &self.earliest_pending, &key)?
             {
+                let slot_start = state.not_before_border(slot_start);
                 earliest_pending.insert(super::kind_number(kind), (kind, slot_start));
                 let earliest = if enabled {
                     &mut earliest_on
@@ -561,11 +568,13 @@ impl Dai<'_> {
         if included.is_empty() {
             return Ok(collection);
         }
-        let resolver_point = match Self::value_in::<Option<i64>>(
+        let stored_point = Self::value_in::<Option<i64>>(
             snapshot,
             &self.resolver_points,
             &super::device::resolver_point_key(sensor),
-        )? {
+        )?
+        .map(|point| point.map(|time| state.not_before_border(time)));
+        let resolver_point = match stored_point {
             // A stored point that only pending slots of kinds off hold back
             // gives way to the kinds on: no kind on is pending at or before
             // it, and a kind off is.

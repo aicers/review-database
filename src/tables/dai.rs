@@ -22,7 +22,8 @@
 //!   save, reads for update and increments;
 //! - `dai sensor state`: the configuration epoch, the configuration hash and
 //!   the observation state (last record and store times, next mark number,
-//!   first cursor time) of each sensor, keyed by sensor name.
+//!   first cursor time, last move to another customer) of each sensor, keyed
+//!   by sensor name; see `sensor_move`.
 //!
 //! Twelve more hold the observations agents send and the agents' read
 //! positions; see `cursor` (the restore generation and the cursors),
@@ -46,7 +47,8 @@
 //! - `dai observations`, `dai observation summaries` and `dai pending`: the
 //!   observations per slot, folded out of their slots, and not yet applied, each
 //!   keyed by sensor, kind, identifier hash and the channel it names, if any, and
-//!   the first and the last by slot start too;
+//!   the first and the last by slot start too; each names the customer it
+//!   belongs to;
 //! - `dai ip activity`: when each address of each customer's site was
 //!   active.
 //!
@@ -411,6 +413,7 @@ mod recompute;
 mod resolve;
 mod retention;
 mod self_report;
+mod sensor_move;
 mod shared_candidate;
 mod shared_ip;
 mod software_products;
@@ -1188,8 +1191,12 @@ struct SensorState {
     /// The number the next re-extract mark of the sensor gets.
     next_mark: u64,
     /// The time of the cursor read that created the sensor's first cursor
-    /// row; never changed afterwards.
+    /// row; changed afterwards only when the sensor moves to another customer,
+    /// to the time of the move.
     first_cursor_time: Option<i64>,
+    /// The last move of the sensor name to another customer, or `None` if it
+    /// never moved.
+    moved: Option<sensor_move::SensorMove>,
 }
 
 impl SensorState {
@@ -3096,13 +3103,12 @@ impl<'d> Dai<'d> {
         self.delete_customer_checks(customer_id)
     }
 
-    /// Returns the sensor names a deletion of the customer works on:
-    /// `sensors`, the names the customer's sites list, those the channels of
-    /// its sites name and the customer's sensors per the node table, less the
-    /// names the node table shows as a sensor of another customer; and those
-    /// other customers' names.
-    fn deletion_names(&self, customer_id: u32, sensors: &[String]) -> Result<DeletionNames> {
-        let (names, of_others) = self.read(|txn| {
+    /// Returns the sensor names a deletion of the customer owns: `sensors`, the
+    /// names the customer's sites list, those the channels of its sites name and
+    /// the customer's sensors per the node table, less the names the node table
+    /// shows as a sensor of another customer.
+    fn deletion_names(&self, customer_id: u32, sensors: &[String]) -> Result<BTreeSet<String>> {
+        self.read(|txn| {
             let mut names: BTreeSet<String> = sensors.iter().cloned().collect();
             for site in self.sites_in(txn, customer_id)? {
                 names.extend(site.sensors);
@@ -3116,17 +3122,14 @@ impl<'d> Dai<'d> {
                     of_others.insert(name);
                 }
             }
-            Ok((names, of_others))
-        })?;
-        Ok(DeletionNames {
-            own: names.difference(&of_others).cloned().collect(),
-            collected_of_others: names.intersection(&of_others).cloned().collect(),
+            names.retain(|name| !of_others.contains(name));
+            Ok(names)
         })
     }
 
     /// Deletes, in one transaction, every `dai sensor site history` row of the
-    /// customer, and the `dai sensor state` rows of the names `names` owns.
-    fn delete_sensor_rows(&self, customer_id: u32, names: &DeletionNames) -> Result<()> {
+    /// customer, and the `dai sensor state` rows of `names`.
+    fn delete_sensor_rows(&self, customer_id: u32, names: &BTreeSet<String>) -> Result<()> {
         self.write(|txn| {
             for (key, _) in Self::scan(&self.sensor_sites, txn, &[])? {
                 let (_, _, customer) = decode_sensor_site_key(&key)?;
@@ -3135,7 +3138,7 @@ impl<'d> Dai<'d> {
                         .context("cannot delete DAI sensor site")?;
                 }
             }
-            for name in &names.own {
+            for name in names {
                 txn.delete_cf(self.sensor_state.cf, sensor_key(name))
                     .context("cannot delete DAI sensor state")?;
             }
@@ -3201,15 +3204,6 @@ struct SiteWritePlan {
     after: Vec<DaiSite>,
     /// What the write does to the policies of the customer.
     effects: policy_site::PolicyEffects,
-}
-
-/// The sensor names a deletion of a customer works on.
-struct DeletionNames {
-    /// The names whose sensor-keyed rows are deleted.
-    own: BTreeSet<String>,
-    /// The names the deletion collected that the node table shows as a
-    /// sensor of another customer.
-    collected_of_others: BTreeSet<String>,
 }
 
 /// Checks the ranges of a settings update.

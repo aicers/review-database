@@ -704,7 +704,7 @@ fn turning_a_kind_on_leaves_the_rows_of_a_sensor_another_customer_now_has() {
         &defaults_without(Kind::ArpPair),
         at(-20),
     );
-    change_node(&f, "c", OTHER);
+    change_node(&f, "c", OTHER, at(-15));
     let site = f
         .dai()
         .sites(CUSTOMER)

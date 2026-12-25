@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use review_protocol::types::DaiObservationKind;
 
 use super::{
-    CustomerSensors, Dai, DaiSettings, DeletionNames, KeyReader, ROWS_PER_TRANSACTION, Txn,
+    CustomerSensors, Dai, DaiSettings, KeyReader, ROWS_PER_TRANSACTION, RawRow, Txn,
     cursor::{CursorRow, DAY, RECENT_DAYS, date_of, decode_pair_key, pair_key},
     customer_key,
     observation::{
@@ -207,6 +207,10 @@ impl Dai<'_> {
     /// Folds the per-slot observations whose slot started more than 7 days
     /// before `now` into the summaries, each into that of its channel, deleting
     /// them; each row's summary write and deletion are one transaction.
+    ///
+    /// Rows of two customers are never merged: a row replaces a summary of
+    /// another customer, except that one of an earlier customer is dropped if
+    /// the summary is of the customer the sensor has now.
     fn fold_observations(&self, now: i64) -> Result<()> {
         let oldest = now.saturating_sub(PER_SLOT_AGE);
         let old = |key: &[u8]| -> Result<bool> {
@@ -216,6 +220,7 @@ impl Dai<'_> {
         let rows = self.scan_rows(&self.observations, &[], |key, _| old(key))?;
         for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
+                let sensors = self.customer_sensors_in(txn)?;
                 for (key, _) in chunk {
                     let Some(row) = Self::get_row::<ObservationRow>(txn, &self.observations, key)?
                     else {
@@ -224,8 +229,14 @@ impl Dai<'_> {
                     let (sensor, kind, _, hash, channel) = decode_observation_key(key)?;
                     let summary = summary_key(&sensor, kind, &hash, channel.as_ref());
                     let folded = match Self::get_row::<SeenRow>(txn, &self.summaries, &summary)? {
-                        Some(stored) => stored.widened(&row.body, row.first_seen, row.last_seen),
-                        None => SeenRow {
+                        Some(stored) if stored.customer_id == row.customer_id => {
+                            stored.widened(&row.body, row.first_seen, row.last_seen)
+                        }
+                        Some(stored) if sensors.customer(&sensor) == Some(stored.customer_id) => {
+                            stored
+                        }
+                        _ => SeenRow {
+                            customer_id: row.customer_id,
                             body: row.body,
                             first_seen: row.first_seen,
                             last_seen: row.last_seen,
@@ -242,47 +253,64 @@ impl Dai<'_> {
 
     /// Deletes the pending observations whose slot started more than 30
     /// days before `now`, adding each to the "not applied" counter of its
-    /// sensor's current customer, and recomputes the earliest pending slot
-    /// of each (sensor, kind) it deleted from and the sensor's resolver
-    /// point, if it has one, in one transaction per sensor.
+    /// own customer, and recomputes the earliest pending slot of each
+    /// (sensor, kind) it deleted from and the sensor's resolver point, if it
+    /// has one, in one transaction per sensor.
     fn expire_pending(&self, now: i64) -> Result<()> {
         let oldest = now.saturating_sub(RECENT_AGE);
         let rows = self.scan_rows(&self.pending, &[], |key, _| {
             let (_, slot_start, _, _, _) = decode_pending_key(key)?;
             Ok(slot_start < oldest)
         })?;
-        let mut by_sensor: BTreeMap<String, Vec<Box<[u8]>>> = BTreeMap::new();
-        for (key, _) in rows {
-            let (sensor, ..) = decode_pending_key(&key)?;
-            by_sensor.entry(sensor).or_default().push(key);
-        }
-        for (sensor, keys) in by_sensor {
+        for (sensor, keys) in pending_by_sensor(rows)? {
             for chunk in keys.chunks(ROWS_PER_TRANSACTION) {
                 self.write(|txn| {
-                    let mut deleted = 0_u64;
-                    let mut kinds = BTreeSet::new();
-                    for key in chunk {
-                        if Self::get_row::<SeenRow>(txn, &self.pending, key)?.is_none() {
-                            continue;
-                        }
-                        let (_, _, kind, _, _) = decode_pending_key(key)?;
-                        Self::delete_row(txn, &self.pending, key)?;
-                        deleted += 1;
-                        kinds.insert(super::kind_number(kind));
-                    }
-                    if deleted > 0
-                        && let Some(customer) = self.customer_sensors_in(txn)?.customer(&sensor)
+                    for (customer, deleted) in
+                        self.delete_pending_rows(txn, &sensor, chunk, |_| true)?
                     {
                         self.add_counter(txn, customer, DaiCounterKind::NotApplied, now, deleted)?;
                     }
-                    self.recompute_earliest_pending_of(txn, &sensor, kinds)?;
-                    let point = super::device::resolver_point_key(&sensor);
-                    if Self::get_row::<Option<i64>>(txn, &self.resolver_points, &point)?.is_some() {
-                        self.write_resolver_point(txn, &sensor)?;
-                    }
-                    Ok(())
+                    self.refresh_resolver_point(txn, &sensor)
                 })?;
             }
+        }
+        Ok(())
+    }
+
+    /// Deletes, within `txn`, those of the pending rows `keys` of `sensor` that
+    /// `selected` selects, each read for update, and recomputes the earliest
+    /// pending slot of each kind it deleted from. Returns how many rows of each
+    /// customer it deleted.
+    fn delete_pending_rows(
+        &self,
+        txn: &Txn<'_>,
+        sensor: &str,
+        keys: &[Box<[u8]>],
+        selected: impl Fn(&SeenRow) -> bool,
+    ) -> Result<BTreeMap<u32, u64>> {
+        let mut deleted: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut kinds = BTreeSet::new();
+        for key in keys {
+            let Some(row) =
+                Self::get_row::<SeenRow>(txn, &self.pending, key)?.filter(|row| selected(row))
+            else {
+                continue;
+            };
+            let (_, _, kind, _, _) = decode_pending_key(key)?;
+            Self::delete_row(txn, &self.pending, key)?;
+            *deleted.entry(row.customer_id).or_default() += 1;
+            kinds.insert(super::kind_number(kind));
+        }
+        self.recompute_earliest_pending_of(txn, sensor, kinds)?;
+        Ok(deleted)
+    }
+
+    /// Writes, within `txn`, the resolver point of `sensor` as it is now, if it
+    /// has one.
+    fn refresh_resolver_point(&self, txn: &Txn<'_>, sensor: &str) -> Result<()> {
+        let point = super::device::resolver_point_key(sensor);
+        if Self::get_row::<Option<i64>>(txn, &self.resolver_points, &point)?.is_some() {
+            self.write_resolver_point(txn, sensor)?;
         }
         Ok(())
     }
@@ -374,14 +402,14 @@ impl Dai<'_> {
 
     // ---- Customer deletion ----
 
-    /// Deletes the sensor-keyed observation and range day rows of the names
-    /// `names` owns, with their resolver points after their pending rows,
-    /// and, for each name it collected that the node table shows as a sensor
-    /// of another customer, the `dai observations` rows naming the customer.
+    /// Deletes the sensor-keyed observation and range day rows of `names`, the
+    /// names the deletion owns, with their resolver points after their pending
+    /// rows, and then the observations, summaries and pending observations of
+    /// the customer that are left, of whatever sensor.
     pub(super) fn delete_observation_rows(
         &self,
         customer_id: u32,
-        names: &DeletionNames,
+        names: &BTreeSet<String>,
     ) -> Result<()> {
         let maps = [
             &self.cursors,
@@ -393,7 +421,7 @@ impl Dai<'_> {
             &self.summaries,
             &self.range_days,
         ];
-        for name in &names.own {
+        for name in names {
             let prefix = sensor_key(name);
             for map in maps {
                 self.delete_prefix(map, &prefix)?;
@@ -401,23 +429,33 @@ impl Dai<'_> {
             self.delete_pending_of(name)?;
             self.delete_resolver_point(name)?;
         }
-        for name in &names.collected_of_others {
-            let rows = self.scan_rows(&self.observations, &sensor_key(name), |_, value| {
-                Ok(super::super::deserialize::<ObservationRow>(value)?.customer_id == customer_id)
-            })?;
-            for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
+        self.delete_observations_naming(customer_id)
+    }
+
+    /// Deletes the observations, summaries and pending observations of the
+    /// customer of every sensor, recomputing the earliest pending slots and the
+    /// resolver point, if it has one, of each sensor it deletes pending ones of.
+    ///
+    /// A sensor that moved to another customer leaves such rows behind, and no
+    /// list of the customer's sensors has to name it. An observation left would
+    /// become a summary of the customer once retention folds it.
+    fn delete_observations_naming(&self, customer_id: u32) -> Result<()> {
+        self.delete_where(&self.observations, |_, value| {
+            Ok(super::super::deserialize::<ObservationRow>(value)?.customer_id == customer_id)
+        })?;
+        self.delete_where(&self.summaries, |_, value| {
+            Ok(super::super::deserialize::<SeenRow>(value)?.customer_id == customer_id)
+        })?;
+        let rows = self.scan_rows(&self.pending, &[], |_, value| {
+            Ok(super::super::deserialize::<SeenRow>(value)?.customer_id == customer_id)
+        })?;
+        for (sensor, keys) in pending_by_sensor(rows)? {
+            for chunk in keys.chunks(ROWS_PER_TRANSACTION) {
                 self.write(|txn| {
-                    for (key, _) in chunk {
-                        let Some(row) =
-                            Self::get_row::<ObservationRow>(txn, &self.observations, key)?
-                        else {
-                            continue;
-                        };
-                        if row.customer_id == customer_id {
-                            Self::delete_row(txn, &self.observations, key)?;
-                        }
-                    }
-                    Ok(())
+                    self.delete_pending_rows(txn, &sensor, chunk, |row| {
+                        row.customer_id == customer_id
+                    })?;
+                    self.refresh_resolver_point(txn, &sensor)
                 })?;
             }
         }
@@ -434,20 +472,9 @@ impl Dai<'_> {
     /// still have an earliest pending row.
     fn delete_pending_of(&self, sensor: &str) -> Result<()> {
         let prefix = sensor_key(sensor);
-        let rows = self.scan_rows(&self.pending, &prefix, |_, _| Ok(true))?;
-        for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
-            self.write(|txn| {
-                let mut kinds = BTreeSet::new();
-                for (key, _) in chunk {
-                    if Self::get_row::<SeenRow>(txn, &self.pending, key)?.is_none() {
-                        continue;
-                    }
-                    let (_, _, kind, _, _) = decode_pending_key(key)?;
-                    Self::delete_row(txn, &self.pending, key)?;
-                    kinds.insert(super::kind_number(kind));
-                }
-                self.recompute_earliest_pending_of(txn, sensor, kinds)
-            })?;
+        let keys = self.scan_keys(&self.pending, &prefix)?;
+        for chunk in keys.chunks(ROWS_PER_TRANSACTION) {
+            self.write(|txn| self.delete_pending_rows(txn, sensor, chunk, |_| true))?;
         }
         let mut kinds = BTreeSet::new();
         for (key, _) in self.scan_rows(&self.earliest_pending, &prefix, |_, _| Ok(true))? {
@@ -485,6 +512,16 @@ impl Dai<'_> {
         self.delete_prefix(&self.range_subnets, &prefix)?;
         self.delete_prefix(&self.range_ignores, &prefix)
     }
+}
+
+/// Returns the keys of the pending rows `rows` by sensor.
+fn pending_by_sensor(rows: Vec<RawRow>) -> Result<BTreeMap<String, Vec<Box<[u8]>>>> {
+    let mut by_sensor: BTreeMap<String, Vec<Box<[u8]>>> = BTreeMap::new();
+    for (key, _) in rows {
+        let (sensor, ..) = decode_pending_key(&key)?;
+        by_sensor.entry(sensor).or_default().push(key);
+    }
+    Ok(by_sensor)
 }
 
 #[cfg(test)]

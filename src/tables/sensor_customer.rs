@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use rocksdb::{IteratorMode, OptimisticTransactionDB, Transaction};
 use serde::{Deserialize, Serialize};
 
-use super::NodeTable;
+use super::{NodeTable, dai::DaiRead};
 use crate::{EXCLUSIVE, Map};
 
 /// The time of an entry that holds from the beginning of time.
@@ -89,6 +89,30 @@ pub struct CustomerSensorPart {
     pub end: Option<i64>,
 }
 
+/// The history of a sensor name, for the days of the name.
+///
+/// After a move, device identification collects the days from the one after the
+/// move on for the new customer. So a day belongs as a whole to the customer the
+/// name had before it began.
+pub(super) struct SensorOwners(Vec<Entry>);
+
+impl SensorOwners {
+    /// Returns whether the UTC day that starts at `day_start` belongs to the
+    /// customer: whether the name was the customer's right before the day, or,
+    /// if the name was not registered by then, at its first entry.
+    ///
+    /// A name without an entry never moved, so its days are those of whoever
+    /// asks.
+    pub(super) fn has_day(&self, customer_id: u32, day_start: i64) -> bool {
+        self.0
+            .iter()
+            .rev()
+            .find(|entry| entry.time < day_start)
+            .or(self.0.first())
+            .is_none_or(|entry| entry.customer_id == Some(customer_id))
+    }
+}
+
 /// What the applied profile and the agents of a node say about a sensor name,
 /// before or after a write of the node.
 pub(super) struct SensorHost {
@@ -120,6 +144,10 @@ pub(super) struct SensorHost {
 /// [`parts`](Self::parts) answers for one name, and
 /// [`Store::sensors_of_customer`](crate::Store::sensors_of_customer) for every
 /// name a customer has or had.
+///
+/// Device identification starts the state of a sensor anew when a name with an
+/// entry gets one for another customer; see `sensor_move` in `dai`. It reads the
+/// history only to tell whose the late subnets of a day are.
 ///
 /// # History
 ///
@@ -335,6 +363,19 @@ impl<'d> SensorCustomerTable<'d> {
         )
     }
 
+    /// Returns the history of the sensor name `sensor` as `reader` sees it.
+    pub(super) fn owners(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        sensor: &str,
+    ) -> Result<SensorOwners> {
+        reader
+            .value(&self.map, sensor.as_bytes())
+            .with_context(|| format!("failed to read the customers of sensor {sensor}"))?
+            .map_or_else(|| Ok(Vec::new()), |row| decode(sensor.as_bytes(), &row))
+            .map(SensorOwners)
+    }
+
     /// Forgets the customer `customer_id`, for the deletion of its data.
     ///
     /// Every entry of the customer stays, but without the customer, so its time
@@ -435,6 +476,10 @@ impl<'d> SensorCustomerTable<'d> {
     /// [`SensorCustomerTable`]. Either is `None` if the node does not exist then
     /// or has no applied hostname.
     ///
+    /// Returns the time of the new entry if the write *moves* the name of `after`
+    /// to another customer: if the name gets a new entry after an earlier one,
+    /// which is then of another customer or of none.
+    ///
     /// `now` is called at most once, after everything the decision depends on
     /// was read for update, so that an attempt that commits never stores a time
     /// from before a write it had to wait for.
@@ -444,7 +489,7 @@ impl<'d> SensorCustomerTable<'d> {
         before: Option<&SensorHost>,
         after: Option<&SensorHost>,
         now: impl FnOnce() -> Result<i64>,
-    ) -> Result<()> {
+    ) -> Result<Option<i64>> {
         let renamed = before
             .zip(after)
             .is_some_and(|(before, after)| before.name != after.name);
@@ -463,7 +508,7 @@ impl<'d> SensorCustomerTable<'d> {
         }
 
         let Some(after) = after.filter(|after| renamed || after.has_sensor) else {
-            return Ok(());
+            return Ok(None);
         };
         let stored = self.read_for_update(txn, after.name.as_bytes())?;
         let mut history = if !renamed {
@@ -490,6 +535,7 @@ impl<'d> SensorCustomerTable<'d> {
             }
             _ => None,
         };
+        let mut moved = None;
         if registers || closes.is_some() {
             let now = now()?;
             if registers {
@@ -499,8 +545,10 @@ impl<'d> SensorCustomerTable<'d> {
                     .into_iter()
                     .chain(old.last().filter(|_| renamed))
                     .max_by_key(|entry| entry.time);
+                let time = time_after(latest, now)?;
+                moved = (!history.is_empty()).then_some(time);
                 history.push(Entry {
-                    time: time_after(latest, now)?,
+                    time,
                     customer_id: Some(after.customer_id),
                 });
             }
@@ -515,7 +563,7 @@ impl<'d> SensorCustomerTable<'d> {
         if history != stored {
             self.write(txn, after.name.as_bytes(), &history)?;
         }
-        Ok(())
+        Ok(moved)
     }
 
     /// Returns the entries of `name`, in order of time, read for update within

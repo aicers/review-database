@@ -636,6 +636,10 @@ fn enqueue_channel_in(
         let row = match Dai::get_row::<SeenRow>(txn, &dai.pending, &key)? {
             Some(stored) => stored.widened(body, first, last),
             None => SeenRow {
+                customer_id: dai
+                    .customer_sensors_in(txn)?
+                    .customer(sensor)
+                    .unwrap_or(CUSTOMER),
                 body: body.clone(),
                 first_seen: first,
                 last_seen: last,

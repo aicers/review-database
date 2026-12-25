@@ -6,6 +6,9 @@
 //! order, the slots marked for re-extraction and the longest arrival delay
 //! of late records per date. The **restore generation** in `dai meta` tells
 //! the agent that a backup was restored and its state is stale.
+//!
+//! A sensor that moves to another customer starts anew at the border of the
+//! move, and no row of it is ever set to an earlier time; see `sensor_move`.
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -57,7 +60,7 @@ pub(super) struct CursorRow {
 impl CursorRow {
     /// Returns a new row whose read floor is `read_floor` and whose cursor
     /// is the start of the slot holding it.
-    fn at(read_floor: i64) -> Result<Self> {
+    pub(super) fn at(read_floor: i64) -> Result<Self> {
         Ok(Self {
             cursor: slot_floor(read_floor)?,
             read_floor,
@@ -244,11 +247,12 @@ impl Dai<'_> {
                 for (sensor, kinds) in sensors {
                     let mut state = self.sensor_state_for_update(txn, sensor)?;
                     if state.first_cursor_time.is_none() {
-                        state.first_cursor_time = Some(now);
+                        state.first_cursor_time = Some(state.not_before_move(now));
                         self.put_sensor_state(txn, sensor, &state)?;
                     }
                     for kind in kinds {
-                        let row = CursorRow::at(creation_floor(customer_settings, kind, now))?;
+                        let floor = creation_floor(customer_settings, kind, now);
+                        let row = CursorRow::at(state.not_before_border(floor))?;
                         self.put_cursor(txn, sensor, kind, &row)?;
                         rows.insert((sensor, super::kind_number(kind)), (kind, row));
                     }
@@ -288,7 +292,8 @@ impl Dai<'_> {
     }
 
     /// Returns the first cursor time of `sensor`, the time of the cursor
-    /// read that created its first cursor row, or `None` if it has none.
+    /// read that created its first cursor row, or that of its last move to
+    /// another customer since, or `None` if it has none.
     pub(crate) fn first_cursor_time(&self, sensor: &str) -> Result<Option<i64>> {
         self.read(|txn| self.first_cursor_time_in(txn, sensor))
     }
@@ -305,9 +310,10 @@ impl Dai<'_> {
     }
 
     /// Moves, within `txn`, the cursor row of each of `kinds` of each of
-    /// `sensors` to the enable time `enabled_at`: the read floor to it, the
-    /// cursor to the start of the slot holding it, with no confirmed slot
-    /// and no re-extract mark. The arrival delays and whether a send has
+    /// `sensors` to the enable time `enabled_at`, or to the border of the
+    /// sensor's last move to another customer if that is later: the read
+    /// floor to it, the cursor to the start of the slot holding it, with no
+    /// confirmed slot and no re-extract mark. The arrival delays and whether a send has
     /// finished stay: the row is moved, not created. A missing row is
     /// created there if `create_missing`, and left missing otherwise.
     pub(super) fn move_cursors_to_enable(
@@ -319,14 +325,16 @@ impl Dai<'_> {
         create_missing: bool,
     ) -> Result<()> {
         for sensor in sensors {
+            let state = self.sensor_state_for_update(txn, sensor)?;
+            let floor = state.not_before_border(enabled_at);
             for kind in kinds {
                 let moved = match self.cursor_in(txn, sensor, *kind)? {
                     Some(row) => CursorRow {
                         delays: row.delays,
                         first_send_finished: row.first_send_finished,
-                        ..CursorRow::at(enabled_at)?
+                        ..CursorRow::at(floor)?
                     },
-                    None if create_missing => CursorRow::at(enabled_at)?,
+                    None if create_missing => CursorRow::at(floor)?,
                     None => continue,
                 };
                 self.put_cursor(txn, sensor, *kind, &moved)?;
@@ -381,7 +389,8 @@ impl Dai<'_> {
     /// start of the slot holding the read floor nor of the slot holding the
     /// effective enable time of the cursor's kind for the sensor's customer,
     /// and never after the restored cursor. The confirmed slots are cleared; the read floor and
-    /// the re-extract marks stay.
+    /// the re-extract marks stay. The read floor is never before the border of
+    /// the sensor's last move to another customer, so the cursor is not either.
     fn move_cursors_back(
         &self,
         txn: &Txn<'_>,

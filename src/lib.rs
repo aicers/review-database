@@ -1393,13 +1393,16 @@ impl Store {
     /// boundary. A cursor never moves before the start of the slot holding
     /// its read floor, nor of the slot holding the last-enabled time of the
     /// sensor's customer, nor later than it was restored. Its confirmed
-    /// slots are cleared; its read floor and re-extract marks stay.
+    /// slots are cleared; its read floor and re-extract marks stay. As the read
+    /// floor is never before the border of the last move of the sensor to another
+    /// customer that the backup holds, the cursor is not either.
     ///
     /// In the same step, every DAI range day gets a new random lease token
     /// whose lease ends at once, so no token issued before the restore is
     /// accepted and the next begin is granted. For each sensor with cursor
     /// rows, every range day with a stored version dated on or after the
-    /// date of R − L gets a new recollect mark from the sensor's mark
+    /// date of R − L, and after that of the sensor's last move to another
+    /// customer, gets a new recollect mark from the sensor's mark
     /// counter, replacing any earlier mark: R is the latest of the sensor's
     /// cursors as restored, and L the longest of 24 hours, the longest
     /// arrival delay any of its cursor rows recorded in the last 30 days and

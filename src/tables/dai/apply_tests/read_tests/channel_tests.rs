@@ -203,9 +203,12 @@ fn a_sensor_that_leaves_the_customer_keeps_its_gaps_at_its_own_site() {
     collecting(&f, A, m(1));
     collecting(&f, B, m(50));
     let (early, late) = ((m(2), m(4)), (m(20), m(21)));
-    for (start, end) in [early, late] {
-        set_gap(&f, A, Kind::DhcpLease, start, end);
-    }
+    let set_gaps = || {
+        for (start, end) in [early, late] {
+            set_gap(&f, A, Kind::DhcpLease, start, end);
+        }
+    };
+    set_gaps();
     let of_a = Some(A.to_string());
     let check = || {
         // Before the channel joins the second site, and after.
@@ -216,20 +219,23 @@ fn a_sensor_that_leaves_the_customer_keeps_its_gaps_at_its_own_site() {
         assert_eq!(gaps_at(&f, &east, m(20), NOW), (of_a.clone(), vec![late]));
     };
     check();
+    // The move clears the state of A. What it has then counts in the same way.
     move_a_away(&f);
+    collecting(&f, A, m(1));
+    set_gaps();
     check();
 }
 
 #[test]
 fn a_sensor_counts_until_the_removal_of_its_last_channel_takes_effect() {
     let (f, default, east) = channel_setup();
+    move_a_away(&f);
     collecting(&f, A, m(1));
     collecting(&f, B, m(50));
     let (early, across) = ((m(20), m(21)), (m(34), m(36)));
     for (start, end) in [early, across] {
         set_gap(&f, A, Kind::DhcpLease, start, end);
     }
-    move_a_away(&f);
     take_out(&f, &east);
     let of_a = Some(A.to_string());
     // Resolved before the removal takes effect, at the boundary and long after
@@ -259,6 +265,7 @@ fn a_sensor_counts_until_the_removal_of_its_last_channel_takes_effect() {
 #[test]
 fn the_collection_status_keeps_a_sensor_until_its_last_channel_leaves() {
     let (f, default, east) = channel_setup();
+    move_a_away(&f);
     set_cursor(&f, A, Kind::DhcpLease, m(30), true);
     set_cursor(&f, A, Kind::Kerberos, m(30), false);
     set_last_record(&f, A, m(30));
@@ -268,7 +275,6 @@ fn the_collection_status_keeps_a_sensor_until_its_last_channel_leaves() {
         &pair_key(A, Kind::DhcpLease),
         &m(3),
     );
-    move_a_away(&f);
     take_out(&f, &east);
     for (now, is_known) in [(m(33), true), (m(35) - 1, true), (m(35), false)] {
         let status = f.store.dai_collection_status(CUSTOMER, now).unwrap();
@@ -343,11 +349,11 @@ fn active_query_targets_wait_for_the_sensors_of_the_channels() {
 fn active_query_targets_wait_for_a_sensor_until_its_last_channel_leaves() {
     let (f, _, east) = channel_setup();
     query(&f, &east);
+    move_a_away(&f);
     collecting(&f, B, NOW);
     collecting(&f, A, m(1));
     set_activity(&f, &east, "10.0.0.1", m(10), NOW);
     set_activity(&f, &east, "10.0.0.2", m(40), NOW);
-    move_a_away(&f);
     take_out(&f, &east);
     let targets = || {
         f.store

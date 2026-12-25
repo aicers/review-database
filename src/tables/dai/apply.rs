@@ -1968,9 +1968,14 @@ impl Dai<'_> {
 
         let mut kinds = BTreeSet::new();
         let mut addresses = Addresses::default();
+        let mut of_others = 0_usize;
         for (order, key, kind, hash, channel, row) in &taken {
             Self::delete_row(txn, &self.pending, key)?;
             kinds.insert(*kind);
+            if customer.is_some_and(|customer| customer != row.customer_id) {
+                of_others += 1;
+                continue;
+            }
             if let Some(env) = &env {
                 env.apply(
                     &mut addresses,
@@ -1991,6 +1996,12 @@ impl Dai<'_> {
                 "deleting {} pending DAI observations of sensor {sensor:?} unapplied: it is not \
                  a customer sensor",
                 taken.len()
+            );
+        }
+        if of_others > 0 {
+            tracing::warn!(
+                "deleting {of_others} pending DAI observations of sensor {sensor:?} unapplied: \
+                 they are of a customer the sensor belonged to before"
             );
         }
         if let Some(env) = &env {
