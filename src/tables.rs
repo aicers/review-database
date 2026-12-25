@@ -12,6 +12,7 @@ mod config_revision;
 mod core_component;
 mod csv_column_extra;
 mod customer_data_deletion_job;
+mod customer_references;
 mod dai;
 mod engine_instance;
 mod external_service;
@@ -84,6 +85,7 @@ pub use self::customer_data_deletion_job::{
     CustomerDataDeletionJob, CustomerDataDeletionService, CustomerDataDeletionServiceResult,
     CustomerDataDeletionStatus,
 };
+pub use self::customer_references::CustomerReferences;
 #[cfg(test)]
 pub(crate) use self::dai::Clock;
 pub use self::dai::{
