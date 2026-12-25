@@ -77,13 +77,13 @@ fn generator(f: &Fixture) -> ModelInstance {
 }
 
 impl Fixture {
-    fn save(&self, name: &str, sensors: &[&str], site: Option<&str>) -> Result<u32> {
+    pub(super) fn save(&self, name: &str, sensors: &[&str], site: Option<&str>) -> Result<u32> {
         let mut new = policy(name, sensors);
         new.site = site.map(str::to_string);
         self.insert_policy(new)
     }
 
-    fn policy(&self, id: u32) -> TimeSeriesGenerationPolicy {
+    pub(super) fn policy(&self, id: u32) -> TimeSeriesGenerationPolicy {
         self.store
             .time_series_generation_policy_map()
             .get_by_id(id)
@@ -101,7 +101,7 @@ impl Fixture {
 
     /// Updates the policy `id`, changing it by `change`, without comparing the
     /// site or giving one unless `change` does.
-    fn change(
+    pub(super) fn change(
         &self,
         id: u32,
         change: impl FnOnce(&mut TimeSeriesGenerationPolicyUpdate),

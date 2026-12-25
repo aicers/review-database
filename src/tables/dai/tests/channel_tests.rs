@@ -122,7 +122,7 @@ impl Fixture {
 }
 
 /// Moves the node named `name` to `customer`.
-fn move_node(f: &Fixture, name: &str, customer: u32) {
+pub(super) fn move_node(f: &Fixture, name: &str, customer: u32) {
     change_node(f, name, |update| {
         update.profile = Some(NodeProfile {
             customer_id: customer,

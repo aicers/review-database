@@ -496,7 +496,7 @@ impl Dai<'_> {
     ///
     /// It reads the keys of the whole table, which holds one row per change of
     /// a sensor's assignment.
-    fn sensor_histories(
+    pub(super) fn sensor_histories(
         &self,
         snapshot: &Snapshot<'_, impl rocksdb::DBAccess>,
         customer: u32,
