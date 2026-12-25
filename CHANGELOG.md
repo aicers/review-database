@@ -5,6 +5,20 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.103.0](https://github.com/aicers/review-database/compare/0.102.0...0.103.0) - 2026-12-25
+
+### Added
+
+- [**breaking**] keep the capture origin and the new network columns in the built-in network clustering types ([#1440](https://github.com/aicers/review-database/pull/1440))
+- [**breaking**] let each customer name combinations of sensor, input port and VLAN tag as channels, marked as before or after decryption ([#1434](https://github.com/aicers/review-database/pull/1434))
+- [**breaking**] report accounts added to privileged groups in the DAI change feed, find devices without an endpoint by identifier, and mark new services a detection already covers ([#1424](https://github.com/aicers/review-database/pull/1424))
+- [**breaking**] store detection events with their capture origin and test new network fields in triage policies ([#1423](https://github.com/aicers/review-database/pull/1423))
+- [**breaking**] resolve an endpoint id to its device in DAI, and list the accounts logged on to a device first in resolve answers ([#1425](https://github.com/aicers/review-database/pull/1425))
+
+### Other
+
+- name the exception to the promise that channel IDs are not reused ([#1439](https://github.com/aicers/review-database/pull/1439))
+
 ## [0.102.0](https://github.com/aicers/review-database/compare/0.101.0...0.102.0) - 2026-12-24
 
 ### Added
