@@ -188,18 +188,18 @@ pub use self::tables::{
     OperationAction, OperationAttempt, OperationCleanupState, OperationFailureKind,
     OperationOnFailure, OperationOutcome, OperationPhase, OperationRetentionBound,
     OperationRetryPolicy, OutlierInfo, OutlierInfoKey, OutlierInfoValue, OwnedNetwork,
-    OwnedNetworkSet, OwnedNetworkTable, PacketAttr, PolicyState, PolicyUse, PortAllocation,
-    PortAllocationError, PortOwner, PreviousTraining, PreviousTrainingResults, ProtocolPorts,
-    ReplaceOutcome, ReplacedModel, ReportedRunState, RequestKeyError, Response, ResponseKind,
-    RetentionConfig, RetentionConfigUpdate, RoundOutcome, RunId, RunKind, RunState, ScoreCondition,
-    SentaEndpoint, SentaEndpointActiveList, SentaEndpointActiveListEntry,
-    SentaEndpointActiveListTable, SentaEndpointAddressRoot, SentaEndpointCommand,
-    SentaEndpointCommandState, SentaEndpointCurrentDocument, SentaEndpointCustomer,
-    SentaEndpointDeletionState, SentaEndpointDocumentResult, SentaEndpointDocumentResultKey,
-    SentaEndpointDocumentResultTable, SentaEndpointEnrollmentAttempt,
-    SentaEndpointEnrollmentResult, SentaEndpointError, SentaEndpointEvent, SentaEndpointEventKey,
-    SentaEndpointEventSource, SentaEndpointEventTable, SentaEndpointGigantoEntry,
-    SentaEndpointGigantoEntryTable, SentaEndpointGigantoLastReceived,
+    OwnedNetworkSet, OwnedNetworkTable, PacketAttr, PacketHold, PacketHoldError, PacketHoldTable,
+    PolicyState, PolicyUse, PortAllocation, PortAllocationError, PortOwner, PreviousTraining,
+    PreviousTrainingResults, ProtocolPorts, ReplaceOutcome, ReplacedModel, ReportedRunState,
+    RequestKeyError, Response, ResponseKind, RetentionConfig, RetentionConfigUpdate, RoundOutcome,
+    RunId, RunKind, RunState, ScoreCondition, SensorRole, SentaEndpoint, SentaEndpointActiveList,
+    SentaEndpointActiveListEntry, SentaEndpointActiveListTable, SentaEndpointAddressRoot,
+    SentaEndpointCommand, SentaEndpointCommandState, SentaEndpointCurrentDocument,
+    SentaEndpointCustomer, SentaEndpointDeletionState, SentaEndpointDocumentResult,
+    SentaEndpointDocumentResultKey, SentaEndpointDocumentResultTable,
+    SentaEndpointEnrollmentAttempt, SentaEndpointEnrollmentResult, SentaEndpointError,
+    SentaEndpointEvent, SentaEndpointEventKey, SentaEndpointEventSource, SentaEndpointEventTable,
+    SentaEndpointGigantoEntry, SentaEndpointGigantoEntryTable, SentaEndpointGigantoLastReceived,
     SentaEndpointGigantoLastReceivedKey, SentaEndpointGigantoLastReceivedTable,
     SentaEndpointGigantoLoss, SentaEndpointGigantoLossKey, SentaEndpointGigantoLossTable,
     SentaEndpointGigantoNode, SentaEndpointInstall, SentaEndpointIpHistory,
@@ -215,6 +215,7 @@ pub use self::tables::{
     TrainingDefinition, TrainingDefinitionUpdate, TriagePolicyInput, TriageResponse,
     TriageResponseUpdate, TrustedDomain, TrustedUserAgent, UniqueKey, Unstructured,
     UnstructuredClusteringAlgorithm, ValueKind, WindowSize, dai_network_digest, sensor_name,
+    sensor_role,
 };
 pub use self::time_series_type::{TimeSeriesType, time_series_type, time_series_types};
 pub use self::top_n::*;
@@ -855,6 +856,20 @@ impl Store {
         self.states.channels()
     }
 
+    /// Returns the table of each customer's packet holds: the time ranges whose
+    /// packets its sensors must not delete.
+    ///
+    /// The table does not check the sensors of a hold, nor whether its end has
+    /// passed; a caller that needs this must check it. See [`PacketHoldTable`],
+    /// also for what restoring a backup does to the holds.
+    #[must_use]
+    // `StateDb::open` creates the column family the table opens, so the
+    // getter's `expect` cannot fire on an opened store.
+    #[allow(clippy::missing_panics_doc)]
+    pub fn packet_holds_map(&self) -> PacketHoldTable<'_> {
+        self.states.packet_holds()
+    }
+
     /// Returns the table of the operational-log collector `REview` owns on each
     /// host.
     #[must_use]
@@ -1328,6 +1343,9 @@ impl Store {
     /// the classification pack applied in the restored database, or with
     /// empty ones if none is; see
     /// [`classification_tables`](Self::classification_tables).
+    ///
+    /// The packet holds are those of the backup again, so holds added since
+    /// are lost; see [`PacketHoldTable`] for what that means for the sensors.
     ///
     /// # Errors
     ///

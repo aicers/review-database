@@ -69,6 +69,42 @@ pub(crate) fn sensor_hostname(name: &str) -> Option<&str> {
         .filter(|hostname| !hostname.is_empty())
 }
 
+/// What a sensor does with the packets it receives.
+#[derive(Clone, Copy, Debug, Default, EnumString, Eq, Hash, PartialEq)]
+#[strum(serialize_all = "snake_case")]
+pub enum SensorRole {
+    /// It makes traffic records and stores no packets.
+    Collector,
+    /// It makes traffic records and stores packets.
+    #[default]
+    Integrated,
+    /// It stores packets and makes no traffic records.
+    Storage,
+}
+
+/// Returns the role of `agent`, a sensor agent.
+///
+/// The role is the value of the top-level key `role` of the agent's applied
+/// configuration, [`Agent::config`]: `collector`, `integrated` or `storage`,
+/// compared exactly. The draft is never read. Without an applied
+/// configuration, without the key, or with any other value, the role is
+/// [`SensorRole::Integrated`].
+///
+/// The kind of the agent is not checked. Only an [`AgentKind::Sensor`] agent
+/// has a role, so the answer means nothing for another one.
+#[must_use]
+pub fn sensor_role(agent: &Agent) -> SensorRole {
+    /// The top-level key of a sensor's configuration that holds its role.
+    const ROLE_KEY: &str = "role";
+
+    agent
+        .config
+        .as_ref()
+        .and_then(|config| config.as_ref().parse::<toml::Table>().ok())
+        .and_then(|table| table.get(ROLE_KEY)?.as_str()?.parse().ok())
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Agent {
     pub node_id: u32,
@@ -600,6 +636,51 @@ mod test {
     use crate::{Iterable, Store};
 
     const VALID_TOML: &str = r#"test = "true""#;
+
+    #[test]
+    fn the_role_of_a_sensor_is_read_from_its_applied_configuration() {
+        let role = |config: Option<&str>, draft: Option<&str>| {
+            sensor_role(&create_agent(1, "piglet", AgentKind::Sensor, config, draft))
+        };
+
+        let storage = r#"role = "storage""#;
+        for (config, expected) in [
+            (r#"role = "collector""#, SensorRole::Collector),
+            (r#"role = "integrated""#, SensorRole::Integrated),
+            (storage, SensorRole::Storage),
+            // No key, or only one that is not at the top level.
+            ("", SensorRole::Integrated),
+            (VALID_TOML, SensorRole::Integrated),
+            ("[store]\nrole = \"storage\"", SensorRole::Integrated),
+            // Unknown values.
+            (r#"role = "recorder""#, SensorRole::Integrated),
+            (r#"role = "Storage""#, SensorRole::Integrated),
+            (r#"role = " storage""#, SensorRole::Integrated),
+            (r#"role = """#, SensorRole::Integrated),
+            // Values that are not strings.
+            ("role = 2", SensorRole::Integrated),
+            ("role = true", SensorRole::Integrated),
+            (r#"role = ["storage"]"#, SensorRole::Integrated),
+            ("[role]\nstorage = true", SensorRole::Integrated),
+        ] {
+            assert_eq!(role(Some(config), None), expected, "{config}");
+            // The draft changes nothing.
+            for draft in [storage, r#"role = "collector""#] {
+                assert_eq!(role(Some(config), Some(draft)), expected, "{config}");
+            }
+        }
+        assert_eq!(role(None, None), SensorRole::Integrated);
+        assert_eq!(role(None, Some(storage)), SensorRole::Integrated);
+    }
+
+    #[test]
+    fn a_stored_configuration_that_is_no_toml_gives_the_role_integrated() {
+        let mut agent = create_agent(1, "piglet", AgentKind::Sensor, None, None);
+        // `AgentConfig` refuses it, but reads any stored text back.
+        let stored = super::super::serialize(&"role = storage").unwrap();
+        agent.config = Some(super::super::deserialize(&stored).unwrap());
+        assert_eq!(sensor_role(&agent), SensorRole::Integrated);
+    }
 
     fn setup_store() -> (DbGuard<'static>, Arc<Store>) {
         let permit = acquire_db_permit();

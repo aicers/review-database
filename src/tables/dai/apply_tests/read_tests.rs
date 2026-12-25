@@ -3088,6 +3088,7 @@ mod channel_tests;
 mod conflict_tests;
 mod endpoint_tests;
 mod enrichment_tests;
+mod storage_tests;
 
 /// Each number of a kind of host evidence, stored as the evidence kind of a
 /// binding or the source of a change, reads as its kind.

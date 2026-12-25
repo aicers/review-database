@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::Display,
     net::IpAddr,
+    ops::ControlFlow,
 };
 
 use anyhow::{Context, Result, bail};
@@ -17,7 +18,7 @@ use strum_macros::EnumString;
 use super::{
     CustomerOf, DetectorIdMarks, EngineExclusionCounts, EngineInstances, Model, ModelInstance,
     ModelRuns, TableIter as TI, TimeSeriesGenerationPolicy, TrainingDefinitions,
-    agent::sensor_hostname,
+    agent::{SensorRole, sensor_hostname, sensor_role},
     engine_instance::{self, EngineDetectorRef, EngineDocumentError, EngineDocumentWrite},
 };
 use crate::{
@@ -106,16 +107,27 @@ fn sensor_name_of(hostname: &str) -> Option<String> {
     Some(format!("{package_id}.{hostname}"))
 }
 
-/// Returns every sensor name the node rows `nodes` give, each with the
-/// customer of the node that gives it, reading the agents through
-/// `get_agent`: for each node whose applied profile has a non-empty hostname
-/// and that carries an [`AgentKind::Sensor`] agent, the customer of that
-/// profile and its sensor name.
-fn sensor_names_from(
+/// The sensor names the nodes give, and which of them are the storage sensors
+/// of one customer.
+#[derive(Debug, Default)]
+pub(crate) struct SensorNames {
+    /// Every sensor name, each with the customer of the node that gives it.
+    pub(crate) all: BTreeSet<(u32, String)>,
+    /// The storage sensors of the customer asked for: each name that agents
+    /// give the customer, all of them with the role [`SensorRole::Storage`].
+    pub(crate) storage: BTreeSet<String>,
+}
+
+/// Calls `visit` for each [`AgentKind::Sensor`] agent of the node rows `nodes`
+/// that gives a sensor name, reading the agents through `get_agent`: with the
+/// customer of the node's applied profile, the sensor name of its hostname,
+/// which is not empty, and the agent. A `Break` skips the other agents of the
+/// node.
+fn visit_sensor_agents(
     nodes: impl Iterator<Item = Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>>,
     get_agent: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, rocksdb::Error>,
-) -> Result<BTreeSet<(u32, String)>> {
-    let mut names = BTreeSet::new();
+    mut visit: impl FnMut(u32, &str, &Agent) -> ControlFlow<()>,
+) -> Result<()> {
     for item in nodes {
         let (key, value) = item.context("cannot read nodes")?;
         if key.is_empty() {
@@ -130,17 +142,34 @@ fn sensor_names_from(
         };
         for agent_key in &inner.agents {
             let key = engine_instance::key(inner.id, agent_key);
-            let is_sensor = get_agent(&key)
+            let agent = get_agent(&key)
                 .context("cannot read agent")?
                 .map(|value| Agent::from_key_value(&key, &value))
-                .transpose()?
-                .is_some_and(|agent| agent.kind == AgentKind::Sensor);
-            if is_sensor {
-                names.insert((profile.customer_id, name));
+                .transpose()?;
+            if let Some(agent) = agent.filter(|agent| agent.kind == AgentKind::Sensor)
+                && visit(profile.customer_id, &name, &agent).is_break()
+            {
                 break;
             }
         }
     }
+    Ok(())
+}
+
+/// Returns every sensor name the node rows `nodes` give, each with the
+/// customer of the node that gives it, reading the agents through
+/// `get_agent`: for each node whose applied profile has a non-empty hostname
+/// and that carries an [`AgentKind::Sensor`] agent, the customer of that
+/// profile and its sensor name.
+fn sensor_names_from(
+    nodes: impl Iterator<Item = Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>>,
+    get_agent: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, rocksdb::Error>,
+) -> Result<BTreeSet<(u32, String)>> {
+    let mut names = BTreeSet::new();
+    visit_sensor_agents(nodes, get_agent, |customer, name, _| {
+        names.insert((customer, name.to_string()));
+        ControlFlow::Break(())
+    })?;
     Ok(names)
 }
 
@@ -428,6 +457,40 @@ impl<'d> Table<'d> {
             snapshot.iterator_cf(self.node.raw().cf(), rocksdb::IteratorMode::Start),
             |key| snapshot.get_cf(self.agent.raw().cf, key),
         )
+    }
+
+    /// Returns every sensor name the nodes give as `snapshot` holds them, as
+    /// [`sensor_names_in_snapshot`](Self::sensor_names_in_snapshot) lists
+    /// them, and the storage sensors of customer `customer_id` among them.
+    ///
+    /// A name can come from more than one agent, of one node or of several.
+    /// What the nodes of other customers give decides nothing.
+    pub(crate) fn sensor_names_with_storage_in_snapshot(
+        &self,
+        snapshot: &rocksdb::SnapshotWithThreadMode<impl rocksdb::DBAccess>,
+        customer_id: u32,
+    ) -> Result<SensorNames> {
+        let mut names = SensorNames::default();
+        let mut others = BTreeSet::new();
+        visit_sensor_agents(
+            snapshot.iterator_cf(self.node.raw().cf(), rocksdb::IteratorMode::Start),
+            |key| snapshot.get_cf(self.agent.raw().cf, key),
+            |customer, name, agent| {
+                names.all.insert((customer, name.to_string()));
+                if customer != customer_id {
+                    return ControlFlow::Break(());
+                }
+                if sensor_role(agent) == SensorRole::Storage {
+                    names.storage.insert(name.to_string());
+                    ControlFlow::Continue(())
+                } else {
+                    others.insert(name.to_string());
+                    ControlFlow::Break(())
+                }
+            },
+        )?;
+        names.storage.retain(|name| !others.contains(name));
+        Ok(names)
     }
 
     /// Returns the applied profile of node `id`, read for update within

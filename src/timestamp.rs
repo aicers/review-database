@@ -99,6 +99,44 @@ pub(crate) mod ts_nanoseconds_saturating_option {
     }
 }
 
+/// Serde adapter that keeps a timestamp exactly, as its `i64` Unix-epoch
+/// seconds and `i32` nanoseconds of the second, both of the same sign.
+///
+/// Table values use it where a timestamp outside the `i64` nanosecond range
+/// has to read back equal instead of saturated.
+pub(crate) mod ts_nanoseconds_exact {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::Timestamp;
+
+    /// Serializes a timestamp as its epoch seconds and the nanoseconds of the
+    /// second.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when the serializer fails.
+    pub(crate) fn serialize<S: Serializer>(
+        time: &Timestamp,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        (time.as_second(), time.subsec_nanosecond()).serialize(serializer)
+    }
+
+    /// Deserializes epoch seconds and the nanoseconds of the second into a
+    /// timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stored value is not such a pair or falls
+    /// outside Jiff's timestamp range.
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Timestamp, D::Error> {
+        let (second, nanosecond) = <(i64, i32)>::deserialize(deserializer)?;
+        Timestamp::new(second, nanosecond).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Serde adapter that reads and writes `i64` Unix-epoch seconds, flooring a
 /// subsecond timestamp toward negative infinity on write.
 ///

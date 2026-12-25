@@ -28,6 +28,7 @@ mod node;
 mod operation_attempt;
 mod outlier_info;
 mod owned_network;
+mod packet_hold;
 mod port_allocation;
 mod previous_training;
 mod qualifier;
@@ -59,7 +60,7 @@ use anyhow::{Result, anyhow};
 use rocksdb::Direction;
 use serde::{Deserialize, Serialize};
 
-pub use self::agent::{Agent, AgentKind};
+pub use self::agent::{Agent, AgentKind, SensorRole, sensor_role};
 pub use self::backup_config::{BackupConfig, BackupConfigUpdate};
 pub use self::channel::{
     Channel, ChannelError, ChannelFields, ChannelMember, ChannelSegment, ChannelTable,
@@ -191,6 +192,7 @@ pub use self::operation_attempt::{
 };
 pub use self::outlier_info::{Key as OutlierInfoKey, OutlierInfo, Value as OutlierInfoValue};
 pub use self::owned_network::{OwnedNetwork, OwnedNetworkSet, OwnedNetworkTable, ReplaceOutcome};
+pub use self::packet_hold::{PacketHold, PacketHoldError, PacketHoldTable};
 pub use self::port_allocation::{
     ListenerBinding, PortAllocation, PortAllocationError, PortOwner, Transport as ListenerTransport,
 };
@@ -553,6 +555,8 @@ pub(super) const OPERATION_ATTEMPTS: &str = "operation attempts";
 /// The column family holding the `operation_attempt` latest pointer.
 pub(super) const OPERATION_ATTEMPT_LATEST: &str = "operation attempt latest";
 pub(super) const OUTLIERS: &str = "outliers";
+/// The packets each customer's sensors must not delete: one row per hold.
+pub(super) const PACKET_HOLDS: &str = "packet_holds";
 // The three column families of the port allocation table. They are one table
 // and are registered together — a primary without an index would let a row be
 // written that neither of its readers can find.
@@ -667,7 +671,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 200] = [
+pub(crate) const MAP_NAMES: [&str; 201] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -698,6 +702,7 @@ pub(crate) const MAP_NAMES: [&str; 200] = [
     OPERATION_ATTEMPTS,
     OPERATION_ATTEMPT_LATEST,
     OUTLIERS,
+    PACKET_HOLDS,
     PORT_ALLOCATIONS,
     PORT_ALLOCATIONS_BY_ATTEMPT,
     PORT_ALLOCATIONS_BY_INSTANCE,
@@ -1129,6 +1134,12 @@ impl StateDb {
     pub(crate) fn channels(&self) -> ChannelTable<'_> {
         ChannelTable::open(self.db())
             .expect("StateDb::open creates the channels and meta column families")
+    }
+
+    #[must_use]
+    pub(crate) fn packet_holds(&self) -> PacketHoldTable<'_> {
+        PacketHoldTable::open(self.db())
+            .expect("StateDb::open creates the packet holds column family")
     }
 
     #[must_use]
