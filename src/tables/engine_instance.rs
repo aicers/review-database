@@ -15,10 +15,11 @@
 //! mark outlives the instance's row, its agent and node rows and a reinstall
 //! under the same key, as that directory does. Nothing deletes a mark.
 //!
-//! Also the `engine exclusion counts` table: the last
+//! Also the `engine exclusion reports` table: the last
 //! [`EngineExclusionReport`] each Semi-supervised Engine instance sent, keyed
-//! as the instance's agent row. The `NodeTable` writer that removes the agent
-//! deletes the row with it.
+//! as the instance's agent row. A row holds the customer the instance's node
+//! belonged to when the report was stored, if any, and the report. The
+//! `NodeTable` writer that removes the agent deletes the row with it.
 
 use std::{collections::BTreeMap, mem::size_of};
 
@@ -32,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::ModelInstance;
-use crate::{AgentKind, EXCLUSIVE, Map};
+use crate::{AgentKind, EXCLUSIVE, Map, signature::Txn};
 
 /// What one `[[detectors]]` entry of an engine document references.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -91,9 +92,9 @@ pub struct EngineInstanceState {
     pub last_detector_id: i32,
 }
 
-/// The number of raw events the engine instances of one customer skipped
-/// for one exclusion-list entry on one UTC day, summed over the instances of
-/// one engine kind.
+/// The number of raw events engine instances skipped for one customer, for
+/// one exclusion-list entry on one UTC day, summed over the instances of one
+/// engine kind.
 ///
 /// A Semi-supervised Engine's count is of the raw events it skipped before
 /// detection; an Unsupervised Engine's is of the raw events its detectors
@@ -485,34 +486,54 @@ impl<'d> DetectorIdMarks<'d> {
     }
 }
 
-/// The `engine exclusion counts` column family.
-pub(crate) struct EngineExclusionCounts<'d> {
+/// The `engine exclusion reports` column family.
+pub(crate) struct EngineExclusionReports<'d> {
     map: Map<'d>,
 }
 
-impl<'d> EngineExclusionCounts<'d> {
+impl<'d> EngineExclusionReports<'d> {
     pub(crate) fn open(db: &'d OptimisticTransactionDB) -> Option<Self> {
-        Map::open(db, super::ENGINE_EXCLUSION_COUNTS).map(|map| Self { map })
+        Map::open(db, super::ENGINE_EXCLUSION_REPORTS).map(|map| Self { map })
     }
 
     /// Returns the report stored at `key`.
     pub(crate) fn get(&self, key: &[u8]) -> Result<Option<EngineExclusionReport>> {
-        self.map
+        Ok(self
+            .map
             .get(key)?
-            .map(|value| super::deserialize(value.as_ref()))
-            .transpose()
-            .context("cannot read engine exclusion counts")
+            .map(|value| exclusion_report_of(value.as_ref()))
+            .transpose()?
+            .map(|(_, report)| report))
     }
 
-    /// Writes `report` at `key` within `txn`, replacing the stored one.
+    /// Returns every report stored for customer `customer_id` with its
+    /// instance, ordered by key.
+    pub(crate) fn of_customer(
+        &self,
+        customer_id: u32,
+    ) -> Result<Vec<(ModelInstance, EngineExclusionReport)>> {
+        let mut reports = Vec::new();
+        for entry in self.map.db.iterator_cf(self.map.cf, IteratorMode::Start) {
+            let (key, value) = entry.context("cannot read engine exclusion reports")?;
+            let (customer, report) = exclusion_report_of(&value)?;
+            if customer == Some(customer_id) {
+                reports.push((instance_of(&key)?, report));
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Writes `report`, made for customer `customer_id`, at `key` within
+    /// `txn`, replacing the stored one.
     pub(crate) fn put(
         &self,
         txn: &Transaction<OptimisticTransactionDB>,
         key: &[u8],
+        customer_id: Option<u32>,
         report: &EngineExclusionReport,
     ) -> Result<()> {
         self.map
-            .put_with_transaction(key, &super::serialize(report)?, txn)
+            .put_with_transaction(key, &super::serialize(&(customer_id, report))?, txn)
     }
 
     /// Deletes the report at `key` within `txn`; an absent row is not an
@@ -524,4 +545,28 @@ impl<'d> EngineExclusionCounts<'d> {
     ) -> Result<()> {
         self.map.delete_with_transaction(key, txn)
     }
+
+    /// Deletes every report stored for customer `customer_id` within `txn`,
+    /// and returns the number deleted.
+    ///
+    /// The rows are those of the snapshot of `txn`, so a deletion conflicts
+    /// with a report stored at the same key since.
+    pub(crate) fn delete_of_customer(&self, txn: &Txn<'_>, customer_id: u32) -> Result<usize> {
+        let mut deleted = 0;
+        for entry in txn.iterator_cf(self.map.cf, IteratorMode::Start) {
+            let (key, value) = entry.context("cannot read engine exclusion reports")?;
+            if exclusion_report_of(&value)?.0 == Some(customer_id) {
+                txn.delete_cf(self.map.cf, &key)
+                    .context("cannot delete engine exclusion report")?;
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+}
+
+/// Returns the customer and the report a row of the `engine exclusion
+/// reports` family holds.
+fn exclusion_report_of(value: &[u8]) -> Result<(Option<u32>, EngineExclusionReport)> {
+    super::deserialize(value).context("cannot read engine exclusion report")
 }

@@ -640,8 +640,9 @@ mod tests {
     };
 
     use review_protocol::types::{
-        Detail, DetectionEvent, DetectionModel, EventCategory, RawEventBody, RawEventKind, Target,
-        raw_event,
+        Detail, DetectionEvent, DetectionModel, EngineExclusionReport, EventCategory,
+        ExcludedCount, RawEventBody, RawEventKind, SignatureSource, SignatureStatusReport, Target,
+        TruncatedCount, TruncationKey, TruncationOrigin, raw_event,
     };
 
     use super::{OfflineRestoreError, create, list, restore, restore_states_offline};
@@ -655,13 +656,13 @@ mod tests {
             CONFIG_REVISIONS, DAI_ACCOUNT_ALIASES, DAI_ACCOUNT_BARE_NAMES, DAI_ACCOUNT_EVIDENCE,
             DAI_ACCOUNT_NAMES, DAI_ACCOUNTS, DAI_CLASSIFICATION_PACK_ARCHIVES,
             DAI_CLASSIFICATION_PACKS, DAI_CLASSIFICATION_RECOMPUTE, DAI_LOGONS,
-            DAI_NETBIOS_PENDING, DAI_NETBIOS_REALMS, ENGINE_EXCLUSION_COUNTS,
+            DAI_NETBIOS_PENDING, DAI_NETBIOS_REALMS, ENGINE_EXCLUSION_REPORTS,
             INDICATOR_LIST_ARCHIVES, INDICATOR_LIST_DEFINITIONS, INDICATOR_LIST_SETS,
             INDICATOR_LIST_VERSIONS, INDICATOR_LISTS, INDICATOR_PUSH_REVISION, MAP_NAMES,
             SENTA_ENDPOINT_IP_HISTORY, SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS, SENTA_ENDPOINTS,
             SIGNATURE_PUSH_REVISION, SIGNATURE_RULE_OVERRIDES, SIGNATURE_RULE_SETS,
             SIGNATURE_SOURCE_ARCHIVES, SIGNATURE_SOURCE_VERSIONS, SIGNATURE_SOURCES,
-            SIGNATURE_STATUS, SIGNATURE_TRUNCATION_DAILY, TIME_SERIES_GENERATION_POLICY,
+            SIGNATURE_STATUS, SIGNATURE_TRUNCATION_SUMS, TIME_SERIES_GENERATION_POLICY,
             open_rocksdb_backup_engine,
         },
     };
@@ -1386,7 +1387,7 @@ mod tests {
                                       \"dai site policy guard\", \
                                       \"dai slot sends\", \"dai software products\", \"dai software strings\", \
                                       \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection event arrival\", \
-                                      \"endpoint pack bytes\", \"endpoint pack guard\", \"endpoint pack markers\", \"endpoint packs\", \"endpoint target revision\", \"engine exclusion counts\", \
+                                      \"endpoint pack bytes\", \"endpoint pack guard\", \"endpoint pack markers\", \"endpoint packs\", \"endpoint target revision\", \"engine exclusion reports\", \
                                       \"format 0.63\", \"indicator list archives\", \
                                       \"indicator list definitions\", \
                                       \"indicator list sets\", \"indicator list versions\", \
@@ -1412,7 +1413,7 @@ mod tests {
                                       \"signature rule overrides\", \"signature rule sets\", \
                                       \"signature source archives\", \
                                       \"signature source versions\", \"signature sources\", \
-                                      \"signature status\", \"signature truncation daily\", \
+                                      \"signature status\", \"signature truncation sums\", \
                                       \"time series generation policy\", \"training filter reports\"";
 
     const OBSERVED_FAMILIES: [&str; 2] = ["dai device attributes", "dai dhcp fingerprints"];
@@ -1535,14 +1536,25 @@ mod tests {
     /// The families that held them until then, in the order of
     /// [`SITE_FAMILIES`]. Their rows cannot be read any more.
     const RETIRED_SITE_FAMILIES: [&str; 2] = ["dai sites", "dai sensor sites"];
-    /// [`RETIRED_SITE_FAMILIES`], quoted and in the order a refusal lists them.
-    const UNEXPECTED_SITE_FAMILIES: &str = "\"dai sensor sites\", \"dai sites\"";
+    /// The families of the counts engines report for each customer, which
+    /// every backup of the `0.104.0` release and earlier lacks.
+    const COUNT_FAMILIES: [&str; 2] = [ENGINE_EXCLUSION_REPORTS, SIGNATURE_TRUNCATION_SUMS];
+    /// The families that held them until then, without a customer, in the
+    /// order of [`COUNT_FAMILIES`]. Their rows cannot be read any more.
+    const RETIRED_COUNT_FAMILIES: [&str; 2] =
+        ["engine exclusion counts", "signature truncation daily"];
+    /// [`RETIRED_SITE_FAMILIES`] and [`RETIRED_COUNT_FAMILIES`], quoted and in
+    /// the order a refusal lists them.
+    const UNEXPECTED_FAMILIES: &str = "\"dai sensor sites\", \"dai sites\", \
+                                       \"engine exclusion counts\", \
+                                       \"signature truncation daily\"";
 
     /// Returns the name the family `name` had up to the `0.103.0` release.
     fn name_until_0_103_0(name: &'static str) -> &'static str {
         SITE_FAMILIES
             .into_iter()
             .zip(RETIRED_SITE_FAMILIES)
+            .chain(COUNT_FAMILIES.into_iter().zip(RETIRED_COUNT_FAMILIES))
             .find_map(|(current, retired)| (current == name).then_some(retired))
             .unwrap_or(name)
     }
@@ -1580,6 +1592,7 @@ mod tests {
         names.push(format!("\"{PACKET_HOLD_FAMILY}\""));
         names.extend(SITE_FAMILIES.map(|name| format!("\"{name}\"")));
         names.push(format!("\"{SENSOR_CUSTOMER_FAMILY}\""));
+        names.extend(COUNT_FAMILIES.map(|name| format!("\"{name}\"")));
         // As the names sort, not the quoted ones: one can start another.
         names.sort_unstable_by(|a, b| a.trim_matches('"').cmp(b.trim_matches('"')));
         names.join(", ")
@@ -1605,7 +1618,7 @@ mod tests {
         SIGNATURE_RULE_OVERRIDES,
         SIGNATURE_PUSH_REVISION,
         SIGNATURE_STATUS,
-        SIGNATURE_TRUNCATION_DAILY,
+        SIGNATURE_TRUNCATION_SUMS,
     ];
 
     /// The six indicator list families, which every backup of the `0.81.0`
@@ -1637,6 +1650,21 @@ mod tests {
             .map(|name| {
                 if name == TIME_SERIES_GENERATION_POLICY {
                     RETIRED_POLICY_AREA
+                } else {
+                    name
+                }
+            })
+            .collect()
+    }
+
+    /// The current column families with [`COUNT_FAMILIES`] replaced by
+    /// [`RETIRED_COUNT_FAMILIES`].
+    fn families_with_the_retired_count_families() -> Vec<&'static str> {
+        MAP_NAMES
+            .into_iter()
+            .map(|name| {
+                if COUNT_FAMILIES.contains(&name) {
+                    name_until_0_103_0(name)
                 } else {
                     name
                 }
@@ -1969,8 +1997,9 @@ mod tests {
     }
 
     /// A store marked with the current format that still has
-    /// [`RETIRED_POLICY_AREA`] or [`RETIRED_SITE_FAMILIES`] is not in the
-    /// current format, and fails to open; nothing migrates it.
+    /// [`RETIRED_POLICY_AREA`], [`RETIRED_SITE_FAMILIES`] or
+    /// [`RETIRED_COUNT_FAMILIES`] is not in the current format, and fails to
+    /// open; nothing migrates it.
     #[test]
     fn a_current_format_store_with_a_retired_family_fails_to_open() {
         let _permit = acquire_db_permit();
@@ -1979,6 +2008,10 @@ mod tests {
             (
                 MAP_NAMES.into_iter().map(name_until_0_103_0).collect(),
                 RETIRED_SITE_FAMILIES[1],
+            ),
+            (
+                families_with_the_retired_count_families(),
+                RETIRED_COUNT_FAMILIES[0],
             ),
         ] {
             let data_dir = tempfile::tempdir().unwrap();
@@ -2040,14 +2073,14 @@ mod tests {
     /// A backup that lacks any one family of the current format is refused,
     /// naming that family, and nothing is restored. Among the families tried
     /// are ones that were once accepted as missing: the configuration
-    /// revisions, the engine exclusion counts and the `senta` endpoints, one
+    /// revisions, the engine exclusion reports and the `senta` endpoints, one
     /// of the signature rule source families and each indicator list family.
     #[test]
     fn online_restore_refuses_a_backup_lacking_a_family() {
         let _permit = acquire_db_permit();
         for missing in [
             CONFIG_REVISIONS,
-            ENGINE_EXCLUSION_COUNTS,
+            ENGINE_EXCLUSION_REPORTS,
             SENTA_ENDPOINTS,
             SENTA_ENDPOINT_IP_HISTORY,
             SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS,
@@ -2235,6 +2268,7 @@ mod tests {
         missing.push(PACKET_HOLD_FAMILY);
         missing.extend(SITE_FAMILIES);
         missing.push(SENSOR_CUSTOMER_FAMILY);
+        missing.push(ENGINE_EXCLUSION_REPORTS);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2255,7 +2289,7 @@ mod tests {
 
         let expected = format!(
             "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [{UNEXPECTED_SITE_FAMILIES}], missing column families [{missing}]; nothing was restored"
+             families [\"dai sensor sites\", \"dai sites\", \"engine exclusion counts\"], missing column families [{missing}]; nothing was restored"
         );
         let err = store
             .write()
@@ -2370,6 +2404,7 @@ mod tests {
         missing.push(PACKET_HOLD_FAMILY);
         missing.extend(SITE_FAMILIES);
         missing.push(SENSOR_CUSTOMER_FAMILY);
+        missing.extend(COUNT_FAMILIES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2390,7 +2425,7 @@ mod tests {
 
         let expected = format!(
             "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [{UNEXPECTED_SITE_FAMILIES}], missing column families [{missing}]; nothing was restored"
+             families [{UNEXPECTED_FAMILIES}], missing column families [{missing}]; nothing was restored"
         );
         let err = store
             .write()
@@ -2481,7 +2516,7 @@ mod tests {
 
         let expected = format!(
             "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [{UNEXPECTED_SITE_FAMILIES}], missing column families [{missing}]; nothing was restored"
+             families [{UNEXPECTED_FAMILIES}], missing column families [{missing}]; nothing was restored"
         );
         let err = store
             .write()
@@ -2569,7 +2604,7 @@ mod tests {
 
         let expected = format!(
             "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [{UNEXPECTED_SITE_FAMILIES}], missing column families [{missing}]; nothing was restored"
+             families [{UNEXPECTED_FAMILIES}], missing column families [{missing}]; nothing was restored"
         );
         let err = store
             .write()
@@ -2645,7 +2680,7 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [{UNEXPECTED_SITE_FAMILIES}], missing column families [\"channels\", \"dai account aliases\", \
+             families [{UNEXPECTED_FAMILIES}], missing column families [\"channels\", \"dai account aliases\", \
              \"dai account bare names\", \"dai account bindings\", \
              \"dai account changes\", \"dai account devices\", \"dai account evidence\", \"dai account names\", \"dai account sessions\", \"dai account sids\", \"dai accounts\", \
              \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
@@ -2656,7 +2691,7 @@ mod tests {
              \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \"dai device classification\", \
              \"dai domains\", \"dai duid devices\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"packet_holds\", \"sensor_customers\"]; nothing \
+             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"engine exclusion reports\", \"packet_holds\", \"sensor_customers\", \"signature truncation sums\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2726,13 +2761,13 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [{UNEXPECTED_SITE_FAMILIES}], missing column families [\"channels\", \"dai account aliases\", \
+             families [{UNEXPECTED_FAMILIES}], missing column families [\"channels\", \"dai account aliases\", \
              \"dai account bindings\", \"dai account changes\", \"dai account devices\", \"dai account sessions\", \"dai account sids\", \"dai change feed\", \"dai change feed heads\", \
              \"dai check account matches\", \"dai check matches\", \"dai check settings\", \"dai check state\", \
              \"dai coverage daily\", \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \
              \"dai domains\", \"dai duid devices\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"packet_holds\", \"sensor_customers\"]; nothing was restored"
+             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"engine exclusion reports\", \"packet_holds\", \"sensor_customers\", \"signature truncation sums\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);
@@ -3291,8 +3326,9 @@ mod tests {
     }
 
     /// A backup of the `0.103.0` release, which has the sites and their history
-    /// in the retired families, is refused by id and as the latest, naming the
-    /// families it lacks, and the sites of the running database stay.
+    /// and the counts of engines in the retired families, is refused by id and
+    /// as the latest, naming the families it lacks, and the sites of the
+    /// running database stay.
     #[test]
     fn online_restore_refuses_a_backup_with_the_retired_site_families() {
         let _permit = acquire_db_permit();
@@ -3300,6 +3336,7 @@ mod tests {
         assert!(
             RETIRED_SITE_FAMILIES
                 .iter()
+                .chain(&RETIRED_COUNT_FAMILIES)
                 .all(|name| families.contains(name) && !MAP_NAMES.contains(name))
         );
         let data = tempfile::tempdir().unwrap();
@@ -3315,8 +3352,9 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [{UNEXPECTED_SITE_FAMILIES}], missing column families \
-             [\"dai customer sites\", \"dai sensor site history\"]; nothing was restored"
+             families [{UNEXPECTED_FAMILIES}], missing column families \
+             [\"dai customer sites\", \"dai sensor site history\", \
+             \"engine exclusion reports\", \"signature truncation sums\"]; nothing was restored"
         );
         let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(error.to_string(), expected);
@@ -3329,6 +3367,171 @@ mod tests {
         assert_eq!(sites(), stored);
         assert_eq!(live_event_count(&store), 1);
         assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    /// A backup with the counts of engines in the earlier form, without a
+    /// customer, is refused by id and as the latest, naming the families it
+    /// lacks, and the counts of the running database stay as they are.
+    #[test]
+    fn online_restore_refuses_a_backup_with_the_retired_count_families() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        put_event(&store);
+        let day = jiff::civil::date(2026, 3, 14);
+        store_engine_counts(&store.read().unwrap(), 7, day);
+        let counts = || {
+            let store = store.read().unwrap();
+            (
+                store.signature_truncation_daily(day, Some(&[7])).unwrap(),
+                store.engine_exclusion_totals(7).unwrap(),
+            )
+        };
+        let stored = counts();
+        assert_eq!((stored.0.len(), stored.1.len()), (1, 1));
+        add_backup_with_families(backup.path(), &families_with_the_retired_count_families());
+        let before = RestoreState::read(&store, data.path(), backup.path());
+
+        let expected = format!(
+            "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
+             families [\"engine exclusion counts\", \"signature truncation daily\"], missing \
+             column families [\"engine exclusion reports\", \"signature truncation sums\"]; \
+             nothing was restored"
+        );
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let error = store
+            .write()
+            .unwrap()
+            .restore_from_latest_backup()
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(counts(), stored);
+        assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    /// A backup holds the counts of engines with their customers.
+    #[test]
+    fn restoring_a_backup_brings_back_the_engine_counts() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        let day = jiff::civil::date(2026, 3, 14);
+        store_engine_counts(&store.read().unwrap(), 7, day);
+        let counts = || {
+            let store = store.read().unwrap();
+            (
+                store.signature_truncation_daily(day, Some(&[7])).unwrap(),
+                store.engine_exclusion_totals(7).unwrap(),
+            )
+        };
+        let stored = counts();
+        create(&store, true, 3).unwrap();
+        assert_eq!(
+            store
+                .read()
+                .unwrap()
+                .remove_customer_engine_counts(7)
+                .unwrap(),
+            (1, 1)
+        );
+        assert_ne!(counts(), stored);
+
+        store.write().unwrap().restore_from_backup(1).unwrap();
+        assert_eq!(counts(), stored);
+    }
+
+    /// Stores a node of customer `customer_id` with a Semi-supervised Engine
+    /// that reports a cut rule and an excluded entry on `day`.
+    fn store_engine_counts(store: &Store, customer_id: u32, day: jiff::civil::Date) {
+        let agent = crate::Agent::new(
+            0,
+            "hog".to_string(),
+            crate::AgentKind::SemiSupervised,
+            crate::AgentStatus::Enabled,
+            None,
+            None,
+        )
+        .unwrap();
+        let node_id = store
+            .node_map()
+            .put(&crate::Node {
+                id: 0,
+                host_address: None,
+                name: "node".to_string(),
+                name_draft: None,
+                profile: Some(crate::NodeProfile {
+                    customer_id,
+                    description: String::new(),
+                    hostname: "node.example".to_string(),
+                }),
+                profile_draft: None,
+                agents: vec![agent],
+                external_services: Vec::new(),
+                creation_time: jiff::Timestamp::UNIX_EPOCH,
+            })
+            .unwrap();
+        let hog = ModelInstance {
+            node_id,
+            agent_key: "hog".to_string(),
+        };
+        store
+            .network_lists_map()
+            .replace(
+                customer_id,
+                1,
+                vec![crate::NetworkListEntry {
+                    id: 10,
+                    name: "office".to_string(),
+                    group: crate::HostNetworkGroup::new(Vec::new(), Vec::new(), Vec::new()),
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+        store
+            .set_engine_exclusion_report(
+                &hog,
+                &EngineExclusionReport {
+                    counts: vec![ExcludedCount {
+                        entry: 10,
+                        day,
+                        count: 5,
+                    }],
+                },
+            )
+            .unwrap();
+        let window = day
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        store
+            .set_signature_status_report(
+                &hog,
+                &SignatureStatusReport {
+                    applied_revision: None,
+                    first_seen_binary: None,
+                    loaded: Vec::new(),
+                    truncated: vec![TruncatedCount {
+                        detection_model: DetectionModel::EtSignature,
+                        key: TruncationKey::Rule {
+                            source: SignatureSource::EtOpen,
+                            rule_id: "1".to_string(),
+                        },
+                        origin: TruncationOrigin::Sensor("sensor".to_string()),
+                        window_start: i64::try_from(window.as_nanosecond()).unwrap(),
+                        count: 3,
+                    }],
+                    truncated_overflow: 0,
+                    os_gated_skipped: Vec::new(),
+                    home_net_fallback: false,
+                    indicator_lists: Vec::new(),
+                },
+                window,
+            )
+            .unwrap();
     }
 
     fn channel_fields(name: &str, channel_vlan: Option<u16>) -> ChannelFields {

@@ -21,6 +21,10 @@
 //! The tests compare against the committed files and never regenerate them;
 //! the generator stays only to document how they were made.
 //!
+//! The database has two empty column families that were renamed since,
+//! [`RETIRED_FAMILIES`]. No store with them opens, so the tests drop them from
+//! their copy first. The stored events stay as they were generated.
+//!
 //! The `.bin` files of [`EARLIER_FIXTURES`] are older. They hold events of
 //! this baseline whose body layout did not change since, and tie the layout to
 //! bytes the present types did not produce:
@@ -77,6 +81,9 @@ const EARLIER_FIXTURES: [(&str, &[u8]); 2] = [
         &[0, 0],
     ),
 ];
+
+/// The column families of the baseline database that no store has any more.
+const RETIRED_FAMILIES: [&str; 2] = ["engine exclusion counts", "signature truncation daily"];
 
 /// The events of the older directory of [`EARLIER_FIXTURES`]. The other one has
 /// every event of [`events_without_site`].
@@ -554,6 +561,21 @@ fn assert_holds_the_baseline(events: &EventDb<'_>) {
     assert_eq!(arrival, baseline);
 }
 
+/// Drops [`RETIRED_FAMILIES`], which must be empty, from the database in the
+/// data directory `data`.
+fn drop_retired_families(data: &Path) {
+    let path = data.join(crate::DEFAULT_STATES);
+    let options = rocksdb::Options::default();
+    let families = rocksdb::DB::list_cf(&options, &path).unwrap();
+    let mut db = rocksdb::DB::open_cf(&options, &path, families).unwrap();
+    for name in RETIRED_FAMILIES {
+        let family = db.cf_handle(name).unwrap();
+        let rows = db.iterator_cf(family, rocksdb::IteratorMode::Start);
+        assert_eq!(rows.count(), 0, "{name}");
+        db.drop_cf(name).unwrap();
+    }
+}
+
 #[test]
 fn the_baseline_data_directory_reads_unchanged() {
     let _permit = crate::test::acquire_db_permit();
@@ -562,6 +584,7 @@ fn the_baseline_data_directory_reads_unchanged() {
     let backup = dir.path().join("backup");
     copy_dir(&crate_path(FIXTURE_DIR).join("data"), &data);
     copy_dir(&crate_path(FIXTURE_DIR).join("backup"), &backup);
+    drop_retired_families(&data);
 
     crate::migrate_data_dir(&data, &backup, None).unwrap();
     for marker_dir in [&data, &backup] {
@@ -588,6 +611,7 @@ fn the_baseline_backup_restores_unchanged() {
     copy_dir(&crate_path(FIXTURE_DIR).join("backup"), &backup);
 
     crate::backup::restore_states_offline(&data, &backup, BACKUP_ID).unwrap();
+    drop_retired_families(&data);
     let store = Store::new(&data, &backup, None).unwrap();
     assert_holds_the_baseline(&store.events());
 }

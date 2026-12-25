@@ -20,7 +20,9 @@
 //! Also the last exclusion report of each Semi-supervised Engine instance,
 //! written in a transaction that reads the instance's agent row and removed
 //! with the agent, and each customer's exclusion count totals, read from
-//! those reports and from the Unsupervised Engine detectors' statuses.
+//! those reports and from the Unsupervised Engine detectors' statuses. A
+//! report is stored with the customer its node belongs to at that time, and
+//! stays that customer's when the node moves to another one.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -237,8 +239,13 @@ impl Store {
     /// replacing the one stored before entirely: a count the earlier report
     /// had and `report` lacks is gone.
     ///
-    /// The write is one transaction that reads the instance's agent row for
-    /// update, so a write racing the agent's removal conflicts with it.
+    /// The report is stored for the customer of the applied profile of the
+    /// instance's node, whichever customer the replaced report was for; a
+    /// report of a node with no applied profile is stored for no customer.
+    ///
+    /// The write is one transaction that reads the instance's agent row and
+    /// its node for update, so a write racing the agent's removal or the
+    /// node's move to another customer conflicts with it.
     ///
     /// # Errors
     ///
@@ -253,7 +260,7 @@ impl Store {
     ) -> Result<()> {
         let db = self.states.db();
         let agents = self.states.agents();
-        let counts = self.states.engine_exclusion_counts();
+        let reports = self.states.engine_exclusion_reports();
         let key = tables::engine_instance_key(instance.node_id, &instance.agent_key);
         crate::util::retry_on_contention(|| {
             let txn = db.transaction();
@@ -266,9 +273,10 @@ impl Store {
                 }
                 .into());
             }
-            counts.put(&txn, &key, report)?;
+            let customer_id = self.customer_of_report(&txn, instance.node_id)?;
+            reports.put(&txn, &key, customer_id, report)?;
             txn.commit()
-                .context("failed to write engine exclusion counts")?;
+                .context("failed to write engine exclusion report")?;
             Ok(())
         })
     }
@@ -285,26 +293,34 @@ impl Store {
         instance: &ModelInstance,
     ) -> Result<Option<EngineExclusionReport>> {
         self.states
-            .engine_exclusion_counts()
+            .engine_exclusion_reports()
             .get(&tables::engine_instance_key(
                 instance.node_id,
                 &instance.agent_key,
             ))
     }
 
-    /// Returns the exclusion counts of the engine instances of customer
-    /// `customer_id`, summed per engine kind, exclusion-list entry and UTC
-    /// day, ordered by engine kind, then entry, then day.
+    /// Returns the exclusion counts made for customer `customer_id`, summed
+    /// per engine kind, exclusion-list entry and UTC day, ordered by engine
+    /// kind, then entry, then day.
     ///
-    /// An instance belongs to the customer when its node's applied profile
-    /// has the customer's id; a node with no applied profile belongs to no
-    /// customer. For each [`AgentKind::SemiSupervised`] agent the counts of
-    /// its stored exclusion report are added, and for each
-    /// [`AgentKind::Unsupervised`] agent the `excluded` counts of every stored
-    /// detector status. An agent a node lists more than once counts once.
-    /// The two kinds are summed apart, so an entry and day
-    /// can have one total of each; no other kind has totals. Sums saturate
-    /// at `u64::MAX`. A customer with no counts gets an empty vector.
+    /// For [`AgentKind::SemiSupervised`] the counts of every exclusion report
+    /// stored for the customer are added: those of the instances whose node
+    /// had an applied profile with the customer's id when the report was
+    /// stored, also if the node belongs to another customer now. An engine
+    /// goes on reporting its counts of today and yesterday when its node
+    /// moves, so only the entries that are in the customer's stored exclusion
+    /// list count; a customer with no stored list has no such totals.
+    ///
+    /// For [`AgentKind::Unsupervised`] the `excluded` counts of every stored
+    /// detector status are added, of each agent whose node's applied profile
+    /// has the customer's id now, whatever the entry. An agent a node lists
+    /// more than once counts once.
+    ///
+    /// A node with no applied profile belongs to no customer. The two kinds
+    /// are summed apart, so an entry and day can have one total of each; no
+    /// other kind has totals. Sums saturate at `u64::MAX`. A customer with no
+    /// counts gets an empty vector.
     ///
     /// # Errors
     ///
@@ -312,14 +328,36 @@ impl Store {
     /// cannot be decoded.
     pub fn engine_exclusion_totals(&self, customer_id: u32) -> Result<Vec<EngineExclusionTotal>> {
         let engine_instances = self.states.engine_instances();
-        let exclusion_counts = self.states.engine_exclusion_counts();
         let mut totals: BTreeMap<(AgentKind, u64, jiff::civil::Date), u64> = BTreeMap::new();
-        let mut add = |engine: AgentKind, counts: &[ExcludedCount]| {
-            for count in counts {
-                let total = totals.entry((engine, count.entry, count.day)).or_default();
-                *total = total.saturating_add(count.count);
-            }
+        let mut add = |engine: AgentKind, count: &ExcludedCount| {
+            let total = totals.entry((engine, count.entry, count.day)).or_default();
+            *total = total.saturating_add(count.count);
         };
+
+        let listed: HashSet<u64> = self
+            .network_lists_map()
+            .exclusion_list_items(customer_id)?
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        let agents = self.states.agents();
+        for (instance, report) in self
+            .states
+            .engine_exclusion_reports()
+            .of_customer(customer_id)?
+        {
+            // An agent that changed its kind keeps the row of its last report.
+            if agents
+                .get(instance.node_id, &instance.agent_key)?
+                .is_none_or(|agent| agent.kind != AgentKind::SemiSupervised)
+            {
+                continue;
+            }
+            for count in report.counts.iter().filter(|c| listed.contains(&c.entry)) {
+                add(AgentKind::SemiSupervised, count);
+            }
+        }
+
         for node in self.node_map().iter(Direction::Forward, None) {
             let node = node?;
             if node
@@ -333,30 +371,17 @@ impl Store {
             // listing reads the same stored row, so each key counts once.
             let mut seen = HashSet::new();
             for agent in &node.agents {
-                if !seen.insert(agent.key.as_str()) {
+                if agent.kind != AgentKind::Unsupervised || !seen.insert(agent.key.as_str()) {
                     continue;
                 }
-                match agent.kind {
-                    AgentKind::SemiSupervised => {
-                        let key = tables::engine_instance_key(node.id, &agent.key);
-                        if let Some(report) = exclusion_counts.get(&key)? {
-                            add(agent.kind, &report.counts);
-                        }
+                let instance = ModelInstance {
+                    node_id: node.id,
+                    agent_key: agent.key.clone(),
+                };
+                if let Some(row) = engine_instances.get(&instance)? {
+                    for count in row.statuses.values().flat_map(|status| &status.excluded) {
+                        add(agent.kind, count);
                     }
-                    AgentKind::Unsupervised => {
-                        let instance = ModelInstance {
-                            node_id: node.id,
-                            agent_key: agent.key.clone(),
-                        };
-                        if let Some(row) = engine_instances.get(&instance)? {
-                            for status in row.statuses.values() {
-                                add(agent.kind, &status.excluded);
-                            }
-                        }
-                    }
-                    AgentKind::Sensor
-                    | AgentKind::TimeSeriesGenerator
-                    | AgentKind::LogCollector => {}
                 }
             }
         }
@@ -369,6 +394,28 @@ impl Store {
                 count,
             })
             .collect())
+    }
+
+    /// Returns the customer the counts of a report from an engine on node
+    /// `node_id` are for: that of the node's applied profile, or `None` if it
+    /// has none.
+    ///
+    /// The node is read for update within `txn`, so a concurrent move of the
+    /// node to another customer conflicts with the write of the report.
+    pub(crate) fn customer_of_report(
+        &self,
+        txn: &Transaction<OptimisticTransactionDB>,
+        node_id: u32,
+    ) -> Result<Option<u32>> {
+        let profile = self
+            .states
+            .nodes()
+            .applied_profile_in_transaction(node_id, txn)?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_CUSTOMER_READ.take() {
+            hook(self);
+        }
+        Ok(profile.map(|profile| profile.customer_id))
     }
 
     /// Changes the record of `instance` with `change`, in a transaction that
@@ -401,6 +448,18 @@ impl Store {
             Ok(())
         })
     }
+}
+
+/// A hook the tests run between the read of a report's customer and the
+/// commit of the report.
+#[cfg(test)]
+pub(crate) type CustomerReadHook = Box<dyn FnOnce(&Store)>;
+
+#[cfg(test)]
+thread_local! {
+    /// The hook the next report stored on this thread runs, once.
+    pub(crate) static AFTER_CUSTOMER_READ: std::cell::Cell<Option<CustomerReadHook>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Returns whether the agent row at `key`, read for update within `txn`, is
@@ -2295,10 +2354,10 @@ mod tests {
         agents
     }
 
-    /// Returns the number of rows in the `engine exclusion counts` family.
+    /// Returns the number of rows in the `engine exclusion reports` family.
     fn exclusion_count_rows(store: &Store) -> usize {
         let db = store.states.db();
-        let cf = db.cf_handle(tables::ENGINE_EXCLUSION_COUNTS).unwrap();
+        let cf = db.cf_handle(tables::ENGINE_EXCLUSION_REPORTS).unwrap();
         db.iterator_cf(cf, rocksdb::IteratorMode::Start).count()
     }
 
@@ -2402,11 +2461,17 @@ mod tests {
 
     /// Stores a report for both Semi-supervised Engine agents of `node`.
     fn populate_hogs(store: &Store, node: &Node) {
+        populate_hogs_with(store, node, 1);
+    }
+
+    /// Stores a report that counts 5 for `entry` for both Semi-supervised
+    /// Engine agents of `node`.
+    fn populate_hogs_with(store: &Store, node: &Node, entry: u64) {
         for key in [HOG, OTHER_HOG] {
             store
                 .set_engine_exclusion_report(
                     &instance(node.id, key),
-                    &report(vec![excluded(1, 14, 5)]),
+                    &report(vec![excluded(entry, 14, 5)]),
                 )
                 .unwrap();
         }
@@ -2526,10 +2591,245 @@ mod tests {
         node
     }
 
+    /// Replaces the exclusion list of customer `customer_id` with entries of
+    /// the ids given.
+    fn set_exclusion_list(store: &Store, customer_id: u32, ids: &[u64]) {
+        let entries = ids
+            .iter()
+            .map(|id| crate::NetworkListEntry {
+                id: *id,
+                name: format!("entry {id}"),
+                group: crate::HostNetworkGroup::new(Vec::new(), Vec::new(), Vec::new()),
+            })
+            .collect();
+        store
+            .network_lists_map()
+            .replace(customer_id, 1, entries, Vec::new())
+            .unwrap();
+    }
+
+    fn profile_of(customer_id: u32, hostname: &str) -> NodeProfile {
+        NodeProfile {
+            customer_id,
+            ..profile(hostname)
+        }
+    }
+
+    /// Moves `node` to customer `customer_id`, returning it as stored.
+    fn move_node(store: &Store, node: &Node, customer_id: u32) -> Node {
+        let mut moved = node.clone();
+        moved.profile.as_mut().unwrap().customer_id = customer_id;
+        update(store, node, &moved).unwrap()
+    }
+
+    /// The totals of a customer whose Semi-supervised Engines counted
+    /// `counts`.
+    fn hog_totals(counts: &[(u64, i8, u64)]) -> Vec<EngineExclusionTotal> {
+        counts
+            .iter()
+            .map(|(entry, day, count)| total(AgentKind::SemiSupervised, *entry, *day, *count))
+            .collect()
+    }
+
+    #[test]
+    fn exclusion_reports_stay_with_the_customer_they_were_stored_for() {
+        let t = setup_store();
+        let store = &t.store;
+        set_exclusion_list(store, 7, &[70, 71]);
+        set_exclusion_list(store, 8, &[80]);
+        let node =
+            insert_node_with_profiles(store, "a", Some(profile_of(7, "a")), None, hog_agents());
+        let other =
+            insert_node_with_profiles(store, "b", Some(profile_of(8, "b")), None, hog_agents());
+        let hog = instance(node.id, HOG);
+        let before = report(vec![excluded(70, 14, 5), excluded(71, 14, 6)]);
+        store.set_engine_exclusion_report(&hog, &before).unwrap();
+        store
+            .set_engine_exclusion_report(
+                &instance(other.id, HOG),
+                &report(vec![excluded(80, 14, 1)]),
+            )
+            .unwrap();
+
+        // Until its first report after the move, the node's counts are 7's.
+        let node = move_node(store, &node, 8);
+        assert_eq!(
+            store.engine_exclusion_totals(7).unwrap(),
+            hog_totals(&[(70, 14, 5), (71, 14, 6)])
+        );
+        assert_eq!(
+            store.engine_exclusion_totals(8).unwrap(),
+            hog_totals(&[(80, 14, 1)])
+        );
+
+        // The engine reports its earlier counts on: they are in neither
+        // customer's totals, as the report is 8's and the entries are 7's.
+        let after = report(vec![
+            excluded(70, 14, 5),
+            excluded(71, 14, 6),
+            excluded(80, 14, 2),
+            excluded(80, 15, u64::MAX),
+        ]);
+        store.set_engine_exclusion_report(&hog, &after).unwrap();
+        assert_eq!(store.engine_exclusion_report(&hog).unwrap(), Some(after));
+        assert_eq!(
+            store.engine_exclusion_totals(7).unwrap(),
+            Vec::<EngineExclusionTotal>::new()
+        );
+        assert_eq!(
+            store.engine_exclusion_totals(8).unwrap(),
+            hog_totals(&[(80, 14, 3), (80, 15, u64::MAX)])
+        );
+
+        // Removing the agent removes its report from the totals.
+        update(store, &node, &without_agent(&node, HOG)).unwrap();
+        assert_eq!(
+            store.engine_exclusion_totals(8).unwrap(),
+            hog_totals(&[(80, 14, 1)])
+        );
+    }
+
+    #[test]
+    fn exclusion_totals_of_hog_count_only_listed_entries() {
+        let t = setup_store();
+        let store = &t.store;
+        let node = insert_node_at(store, "a", "a", hog_agents());
+        let node = set_engine_excluded(
+            store,
+            &node,
+            "a",
+            [vec![excluded(10, 14, 4), excluded(11, 14, 2)], Vec::new()],
+        );
+        let hog = instance(node.id, HOG);
+        let sent = report(vec![excluded(10, 14, 5), excluded(11, 14, 6)]);
+        store.set_engine_exclusion_report(&hog, &sent).unwrap();
+        // Those of the Unsupervised Engine count whether listed or not.
+        let unsupervised = [
+            total(AgentKind::Unsupervised, 10, 14, 4),
+            total(AgentKind::Unsupervised, 11, 14, 2),
+        ];
+        let expected = |counts: &[(u64, i8, u64)]| {
+            let mut totals = unsupervised.to_vec();
+            totals.extend(hog_totals(counts));
+            totals
+        };
+
+        // Without a stored list, and with an empty one.
+        assert_eq!(store.engine_exclusion_totals(1).unwrap(), expected(&[]));
+        set_exclusion_list(store, 1, &[]);
+        assert_eq!(store.engine_exclusion_totals(1).unwrap(), expected(&[]));
+        set_exclusion_list(store, 1, &[11, 10]);
+        assert_eq!(
+            store.engine_exclusion_totals(1).unwrap(),
+            expected(&[(10, 14, 5), (11, 14, 6)])
+        );
+        // An entry taken out of the list no longer has a total.
+        set_exclusion_list(store, 1, &[11]);
+        assert_eq!(
+            store.engine_exclusion_totals(1).unwrap(),
+            expected(&[(11, 14, 6)])
+        );
+        assert_eq!(store.engine_exclusion_report(&hog).unwrap(), Some(sent));
+
+        // The report of an agent that is no Semi-supervised Engine any more
+        // is in no total.
+        let changed = with_agent(&node, HOG, |a| a.kind = AgentKind::LogCollector);
+        update(store, &node, &changed).unwrap();
+        assert_eq!(store.engine_exclusion_totals(1).unwrap(), expected(&[]));
+    }
+
+    #[test]
+    fn an_exclusion_report_racing_the_move_of_its_node_is_one_customers() {
+        let t = setup_store();
+        let store = &t.store;
+        set_exclusion_list(store, 7, &[10, 11]);
+        set_exclusion_list(store, 8, &[10, 11]);
+        let node =
+            insert_node_with_profiles(store, "a", Some(profile_of(7, "a")), None, hog_agents());
+        let hog = instance(node.id, HOG);
+        let no_totals = Vec::<EngineExclusionTotal>::new();
+
+        // The node moves after the report read its customer.
+        let before_move = node.clone();
+        AFTER_CUSTOMER_READ.set(Some(Box::new(move |store| {
+            move_node(store, &before_move, 8);
+        })));
+        let first = report(vec![excluded(10, 14, 5), excluded(11, 14, 6)]);
+        store.set_engine_exclusion_report(&hog, &first).unwrap();
+        assert_eq!(store.engine_exclusion_totals(7).unwrap(), no_totals);
+        assert_eq!(
+            store.engine_exclusion_totals(8).unwrap(),
+            hog_totals(&[(10, 14, 5), (11, 14, 6)])
+        );
+
+        // The report is stored while the move back is about to be committed.
+        let moved = stored_node(store, node.id);
+        let second = report(vec![excluded(10, 14, 50), excluded(11, 14, 60)]);
+        let sent = Cell::new(false);
+        let mut nodes = store.node_map();
+        nodes.set_before_commit_hook(Some(Box::new(|| {
+            if !sent.replace(true) {
+                store.set_engine_exclusion_report(&hog, &second)?;
+            }
+            Ok(())
+        })));
+        nodes
+            .update(node.id, &moved.into(), &node.clone().into())
+            .unwrap();
+        assert!(sent.get());
+        assert_eq!(store.engine_exclusion_totals(7).unwrap(), no_totals);
+        assert_eq!(
+            store.engine_exclusion_totals(8).unwrap(),
+            hog_totals(&[(10, 14, 50), (11, 14, 60)])
+        );
+    }
+
+    #[test]
+    fn removing_the_exclusion_reports_of_a_customer_leaves_the_others() {
+        let t = setup_store();
+        let store = &t.store;
+        set_exclusion_list(store, 7, &[10]);
+        set_exclusion_list(store, 8, &[10]);
+        let seven =
+            insert_node_with_profiles(store, "a", Some(profile_of(7, "a")), None, hog_agents());
+        let eight =
+            insert_node_with_profiles(store, "b", Some(profile_of(8, "b")), None, hog_agents());
+        let unowned = insert_node(store, "c", hog_agents());
+        for node in [&seven, &eight, &unowned] {
+            populate_hogs_with(store, node, 10);
+        }
+        // The nodes swap customers; the reports stay with theirs.
+        move_node(store, &seven, 8);
+        move_node(store, &eight, 7);
+
+        assert_eq!(store.remove_customer_engine_counts(7).unwrap(), (0, 2));
+        for (node, kept) in [(&seven, false), (&eight, true), (&unowned, true)] {
+            for key in [HOG, OTHER_HOG] {
+                let stored = store
+                    .engine_exclusion_report(&instance(node.id, key))
+                    .unwrap();
+                assert_eq!(stored.is_some(), kept, "{} {key}", node.name);
+            }
+        }
+        assert_eq!(
+            store.engine_exclusion_totals(7).unwrap(),
+            Vec::<EngineExclusionTotal>::new()
+        );
+        assert_eq!(
+            store.engine_exclusion_totals(8).unwrap(),
+            hog_totals(&[(10, 14, 10)])
+        );
+
+        assert_eq!(store.remove_customer_engine_counts(7).unwrap(), (0, 0));
+        assert_eq!(exclusion_count_rows(store), 4);
+    }
+
     #[test]
     fn exclusion_totals_sum_each_engine_kind_apart_per_customer() {
         let t = setup_store();
         let store = &t.store;
+        set_exclusion_list(store, 1, &[10, 12, 13]);
+        set_exclusion_list(store, 2, &[10]);
         let customer_2 = NodeProfile {
             customer_id: 2,
             description: String::new(),
@@ -2629,6 +2929,7 @@ mod tests {
     fn exclusion_totals_count_an_agent_listed_twice_once() {
         let t = setup_store();
         let store = &t.store;
+        set_exclusion_list(store, 1, &[10]);
         let node = insert_node_at(store, "a", "a", hog_agents());
         let node = set_engine_excluded(
             store,
