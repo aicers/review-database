@@ -94,7 +94,9 @@ impl Fixture {
 fn the_flag_and_its_role_end_with_the_history_and_come_back() {
     let f = classified();
     let device = f.lasting_device();
+    let version = f.device(device).version;
     f.serves(m(1), 11);
+    assert_eq!(f.device(device).version, version + 1);
     assert!(f.flag(device));
     assert_eq!(f.roles_of(device), [DaiDeviceRole::DhcpServer]);
     assert_eq!(f.latest_values(device), gained());
