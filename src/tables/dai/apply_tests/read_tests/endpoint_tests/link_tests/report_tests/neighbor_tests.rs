@@ -135,6 +135,21 @@ fn only_claimed_in_two_slots_takes_an_address_a_report_holds() {
 }
 
 #[test]
+fn only_claimed_counts_toward_taking_an_address_a_report_holds() {
+    for claim in [DaiNeighborClaim::Confirmed, TENTATIVE] {
+        let (mut w, device) = with_endpoint();
+        w.reports(1, V, 10, 40);
+        seen(&w, 2, claim, 45);
+        seen(&w, 2, CLAIMED, 51);
+        assert_eq!(w.held(V), [(10, 90, SELF, device)], "{claim:?}");
+        seen(&w, 2, CLAIMED, 56);
+        let held = [(10, 56, SELF, device), (56, 116, NDP, w.owner(2))];
+        assert_eq!(w.held(V), held, "{claim:?}");
+        w.assert_recomputes(V);
+    }
+}
+
+#[test]
 fn the_rows_decide_anew_whether_a_confirmed_opens_a_binding() {
     // A report of another endpoint, which no longer holds the address, starts before.
     let (mut w, _) = with_endpoint();

@@ -743,6 +743,15 @@ fn a_router_that_answers_for_another_is_never_bound() {
     assert_eq!(f.held(), []);
     f.ndp(1, Confirmed, 21);
     assert_eq!(f.held(), [(21, 81, 1, false)]);
+
+    // Nor does an answer with the flag open one after an answer without it.
+    let c = f.at(&temporary(1));
+    c.ndp(1, Confirmed, 1);
+    c.observed(&of_router(ndp(1, &c.addr, Confirmed)), 6);
+    assert_eq!(c.held(), []);
+    c.ndp(1, Confirmed, 11);
+    assert_eq!(c.held(), [(11, 71, 1, false)]);
+    c.assert_keeps();
 }
 
 #[test]
