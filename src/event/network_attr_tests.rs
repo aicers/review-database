@@ -15,11 +15,17 @@ use strum::IntoEnumIterator;
 use self::Operand::{Bool, SInt, Text, UInt};
 use super::{
     fixture::{SENSOR, kind_of, raw_event_event, stored, time},
-    network_fixture::{FIRST_CHANNEL_VLAN, FIRST_VLAN, INPUT_PORT, network_bodies, origin_mut},
+    network_fixture::{
+        FIRST_CHANNEL_VLAN, FIRST_VLAN, INPUT_PORT, NUMBER_FIELDS, body_of, network_bodies,
+        origin_mut,
+    },
     triage::{AttrValue, attr_value},
 };
 use crate::{
-    AttrCmpKind::{self, Contain, Equal, Greater, NotContain, NotEqual},
+    AttrCmpKind::{
+        self, CloseRange, Contain, Equal, Greater, GreaterOrEqual, LeftOpenRange, Less,
+        LessOrEqual, NotCloseRange, NotContain, NotEqual, NotOpenRange, OpenRange, RightOpenRange,
+    },
     PacketAttr, Response, ResponseKind, TriagePolicyInput, ValueKind,
 };
 
@@ -201,6 +207,7 @@ fn every_attribute_of_every_network_kind_reads_its_field() {
                     (Body, &format!("raw {:?}", b"synthetic body")),
                     (State, "text done"),
                     (FileSha256, "texts http-hash-a||http-hash-c"),
+                    (OmittedFiles, "uint 333"),
                 ]
             ),
             RawEventKind::Rdp => check_network!(
@@ -294,6 +301,8 @@ fn every_attribute_of_every_network_kind_reads_its_field() {
                     (Reason, "uints 357"),
                     (RequestContextId, "uints 1|2"),
                     (RequestOpnum, "uints 15|16"),
+                    (OmittedContexts, "uint 358"),
+                    (OmittedRequests, "uint 359"),
                 ]
             ),
             RawEventKind::Ftp => check_network!(
@@ -317,6 +326,7 @@ fn every_attribute_of_every_network_kind_reads_its_field() {
                     (CommandTime, "ints 1700000000000000363|0"),
                     (FileSha256, "texts ftp-hash|"),
                     (CommandUser, "texts command-user|"),
+                    (Part, "uint 366"),
                 ]
             ),
             RawEventKind::Mqtt => check_network!(
@@ -331,6 +341,7 @@ fn every_attribute_of_every_network_kind_reads_its_field() {
                     (ConnackReason, "uint 3"),
                     (Subscribe, "texts topic/a|topic/b"),
                     (SubackReason, "uints 1|2"),
+                    (OmittedSubscriptions, "uint 346"),
                 ]
             ),
             RawEventKind::Ldap => check_network!(
@@ -347,6 +358,7 @@ fn every_attribute_of_every_network_kind_reads_its_field() {
                     (Object, "texts object-a|object-b"),
                     (Argument, "texts argument-a|argument-b"),
                     (Times, "ints 1700000000000000372|-373"),
+                    (OmittedOperations, "uint 374"),
                 ]
             ),
             RawEventKind::Tls => check_network!(
@@ -423,6 +435,7 @@ fn every_attribute_of_every_network_kind_reads_its_field() {
                 [
                     (ReadFiles, "texts read-a|read-b"),
                     (WriteFiles, "texts write-a"),
+                    (Part, "uint 401"),
                 ]
             ),
             RawEventKind::Bootp => check_network!(
@@ -551,6 +564,17 @@ enum Operand<'a> {
 /// Returns whether a policy condition on the attribute named `name` matches
 /// an event about `body`.
 fn is_matched(body: &RawEventBody, name: &str, cmp_kind: AttrCmpKind, operand: Operand) -> bool {
+    is_matched_by(body, name, cmp_kind, operand, None)
+}
+
+/// [`is_matched`] with a second value, that of a range.
+fn is_matched_by(
+    body: &RawEventBody,
+    name: &str,
+    cmp_kind: AttrCmpKind,
+    operand: Operand,
+    second: Option<u64>,
+) -> bool {
     fn serialize<T: Serialize>(value: &T) -> Vec<u8> {
         bincode::DefaultOptions::new().serialize(value).unwrap()
     }
@@ -570,7 +594,7 @@ fn is_matched(body: &RawEventBody, name: &str, cmp_kind: AttrCmpKind, operand: O
             value_kind,
             cmp_kind,
             first_value,
-            second_value: None,
+            second_value: second.map(|value| serialize(&value)),
             weight: Some(1.0),
         }],
         score: Vec::new(),
@@ -677,14 +701,6 @@ fn arp_vlan_conditions_read_only_the_vlan_of_the_original_network() {
             );
         }
     }
-}
-
-/// Returns the filled body of `kind`.
-fn body_of(kind: RawEventKind) -> RawEventBody {
-    network_bodies()
-        .into_iter()
-        .find(|body| kind_of(body) == kind)
-        .unwrap()
 }
 
 /// Returns the filled SMB body.
@@ -894,6 +910,79 @@ fn unknown_values_are_read_as_stored() {
         (SmbAttr::Status, u64::from(u32::MAX)),
     ] {
         assert!(is_matched(&body, &attr.to_string(), Equal, UInt(value)));
+    }
+}
+
+/// Each part number and count of omitted entries is read from its own field,
+/// up to the maximum of its type and with its unknown value like any other.
+#[test]
+fn part_numbers_and_omitted_counts_read_their_own_field() {
+    for field in &NUMBER_FIELDS {
+        let name = field.attr;
+        for value in [field.filled, field.unknown, field.max] {
+            let mut body = body_of(field.kind);
+            (field.set)(&mut body, value);
+            for other in NUMBER_FIELDS
+                .iter()
+                .filter(|other| other.kind == field.kind)
+            {
+                let want = if other.attr == name {
+                    value
+                } else {
+                    other.filled
+                };
+                assert_eq!(
+                    describe(&read(&body, other.attr).unwrap()),
+                    format!("uint {want}"),
+                    "{:?} {} with {name} {value}",
+                    field.kind,
+                    other.attr
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn part_numbers_and_omitted_counts_match_equal_not_equal_and_range_conditions() {
+    for field in &NUMBER_FIELDS {
+        for value in [field.filled, field.unknown, field.max] {
+            let mut body = body_of(field.kind);
+            (field.set)(&mut body, value);
+            let context = format!("{:?} {} {value}", field.kind, field.attr);
+            let is = |cmp_kind, first| is_matched(&body, field.attr, cmp_kind, UInt(first));
+            let is_in = |cmp_kind, first, second| {
+                is_matched_by(&body, field.attr, cmp_kind, UInt(first), Some(second))
+            };
+
+            assert!(is(Equal, value), "{context}");
+            assert!(!is(NotEqual, value), "{context}");
+            assert!(is(GreaterOrEqual, value), "{context}");
+            assert!(is(LessOrEqual, value), "{context}");
+            assert!(!is(Greater, value), "{context}");
+            assert!(!is(Less, value), "{context}");
+            assert!(is_in(CloseRange, value, value), "{context}");
+            assert!(!is_in(NotCloseRange, value, value), "{context}");
+            if let Some(below) = value.checked_sub(1) {
+                assert!(!is(Equal, below), "{context}");
+                assert!(is(NotEqual, below), "{context}");
+                assert!(is(Greater, below), "{context}");
+                assert!(is_in(LeftOpenRange, below, value), "{context}");
+                assert!(!is_in(RightOpenRange, below, value), "{context}");
+                assert!(!is_in(OpenRange, below, value), "{context}");
+            }
+            if let Some(above) = value.checked_add(1) {
+                assert!(!is(Equal, above), "{context}");
+                assert!(is(NotEqual, above), "{context}");
+                assert!(is(Less, above), "{context}");
+                assert!(is_in(RightOpenRange, value, above), "{context}");
+                assert!(!is_in(LeftOpenRange, value, above), "{context}");
+                if let Some(below) = value.checked_sub(1) {
+                    assert!(is_in(OpenRange, below, above), "{context}");
+                    assert!(!is_in(NotOpenRange, below, above), "{context}");
+                }
+            }
+        }
     }
 }
 

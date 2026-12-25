@@ -173,6 +173,7 @@ pub(crate) fn http_body(orig: IpAddr, resp: IpAddr) -> RawEventBody {
         accept_language: String::new(),
         pragma: String::new(),
         file_sha256: Vec::new(),
+        omitted_files: 0,
         origin: CaptureOrigin::default(),
     })
 }
