@@ -1050,3 +1050,54 @@ fn a_refusal_and_a_check_are_of_a_state_no_other_write_changed_meanwhile() {
         }
     }
 }
+
+#[test]
+fn an_assignment_that_races_a_site_write_is_kept() {
+    for race in 0..4 {
+        for fixed in [false, true] {
+            let f = setup();
+            let id = f.save("p", &[A], None).unwrap();
+            if fixed {
+                open_policies(f.db()).fix(id).unwrap();
+            }
+            let seoul = f.create("Seoul", &[], at(0, 0)).unwrap();
+            let assignee = generator(&f);
+            let mut expected = f.policy(id);
+            assert_eq!(expected.assignee, None);
+            expected.site_history.push(PolicySite {
+                effective_time: at(15, 0),
+                site: seoul.clone(),
+            });
+            expected.site.clone_from(&seoul);
+            expected.state = PolicyState::Fixed;
+            expected.assignee = Some(assignee.clone());
+            let assign = move |db: &OptimisticTransactionDB| {
+                open_policies(db).assign(id, Some(&assignee), true).unwrap();
+            };
+            match race {
+                // The assignment commits after the site write has written the
+                // policy, and before it commits.
+                0 => {
+                    set_before_commit_hook(Box::new(assign));
+                    move_a(f.db(), &seoul);
+                }
+                // It commits after the site write has judged the policy, and
+                // before it reads it again to move it.
+                1 => {
+                    set_after_checks_hook(Box::new(assign));
+                    move_a(f.db(), &seoul);
+                }
+                // The site write commits after the assignment has read the
+                // policy, and before it writes it or before it commits.
+                _ => {
+                    let points = [HookPoint::PolicyUses, HookPoint::PolicyCommit];
+                    let token = seoul.clone();
+                    set_hook(points[race - 2], move |db| move_a(db, &token));
+                    assign(f.db());
+                }
+            }
+            assert_eq!(f.policies(), [expected], "race {race}, fixed {fixed}");
+            assert_eq!(f.stored(&seoul).sensors, names(&[A]));
+        }
+    }
+}
