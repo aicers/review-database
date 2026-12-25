@@ -483,6 +483,42 @@ fn a_node_from_before_the_table_keeps_all_its_time() {
 }
 
 #[test]
+fn a_node_from_before_the_table_takes_over_only_the_time_common_to_both_names() {
+    let f = Fixture::new();
+    let other = f.put(150, &node(A, "h2"));
+    f.move_to(250, other, B);
+    f.remove(300, other);
+    let id = f.put_before_the_table(&node(A, "h"));
+    f.rename(400, id, "h2");
+    assert_eq!(f.history("h"), [(i64::MIN, Some(A))]);
+    assert_eq!(
+        f.history("h2"),
+        [
+            (i64::MIN, None),
+            (150, Some(A)),
+            (250, None),
+            (400, Some(A))
+        ]
+    );
+}
+
+#[test]
+fn a_name_without_an_entry_that_two_customers_give_belongs_to_nobody() {
+    let f = Fixture::new();
+    f.put_before_the_table(&node(A, "h"));
+    f.put_before_the_table(&node(B, "other"));
+    // No write of a node lets two share a hostname, so the row is written as is.
+    let nodes = Map::open(f.table().map.db, crate::tables::NODES).unwrap();
+    let row = nodes.get(b"other").unwrap().unwrap();
+    let mut inner: crate::tables::InnerNode = crate::tables::deserialize(row.as_ref()).unwrap();
+    inner.profile = Some(profile_of(B, "h"));
+    let row = crate::tables::serialize(&inner).unwrap();
+    nodes.put(b"other", &row).unwrap();
+    assert_eq!(f.parts(A, "h"), []);
+    assert_eq!(f.parts(B, "h"), []);
+}
+
+#[test]
 fn a_time_not_after_the_latest_entry_is_put_after_it() {
     let f = Fixture::new();
     let id = f.put(100, &node(A, "h"));
@@ -634,8 +670,14 @@ fn a_forgotten_customer_leaves_closed_time() {
     // One that has none.
     f.table().forget_customer(99).unwrap();
 
+    // Removing the node of a forgotten customer does not name it again.
+    f.remove(400, both);
+    f.put(400, &node(C, "both"));
+    assert_eq!(
+        f.history("both"),
+        [(100, None), (200, Some(B)), (300, None), (400, Some(C))]
+    );
     // Closed time stays closed to the next customer.
-    f.move_to(400, both, C);
     assert_eq!(f.parts(C, "both"), [(400, i64::MAX)]);
 }
 
