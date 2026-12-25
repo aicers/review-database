@@ -148,6 +148,53 @@ impl Fixture {
             .registered_since
     }
 
+    /// Returns the sensors of `customer_id`, after checking that the read for
+    /// one name gives the same for every name there is.
+    fn sensors(&self, customer_id: u32) -> Vec<CustomerSensor> {
+        let sensors = self.store.sensors_of_customer(customer_id).unwrap();
+        assert!(sensors.is_sorted_by(|a, b| a.sensor < b.sensor));
+        let table = self.table();
+        let mut names: BTreeSet<String> = table
+            .map
+            .db
+            .iterator_cf(table.map.cf, IteratorMode::Start)
+            .map(|row| String::from_utf8(row.unwrap().0.into()).unwrap())
+            .collect();
+        let snapshot = table.map.db.snapshot();
+        let given = table
+            .nodes()
+            .unwrap()
+            .sensor_names_in_snapshot(&snapshot)
+            .unwrap();
+        names.extend(given.into_iter().map(|(_, name)| name));
+        for listed in &sensors {
+            assert!(names.contains(&listed.sensor));
+        }
+        for name in names {
+            let one = table.parts(customer_id, &name, ALL).unwrap();
+            let Some(listed) = sensors.iter().find(|listed| listed.sensor == name) else {
+                assert_eq!(one.parts, [], "{name} is not listed");
+                continue;
+            };
+            let parts: Vec<Range<i64>> = listed
+                .parts
+                .iter()
+                .map(|part| part.start.unwrap_or(ALL.start)..part.end.unwrap_or(ALL.end))
+                .collect();
+            assert_eq!(parts, one.parts, "{name}");
+            assert_eq!(listed.registered, one.registered_since, "{name}");
+        }
+        sensors
+    }
+
+    /// Stores a node of `customer_id` that gives the name of `hostname`, which
+    /// may be in use, without a history. No write of a node lets two share a
+    /// hostname, so the row is written as is.
+    fn put_sharing(&self, customer_id: u32, name: &str, hostname: &str) {
+        self.put_before_the_table(&node(customer_id, name));
+        self.write_profile(name, profile_of(customer_id, hostname));
+    }
+
     /// Stores a node as one stored before the table existed.
     fn put_before_the_table(&self, node: &Node) -> u32 {
         let id = self.put(1, node);
@@ -164,6 +211,25 @@ impl Fixture {
 
 fn sensor(hostname: &str) -> String {
     format!("piglet.{hostname}")
+}
+
+/// The entry of a sensor in the answer for a customer, its parts as their
+/// starts and ends.
+fn listed(
+    hostname: &str,
+    current: bool,
+    registered: Option<i64>,
+    parts: &[(Option<i64>, Option<i64>)],
+) -> CustomerSensor {
+    CustomerSensor {
+        sensor: sensor(hostname),
+        current,
+        registered,
+        parts: parts
+            .iter()
+            .map(|&(start, end)| CustomerSensorPart { start, end })
+            .collect(),
+    }
 }
 
 fn profile(node: &mut Node) -> &mut NodeProfile {
@@ -894,8 +960,7 @@ fn a_node_from_before_the_table_opens_no_time_of_another_customer() {
 fn a_name_without_an_entry_that_two_customers_give_belongs_to_nobody() {
     let f = Fixture::new();
     f.put_before_the_table(&node(A, "h"));
-    f.put_before_the_table(&node(B, "other"));
-    f.write_profile("other", profile_of(B, "h"));
+    f.put_sharing(B, "other", "h");
     assert_eq!(f.parts(A, "h"), []);
     assert_eq!(f.parts(B, "h"), []);
 }
@@ -1172,4 +1237,325 @@ fn parts_that_touch_are_joined() {
     let row = crate::tables::serialize(&history.to_vec()).unwrap();
     f.table().map.put(sensor("h").as_bytes(), &row).unwrap();
     assert_eq!(f.parts(A, "h"), [(100, 300), (400, i64::MAX)]);
+}
+
+/// How a test moves a sensor to another customer. Together they use each of the
+/// four writes of nodes.
+#[derive(Clone, Copy, Debug)]
+enum Move {
+    Update,
+    EngineDocuments,
+    RemoveAndPut,
+}
+
+impl Fixture {
+    /// Moves the sensor of node `id` to `customer_id`, and returns the ID of its
+    /// node from then on.
+    fn move_by(&self, how: Move, time: i64, id: u32, customer_id: u32) -> u32 {
+        match how {
+            Move::Update => self.move_to(time, id, customer_id),
+            Move::EngineDocuments => {
+                let (old, new) = self.edited(id, |node| profile(node).customer_id = customer_id);
+                self.nodes(time)
+                    .update_with_engine_documents(id, &old, &new, &[])
+                    .unwrap();
+            }
+            Move::RemoveAndPut => {
+                let hostname = self.stored(id).profile.unwrap().hostname;
+                self.remove(time, id);
+                return self.put(time, &node(customer_id, &hostname));
+            }
+        }
+        id
+    }
+}
+
+#[test]
+fn each_customer_lists_a_moved_sensor_with_its_own_time() {
+    for how in [Move::Update, Move::EngineDocuments, Move::RemoveAndPut] {
+        let f = Fixture::new();
+        let id = f.put(100, &node(A, "h"));
+        let new = |current, parts: &[_]| [listed("h", current, Some(100), parts)];
+        assert_eq!(f.sensors(A), new(true, &[(Some(100), None)]), "{how:?}");
+        assert_eq!(f.sensors(B), [], "{how:?}");
+
+        let id = f.move_by(how, 200, id, B);
+        let first = (Some(100), Some(200));
+        assert_eq!(f.sensors(A), new(false, &[first]), "{how:?}");
+        assert_eq!(f.sensors(B), new(true, &[(Some(200), None)]), "{how:?}");
+
+        let id = f.move_by(how, 300, id, A);
+        let second = (Some(200), Some(300));
+        assert_eq!(f.sensors(A), new(true, &[first, (Some(300), None)]));
+        assert_eq!(f.sensors(B), new(false, &[second]), "{how:?}");
+
+        // Several times more.
+        let id = f.move_by(how, 400, id, B);
+        let id = f.move_by(how, 500, id, A);
+        f.move_by(how, 600, id, B);
+        assert_eq!(
+            f.sensors(A),
+            new(
+                false,
+                &[first, (Some(300), Some(400)), (Some(500), Some(600))]
+            ),
+            "{how:?}"
+        );
+        assert_eq!(
+            f.sensors(B),
+            new(true, &[second, (Some(400), Some(500)), (Some(600), None)]),
+            "{how:?}"
+        );
+        assert_eq!(f.sensors(C), [], "{how:?}");
+    }
+}
+
+#[test]
+fn the_range_of_a_removed_sensor_goes_on_until_another_customer_gets_it() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    f.remove(200, id);
+    let gone = |end| [listed("h", false, Some(100), &[(Some(100), end)])];
+    assert_eq!(f.sensors(A), gone(None));
+    f.put(300, &node(B, "h"));
+    assert_eq!(f.sensors(A), gone(Some(300)));
+
+    // The node stays, but without its sensor agent or its applied profile.
+    let edits: [fn(&mut Node); 2] = [
+        |node| node.agents.clear(),
+        |node| {
+            node.profile_draft = node.profile.take();
+        },
+    ];
+    for edit in edits {
+        let f = Fixture::new();
+        let id = f.put(100, &node(A, "h"));
+        f.edit(200, id, edit);
+        assert_eq!(f.sensors(A), gone(None));
+    }
+}
+
+#[test]
+fn a_renamed_host_is_listed_under_both_names() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    f.move_to(200, id, B);
+    f.rename(300, id, "g");
+    let earlier = [(Some(100), Some(200))];
+    assert_eq!(
+        f.sensors(A),
+        [
+            listed("g", false, Some(100), &earlier),
+            listed("h", false, Some(100), &earlier),
+        ]
+    );
+    f.move_to(400, id, A);
+    assert_eq!(
+        f.sensors(B),
+        [
+            listed("g", false, Some(100), &[(Some(200), Some(400))]),
+            listed("h", false, Some(100), &[(Some(200), None)]),
+        ]
+    );
+    assert_eq!(
+        f.sensors(A),
+        [
+            listed("g", true, Some(100), &[earlier[0], (Some(400), None)]),
+            listed("h", false, Some(100), &earlier),
+        ]
+    );
+}
+
+#[test]
+fn a_name_closed_by_a_change_of_hostname_and_customer_is_listed_with_an_end() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    f.move_and_rename(200, id, B, "g");
+    let earlier = [(Some(100), Some(200))];
+    // No other customer has the old name, but it is closed.
+    assert_eq!(
+        f.sensors(A),
+        [
+            listed("g", false, Some(100), &earlier),
+            listed("h", false, Some(100), &earlier),
+        ]
+    );
+    assert_eq!(
+        f.sensors(B),
+        [listed("g", true, Some(100), &[(Some(200), None)])]
+    );
+}
+
+#[test]
+fn a_sensor_from_before_the_table_is_listed_without_start_and_end() {
+    let f = Fixture::new();
+    f.put(100, &node(A, "z"));
+    f.put(100, &node(A, "b"));
+    let id = f.put_before_the_table(&node(A, "m"));
+    // Sorted among the names that have a history.
+    assert_eq!(
+        f.sensors(A),
+        [
+            listed("b", true, Some(100), &[(Some(100), None)]),
+            listed("m", true, None, &[(None, None)]),
+            listed("z", true, Some(100), &[(Some(100), None)]),
+        ]
+    );
+    assert_eq!(f.sensors(B), []);
+
+    f.move_to(200, id, B);
+    assert_eq!(
+        f.sensors(A).get(1),
+        Some(&listed("m", false, None, &[(None, Some(200))]))
+    );
+    assert_eq!(
+        f.sensors(B),
+        [listed("m", true, None, &[(Some(200), None)])]
+    );
+}
+
+#[test]
+fn a_shared_name_is_listed_only_by_its_history() {
+    let f = Fixture::new();
+    f.put_before_the_table(&node(A, "h"));
+    f.put_sharing(B, "other", "h");
+    f.put(100, &node(B, "b"));
+    assert_eq!(f.sensors(A), []);
+    assert_eq!(
+        f.sensors(B),
+        [listed("b", true, Some(100), &[(Some(100), None)])]
+    );
+
+    // Two nodes of one customer leave no doubt.
+    f.put_before_the_table(&node(C, "c"));
+    f.put_sharing(C, "c2", "c");
+    assert_eq!(f.sensors(C), [listed("c", true, None, &[(None, None)])]);
+
+    // With a history, that decides.
+    f.put(100, &node(A, "a"));
+    f.put_sharing(B, "b2", "a");
+    assert_eq!(
+        f.sensors(A),
+        [listed("a", true, Some(100), &[(Some(100), None)])]
+    );
+    assert_eq!(
+        f.sensors(B).first(),
+        Some(&listed("a", true, Some(100), &[]))
+    );
+}
+
+#[test]
+fn a_forgotten_customer_lists_only_what_its_nodes_still_give() {
+    let f = Fixture::new();
+    f.put(100, &node(A, "now"));
+    let earlier = f.put(100, &node(A, "earlier"));
+    f.move_to(200, earlier, B);
+    let removed = f.put(100, &node(A, "removed"));
+    f.remove(200, removed);
+    f.put_before_the_table(&node(A, "old"));
+    let back = f.put(100, &node(B, "back"));
+    f.move_to(200, back, A);
+    f.put(100, &node(C, "other"));
+    f.put_before_the_table(&node(C, "old of c"));
+    assert_eq!(f.sensors(A).len(), 5);
+    let others = (f.sensors(B), f.sensors(C));
+    assert_eq!((others.0.len(), others.1.len()), (2, 2));
+
+    f.table().forget_customer(A).unwrap();
+    assert_eq!(
+        f.sensors(A),
+        [
+            listed("back", true, Some(100), &[]),
+            listed("now", true, Some(100), &[]),
+            listed("old", true, None, &[]),
+        ]
+    );
+    assert_eq!((f.sensors(B), f.sensors(C)), others);
+
+    // The next write of the node gives the customer time again.
+    f.edit(300, back, |node| profile(node).description = "x".into());
+    assert_eq!(
+        f.sensors(A).first(),
+        Some(&listed("back", true, Some(100), &[(Some(300), None)]))
+    );
+}
+
+#[test]
+fn a_customer_without_a_sensor_lists_none() {
+    let f = Fixture::new();
+    assert_eq!(f.sensors(A), []);
+    f.put(100, &node(A, "h"));
+    f.put(100, &node_without_sensor(B, "bare"));
+    let mut drafted = node(B, "drafted");
+    drafted.profile_draft = drafted.profile.take();
+    f.put(100, &drafted);
+    assert_eq!(f.sensors(B), []);
+    assert_eq!(f.sensors(99), []);
+}
+
+#[test]
+fn the_sensors_of_a_customer_are_read_as_of_one_moment() {
+    let writes: [fn(&Fixture, u32, u32); 3] = [
+        |f, id, old| {
+            f.move_to(200, id, B);
+            f.move_to(200, old, B);
+        },
+        |f, id, old| {
+            f.remove(200, id);
+            f.remove(200, old);
+            f.put(300, &node(B, "h"));
+            f.put(300, &node(B, "old"));
+        },
+        |f, id, old| {
+            f.rename(200, id, "h2");
+            f.edit(200, old, |node| node.profile = Some(profile_of(B, "old2")));
+            f.put(200, &node(A, "new"));
+        },
+    ];
+    for write in writes {
+        // Before the scan of the nodes, and between it and that of the histories.
+        for at in 1..=2 {
+            let f = Fixture::new();
+            let id = f.put(100, &node(A, "h"));
+            let old = f.put_before_the_table(&node(A, "old"));
+            let before = f.sensors(A);
+            let scans = Cell::new(0);
+            let during = f
+                .table()
+                .sensors_of_customer_with(A, || {
+                    scans.set(scans.get() + 1);
+                    if scans.get() == at {
+                        write(&f, id, old);
+                    }
+                })
+                .unwrap();
+            assert_eq!(scans.get(), 2);
+            assert_eq!(during, before);
+            assert_ne!(f.sensors(A), before);
+        }
+    }
+}
+
+#[test]
+fn listing_the_sensors_of_a_customer_writes_nothing() {
+    let f = Fixture::new();
+    f.put(100, &node(A, "h"));
+    f.put_before_the_table(&node(A, "old"));
+    let sequence = f.table().map.db.latest_sequence_number();
+    f.store.sensors_of_customer(A).unwrap();
+    assert_eq!(f.table().map.db.latest_sequence_number(), sequence);
+}
+
+#[test]
+fn a_history_that_cannot_be_decoded_fails_the_list_of_every_customer() {
+    let f = Fixture::new();
+    f.put(100, &node(A, "h"));
+    f.put(100, &node(B, "broken"));
+    let name = sensor("broken");
+    f.table().map.put(name.as_bytes(), &[0xff]).unwrap();
+    // Whose the time of the name was is unknown, so no answer leaves it out.
+    for customer_id in [A, B, C] {
+        let error = f.store.sensors_of_customer(customer_id).unwrap_err();
+        assert!(error.to_string().contains(&name), "{error}");
+    }
 }
