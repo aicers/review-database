@@ -967,6 +967,8 @@ impl Dai<'_> {
             let row: DayRow = super::super::deserialize(value)?;
             Ok(left_of(key, &row)? != row)
         })?;
+        #[cfg(test)]
+        super::run_prefix_hook(self.db, &self.range_days, super::PrefixStep::Listed);
         for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
                 for (key, _) in chunk {

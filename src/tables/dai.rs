@@ -1366,6 +1366,8 @@ impl<'a> Assignment<'a> {
 type TestHook = Box<dyn FnOnce(&OptimisticTransactionDB)>;
 
 /// The point of [`Dai::delete_prefix`] a [`PrefixHook`] is run at.
+///
+/// [`Dai::delete_range_days`] runs it at [`Listed`](Self::Listed) only.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrefixStep {

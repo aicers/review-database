@@ -2435,6 +2435,24 @@ fn taken_days(f: &Fixture) -> BTreeMap<i32, DayRow> {
         .collect()
 }
 
+/// Returns the range days that a deletion of [`OTHER`] leaves of those of
+/// [`setup_shared_row`]: the late subnets of [`CUSTOMER`].
+fn late_days_of_the_earlier() -> BTreeMap<i32, DayRow> {
+    [
+        (TODAY - 9, net("10.1.0.0/20")),
+        (TODAY - 3, net("10.1.0.0/21")),
+    ]
+    .into_iter()
+    .map(|(date, subnet)| {
+        let row = DayRow {
+            late_subnets: late_of(CUSTOMER, &[subnet]),
+            ..DayRow::default()
+        };
+        (date, row)
+    })
+    .collect()
+}
+
 #[test]
 fn deleting_a_customer_removes_its_late_subnets_of_a_sensor_another_has() {
     let f = setup_shared_row();
@@ -2454,19 +2472,7 @@ fn deleting_a_customer_removes_its_late_subnets_of_a_sensor_another_has() {
 fn deleting_the_customer_of_a_sensor_keeps_the_late_subnets_of_an_earlier_one() {
     let f = setup_shared_row();
     let candidates = f.candidates(CUSTOMER);
-    let expected: BTreeMap<i32, DayRow> = [
-        (TODAY - 9, net("10.1.0.0/20")),
-        (TODAY - 3, net("10.1.0.0/21")),
-    ]
-    .into_iter()
-    .map(|(date, subnet)| {
-        let row = DayRow {
-            late_subnets: late_of(CUSTOMER, &[subnet]),
-            ..DayRow::default()
-        };
-        (date, row)
-    })
-    .collect();
+    let expected = late_days_of_the_earlier();
 
     for _ in 0..2 {
         f.store.delete_dai_customer(OTHER, &[]).unwrap();
@@ -2474,6 +2480,27 @@ fn deleting_the_customer_of_a_sensor_keeps_the_late_subnets_of_an_earlier_one() 
         assert_eq!(f.candidates(CUSTOMER), candidates);
         assert_eq!(f.candidates(OTHER), []);
     }
+}
+
+#[test]
+fn deletions_of_a_customer_racing_each_other_keep_the_late_subnets_of_another() {
+    let f = setup_shared_row();
+    let candidates = f.candidates(CUSTOMER);
+    // The first deletes the rows of OTHER alone and takes its part off the one
+    // both have, after the second has listed them.
+    set_prefix_hook(Box::new(|db, map, step| {
+        let listed = step == PrefixStep::Listed
+            && std::ptr::eq(map.cf, db.cf_handle(super::super::DAI_RANGE_DAYS).unwrap());
+        if listed {
+            Dai::open(db).unwrap().delete_customer(OTHER, &[]).unwrap();
+        }
+        listed
+    }));
+    f.store.delete_dai_customer(OTHER, &[]).unwrap();
+    assert!(!clear_prefix_hook(), "the other deletion did not run");
+    assert_eq!(taken_days(&f), late_days_of_the_earlier());
+    assert_eq!(f.candidates(CUSTOMER), candidates);
+    assert_eq!(f.candidates(OTHER), []);
 }
 
 #[test]
