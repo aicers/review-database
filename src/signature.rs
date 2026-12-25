@@ -7,8 +7,8 @@
 //! and result summary, and which of them is applied, kept for rollback or
 //! staged for review. It also keeps the rules an operator turned off, the
 //! revision of the rule sets pushed to engines, each engine instance's last
-//! [`SignatureStatusReport`] and the daily sums of the detection events the
-//! engines cut.
+//! [`SignatureStatusReport`] and, for each customer, the daily sums of the
+//! detection events the engines cut.
 //!
 //! The archive, the rule set and the summary are opaque here: they are
 //! stored and returned unchanged. Sigma conversions may also carry an opaque
@@ -27,7 +27,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, anyhow};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -399,7 +399,8 @@ pub struct SignatureStatus {
 }
 
 /// The number of detection events of one model and one rule or indicator
-/// the engines cut on one UTC date, summed over every report received.
+/// the engines cut on one UTC date, summed over the reports received for the
+/// customers read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignatureTruncationDaily {
     /// The UTC date of the windows the counts are of.
@@ -550,9 +551,12 @@ fn disabled_rules(
     .collect()
 }
 
+/// The length of the date a daily key starts with.
+const DATE_KEY_LEN: usize = 4;
+
 /// Returns the four bytes a date sorts by in a daily key: the year with its
 /// sign bit flipped, the month and the day.
-fn date_key(date: Date) -> [u8; 4] {
+fn date_key(date: Date) -> [u8; DATE_KEY_LEN] {
     let [y0, y1] = (u16::from_be_bytes(date.year().to_be_bytes()) ^ 0x8000).to_be_bytes();
     [
         y0,
@@ -560,6 +564,18 @@ fn date_key(date: Date) -> [u8; 4] {
         date.month().unsigned_abs(),
         date.day().unsigned_abs(),
     ]
+}
+
+/// The length of the date and the customer a daily key starts with.
+const DAILY_PREFIX_LEN: usize = DATE_KEY_LEN + size_of::<u32>();
+
+/// Returns the bytes the daily keys of the UTC date and the customer start
+/// with: the four of the date and the customer id in big-endian, so that the
+/// keys sort by date first.
+fn daily_prefix(date: Date, customer_id: u32) -> [u8; DAILY_PREFIX_LEN] {
+    let [d0, d1, d2, d3] = date_key(date);
+    let [c0, c1, c2, c3] = customer_id.to_be_bytes();
+    [d0, d1, d2, d3, c0, c1, c2, c3]
 }
 
 /// The tag that starts the rule part of a daily key.
@@ -619,17 +635,17 @@ pub(crate) fn split_length_prefixed(bytes: &[u8]) -> Result<(&str, &[u8])> {
     ))
 }
 
-/// Returns the daily key of the UTC date, the model and the truncation key.
+/// Returns what follows [`daily_prefix`] in the daily key of the model and
+/// the truncation key.
 ///
-/// After the date and the model comes a tag telling a rule from an
-/// indicator. A rule continues with its source and ends with its rule id;
-/// an indicator continues with its length-prefixed list id and its kind's
-/// tag, and ends with its normalized value. No two different keys share
-/// their bytes, and the bytes of one are never a prefix of another's
-/// before its last component.
-fn daily_key(date: Date, model: DetectionModel, key: &TruncationKey) -> Result<Vec<u8>> {
-    let mut bytes = date_key(date).to_vec();
-    bytes.extend(u32::from(model).to_be_bytes());
+/// After the model comes a tag telling a rule from an indicator. A rule
+/// continues with its source and ends with its rule id; an indicator
+/// continues with its length-prefixed list id and its kind's tag, and ends
+/// with its normalized value. No two different keys share their bytes, and
+/// the bytes of one are never a prefix of another's before its last
+/// component.
+fn daily_key(model: DetectionModel, key: &TruncationKey) -> Result<Vec<u8>> {
+    let mut bytes = u32::from(model).to_be_bytes().to_vec();
     match key {
         TruncationKey::Rule { source, rule_id } => {
             bytes.push(DAILY_RULE_TAG);
@@ -650,16 +666,11 @@ fn daily_key(date: Date, model: DetectionModel, key: &TruncationKey) -> Result<V
     Ok(bytes)
 }
 
-fn daily_of(key: &[u8], value: &[u8]) -> Result<SignatureTruncationDaily> {
+/// Returns the sum `count` of the UTC date and what [`daily_key`] returned.
+fn daily_of(date: Date, key: &[u8], count: u64) -> Result<SignatureTruncationDaily> {
     let malformed = || anyhow!("malformed signature truncation daily key");
-    let (date, rest) = key.split_at_checked(4).ok_or_else(malformed)?;
-    let (model, rest) = rest.split_at_checked(4).ok_or_else(malformed)?;
+    let (model, rest) = key.split_at_checked(4).ok_or_else(malformed)?;
     let (&tag, rest) = rest.split_first().ok_or_else(malformed)?;
-    let &[y0, y1, month, day] = date else {
-        return Err(malformed());
-    };
-    let year = i16::from_be_bytes((u16::from_be_bytes([y0, y1]) ^ 0x8000).to_be_bytes());
-    let date = Date::new(year, i8::try_from(month)?, i8::try_from(day)?)?;
     let model = u32::from_be_bytes(model.try_into()?);
     let detection_model =
         DetectionModel::try_from(model).map_err(|_| anyhow!("unknown detection model {model}"))?;
@@ -690,7 +701,7 @@ fn daily_of(key: &[u8], value: &[u8]) -> Result<SignatureTruncationDaily> {
         date,
         detection_model,
         key,
-        count: u64_of(value)?,
+        count,
     })
 }
 
@@ -723,7 +734,7 @@ impl<'d> Families<'d> {
             overrides: cf(tables::SIGNATURE_RULE_OVERRIDES),
             revision: cf(tables::SIGNATURE_PUSH_REVISION),
             status: cf(tables::SIGNATURE_STATUS),
-            daily: cf(tables::SIGNATURE_TRUNCATION_DAILY),
+            daily: cf(tables::SIGNATURE_TRUNCATION_SUMS),
             meta: cf(tables::META),
         }
     }
@@ -1695,17 +1706,23 @@ impl Store {
     /// Stores the signature status report a Semi-supervised Engine instance
     /// sent and when it was received, replacing the one stored before, and
     /// adds each of its `truncated` counts to the daily sum of the UTC date
-    /// of its window's start, its model and its [`TruncationKey`],
-    /// saturating at `u64::MAX`.
+    /// of its window's start, the customer, its model and its
+    /// [`TruncationKey`], saturating at `u64::MAX`.
+    ///
+    /// The customer is that of the applied profile of the instance's node at
+    /// the time the report is stored, also for the counts from before the
+    /// node moved to it. The counts of a node with no applied profile are
+    /// added to no sum.
     ///
     /// The report is stored whole, its loaded rule sets and indicator lists
     /// with their load errors included. Counts of one key from different
-    /// engine instances and origins add into one sum; a rule
-    /// and an indicator, or two indicators of one list that differ only in
-    /// kind, never share one.
+    /// engine instances of one customer and from different origins add into
+    /// one sum; those of two customers, a rule and an indicator, or two
+    /// indicators of one list that differ only in kind, never share one.
     ///
-    /// The write is one transaction that reads the instance's agent row for
-    /// update, so a write racing the agent's removal conflicts with it.
+    /// The write is one transaction that reads the instance's agent row and
+    /// its node for update, so a write racing the agent's removal or the
+    /// node's move to another customer conflicts with it.
     ///
     /// # Errors
     ///
@@ -1719,14 +1736,14 @@ impl Store {
         report: &SignatureStatusReport,
         received_at: Timestamp,
     ) -> Result<()> {
-        let mut sums: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        let mut sums: BTreeMap<(Date, Vec<u8>), u64> = BTreeMap::new();
         for entry in &report.truncated {
             let date = Timestamp::from_nanosecond(i128::from(entry.window_start))
                 .context("window start of a truncated count is out of range")?
                 .to_zoned_datetime(TimeZone::UTC)
                 .date();
             let sum = sums
-                .entry(daily_key(date, entry.detection_model, &entry.key)?)
+                .entry((date, daily_key(entry.detection_model, &entry.key)?))
                 .or_default();
             *sum = sum.saturating_add(entry.count);
         }
@@ -1753,12 +1770,17 @@ impl Store {
             }
             txn.put_cf(f.status, &key, &value)
                 .context("cannot write signature status")?;
-            for (daily, count) in &sums {
+            let Some(customer_id) = self.customer_of_report(&txn.0, instance.node_id)? else {
+                return Ok(());
+            };
+            for ((date, key), count) in &sums {
+                let mut daily = daily_prefix(*date, customer_id).to_vec();
+                daily.extend(key);
                 let stored = txn
-                    .get_for_update_cf(f.daily, daily, EXCLUSIVE)
+                    .get_for_update_cf(f.daily, &daily, EXCLUSIVE)
                     .context("cannot read signature truncation daily sum")?
                     .map_or(Ok(0), |value| u64_of(&value))?;
-                txn.put_cf(f.daily, daily, stored.saturating_add(*count).to_be_bytes())
+                txn.put_cf(f.daily, &daily, stored.saturating_add(*count).to_be_bytes())
                     .context("cannot write signature truncation daily sum")?;
             }
             Ok(())
@@ -1810,32 +1832,61 @@ impl Store {
     }
 
     /// Returns the daily sums of the truncated detection counts of the UTC
-    /// date `date`, ordered by model, then by stored key: rules before
+    /// date `date` made for the customers `customer_ids`, or for all
+    /// customers if `None`, ordered by model, then by stored key: rules before
     /// indicators, rules by source, then rule id, and indicators by list
     /// id length, list id, kind, then normalized value.
+    ///
+    /// The counts of a customer are those of the reports stored while the
+    /// engine's node had an applied profile with the customer's id, also if
+    /// the node belongs to another customer now. The counts of one model and
+    /// one rule or indicator are added up over the customers read, saturating
+    /// at `u64::MAX`. A customer listed twice counts once, one with no counts
+    /// adds nothing, and an empty list gives no sums. The counts of nodes that
+    /// had no applied profile are in no sum, not even with `None`.
     ///
     /// # Errors
     ///
     /// Returns an error if the database operation fails or a stored row
     /// cannot be decoded.
-    pub fn signature_truncation_daily(&self, date: Date) -> Result<Vec<SignatureTruncationDaily>> {
+    pub fn signature_truncation_daily(
+        &self,
+        date: Date,
+        customer_ids: Option<&[u32]>,
+    ) -> Result<Vec<SignatureTruncationDaily>> {
         let f = self.signature_families();
-        let prefix = date_key(date);
-        let mut sums = Vec::new();
-        for entry in
-            f.db.iterator_cf(f.daily, IteratorMode::From(&prefix, Direction::Forward))
-        {
-            let (key, value) = entry.context("cannot read signature truncation daily sums")?;
-            if !key.starts_with(&prefix) {
-                break;
+        let prefixes: BTreeSet<Vec<u8>> = match customer_ids {
+            Some(ids) => ids
+                .iter()
+                .map(|id| daily_prefix(date, *id).to_vec())
+                .collect(),
+            None => BTreeSet::from([date_key(date).to_vec()]),
+        };
+        let snapshot = f.db.snapshot();
+        let mut sums: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        for prefix in &prefixes {
+            for entry in
+                snapshot.iterator_cf(f.daily, IteratorMode::From(prefix, Direction::Forward))
+            {
+                let (key, value) = entry.context("cannot read signature truncation daily sums")?;
+                if !key.starts_with(prefix) {
+                    break;
+                }
+                let (_, key) = key
+                    .split_at_checked(DAILY_PREFIX_LEN)
+                    .context("signature truncation daily key is too short")?;
+                let sum = sums.entry(key.to_vec()).or_default();
+                *sum = sum.saturating_add(u64_of(&value)?);
             }
-            sums.push(daily_of(&key, &value)?);
         }
-        Ok(sums)
+        sums.into_iter()
+            .map(|(key, count)| daily_of(date, &key, count))
+            .collect()
     }
 
     /// Deletes every daily sum of the truncated signature detection counts
-    /// dated before the UTC date `before`, and returns the number deleted.
+    /// dated before the UTC date `before`, of every customer, and returns the
+    /// number deleted.
     ///
     /// # Errors
     ///
@@ -1856,6 +1907,45 @@ impl Store {
                 deleted += 1;
             }
             Ok(deleted)
+        })
+    }
+
+    /// Removes, in one transaction, the daily sums of the truncated signature
+    /// detection counts and the stored exclusion reports made for customer
+    /// `customer_id`, and returns how many of each it removed, respectively.
+    ///
+    /// A report goes by the customer it was stored for, not by the one its
+    /// node belongs to now: one stored for this customer is removed also if
+    /// the node has moved, and one stored for another customer stays. The
+    /// last signature status report of each engine stays. A customer with
+    /// neither is not an error.
+    ///
+    /// An engine whose node still belongs to the customer adds to its sums
+    /// and stores its exclusion report again with its next reports.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and removes nothing, if the database operation
+    /// fails or a stored exclusion report cannot be decoded.
+    pub fn remove_customer_engine_counts(&self, customer_id: u32) -> Result<(usize, usize)> {
+        let f = self.signature_families();
+        let reports = self.states.engine_exclusion_reports();
+        let customer = customer_id.to_be_bytes();
+        f.run("remove the engine counts of a customer", |txn| {
+            let mut sums = 0;
+            for entry in txn.iterator_cf(f.daily, IteratorMode::Start) {
+                let (key, _) = entry.context("cannot read signature truncation daily sums")?;
+                let (_, rest) = key
+                    .split_at_checked(DATE_KEY_LEN)
+                    .context("signature truncation daily key is too short")?;
+                if !rest.starts_with(&customer) {
+                    continue;
+                }
+                txn.delete_cf(f.daily, &key)
+                    .context("cannot delete signature truncation daily sum")?;
+                sums += 1;
+            }
+            Ok((sums, reports.delete_of_customer(txn, customer_id)?))
         })
     }
 }

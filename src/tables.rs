@@ -157,7 +157,7 @@ pub(crate) use self::dai::{
     Dai, DaiRead, PortAlert, RECOMPUTE_KEY, RecomputeRow, mark_restored, now_nanos,
 };
 pub(crate) use self::engine_instance::{
-    DetectorIdMarks, EngineExclusionCounts, EngineInstances, Row as EngineInstanceRow,
+    DetectorIdMarks, EngineExclusionReports, EngineInstances, Row as EngineInstanceRow,
     key as engine_instance_key,
 };
 pub use self::engine_instance::{
@@ -535,8 +535,9 @@ pub(super) const DAI_MERGE_BLOCKS: &str = "dai merge blocks";
 /// `event::arrival`.
 pub(crate) const DETECTION_EVENT_ARRIVAL: &str = "detection event arrival";
 pub(super) const DETECTOR_ID_MARKS: &str = "detector id marks";
-/// The last exclusion report of each Semi-supervised Engine instance.
-pub(super) const ENGINE_EXCLUSION_COUNTS: &str = "engine exclusion counts";
+/// The last exclusion report of each Semi-supervised Engine instance, with
+/// the customer its counts were made for.
+pub(super) const ENGINE_EXCLUSION_REPORTS: &str = "engine exclusion reports";
 pub(super) const ENGINE_INSTANCES: &str = "engine instances";
 /// An empty column family that exists only so that `check_backup_format` can
 /// tell a 0.63 backup from an older one.
@@ -646,8 +647,9 @@ pub(crate) const SIGNATURE_PUSH_REVISION: &str = "signature push revision";
 /// The last signature status report of each Semi-supervised Engine
 /// instance, keyed as the instance's agent row.
 pub(crate) const SIGNATURE_STATUS: &str = "signature status";
-/// The daily sums of the truncated signature detection counts.
-pub(crate) const SIGNATURE_TRUNCATION_DAILY: &str = "signature truncation daily";
+/// The daily sums of the truncated signature detection counts of each
+/// customer.
+pub(crate) const SIGNATURE_TRUNCATION_SUMS: &str = "signature truncation sums";
 /// The record of each indicator list, by list id; see
 /// `crate::indicator_list`.
 pub(crate) const INDICATOR_LISTS: &str = "indicator lists";
@@ -826,7 +828,7 @@ pub(crate) const MAP_NAMES: [&str; 202] = [
     DAI_ARP_MACS,
     DAI_ARP_IPS,
     DAI_ARP_CREATIONS,
-    ENGINE_EXCLUSION_COUNTS,
+    ENGINE_EXCLUSION_REPORTS,
     DETECTION_EVENT_ARRIVAL,
     TRUSTED_USER_AGENTS,
     SIGNATURE_SOURCES,
@@ -842,7 +844,7 @@ pub(crate) const MAP_NAMES: [&str; 202] = [
     SIGNATURE_RULE_OVERRIDES,
     SIGNATURE_PUSH_REVISION,
     SIGNATURE_STATUS,
-    SIGNATURE_TRUNCATION_DAILY,
+    SIGNATURE_TRUNCATION_SUMS,
     DAI_ACTIVE_QUERY_SETTINGS,
     DAI_ACTIVE_QUERY_SITES,
     DAI_ACTIVE_QUERY_RANGE_GUARD,
@@ -1285,9 +1287,9 @@ impl StateDb {
         EngineInstances::open(self.db()).expect("StateDb::open creates the engine instances family")
     }
 
-    pub(crate) fn engine_exclusion_counts(&self) -> EngineExclusionCounts<'_> {
-        EngineExclusionCounts::open(self.db())
-            .expect("StateDb::open creates the engine exclusion counts family")
+    pub(crate) fn engine_exclusion_reports(&self) -> EngineExclusionReports<'_> {
+        EngineExclusionReports::open(self.db())
+            .expect("StateDb::open creates the engine exclusion reports family")
     }
 
     pub(crate) fn training_definitions(&self) -> TrainingDefinitions<'_> {

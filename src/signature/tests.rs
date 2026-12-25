@@ -45,7 +45,7 @@ const FAMILIES: [&str; 10] = [
     tables::SIGNATURE_RULE_OVERRIDES,
     tables::SIGNATURE_PUSH_REVISION,
     tables::SIGNATURE_STATUS,
-    tables::SIGNATURE_TRUNCATION_DAILY,
+    tables::SIGNATURE_TRUNCATION_SUMS,
 ];
 
 struct TestStore {
@@ -1740,17 +1740,24 @@ fn agent(key: &str, kind: AgentKind) -> Agent {
 }
 
 fn insert_node(store: &Store, name: &str) -> Node {
+    insert_node_of(store, name, Some(1))
+}
+
+/// Inserts a node whose applied profile is of `customer_id`, or that has a
+/// draft profile of customer 1 only.
+fn insert_node_of(store: &Store, name: &str, customer_id: Option<u32>) -> Node {
+    let profile = |customer_id| NodeProfile {
+        customer_id,
+        description: String::new(),
+        hostname: format!("{name}.example"),
+    };
     let mut node = Node {
         id: 0,
         host_address: None,
         name: name.to_string(),
         name_draft: None,
-        profile: Some(NodeProfile {
-            customer_id: 1,
-            description: String::new(),
-            hostname: format!("{name}.example"),
-        }),
-        profile_draft: None,
+        profile: customer_id.map(profile),
+        profile_draft: customer_id.is_none().then(|| profile(1)),
         agents: vec![
             agent(HOG, AgentKind::SemiSupervised),
             agent(OTHER_HOG, AgentKind::SemiSupervised),
@@ -1873,7 +1880,9 @@ fn status_report_preserves_every_truncation_origin_and_sums_them_daily() {
         );
     }
     assert_eq!(
-        store.signature_truncation_daily(date(2026, 3, 14)).unwrap(),
+        store
+            .signature_truncation_daily(date(2026, 3, 14), None)
+            .unwrap(),
         [daily(
             date(2026, 3, 14),
             DetectionModel::SigmaSignature,
@@ -2092,7 +2101,9 @@ fn truncated_counts_add_into_daily_sums() {
         .unwrap();
 
     assert_eq!(
-        store.signature_truncation_daily(date(2026, 3, 14)).unwrap(),
+        store
+            .signature_truncation_daily(date(2026, 3, 14), None)
+            .unwrap(),
         [
             daily(date(2026, 3, 14), et, ET, "2013028", 22),
             daily(date(2026, 3, 14), sigma, SIGMA, "abc", 1),
@@ -2100,11 +2111,15 @@ fn truncated_counts_add_into_daily_sums() {
         ]
     );
     assert_eq!(
-        store.signature_truncation_daily(date(2026, 3, 15)).unwrap(),
+        store
+            .signature_truncation_daily(date(2026, 3, 15), None)
+            .unwrap(),
         [daily(date(2026, 3, 15), et, ET, "2013028", 2)]
     );
     assert_eq!(
-        store.signature_truncation_daily(date(2026, 3, 13)).unwrap(),
+        store
+            .signature_truncation_daily(date(2026, 3, 13), None)
+            .unwrap(),
         Vec::new()
     );
 
@@ -2120,7 +2135,9 @@ fn truncated_counts_add_into_daily_sums() {
         )
         .unwrap();
     assert_eq!(
-        store.signature_truncation_daily(date(2026, 3, 15)).unwrap(),
+        store
+            .signature_truncation_daily(date(2026, 3, 15), None)
+            .unwrap(),
         [
             daily(date(2026, 3, 15), et, ET, "2013028", 2),
             daily(date(2026, 3, 15), et, ET, "9", u64::MAX),
@@ -2138,7 +2155,7 @@ fn truncated_counts_add_into_daily_sums() {
         .unwrap();
     assert_eq!(
         store
-            .signature_truncation_daily(date(1969, 12, 31))
+            .signature_truncation_daily(date(1969, 12, 31), None)
             .unwrap(),
         [daily(date(1969, 12, 31), et, ET, "1", 1)]
     );
@@ -2176,7 +2193,7 @@ fn pruning_deletes_the_daily_sums_before_the_date() {
     for (day, rows) in [(12, 0), (13, 0), (14, 1), (15, 1)] {
         assert_eq!(
             store
-                .signature_truncation_daily(date(2026, 3, day))
+                .signature_truncation_daily(date(2026, 3, day), None)
                 .unwrap()
                 .len(),
             rows,
@@ -2492,9 +2509,13 @@ fn indicator_counts_add_into_daily_sums_apart_from_rules() {
         key: key.clone(),
         count,
     };
-    let sums = store.signature_truncation_daily(date(2026, 3, 14)).unwrap();
+    let read = |day| {
+        store
+            .signature_truncation_daily(date(2026, 3, day), None)
+            .unwrap()
+    };
     assert_eq!(
-        sums,
+        read(14),
         [
             daily(
                 date(2026, 3, 14),
@@ -2514,7 +2535,7 @@ fn indicator_counts_add_into_daily_sums_apart_from_rules() {
         ]
     );
     assert_eq!(
-        store.signature_truncation_daily(date(2026, 3, 15)).unwrap(),
+        read(15),
         [SignatureTruncationDaily {
             date: date(2026, 3, 15),
             detection_model: feed,
@@ -2531,17 +2552,8 @@ fn indicator_counts_add_into_daily_sums_apart_from_rules() {
             .unwrap(),
         5
     );
-    assert_eq!(
-        store.signature_truncation_daily(date(2026, 3, 14)).unwrap(),
-        Vec::new()
-    );
-    assert_eq!(
-        store
-            .signature_truncation_daily(date(2026, 3, 15))
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(read(14), Vec::new());
+    assert_eq!(read(15).len(), 1);
 }
 
 #[test]
@@ -2571,14 +2583,11 @@ fn daily_keys_never_collide_or_share_a_list_prefix() {
         rule_key(SIGMA, "a"),
         rule_key(AGENTIC, "\u{0}\u{0}\u{0}\u{1}a\u{1}bc"),
     ];
-    let encoded: Vec<Vec<u8>> = keys
-        .iter()
-        .map(|k| daily_key(day, model, k).unwrap())
-        .collect();
+    let encoded: Vec<Vec<u8>> = keys.iter().map(|k| daily_key(model, k).unwrap()).collect();
     let distinct: BTreeSet<&Vec<u8>> = encoded.iter().collect();
     assert_eq!(distinct.len(), keys.len());
     for (key, bytes) in keys.iter().zip(&encoded) {
-        let decoded = daily_of(bytes, &1_u64.to_be_bytes()).unwrap();
+        let decoded = daily_of(day, bytes, 1).unwrap();
         assert_eq!(&decoded.key, key);
         assert_eq!(decoded.date, day);
         assert_eq!(decoded.detection_model, model);
@@ -2595,8 +2604,7 @@ fn daily_keys_never_collide_or_share_a_list_prefix() {
         else {
             continue;
         };
-        let mut head = date_key(day).to_vec();
-        head.extend(u32::from(model).to_be_bytes());
+        let mut head = u32::from(model).to_be_bytes().to_vec();
         head.push(DAILY_INDICATOR_TAG);
         push_length_prefixed(&mut head, list_id).unwrap();
         let list_head = head.clone();
@@ -2650,12 +2658,331 @@ fn indicator_sums_of_the_same_text_stay_apart_across_reports() {
             .set_signature_status_report(&hog, &report(counts), at(round))
             .unwrap();
     }
-    let sums = store.signature_truncation_daily(date(2026, 3, 14)).unwrap();
+    let sums = store
+        .signature_truncation_daily(date(2026, 3, 14), None)
+        .unwrap();
     assert_eq!(sums.len(), keys.len());
     for (i, key) in keys.iter().enumerate() {
         let sum = sums.iter().find(|s| &s.key == key).unwrap();
         assert_eq!(sum.count, 2 << i, "{key:?}");
     }
+}
+
+/// Moves `node` to customer `customer_id`, returning it as stored.
+fn move_node(store: &Store, node: &Node, customer_id: u32) -> Node {
+    let mut moved = node.clone();
+    moved.profile.as_mut().unwrap().customer_id = customer_id;
+    store
+        .node_map()
+        .update(node.id, &node.clone().into(), &moved.clone().into())
+        .unwrap();
+    moved
+}
+
+const DAY: Date = date(2026, 3, 14);
+
+/// A report that cuts `count` events of a rule and twice as many of an
+/// indicator on [`DAY`].
+fn rule_and_indicator_report(count: u64) -> SignatureStatusReport {
+    let window = crate::test::utc_nano(2026, 3, 14, 12, 0, 0, 0);
+    report(vec![
+        truncated(DetectionModel::EtSignature, ET, "1", window, count),
+        truncated_key(
+            DetectionModel::ThreatFeedMatch,
+            indicator_key("feed", IndicatorKind::Domain, "evil.example"),
+            window,
+            count.saturating_mul(2),
+        ),
+    ])
+}
+
+/// The sums [`rule_and_indicator_report`] of `count` gives.
+fn rule_and_indicator_sums(count: u64) -> Vec<SignatureTruncationDaily> {
+    vec![
+        daily(DAY, DetectionModel::EtSignature, ET, "1", count),
+        SignatureTruncationDaily {
+            date: DAY,
+            detection_model: DetectionModel::ThreatFeedMatch,
+            key: indicator_key("feed", IndicatorKind::Domain, "evil.example"),
+            count: count.saturating_mul(2),
+        },
+    ]
+}
+
+#[test]
+fn daily_sums_are_kept_and_read_per_customer() {
+    let t = setup_store();
+    let store = &t.store;
+    let seven = insert_node_of(store, "seven", Some(7));
+    let eight = insert_node_of(store, "eight", Some(8));
+    let send = |node: &Node, agent_key, count| {
+        store
+            .set_signature_status_report(
+                &instance(node.id, agent_key),
+                &rule_and_indicator_report(count),
+                at(1),
+            )
+            .unwrap();
+    };
+    send(&seven, HOG, 1);
+    send(&seven, OTHER_HOG, 2);
+    send(&eight, HOG, 40);
+
+    let read = |ids: Option<&[u32]>| store.signature_truncation_daily(DAY, ids).unwrap();
+    assert_eq!(read(Some(&[7])), rule_and_indicator_sums(3));
+    assert_eq!(read(Some(&[8])), rule_and_indicator_sums(40));
+    assert_eq!(read(Some(&[7, 8])), rule_and_indicator_sums(43));
+    assert_eq!(read(None), rule_and_indicator_sums(43));
+    // An unknown customer adds nothing, and one listed twice counts once.
+    assert_eq!(read(Some(&[8, 99, 7])), rule_and_indicator_sums(43));
+    assert_eq!(read(Some(&[7, 99, 7])), rule_and_indicator_sums(3));
+    assert_eq!(read(Some(&[99])), Vec::new());
+    assert_eq!(read(Some(&[])), Vec::new());
+    assert_eq!(
+        store
+            .signature_truncation_daily(date(2026, 3, 15), Some(&[7, 8]))
+            .unwrap(),
+        Vec::new()
+    );
+
+    // Pruning goes by the date, whatever the customer.
+    assert_eq!(store.prune_signature_truncation_daily(DAY).unwrap(), 0);
+    assert_eq!(
+        store
+            .prune_signature_truncation_daily(date(2026, 3, 15))
+            .unwrap(),
+        4
+    );
+    assert_eq!(read(None), Vec::new());
+}
+
+#[test]
+fn daily_sums_of_several_customers_keep_the_order_and_saturate() {
+    let t = setup_store();
+    let store = &t.store;
+    let et = DetectionModel::EtSignature;
+    let sigma = DetectionModel::SigmaSignature;
+    let feed = DetectionModel::ThreatFeedMatch;
+    let domain = indicator_key("feed", IndicatorKind::Domain, "a");
+    let window = crate::test::utc_nano(2026, 3, 14, 12, 0, 0, 0);
+    // The highest customer id has the keys that sort first.
+    for (customer_id, counts) in [
+        (
+            u32::MAX,
+            vec![
+                truncated(et, ET, "1", window, u64::MAX),
+                truncated(sigma, SIGMA, "b", window, 1),
+            ],
+        ),
+        (
+            0,
+            vec![
+                truncated_key(feed, domain.clone(), window, u64::MAX - 1),
+                truncated(sigma, SIGMA, "a", window, 2),
+                truncated(et, ET, "2", window, 3),
+            ],
+        ),
+        (
+            256,
+            vec![
+                truncated(et, ET, "1", window, 1),
+                truncated_key(feed, domain.clone(), window, 1),
+            ],
+        ),
+    ] {
+        let node = insert_node_of(store, &format!("n{customer_id}"), Some(customer_id));
+        store
+            .set_signature_status_report(&instance(node.id, HOG), &report(counts), at(1))
+            .unwrap();
+    }
+
+    let expected = [
+        daily(DAY, et, ET, "1", u64::MAX),
+        daily(DAY, et, ET, "2", 3),
+        daily(DAY, sigma, SIGMA, "a", 2),
+        daily(DAY, sigma, SIGMA, "b", 1),
+        SignatureTruncationDaily {
+            date: DAY,
+            detection_model: feed,
+            key: domain,
+            count: u64::MAX,
+        },
+    ];
+    assert_eq!(
+        store.signature_truncation_daily(DAY, None).unwrap(),
+        expected
+    );
+    assert_eq!(
+        store
+            .signature_truncation_daily(DAY, Some(&[256, u32::MAX, 0]))
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        store.signature_truncation_daily(DAY, Some(&[256])).unwrap()[0],
+        daily(DAY, et, ET, "1", 1)
+    );
+}
+
+#[test]
+fn counts_belong_to_the_customer_of_the_node_when_they_are_stored() {
+    let t = setup_store();
+    let store = &t.store;
+    let node = insert_node_of(store, "node", Some(7));
+    let hog = instance(node.id, HOG);
+    let send = |count| {
+        store
+            .set_signature_status_report(&hog, &rule_and_indicator_report(count), at(1))
+            .unwrap();
+    };
+    let read = |id| store.signature_truncation_daily(DAY, Some(&[id])).unwrap();
+    send(5);
+    let moved = move_node(store, &node, 8);
+    assert_eq!(read(7), rule_and_indicator_sums(5));
+    assert_eq!(read(8), Vec::new());
+
+    // The same day, after the move.
+    send(30);
+    assert_eq!(read(7), rule_and_indicator_sums(5));
+    assert_eq!(read(8), rule_and_indicator_sums(30));
+
+    // The sums stay when the node is removed.
+    store.node_map().remove(moved.id).unwrap();
+    assert_eq!(read(7), rule_and_indicator_sums(5));
+    assert_eq!(read(8), rule_and_indicator_sums(30));
+}
+
+#[test]
+fn a_node_without_an_applied_profile_adds_to_no_sum() {
+    let t = setup_store();
+    let store = &t.store;
+    let node = insert_node_of(store, "node", None);
+    let hog = instance(node.id, HOG);
+    let sent = rule_and_indicator_report(5);
+    store
+        .set_signature_status_report(&hog, &sent, at(1))
+        .unwrap();
+    assert_eq!(
+        store.signature_status(&hog).unwrap(),
+        Some(SignatureStatus {
+            report: sent,
+            received_at: at(1),
+        })
+    );
+    assert_eq!(
+        store.signature_truncation_daily(DAY, None).unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        store.signature_truncation_daily(DAY, Some(&[1])).unwrap(),
+        Vec::new()
+    );
+}
+
+#[test]
+fn a_report_racing_the_move_of_its_node_counts_whole_for_one_customer() {
+    let t = setup_store();
+    let store = &t.store;
+    let node = insert_node_of(store, "node", Some(7));
+    let hog = instance(node.id, HOG);
+    let read = |id| store.signature_truncation_daily(DAY, Some(&[id])).unwrap();
+
+    // The node moves after the report read its customer: the report is
+    // stored for the new one, and only once.
+    let before_move = node.clone();
+    crate::engine_instance::AFTER_CUSTOMER_READ.set(Some(Box::new(move |store| {
+        move_node(store, &before_move, 8);
+    })));
+    store
+        .set_signature_status_report(&hog, &rule_and_indicator_report(5), at(1))
+        .unwrap();
+    assert_eq!(read(7), Vec::new());
+    assert_eq!(read(8), rule_and_indicator_sums(5));
+
+    // The report is stored while the move is about to be committed: it is
+    // stored for the customer before.
+    let mut moved = node.clone();
+    moved.profile.as_mut().unwrap().customer_id = 8;
+    let mut back = moved.clone();
+    back.profile.as_mut().unwrap().customer_id = 7;
+    let sent = std::cell::Cell::new(false);
+    let mut nodes = store.node_map();
+    nodes.set_before_commit_hook(Some(Box::new(|| {
+        if !sent.replace(true) {
+            store.set_signature_status_report(&hog, &rule_and_indicator_report(100), at(2))?;
+        }
+        Ok(())
+    })));
+    nodes.update(node.id, &moved.into(), &back.into()).unwrap();
+    assert!(sent.get());
+    assert_eq!(read(7), Vec::new());
+    assert_eq!(read(8), rule_and_indicator_sums(105));
+}
+
+#[test]
+fn removing_the_counts_of_a_customer_leaves_the_others() {
+    let t = setup_store();
+    let store = &t.store;
+    let node = insert_node_of(store, "node", Some(7));
+    let other = insert_node_of(store, "other", Some(8));
+    let hog = instance(node.id, HOG);
+    let next_day = crate::test::utc_nano(2026, 3, 15, 12, 0, 0, 0);
+    let read = |id| store.signature_truncation_daily(DAY, Some(&[id])).unwrap();
+    for (sender, count) in [(&hog, 5), (&instance(other.id, HOG), 30)] {
+        let mut sent = rule_and_indicator_report(count);
+        sent.truncated.push(truncated(
+            DetectionModel::EtSignature,
+            ET,
+            "1",
+            next_day,
+            count,
+        ));
+        store
+            .set_signature_status_report(sender, &sent, at(1))
+            .unwrap();
+    }
+    move_node(store, &node, 8);
+    let statuses = store.signature_statuses().unwrap();
+
+    assert_eq!(store.remove_customer_engine_counts(99).unwrap(), (0, 0));
+    assert_eq!(read(7), rule_and_indicator_sums(5));
+    assert_eq!(store.remove_customer_engine_counts(7).unwrap(), (3, 0));
+    let left = |ids: Option<&[u32]>| {
+        store
+            .signature_truncation_daily(date(2026, 3, 15), ids)
+            .unwrap()
+    };
+    assert_eq!(read(7), Vec::new());
+    assert_eq!(left(Some(&[7])), Vec::new());
+    assert_eq!(read(8), rule_and_indicator_sums(30));
+    assert_eq!(left(Some(&[8])), left(None));
+    assert_eq!(left(None).len(), 1);
+    assert_eq!(store.signature_statuses().unwrap(), statuses);
+
+    assert_eq!(store.remove_customer_engine_counts(7).unwrap(), (0, 0));
+    assert_eq!(read(8), rule_and_indicator_sums(30));
+}
+
+#[test]
+fn a_report_racing_the_removal_of_its_customers_counts_brings_none_back() {
+    let t = setup_store();
+    let store = &t.store;
+    let node = insert_node_of(store, "node", Some(7));
+    let hog = instance(node.id, HOG);
+    store
+        .set_signature_status_report(&hog, &rule_and_indicator_report(5), at(1))
+        .unwrap();
+
+    crate::engine_instance::AFTER_CUSTOMER_READ.set(Some(Box::new(|store| {
+        assert_eq!(store.remove_customer_engine_counts(7).unwrap(), (2, 0));
+    })));
+    store
+        .set_signature_status_report(&hog, &rule_and_indicator_report(30), at(2))
+        .unwrap();
+    assert_eq!(
+        store.signature_truncation_daily(DAY, Some(&[7])).unwrap(),
+        rule_and_indicator_sums(30)
+    );
 }
 
 fn endpoint_result() -> EndpointTargetResult {

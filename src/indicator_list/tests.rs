@@ -1422,7 +1422,9 @@ fn customer_data_deletion_leaves_the_indicator_records() {
     fill(store);
     let before = snapshot(store);
     assert!(before.values().all(|rows| !rows.is_empty()), "{before:?}");
-    let daily = store.signature_truncation_daily(date(2026, 3, 14)).unwrap();
+    let daily = store
+        .signature_truncation_daily(date(2026, 3, 14), None)
+        .unwrap();
     assert_eq!(daily.len(), 1);
 
     let customer_id = 1;
@@ -1445,7 +1447,9 @@ fn customer_data_deletion_leaves_the_indicator_records() {
 
     assert_eq!(snapshot(store), before);
     assert_eq!(
-        store.signature_truncation_daily(date(2026, 3, 14)).unwrap(),
+        store
+            .signature_truncation_daily(date(2026, 3, 14), None)
+            .unwrap(),
         daily
     );
 }
@@ -1480,7 +1484,9 @@ fn readable(store: &Store, hog: &ModelInstance) -> Readable {
         store.indicator_list_definitions("feed").unwrap(),
         store.indicator_push_revision().unwrap(),
         store.signature_status(hog).unwrap().map(|s| s.report),
-        store.signature_truncation_daily(date(2026, 3, 14)).unwrap(),
+        store
+            .signature_truncation_daily(date(2026, 3, 14), None)
+            .unwrap(),
     )
 }
 
