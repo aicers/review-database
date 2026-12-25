@@ -324,9 +324,10 @@ fn list_uses(uses: &[PolicyUse]) -> String {
 /// The spec checks run as a policy is inserted and as a draft is updated, in
 /// the order of the variants from `UnsupportedRawEventKind` to
 /// `SensorsSpanSites`, and the first that fails is returned. The site
-/// condition, `SensorsSpanSites`, is checked last, inside the transaction
-/// that writes the policy; an update that leaves a fixed policy's spec as it
-/// is does not check it, and neither do the other writers.
+/// condition, `SensorsSpanSites`, is the last of them, checked inside the
+/// transaction that writes the policy; an update that leaves a fixed
+/// policy's spec as it is does not check it, and neither do the other
+/// writers.
 ///
 /// The name checks, `EmptyName` and then `NameTaken`, run after every spec
 /// check. [`IndexedTable::update`] says where `NotFound`, `Changed` and
@@ -3815,6 +3816,36 @@ mod test {
                 &TimeSeriesGenerationPolicyError::NotFound { id }
             );
             assert_eq!(f.table().count().unwrap(), 0);
+        }
+    }
+
+    /// An update to a name that was free when it started, and that an insert
+    /// takes before it ends, is refused, and leaves both policies as they
+    /// are.
+    #[test]
+    fn an_update_racing_an_insert_with_its_new_name_is_refused() {
+        for point in [HookPoint::PolicyCommit, HookPoint::IndexedUpdate] {
+            let f = setup();
+            let id = f.insert("a");
+            let old: TimeSeriesGenerationPolicyUpdate = f.policy(id).into();
+            set_hook(point, move |db| {
+                let inserted = IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+                    .unwrap()
+                    .insert(custom("b", |p| p.utc_offset = 3600))
+                    .unwrap();
+                assert_eq!(inserted, id + 1);
+            });
+
+            let new = changed(&old, |u| u.name = "b".to_string());
+            let error = f.table().update(id, &old, &new).unwrap_err();
+            assert_eq!(
+                policy_error(&error),
+                &TimeSeriesGenerationPolicyError::NameTaken {
+                    name: "b".to_string()
+                }
+            );
+            assert!(old.verify(&f.policy(id)));
+            assert_eq!(f.policy(id + 1).utc_offset, 3600);
         }
     }
 
