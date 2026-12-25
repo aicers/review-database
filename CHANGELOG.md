@@ -5,6 +5,26 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.104.0](https://github.com/aicers/review-database/compare/0.103.0...0.104.0) - 2026-12-25
+
+### Added
+
+- [**breaking**] keep the history of which customer each sensor name belonged to ([#1458](https://github.com/aicers/review-database/pull/1458))
+- [**breaking**] filter detection events and their direction by the customer they are stored for ([#1473](https://github.com/aicers/review-database/pull/1473))
+- [**breaking**] give each time series generation policy a site that follows its records or blocks a site change ([#1484](https://github.com/aicers/review-database/pull/1484))
+- [**breaking**] store the site of detection events and keep DAI observations of capture channels apart ([#1479](https://github.com/aicers/review-database/pull/1479))
+- [**breaking**] store packet holds and a per-channel packet storage setting, read a sensor's role, and leave storage sensors out of DAI evidence gaps and collection status ([#1472](https://github.com/aicers/review-database/pull/1472))
+- [**breaking**] mark DAI bindings, resolve answers and device MACs that rest on an adapter several computers share ([#1470](https://github.com/aicers/review-database/pull/1470))
+- [**breaking**] store the customer with each detection event and delete a customer's events by it ([#1460](https://github.com/aicers/review-database/pull/1460))
+- [**breaking**] say why a time series generation policy's name or update is refused ([#1459](https://github.com/aicers/review-database/pull/1459))
+- [**breaking**] assign capture channels to sites, and take sensors and channels from another site in one save ([#1448](https://github.com/aicers/review-database/pull/1448))
+- [**breaking**] filter detection events by destination port, protocol, VLAN and channel, and read the arrival time of the latest event ([#1443](https://github.com/aicers/review-database/pull/1443))
+
+### Other
+
+- *(dai)* tell a disproportionate resolve read from a slow machine ([#1485](https://github.com/aicers/review-database/pull/1485))
+- *(dai)* cover shared-adapter marks over windows and merges ([#1481](https://github.com/aicers/review-database/pull/1481))
+
 ## [0.103.0](https://github.com/aicers/review-database/compare/0.102.0...0.103.0) - 2026-12-25
 
 ### Added
