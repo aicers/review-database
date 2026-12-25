@@ -55,6 +55,16 @@ const NUMERIC_DATA_TYPES: [&str; 2] = ["int64", "float64"];
 /// The only algorithm of a definition with `[csv] mixed_distance`.
 const JOINT_ALGORITHM: &str = "dbscan";
 
+/// The key of the clustering algorithm.
+const ALGORITHM: &str = "algorithm";
+
+/// The algorithm that needs at least two records in a cluster.
+const HDBSCAN: &str = "hdbscan";
+
+/// The `data_type`s of a `[csv]` column that can form clusters by its
+/// prefixes.
+const PREFIX_DATA_TYPES: [&str; 3] = ["enum", "utf8", "binary"];
+
 /// The `sources` key, whose empty list is refused as an invalid document.
 const SOURCES: &str = "sources";
 
@@ -230,7 +240,11 @@ const MULTIDIMENSION_KEYS: &[DefinitionKey] = &[
     rejected("slot_size"),
     rejected("group_by"),
     rejected("threat_role"),
-    rejected("min_cluster_size"),
+    absent_means(
+        "min_cluster_size",
+        "Absent means 3. Not taken when prefix columns form the clusters, that is, with a \
+         prefix column in use and no csv.mixed_distance.",
+    ),
     rejected("transform"),
 ];
 
@@ -345,6 +359,7 @@ const MULTIDIMENSION_DEFAULTS: &[FixedValue] = &[
     DEFAULT_NUMBERS_OF_TOP_N,
     DEFAULT_MIN_TOKEN_LENGTH,
     DEFAULT_LONG_PATTERN_LEN,
+    DEFAULT_MIN_CLUSTER_SIZE,
 ];
 
 const PREFIX_DEFAULTS: &[FixedValue] = &[
@@ -374,7 +389,7 @@ const TIMESERIES_DEFAULTS: &[FixedValue] = &[
 /// The time-series keys (`slot_size`, `group_by`, `threat_role`,
 /// `min_cluster_size` and `transform`) are listed at the end of every table:
 /// the `timeseries` method uses them, and the other two methods reject
-/// them.
+/// them, except that `multidimension` takes an optional `min_cluster_size`.
 #[must_use]
 pub fn definition_keys(method: ModelMethod) -> &'static [DefinitionKey] {
     match method {
@@ -388,7 +403,10 @@ pub fn definition_keys(method: ModelMethod) -> &'static [DefinitionKey] {
 /// order, for the keys that have one.
 ///
 /// The `[csv]` default of a `multidimension` definition depends on its raw
-/// event kind; [`custom_csv_default`] returns it.
+/// event kind; [`custom_csv_default`] returns it. The `[csv]` default of
+/// some kinds, `http` among them, clusters by prefixes, and a definition
+/// that does so must leave out the `min_cluster_size` default:
+/// [`check_training_definition`] refuses the key there.
 #[must_use]
 pub fn custom_defaults(method: ModelMethod) -> &'static [FixedValue] {
     match method {
@@ -438,8 +456,9 @@ fn multidimension_type_of(raw_event_kind: &str) -> Option<&'static ClusteringMod
 /// definition; the window's upper bound, the data store's retention; a
 /// `prefix` definition's log kind name; which columns a joint distance can
 /// use; and every bound on a custom definition other than the largest
-/// `batch_size`, the column `transform`, `[csv] mixed_distance` and the
-/// `algorithm` and `eps` of a definition with `[csv] mixed_distance`.
+/// `batch_size`, the column `transform`, `[csv] mixed_distance`, the
+/// `algorithm` and `eps` of a definition with `[csv] mixed_distance`, and
+/// the smallest `min_cluster_size` of a `multidimension` definition.
 ///
 /// # Errors
 ///
@@ -483,6 +502,14 @@ fn multidimension_type_of(raw_event_kind: &str) -> Option<&'static ClusteringMod
 ///    `InvalidDocument`, and a `prefix_distance_cap` below 1
 ///    `BoundViolated`. With `mixed_distance` present, an `algorithm` other
 ///    than `"dbscan"`, then an `eps` outside (0, 1], is `BoundViolated`.
+///    Then `min_cluster_size`, where present: one that is not an integer is
+///    `InvalidDocument`; one in a definition that clusters by prefixes is
+///    `FieldNotAllowed`; one below 1, or below 2 with the `algorithm`
+///    `"hdbscan"`, is `BoundViolated`. A definition clusters by prefixes
+///    when it has no `[csv] mixed_distance` and an index in
+///    `csv.prefix_columns` names a `csv.format` column whose `data_type` is
+///    `enum`, `utf8` or `binary` and whose `weight` is a number other than
+///    0.
 ///    The time-series keys of a custom `timeseries` definition are not
 ///    checked further: matching them against the source policies is the
 ///    caller's.
@@ -1326,6 +1353,7 @@ fn check_custom(document: &Table, method: ModelMethod) -> Result<(), TrainingDef
     if method == ModelMethod::Multidimension {
         check_custom_column_transforms(document)?;
         check_custom_mixed_distance(document)?;
+        check_custom_min_cluster_size(document)?;
     }
     Ok(())
 }
@@ -1398,7 +1426,6 @@ fn check_custom_column_transforms(document: &Table) -> Result<(), TrainingDefini
 fn check_custom_mixed_distance(document: &Table) -> Result<(), TrainingDefinitionRefusal> {
     use TrainingDefinitionRefusalCode::{BoundViolated, InvalidDocument};
 
-    const ALGORITHM: &str = "algorithm";
     const EPS: &str = "eps";
 
     let Some(mixed_distance) = csv_part(document, MIXED_DISTANCE) else {
@@ -1476,6 +1503,80 @@ fn check_custom_mixed_distance(document: &Table) -> Result<(), TrainingDefinitio
             format!("eps of a definition with {key} must be within (0, 1]"),
         ))
     }
+}
+
+/// Checks the `min_cluster_size` of a custom `multidimension` definition,
+/// if it holds one.
+fn check_custom_min_cluster_size(document: &Table) -> Result<(), TrainingDefinitionRefusal> {
+    use TrainingDefinitionRefusalCode::{BoundViolated, FieldNotAllowed, InvalidDocument};
+
+    const MIN_CLUSTER_SIZE: &str = "min_cluster_size";
+
+    let Some(value) = document.get(MIN_CLUSTER_SIZE) else {
+        return Ok(());
+    };
+    let refuse =
+        |code, message: String| Err(refusal(code, MIN_CLUSTER_SIZE, value_text(value), message));
+    let Value::Integer(size) = value else {
+        return refuse(
+            InvalidDocument,
+            format!("{MIN_CLUSTER_SIZE} is not an integer"),
+        );
+    };
+    if clusters_by_prefixes(document) {
+        return refuse(
+            FieldNotAllowed,
+            format!("{MIN_CLUSTER_SIZE} is not used when prefix columns form the clusters"),
+        );
+    }
+    if *size < 1 {
+        return refuse(
+            BoundViolated,
+            format!("{MIN_CLUSTER_SIZE} must be positive"),
+        );
+    }
+    if *size < 2 && document.get(ALGORITHM).and_then(Value::as_str) == Some(HDBSCAN) {
+        return refuse(
+            BoundViolated,
+            format!("{ALGORITHM} \"{HDBSCAN}\" requires a {MIN_CLUSTER_SIZE} of at least 2"),
+        );
+    }
+    Ok(())
+}
+
+/// Returns whether the prefix columns of a `multidimension` definition form
+/// its clusters: it has no `[csv] mixed_distance`, and at least one of its
+/// prefix columns is in use.
+///
+/// This is `REconverge`'s own rule. An index out of range, a column of a type
+/// without prefixes, a column of weight 0 and a column without a readable
+/// type or weight are not in use.
+fn clusters_by_prefixes(document: &Table) -> bool {
+    if csv_part(document, MIXED_DISTANCE).is_some() {
+        return false;
+    }
+    let (Some(Value::Array(format)), Some(Value::Array(prefix_columns))) = (
+        csv_part(document, "format"),
+        csv_part(document, "prefix_columns"),
+    ) else {
+        return false;
+    };
+    prefix_columns
+        .iter()
+        .filter_map(|index| usize::try_from(index.as_integer()?).ok())
+        .filter_map(|index| format.get(index))
+        .any(|column| {
+            let has_prefixes = column
+                .get("data_type")
+                .and_then(Value::as_str)
+                .is_some_and(|data_type| PREFIX_DATA_TYPES.contains(&data_type));
+            let weighted = match column.get("weight") {
+                Some(Value::Integer(weight)) => *weight != 0,
+                Some(Value::Float(weight)) => *weight != 0.0,
+                _ => false,
+            };
+            has_prefixes && weighted
+        })
 }
 
 /// Checks that a custom definition of `method` holds every key the method
@@ -1888,7 +1989,10 @@ mod tests {
             ("csv.slot_sizes", AbsentMeans),
             ("csv.mixed_distance", AbsentMeans),
         ]);
-        multidimension.extend(series_keys);
+        multidimension.extend(series_keys.map(|(key, status)| match key {
+            "min_cluster_size" => (key, AbsentMeans),
+            _ => (key, status),
+        }));
         assert_eq!(rows(ModelMethod::Multidimension), multidimension);
 
         let mut prefix = common_head.to_vec();
@@ -1972,6 +2076,13 @@ mod tests {
             note(ModelMethod::Multidimension, "csv.mixed_distance"),
             Some("Absent means no joint distance, and the approach follows from prefix_columns.")
         );
+        assert_eq!(
+            note(ModelMethod::Multidimension, "min_cluster_size"),
+            Some(
+                "Absent means 3. Not taken when prefix columns form the clusters, that is, with \
+                 a prefix column in use and no csv.mixed_distance."
+            )
+        );
         // The column `transform` is documented on the `csv.format` row; the
         // top-level `transform` stays the time-series key.
         assert_eq!(
@@ -2049,6 +2160,7 @@ mod tests {
                 top_n,
                 min_token_length,
                 long_pattern_len,
+                min_cluster_size,
             ]
         );
         assert_eq!(
@@ -2493,7 +2605,8 @@ mod tests {
         );
 
         // The time-series keys are rejected by multidimension and prefix, and
-        // known to timeseries.
+        // known to timeseries; a custom multidimension definition takes
+        // `min_cluster_size` alone.
         for key in [
             "slot_size",
             "group_by",
@@ -2502,10 +2615,12 @@ mod tests {
             "transform",
         ] {
             for method in [ModelMethod::Multidimension, ModelMethod::Prefix] {
-                assert_eq!(
-                    refused(&with(custom(method), key, v("1"))),
-                    r(FieldNotAllowed, key, "1")
-                );
+                let table = with(custom(method), key, v("1"));
+                if method == ModelMethod::Multidimension && key == "min_cluster_size" {
+                    assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom));
+                } else {
+                    assert_eq!(refused(&table), r(FieldNotAllowed, key, "1"));
+                }
             }
             assert_eq!(
                 refused(&with(http_url(), key, v("1"))),
@@ -3855,6 +3970,239 @@ mod tests {
         assert_eq!(
             refused(&table),
             r(UnknownField, "csv.mixed_distances", "{}")
+        );
+    }
+
+    const MIN_CLUSTER_SIZE: &str = "min_cluster_size";
+
+    const NOT_AN_INTEGER: &str = "min_cluster_size is not an integer";
+    const NOT_USED: &str = "min_cluster_size is not used when prefix columns form the clusters";
+    const NOT_POSITIVE: &str = "min_cluster_size must be positive";
+    const HDBSCAN_NEEDS_TWO: &str =
+        r#"algorithm "hdbscan" requires a min_cluster_size of at least 2"#;
+
+    /// Returns `table` with the `csv.prefix_columns` `prefix_columns`.
+    fn prefix_columns(mut table: Table, prefix_columns: &str) -> Table {
+        csv_mut(&mut table).insert("prefix_columns".to_string(), v(prefix_columns));
+        table
+    }
+
+    /// A custom definition that clusters by the prefixes of its only column.
+    fn by_prefixes() -> Table {
+        prefix_columns(
+            custom_columns(
+                "http",
+                r#"[{ name = "a", data_type = "utf8", weight = 1.0 }]"#,
+            ),
+            "[0]",
+        )
+    }
+
+    /// Asserts that `table` with `min_cluster_size` set to `size` is refused
+    /// for that key with `code` and `message`.
+    fn assert_size_refused(table: &Table, size: &str, code: Code, message: &str) {
+        let table = with(table.clone(), MIN_CLUSTER_SIZE, v(size));
+        assert_eq!(
+            check(&table),
+            Err(refusal(
+                code,
+                MIN_CLUSTER_SIZE,
+                value_text(&v(size)),
+                message
+            )),
+            "{table}"
+        );
+    }
+
+    fn assert_size_passes(table: &Table, size: &str) {
+        let table = with(table.clone(), MIN_CLUSTER_SIZE, v(size));
+        assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom), "{table}");
+    }
+
+    #[test]
+    fn custom_min_cluster_size_values() {
+        let centroid = custom(ModelMethod::Multidimension);
+        let joint = joint(custom(ModelMethod::Multidimension));
+        for table in [&centroid, &joint] {
+            assert_eq!(check(table), Ok(ClusteringModelTypeRef::Custom));
+            for size in ["1", "2", "3", "9223372036854775807"] {
+                assert_size_passes(table, size);
+            }
+        }
+        let algorithm =
+            |name: &str| with(centroid.clone(), ALGORITHM, Value::String(name.to_string()));
+        assert_size_passes(&algorithm("optics"), "1");
+        assert_size_passes(&algorithm("hdbscan"), "2");
+        assert_size_refused(&algorithm("hdbscan"), "1", BoundViolated, HDBSCAN_NEEDS_TWO);
+
+        for table in [
+            centroid.clone(),
+            algorithm("optics"),
+            algorithm("hdbscan"),
+            joint.clone(),
+        ] {
+            for size in ["0", "-1"] {
+                assert_size_refused(&table, size, BoundViolated, NOT_POSITIVE);
+            }
+            for size in [r#""3""#, "3.0", "true"] {
+                assert_size_refused(&table, size, InvalidDocument, NOT_AN_INTEGER);
+            }
+        }
+    }
+
+    #[test]
+    fn custom_min_cluster_size_check_order() {
+        // The type of the value, then the clustering by prefixes, then the
+        // bounds.
+        let table = with(by_prefixes(), ALGORITHM, v(r#""hdbscan""#));
+        assert_size_refused(&table, "3.0", InvalidDocument, NOT_AN_INTEGER);
+        for size in ["-1", "0", "1", "2"] {
+            assert_size_refused(&table, size, FieldNotAllowed, NOT_USED);
+        }
+
+        // Every other `[csv]` check comes first.
+        let table = with(by_prefixes(), MIN_CLUSTER_SIZE, v(r#""3""#));
+        let mut transform = table.clone();
+        csv_mut(&mut transform).insert(
+            "format".to_string(),
+            v(r#"[{ name = "a", transform = 1 }]"#),
+        );
+        assert_eq!(
+            refused(&transform),
+            r(InvalidDocument, "csv.format[0]", "1")
+        );
+        let mut mixed_distance = table.clone();
+        csv_mut(&mut mixed_distance).insert("mixed_distance".to_string(), v("8"));
+        assert_eq!(
+            refused(&mixed_distance),
+            r(InvalidDocument, "csv.mixed_distance", "8")
+        );
+        assert_eq!(
+            refused(&with(joint(table.clone()), ALGORITHM, v(r#""hdbscan""#))),
+            r(BoundViolated, ALGORITHM, "hdbscan")
+        );
+        assert_eq!(
+            refused(&with(joint(table), "eps", v("2.0"))),
+            r(BoundViolated, "eps", "2.0")
+        );
+    }
+
+    #[test]
+    fn custom_min_cluster_size_is_refused_when_clustering_by_prefixes() {
+        for data_type in ["enum", "utf8", "binary"] {
+            for weight in ["1", "0.5", "-1"] {
+                let table = prefix_columns(
+                    custom_columns(
+                        "http",
+                        &format!(
+                            r#"[{{ name = "a", data_type = "int64", weight = 1.0 }}, {{ name = "b", data_type = "{data_type}", weight = {weight} }}]"#
+                        ),
+                    ),
+                    "[1]",
+                );
+                assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom));
+                assert_size_refused(&table, "3", FieldNotAllowed, NOT_USED);
+                assert_size_passes(&joint(table), "3");
+            }
+        }
+
+        // One column in use is enough, wherever it is listed.
+        let format = r#"[
+            { name = "a", data_type = "utf8", weight = 1.0 },
+            { name = "b", data_type = "utf8", weight = 0 },
+            { name = "c", data_type = "enum", weight = 0.0 },
+            { name = "d", data_type = "int64", weight = 1.0 },
+            { name = "e", data_type = "float64", weight = 1 },
+            { name = "f", weight = 1.0 },
+            { name = "g", data_type = 1, weight = 1.0 },
+            { name = "h", data_type = "utf8" },
+            { name = "i", data_type = "utf8", weight = "1.0" },
+            1,
+        ]"#;
+        let columns = custom_columns("http", format);
+        for listed in ["[0]", "[1, 3, 10, 0]", r#"["x", -1, 0]"#] {
+            assert_size_refused(
+                &prefix_columns(columns.clone(), listed),
+                "3",
+                FieldNotAllowed,
+                NOT_USED,
+            );
+        }
+        for listed in [
+            "[]",
+            // Weight 0.
+            "[1]",
+            "[1, 2]",
+            // Another type.
+            "[3]",
+            "[4]",
+            // Out of range.
+            "[10]",
+            "[-1]",
+            "[9223372036854775807]",
+            // No readable type or weight, or no column table.
+            "[5]",
+            "[6]",
+            "[7]",
+            "[8]",
+            "[9]",
+            // No list of indices.
+            r#"["0", 0.0]"#,
+            "0",
+        ] {
+            assert_size_passes(&prefix_columns(columns.clone(), listed), "3");
+        }
+        assert_size_passes(&columns, "3");
+        assert_size_passes(
+            &prefix_columns(custom_columns("http", r#""anything""#), "[0]"),
+            "3",
+        );
+    }
+
+    #[test]
+    fn custom_defaults_with_the_csv_default_of_each_kind() {
+        for (kind, by_prefixes) in [
+            ("conn", false),
+            ("http", true),
+            ("tls", true),
+            ("dns", true),
+        ] {
+            let mut table = operator_values();
+            table.extend(toml_table(custom_defaults(ModelMethod::Multidimension)));
+            table.insert("method".to_string(), v(r#""multidimension""#));
+            table.insert(
+                "raw_event_kind".to_string(),
+                Value::String(kind.to_string()),
+            );
+            table.insert(
+                CSV.to_string(),
+                Value::Table(toml_table(custom_csv_default(kind).unwrap())),
+            );
+            if by_prefixes {
+                assert_size_refused(&table, "3", FieldNotAllowed, NOT_USED);
+                table = without(table, MIN_CLUSTER_SIZE);
+            }
+            assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom), "{kind}");
+        }
+    }
+
+    #[test]
+    fn min_cluster_size_is_refused_outside_custom_multidimension_definitions() {
+        for t in clustering_model_types() {
+            assert!(t.fixed_value(MIN_CLUSTER_SIZE).is_none(), "{}", t.id);
+            let table = with(catalog(t.id), MIN_CLUSTER_SIZE, v("3"));
+            // Only the key at hand is refused: `sources` of a host type would
+            // be refused too, but later in key order.
+            assert_eq!(
+                refused(&table),
+                r(FieldNotAllowed, MIN_CLUSTER_SIZE, "3"),
+                "{}",
+                t.id
+            );
+        }
+        assert_eq!(
+            refused(&with(custom(ModelMethod::Prefix), MIN_CLUSTER_SIZE, v("3"))),
+            r(FieldNotAllowed, MIN_CLUSTER_SIZE, "3")
         );
     }
 }
