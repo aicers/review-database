@@ -155,28 +155,139 @@ fn the_collection_status_lists_a_sensor_at_the_sites_of_its_channels() {
     assert_eq!(at_site(m(35), &default), of_both);
 }
 
-#[test]
-fn a_sensor_only_a_channel_names_belongs_to_the_site_of_the_channel() {
-    let (f, default, east) = channel_setup();
-    collecting(&f, A, m(1));
-    collecting(&f, B, m(50));
-    // A's node goes, so nothing but the channel names it.
+/// Moves A's node to [`OTHER`], so nothing but a channel names A for
+/// [`CUSTOMER`].
+fn move_a_away(f: &Fixture) {
     let nodes = f.store.node_map();
-    let node = nodes
+    let old = nodes
         .iter(rocksdb::Direction::Forward, None)
         .map(Result::unwrap)
         .find(|node| crate::sensor_name(node).as_deref() == Some(A))
         .unwrap();
-    nodes.remove(node.id).unwrap();
-    let cause =
-        |site: &str| compared_cause(&f, at(Some(site), "10.0.0.1", m(20))).map(|cause| cause.0);
-    assert_eq!(cause(&east).as_deref(), Some(A));
-    assert_eq!(cause(&default), None);
+    nodes.remove(old.id).unwrap();
+    nodes.put(&node("a", OTHER, "a.example")).unwrap();
+}
+
+/// Returns the sensor of the compared-time cause and the skipped ranges of A,
+/// of 10.0.0.1 at `site` at `time`, as resolved at `now`.
+fn gaps_at(f: &Fixture, site: &str, time: i64, now: i64) -> (Option<String>, Vec<(i64, i64)>) {
+    let options = crate::DaiResolveOptions {
+        with_explanation: true,
+        ..Default::default()
+    };
+    let answer = f
+        .store
+        .dai_resolve(CUSTOMER, &[at(Some(site), "10.0.0.1", time)], options, now)
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let mut compared = None;
+    let mut skipped = Vec::new();
+    for cause in answer.explanation.unwrap().gap_causes {
+        match cause {
+            DaiGapCause::AfterComparedTime { sensor, .. } => compared = Some(sensor),
+            DaiGapCause::SkippedByCatchup {
+                sensor, start, end, ..
+            } => {
+                assert_eq!(sensor, A);
+                skipped.push((start, end));
+            }
+        }
+    }
+    (compared, skipped)
 }
 
 #[test]
-fn active_query_targets_wait_for_the_sensors_of_the_channels() {
-    let (f, _, east) = channel_setup();
+fn a_sensor_that_leaves_the_customer_keeps_its_gaps_at_its_own_site() {
+    let (f, default, east) = channel_setup();
+    collecting(&f, A, m(1));
+    collecting(&f, B, m(50));
+    let (early, late) = ((m(2), m(4)), (m(20), m(21)));
+    for (start, end) in [early, late] {
+        set_gap(&f, A, Kind::DhcpLease, start, end);
+    }
+    let of_a = Some(A.to_string());
+    let check = || {
+        // Before the channel joins the second site, and after.
+        for (time, gap) in [(m(3), early), (m(20), late)] {
+            assert_eq!(gaps_at(&f, &default, time, NOW), (of_a.clone(), vec![gap]));
+        }
+        assert_eq!(gaps_at(&f, &east, m(3), NOW), (None, Vec::new()));
+        assert_eq!(gaps_at(&f, &east, m(20), NOW), (of_a.clone(), vec![late]));
+    };
+    check();
+    move_a_away(&f);
+    check();
+}
+
+#[test]
+fn a_sensor_counts_until_the_removal_of_its_last_channel_takes_effect() {
+    let (f, default, east) = channel_setup();
+    collecting(&f, A, m(1));
+    collecting(&f, B, m(50));
+    let (early, across) = ((m(20), m(21)), (m(34), m(36)));
+    for (start, end) in [early, across] {
+        set_gap(&f, A, Kind::DhcpLease, start, end);
+    }
+    move_a_away(&f);
+    take_out(&f, &east);
+    let of_a = Some(A.to_string());
+    // Resolved before the removal takes effect, at the boundary and long after
+    // it, the times before the boundary have the same gaps.
+    for now in [m(33), m(35), NOW, NOW + HOUR] {
+        for site in [&default, &east] {
+            assert_eq!(
+                gaps_at(&f, site, m(20), now),
+                (of_a.clone(), vec![early]),
+                "{site} at {now}"
+            );
+            assert_eq!(
+                gaps_at(&f, site, m(35) - 1, now),
+                (of_a.clone(), vec![across]),
+                "{site} at {now}"
+            );
+            // From the boundary on A is no sensor of the customer.
+            assert_eq!(
+                gaps_at(&f, site, m(35), now),
+                (None, Vec::new()),
+                "{site} at {now}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_collection_status_keeps_a_sensor_until_its_last_channel_leaves() {
+    let (f, default, east) = channel_setup();
+    set_cursor(&f, A, Kind::DhcpLease, m(30), true);
+    set_cursor(&f, A, Kind::Kerberos, m(30), false);
+    set_last_record(&f, A, m(30));
+    set_gap(&f, A, Kind::DhcpLease, m(20), m(21));
+    f.put(
+        super::super::super::super::DAI_SENSOR_KIND_STATE,
+        &pair_key(A, Kind::DhcpLease),
+        &m(3),
+    );
+    move_a_away(&f);
+    take_out(&f, &east);
+    for (now, is_known) in [(m(33), true), (m(35) - 1, true), (m(35), false)] {
+        let status = f.store.dai_collection_status(CUSTOMER, now).unwrap();
+        let is_listed = status.sensors.iter().any(|entry| entry.sensor == A);
+        assert_eq!(is_listed, is_known);
+        assert_eq!(status.catchup_gaps.len(), usize::from(is_known));
+        for token in [&default, &east] {
+            let site = status.sites.iter().find(|s| s.site == *token).unwrap();
+            let receipt = &site.receipts[0];
+            assert_eq!(receipt.time, is_known.then_some(m(3)));
+            assert_eq!(receipt.sensor.as_deref(), is_known.then_some(A));
+            let unsent = (A.to_string(), Kind::Kerberos);
+            assert_eq!(site.unsent_pairs.contains(&unsent), is_known);
+        }
+    }
+}
+
+/// Turns active queries on at `site` for 10.0.0.0/16.
+fn query(f: &Fixture, site: &str) {
     let networks = f.store.customer_networks_map();
     let revision = networks
         .get(CUSTOMER)
@@ -199,13 +310,19 @@ fn active_query_targets_wait_for_the_sensors_of_the_channels() {
     f.store
         .set_dai_active_query_site(
             CUSTOMER,
-            &east,
+            site,
             0,
             &["10.0.0.0/16".parse().unwrap()],
             &[],
             20,
         )
         .unwrap();
+}
+
+#[test]
+fn active_query_targets_wait_for_the_sensors_of_the_channels() {
+    let (f, _, east) = channel_setup();
+    query(&f, &east);
     let targets = || {
         f.store
             .dai_active_query_targets(CUSTOMER, &east, NOW, 10)
@@ -218,6 +335,28 @@ fn active_query_targets_wait_for_the_sensors_of_the_channels() {
     set_activity(&f, &east, "10.0.0.1", m(-30), NOW);
     set_activity(&f, &east, "10.0.0.2", m(20), NOW);
     assert_eq!(targets(), [ip("10.0.0.1")]);
+    collecting(&f, A, NOW);
+    assert_eq!(targets(), [ip("10.0.0.1"), ip("10.0.0.2")]);
+}
+
+#[test]
+fn active_query_targets_wait_for_a_sensor_until_its_last_channel_leaves() {
+    let (f, _, east) = channel_setup();
+    query(&f, &east);
+    collecting(&f, B, NOW);
+    collecting(&f, A, m(1));
+    set_activity(&f, &east, "10.0.0.1", m(10), NOW);
+    set_activity(&f, &east, "10.0.0.2", m(40), NOW);
+    move_a_away(&f);
+    take_out(&f, &east);
+    let targets = || {
+        f.store
+            .dai_active_query_targets(CUSTOMER, &east, NOW, 10)
+            .unwrap()
+    };
+    // The address first seen while the channel was in the site still waits for
+    // A, and the one first seen after it left waits for no sensor.
+    assert_eq!(targets(), [ip("10.0.0.2")]);
     collecting(&f, A, NOW);
     assert_eq!(targets(), [ip("10.0.0.1"), ip("10.0.0.2")]);
 }

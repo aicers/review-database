@@ -103,10 +103,12 @@ pub struct DaiServerDailyCount {
 pub struct DaiCollectionStatus {
     /// Each stored site, in token order.
     pub sites: Vec<DaiSiteCollection>,
-    /// Each sensor of the customer, in name order.
+    /// Each sensor of the customer, in name order. One that is no longer the
+    /// customer's is among them while a site lists a channel of it, and then
+    /// until the removal of the last one takes effect.
     pub sensors: Vec<DaiSensorCollection>,
-    /// The catch-up gaps of the customer's sensors still stored, ordered by
-    /// sensor, kind number and start.
+    /// The catch-up gaps of `sensors` still stored, ordered by sensor, kind
+    /// number and start.
     pub catchup_gaps: Vec<DaiCatchupGap>,
     /// The slots skipped by the catch-up limit, per date, in date order.
     pub skipped_by_catchup: Vec<DaiDailyCount>,
@@ -213,6 +215,7 @@ impl Dai<'_> {
 
         let sensors = collections
             .iter()
+            .filter(|(sensor, _)| view.is_known_at(sensor, now))
             .map(|(sensor, collection)| DaiSensorCollection {
                 sensor: sensor.clone(),
                 site: view.site_at(sensor, now).map(str::to_string),
@@ -232,6 +235,7 @@ impl Dai<'_> {
         let catchup_gaps = self
             .customer_gaps(&snapshot, &view)?
             .into_iter()
+            .filter(|gap| view.is_known_at(&gap.sensor, now))
             .map(|gap| DaiCatchupGap {
                 sensor: gap.sensor,
                 kind: gap.kind,

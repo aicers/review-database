@@ -1133,11 +1133,6 @@ impl SensorSite {
             .map_or(&self.site, |channel| &channel.site)
     }
 
-    /// Returns whether a listed channel of the sensor is in `site`.
-    fn has_channel_in(&self, site: &str) -> bool {
-        self.channels.iter().any(|channel| channel.site == site)
-    }
-
     /// Returns the sites of the sensor and of its listed channels, which can
     /// repeat.
     fn sites(&self) -> impl Iterator<Item = &str> {

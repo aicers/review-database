@@ -373,10 +373,7 @@ impl Dai<'_> {
             return Err(DaiResolveError::TooManyItems { count: items.len() }.into());
         }
         let snapshot = self.db.snapshot();
-        let mut view = self.customer_view(&snapshot, customer)?;
-        for sensor in items.iter().flat_map(|item| &item.sensors) {
-            self.include_sensor_history(&snapshot, &mut view, sensor)?;
-        }
+        let view = self.customer_view(&snapshot, customer)?;
         let endpoint_sites = self.endpoint_sites(&snapshot, &view, items)?;
         let collections = self.collections(&snapshot, &view)?;
         let gap_kinds = gap_kinds(&view.settings);

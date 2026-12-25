@@ -22,7 +22,7 @@ use super::{
     Assignment, CustomerSensors, Dai, DaiRead, DaiSettings, DaiSite, DaiSitesInUse, KINDS,
     KeyReader, KeyWriter, Map, RawRow, SensorSite, SensorState, Snapshot,
     cursor::{CursorRow, DAY, pair_key},
-    customer_key,
+    customer_key, decode_sensor_site_key,
     device::{AliasRow, BindingRow, address_key, alias_key, decode_binding_key, device_key},
     host::{after_prefix, within},
     observation::decode_gap_key,
@@ -138,15 +138,18 @@ pub(super) struct CustomerView {
     pub(super) single_site: Option<String>,
     /// The customer's sensors: the customer sensors of the customer (a name
     /// the node table gives for this customer only), every sensor its sites
-    /// list and every sensor a channel of its sites names.
+    /// list, every sensor a channel of its sites names, and those of
+    /// `known_until`.
     pub(super) sensors: BTreeSet<String>,
-    /// Those of `sensors` that only a channel names. They belong to the sites
-    /// of their channels, and not to their own.
-    channel_only: BTreeSet<String>,
+    /// The sensors known only by the history of their channels, since no site
+    /// lists one any more, each with the time its last channel left its site.
+    /// They count as sensors of the customer before that time only.
+    known_until: BTreeMap<String, i64>,
     /// The groups of the customer's internal networks.
     pub(super) internal: Vec<HostNetworkGroup>,
-    /// The customer's `dai sensor site history` rows of each sensor, each with
-    /// its effective time, in time order.
+    /// The customer's `dai sensor site history` rows of each sensor that has
+    /// any, a current sensor or not, each with its effective time, in time
+    /// order.
     histories: BTreeMap<String, Vec<(i64, SensorSite)>>,
 }
 
@@ -191,29 +194,40 @@ impl CustomerView {
         Some(sites)
     }
 
-    /// Returns whether `sensor`, assigned as `row` says, or to the default site
-    /// if there is none, belongs to `site`: its own site is `site`, or a
-    /// channel of it is in `site`.
-    fn belongs(&self, sensor: &str, row: Option<&SensorSite>, site: &str) -> bool {
-        let own = row
-            .map(|row| row.site.as_str())
-            .or(self.default_site.as_deref());
-        (own == Some(site) && !self.channel_only.contains(sensor))
-            || row.is_some_and(|row| row.has_channel_in(site))
+    /// Returns whether `sensor`, one of `sensors`, counts as a sensor of the
+    /// customer at `time`.
+    pub(super) fn is_known_at(&self, sensor: &str, time: i64) -> bool {
+        self.known_until
+            .get(sensor)
+            .is_none_or(|until| time < *until)
     }
 
-    /// Returns whether `sensor` belonged to `site`, by its own site or by a
-    /// channel, at some time of `[from, to)`.
+    /// Returns whether a sensor assigned as `row` says, or to the default site
+    /// if there is none, belongs to `site`: its own site is `site`, or a
+    /// channel of it is in `site`.
+    fn belongs(&self, row: Option<&SensorSite>, site: &str) -> bool {
+        match row {
+            Some(row) => row.sites().any(|token| token == site),
+            None => self.default_site.as_deref() == Some(site),
+        }
+    }
+
+    /// Returns whether `sensor`, one of `sensors`, belonged to `site`, by its
+    /// own site or by a channel, at some time of `[from, to)`.
     pub(super) fn in_site_during(&self, sensor: &str, site: &str, from: i64, to: i64) -> bool {
+        let to = self
+            .known_until
+            .get(sensor)
+            .map_or(to, |until| to.min(*until));
         if from >= to {
             return false;
         }
-        if self.belongs(sensor, self.row_at(sensor, from), site) {
+        if self.belongs(self.row_at(sensor, from), site) {
             return true;
         }
         self.histories.get(sensor).is_some_and(|rows| {
             rows.iter().any(|(effective, row)| {
-                *effective > from && *effective < to && self.belongs(sensor, Some(row), site)
+                *effective > from && *effective < to && self.belongs(Some(row), site)
             })
         })
     }
@@ -221,15 +235,8 @@ impl CustomerView {
     /// Returns the endpoint id `name`, an entry of a resolve item's sensors,
     /// is, or `None` if it does not have the form of a UUID or names a sensor
     /// of the customer: one it has now, or one with site history.
-    ///
-    /// The history of `name` has been
-    /// [included](Dai::include_sensor_history).
     pub(super) fn endpoint_named(&self, name: &str) -> Option<Uuid> {
-        let sensor = self.sensors.contains(name)
-            || self
-                .histories
-                .get(name)
-                .is_some_and(|rows| !rows.is_empty());
+        let sensor = self.sensors.contains(name) || self.histories.contains_key(name);
         (!sensor).then(|| Uuid::parse_str(name).ok()).flatten()
     }
 
@@ -244,7 +251,9 @@ impl CustomerView {
         self.sensors
             .iter()
             .map(String::as_str)
-            .filter(move |sensor| self.belongs(sensor, self.row_at(sensor, time), site))
+            .filter(move |sensor| {
+                self.is_known_at(sensor, time) && self.belongs(self.row_at(sensor, time), site)
+            })
     }
 
     /// Chooses the compared time of `site` at the time `time` among
@@ -386,27 +395,22 @@ impl Dai<'_> {
             .iter()
             .filter(|(_, owner)| *owner == customer)
             .map(|(name, _)| name.to_string())
-            .chain(sites.iter().flat_map(|site| site.sensors.iter().cloned()))
+            .chain(sites.iter().flat_map(|site| {
+                let of_channels = site.channels.iter().map(|channel| &channel.sensor);
+                site.sensors.iter().chain(of_channels).cloned()
+            }))
             .collect();
-        let channel_only: BTreeSet<String> = sites
+        let histories = self.sensor_histories(snapshot, customer)?;
+        let known_until: BTreeMap<String, i64> = histories
             .iter()
-            .flat_map(|site| &site.channels)
-            .map(|channel| &channel.sensor)
-            .filter(|sensor| !sensors.contains(*sensor))
-            .cloned()
+            .filter(|(sensor, _)| !sensors.contains(*sensor))
+            .filter_map(|(sensor, rows)| Some((sensor.clone(), last_channel_end(rows)?)))
             .collect();
-        sensors.extend(channel_only.iter().cloned());
+        sensors.extend(known_until.keys().cloned());
         let internal = OwnedNetworkTable::open(self.db)
             .context("customer network table must be present")?
             .get_with(snapshot, customer)?
             .map_or_else(Vec::new, |set| set.internal_groups());
-        let mut histories = BTreeMap::new();
-        for sensor in &sensors {
-            histories.insert(
-                sensor.clone(),
-                self.sensor_history(snapshot, customer, sensor)?,
-            );
-        }
         Ok(CustomerView {
             customer,
             settings,
@@ -415,7 +419,7 @@ impl Dai<'_> {
             multi_site,
             single_site,
             sensors,
-            channel_only,
+            known_until,
             internal,
             histories,
         })
@@ -443,19 +447,27 @@ impl Dai<'_> {
         })
     }
 
-    /// Loads a named sensor's history even when it is no longer among the
-    /// customer's current sensors, without adding it to evidence-gap comparisons.
-    pub(super) fn include_sensor_history(
+    /// Returns the customer's `dai sensor site history` rows as `snapshot`
+    /// holds them, by sensor, each with its effective time, in time order.
+    ///
+    /// It reads the keys of the whole table, which holds one row per change of
+    /// a sensor's assignment.
+    fn sensor_histories(
         &self,
-        snapshot: &Snapshot<'_>,
-        view: &mut CustomerView,
-        sensor: &str,
-    ) -> Result<()> {
-        if !view.histories.contains_key(sensor) {
-            let rows = self.sensor_history(snapshot, view.customer, sensor)?;
-            view.histories.insert(sensor.to_string(), rows);
+        snapshot: &Snapshot<'_, impl rocksdb::DBAccess>,
+        customer: u32,
+    ) -> Result<BTreeMap<String, Vec<(i64, SensorSite)>>> {
+        let mut histories: BTreeMap<String, Vec<_>> = BTreeMap::new();
+        let opts = rocksdb::ReadOptions::default();
+        for entry in snapshot.iter_rows(&self.sensor_sites, opts, IteratorMode::Start) {
+            let (key, value) = entry.context("cannot read DAI sensor site history")?;
+            let (sensor, effective, owner) = decode_sensor_site_key(&key)?;
+            if owner == customer {
+                let row = super::super::deserialize(&value)?;
+                histories.entry(sensor).or_default().push((effective, row));
+            }
         }
-        Ok(())
+        Ok(histories)
     }
 
     /// Returns the collection state of each of the customer's sensors as
@@ -687,6 +699,14 @@ impl Dai<'_> {
     }
 }
 
+/// Returns the time from which `rows`, the history rows of a sensor in time
+/// order, give it no channel any more, or `None` if they never gave it one or
+/// still do.
+fn last_channel_end(rows: &[(i64, SensorSite)]) -> Option<i64> {
+    let last = rows.iter().rposition(|(_, row)| !row.channels.is_empty())?;
+    rows.get(last + 1).map(|(end, _)| *end)
+}
+
 /// Returns the sensors that count toward the customer's sites in use: every
 /// name `names`, the (customer, name) pairs of the node table, gives for the
 /// customer and every sensor `sites`, its sites, list.
@@ -836,7 +856,7 @@ mod tests {
             single_site: None,
             sensors: BTreeSet::from(["s".to_string()]),
             internal: Vec::new(),
-            channel_only: BTreeSet::new(),
+            known_until: BTreeMap::new(),
             histories: BTreeMap::from([(
                 "s".to_string(),
                 vec![(10, row("east", &[])), (20, row("west", &["north"]))],
@@ -865,12 +885,32 @@ mod tests {
             view.sites_during("s", 10, 30),
             Some(BTreeSet::from(["east", "west"]))
         );
-        // A sensor that only a channel names belongs to the site of the
-        // channel alone.
-        view.channel_only = BTreeSet::from(["s".to_string()]);
-        assert_eq!(view.site_at("s", 25), Some("west"));
-        assert!(view.in_site_during("s", "north", 25, 30));
-        assert!(!view.in_site_during("s", "west", 25, 30));
-        assert!(!view.in_site_during("s", "default", 0, 5));
+        // A sensor whose last channel left its site counts before that time
+        // only, at its own site too.
+        view.known_until = BTreeMap::from([("s".to_string(), 30)]);
+        for site in ["north", "west"] {
+            assert_eq!(view.sensors_in(site, 29).collect::<Vec<_>>(), ["s"]);
+            assert_eq!(view.sensors_in(site, 30).count(), 0);
+            assert!(view.in_site_during("s", site, 29, 40));
+            assert!(!view.in_site_during("s", site, 30, 40));
+        }
+        assert!(view.in_site_during("s", "default", 0, 5));
+    }
+
+    #[test]
+    fn the_last_channel_ends_with_the_next_row_without_one() {
+        let none = || row("east", &[]);
+        let some = || row("east", &["north"]);
+        assert_eq!(last_channel_end(&[]), None);
+        assert_eq!(last_channel_end(&[(10, none())]), None);
+        assert_eq!(last_channel_end(&[(10, none()), (20, some())]), None);
+        assert_eq!(
+            last_channel_end(&[(10, some()), (20, some()), (30, none()), (40, none())]),
+            Some(30)
+        );
+        assert_eq!(
+            last_channel_end(&[(10, some()), (20, none()), (30, some()), (40, none())]),
+            Some(40)
+        );
     }
 }

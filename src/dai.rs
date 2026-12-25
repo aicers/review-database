@@ -58,8 +58,9 @@
 //!   [`Store::dai_collection_status`], the targets of
 //!   [`Store::dai_active_query_targets`] and the sites of
 //!   [`Store::dai_range_candidates`]. A sensor that is no longer the customer's
-//!   and that only a channel still names belongs to the site of the channel, not
-//!   to its own.
+//!   counts in the same way, at its own site too, while a site lists a channel
+//!   of it. Once none does, it counts for the times before the removal of its
+//!   last channel took effect, and for no later time.
 //!
 //! The observations keep the site of their sensor, whatever channel they were
 //! captured on, and relayed DHCP that of the relay site table. An online restore
