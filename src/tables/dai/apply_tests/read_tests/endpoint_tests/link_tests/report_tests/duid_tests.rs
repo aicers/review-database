@@ -935,6 +935,14 @@ fn a_reply_whose_mac_a_device_holds_goes_by_the_mac() {
             };
             assert_eq!(row.device, expected, "{case}");
             assert_eq!(row.shared_mac, case == "undecided");
+            // The reads tell so too.
+            assert_eq!(w.marks_of(expected, V2), [(5, row.shared_mac)], "{case}");
+            for minutes in [(6, 6), (6, 10)] {
+                let answer = w.answered(V2, minutes, 60);
+                assert_eq!(answer.shared_adapter, row.shared_mac, "{case}");
+                let bindings = answer.explanation.unwrap().bindings;
+                assert_eq!(bindings[0].shared_adapter, row.shared_mac, "{case}");
+            }
             w.keeps(V2);
             (row.endpoint, w.sure_at(V2, 6..=10, 60), w.link(1))
         };
@@ -1273,6 +1281,16 @@ fn the_stored_endpoint_goes_before_any_result_for_a_shared_mac() {
         assert_eq!(Some(bound.device), w.device_of(endpoint), "{choice:?}");
         assert_eq!(bound.evidence_identifier, endpoint_id(endpoint));
         assert_eq!((bound.endpoint, bound.shared_mac), (None, false));
+        // So no read marks what goes by the DUID.
+        for minutes in [(-50, -50), (-50, -49)] {
+            let answer = w.answered(X, minutes, 300);
+            assert_eq!(answer.devices, [bound.device], "{choice:?}");
+            assert!(!answer.shared_adapter, "{choice:?}");
+            let bindings = answer.explanation.unwrap().bindings;
+            assert!(!bindings.iter().any(|it| it.shared_adapter), "{choice:?}");
+        }
+        let marks = w.marks_of(bound.device, X);
+        assert!(marks.contains(&(-50, false)), "{choice:?} {marks:?}");
         assert_eq!(w.sure_at(X, 0..=0, 300), Some(expected), "{choice:?}");
     }
 }

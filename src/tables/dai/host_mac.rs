@@ -312,6 +312,36 @@ impl Dai<'_> {
         Ok(true)
     }
 
+    /// Returns whether endpoints of two or more devices lately reported `mac` at
+    /// `now`, by the rule of [`shared_macs`](Self::shared_macs): each endpoint
+    /// counts for the device it is on now, and one without a device not at all.
+    ///
+    /// It reads the rows of `mac` only, and those of the endpoints in them.
+    pub(super) fn is_lately_shared(
+        &self,
+        reader: &impl DaiRead,
+        customer: u32,
+        mac: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let oldest = now.saturating_sub(REPORTED_AGE);
+        let mut reporters = self.mac_reporters(reader, customer, mac)?;
+        reporters.retain(|_, last| *last >= oldest);
+        if reporters.len() < 2 {
+            return Ok(false);
+        }
+        let mut found = None;
+        for endpoint in reporters.into_keys() {
+            let Some(device) = self.endpoint_device_in(reader, customer, endpoint)? else {
+                continue;
+            };
+            if *found.get_or_insert(device) != device {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Returns, as [`Store::dai_shared_macs`](crate::Store::dai_shared_macs)
     /// describes, the MACs that endpoints of the device `device` names and
     /// endpoints of others lately reported at `now`.

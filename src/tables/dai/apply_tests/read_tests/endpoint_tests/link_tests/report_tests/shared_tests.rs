@@ -19,6 +19,8 @@ use crate::{
     },
 };
 
+mod mark_tests;
+
 /// The number of the MAC of the docking station.
 const DOCK: u8 = 10;
 /// The addresses of the own adapters of the PCs.

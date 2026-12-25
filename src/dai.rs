@@ -1505,6 +1505,26 @@
 //! DECLINE, an INFORM ACK and an ARP exclusion still find it by its MAC, which stays
 //! its evidence identifier.
 //!
+//! ## What the reads show
+//!
+//! An activity at an address with a marked binding is shown under the name of the
+//! holder of the MAC, which may have had nothing to do with it. The reads tell so by
+//! `shared_adapter`:
+//!
+//! - [`DaiDeviceBinding`](crate::DaiDeviceBinding), in the addresses of a device, and
+//!   [`DaiDecidingBinding`](crate::DaiDecidingBinding), in an explanation, have it if the
+//!   binding is marked: it was started by undecided evidence. A binding whose computer
+//!   was found has no mark although the MAC is shared. A marked binding keeps its mark
+//!   while reports of the holder's own endpoint extend it, and after the devices that
+//!   shared the MAC were merged. If choosing again finds the endpoint, the mark is gone
+//!   from every read.
+//! - [`DaiResolveAnswer`](crate::DaiResolveAnswer) has it if the answer names a device
+//!   and at least one of the bindings that decided it is marked.
+//! - [`DaiDeviceIdentifier`](crate::DaiDeviceIdentifier) has it for a MAC that is shared
+//!   now, whatever the bindings are: endpoints of two or more devices reported it in the
+//!   30 days before "now", as [`Store::dai_shared_macs`] counts them, each for the
+//!   device it is on now. The holder of the MAC need not have an endpoint.
+//!
 //! ## Choosing again
 //!
 //! A report and an interface table can arrive after the evidence of their time. So
@@ -4836,6 +4856,15 @@ impl Store {
     ///   not matter then. "Addresses endpoints report" in the module
     ///   documentation of `dai` has the rules and their limits.
     ///
+    /// **Shared adapters.** An answer whose subject is a device, evidence gaps
+    /// included, has `shared_adapter` if at least one of its deciding bindings was
+    /// started by such undecided evidence: the address is given to the device that
+    /// held the MAC then, and another may have used it. It is set with and without an
+    /// explanation, in which each such binding has it too. It is never set for a
+    /// binding whose computer was found, although the MAC is shared, nor for an
+    /// answer that only a fixed IP decided, an IP or ambiguous answer or an IP
+    /// evidence gap.
+    ///
     /// A dismissed conflict has no influence. All other device answers (including
     /// fixed IPs and device evidence gaps) have low certainty. IP and ambiguous
     /// answers and IP evidence gaps have no certainty.
@@ -5562,6 +5591,14 @@ impl Store {
     /// a split moves an identifier together with its history, so it adds
     /// neither an earlier owner nor an earlier identifier; and owners that
     /// [retention](Self::apply_dai_retention) deleted are gone.
+    ///
+    /// Each binding of the IP history has `shared_adapter` if it was started by
+    /// evidence whose MAC several devices shared without telling which was using
+    /// it, so that another device may have used the address. A MAC among the
+    /// identifiers has it if endpoints of two or more devices reported it in the 30
+    /// days before `now`, by the rule of [`dai_shared_macs`](Self::dai_shared_macs),
+    /// also if this device has no endpoint. "What the reads show" under "MACs
+    /// several devices share" in the module documentation of `dai` has the rules.
     ///
     /// The detail includes DHCP fingerprints of every MAC identifier held
     /// by the device, newest last seen first, and its observed attributes,
