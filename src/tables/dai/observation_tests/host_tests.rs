@@ -1448,9 +1448,15 @@ fn an_observation_is_deleted_7_days_after_its_receipt_in_any_state() {
         f.store_host(&one(Kind::DcLog, NOON, 1, E1, name), received + late);
     }
     let counters = f.rows(super::super::super::DAI_COUNTERS);
-    f.store.apply_dai_retention(received + 7 * DAY).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(received + 7 * DAY)
+        .unwrap();
     assert_eq!(f.host_rows().len(), 6);
-    f.store.apply_dai_retention(received + 7 * DAY + 1).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(received + 7 * DAY + 1)
+        .unwrap();
     for (state, name) in [
         (State::Unapplied, "u1"),
         (State::Waiting, "w1"),
@@ -1458,7 +1464,10 @@ fn an_observation_is_deleted_7_days_after_its_receipt_in_any_state() {
     ] {
         assert_eq!(f.names_in(state), [name]);
     }
-    f.store.apply_dai_retention(received + 7 * DAY + 2).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(received + 7 * DAY + 2)
+        .unwrap();
     assert_eq!(f.host_rows(), Vec::new());
     assert_eq!(f.rows(super::super::super::DAI_COUNTERS), counters);
     assert_eq!(f.summaries(), Vec::new());
@@ -1471,10 +1480,13 @@ fn an_observation_that_began_to_wait_late_is_kept_until_it_has_waited() {
     f.store_host(&one(Kind::DcLog, NOON, 1, E1, "dc"), NOON);
     f.wait_host("w", NOON + 7 * DAY);
     f.wait_host("dc", NOON + 7 * DAY);
-    f.store.apply_dai_retention(NOON + 8 * DAY).unwrap();
+    f.store.dai().apply_whole_retention(NOON + 8 * DAY).unwrap();
     // A record of a domain controller log is deleted like any observation.
     assert_eq!(f.names_in(State::Waiting), ["w"]);
-    f.store.apply_dai_retention(NOON + 8 * DAY + 1).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(NOON + 8 * DAY + 1)
+        .unwrap();
     assert_eq!(f.host_rows(), []);
 }
 
@@ -1486,7 +1498,10 @@ fn an_observation_that_changes_its_state_during_retention_is_deleted() {
         let dai = Dai::open(db).unwrap();
         dai.apply_host_observations(CUSTOMER, 1, NOON).unwrap();
     }));
-    f.store.apply_dai_retention(at(2) + 7 * DAY).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(at(2) + 7 * DAY)
+        .unwrap();
     assert_eq!(f.host_rows(), Vec::new());
 }
 
@@ -1500,7 +1515,10 @@ fn retention_deletes_more_rows_than_one_transaction_takes() {
     let batch = host_batch(Kind::DcLog, NOON, 1, observations);
     assert_eq!(f.store_host(&batch, at(1)), 0);
     f.store_host(&one(Kind::DcLog, NOON, 2, E1, "kept"), at(3));
-    f.store.apply_dai_retention(at(2) + 7 * DAY).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(at(2) + 7 * DAY)
+        .unwrap();
     assert_eq!(f.names_in(State::Unapplied), ["kept"]);
 }
 
@@ -1526,19 +1544,31 @@ fn a_gap_is_deleted_by_the_history_period_of_its_customer() {
         gaps.into_iter().map(|gap| gap.start).collect()
     };
     let both = [at(-9000), at(1)];
-    f.store.apply_dai_retention(NOON + 90 * DAY).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(NOON + 90 * DAY)
+        .unwrap();
     assert_eq!(
         (starts(CUSTOMER), starts(OTHER)),
         (both.into(), both.into())
     );
-    f.store.apply_dai_retention(NOON + 90 * DAY + 1).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(NOON + 90 * DAY + 1)
+        .unwrap();
     assert_eq!(
         (starts(CUSTOMER), starts(OTHER)),
         (vec![at(1)], both.into())
     );
-    f.store.apply_dai_retention(NOON + 365 * DAY).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(NOON + 365 * DAY)
+        .unwrap();
     assert_eq!((starts(CUSTOMER), starts(OTHER)), (vec![], both.into()));
-    f.store.apply_dai_retention(NOON + 365 * DAY + 1).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(NOON + 365 * DAY + 1)
+        .unwrap();
     assert_eq!(starts(OTHER), [at(1)]);
     // The status has no age limit.
     assert!(f.extractor().is_some());

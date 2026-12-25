@@ -2137,7 +2137,7 @@ fn retention_removes_the_rows_older_than_30_days() {
         .ignore_dai_range(CUSTOMER, net("10.1.0.0/24"), "alice", NOW - 400 * DAY)
         .unwrap();
     let ignores = f.rows(super::super::DAI_RANGE_IGNORES);
-    f.store.apply_dai_retention(NOW).unwrap();
+    f.store.dai().apply_whole_retention(NOW).unwrap();
     assert_eq!(f.blocks(CUSTOMER, A, TODAY - 31), Vec::new());
     assert_eq!(f.subnets(CUSTOMER, A, TODAY - 31), Vec::new());
     assert_eq!(f.day_row(A, TODAY - 31), None);

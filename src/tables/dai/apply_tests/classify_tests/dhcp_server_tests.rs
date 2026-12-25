@@ -223,7 +223,7 @@ fn an_observation_racing_retention_is_not_lost() {
         let store = Rc::clone(&f.store);
         if retention_first {
             set_before_apply_commit_hook(Box::new(move |_| {
-                store.apply_dai_retention(now).unwrap();
+                store.dai().apply_whole_retention(now).unwrap();
             }));
             f.serves(recent, 12);
         } else {

@@ -606,7 +606,7 @@ impl Fixture {
     }
 
     fn retention(&self, now: i64) {
-        self.store.apply_dai_retention(now).unwrap();
+        self.store.dai().apply_whole_retention(now).unwrap();
     }
 }
 

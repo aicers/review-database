@@ -910,7 +910,7 @@ fn a_release_racing_an_application_or_retention_leaves_every_record_in_one_state
     f.host_state(false);
     let late = NOON + 7 * DAY + 1;
     set_before_commit_hook(Box::new(move |db| {
-        open_dai(db).apply_retention(late).unwrap();
+        open_dai(db).apply_whole_retention(late).unwrap();
     }));
     f.dai().release_dc_log(CUSTOMER, &[id(DC)], late).unwrap();
     assert_eq!(f.count(DAI_HOST_OBSERVATIONS), 0);

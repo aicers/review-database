@@ -2062,7 +2062,10 @@ fn an_old_slot_goes_to_the_summary_and_folding_keeps_pending() {
         at(11),
     );
     assert_eq!(f.observations().len(), 1);
-    f.store.apply_dai_retention(at(5) + 8 * DAY).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(at(5) + 8 * DAY)
+        .unwrap();
     assert!(f.observations().is_empty(), "{:?}", f.observations());
     assert_eq!(f.summaries().len(), 2);
     assert_eq!(f.pending().len(), 2);
@@ -2107,7 +2110,7 @@ fn an_old_slot_folds_the_per_slot_row_retention_has_not_folded_yet() {
 
     // Retention then has nothing left to fold.
     let summaries = f.summaries();
-    f.store.apply_dai_retention(now).unwrap();
+    f.store.dai().apply_whole_retention(now).unwrap();
     assert_eq!(f.summaries(), summaries);
     assert_eq!(f.pending(), pending);
 }
@@ -2561,7 +2564,7 @@ fn retention_removes_what_aged_out() {
 
     // 31 days on.
     let now = at(0) + 31 * DAY;
-    f.store.apply_dai_retention(now).unwrap();
+    f.store.dai().apply_whole_retention(now).unwrap();
     assert!(f.observations().is_empty(), "{:?}", f.observations());
     assert_eq!(f.summaries().len(), 5);
     let pending: Vec<(i64, Kind)> = f
@@ -2595,7 +2598,7 @@ fn retention_removes_what_aged_out() {
 
     // 181 days on.
     let now = at(0) + 181 * DAY;
-    f.store.apply_dai_retention(now).unwrap();
+    f.store.dai().apply_whole_retention(now).unwrap();
     let summaries: Vec<i64> = f.summaries().into_iter().map(|s| s.last_seen).collect();
     assert_eq!(summaries.len(), 2);
     assert!(summaries.iter().all(|last| *last >= later));
@@ -2626,7 +2629,7 @@ fn expiring_pending_rows_counts_for_their_own_customer_only() {
     // C's node moves to OTHER's customer.
     change_node(&f, "c", OTHER, at(7));
     let now = at(0) + 31 * DAY;
-    f.store.apply_dai_retention(now).unwrap();
+    f.store.dai().apply_whole_retention(now).unwrap();
     assert!(f.pending().is_empty(), "{:?}", f.pending());
     assert_eq!(f.counter(CUSTOMER, DaiCounterKind::NotApplied, now), 1);
     assert_eq!(f.counter(OTHER, DaiCounterKind::NotApplied, now), 0);
@@ -2658,7 +2661,7 @@ fn expiring_pending_rows_conflicts_with_a_store_adding_an_earlier_one() {
             "{outcome:?}"
         );
     }));
-    f.store.apply_dai_retention(now).unwrap();
+    f.store.dai().apply_whole_retention(now).unwrap();
 
     let slots: Vec<i64> = f.pending().iter().map(|(_, slot, _, _)| *slot).collect();
     assert_eq!(slots, [added, recent]);

@@ -526,7 +526,7 @@ fn summaries_of_two_customers_are_not_merged() {
     let f = moved();
     f.store_slot(Kind::DnsName, BORDER, observation());
     assert_eq!(f.pending_times(), [of_other]);
-    f.store.apply_dai_retention(old).unwrap();
+    f.store.dai().apply_whole_retention(old).unwrap();
     assert_eq!(
         f.summary_times(),
         [(CUSTOMER, at(26), at(26)), of_other],
@@ -535,7 +535,7 @@ fn summaries_of_two_customers_are_not_merged() {
 
     // An old slot replaces the folded summary.
     let f = moved();
-    f.store.apply_dai_retention(old).unwrap();
+    f.store.dai().apply_whole_retention(old).unwrap();
     assert!(f.summary_times().contains(&(CUSTOMER, at(1), at(2))));
     f.stored(&f.batch(C, Kind::DnsName, BORDER, observation()), old);
     assert!(f.summary_times().contains(&of_other));
@@ -546,7 +546,7 @@ fn summaries_of_two_customers_are_not_merged() {
     let f = moved();
     f.stored(&f.batch(C, Kind::DnsName, BORDER, observation()), old);
     assert_eq!(f.summary_times(), [of_other]);
-    f.store.apply_dai_retention(old).unwrap();
+    f.store.dai().apply_whole_retention(old).unwrap();
     assert!(f.summary_times().contains(&of_other));
     assert!(!f.summary_times().contains(&(CUSTOMER, at(1), at(2))));
 }
@@ -652,7 +652,7 @@ fn no_value_of_the_earlier_customer_is_merged() {
         let named = vec![lease(at(36), Some("pc"))];
         f.store_slot(Kind::DhcpLease, BORDER, named);
         if folded {
-            f.store.apply_dai_retention(old).unwrap();
+            f.store.dai().apply_whole_retention(old).unwrap();
             assert_eq!(f.summary_times(), [(CUSTOMER, at(36), at(36))]);
         }
         f.move_c(OTHER, MOVE);
@@ -868,7 +868,10 @@ fn deleting_a_customer_removes_what_waits_of_a_moved_sensor() {
     assert_eq!(f.earliest(C, Kind::DnsName), Some(BORDER));
     assert_eq!(point(), Some(BORDER));
     // Nor does retention make a summary of it later.
-    f.store.apply_dai_retention(at(0) + 8 * DAY).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(at(0) + 8 * DAY)
+        .unwrap();
     assert!(
         f.summary_times()
             .iter()

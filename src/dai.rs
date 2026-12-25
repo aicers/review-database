@@ -2035,8 +2035,13 @@
 //!
 //! Every method here that writes observations, cursors or devices is one
 //! optimistic transaction, retried from the start on a commit conflict,
-//! except [`Store::apply_dai_retention`] and [`Store::delete_dai_customer`],
+//! except [`Store::apply_dai_retention_step`] and [`Store::delete_dai_customer`],
 //! which commit in several. "Now" is passed in by the caller.
+//!
+//! Retention is a *run* of many steps, a [`DaiRetentionRun`], each step one call
+//! of [`Store::apply_dai_retention_step`]. A caller that shares the store under a
+//! lock releases it between two steps: only then do other callers get their turn.
+//! The method describes what may happen there.
 //!
 //! # Devices
 //!
@@ -2166,8 +2171,9 @@
 //!   filter `open_conflict` fail, and so do [`Store::apply_dai_slot`] when an
 //!   observation it applies clashes over the account of the row and
 //!   [`Store::dai_resolve`] when the holder of that account is an answer;
-//! - [`Store::apply_dai_retention`] fails whichever customer the row is of,
-//!   and does nothing of what follows the conflicts for any customer.
+//! - a run of retention fails whichever customer the row is of: the step of
+//!   [`Store::apply_dai_retention_step`] that comes to the conflicts returns the
+//!   error each time, and nothing that follows them is done for any customer.
 //!
 //! Deleting the earlier rows of the `dai conflicts` table once, when updating,
 //! resolves this. Devices that clash again afterwards create a new conflict.
@@ -2177,25 +2183,27 @@
 //! The history of a customer's devices and accounts is kept for its *history
 //! period*, [`DaiSettings::history_retention_days`]: 90 to 365 days, 180 by
 //! default. It is one period for all of the customer's tables, because their
-//! rows refer to each other. [`Store::apply_dai_retention`] lists what it
-//! deletes by it, and which rows have periods of their own instead.
+//! rows refer to each other. [`Store::apply_dai_retention_step`] lists what a
+//! run deletes by it, and which rows have periods of their own instead.
 //!
 //! - A row follows the customer in its key. A customer without stored settings
 //!   has 180 days, and turning device identification off changes nothing.
 //! - Observation summaries and catch-up gaps are kept by sensor, and follow the
 //!   sensor's current customer. Those of a sensor without one, or whose name
 //!   two customers have, are kept for 180 days.
-//! - A run of [`Store::apply_dai_retention`] reads the periods once, at its
-//!   start; a save during it counts from the next run. A save itself deletes
+//! - A [`DaiRetentionRun`] reads the periods once, in its first step, and keeps
+//!   them for all others; a save during the run, also between two steps, counts
+//!   from the next run. Only if a backup is restored during the run does it start
+//!   again and read the periods of the restored store. A save itself deletes
 //!   nothing: a shorter period deletes the rows beyond it in the next run,
 //!   which cannot be undone, and a longer one keeps what is still stored for
 //!   longer.
 //!
 //! Settings stored before the period, or the host kinds, were among them are
 //! not converted, and reading them is an error. While a customer has such a
-//! row, whatever reads its settings fails, and so does
-//! [`Store::apply_dai_retention`], for every customer. Deleting those rows of
-//! the `dai customer settings` table once, when updating, and saving the
+//! row, whatever reads its settings fails, and so does the first step of
+//! [`Store::apply_dai_retention_step`], for every customer. Deleting those rows
+//! of the `dai customer settings` table once, when updating, and saving the
 //! settings again resolves this.
 //!
 //! # The change feed
@@ -2430,7 +2438,7 @@
 //! devices share and how they differ as of the read.
 //!
 //! [`Store::dismiss_dai_duplicate_candidate`] dismisses a pair, which no run
-//! raises again until [`Store::apply_dai_retention`] deletes it, more than
+//! raises again until [`Store::apply_dai_retention_step`] deletes it, more than
 //! 365 days after its dismissal. Open pairs do not expire by age. A merge
 //! moves the pairs of the devices it absorbs to the survivor and loses no
 //! dismissal but that of the devices it makes one. A split makes no candidate
@@ -2581,9 +2589,9 @@ use crate::{
     DaiNetworkSite, DaiNetworkSites, DaiOperatorClassification, DaiOperatorPrivilege, DaiPage,
     DaiPageRequest, DaiPendingHead, DaiPrivilegedDomain, DaiRecomputeState, DaiRelaySite,
     DaiRelaySites, DaiReportedEndpoint, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
-    DaiResolveOptions, DaiSearchResult, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry,
-    DaiSharedIps, DaiSharedMac, DaiSite, DaiSiteUpdate, DaiSiteWriteCheck, DaiSitesInUse,
-    DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
+    DaiResolveOptions, DaiRetentionRun, DaiSearchResult, DaiSettings, DaiSettingsUpdate,
+    DaiSharedIpEntry, DaiSharedIps, DaiSharedMac, DaiSite, DaiSiteUpdate, DaiSiteWriteCheck,
+    DaiSitesInUse, DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -2704,9 +2712,9 @@ impl Store {
     /// `update.history_retention_days` sets the customer's history period, 90
     /// to 365 days, and `None` keeps the stored one. The write deletes nothing
     /// and brings nothing back: the next run of
-    /// [`apply_dai_retention`](Self::apply_dai_retention) to start deletes the
-    /// rows beyond a shorter period, which cannot be undone, and keeps what is
-    /// still stored for a longer one.
+    /// [`apply_dai_retention_step`](Self::apply_dai_retention_step) to start
+    /// deletes the rows beyond a shorter period, which cannot be undone, and
+    /// keeps what is still stored for a longer one.
     ///
     /// # Errors
     ///
@@ -2905,7 +2913,7 @@ impl Store {
     ///
     /// The site's coverage alert is deleted in the same transaction, without
     /// a change in the change feed. Its daily coverage counts stay until
-    /// [`apply_dai_retention`](Self::apply_dai_retention) deletes them.
+    /// [`apply_dai_retention_step`](Self::apply_dai_retention_step) deletes them.
     ///
     /// # Errors
     ///
@@ -3635,20 +3643,62 @@ impl Store {
         self.dai().store_observations(batch, now)
     }
 
-    /// Applies the DAI retention rules at the time `now`; the caller runs it
-    /// periodically.
+    /// Makes the next step of `run`, and returns whether the run is finished.
+    ///
+    /// A run applies the DAI retention rules below, in their order, at the time
+    /// given to [`DaiRetentionRun::new`], in every step. The caller makes a new
+    /// run periodically and calls this until it returns `true`; a further call
+    /// does nothing and returns `true` again. A run is used with one store only.
+    ///
+    /// # Steps
+    ///
+    /// A step is short, so that a caller that shares the store under a lock holds
+    /// it for a short time only. Other callers get their turn only if the caller
+    /// releases the store between two steps. A step
+    ///
+    /// - folds at most 25,000 old observations, all of one sensor and kind;
+    /// - or visits at most 200,000 observation summaries and deletes at most
+    ///   50,000 of them;
+    /// - or applies one of the other rules, or a group of them, as a whole.
+    ///
+    /// It commits in several transactions, each row's change atomic. Where the
+    /// next step goes on is kept in `run` and not stored. If the process ends, or
+    /// `run` is dropped, a new run does what is left.
+    ///
+    /// Between two steps, and in other threads during one, the store can be used
+    /// as at any other time, also by another run:
+    ///
+    /// - **Reading.** Only storing, folding and deleting observations reads the
+    ///   per-slot observations and the summaries. So a run that is half done
+    ///   changes no answer of coverage, checks, duplicate candidates, the
+    ///   recompute or a preview by it.
+    /// - **Storing.** What was stored for one slot is always in exactly one of the
+    ///   two tables: an observation of a slot older than 7 days goes into the
+    ///   summary, together with the row of its slot if there still is one.
+    /// - **Deleting and moving.** A row that is gone when its turn comes is passed
+    ///   over, and no summary is written for it. The customer of a sensor is
+    ///   looked up in the transaction that deletes.
+    /// - **Saving settings.** The history periods are those of the first step. A
+    ///   save during the run counts from the next run.
+    /// - **Restoring.** If a restored database was put in place, whether or not the
+    ///   restore then returned an error, an unfinished run starts from the
+    ///   beginning with the next step and reads the periods again. A finished run
+    ///   stays finished.
+    /// - **Time.** What becomes old during the run is left to the next one.
+    ///
+    /// # Rules
     ///
     /// The *history period* of a customer is its
     /// [`DaiSettings::history_retention_days`], 180 days without stored
-    /// settings, whether device identification is on or off. The periods are
-    /// read once, at the start of the run: a settings write during it counts
-    /// from the next run. A row belongs to the customer in its key. A summary
-    /// or catch-up gap has only a sensor in its key and belongs to the
-    /// sensor's current customer; if the sensor has none, or two customers have
-    /// its name, the period is 180 days.
+    /// settings, whether device identification is on or off. A row belongs to
+    /// the customer in its key. A summary or catch-up gap has only a sensor in its
+    /// key and belongs to the sensor's current customer; if the sensor has none,
+    /// or two customers have its name, the period is 180 days.
     ///
-    /// It folds the per-slot observations whose slot started more than 7
-    /// days ago into the summaries, those of each channel apart, and never merges
+    /// Below, `now` is the time of the run, and ages count from it.
+    ///
+    /// It folds the per-slot observations whose slot started more than 7 days
+    /// ago into the summaries, those of each channel apart, and never merges
     /// those of two customers: a summary of another customer is replaced, but one of
     /// the sensor's current customer stays and the observation of an earlier one is
     /// dropped; deletes the pending observations whose
@@ -3722,7 +3772,7 @@ impl Store {
     ///    one change entry of source expiry, and forgets that an operator
     ///    placed it: a VDI that is reset at each start leaves a new endpoint id
     ///    behind every time. For this the history period is read when the
-    ///    endpoint is taken off, so a save of the settings during the call
+    ///    endpoint is taken off, so a save of the settings during the run
     ///    counts;
     /// 4. deletes, when their time is longer ago than the history period: the
     ///    ended bindings (by end) with their reverse index rows; the evidence
@@ -3755,7 +3805,7 @@ impl Store {
     /// with the device that holds it. A row is checked again in the
     /// transaction that deletes it, so one seen again meanwhile stays. The
     /// same transaction computes the device's [`DaiDeviceClassification`]
-    /// without the rows it deletes, at `now`, so this call can change a
+    /// without the rows it deletes, at `now`, so the run can change a
     /// device's version: a change of an inferred value is one version step
     /// and one change entry of source expiry. The DHCP server flag is an input
     /// like these: it ends device by device too, checked again in its
@@ -3820,11 +3870,9 @@ impl Store {
     /// evidence row reads the address's IP state for update first and writes it
     /// back.
     ///
-    /// It commits in several transactions, each row's change atomic.
-    ///
     /// Conflicts stored by the releases from 0.69.0 on that had no conflict
     /// id and state are not converted, and not deleted here either. While one
-    /// is left, of whichever customer, every call fails when it comes to the
+    /// is left, of whichever customer, every run fails when it comes to the
     /// conflicts, and does nothing of what follows them for any customer. For
     /// the customer that has it, merges of devices,
     /// [`dai_conflicts`](Self::dai_conflicts) and the application of an
@@ -3836,9 +3884,15 @@ impl Store {
     /// Returns an error if the settings or a conflict of any customer are
     /// stored in the earlier form, or if the database operation fails.
     ///
+    /// What the step committed before stays. The next step of the same run
+    /// repeats at most the transaction that failed and the search after it, and a
+    /// rule applied in one step from its beginning; a new run finds what is left,
+    /// too. The first step reads the history periods before anything else: if it
+    /// cannot, nothing is folded or deleted.
+    ///
     /// [`DaiDeviceClassification`]: crate::DaiDeviceClassification
-    pub fn apply_dai_retention(&self, now: i64) -> Result<()> {
-        self.dai().apply_retention(now)
+    pub fn apply_dai_retention_step(&self, run: &mut DaiRetentionRun) -> Result<bool> {
+        self.dai().retention_step(run, self.states.reopens())
     }
 
     /// Applies up to `max_count` of the pending observations of `sensor`'s
@@ -5897,8 +5951,8 @@ impl Store {
     ///
     /// An old id is followed to the current device. Dismissing a dismissed
     /// pair changes nothing, its time included. No run raises the pair again
-    /// until [`apply_dai_retention`](Self::apply_dai_retention) deletes it,
-    /// more than 365 days after its dismissal.
+    /// until [`apply_dai_retention_step`](Self::apply_dai_retention_step)
+    /// deletes it, more than 365 days after its dismissal.
     ///
     /// # Errors
     ///
@@ -5992,7 +6046,7 @@ impl Store {
     /// survivor, and a move between the merged devices is no longer visible;
     /// a split moves an identifier together with its history, so it adds
     /// neither an earlier owner nor an earlier identifier; and owners that
-    /// [retention](Self::apply_dai_retention) deleted are gone.
+    /// [retention](Self::apply_dai_retention_step) deleted are gone.
     ///
     /// Each binding of the IP history has `shared_adapter` if it was started by
     /// evidence whose MAC several devices shared without telling which was using
@@ -6199,9 +6253,9 @@ impl Store {
     /// id and state are not converted. While the customer has one, this
     /// function fails, and so do merges of the customer's devices and the
     /// application of an observation that clashes over the same account;
-    /// [`apply_dai_retention`](Self::apply_dai_retention) fails whichever
-    /// customer has it. Deleting those rows of the `dai conflicts` table once,
-    /// when updating, resolves this.
+    /// [`apply_dai_retention_step`](Self::apply_dai_retention_step) fails
+    /// whichever customer has it. Deleting those rows of the `dai conflicts`
+    /// table once, when updating, resolves this.
     ///
     /// # Errors
     ///
@@ -7182,8 +7236,9 @@ impl Store {
     /// They are the periods of the endpoint IP history
     /// ([`SentaEndpointIpHistoryTable`](crate::SentaEndpointIpHistoryTable)),
     /// for the reports since device identification was turned on, read by the
-    /// endpoint alone. [`apply_dai_retention`](Self::apply_dai_retention)
-    /// deletes a period 30 days after its last time.
+    /// endpoint alone.
+    /// [`apply_dai_retention_step`](Self::apply_dai_retention_step) deletes a
+    /// period 30 days after its last time.
     ///
     /// # Errors
     ///

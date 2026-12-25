@@ -1155,7 +1155,7 @@ fn a_conflict_in_the_earlier_form_fails_what_reads_it_until_it_is_deleted() {
         f.store.dai_resolve(CUSTOMER, &items, options, NOW)
     };
     // The conflict is far from expiring.
-    let retain = || f.store.apply_dai_retention(NOON);
+    let retain = || f.store.dai().apply_whole_retention(NOON);
 
     assert!(apply().is_err());
     assert!(merge().is_err());
