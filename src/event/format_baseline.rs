@@ -21,9 +21,9 @@
 //! The tests compare against the committed files and never regenerate them;
 //! the generator stays only to document how they were made.
 //!
-//! The database has two empty column families that were renamed since,
-//! [`RETIRED_FAMILIES`]. No store with them opens, so the tests drop them from
-//! their copy first. The stored events stay as they were generated.
+//! The database has three empty column families that were renamed or removed
+//! since, [`RETIRED_FAMILIES`]. No store with them opens, so the tests drop
+//! them from their copy first. The stored events stay as they were generated.
 //!
 //! The `.bin` files of [`EARLIER_FIXTURES`] are older. They hold events of
 //! this baseline whose body layout did not change since, and tie the layout to
@@ -83,7 +83,11 @@ const EARLIER_FIXTURES: [(&str, &[u8]); 2] = [
 ];
 
 /// The column families of the baseline database that no store has any more.
-const RETIRED_FAMILIES: [&str; 2] = ["engine exclusion counts", "signature truncation daily"];
+const RETIRED_FAMILIES: [&str; 3] = [
+    "engine exclusion counts",
+    "signature truncation daily",
+    "triage response",
+];
 
 /// The events of the older directory of [`EARLIER_FIXTURES`]. The other one has
 /// every event of [`events_without_site`].

@@ -1546,11 +1546,16 @@ mod tests {
     /// order of [`COUNT_FAMILIES`]. Their rows cannot be read any more.
     const RETIRED_COUNT_FAMILIES: [&str; 2] =
         ["engine exclusion counts", "signature truncation daily"];
-    /// [`RETIRED_SITE_FAMILIES`] and [`RETIRED_COUNT_FAMILIES`], quoted and in
-    /// the order a refusal lists them.
+    /// The family of the removed triage responses, which every backup of the
+    /// `0.104.0` release and earlier has.
+    const RETIRED_RESPONSE_FAMILY: &str = "triage response";
+    /// [`RETIRED_SITE_FAMILIES`], [`RETIRED_COUNT_FAMILIES`] and
+    /// [`RETIRED_RESPONSE_FAMILY`], quoted and in the order a refusal lists
+    /// them.
     const UNEXPECTED_FAMILIES: &str = "\"dai sensor sites\", \"dai sites\", \
                                        \"engine exclusion counts\", \
-                                       \"signature truncation daily\"";
+                                       \"signature truncation daily\", \
+                                       \"triage response\"";
 
     /// Returns the name the family `name` had up to the `0.103.0` release.
     fn name_until_0_103_0(name: &'static str) -> &'static str {
@@ -1790,7 +1795,7 @@ mod tests {
             format!(
                 "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
                  column families [\"format 0.61\", \"format 0.62\", \"hosts\", \
-                 \"{RETIRED_POLICY_AREA}\"], \
+                 \"{RETIRED_POLICY_AREA}\", \"{RETIRED_RESPONSE_FAMILY}\"], \
                  missing column families [{MISSING_FROM_OLDER}]; nothing was restored"
             )
         );
@@ -1825,7 +1830,7 @@ mod tests {
             format!(
                 "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
                  column families [\"format 0.61\", \"format 0.62\", \"hosts\", \
-                 \"{RETIRED_POLICY_AREA}\"], \
+                 \"{RETIRED_POLICY_AREA}\", \"{RETIRED_RESPONSE_FAMILY}\"], \
                  missing column families [{MISSING_FROM_OLDER}]; nothing was restored"
             )
         );
@@ -1860,7 +1865,8 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_each_earlier_family_set() {
         let _permit = acquire_db_permit();
-        let retired = format!("\"hosts\", \"{RETIRED_POLICY_AREA}\"");
+        let retired =
+            format!("\"hosts\", \"{RETIRED_POLICY_AREA}\", \"{RETIRED_RESPONSE_FAMILY}\"");
         for (families, unexpected) in [
             (families_v0_60(), retired.clone()),
             (families_v0_61(), format!("\"format 0.61\", {retired}")),
@@ -2002,7 +2008,8 @@ mod tests {
 
     /// A store marked with the current format that still has
     /// [`RETIRED_POLICY_AREA`], [`RETIRED_SITE_FAMILIES`] or
-    /// [`RETIRED_COUNT_FAMILIES`] is not in the current format, and fails to
+    /// [`RETIRED_COUNT_FAMILIES`], or that has [`RETIRED_RESPONSE_FAMILY`]
+    /// besides the current ones, is not in the current format, and fails to
     /// open; nothing migrates it.
     #[test]
     fn a_current_format_store_with_a_retired_family_fails_to_open() {
@@ -2016,6 +2023,13 @@ mod tests {
             (
                 families_with_the_retired_count_families(),
                 RETIRED_COUNT_FAMILIES[0],
+            ),
+            (
+                MAP_NAMES
+                    .into_iter()
+                    .chain([RETIRED_RESPONSE_FAMILY])
+                    .collect(),
+                RETIRED_RESPONSE_FAMILY,
             ),
         ] {
             let data_dir = tempfile::tempdir().unwrap();
@@ -2187,7 +2201,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 204);
+        assert_eq!(MAP_NAMES.len(), 203);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2235,6 +2249,7 @@ mod tests {
                     && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
             .map(name_until_0_103_0)
+            .chain([RETIRED_RESPONSE_FAMILY])
             .collect();
         assert_eq!(families.len(), 105);
         let mut missing: Vec<&str> = SIGNATURE_FAMILIES
@@ -2297,7 +2312,8 @@ mod tests {
 
         let expected = format!(
             "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [\"dai sensor sites\", \"dai sites\", \"engine exclusion counts\"], missing column families [{missing}]; nothing was restored"
+             families [\"dai sensor sites\", \"dai sites\", \"engine exclusion counts\", \
+             \"{RETIRED_RESPONSE_FAMILY}\"], missing column families [{missing}]; nothing was restored"
         );
         let err = store
             .write()
@@ -2327,7 +2343,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // Every family group, one after the other.
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 204);
+        assert_eq!(MAP_NAMES.len(), 203);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2374,6 +2390,7 @@ mod tests {
                     && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
             .map(name_until_0_103_0)
+            .chain([RETIRED_RESPONSE_FAMILY])
             .collect();
         assert_eq!(families.len(), 113);
         let mut missing: Vec<&str> = ACTIVE_QUERY_FAMILIES
@@ -2464,7 +2481,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 204);
+        assert_eq!(MAP_NAMES.len(), 203);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2505,6 +2522,7 @@ mod tests {
                     && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
             .map(name_until_0_103_0)
+            .chain([RETIRED_RESPONSE_FAMILY])
             .collect();
         assert_eq!(families.len(), 119);
         let missing = "\"indicator list archives\", \"indicator list definitions\", \
@@ -2556,7 +2574,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 204);
+        assert_eq!(MAP_NAMES.len(), 203);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2595,6 +2613,7 @@ mod tests {
                     && *name != SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS
             })
             .map(name_until_0_103_0)
+            .chain([RETIRED_RESPONSE_FAMILY])
             .collect();
         assert_eq!(families.len(), 121);
         let missing = "\"indicator list archives\", \"indicator list definitions\", \
@@ -2681,6 +2700,7 @@ mod tests {
                     && !ARP_FAMILIES.contains(name)
             })
             .map(name_until_0_103_0)
+            .chain([RETIRED_RESPONSE_FAMILY])
             .collect();
         assert_eq!(families.len(), 136);
 
@@ -2763,6 +2783,7 @@ mod tests {
                     .contains(name)
             })
             .map(name_until_0_103_0)
+            .chain([RETIRED_RESPONSE_FAMILY])
             .collect();
         assert_eq!(families.len(), 148);
 
@@ -3385,11 +3406,16 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_with_the_retired_site_families() {
         let _permit = acquire_db_permit();
-        let families: Vec<_> = MAP_NAMES.into_iter().map(name_until_0_103_0).collect();
+        let families: Vec<_> = MAP_NAMES
+            .into_iter()
+            .map(name_until_0_103_0)
+            .chain([RETIRED_RESPONSE_FAMILY])
+            .collect();
         assert!(
             RETIRED_SITE_FAMILIES
                 .iter()
                 .chain(&RETIRED_COUNT_FAMILIES)
+                .chain(&[RETIRED_RESPONSE_FAMILY])
                 .all(|name| families.contains(name) && !MAP_NAMES.contains(name))
         );
         let data = tempfile::tempdir().unwrap();
@@ -3770,43 +3796,49 @@ mod tests {
         assert_eq!(sensor_customers(&store), backed_up);
     }
 
-    /// A backup that has every family of the current format and the
-    /// `hosts` family of the removed hosts table is refused, naming `hosts`,
-    /// and nothing is restored.
+    /// A backup that has every family of the current format and the family of
+    /// a removed table, `hosts` or [`RETIRED_RESPONSE_FAMILY`], is refused by id
+    /// and as the latest, naming that family, and nothing is restored.
     #[test]
-    fn online_restore_refuses_a_backup_with_a_hosts_family() {
+    fn online_restore_refuses_a_backup_with_the_family_of_a_removed_table() {
         let _permit = acquire_db_permit();
-        let data_dir = tempfile::tempdir().unwrap();
-        let backup_dir = tempfile::tempdir().unwrap();
-        let store = open_current_store(data_dir.path(), backup_dir.path());
-        put_event(&store);
-        let families: Vec<&str> = MAP_NAMES.into_iter().chain(["hosts"]).collect();
-        add_backup_with_families(backup_dir.path(), &families);
-        let before = RestoreState::read(&store, data_dir.path(), backup_dir.path());
-        let private_before = dir_entries(&private_dir(backup_dir.path(), 1));
+        for removed in ["hosts", RETIRED_RESPONSE_FAMILY] {
+            let data_dir = tempfile::tempdir().unwrap();
+            let backup_dir = tempfile::tempdir().unwrap();
+            let store = open_current_store(data_dir.path(), backup_dir.path());
+            put_event(&store);
+            let families: Vec<&str> = MAP_NAMES.into_iter().chain([removed]).collect();
+            add_backup_with_families(backup_dir.path(), &families);
+            let before = RestoreState::read(&store, data_dir.path(), backup_dir.path());
+            let private_before = dir_entries(&private_dir(backup_dir.path(), 1));
 
-        let err = store
-            .write()
-            .expect("test holds no other locks")
-            .restore_from_backup(1)
-            .unwrap_err();
-
-        assert_eq!(
-            err.to_string(),
-            format!(
+            let expected = format!(
                 "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
-                 column families [\"hosts\"], missing column families []; nothing was \
+                 column families [\"{removed}\"], missing column families []; nothing was \
                  restored"
-            )
-        );
-        assert_eq!(
-            dir_entries(&private_dir(backup_dir.path(), 1)),
-            private_before
-        );
-        assert_eq!(live_event_count(&store), 1);
-        assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
-        drop(store);
-        assert_eq!(event_count(data_dir.path(), backup_dir.path()), 2);
+            );
+            let err = store
+                .write()
+                .expect("test holds no other locks")
+                .restore_from_backup(1)
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            let err = store
+                .write()
+                .expect("test holds no other locks")
+                .restore_from_latest_backup()
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+
+            assert_eq!(
+                dir_entries(&private_dir(backup_dir.path(), 1)),
+                private_before
+            );
+            assert_eq!(live_event_count(&store), 1);
+            assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
+            drop(store);
+            assert_eq!(event_count(data_dir.path(), backup_dir.path()), 2);
+        }
     }
 
     #[test]

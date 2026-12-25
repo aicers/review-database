@@ -47,7 +47,7 @@ pub use review_protocol::types::{
 };
 pub use rocksdb::backup::BackupEngineInfo;
 pub use tags::TagSet;
-use tags::{EventTagId, WorkflowTagId};
+use tags::WorkflowTagId;
 use thiserror::Error;
 
 pub use self::batch_info::BatchInfo;
@@ -215,10 +215,9 @@ pub use self::tables::{
     SystemLogCollectorRefusal, SystemLogCollectorTable, Table, Template, TimeSeries,
     TimeSeriesGenerationPolicy, TimeSeriesGenerationPolicyError, TimeSeriesGenerationPolicyUpdate,
     TimeSeriesRange, TopColumnsOfCluster, TopMultimaps, TorExitNode, TrafficFilter, TrainedWith,
-    TrainingDefinition, TrainingDefinitionUpdate, TriagePolicyInput, TriageResponse,
-    TriageResponseUpdate, TrustedDomain, TrustedUserAgent, UniqueKey, Unstructured,
-    UnstructuredClusteringAlgorithm, ValueKind, WindowSize, dai_network_digest, sensor_name,
-    sensor_role,
+    TrainingDefinition, TrainingDefinitionUpdate, TriagePolicyInput, TrustedDomain,
+    TrustedUserAgent, UniqueKey, Unstructured, UnstructuredClusteringAlgorithm, ValueKind,
+    WindowSize, dai_network_digest, sensor_name, sensor_role,
 };
 pub use self::time_series_type::{TimeSeriesType, time_series_type, time_series_types};
 pub use self::top_n::*;
@@ -1034,20 +1033,6 @@ impl Store {
         self.states.senta_endpoint_giganto_last_received()
     }
 
-    /// Returns the tag set for event.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if database operation fails or the data is invalid.
-    #[allow(clippy::missing_panics_doc)]
-    pub fn event_tag_set(&self) -> Result<TagSet<'_, EventTagId>> {
-        let set = self
-            .states
-            .indexed_set(tables::EVENT_TAGS)
-            .expect("always available");
-        TagSet::new(set)
-    }
-
     #[must_use]
     #[allow(clippy::missing_panics_doc)]
     pub fn model_map(&self) -> IndexedTable<'_, tables::Model> {
@@ -1284,12 +1269,6 @@ impl Store {
     #[allow(clippy::missing_panics_doc)]
     pub fn tor_exit_node_map(&self) -> Table<'_, TorExitNode> {
         self.states.tor_exit_nodes()
-    }
-
-    #[must_use]
-    #[allow(clippy::missing_panics_doc)]
-    pub fn triage_response_map(&self) -> IndexedTable<'_, TriageResponse> {
-        self.states.triage_responses()
     }
 
     #[must_use]

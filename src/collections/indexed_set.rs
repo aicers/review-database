@@ -37,56 +37,6 @@ impl<'a> IndexedSet<'a> {
         KeyIndex::from_bytes(value).context("invalid index in database")
     }
 
-    /// Deactivates an entry with the given ID.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the index is invalid or any database operation fails.
-    pub fn deactivate(&self, id: u32) -> Result<Vec<u8>> {
-        crate::util::retry_on_contention(|| {
-            let txn = self.db.transaction();
-            let mut index = self
-                .index_in_transaction(&txn)
-                .context("cannot read index")?;
-            let key = index.deactivate(id).context("cannot deactivate key")?;
-            txn.put_cf(
-                self.cf,
-                self.key,
-                bincode::DefaultOptions::new()
-                    .serialize(&index)
-                    .context("failed to serialize index")?,
-            )
-            .context("failed to update database index")?;
-            txn.commit().context("failed to remove entry")?;
-            Ok(key)
-        })
-    }
-
-    /// Makes deactivated indices available.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the index is invalid or any database operation fails.
-    pub fn clear_inactive(&self) -> Result<()> {
-        crate::util::retry_on_contention(|| {
-            let txn = self.db.transaction();
-            let mut index = self
-                .index_in_transaction(&txn)
-                .context("cannot read index")?;
-            index.clear_inactive()?;
-            txn.put_cf(
-                self.cf,
-                [],
-                bincode::DefaultOptions::new()
-                    .serialize(&index)
-                    .context("failed to serialize index")?,
-            )
-            .context("failed to update database index")?;
-            txn.commit().context("failed to remove entry")?;
-            Ok(())
-        })
-    }
-
     /// Inserts an entry.
     ///
     /// # Errors
@@ -185,24 +135,6 @@ impl<'a> IndexedSet<'a> {
 #[cfg(test)]
 mod tests {
     use crate::test;
-
-    #[test]
-    fn deactivate() {
-        let db = test::Store::new();
-        let set = db.indexed_set();
-        let id_a = set.insert(b"a").unwrap();
-        assert_eq!(id_a, 0);
-        let id_b = set.insert(b"b").unwrap();
-        assert_eq!(id_b, 1);
-
-        let key = set.deactivate(id_b).unwrap();
-        assert_eq!(key, b"b");
-
-        let index = set.index().unwrap();
-        let mut iter = index.iter();
-        assert!(iter.next().is_some());
-        assert!(iter.next().is_none());
-    }
 
     #[test]
     fn remove() {
