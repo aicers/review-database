@@ -9,19 +9,24 @@
 //! inactivity time a binding counts as ended at that instant whether
 //! retention wrote the end or not; so every rule here reads
 //! [`BindingRow::effective_end`] and none reads an estimated end. The close
-//! of an ARP exclusion is the one estimated end that ends a binding. A
+//! of an O20 or O37 exclusion is the one estimated end that ends a binding. A
 //! binding is *in effect* over `[start, effective_end)`.
 //!
 //! A binding's evidence kind is that of the strongest evidence holding it:
 //! O1 (DHCP), O27 (RADIUS) and O31 (`DHCPv6`) bindings are *strong*, and an
-//! O20 (ARP) binding is weak, which strong evidence replaces rather than
-//! extends.
+//! O20 (ARP) or O37 (neighbor discovery) binding is weak, which strong evidence
+//! replaces rather than extends. O20 gives `IPv4` addresses and O37 `IPv6` ones,
+//! so the two do not meet at an address.
+//!
+//! An O37 binding is *tentative* ([`BindingRow::tentative`]) as long as its device
+//! only checked whether the address is free.
 //!
 //! A *self-report binding* is started by a report of an endpoint, the statement
 //! of the host that it has the address. It says nothing of the network the
 //! address is in, so all evidence of the sensors replaces it, that of the same
-//! device included, except that an O20 of another device has to switch it like
-//! an O20 binding. A report changes a binding of the sensors only to say that it
+//! device included, except that an O20 or O37 of another device has to switch
+//! it like an O20 or O37 binding, and that of the O37s only a `Claimed`
+//! replaces it. A report changes a binding of the sensors only to say that it
 //! still holds ([`Bindings::report`]).
 //!
 //! A binding is *marked* ([`BindingRow::shared_mac`]) if the evidence that
@@ -54,28 +59,33 @@ const SETTLED_AGE: i64 = DAY;
 ///
 /// An O27 binding is not among them: its session closes it 24 hours after its
 /// last record, and a Stop days later would leave those days empty.
-const REPORT_EXTENDED_KINDS: [DaiObservationKind; 3] = [
+const REPORT_EXTENDED_KINDS: [DaiObservationKind; 4] = [
     DaiObservationKind::DhcpLease,
     DaiObservationKind::ArpPair,
     DaiObservationKind::Dhcpv6Lease,
+    DaiObservationKind::NeighborDiscovery,
 ];
 
-/// The binding open at the time of an O20, as the O20's device sees it.
+/// The binding open at the time of an O20 or O37, as the device of that sees it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ArpTarget {
     /// No binding is open.
     None,
-    /// The device's own O20 binding, starting at this time, is open.
+    /// The device's own O20 or O37 binding, starting at this time, is open.
     Own(i64),
     /// A strong binding is open; `same` tells whether it is the device's.
     Strong { same: bool },
-    /// The device's own self-report binding, or an O20 binding of its that is
-    /// marked where the O20 is not or the reverse, starting at this time, is open:
-    /// the O20 replaces it.
+    /// The device's own self-report binding, starting at this time, is open.
+    OwnReport(i64),
+    /// An O20 or O37 binding of the device that is marked as resting on a shared
+    /// MAC where the evidence is not or the reverse, starting at this time, is
+    /// open: the evidence replaces it.
     OwnReplaced(i64),
-    /// Another device's O20 or self-report binding, starting at this time, is
-    /// open.
+    /// Another device's O20, self-report or O37 binding that is not tentative,
+    /// starting at this time, is open.
     Other(i64),
+    /// Another device's tentative O37 binding, starting at this time, is open.
+    Tentative(i64),
 }
 
 /// The bindings of one address, keyed by start, and its declared shared
@@ -145,6 +155,7 @@ impl Claim<'_> {
             exclusion_close: false,
             lease_end: None,
             dhcpv6_client: None,
+            tentative: false,
         }
     }
 }
@@ -215,7 +226,7 @@ impl Bindings {
         }
     }
 
-    /// Closes the binding starting at `start` at `time` as an ARP exclusion
+    /// Closes the binding starting at `start` at `time` as an exclusion of its MAC
     /// does: like [`close`](Self::close), but the end stays marked as
     /// estimated.
     pub(crate) fn close_estimated(&mut self, start: i64, time: i64) {
@@ -237,7 +248,7 @@ impl Bindings {
     }
 
     /// Extends a binding for evidence whose application time is `first`
-    /// and whose latest sighting is `last`. O20 uses its first seen time
+    /// and whose latest sighting is `last`. O20 and O37 use their first seen time
     /// for suppression even when its last sighting crosses a declaration;
     /// the declaration still caps the binding's end.
     pub(crate) fn extend_seen(&mut self, start: i64, first: i64, last: i64) {
@@ -256,7 +267,7 @@ impl Bindings {
         self.enforce_shared();
     }
 
-    /// Returns the binding open at `time` as an O20 of `claim` sees it.
+    /// Returns the binding open at `time` as an O20 or O37 of `claim` sees it.
     pub(crate) fn arp_target(&self, time: i64, claim: &Claim<'_>) -> ArpTarget {
         let Some((start, row)) = self
             .open_at(time)
@@ -265,13 +276,51 @@ impl Bindings {
             return ArpTarget::None;
         };
         let same = row.device == claim.device;
-        let arp = row.evidence_kind == kind_number(DaiObservationKind::ArpPair);
-        match (arp || is_self_report(row), same) {
-            (true, true) if arp && claim.matches(row) => ArpTarget::Own(start),
+        let report = is_self_report(row);
+        match (report || is_weak(row), same) {
+            (true, true) if report => ArpTarget::OwnReport(start),
+            (true, true) if claim.matches(row) => ArpTarget::Own(start),
             (true, true) => ArpTarget::OwnReplaced(start),
+            (true, false) if row.tentative => ArpTarget::Tentative(start),
             (true, false) => ArpTarget::Other(start),
             (false, _) => ArpTarget::Strong { same },
         }
+    }
+
+    /// Returns whether the last binding before `time`, at which none is open, was
+    /// an O37 binding of `device` that ended by inactivity. Bindings that ended
+    /// while tentative do not count as the last one: their device may never have
+    /// had the address.
+    pub(crate) fn has_lapsed_ndp(&self, time: i64, device: Uuid) -> bool {
+        self.last_not_tentative(time).is_some_and(|row| {
+            row.device == device
+                && row.evidence_kind == kind_number(DaiObservationKind::NeighborDiscovery)
+                && row.effective_end() == row.last_strong.saturating_add(row.inactivity)
+        })
+    }
+
+    /// Returns the last binding starting at or before `time` that is not tentative.
+    pub(crate) fn last_not_tentative(&self, time: i64) -> Option<&BindingRow> {
+        let mut before = self.0.range(..=time).rev().map(|(_, row)| row);
+        before.find(|row| !row.tentative)
+    }
+
+    /// Returns the start of the first binding that is not tentative.
+    pub(crate) fn first_not_tentative(&self) -> Option<i64> {
+        let mut bindings = self.0.iter();
+        bindings
+            .find(|(_, row)| !row.tentative)
+            .map(|(start, _)| *start)
+    }
+
+    /// Returns the start of the binding before the one that starts at `start`, if
+    /// something at that very time closed it.
+    pub(crate) fn displaced_at(&self, start: i64) -> Option<i64> {
+        self.0
+            .range(..start)
+            .next_back()
+            .filter(|(_, row)| row.end == Some(start) && !row.end_estimated)
+            .map(|(start, _)| *start)
     }
 
     /// Applies the report of `endpoint`, on `device`, at `time`, given whether
@@ -286,7 +335,7 @@ impl Bindings {
     ///   two to do so confirmed, or both do and the binding is more than 24
     ///   hours old. So while two devices report the address, and neither or both
     ///   confirmed, it is no one's.
-    /// - An O1, O20 or O31 binding of the device is extended by a confirmed
+    /// - An O1, O20, O31 or O37 binding of the device is extended by a confirmed
     ///   report, up to the end of its lease. Any other binding of a sensor stays
     ///   as it is.
     pub(crate) fn report(
@@ -333,6 +382,7 @@ impl Bindings {
                     exclusion_close: false,
                     lease_end: None,
                     dhcpv6_client: None,
+                    tentative: false,
                 },
             );
             self.enforce_shared();
@@ -414,9 +464,43 @@ impl Bindings {
         self.enforce_shared();
     }
 
+    /// Starts an O37 binding of `claim` at `time`, last strong at `last`, with the
+    /// inactivity time `inactivity`, tentative or not.
+    pub(crate) fn open_ndp(
+        &mut self,
+        time: i64,
+        last: i64,
+        claim: &Claim<'_>,
+        inactivity: i64,
+        tentative: bool,
+    ) {
+        if self.suppressed(time) {
+            return;
+        }
+        self.0.insert(
+            time,
+            BindingRow {
+                tentative,
+                ..claim.binding(
+                    DaiObservationKind::NeighborDiscovery,
+                    last.max(time),
+                    inactivity,
+                )
+            },
+        );
+        self.enforce_shared();
+    }
+
+    /// Removes the tentative mark of the binding starting at `start`.
+    pub(crate) fn settle(&mut self, start: i64) {
+        if let Some(row) = self.0.get_mut(&start) {
+            row.tentative = false;
+        }
+    }
+
     /// Applies an ACK with a valid MAC at `time` that binds the device of
     /// `new.claim`: extends the device's open binding, or closes another device's
-    /// open binding, the device's own O20, O27 or self-report binding or one that
+    /// open binding, the device's own O20, O27, O37 or self-report binding or one that
     /// is marked where the ACK is not or the reverse, and starts a new one, or
     /// starts a new one. `inactivity` gives a new binding's
     /// inactivity time.
@@ -432,7 +516,7 @@ impl Bindings {
         if let Some(start) = self.open_at(time) {
             if self.0.get(&start).is_some_and(|row| {
                 new.claim.matches(row)
-                    && row.evidence_kind != kind_number(DaiObservationKind::ArpPair)
+                    && !is_weak(row)
                     && row.evidence_kind != kind_number(DaiObservationKind::RadiusSession)
                     && !is_self_report(row)
             }) {
@@ -549,19 +633,19 @@ impl Bindings {
             .unwrap_or(time)
     }
 
-    /// Removes the bindings starting at or after `from` and returns the
-    /// inactivity time of each, keyed by (start, device, evidence kind).
+    /// Removes the bindings starting at or after `from` and returns them, keyed by
+    /// (start, device, evidence kind).
     ///
     /// The evidence kind is part of the key so that a replayed binding keeps
     /// the inactivity of the binding it derives again, and never that of a
     /// binding of another kind which started at the same time for the same
     /// device: an ACK replayed where an O20 binding started takes the
     /// ACK's inactivity.
-    pub(crate) fn split_off(&mut self, from: i64) -> BTreeMap<(i64, Uuid, u8), i64> {
+    pub(crate) fn split_off(&mut self, from: i64) -> BTreeMap<(i64, Uuid, u8), BindingRow> {
         self.0
             .split_off(&from)
             .into_iter()
-            .map(|(start, row)| ((start, row.device, row.evidence_kind), row.inactivity))
+            .map(|(start, row)| ((start, row.device, row.evidence_kind), row))
             .collect()
     }
 }
@@ -569,6 +653,16 @@ impl Bindings {
 /// Returns whether a report of an endpoint started `row`.
 fn is_self_report(row: &BindingRow) -> bool {
     row.evidence_kind == kind_number(DaiObservationKind::EndpointReport)
+}
+
+/// Returns whether an O20 or O37 started `row`.
+fn is_weak(row: &BindingRow) -> bool {
+    [
+        DaiObservationKind::ArpPair,
+        DaiObservationKind::NeighborDiscovery,
+    ]
+    .into_iter()
+    .any(|kind| row.evidence_kind == kind_number(kind))
 }
 
 #[cfg(test)]

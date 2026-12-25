@@ -332,6 +332,7 @@ fn a_customer_without_settings_reads_the_defaults() {
                 (DaiObservationKind::NbnsLlmnrName, true),
                 (DaiObservationKind::SsdpAdvert, true),
                 (DaiObservationKind::Dhcpv6Lease, true),
+                (DaiObservationKind::NeighborDiscovery, true),
             ]
             .into_iter()
             .map(|(kind, enabled)| DaiObservationKindSetting {
@@ -578,9 +579,10 @@ fn the_default_settings_enable_every_settable_kind_but_syn_fingerprint() {
             DaiObservationKind::NbnsLlmnrName,
             DaiObservationKind::SsdpAdvert,
             DaiObservationKind::Dhcpv6Lease,
+            DaiObservationKind::NeighborDiscovery,
         ]
     );
-    assert_eq!(settings.observation_kinds.len(), 9);
+    assert_eq!(settings.observation_kinds.len(), 10);
     assert!(
         settings
             .observation_kinds
@@ -628,6 +630,62 @@ fn a_kind_write_records_when_each_kind_was_turned_on() {
     assert_eq!(kind_setting(&second, radius), (true, Some(at(2, 0))));
     assert_eq!(kind_setting(&second, arp), (false, None));
     assert_eq!(f.store.dai_settings(CUSTOMER).unwrap(), second);
+}
+
+#[test]
+fn stored_settings_without_a_kind_are_read_with_it_off() {
+    let f = setup();
+    let dai = f.dai();
+    let neighbor = DaiObservationKind::NeighborDiscovery;
+    let syn = DaiObservationKind::SynFingerprint;
+    let full = dai
+        .set_settings(CUSTOMER, 0, &kinds_update(true, &SETTABLE_KINDS), &at(1, 0))
+        .unwrap();
+    assert!(full.is_kind_enabled(neighbor));
+    // As stored before the kind was added, and with nothing but two kinds, out of order.
+    for kept in [&SETTABLE_KINDS[..9], &[syn, DaiObservationKind::ArpPair]] {
+        let mut stored = full.clone();
+        stored.observation_kinds = kept
+            .iter()
+            .map(|kind| DaiObservationKindSetting {
+                kind: *kind,
+                enabled: true,
+                enabled_at: Some(at(1, 0)),
+            })
+            .collect();
+        dai.write(|txn| dai.put_settings(txn, CUSTOMER, &stored))
+            .unwrap();
+        let read = f.store.dai_settings(CUSTOMER).unwrap();
+        let listed: Vec<_> = read.observation_kinds.iter().map(|it| it.kind).collect();
+        assert_eq!(listed, SETTABLE_KINDS);
+        for kind in SETTABLE_KINDS {
+            let expected = if kept.contains(&kind) {
+                (true, Some(at(1, 0)))
+            } else {
+                (false, None)
+            };
+            assert_eq!(kind_setting(&read, kind), expected, "{kind:?}");
+        }
+        assert!(!read.is_kind_enabled(neighbor));
+        // Nothing else is read otherwise.
+        let mut others = read.clone();
+        others.observation_kinds.clone_from(&full.observation_kinds);
+        assert_eq!(others, full);
+    }
+
+    // A later write turns it on, from then on.
+    let read = f.store.dai_settings(CUSTOMER).unwrap();
+    let on = dai
+        .set_settings(
+            CUSTOMER,
+            read.revision,
+            &kinds_update(true, &[syn, neighbor]),
+            &at(2, 0),
+        )
+        .unwrap();
+    assert_eq!(kind_setting(&on, neighbor), (true, Some(at(2, 0))));
+    assert_eq!(kind_setting(&on, syn), (true, Some(at(1, 0))));
+    assert_eq!(f.store.dai_settings(CUSTOMER).unwrap(), on);
 }
 
 #[test]

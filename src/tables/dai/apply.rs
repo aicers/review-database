@@ -31,8 +31,9 @@ use review_protocol::types::{
 use uuid::Uuid;
 
 pub(super) mod arp;
+pub(super) mod ndp;
 
-use self::arp::{ArpSwitch, LiveStep};
+use self::arp::{ArpSwitch, LiveStep, Pair, Says};
 pub(super) use self::{
     choice::ChoiceSeen,
     report::{ReportTime, ReportsApplied},
@@ -53,8 +54,7 @@ use super::{
     },
     host_evidence::{DcMachine, report_order},
     kind_number,
-    observation::{DaiCounterKind, IdHash, SeenRow, decode_pending_key, merge_body},
-    observed::mac_text,
+    observation::{DaiCounterKind, IdHash, SeenRow, body_kind, decode_pending_key, merge_body},
     view::sites_in_use,
 };
 use crate::{EXCLUSIVE, HostNetworkGroup, OwnedNetworkTable};
@@ -182,8 +182,8 @@ struct Address {
     /// The time of its earliest evidence with a MAC that was shared then, once
     /// read.
     shared_from: OnceCell<Option<i64>>,
-    /// The time from which on whether an O20 switches a binding is decided anew,
-    /// because an endpoint was chosen again for evidence then.
+    /// The time from which on whether an O20 or O37 switches a binding is
+    /// decided anew, because an endpoint was chosen again for evidence then.
     chosen_from: Option<i64>,
 }
 
@@ -538,8 +538,8 @@ impl<'e> Env<'e> {
             | DaiObservationBody::SsdpAdvert { .. } => {
                 found = self.apply_attribute(addresses, &mut edits, &site, pending)?;
             }
-            DaiObservationBody::ArpPair { .. } => {
-                self.apply_arp(addresses, &mut edits, &site, pending)?;
+            DaiObservationBody::ArpPair { .. } | DaiObservationBody::NeighborDiscovery { .. } => {
+                self.apply_pair(addresses, &mut edits, &site, pending)?;
             }
             DaiObservationBody::RadiusSession { .. } => {
                 found.extend(self.apply_radius(addresses, &mut edits, &site, pending)?);
@@ -1090,7 +1090,7 @@ impl<'e> Env<'e> {
     /// Recomputes the bindings of `address`, that of (`site`, `ip`), for `row`,
     /// evidence with the order key `order` that binds nothing and is new or was new
     /// at a later time, if it carries a shared MAC and is late: from it on the stored
-    /// rows decide whether an O20 switches a binding, those applied before it
+    /// rows decide whether an O20 or O37 switches a binding, those applied before it
     /// included, as in every later recomputation.
     fn decide_switches_after(
         &self,
@@ -1397,18 +1397,19 @@ impl<'e> Env<'e> {
     /// logged and the reports of the address from it, in order-key order.
     /// RADIUS replay also reconstructs account products and touches the devices
     /// its records apply to. It creates no device or account and changes no O20
-    /// decision state. The caller applies the late record's remaining
+    /// or O37 decision state. The caller applies the late record's remaining
     /// identifier effects against the result. It writes back the identifier row
-    /// of each replayed ACK, O20 or report that binds an earlier owner, so
+    /// of each replayed ACK, O20, O37 or report that binds an earlier owner, so
     /// retention removing that owner conflicts with it.
     ///
-    /// Evidence that carries a MAC is of the device its stored result gives, see
-    /// `mac_choice`; the replay chooses no endpoint anew. An O31 that has an endpoint
-    /// its DUID was linked to stored is of the device of that, see `duid_link`; the
-    /// replay reads no link and gives none to another.
+    /// Evidence that carries a MAC is of the device its stored result gives,
+    /// see `mac_choice`; the replay chooses no endpoint anew. An O31 that has
+    /// an endpoint its DUID was linked to stored is of the device of that, see
+    /// `duid_link`; the replay reads no link and gives none to another.
     ///
-    /// Whether an O20 switches a binding is replayed as recorded, unless a report
-    /// of the address, evidence there with a MAC shared then, or `chosen_from`, if
+    /// Whether an O20 or O37 switches a binding, or a `Confirmed` O37 opens one
+    /// because of an earlier one, is replayed as recorded, unless a report of
+    /// the address, evidence there with a MAC shared then, or `chosen_from`, if
     /// given, is at or before it: then the evidence decides it again
     /// ([`ArpSwitch::Sighted`]), and what it decides is recorded. The return
     /// value tells whether that changed an evidence row.
@@ -1445,7 +1446,7 @@ impl<'e> Env<'e> {
         {
             i64::MIN
         } else {
-            bindings.replay_start(time)
+            replay_start(bindings, &events, time)
         };
         let mut archived = self
             .archived_radius_bindings(bindings, site, ip, &radius)
@@ -1453,14 +1454,17 @@ impl<'e> Env<'e> {
             .filter(|(start, _)| *start >= from)
             .peekable();
         let mut ends = self.detachment_ends(bindings, from)?.into_iter().peekable();
+        // The start of the first binding that is not tentative: retention may have
+        // deleted what was before that one, and nothing before a later one.
+        let first_settled = bindings.first_not_tentative();
         let removed = bindings.split_off(from);
         let kept = |start: i64, device: Uuid, kind: DaiObservationKind| {
-            removed.get(&(start, device, kind_number(kind))).copied()
+            removed.get(&(start, device, kind_number(kind)))
         };
         let reports = self.dai.reports_in(self.txn, (self.customer, site, ip))?;
         self.dai
             .keep_report_owners(self.txn, self.customer, &reports)?;
-        // From when on the stored evidence decides whether an O20 switches a
+        // From when on the stored evidence decides whether an O20 or O37 switches a
         // binding.
         let sighted_from = [reports.first(), shared_from, chosen_from]
             .into_iter()
@@ -1475,11 +1479,7 @@ impl<'e> Env<'e> {
         };
         // Whether something of the time the replay starts at closed the binding
         // before: it then finds that one closed already.
-        let displaced = bindings
-            .0
-            .range(..from)
-            .next_back()
-            .is_some_and(|(_, row)| row.end == Some(from) && !row.end_estimated);
+        let displaced = bindings.displaced_at(from).is_some();
         let mut rewritten = false;
         events.retain(|(order, _, _)| order.time >= from);
         let mut events: Vec<(OrderKey, Replayed)> = events
@@ -1498,6 +1498,7 @@ impl<'e> Env<'e> {
         // Stable: an endpoint can leave for another site at the time of its last
         // report here, which has the same key and comes first.
         events.sort_by_key(|(order, _)| *order);
+        let last_o37s = last_o37s(&events);
         // Only RADIUS replay touches devices; O4 replay contributes no device edits.
         let mut edits = DeviceEdits::default();
         for (order, event) in events {
@@ -1542,7 +1543,7 @@ impl<'e> Env<'e> {
                     continue;
                 }
             };
-            // What decides whether an O20 switches a binding, unless that is as
+            // What decides whether an O20 or O37 switches a binding, unless that is as
             // recorded.
             let sighted = sighted_from
                 .is_some_and(|from| from <= order.time)
@@ -1561,7 +1562,8 @@ impl<'e> Env<'e> {
                 continue;
             }
             if let Some(end) = &row.exclusion_end {
-                arp::replay_exclusion_end(bindings, &end.mac, row.first_seen);
+                let kind = body_kind(&row.body);
+                arp::replay_exclusion_end(bindings, kind, &end.mac, row.first_seen);
                 continue;
             }
             match &row.body {
@@ -1581,7 +1583,8 @@ impl<'e> Env<'e> {
                             let Some(claim) = self.claim(row.choice, mac, *time)? else {
                                 continue;
                             };
-                            let kept = kept(*time, claim.device, DaiObservationKind::DhcpLease);
+                            let kept = kept(*time, claim.device, DaiObservationKind::DhcpLease)
+                                .map(|row| row.inactivity);
                             bindings.ack(
                                 *time,
                                 &NewBinding {
@@ -1613,6 +1616,7 @@ impl<'e> Env<'e> {
                 DaiObservationBody::Dhcpv6Lease { time, .. } => {
                     self.bind_dhcpv6(bindings, &row, |device| {
                         kept(*time, device, DaiObservationKind::Dhcpv6Lease)
+                            .map(|row| row.inactivity)
                     })?;
                 }
                 DaiObservationBody::Kerberos { .. } => {
@@ -1627,36 +1631,51 @@ impl<'e> Env<'e> {
                         )?;
                     }
                 }
-                DaiObservationBody::ArpPair { mac, .. } => {
-                    let Some(ArpDecision::Evidence { switched }) = row.arp else {
+                DaiObservationBody::ArpPair { .. }
+                | DaiObservationBody::NeighborDiscovery { .. } => {
+                    let Some(pair) = Pair::of(&row.body) else {
                         continue;
                     };
-                    let mac = mac_text(*mac);
+                    let Some(recorded) = row.arp.and_then(ArpDecision::by_sighting) else {
+                        continue;
+                    };
+                    let mac = pair.mac();
                     let Some(claim) = self.claim(row.choice, &mac, row.first_seen)? else {
                         continue;
                     };
-                    let kept = kept(row.first_seen, claim.device, DaiObservationKind::ArpPair);
-                    let bound = self.bind_arp(
+                    let kind = body_kind(&row.body);
+                    let kept = kept(row.first_seen, claim.device, kind);
+                    let bound = self.bind_pair(
                         bindings,
+                        pair.says,
                         &claim,
                         (row.first_seen, last_seen),
-                        sighted.unwrap_or(ArpSwitch::Recorded(switched)),
-                        || kept.unwrap_or_else(|| self.inactivity(None)),
+                        sighted.unwrap_or(ArpSwitch::Recorded(recorded)),
+                        || kept.map_or_else(|| self.inactivity(None), |row| row.inactivity),
                     )?;
-                    let decided = sighted.is_some() && !(displaced && order.time == from);
-                    if decided && bound.switched != switched {
-                        let key = evidence_key(
-                            self.customer,
-                            site,
-                            ip,
-                            last_seen,
-                            DaiObservationKind::ArpPair,
-                            &order.hash,
+                    // Of several at one time, any but the last may not be what started
+                    // the binding.
+                    if let Some(stored) = kept
+                        && first_settled.is_none_or(|start| row.first_seen <= start)
+                        && last_o37s.contains(&order)
+                    {
+                        let history = self.settings.history_start(self.now);
+                        let seen = (row.first_seen, last_seen);
+                        ndp::restore_forgotten(
+                            bindings,
+                            (pair.says, recorded),
+                            &claim,
+                            seen,
+                            stored,
+                            history,
                         );
+                    }
+                    let decided = sighted.is_some() && !(displaced && order.time == from);
+                    if decided && bound.by_sighting != recorded {
+                        let key =
+                            evidence_key(self.customer, site, ip, last_seen, kind, &order.hash);
                         let row = EvidenceRow {
-                            arp: Some(ArpDecision::Evidence {
-                                switched: bound.switched,
-                            }),
+                            arp: Some(ArpDecision::evidence(&row.body, bound.by_sighting)),
                             ..*row
                         };
                         Dai::put_row(self.txn, &self.dai.evidence, &key, &row)?;
@@ -1831,6 +1850,48 @@ impl<'e> Env<'e> {
         }
         Ok(stored.is_none())
     }
+}
+
+/// Returns the start of the replay of the evidence `events` of an address for a late
+/// observation at `time`: that of `bindings`, unless an O37 may have met there a binding
+/// that ended at that very time. What a `Confirmed` or `Tentative` opens depends on the
+/// binding it met, and an O37 of the device of that one confirmed it before another took
+/// the address, so the replay then starts with that binding.
+fn replay_start(bindings: &Bindings, events: &[StoredEvidence], time: i64) -> i64 {
+    let mut start = bindings.replay_start(time);
+    let Some(mut before) = bindings.displaced_at(start) else {
+        return start;
+    };
+    let dependent: BTreeSet<i64> = events
+        .iter()
+        .filter(|(_, _, row)| Pair::of(&row.body).is_some_and(|pair| pair.says != Says::Arp))
+        .map(|(order, ..)| order.time)
+        .collect();
+    while dependent.contains(&start) {
+        start = before;
+        let Some(earlier) = bindings.displaced_at(start) else {
+            break;
+        };
+        before = earlier;
+    }
+    start
+}
+
+/// Returns the last O37 that is evidence of each MAC at each first seen time in
+/// `events`, which are in order.
+fn last_o37s(events: &[(OrderKey, Replayed)]) -> BTreeSet<OrderKey> {
+    let last: BTreeMap<(i64, String), OrderKey> = events
+        .iter()
+        .filter_map(|(order, event)| {
+            let Replayed::Evidence(_, row) = event else {
+                return None;
+            };
+            row.arp.and_then(ArpDecision::by_sighting)?;
+            let pair = Pair::of(&row.body).filter(|pair| pair.says != Says::Arp)?;
+            Some(((order.time, pair.mac()), *order))
+        })
+        .collect();
+    last.into_values().collect()
 }
 
 /// An evidence row with its order key and last seen time.
@@ -2094,6 +2155,7 @@ mod tests {
             (DaiObservationKind::Dhcpv6Lease, true),
             (DaiObservationKind::EndpointReport, true),
             (DaiObservationKind::ArpPair, false),
+            (DaiObservationKind::NeighborDiscovery, false),
         ] {
             let row = BindingRow {
                 end: None,
@@ -2107,6 +2169,7 @@ mod tests {
                 inactivity: 100,
                 end_estimated: false,
                 exclusion_close: false,
+                tentative: false,
                 lease_end: None,
                 dhcpv6_client: None,
             };

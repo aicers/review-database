@@ -227,6 +227,18 @@ fn evidence_of_another_device_makes_an_answer_uncertain() {
                 gratuitous: false,
             },
         ),
+        (
+            Kind::NeighborDiscovery,
+            ndp(2, X, DaiNeighborClaim::Claimed),
+        ),
+        (
+            Kind::NeighborDiscovery,
+            ndp(2, X, DaiNeighborClaim::Confirmed),
+        ),
+        (
+            Kind::NeighborDiscovery,
+            ndp(2, X, DaiNeighborClaim::Tentative),
+        ),
     ];
     for (kind, body) in &bodies {
         let (w, device) = serving(600);
@@ -395,23 +407,34 @@ fn addresses_resolved_by_reports_are_a_group_of_the_coverage() {
     assert_eq!(subnets.len(), 1);
     assert_eq!(subnets[0].counts, expected);
 
-    // The counts a release before this one stored are read as they are.
+    // The counts earlier releases stored, without `ndp`, or without that and
+    // `endpoint_report`, are read as they are.
     let (key, _) = w.rows_of(DAI_COVERAGE_DAILY, CUSTOMER).remove(0);
-    let earlier: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 300];
-    w.put(DAI_COVERAGE_DAILY, &key, &earlier);
-    let stored = w.rows_of(DAI_COVERAGE_DAILY, CUSTOMER);
-    let found = w.store.dai_coverage(CUSTOMER, now).unwrap();
-    let expected = DaiCoverageCounts {
-        dhcp: 1,
-        dhcpv6: 2,
-        arp: 3,
-        radius: 4,
-        fixed: 5,
-        shared: 6,
-        account_only: 7,
-        unresolved: 300,
-        endpoint_report: 0,
+    let without_reports: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 300];
+    let without_ndp: [u64; 9] = [1, 2, 3, 4, 5, 6, 7, 300, 400];
+    let current: [u64; 10] = [1, 2, 3, 4, 5, 6, 7, 300, 400, 500];
+    let reads = |endpoint_report, ndp| {
+        let stored = w.rows_of(DAI_COVERAGE_DAILY, CUSTOMER);
+        let found = w.store.dai_coverage(CUSTOMER, now).unwrap();
+        let expected = DaiCoverageCounts {
+            dhcp: 1,
+            dhcpv6: 2,
+            arp: 3,
+            radius: 4,
+            fixed: 5,
+            shared: 6,
+            account_only: 7,
+            unresolved: 300,
+            endpoint_report,
+            ndp,
+        };
+        assert_eq!(found.sites[0].days[0].counts, expected);
+        assert_eq!(w.rows_of(DAI_COVERAGE_DAILY, CUSTOMER), stored);
     };
-    assert_eq!(found.sites[0].days[0].counts, expected);
-    assert_eq!(w.rows_of(DAI_COVERAGE_DAILY, CUSTOMER), stored);
+    w.put(DAI_COVERAGE_DAILY, &key, &without_reports);
+    reads(0, 0);
+    w.put(DAI_COVERAGE_DAILY, &key, &without_ndp);
+    reads(400, 0);
+    w.put(DAI_COVERAGE_DAILY, &key, &current);
+    reads(400, 500);
 }

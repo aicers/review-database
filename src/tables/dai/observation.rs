@@ -135,7 +135,7 @@ pub(crate) enum DaiCounterKind {
     /// Accounts created under the per-server daily cap, per responding
     /// server; kept only for the day it counts.
     AccountsCreated,
-    /// Devices O20 did not create because of the creation cap.
+    /// Devices O20 and O37 did not create because of the creation cap they share.
     ArpDeviceCapExceeded,
     /// Account creations refused by the per-endpoint daily cap, per endpoint.
     HostAccountCapExceeded,
@@ -555,6 +555,7 @@ pub(super) fn body_kind(body: &DaiObservationBody) -> DaiObservationKind {
         DaiObservationBody::NbnsLlmnrName { .. } => DaiObservationKind::NbnsLlmnrName,
         DaiObservationBody::SsdpAdvert { .. } => DaiObservationKind::SsdpAdvert,
         DaiObservationBody::Dhcpv6Lease { .. } => DaiObservationKind::Dhcpv6Lease,
+        DaiObservationBody::NeighborDiscovery { .. } => DaiObservationKind::NeighborDiscovery,
     }
 }
 
@@ -631,7 +632,8 @@ fn has_long_string(body: &DaiObservationBody) -> bool {
         DaiObservationBody::DhcpServer { .. }
         | DaiObservationBody::Service { .. }
         | DaiObservationBody::IpActivity { .. }
-        | DaiObservationBody::ArpPair { .. } => false,
+        | DaiObservationBody::ArpPair { .. }
+        | DaiObservationBody::NeighborDiscovery { .. } => false,
     }
 }
 

@@ -395,10 +395,17 @@ pub(crate) const DAI_CLASSIFICATION_RECOMPUTE: &str = "dai classification recomp
 /// The IP addresses each (customer, site, MAC, VLAN) was last seen with in
 /// O20 (ARP), for its exclusion.
 pub(super) const DAI_ARP_MACS: &str = "dai arp macs";
-/// The O20 (ARP) switch candidate of each (customer, site, IP).
+/// The O20 (ARP) and O37 (neighbor discovery) switch candidate of each (customer, site, IP).
 pub(super) const DAI_ARP_IPS: &str = "dai arp ips";
-/// The number of devices O20 (ARP) created per (customer, site, UTC hour).
+/// The number of devices O20 (ARP) and O37 (neighbor discovery) created per
+/// (customer, site, UTC hour).
 pub(super) const DAI_ARP_CREATIONS: &str = "dai arp creations";
+/// The `IPv6` addresses each (customer, site, MAC, VLAN) was last seen with in
+/// O37 (neighbor discovery), for its exclusion.
+pub(super) const DAI_NDP_MACS: &str = "dai ndp macs";
+/// When O37 (neighbor discovery) excluded a MAC, by (customer, site, MAC, slot
+/// start).
+pub(super) const DAI_NDP_EXCLUSIONS: &str = "dai ndp exclusions";
 /// The derived canonical products of each device.
 pub(super) const DAI_UNKNOWN_FINGERPRINTS: &str = "dai unknown fingerprints";
 pub(super) const DAI_UNKNOWN_FINGERPRINT_DEVICES: &str = "dai unknown fingerprint devices";
@@ -685,7 +692,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 202] = [
+pub(crate) const MAP_NAMES: [&str; 204] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -832,6 +839,8 @@ pub(crate) const MAP_NAMES: [&str; 202] = [
     DAI_ARP_MACS,
     DAI_ARP_IPS,
     DAI_ARP_CREATIONS,
+    DAI_NDP_MACS,
+    DAI_NDP_EXCLUSIONS,
     ENGINE_EXCLUSION_REPORTS,
     DETECTION_EVENT_ARRIVAL,
     TRUSTED_USER_AGENTS,

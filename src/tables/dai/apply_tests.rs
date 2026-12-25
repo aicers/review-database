@@ -4,8 +4,9 @@
 use std::{cell::Cell, collections::BTreeMap, net::IpAddr, rc::Rc, sync::LazyLock};
 
 use review_protocol::types::{
-    DaiChannel, DaiDhcpMsg, DaiDnsNameSource, DaiObservation, DaiObservationBatch,
-    DaiObservationBody, DaiObservationKind as Kind, DaiSide, DaiSoftwareSource,
+    DaiChannel, DaiDhcpMsg, DaiDnsNameSource, DaiNeighborClaim, DaiObservation,
+    DaiObservationBatch, DaiObservationBody, DaiObservationKind as Kind, DaiSide,
+    DaiSoftwareSource,
 };
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -51,7 +52,7 @@ const SERVER: &str = "10.0.0.254";
 /// The confirmed Kerberos realm of [`CUSTOMER`].
 const REALM: &str = "CORP.EXAMPLE";
 /// The DAI device column families.
-const DEVICE_FAMILIES: [&str; 30] = [
+const DEVICE_FAMILIES: [&str; 32] = [
     super::super::DAI_RESOLVER_POINTS,
     super::super::DAI_DEVICES,
     super::super::DAI_DEVICE_IDENTIFIERS,
@@ -82,6 +83,8 @@ const DEVICE_FAMILIES: [&str; 30] = [
     super::super::DAI_ARP_MACS,
     super::super::DAI_ARP_IPS,
     super::super::DAI_ARP_CREATIONS,
+    super::super::DAI_NDP_MACS,
+    super::super::DAI_NDP_EXCLUSIONS,
 ];
 
 /// Returns the time `secs` seconds after [`NOON`].
@@ -2340,6 +2343,12 @@ fn customer_deletion_removes_the_device_rows_of_the_customer_only() {
         for (n, time) in [(20, t(50)), (21, t(55))] {
             f.observed(sensor, &arp_tests::arp(n, "10.0.0.7"), time, time);
         }
+        // O37 state: the 64 addresses of a MAC, the last of which has it excluded.
+        for i in 1..=64 {
+            let body = ndp_tests::ndp(22, &format!("fd00::{i:x}"), DaiNeighborClaim::Claimed);
+            f.enqueue(sensor, &body, t(60 + i), t(60 + i));
+        }
+        f.apply(sensor, NOON);
     }
     for customer in [CUSTOMER, OTHER] {
         f.put(
@@ -2458,7 +2467,8 @@ fn customer_deletion_removes_the_device_rows_of_the_customer_only() {
     assert_eq!(other_rows(&f), before);
     assert_eq!(f.software_of(OTHER), other_software);
     assert_eq!(f.count(super::super::DAI_PENDING), 0);
-    assert_eq!(f.bindings_of(OTHER).len(), 2);
+    // Those of the ACK and the O20, and those the exclusion of the O37s closed.
+    assert_eq!(f.bindings_of(OTHER).len(), 2 + 63);
 
     // A repeated call changes nothing.
     let snapshot: Vec<_> = DEVICE_FAMILIES
@@ -2664,6 +2674,7 @@ mod duplicate_tests;
 mod history_tests;
 mod host_range_tests;
 mod kind_tests;
+mod ndp_tests;
 mod operator_tests;
 mod read_tests;
 mod session_tests;

@@ -30,7 +30,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use review_protocol::types::{DaiObservationBody, DaiObservationKind};
+use review_protocol::types::{DaiNeighborClaim, DaiObservationBody, DaiObservationKind};
 use rocksdb::IteratorMode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -553,6 +553,7 @@ pub(crate) struct AliasRow {
 /// The stored value of a `dai bindings` row, keyed by (customer, site, IP,
 /// start).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent marks of a stored row.
 pub(crate) struct BindingRow {
     /// When the binding ended; `None` while it has not.
     pub(crate) end: Option<i64>,
@@ -562,7 +563,7 @@ pub(crate) struct BindingRow {
     /// The identifier that observation bound.
     ///
     /// It is the MAC also if an endpoint was chosen, see `endpoint`: a RELEASE,
-    /// a DECLINE, an INFORM ACK and an ARP exclusion find the binding by it.
+    /// a DECLINE, an INFORM ACK and an exclusion find the binding by it.
     ///
     /// Of an O31 whose DUID was linked to an endpoint (see `duid_link`) it is the
     /// `EndpointId`, as for a report of the endpoint.
@@ -583,16 +584,20 @@ pub(crate) struct BindingRow {
     /// when it starts.
     pub(crate) inactivity: i64,
     /// Whether `end` is an estimate rather than an observed close: one
-    /// retention wrote, `last_strong + inactivity`, or the close of an ARP
-    /// exclusion.
+    /// retention wrote, `last_strong + inactivity`, or the close of an O20 or
+    /// O37 exclusion.
     pub(crate) end_estimated: bool,
-    /// Whether `end` is the estimated close of an ARP exclusion, which,
+    /// Whether `end` is the estimated close of an O20 or O37 exclusion, which,
     /// unlike an estimate retention wrote, ends the binding.
     pub(crate) exclusion_close: bool,
     /// The latest ACK or Reply lease expiry, in nanoseconds.
     pub(crate) lease_end: Option<i64>,
     /// The DUID and IAID of the latest O31 Reply, only on O31 bindings.
     pub(crate) dhcpv6_client: Option<(Vec<u8>, u32)>,
+    /// Whether only `Tentative` O37s of its device were seen since it started:
+    /// the device checked whether the address is free, and may never have got it.
+    /// Only an O37 binding is so.
+    pub(crate) tentative: bool,
 }
 
 impl BindingRow {
@@ -701,13 +706,13 @@ pub(crate) struct EvidenceRow {
     /// on when first applied, if it counted on one: a repeat widens this
     /// row rather than the one its account and subjects would key now.
     pub(super) logon: Option<LogonKey>,
-    /// For O20, the decisions its first application made, which every later
-    /// application and every replay of it acts by; `None` otherwise.
+    /// For O20 and O37, the decisions its first application made, which every
+    /// later application and every replay of it acts by; `None` otherwise.
     pub(crate) arp: Option<ArpDecision>,
     /// For an "ARP exclusion end" row, what it closes; `None` for an
     /// observation. Such a row is keyed at the time of its close, with kind
-    /// O20 and an identifier hash of its own, and holds the body of the O20
-    /// that crossed the threshold as its `body` and that time as its
+    /// O20 or O37 and an identifier hash of its own, and holds the body of the
+    /// O20 or O37 that crossed the threshold as its `body` and that time as its
     /// `first_seen`.
     pub(crate) exclusion_end: Option<ArpExclusionEnd>,
     /// For evidence that carries a MAC, whose it is, as decided when it was first
@@ -723,7 +728,9 @@ pub(crate) struct EvidenceRow {
     pub(crate) duid_endpoint: Option<Uuid>,
 }
 
-/// What the first application of an O20 decided.
+/// What the first application of an O20 or O37 decided.
+///
+/// It is stored by position: a decision is added at the end only.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) enum ArpDecision {
     /// Excluded: its MAC is a virtual MAC, or not a unicast MAC.
@@ -734,23 +741,56 @@ pub(crate) enum ArpDecision {
     /// reached.
     Capped,
     /// Evidence: it applies by the binding rules; `switched` tells whether
-    /// it switched another device's O20 binding.
+    /// it switched another device's O20 or O37 binding, which a `Tentative` O37
+    /// never does.
     Evidence { switched: bool },
+    /// Evidence, of a `Confirmed` O37: it applies by the binding rules; `opened`
+    /// tells whether it opened a binding because an earlier one was seen.
+    Confirmed { opened: bool },
+}
+
+impl ArpDecision {
+    /// Returns the decision on `body`, an O20 or O37 that is evidence, given
+    /// whether an earlier sighting of its MAC let it change what was open.
+    pub(crate) fn evidence(body: &DaiObservationBody, by_sighting: bool) -> Self {
+        match body {
+            DaiObservationBody::NeighborDiscovery {
+                claim: DaiNeighborClaim::Confirmed,
+                ..
+            } => Self::Confirmed {
+                opened: by_sighting,
+            },
+            _ => Self::Evidence {
+                switched: by_sighting,
+            },
+        }
+    }
+
+    /// Returns whether an earlier sighting of its MAC let the O20 or O37 change
+    /// what was open, or `None` if it is no evidence.
+    pub(crate) fn by_sighting(self) -> Option<bool> {
+        match self {
+            Self::Evidence { switched } => Some(switched),
+            Self::Confirmed { opened } => Some(opened),
+            Self::VirtualMac | Self::Threshold | Self::Capped => None,
+        }
+    }
 }
 
 /// The close an "ARP exclusion end" row records.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ArpExclusionEnd {
-    /// The MAC whose O20 binding it closes, as lowercase colon-separated hex.
+    /// The MAC whose O20 or O37 binding, by the kind of the row, it closes, as
+    /// lowercase colon-separated hex.
     pub(crate) mac: String,
-    /// The `dai evidence` key of the O20 that crossed the threshold, as it
+    /// The `dai evidence` key of the O20 or O37 that crossed the threshold, as it
     /// was when the row was written.
     ///
     /// This is a historical record, not a reference to a current row: the
-    /// key holds the O20's last seen time, and a later merge into the
-    /// crossing O20's row deletes that row and writes it again under a key
+    /// key holds the last seen time of that, and a later merge into the
+    /// crossing row deletes that row and writes it again under a key
     /// with the merged last seen time, so this key may name no row. Nothing
-    /// reads it to find the crossing O20; no rule depends on it.
+    /// reads it to find the crossing one; no rule depends on it.
     pub(crate) crossing: Vec<u8>,
 }
 
@@ -781,7 +821,8 @@ impl EvidenceRow {
     }
 
     /// Returns whether the row is binding evidence: an O1 ACK, RELEASE or
-    /// DECLINE, an O4 verified when applied, an O20, a non-VPN O27 or an O31 address.
+    /// DECLINE, an O4 verified when applied, an O20, a non-VPN O27, an O31 address or
+    /// an O37.
     /// An "ARP exclusion end" row is not.
     pub(crate) fn is_binding_evidence(&self) -> bool {
         self.exclusion_end.is_none() && is_binding_evidence(&self.body, self.verified)
@@ -810,6 +851,7 @@ pub(crate) fn is_binding_evidence(body: &DaiObservationBody, verified: bool) -> 
             ..
         } => calling_mac.is_some() && *nas_port_type != 5,
         DaiObservationBody::ArpPair { .. }
+        | DaiObservationBody::NeighborDiscovery { .. }
         | DaiObservationBody::Dhcpv6Lease {
             prefix_len: None, ..
         } => true,

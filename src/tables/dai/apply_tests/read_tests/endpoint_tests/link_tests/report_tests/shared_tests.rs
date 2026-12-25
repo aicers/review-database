@@ -20,6 +20,7 @@ use crate::{
 };
 
 mod mark_tests;
+mod ndp_tests;
 
 /// The number of the MAC of the docking station.
 const DOCK: u8 = 10;
@@ -46,6 +47,7 @@ fn evidence_of(kind: Kind, mac: u8, time: i64) -> DaiObservationBody {
         Kind::DhcpLease => lease(mac, X, time, 86_400).body(),
         Kind::Dhcpv6Lease => reply(mac, X, time, 86_400),
         Kind::ArpPair => arp(mac, X),
+        Kind::NeighborDiscovery => ndp(mac, X, DaiNeighborClaim::Claimed),
         _ => in_session(
             &format!("s{time}"),
             session(mac, X, time, DaiAcctStatus::Start),
@@ -53,11 +55,12 @@ fn evidence_of(kind: Kind, mac: u8, time: i64) -> DaiObservationBody {
     }
 }
 
-const BINDING_KINDS: [Kind; 4] = [
+const BINDING_KINDS: [Kind; 5] = [
     Kind::DhcpLease,
     Kind::Dhcpv6Lease,
     Kind::ArpPair,
     Kind::RadiusSession,
+    Kind::NeighborDiscovery,
 ];
 
 /// Returns the O27 `body` as one of the session `name`.
@@ -480,7 +483,7 @@ fn undecided_evidence_makes_its_own_time_uncertain_and_no_other() {
             .collect();
         assert_eq!(marks, [false, true, false]);
         let low = Some(DaiCertainty::Low);
-        let decided = if kind == Kind::ArpPair {
+        let decided = if [Kind::ArpPair, Kind::NeighborDiscovery].contains(&kind) {
             low
         } else {
             Some(DaiCertainty::High)
@@ -703,8 +706,8 @@ fn the_same_observation_from_a_second_sensor_keeps_its_result() {
         w.told(1, X, -50, 60);
         seen_by(&w, B, &body, 0);
         assert_eq!((w.result_at(0), w.held(X)), (chosen(2), held), "{kind:?}");
-        // Seen longer, an O20 extends the binding of the same device.
-        if kind == Kind::ArpPair {
+        // Seen longer, an O20 or O37 extends the binding of the same device.
+        if [Kind::ArpPair, Kind::NeighborDiscovery].contains(&kind) {
             w.observed(B, &body, m(0), m(3));
             assert_eq!(w.held(X), [(0, 63, kind, b)]);
             assert_eq!(w.results(X), [(0, kind, Some(chosen(2)))]);
@@ -1465,17 +1468,22 @@ fn evidence_in_any_order_binds_as_a_recomputation_does() {
         for nth in 0..24 {
             let time = -198 + below(300);
             let mac = [DOCK, DOCK, DOCK, 1, 2][usize::try_from(below(5)).unwrap()];
-            let kind = BINDING_KINDS[usize::try_from(below(4)).unwrap()];
-            seen_by(&w, A, &evidence_of(kind, mac, time), time);
+            let kind = BINDING_KINDS[usize::try_from(below(5)).unwrap()];
+            let mut body = evidence_of(kind, mac, time);
+            if let DaiObservationBody::NeighborDiscovery { claim, router, .. } = &mut body {
+                *claim = CLAIMS[usize::try_from(below(3)).unwrap()];
+                *router = *claim == DaiNeighborClaim::Confirmed && below(4) == 0;
+            }
+            seen_by(&w, A, &body, time);
             let held = w.held(X);
             let marks = |w: &World| -> Vec<_> {
                 let rows = w.binding_rows(CUSTOMER).into_iter();
-                rows.map(|(.., row)| (row.endpoint, row.shared_mac))
+                rows.map(|(.., row)| (row.endpoint, row.shared_mac, row.tentative))
                     .collect()
             };
             let marked = marks(&w);
             w.recompute_at(X);
-            let context = format!("{seed} {nth} {kind:?} {mac} {time}");
+            let context = format!("{seed} {nth} {body:?} {time}");
             assert_eq!(w.held(X), held, "{context}");
             assert_eq!(marks(&w), marked, "{context}");
         }

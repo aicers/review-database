@@ -7,6 +7,7 @@ use ipnet::IpNet;
 use super::super::cursor::CursorRow;
 use super::super::device::{FixedIpRow, alias_key};
 use super::super::observation::ActivityRow;
+use super::ndp_tests::ndp;
 use super::*;
 use crate::{
     ChannelMember, DAI_RESOLVE_MAX_ITEMS, DAI_SEARCH_MAX_MATCHES, DaiActivity, DaiActivityChange,
@@ -451,6 +452,7 @@ fn an_old_device_id_in_a_row_is_answered_as_the_current_one() {
             inactivity: 10 * MINUTE,
             end_estimated: false,
             exclusion_close: false,
+            tentative: false,
             lease_end: None,
             dhcpv6_client: None,
             endpoint: None,
@@ -1883,6 +1885,7 @@ fn search_by_ip_finds_rows_under_tokens_no_site_holds() {
             inactivity: 10 * MINUTE,
             end_estimated: false,
             exclusion_close: false,
+            tentative: false,
             lease_end: None,
             dhcpv6_client: None,
             endpoint: None,
@@ -2733,6 +2736,50 @@ fn a_disabled_arp_radius_or_dhcpv6_pair_makes_no_evidence_gap() {
             DaiComparedValue::Cursor(Kind::ArpPair),
             NOON - HOUR
         ))
+    );
+}
+
+#[test]
+fn collection_of_neighbor_discovery_makes_no_evidence_gap() {
+    let neighbor = Kind::NeighborDiscovery;
+    let f = setup();
+    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.applied(
+        A,
+        &Lease {
+            secs: Some(86_400),
+            ..Lease::ack(m(0), "10.0.0.1", 1)
+        },
+    );
+    let claimed = ndp(1, "fd00::1", DaiNeighborClaim::Claimed);
+    f.observed(A, &claimed, m(1), m(1));
+    collecting(&f, A, m(30));
+    set_resolver_point(&f, A, None);
+    let answers = |f: &Fixture| {
+        let items = ["10.0.0.1", "fd00::1", "10.0.0.2", "fd00::2"];
+        items.map(|addr| answer(f, at(Some(&default), addr, m(20))))
+    };
+    // Never started.
+    let before = answers(&f);
+    let kinds = before.each_ref().map(|answer| answer.kind);
+    let (device, plain) = (DaiSubjectKind::Device, DaiSubjectKind::Ip);
+    assert_eq!(kinds, [device, device, plain, plain]);
+    // Started, but nothing sent yet; lagging; with a skipped range; and with slots
+    // that wait to be applied, which hold the resolver point back.
+    set_cursor(&f, A, neighbor, m(2), false);
+    assert_eq!(answers(&f), before);
+    set_cursor(&f, A, neighbor, m(2), true);
+    assert_eq!(answers(&f), before);
+    set_gap(&f, A, neighbor, m(15), m(25));
+    assert_eq!(answers(&f), before);
+    set_earliest(&f, A, neighbor, m(5));
+    set_resolver_point(&f, A, Some(m(5)));
+    assert_eq!(answers(&f), before);
+    // A kind that waits too decides by its own slot.
+    set_earliest(&f, A, Kind::DnsName, m(10));
+    assert_eq!(
+        compared_cause(&f, at(None, "10.0.0.1", m(20))),
+        Some((A.to_string(), DaiComparedValue::ResolverPoint, m(10)))
     );
 }
 

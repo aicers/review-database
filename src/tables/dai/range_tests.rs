@@ -661,6 +661,38 @@ fn a_date_more_than_a_day_ahead_is_refused() {
     assert_eq!(f.late(A, &[(TODAY + 1, 0)], &[]).len(), 1);
 }
 
+#[test]
+fn a_request_with_router_advertisement_evidence_is_refused_and_writes_nothing() {
+    let f = setup();
+    let date = TODAY - 1;
+    let (version, token) = f.grant(A, date, NOW);
+    let before = f.dump();
+    let mut unit = unit(A, date);
+    unit.evidence = Evidence::RouterAdvertisement;
+    let blocks = vec![block("fd12:3456:789a::/64", 1, 1, false)];
+    let mut day = f.day(A, date, version, token, blocks, &[]);
+    day.unit = unit.clone();
+    let mut late = late_report(f.generation(), A, &[(date, 0), (date, 1)], &[]);
+    late.late_days[1].evidence = Evidence::RouterAdvertisement;
+    for error in [
+        f.store
+            .begin_dai_range_day(&unit, f.generation(), NOW)
+            .unwrap_err(),
+        f.store.renew_dai_range_day(&unit, token, NOW).unwrap_err(),
+        f.store.send_dai_range_day(&day, NOW).unwrap_err(),
+        f.store.report_dai_range_late(&late, NOW).unwrap_err(),
+    ] {
+        let expected = DaiRangeError::UnsupportedEvidence {
+            evidence: Evidence::RouterAdvertisement,
+        };
+        assert_eq!(range_error(&error), &expected);
+    }
+    assert_eq!(f.dump(), before);
+    // None is asked for either.
+    let asked = f.range_days(&[A], NOW);
+    assert!(asked.iter().all(|day| day.evidence == Evidence::Sensor));
+}
+
 // ---- Storing a day ----
 
 #[test]

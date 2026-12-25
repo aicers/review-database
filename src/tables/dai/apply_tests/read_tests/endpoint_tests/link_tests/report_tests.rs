@@ -2,7 +2,7 @@
 //! and when, the stored rows, what confirms them, the rules of the bindings, and
 //! what late evidence, merges, splits and detachments make of them.
 
-use review_protocol::types::{DaiAcctStatus, DaiDhcpv6Msg};
+use review_protocol::types::{DaiAcctStatus, DaiDhcpv6Msg, DaiNeighborClaim};
 
 use super::super::super::super::super::{
     binding::Bindings,
@@ -12,7 +12,12 @@ use super::super::super::super::super::{
     mac_choice::MacChoice,
     observation::DaiCounterKind,
 };
-use super::super::super::super::{arp_tests::arp, kind_tests::dhcpv6, radius_tests::radius};
+use super::super::super::super::{
+    arp_tests::arp,
+    kind_tests::dhcpv6,
+    ndp_tests::{CLAIMS, ndp},
+    radius_tests::radius,
+};
 use super::*;
 use crate::{
     DaiDeviceDetail, DaiResolveOptions, DaiSharedIpEntry, HostNetworkGroup,
@@ -22,6 +27,7 @@ use crate::{
 mod answer_tests;
 mod duid_tests;
 mod late_tests;
+mod neighbor_tests;
 mod resolve_tests;
 mod shared_tests;
 mod step_tests;
@@ -240,6 +246,12 @@ impl World {
 
     /// Recomputes the bindings of `addr` at the default site from the start.
     fn recompute_at(&self, addr: &str) {
+        self.recompute_from(addr, i64::MIN);
+    }
+
+    /// Recomputes the bindings of `addr` at the default site as for late evidence at
+    /// `time`.
+    fn recompute_from(&self, addr: &str, time: i64) {
         let site = self.site();
         let dai = self.dai();
         dai.write(|txn| {
@@ -247,7 +259,7 @@ impl World {
             let stored = dai.bindings_in(txn, CUSTOMER, &site, ip(addr))?;
             let mut current = Bindings(stored.clone(), Vec::new());
             let address = (site.as_str(), ip(addr));
-            dai.replay_bindings(txn, CUSTOMER, address, &mut current, i64::MIN, NOON)?;
+            dai.replay_bindings(txn, CUSTOMER, address, &mut current, time, NOON)?;
             dai.write_bindings(txn, CUSTOMER, &site, ip(addr), &stored, &current.0)?;
             dai.write_ip_state(txn, &lock)
         })

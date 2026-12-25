@@ -223,6 +223,7 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
                 inactivity: HOUR,
                 end_estimated: false,
                 exclusion_close: false,
+                tentative: false,
                 lease_end: None,
                 dhcpv6_client: None,
                 endpoint: None,

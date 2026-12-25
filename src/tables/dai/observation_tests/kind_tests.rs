@@ -3,6 +3,7 @@
 
 use review_protocol::types::{
     DaiAccountSource, DaiAcctStatus, DaiDhcpClientMsg, DaiDhcpv6Msg, DaiLocalNameSource,
+    DaiNeighborClaim,
 };
 
 use super::*;
@@ -151,6 +152,16 @@ fn dhcpv6(time: i64, duid: Vec<u8>, server_duid: Vec<u8>) -> DaiObservationBody 
     }
 }
 
+fn ndp(claim: DaiNeighborClaim) -> DaiObservationBody {
+    DaiObservationBody::NeighborDiscovery {
+        mac: MAC,
+        ip: ip("fd00::4"),
+        vlan: Some(10),
+        claim,
+        router: true,
+    }
+}
+
 /// One body of each settable kind, timed at `time` where it has a time.
 fn bodies(time: i64) -> Vec<DaiObservationBody> {
     vec![
@@ -163,6 +174,7 @@ fn bodies(time: i64) -> Vec<DaiObservationBody> {
         nbns(),
         ssdp(),
         dhcpv6(time, vec![0, 3, 0, 1, 2, 0, 0, 0, 0, 1], vec![0, 1]),
+        ndp(DaiNeighborClaim::Claimed),
     ]
 }
 
@@ -226,7 +238,7 @@ fn every_settable_kind_is_stored_keyed_by_all_its_fields_and_merged() {
         assert_eq!((row.first_seen, row.last_seen), (at(1), last));
     }
     assert_eq!(filtered(&f), 0);
-    assert_eq!(f.pending().len(), 9);
+    assert_eq!(f.pending().len(), 10);
 }
 
 #[test]
@@ -269,6 +281,16 @@ fn the_identifier_of_a_settable_kind_is_every_field() {
         identifier_hash(&arp()).unwrap(),
         expected_hash(&(MAC, ip("10.0.0.4"), Some(10_u16), false))
     );
+    for claim in [
+        DaiNeighborClaim::Claimed,
+        DaiNeighborClaim::Confirmed,
+        DaiNeighborClaim::Tentative,
+    ] {
+        assert_eq!(
+            identifier_hash(&ndp(claim)).unwrap(),
+            expected_hash(&(MAC, ip("fd00::4"), Some(10_u16), claim, true))
+        );
+    }
     assert_eq!(
         identifier_hash(&syn(vec![2, 4])).unwrap(),
         expected_hash(&(
