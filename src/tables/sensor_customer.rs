@@ -240,22 +240,25 @@ impl<'d> SensorCustomerTable<'d> {
     /// Returns an error if the database operation fails or a stored record
     /// cannot be decoded.
     pub fn forget_customer(&self, customer_id: u32) -> Result<()> {
-        self.forget_customer_with(customer_id, || Ok(()))
+        self.forget_customer_with(customer_id, || (), || Ok(()))
     }
 
     /// Forgets a customer as [`Self::forget_customer`] does, calling
-    /// `before_commit` before each commit.
+    /// `between_scans` after each scan of the histories and before that of the
+    /// nodes, and `before_commit` before each commit.
     fn forget_customer_with(
         &self,
         customer_id: u32,
+        between_scans: impl Fn(),
         before_commit: impl Fn() -> Result<()>,
     ) -> Result<()> {
         // A concurrent change of a hostname can copy an entry of the customer to
         // a row the scan does not see. It either read the row it copies before
         // the commit below, and then conflicts with it, or committed before, and
         // then the next scan sees the copy.
-        while crate::util::retry_on_contention(|| self.forget_found(customer_id, &before_commit))? {
-        }
+        while crate::util::retry_on_contention(|| {
+            self.forget_found(customer_id, &between_scans, &before_commit)
+        })? {}
         Ok(())
     }
 
@@ -264,11 +267,17 @@ impl<'d> SensorCustomerTable<'d> {
     fn forget_found(
         &self,
         customer_id: u32,
+        between_scans: impl Fn(),
         before_commit: impl Fn() -> Result<()>,
     ) -> Result<bool> {
-        let txn = self.map.db.transaction();
+        // The histories and the nodes are read as of one moment. Otherwise a
+        // node without an entry could leave the customer between the two scans:
+        // the first would miss the entry that write stores, and the second the
+        // node. A write after that moment is seen below, where the rows are read
+        // for update.
+        let snapshot = self.map.db.snapshot();
         let mut names: Vec<Box<[u8]>> = Vec::new();
-        for item in txn.iterator_cf(self.map.cf, IteratorMode::Start) {
+        for item in snapshot.iterator_cf(self.map.cf, IteratorMode::Start) {
             let (name, row) = item.context("failed to read the customers of the sensors")?;
             if decode(&name, &row)?
                 .iter()
@@ -277,14 +286,21 @@ impl<'d> SensorCustomerTable<'d> {
                 names.push(name);
             }
         }
-        for (customer, name) in self.nodes()?.sensor_names_in_transaction(&txn)? {
-            if customer == customer_id && self.read_for_update(&txn, name.as_bytes())?.is_empty() {
+        between_scans();
+        for (customer, name) in self.nodes()?.sensor_names_in_snapshot(&snapshot)? {
+            if customer == customer_id
+                && snapshot
+                    .get_cf(self.map.cf, &name)
+                    .with_context(|| format!("failed to read the customers of sensor {name}"))?
+                    .is_none()
+            {
                 names.push(name.into_bytes().into());
             }
         }
         if names.is_empty() {
             return Ok(false);
         }
+        let txn = self.map.db.transaction();
         for name in names {
             let mut history = self.read_for_update(&txn, &name)?;
             if history.is_empty() {

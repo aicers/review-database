@@ -689,13 +689,17 @@ fn forgetting_a_customer_finds_an_entry_copied_meanwhile() {
     // The hostname changes after the scan and before the commit.
     let commits = Cell::new(0);
     f.table()
-        .forget_customer_with(A, || {
-            commits.set(commits.get() + 1);
-            if commits.get() == 1 {
-                f.rename(300, id, "h2");
-            }
-            Ok(())
-        })
+        .forget_customer_with(
+            A,
+            || (),
+            || {
+                commits.set(commits.get() + 1);
+                if commits.get() == 1 {
+                    f.rename(300, id, "h2");
+                }
+                Ok(())
+            },
+        )
         .unwrap();
     let forgotten = [(100, None), (200, Some(B))];
     assert_eq!(f.history("h"), forgotten);
@@ -717,6 +721,46 @@ fn forgetting_a_customer_finds_an_entry_copied_meanwhile() {
     nodes.update(id, &old, &new).unwrap();
     assert_eq!(attempts.get(), 2, "the write retried");
     assert_eq!(f.history("g2"), forgotten);
+}
+
+#[test]
+fn forgetting_a_customer_finds_the_first_entry_stored_between_its_scans() {
+    // Forgets A while `write` changes, between the two scans, the node of A that
+    // was stored before the table existed.
+    let forget_during = |write: fn(&Fixture, u32)| {
+        let f = Fixture::new();
+        let id = f.put_before_the_table(&node(A, "h"));
+        let scans = Cell::new(0);
+        f.table()
+            .forget_customer_with(
+                A,
+                || {
+                    scans.set(scans.get() + 1);
+                    if scans.get() == 1 {
+                        assert_eq!(f.history("h"), []);
+                        write(&f, id);
+                        assert_eq!(f.history("h").first(), Some(&(i64::MIN, Some(A))));
+                    }
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(f.parts(A, "h"), []);
+        assert_eq!(f.registered_since("h"), None);
+        f
+    };
+
+    let f = forget_during(|f, id| f.move_to(100, id, B));
+    assert_eq!(f.history("h"), [(i64::MIN, None), (100, Some(B))]);
+
+    let f = forget_during(|f, id| f.remove(100, id));
+    assert_eq!(f.history("h"), [(i64::MIN, None)]);
+
+    let f = forget_during(|f, id| {
+        f.edit(100, id, |node| *profile(node) = profile_of(B, "h2"));
+    });
+    assert_eq!(f.history("h"), [(i64::MIN, None)]);
+    assert_eq!(f.history("h2"), [(i64::MIN, None), (100, Some(B))]);
 }
 
 #[test]
