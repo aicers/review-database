@@ -256,6 +256,8 @@ impl Fixture {
             reextract_mark: None,
             lost_before: None,
             counted_from: slot_start,
+            left_out: 0,
+            left_out_one_device: 0,
         }
     }
 

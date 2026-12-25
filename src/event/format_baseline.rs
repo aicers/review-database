@@ -1,9 +1,8 @@
 //! Stored-format baseline of detection events.
 //!
-//! The fixtures under `tests/fixtures/detection_event_review_protocol_0_56/`
-//! were generated on review-protocol 0.56.0, whose `Ftp` and `Nfs` bodies have a
-//! part number and whose `DceRpc`, `Ldap`, `Mqtt` and `Http` bodies count the
-//! entries left out of their lists, by the ignored test
+//! The fixtures under `tests/fixtures/detection_event_review_protocol_0_57/`
+//! were generated on review-protocol 0.57.0, whose `TimeOfWeekDeviation` detail
+//! says when the ranges of its network changed, by the ignored test
 //! [`generate_detection_event_fixtures`]:
 //!
 //! ```sh
@@ -11,7 +10,7 @@
 //! ```
 //!
 //! - `<name>.bin` holds the `encode_event` (bincode 1) bytes of the event
-//!   [`baseline_events`] or [`time_series_events`] names `<name>`;
+//!   [`baseline_events`] names `<name>`;
 //! - `data/` and `backup/` are a data directory and its backup directory,
 //!   initialized by `migrate_data_dir` (format marker "0.63.0"). Each holds
 //!   every one of [`baseline_events`], `backup/` as backup [`BACKUP_ID`] of
@@ -20,14 +19,10 @@
 //!   `LOG` file was deleted from `data/states.db/` before the commit; nothing
 //!   reads it.
 //!
-//! The files of [`time_series_events`] were added later, on the same release,
-//! without generating the others again, so `data/` and `backup/` do not hold
-//! those events.
-//!
 //! The tests compare against the committed files and never regenerate them;
 //! the generator stays only to document how they were made.
 //!
-//! The database has five empty column families that were renamed or removed
+//! The database has two empty column families that were renamed or removed
 //! since, [`RETIRED_FAMILIES`]. No store with them opens, so the tests drop
 //! them from their copy first. The stored events stay as they were generated.
 //!
@@ -35,6 +30,12 @@
 //! this baseline whose body layout did not change since, and tie the layout to
 //! bytes the present types did not produce:
 //!
+//! - `tests/fixtures/detection_event_review_protocol_0_56/` was generated on
+//!   review-protocol 0.56.0. Release 0.57.0 appended `range_changed` to the
+//!   `TimeOfWeekDeviation` detail and changed nothing else. So an event of
+//!   another model has its bytes from there, and one of that model, without a
+//!   time and with neither `origin` nor `site`, has them followed by one zero
+//!   byte;
 //! - `tests/fixtures/detection_event_review_protocol_0_53/` was generated on
 //!   review-protocol 0.53.0. No later release appended a field to
 //!   `DetectionEvent`, so an event has its bytes from there. Those about the six
@@ -57,7 +58,7 @@ use std::{
 
 use jiff::SignedDuration;
 use review_protocol::types::{
-    DetectionEvent, DetectionOrigin, EndpointRole, PrimarySubject, RawEventBody, Target,
+    Detail, DetectionEvent, DetectionOrigin, EndpointRole, PrimarySubject, RawEventBody, Target,
     ThreatRole, raw_event,
 };
 use serde_json::Value;
@@ -65,8 +66,9 @@ use serde_json::Value;
 use super::{
     DetectionEventStamp, EventDb, EventFilter,
     fixture::{
-        arp_body, conn_body, device_history, device_history_events, dns_body, host, http_body, ip,
-        kind_of, netflow5_body, netflow9_body, raw_event_event, related, stamp, subject_event,
+        arp_body, conn_body, device_history, device_history_events, dns_body, host,
+        host_time_of_week_event, http_body, ip, kind_of, netflow5_body, netflow9_body,
+        network_time_of_week_event, range_changed, raw_event_event, related, stamp, subject_event,
         time,
     },
     network_fixture::{flag_variants, network_bodies},
@@ -75,12 +77,13 @@ use super::{
 use crate::{ClusteringModelTypeRef, ModelInstance, Store};
 
 /// The fixture directory, relative to the crate root.
-const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_56";
+const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_57";
 
 /// The fixture directories of earlier releases, relative to the crate root,
 /// each with the bytes later releases appended to an event that has none of the
 /// fields they added.
-const EARLIER_FIXTURES: [(&str, &[u8]); 3] = [
+const EARLIER_FIXTURES: [(&str, &[u8]); 4] = [
+    ("tests/fixtures/detection_event_review_protocol_0_56", &[]),
     ("tests/fixtures/detection_event_review_protocol_0_53", &[]),
     (
         "tests/fixtures/detection_event_review_protocol_0_52",
@@ -95,18 +98,12 @@ const EARLIER_FIXTURES: [(&str, &[u8]); 3] = [
 ];
 
 /// The column families of the baseline database that no store has any more.
-const RETIRED_FAMILIES: [&str; 6] = [
-    "customer deletion jobs",
-    "dai catchup gaps",
-    "dai sensor kind state",
-    "engine exclusion counts",
-    "signature truncation daily",
-    "triage response",
-];
+const RETIRED_FAMILIES: [&str; 2] = ["dai catchup gaps", "dai sensor kind state"];
 
-/// The events of the oldest directory of [`EARLIER_FIXTURES`]. Of the events
-/// without a [changed body](has_changed_body), the newest has every one of
-/// [`baseline_events`], and the other every one of [`events_without_site`].
+/// The events of the oldest directory of [`EARLIER_FIXTURES`]. The newest has
+/// every one of [`events_before_time_of_week`] and of [`time_series_events`]. Of
+/// the events without a [changed body](has_changed_body), the second has every
+/// one of the former, and the third every one of [`events_without_site`].
 const OLDEST_EVENTS: [&str; 6] = [
     "subject_host",
     "subject_cluster",
@@ -155,9 +152,37 @@ fn filled_netflow5_body() -> RawEventBody {
     })
 }
 
-/// The events of the baseline, each with its fixture name: those without a
-/// site, and two subjects and a network body with one.
+/// The events of the baseline, each with its fixture name.
 fn baseline_events() -> Vec<(String, DetectionEvent)> {
+    let mut events = events_before_time_of_week();
+    events.extend(time_series_events());
+    events.extend(time_of_week_events());
+    events
+}
+
+/// The `TimeOfWeekDeviation` events of the baseline: about a host and about a
+/// network, each without and with the time the ranges of the network changed.
+fn time_of_week_events() -> Vec<(String, DetectionEvent)> {
+    [
+        ("time_of_week_host", host_time_of_week_event(None)),
+        (
+            "time_of_week_host_range_changed",
+            host_time_of_week_event(Some(range_changed())),
+        ),
+        ("time_of_week_network", network_time_of_week_event(None)),
+        (
+            "time_of_week_network_range_changed",
+            network_time_of_week_event(Some(range_changed())),
+        ),
+    ]
+    .map(|(name, event)| (name.to_string(), event))
+    .into()
+}
+
+/// The events of the baseline but the [`time_series_events`] and the
+/// [`time_of_week_events`]: those without a site, and two subjects and a network
+/// body with one.
+fn events_before_time_of_week() -> Vec<(String, DetectionEvent)> {
     let mut events = events_without_site();
     let with_site = [
         ("subject_host", "subject_site"),
@@ -331,12 +356,12 @@ fn stored_baseline_events() -> Vec<DetectionEvent> {
 }
 
 #[test]
-#[ignore = "run once to generate tests/fixtures/detection_event_review_protocol_0_56"]
+#[ignore = "run once to generate tests/fixtures/detection_event_review_protocol_0_57"]
 fn generate_detection_event_fixtures() {
     let dir = crate_path(FIXTURE_DIR);
     assert!(!dir.exists(), "remove {} first", dir.display());
     std::fs::create_dir_all(&dir).unwrap();
-    for (name, event) in baseline_events().into_iter().chain(time_series_events()) {
+    for (name, event) in baseline_events() {
         let bytes = record::encode_event(&event).unwrap();
         std::fs::write(dir.join(format!("{name}.bin")), bytes).unwrap();
     }
@@ -371,8 +396,7 @@ fn read_fixture(dir: &Path, name: &str) -> Vec<u8> {
 #[test]
 fn encode_event_matches_the_baseline() {
     let dir = crate_path(FIXTURE_DIR);
-    let mut events = baseline_events();
-    events.extend(time_series_events());
+    let events = baseline_events();
     let names: BTreeSet<_> = events.iter().map(|(name, _)| name.clone()).collect();
     assert_eq!(names.len(), events.len());
     assert_eq!(fixture_names(&dir), names);
@@ -388,9 +412,8 @@ fn encode_event_matches_the_baseline() {
     }
 }
 
-/// Returns whether `event` is about a body whose layout changed after the
-/// releases of [`EARLIER_FIXTURES`]: release 0.56.0 added the part numbers and
-/// the counts of omitted entries.
+/// Returns whether `event` is about a body whose layout release 0.56.0 changed:
+/// it added the part numbers and the counts of omitted entries.
 fn has_changed_body(event: &DetectionEvent) -> bool {
     matches!(
         &event.target,
@@ -409,15 +432,21 @@ fn has_changed_body(event: &DetectionEvent) -> bool {
 /// The layout follows from bytes the present types did not produce.
 #[test]
 fn an_event_without_later_fields_is_its_earlier_bytes_and_zero_bytes() {
-    let mut events: BTreeMap<_, _> = baseline_events().into_iter().collect();
-    events.retain(|_, event| !has_changed_body(event));
+    let events: BTreeMap<_, _> = events_before_time_of_week()
+        .into_iter()
+        .chain(time_series_events())
+        .collect();
+    let unchanged = |events: Vec<(String, DetectionEvent)>| {
+        events
+            .into_iter()
+            .filter(|(_, event)| !has_changed_body(event))
+            .map(|(name, _)| name)
+            .collect()
+    };
     let names = [
         events.keys().cloned().collect(),
-        events_without_site()
-            .into_iter()
-            .map(|(name, _)| name)
-            .filter(|name| events.contains_key(name))
-            .collect(),
+        unchanged(events_before_time_of_week()),
+        unchanged(events_without_site()),
         BTreeSet::from(OLDEST_EVENTS.map(str::to_string)),
     ];
     for ((dir, appended), names) in EARLIER_FIXTURES.into_iter().zip(names) {
@@ -426,9 +455,14 @@ fn an_event_without_later_fields_is_its_earlier_bytes_and_zero_bytes() {
         for name in names {
             let event = events.get(&name).unwrap();
             let earlier = read_fixture(&path, &name);
+            let mut appended = appended.to_vec();
+            if matches!(event.detail, Detail::TimeOfWeekDeviation(_)) {
+                // `range_changed`
+                appended.push(0);
+            }
             assert_eq!(
                 record::encode_event(event).unwrap(),
-                [earlier.as_slice(), appended].concat(),
+                [earlier.as_slice(), &appended].concat(),
                 "encode_event bytes of {name} in {dir}"
             );
             assert_eq!(
@@ -444,8 +478,6 @@ fn an_event_without_later_fields_is_its_earlier_bytes_and_zero_bytes() {
 /// it that is removed, added, moved or retyped shows here by its name.
 #[test]
 fn a_device_history_is_its_addresses_their_count_and_the_adapter_flag() {
-    // `origin` and `site`, both `None`.
-    const AFTER_THE_DETAIL: &[u8] = &[0, 0];
     let history = [
         // `device_history`
         &[1][..],
@@ -462,16 +494,45 @@ fn a_device_history_is_its_addresses_their_count_and_the_adapter_flag() {
     .concat();
     let dir = crate_path(FIXTURE_DIR);
     for name in TIME_SERIES_NAMES {
+        // `origin` and `site`, both `None`, and before them `range_changed` in the
+        // only detail that has it.
+        let after: &[u8] = if name == "time_of_week_deviation" {
+            &[0, 0, 0]
+        } else {
+            &[0, 0]
+        };
         let without = read_fixture(&dir, &format!("{name}_no_history"));
         let before = without
-            .strip_suffix(AFTER_THE_DETAIL)
+            .strip_suffix(after)
             .and_then(|bytes| bytes.strip_suffix(&[0]))
             .unwrap();
         assert_eq!(
             read_fixture(&dir, &format!("{name}_history")),
-            [before, &history, AFTER_THE_DETAIL].concat(),
+            [before, &history, after].concat(),
             "{name}"
         );
+    }
+}
+
+/// `range_changed` is the last field of its detail, written out by hand: the
+/// committed bytes of two events that differ only in it are the same up to it.
+#[test]
+fn range_changed_ends_the_detail_as_optional_nanoseconds() {
+    let dir = crate_path(FIXTURE_DIR);
+    let nanos = 1_766_218_150_123_456_789_i128;
+    for name in ["time_of_week_host", "time_of_week_network"] {
+        let without = read_fixture(&dir, name);
+        let with = read_fixture(&dir, &format!("{name}_range_changed"));
+        // `range_changed`, and then the absent `origin` and `site`.
+        let start = without.strip_suffix(&[0, 0, 0]).unwrap();
+        assert_eq!(
+            with,
+            [start, &[1], &nanos.to_le_bytes(), &[0, 0]].concat(),
+            "{name}"
+        );
+        // Without the field, as an earlier release stored it, it is not read.
+        let earlier = [start, &[0, 0]].concat();
+        assert!(bincode::deserialize::<DetectionEvent>(&earlier).is_err());
     }
 }
 
@@ -597,7 +658,6 @@ fn assert_fields_are_told_apart(values: &[&Value], path: &str) {
 fn the_baseline_tells_apart_every_field_of_its_events() {
     let events: Vec<Value> = baseline_events()
         .iter()
-        .chain(&time_series_events())
         .map(|(_, event)| {
             // Through text, since a `Value` cannot be made from a `u128`.
             serde_json::from_str(&serde_json::to_string(event).unwrap()).unwrap()

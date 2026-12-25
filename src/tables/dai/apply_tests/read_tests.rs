@@ -236,6 +236,8 @@ fn send(
         reextract_mark: None,
         lost_before,
         counted_from,
+        left_out: 0,
+        left_out_one_device: 0,
     };
     let outcome = f.store.store_dai_observations(&batch, now).unwrap();
     assert!(

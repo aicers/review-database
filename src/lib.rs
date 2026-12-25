@@ -839,6 +839,10 @@ impl Store {
     }
 
     /// Returns the table of the networks each customer owns.
+    ///
+    /// It also tells when the addresses of a network last changed. See
+    /// [`OwnedNetworkTable`] for what counts as a change, how long the times are
+    /// kept, and the two calls that delete a customer's data.
     #[must_use]
     pub fn customer_networks_map(&self) -> OwnedNetworkTable<'_> {
         self.states.customer_networks()

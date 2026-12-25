@@ -1226,6 +1226,8 @@ fn late_slot_batch(f: &Fixture, sensor: &str, slot_start: i64) -> DaiObservation
         reextract_mark: None,
         lost_before: None,
         counted_from: slot_start,
+        left_out: 0,
+        left_out_one_device: 0,
     }
 }
 

@@ -16,10 +16,10 @@ use super::{
     MAX_RAW_EVENT_KEYS, PutOutcome, RawEventKey, StoredDetectionEvent,
     fixture::{
         FakeCountryLookup, SENSOR, STAMP_CUSTOMER, arp_body, at, conn_body, conn_event,
-        device_history, device_history_events, dns_body, endpoint, host, http_body, ip,
-        netflow5_body, netflow9_body, network_connect_body, raw_event_event, related,
-        set_device_history, setup_store, setup_store_with_lookup, stamp, stamp_of_customer,
-        subject_event, time,
+        device_history, device_history_events, dns_body, endpoint, host, host_time_of_week_event,
+        http_body, ip, netflow5_body, netflow9_body, network_connect_body,
+        network_time_of_week_event, range_changed, raw_event_event, related, set_device_history,
+        setup_store, setup_store_with_lookup, stamp, stamp_of_customer, subject_event, time,
     },
     network_fixture::{NUMBER_FIELDS, body_of, network_bodies, origin_mut},
 };
@@ -351,6 +351,37 @@ fn put_unless_stored_tells_apart_part_numbers_and_omitted_counts() {
         );
     }
     assert_eq!(db.raw_count(), events.len());
+}
+
+/// The time the ranges of a network changed is returned as received, whatever
+/// it holds, for a host and for a network, also after the store is reopened and
+/// after a backup is restored.
+#[test]
+fn range_changed_survives_a_reopen_and_a_restore() {
+    let mut events: Vec<_> = [
+        None,
+        Some(range_changed()),
+        Some(Timestamp::MIN),
+        Some(Timestamp::MAX),
+    ]
+    .into_iter()
+    .flat_map(|changed| {
+        [
+            host_time_of_week_event(changed),
+            network_time_of_week_event(changed),
+        ]
+    })
+    .collect();
+    for (event, offset) in events.iter_mut().zip(0..) {
+        event.time = event
+            .time
+            .checked_add(jiff::SignedDuration::from_secs(offset))
+            .unwrap();
+    }
+    for event in &events {
+        event.validate().unwrap();
+    }
+    assert_survive_a_reopen_and_a_restore(&events);
 }
 
 /// Events that differ only in the origin of the event, or in one part of the
@@ -1070,6 +1101,7 @@ fn time_series_event(model: DetectionModel, values: &[f64]) -> DetectionEvent {
                 truncated: 0,
                 pcap_truncated: None,
                 device_history: None,
+                range_changed: None,
             })
         }
         DetectionModel::TimeSeriesFirstSeen => {

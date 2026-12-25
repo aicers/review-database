@@ -777,6 +777,8 @@ fn a_folded_slot_is_applied() {
         reextract_mark: None,
         lost_before: None,
         counted_from: NOON,
+        left_out: 0,
+        left_out_one_device: 0,
     };
     assert!(matches!(
         f.store.store_dai_observations(&batch, now).unwrap(),

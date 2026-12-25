@@ -955,6 +955,8 @@ fn syn_receipt_filter_applies_at_receipt_and_not_at_application() {
             reextract_mark: None,
             lost_before: None,
             counted_from: NOON,
+            left_out: 0,
+            left_out_one_device: 0,
         };
         f.store.store_dai_observations(&batch, NOW).unwrap();
         f.update_settings(|settings| {
