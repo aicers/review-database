@@ -540,7 +540,7 @@ fn assert_holds_the_baseline(events: &EventDb<'_>) {
         .read_by_arrival(
             &EventFilter::new(
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None, None,
+                None, None, None, None,
             ),
             None,
             usize::MAX,

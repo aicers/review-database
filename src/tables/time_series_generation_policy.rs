@@ -884,24 +884,13 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
         Ok(Some(policy))
     }
 
-    /// Returns each policy's id with the policy's sensors that belong to its
-    /// customer, reading the policies and `nodes` from one snapshot of this
-    /// table's database, which `nodes` must be of.
+    /// Returns each policy's id with all of the policy's sensors, in the
+    /// policy's order, reading the policies from one snapshot.
     ///
-    /// A sensor belongs to the customer when a node of that customer gives
-    /// it as its name, as
-    /// [`NodeTable::sensor_names_in_snapshot`] lists them. A policy keeps its
-    /// own order of sensors; one none of whose sensors belongs to its
-    /// customer maps to an empty list.
-    pub(crate) fn customer_sensors(
-        &self,
-        nodes: &NodeTable<'_>,
-    ) -> Result<HashMap<u32, Vec<String>>> {
+    /// Whether a sensor still belongs to the policy's customer, or to a node
+    /// at all, is not looked at.
+    pub(crate) fn policy_sensors(&self) -> Result<HashMap<u32, Vec<String>>> {
         let snapshot = self.indexed_map.db().snapshot();
-        let mut names: HashMap<u32, HashSet<String>> = HashMap::new();
-        for (customer, name) in nodes.sensor_names_in_snapshot(&snapshot)? {
-            names.entry(customer).or_default().insert(name);
-        }
         let mut sensors = HashMap::new();
         for entry in snapshot.iterator_cf(self.indexed_map.cf(), IteratorMode::Start) {
             let (key, value) = entry.context("cannot read time series generation policies")?;
@@ -909,13 +898,7 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
                 continue;
             }
             let policy: TimeSeriesGenerationPolicy = super::deserialize(&value)?;
-            let of_customer = names.get(&policy.customer_id);
-            let owned = policy
-                .sensors
-                .into_iter()
-                .filter(|sensor| of_customer.is_some_and(|names| names.contains(sensor)))
-                .collect();
-            sensors.insert(policy.id, owned);
+            sensors.insert(policy.id, policy.sensors);
         }
         Ok(sensors)
     }
@@ -3918,22 +3901,26 @@ mod test {
         }
     }
 
+    /// The lookup holds a policy's sensors in the policy's order, whether they
+    /// are of its customer, of another one or of no node.
     #[test]
-    fn the_policy_sensor_lookup_holds_only_sensors_of_the_policy_customer() {
+    fn the_policy_sensor_lookup_holds_all_sensors_of_each_policy() {
         let f = setup();
+        assert_eq!(
+            f.store.time_series_policy_sensors().unwrap(),
+            crate::event::TimeSeriesPolicySensors::new(HashMap::new())
+        );
         // `generators.example` has no sensor agent and `nowhere.example` no
         // node, so neither gives a sensor of the customer.
+        let sensors = [
+            OTHER_SENSOR_NAME,
+            SENSOR_NAME,
+            "piglet.generators.example",
+            "piglet.nowhere.example",
+        ];
         let id = f
             .table()
-            .insert(policy_with_sensors(
-                "p",
-                &[
-                    OTHER_SENSOR_NAME,
-                    SENSOR_NAME,
-                    "piglet.generators.example",
-                    "piglet.nowhere.example",
-                ],
-            ))
+            .insert(policy_with_sensors("p", &sensors))
             .unwrap();
         let other = f
             .table()
@@ -3942,8 +3929,8 @@ mod test {
         assert_eq!(
             f.store.time_series_policy_sensors().unwrap(),
             crate::event::TimeSeriesPolicySensors::new(HashMap::from([
-                (id, vec![SENSOR_NAME.to_string()]),
-                (other, Vec::new()),
+                (id, sensors.map(ToString::to_string).to_vec()),
+                (other, vec![OTHER_SENSOR_NAME.to_string()]),
             ]))
         );
     }
@@ -3983,11 +3970,24 @@ mod test {
         sensors: &[&str],
     ) -> bool {
         let lookup = f.store.time_series_policy_sensors().unwrap();
-        selected_with(event, sensors, lookup)
+        selected_with(event, None, sensors, lookup)
+    }
+
+    /// As [`selected_by`], together with a `customers` condition listing
+    /// `customer`.
+    fn selected_for(
+        f: &Fixture,
+        event: &crate::event::StoredDetectionEvent,
+        customer: u32,
+        sensors: &[&str],
+    ) -> bool {
+        let lookup = f.store.time_series_policy_sensors().unwrap();
+        selected_with(event, Some(vec![customer]), sensors, lookup)
     }
 
     fn selected_with(
         event: &crate::event::StoredDetectionEvent,
+        customers: Option<Vec<u32>>,
         sensors: &[&str],
         lookup: crate::event::TimeSeriesPolicySensors,
     ) -> bool {
@@ -4001,6 +4001,7 @@ mod test {
             None,
             None,
             None,
+            customers,
             Some((sensors.iter().map(ToString::to_string).collect(), lookup)),
             None,
             None,
@@ -4013,13 +4014,15 @@ mod test {
         event.matches(&filter).unwrap().0
     }
 
-    /// Stores `event` and returns it as read back.
+    /// Stores `event` for [`CUSTOMER`] and returns it as read back.
     fn store_event(
         f: &Fixture,
         event: &review_protocol::types::DetectionEvent,
     ) -> crate::event::StoredDetectionEvent {
         let db = f.store.events();
-        let key = db.put(event, &crate::event::fixture::stamp()).unwrap();
+        let key = db
+            .put(event, &crate::event::fixture::stamp_of_customer(CUSTOMER))
+            .unwrap();
         let (_, record) = db
             .iter_forward()
             .map(Result::unwrap)
@@ -4039,41 +4042,53 @@ mod test {
             .insert(policy_with_sensors("p", &[s1, s2]))
             .unwrap();
         let event = store_event(&f, &header_less_window_outlier(&format!("{p}/192.0.2.1")));
+        // Each sensor of the policy selects the event, with its customer and
+        // with no other.
+        let assert_selected = || {
+            for sensor in [s1, s2] {
+                assert!(selected_by(&f, &event, &[sensor]), "{sensor}");
+                assert!(selected_for(&f, &event, CUSTOMER, &[sensor]), "{sensor}");
+                assert!(
+                    !selected_for(&f, &event, OTHER_CUSTOMER, &[sensor]),
+                    "{sensor}"
+                );
+            }
+            assert!(!selected_by(&f, &event, &[s3]));
+            assert!(!selected_for(&f, &event, CUSTOMER, &[s3]));
+            assert!(!selected_by(&f, &event, &[]));
+        };
+        assert_selected();
 
-        assert!(selected_by(&f, &event, &[s2]));
-        assert!(selected_by(&f, &event, &[s1]));
-        assert!(!selected_by(&f, &event, &[s3]));
-        assert!(!selected_by(&f, &event, &[]));
-
-        // A sensor moved to another customer no longer selects it.
-        let before = f.store.time_series_policy_sensors().unwrap();
+        // A sensor moved to another customer still selects it, and so do the
+        // sensors once all of them have moved.
         move_node(&f, "second.example", OTHER_CUSTOMER);
-        assert!(!selected_by(&f, &event, &[s2]));
-        assert!(selected_by(&f, &event, &[s1]));
-        // A lookup built before the move still holds the sensor.
-        assert!(selected_with(&event, &[s2], before));
-
-        // With every sensor moved, no list selects it.
+        assert_selected();
         move_node(&f, "node", OTHER_CUSTOMER);
-        assert!(!selected_by(&f, &event, &[s1]));
-        assert!(!selected_by(&f, &event, &[s2]));
-        assert!(!selected_by(&f, &event, &[s1, s2, s3, OTHER_SENSOR_NAME]));
+        assert_selected();
 
-        // Moved back, the sensors select it again.
-        move_node(&f, "node", CUSTOMER);
-        move_node(&f, "second.example", CUSTOMER);
-        assert!(selected_by(&f, &event, &[s1]));
-        assert!(selected_by(&f, &event, &[s2]));
+        // So does a sensor whose node was removed.
+        let second = f
+            .store
+            .node_map()
+            .iter(Direction::Forward, None)
+            .map(Result::unwrap)
+            .find(|node| node.name == "second.example")
+            .unwrap();
+        f.store.node_map().remove(second.id).unwrap();
+        assert_selected();
 
         // An id whose policy part is not a number is selected by no list.
         let not_a_number = store_event(&f, &header_less_window_outlier("p/192.0.2.1"));
         assert!(!selected_by(&f, &not_a_number, &[s1, s2, s3]));
 
-        // Once the policy is deleted, nothing selects it.
+        // Once the policy is deleted, no sensor selects it; a lookup built
+        // before still holds the policy.
+        let before = f.store.time_series_policy_sensors().unwrap();
         f.table().remove_unused(p).unwrap();
         assert!(!selected_by(&f, &event, &[s1]));
         assert!(!selected_by(&f, &event, &[s2]));
         assert!(!selected_by(&f, &event, &[s1, s2, s3]));
+        assert!(selected_with(&event, None, &[s2], before));
     }
 
     // Semi-supervised Engine (Hog) documents selecting policies.

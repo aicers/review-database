@@ -2726,7 +2726,7 @@ mod tests {
         let mut addrs = std::collections::HashMap::new();
         let filter = crate::event::EventFilter::new(
             None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-            None, None, None,
+            None, None, None, None,
         );
         sysmon.count_ip_address(&mut addrs, &filter).unwrap();
         assert!(addrs.is_empty());

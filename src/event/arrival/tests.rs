@@ -5,6 +5,7 @@ use std::{
         atomic::{AtomicI64, AtomicUsize, Ordering},
         mpsc,
     },
+    time::Duration,
 };
 
 use jiff::{SignedDuration, Timestamp};
@@ -68,7 +69,7 @@ fn record_keys(db: &EventDb) -> Vec<i128> {
 fn all() -> EventFilter {
     EventFilter::new(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None,
+        None, None, None,
     )
 }
 
@@ -76,6 +77,7 @@ fn all() -> EventFilter {
 /// through `policies`.
 fn of_sensors(sensors: &[&str], policies: TimeSeriesPolicySensors) -> EventFilter {
     EventFilter::new(
+        None,
         None,
         None,
         None,
@@ -94,6 +96,14 @@ fn of_sensors(sensors: &[&str], policies: TimeSeriesPolicySensors) -> EventFilte
         None,
         None,
     )
+}
+
+/// A filter selecting the events stored for `customers`.
+fn of_customers(customers: &[u32]) -> EventFilter {
+    EventFilter {
+        customers: Some(customers.to_vec()),
+        ..all()
+    }
 }
 
 fn event_keys(page: &ArrivalPage) -> Vec<i128> {
@@ -497,6 +507,87 @@ fn the_read_applies_the_filter_as_the_key_order_reads_do() {
     let page = db.read_by_arrival(&filter, None, 10, NO_CAP).unwrap();
     assert_eq!(event_keys(&page), [own]);
     assert_eq!(event_keys(&page), key_order(&filter));
+}
+
+/// The events of two customers, from one sensor and from none, are read for
+/// each customer page by page. An event of the other customer counts as
+/// scanned, and the cursor goes past it.
+#[test]
+fn the_read_pages_through_the_events_of_a_customer() {
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let shared = sensor_event("shared", 0);
+    let series = sensorless_series_event("7/192.0.2.1");
+    let keys: Vec<i128> = [
+        (&shared, 7),
+        (&shared, 8),
+        (&series, 8),
+        (&series, 7),
+        (&shared, 8),
+        (&shared, 7),
+        (&series, 8),
+    ]
+    .into_iter()
+    .map(|(event, customer)| db.put(event, &stamp_of_customer(customer)).unwrap())
+    .collect();
+    let rows = index_rows(&db);
+    let picked = |positions: &[usize]| positions.iter().map(|&i| keys[i]).collect::<Vec<_>>();
+
+    // Each page: the positions of its events, that of the last row scanned,
+    // and whether more follow.
+    let check = |filter: &EventFilter, first, max_scan, pages: &[(&[usize], usize, bool)]| {
+        let mut cursor = None;
+        for (events, last_scanned, has_more) in pages {
+            let page = db.read_by_arrival(filter, cursor, first, max_scan).unwrap();
+            assert_eq!(event_keys(&page), picked(events));
+            assert_eq!(page.last_scanned, Some(rows[*last_scanned]));
+            assert_eq!(page.has_more, *has_more);
+            cursor = page.last_scanned;
+        }
+    };
+    let seven = of_customers(&[7]);
+    // The pages end at the scan limit,
+    check(
+        &seven,
+        10,
+        3,
+        &[(&[0], 2, true), (&[3, 5], 5, true), (&[], 6, false)],
+    );
+    // or once they have enough events.
+    check(
+        &seven,
+        1,
+        NO_CAP,
+        &[(&[0], 0, true), (&[3], 3, true), (&[5], 5, true)],
+    );
+    check(
+        &of_customers(&[8]),
+        2,
+        NO_CAP,
+        &[(&[1, 2], 2, true), (&[4, 6], 6, false)],
+    );
+    check(
+        &of_customers(&[7, 8]),
+        10,
+        NO_CAP,
+        &[(&[0, 1, 2, 3, 4, 5, 6], 6, false)],
+    );
+    // An empty list and a customer with no event select none, and the read
+    // goes through the index all the same.
+    for filter in [of_customers(&[]), of_customers(&[9])] {
+        check(&filter, 10, 4, &[(&[], 3, true), (&[], 6, false)]);
+    }
+
+    // Together with `sensors`, an event has to meet both.
+    let both = |sensor: &str| EventFilter {
+        customers: Some(vec![7]),
+        ..of_sensors(
+            &[sensor],
+            TimeSeriesPolicySensors::new(HashMap::from([(7, vec!["s1".to_string()])])),
+        )
+    };
+    check(&both("shared"), 10, NO_CAP, &[(&[0, 5], 6, false)]);
+    check(&both("s1"), 10, NO_CAP, &[(&[3], 6, false)]);
 }
 
 #[test]
@@ -946,6 +1037,126 @@ fn remove_by_customer_leaves_no_row_to_name_a_record_stored_under_a_freed_key() 
         &sensor_event(SENSOR, 1),
         |db| db.remove_by_customer(STAMP_CUSTOMER).unwrap(),
     );
+}
+
+/// Runs `first`, which removes every record of customer 1 in three batches,
+/// and, once its first batch is written, `second` beside it, which would
+/// remove them too. While `first` is still running, stores two of the events
+/// again for customer 2, and returns the store and the keys of these two, in
+/// the order stored, once both removals are done.
+///
+/// The first of the two is the event of the last batch, stored after `second`
+/// had time to run. Had it not waited, it would have freed that event's key,
+/// and `first` would go on to remove the record stored there since and leave
+/// its row. The other is an event of the second batch, stored under the key
+/// that batch freed. Had `second` read the keys to remove before it waited, it
+/// would remove that record.
+fn run_two_removals_at_once(
+    first: fn(&EventDb),
+    second: fn(&EventDb),
+) -> (DbGuard<'static>, Arc<Store>, [i128; 2]) {
+    // A record and its row are two deletions, so this fills two batches and
+    // leaves the last record for a third.
+    const EVENTS_PER_BATCH: usize = EVENT_DELETION_BATCH_SIZE / 2;
+    const EVENTS: usize = 2 * EVENTS_PER_BATCH + 1;
+    // How long the second removal gets to show that it does not wait. If it
+    // waits, as it has to, this elapses in full; too short a time could only
+    // miss a defect, not report one.
+    const GRACE: Duration = Duration::from_millis(500);
+
+    let (permit, store) = setup_store();
+    let db = store.events();
+    let events: Vec<DetectionEvent> = (0..EVENTS)
+        .map(|offset| sensor_event(SENSOR, i64::try_from(offset).unwrap()))
+        .collect();
+    let keys: Vec<i128> = events
+        .iter()
+        .map(|event| db.put(event, &stamp_of_customer(1)).unwrap())
+        .collect();
+    let of_last_batch = events[EVENTS - 1].clone();
+    let of_second_batch = events[EVENTS_PER_BATCH].clone();
+
+    let (removal_tx, removal_rx) = mpsc::channel();
+    let (stored_tx, stored_rx) = mpsc::channel();
+    let batches = AtomicUsize::new(0);
+    let first_thread = std::thread::current().id();
+    let weak: Weak<Store> = Arc::downgrade(&store);
+    store.states.arrival().set_hook(Some(Arc::new(move |point| {
+        if point != ArrivalHookPoint::Removed || std::thread::current().id() != first_thread {
+            return;
+        }
+        let store = weak.upgrade().unwrap();
+        let store_again = |event| {
+            let key = store.events().put(event, &stamp_of_customer(2)).unwrap();
+            stored_tx.send(key).unwrap();
+        };
+        match batches.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                let (started_tx, started_rx) = mpsc::channel();
+                let (done_tx, done_rx) = mpsc::channel();
+                let removal = std::thread::spawn({
+                    let store = Arc::clone(&store);
+                    move || {
+                        started_tx.send(()).unwrap();
+                        second(&store.events());
+                        // The receiver is gone if the removal waited.
+                        let _ = done_tx.send(());
+                    }
+                });
+                started_rx.recv().unwrap();
+                let waited = done_rx.recv_timeout(GRACE).is_err();
+                removal_tx.send((removal, waited)).unwrap();
+                store_again(&of_last_batch);
+            }
+            1 => store_again(&of_second_batch),
+            _ => {}
+        }
+    })));
+    first(&db);
+    let (removal, waited) = removal_rx.recv().unwrap();
+    removal.join().unwrap();
+    store.states.arrival().set_hook(None);
+
+    let stored = [stored_rx.recv().unwrap(), stored_rx.recv().unwrap()];
+    let mut rows = index_event_keys(&db);
+    rows.sort_unstable();
+    let mut records = record_keys(&db);
+    records.sort_unstable();
+    assert_eq!(
+        rows, records,
+        "each record has its row and no other is left"
+    );
+    assert!(waited, "the second removal waits for the first");
+    assert_eq!(
+        stored[1], keys[EVENTS_PER_BATCH],
+        "the new record takes the freed key"
+    );
+    (permit, store, stored)
+}
+
+/// The expiry of events before the time every event of these tests precedes.
+fn expire_all(db: &EventDb) {
+    db.remove_before(after(time(), 3600)).unwrap();
+}
+
+fn remove_customer_1(db: &EventDb) {
+    db.remove_by_customer(1).unwrap();
+}
+
+/// The events stored for another customer while the expiry runs are neither in
+/// its snapshot nor of the customer removed after it, and stay.
+#[test]
+fn remove_by_customer_waits_for_a_removal_by_time() {
+    let (_permit, store, stored) = run_two_removals_at_once(expire_all, remove_customer_1);
+    assert_records_and_rows(&store.events(), &stored);
+}
+
+/// The events stored for another customer while the customer's are removed are
+/// expired by the removal after it, with their rows.
+#[test]
+fn remove_before_waits_for_a_removal_by_customer() {
+    let (_permit, store, _) = run_two_removals_at_once(remove_customer_1, expire_all);
+    assert_records_and_rows(&store.events(), &[]);
 }
 
 /// A row before the cutoff whose record is already gone is removed with the

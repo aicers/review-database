@@ -859,11 +859,12 @@ impl<'a> EventDb<'a> {
     /// [`customer_id`](DetectionEventStamp::customer_id), with or without a
     /// `sensor`, and no other record.
     ///
-    /// That is the customer the caller stored with the event: the one of the
-    /// node that the engine which sent it ran on, when it was received. The
-    /// deletion of a customer's data relies on it. Nothing else is looked at:
-    /// not the event's `sensor`, nor a customer its target names, nor whose
-    /// the node, sensor or endpoint is now.
+    /// That is the customer the event belongs to, as the caller determined it
+    /// when it stored the event. This crate checks it only for endpoint
+    /// detection events. It decides who sees the event and with whose data it
+    /// is deleted. Nothing else is looked at: not the event's `sensor`, nor a
+    /// customer its target names, nor whose the node, sensor or endpoint is
+    /// now.
     ///
     /// Each record removed goes in the same write as its arrival index rows,
     /// as in [`EventDb::remove_before`], and no other row is removed. A

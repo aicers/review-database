@@ -15,10 +15,10 @@ use super::{
     EventFilter, FlowKind, InternalNetworks, RawEventKey, StoredDetectionEvent,
     TimeSeriesPolicySensors, TrafficDirection,
     fixture::{
-        FakeCountryLookup, HEADER_DEFAULT_ROUTE, HEADER_IPS, SENSOR, endpoint_event,
-        endpoint_sensor, header_bodies, host, ip, kind_of, raw_event_event, related, setup_store,
-        setup_store_with_lookup, stamp, stamp_of_customer, stored, stored_with, subject_event,
-        time,
+        FakeCountryLookup, HEADER_DEFAULT_ROUTE, HEADER_IPS, SENSOR, STAMP_CUSTOMER,
+        endpoint_event, endpoint_sensor, header_bodies, host, ip, kind_of, raw_event_event,
+        related, setup_store, setup_store_with_lookup, stamp, stamp_of_customer, stored,
+        stored_with, subject_event, time,
     },
 };
 use crate::{HostNetworkGroup, types::Endpoint};
@@ -37,7 +37,7 @@ const ROUTE: &str = "10.0.0.254";
 fn empty() -> EventFilter {
     EventFilter::new(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None,
+        None, None, None,
     )
 }
 
@@ -77,16 +77,13 @@ fn group(nets: &[&str]) -> HostNetworkGroup {
     )
 }
 
-/// A `directions` filter with every flow kind, whose internal networks for
-/// `sensor` are `internal`.
-fn directions_for(sensor: &str, kinds: Vec<FlowKind>, internal: &[&str]) -> EventFilter {
+/// A `directions` filter with the flow kinds `kinds`, whose internal networks
+/// for `customer` are `internal`.
+fn directions_for(customer: u32, kinds: Vec<FlowKind>, internal: &[&str]) -> EventFilter {
     EventFilter {
         directions: Some((
             kinds,
-            InternalNetworks::PerSensor(HashMap::from([(
-                sensor.to_string(),
-                vec![group(internal)],
-            )])),
+            InternalNetworks::PerCustomer(HashMap::from([(customer, vec![group(internal)])])),
         )),
         ..empty()
     }
@@ -97,12 +94,12 @@ fn all_flows() -> Vec<FlowKind> {
 }
 
 /// Returns the flow kinds `record` is selected by when `internal` are the
-/// internal networks of its sensor.
+/// internal networks of its customer.
 fn flows(record: &StoredDetectionEvent, internal: &[&str]) -> Vec<FlowKind> {
-    let sensor = record.event().sensor.clone().unwrap();
+    let customer = record.stamp().customer_id;
     all_flows()
         .into_iter()
-        .filter(|kind| selects(record, &directions_for(&sensor, vec![*kind], internal)))
+        .filter(|kind| selects(record, &directions_for(customer, vec![*kind], internal)))
         .collect()
 }
 
@@ -117,7 +114,7 @@ fn countries(codes: Vec<[u8; 2]>) -> EventFilter {
 /// `record`: originator, responder, `endpoints` from, to and either way,
 /// and `directions` with `addr` the only internal address.
 fn address_matches(record: &StoredDetectionEvent, addr: &str) -> [bool; 6] {
-    let sensor = record.event().sensor.clone().unwrap_or_default();
+    let customer = record.stamp().customer_id;
     [
         selects(record, &originator(addr)),
         selects(record, &responder(addr)),
@@ -126,7 +123,7 @@ fn address_matches(record: &StoredDetectionEvent, addr: &str) -> [bool; 6] {
         selects(record, &endpoints(None, addr)),
         selects(
             record,
-            &directions_for(&sensor, all_flows(), &[&format!("{addr}/32")]),
+            &directions_for(customer, all_flows(), &[&format!("{addr}/32")]),
         ),
     ]
 }
@@ -203,9 +200,9 @@ fn directions_classify_endpoint_ips_as_internal_on_both_sides() {
     assert_eq!(flows(&record, &[&format!("{ROUTE}/32")]), Vec::new());
     assert_eq!(flows(&record, &[&format!("{OTHER}/32")]), Vec::new());
 
-    // The internal networks are those of the endpoint-id sensor.
-    let other_sensor = directions_for(SENSOR, all_flows(), &["0.0.0.0/0"]);
-    assert!(!selects(&record, &other_sensor));
+    // The internal networks are those of the event's customer.
+    let other_customer = directions_for(STAMP_CUSTOMER + 1, all_flows(), &["0.0.0.0/0"]);
+    assert!(!selects(&record, &other_customer));
 }
 
 #[test]
@@ -356,7 +353,7 @@ fn header_bodies_have_no_endpoint_address() {
         assert!(
             !selects(
                 &record,
-                &directions_for(&endpoint_sensor(), all_flows(), &["0.0.0.0/0", "::/0"])
+                &directions_for(STAMP_CUSTOMER, all_flows(), &["0.0.0.0/0", "::/0"])
             ),
             "{kind:?}"
         );
