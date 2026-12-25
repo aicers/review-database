@@ -113,21 +113,21 @@ pub use self::tables::{
     ChannelSegment, ChannelTable, Cluster, ClusterTimeSeries, ColumnStats, ColumnTimeSeries,
     ConfigRevisionRecord, CoreComponent, CsvColumnExtra as CsvColumnExtraConfig,
     CustomerDataDeletionJob, CustomerDataDeletionService, CustomerDataDeletionServiceResult,
-    CustomerDataDeletionStatus, DAI_ACCOUNT_CHANGE_MAX_ROWS, DAI_ACCOUNT_HISTORY_MAX_ROWS,
-    DAI_ACCOUNT_LOGON_DAYS, DAI_ACCOUNT_LOGON_MAX_ROWS, DAI_ACCOUNT_SEARCH_MIN_CHARS,
-    DAI_ACCOUNTS_BY_ID_MAX_IDS, DAI_APPLY_DEFAULT_MAX_COUNT, DAI_CHANGE_FEED_MAX_EXAMINED,
-    DAI_CHANGE_FEED_MAX_LIMIT, DAI_CONTEXT_EDIT_MAX_DEVICES, DAI_COVERAGE_MAX_SUBNETS,
-    DAI_DEVICE_MAX_TAGS, DAI_DEVICES_BY_ID_MAX_IDS, DAI_ENDPOINT_MISSING_MAX_DAYS,
-    DAI_ENDPOINT_MISSING_MIN_DAYS, DAI_EXPLANATION_EVIDENCE_ROWS, DAI_HOST_APPLY_DEFAULT_MAX_COUNT,
-    DAI_HOST_READ_MAX_LIMIT, DAI_IMPORT_MAX_ROWS, DAI_LOGON_SESSION_MAX_ROWS,
-    DAI_MERGE_DEFAULT_MAX_COUNT, DAI_NAMES_BY_ID_MAX_IDS, DAI_NETWORK_SITES_MAX_ROWS,
-    DAI_OWNER_MAX_CHARS, DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS, DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS,
-    DAI_PROCESS_MAX_ENDPOINTS, DAI_RESOLVE_MAX_ITEMS, DAI_SEARCH_MAX_ACCOUNTS,
-    DAI_SEARCH_MAX_MATCHES, DAI_SELF_REPORT_MAX_DEVICES, DAI_SERVER_RANGES_MAX,
-    DAI_STATE_CHANGE_MAX_DEVICES, DAI_TAG_MAX_CHARS, DAI_UNKNOWN_SITE_MAX_NETWORKS,
-    DaiAccountBinding, DaiAccountChange, DaiAccountChangeKey, DaiAccountChangeKind,
-    DaiAccountChangeOrigin, DaiAccountDetail, DaiAccountDeviceSession, DaiAccountError,
-    DaiAccountEvidenceSource, DaiAccountFilter, DaiAccountGroup, DaiAccountKind,
+    CustomerDataDeletionStatus, CustomerSensor, CustomerSensorPart, DAI_ACCOUNT_CHANGE_MAX_ROWS,
+    DAI_ACCOUNT_HISTORY_MAX_ROWS, DAI_ACCOUNT_LOGON_DAYS, DAI_ACCOUNT_LOGON_MAX_ROWS,
+    DAI_ACCOUNT_SEARCH_MIN_CHARS, DAI_ACCOUNTS_BY_ID_MAX_IDS, DAI_APPLY_DEFAULT_MAX_COUNT,
+    DAI_CHANGE_FEED_MAX_EXAMINED, DAI_CHANGE_FEED_MAX_LIMIT, DAI_CONTEXT_EDIT_MAX_DEVICES,
+    DAI_COVERAGE_MAX_SUBNETS, DAI_DEVICE_MAX_TAGS, DAI_DEVICES_BY_ID_MAX_IDS,
+    DAI_ENDPOINT_MISSING_MAX_DAYS, DAI_ENDPOINT_MISSING_MIN_DAYS, DAI_EXPLANATION_EVIDENCE_ROWS,
+    DAI_HOST_APPLY_DEFAULT_MAX_COUNT, DAI_HOST_READ_MAX_LIMIT, DAI_IMPORT_MAX_ROWS,
+    DAI_LOGON_SESSION_MAX_ROWS, DAI_MERGE_DEFAULT_MAX_COUNT, DAI_NAMES_BY_ID_MAX_IDS,
+    DAI_NETWORK_SITES_MAX_ROWS, DAI_OWNER_MAX_CHARS, DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS,
+    DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS, DAI_PROCESS_MAX_ENDPOINTS, DAI_RESOLVE_MAX_ITEMS,
+    DAI_SEARCH_MAX_ACCOUNTS, DAI_SEARCH_MAX_MATCHES, DAI_SELF_REPORT_MAX_DEVICES,
+    DAI_SERVER_RANGES_MAX, DAI_STATE_CHANGE_MAX_DEVICES, DAI_TAG_MAX_CHARS,
+    DAI_UNKNOWN_SITE_MAX_NETWORKS, DaiAccountBinding, DaiAccountChange, DaiAccountChangeKey,
+    DaiAccountChangeKind, DaiAccountChangeOrigin, DaiAccountDetail, DaiAccountDeviceSession,
+    DaiAccountError, DaiAccountEvidenceSource, DaiAccountFilter, DaiAccountGroup, DaiAccountKind,
     DaiAccountKindSource, DaiAccountListRow, DaiAccountMatch, DaiAccountMatchKey,
     DaiAccountPrivilege, DaiAccountsByIdError, DaiActiveAnswer, DaiActiveQueryEnabledSite,
     DaiActiveQueryError, DaiActiveQueryKind, DaiActiveQueryKindCounts, DaiActiveQueryMdns,
@@ -876,14 +876,63 @@ impl Store {
     /// which customer a sensor belonged at the time of a packet it stored.
     ///
     /// The table does not check whether a sensor belongs to the customer now; a
-    /// caller must check it. See [`SensorCustomerTable`] for the rules and the
-    /// limits.
+    /// caller that shows packets must check it. See [`SensorCustomerTable`] for
+    /// the rules and the limits.
     #[must_use]
     // `StateDb::open` creates the column family the table opens, so the
     // getter's `expect` cannot fire on an opened store.
     #[allow(clippy::missing_panics_doc)]
     pub fn sensor_customers_map(&self) -> SensorCustomerTable<'_> {
         self.states.sensor_customers()
+    }
+
+    /// Returns every sensor the customer `customer_id` has or had, sorted by
+    /// name, with the times it had it. A customer without one, now or earlier,
+    /// and an unknown customer have none.
+    ///
+    /// A sensor can move to another customer, and its traffic records stay in
+    /// the Data Store. **Whoever shows records of a sensor to a customer has to
+    /// stay inside the [`parts`](CustomerSensor::parts) of the sensor**, also if
+    /// the customer has the sensor now: all other time was closed, that of
+    /// another customer, or before the sensor was registered.
+    /// [`registered`](CustomerSensor::registered) tells the last kind from the
+    /// others, and opens no time. Packets stay closed to a customer that no
+    /// longer has the sensor, whatever the parts are.
+    ///
+    /// The answer follows the history that [`SensorCustomerTable`] describes:
+    ///
+    /// * A name is listed if an entry of the history names the customer, or if a
+    ///   node of the customer gives it. So after a change of the hostname, the
+    ///   old and the new name are listed, each with the parts its own history
+    ///   gives it.
+    /// * The last part goes on as long as the latest entry of the name is the
+    ///   customer's, also if no node gives the name any more. It ends when
+    ///   another customer gets the name, or when one write gives the node
+    ///   another hostname and another customer, which closes the old name.
+    /// * A name without an entry, as one stored before the history existed, has
+    ///   one part without start and end if only nodes of the customer give it.
+    ///   If nodes of two customers give it, it belongs to nobody and is listed
+    ///   for neither.
+    /// * A customer whose data was deleted with
+    ///   [`SensorCustomerTable::forget_customer`] is no longer in the history.
+    ///   Only names that a node of it still gives are listed, without the time
+    ///   that was forgotten.
+    ///
+    /// The parts of a name are those that [`SensorCustomerTable::parts`] returns
+    /// for all time. The answer never tells who else had a sensor, and nothing
+    /// checks who asks.
+    ///
+    /// Everything is read as of one moment, and nothing is written. The call
+    /// reads the whole history and all nodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails or a stored record cannot
+    /// be decoded.
+    pub fn sensors_of_customer(&self, customer_id: u32) -> Result<Vec<CustomerSensor>> {
+        self.states
+            .sensor_customers()
+            .sensors_of_customer(customer_id)
     }
 
     /// Returns the table of the operational-log collector `REview` owns on each

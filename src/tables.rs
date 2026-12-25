@@ -202,7 +202,9 @@ pub use self::port_allocation::{
 };
 pub use self::previous_training::PreviousTrainingResults;
 pub use self::retention_config::{RetentionConfig, RetentionConfigUpdate};
-pub use self::sensor_customer::{SensorCustomerParts, SensorCustomerTable};
+pub use self::sensor_customer::{
+    CustomerSensor, CustomerSensorPart, SensorCustomerParts, SensorCustomerTable,
+};
 pub(crate) use self::senta_endpoint::shell_close_statement::key as shell_close_statement_key;
 pub use self::senta_endpoint::trust::{
     SentaEndpoint, SentaEndpointAddressRoot, SentaEndpointCommand, SentaEndpointCommandState,

@@ -4,7 +4,11 @@
 //! touch the history of one name therefore always conflict, and the retried
 //! one decides again on what the other has stored.
 
-use std::{collections::BTreeSet, iter, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    iter,
+    ops::Range,
+};
 
 use anyhow::{Context, Result};
 use rocksdb::{IteratorMode, OptimisticTransactionDB, Transaction};
@@ -46,6 +50,45 @@ pub struct SensorCustomerParts {
     pub registered_since: Option<i64>,
 }
 
+/// A sensor that a customer has or had, and when, as
+/// [`Store::sensors_of_customer`](crate::Store::sensors_of_customer) returns
+/// it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CustomerSensor {
+    /// The sensor name, as [`sensor_name`](crate::sensor_name) makes it.
+    pub sensor: String,
+    /// Whether a node gives the name to the customer now, by its applied
+    /// profile.
+    pub current: bool,
+    /// Since when the name is registered, in nanoseconds since 1970 (UTC): the
+    /// time of its first entry, whoever had it then. `None` if that entry holds
+    /// from the beginning of time, and if the name has no entry.
+    ///
+    /// It tells the two kinds of time outside `parts` apart, so that a caller
+    /// can say why it shows no records there. Before it, this server did not
+    /// know the sensor yet, and the time belongs to nobody. From it on, the
+    /// time is closed or that of another customer. It does not extend `parts`.
+    pub registered: Option<i64>,
+    /// The ranges in which the sensor belonged to the customer, in order of
+    /// time. None is empty, and no two of them touch.
+    ///
+    /// There is none if a node gives the name to the customer, but the history
+    /// does not, as after
+    /// [`forget_customer`](SensorCustomerTable::forget_customer).
+    pub parts: Vec<CustomerSensorPart>,
+}
+
+/// A range of time in which a sensor belonged to a customer.
+///
+/// The times are in nanoseconds since 1970 (UTC).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CustomerSensorPart {
+    /// The start, included, or `None` for the beginning of time.
+    pub start: Option<i64>,
+    /// The end, excluded, or `None` if the range goes on.
+    pub end: Option<i64>,
+}
+
 /// What the applied profile and the agents of a node say about a sensor name,
 /// before or after a write of the node.
 pub(super) struct SensorHost {
@@ -65,12 +108,18 @@ pub(super) struct SensorHost {
 /// A sensor can store the packets it receives, and keeps them on its disk when
 /// its node moves to another customer. This history tells to which customer the
 /// sensor belonged at the time of a packet, so that a caller can keep the
-/// packets of one customer from another. It is meant for packets only, and
-/// limits nothing by itself.
+/// packets of one customer from another. In the same way it tells whose the
+/// traffic records of a sensor are, which stay in the Data Store after a move.
+/// It limits nothing by itself.
 ///
-/// **The caller checks whose the sensor is now.** No method checks who asks or
-/// whether the sensor still belongs to the customer: one that no longer has
-/// the sensor is still given the parts of the time in which it had it.
+/// **For packets, the caller checks whose the sensor is now.** No method checks
+/// who asks or whether the sensor still belongs to the customer: one that no
+/// longer has the sensor is still given the parts of the time in which it had
+/// it. Its records of that time stay open to it, but the packets do not.
+///
+/// [`parts`](Self::parts) answers for one name, and
+/// [`Store::sensors_of_customer`](crate::Store::sensors_of_customer) for every
+/// name a customer has or had.
 ///
 /// # History
 ///
@@ -243,30 +292,47 @@ impl<'d> SensorCustomerTable<'d> {
             }
         }
 
-        let mut parts: Vec<Range<i64>> = Vec::new();
-        let ends = history
-            .iter()
-            .skip(1)
-            .map(|next| next.time)
-            .chain(iter::once(range.end));
-        for (entry, end) in history.iter().zip(ends) {
-            let start = entry.time.max(range.start);
-            let end = end.min(range.end);
-            if entry.customer_id != Some(customer_id) || start >= end {
-                continue;
-            }
-            match parts.last_mut() {
-                Some(last) if last.end == start => last.end = end,
-                _ => parts.push(start..end),
-            }
-        }
+        let parts = parts_of(&history, customer_id)
+            .into_iter()
+            .filter_map(|part| {
+                let start = part
+                    .start
+                    .map_or(range.start, |start| start.max(range.start));
+                let end = part.end.map_or(range.end, |end| end.min(range.end));
+                (start < end).then_some(start..end)
+            })
+            .collect();
         Ok(SensorCustomerParts {
             parts,
-            registered_since: history
-                .first()
-                .map(|entry| entry.time)
-                .filter(|time| *time != BEGINNING),
+            registered_since: registered_since(&history),
         })
+    }
+
+    /// Returns every sensor the customer `customer_id` has or had, sorted by
+    /// name, as [`Store::sensors_of_customer`](crate::Store::sensors_of_customer)
+    /// describes.
+    pub(crate) fn sensors_of_customer(&self, customer_id: u32) -> Result<Vec<CustomerSensor>> {
+        self.sensors_of_customer_with(customer_id, || ())
+    }
+
+    /// Returns the sensors of a customer as [`Self::sensors_of_customer`] does,
+    /// calling `before_scan` before the scan of the nodes and before that of the
+    /// histories.
+    fn sensors_of_customer_with(
+        &self,
+        customer_id: u32,
+        before_scan: impl Fn(),
+    ) -> Result<Vec<CustomerSensor>> {
+        // The history and the nodes are read as of one moment.
+        let snapshot = self.map.db.snapshot();
+        before_scan();
+        let given = self.nodes()?.sensor_names_in_snapshot(&snapshot)?;
+        before_scan();
+        sensors_from(
+            customer_id,
+            snapshot.iterator_cf(self.map.cf, IteratorMode::Start),
+            &given,
+        )
     }
 
     /// Forgets the customer `customer_id`, for the deletion of its data.
@@ -500,6 +566,102 @@ fn time_after(latest: Option<&Entry>, now: i64) -> Result<i64> {
             .with_context(|| format!("no time is left after {time}")),
         _ => Ok(now),
     }
+}
+
+/// Returns the ranges in which `history` gives its name to `customer_id`, in
+/// order of time and joined where they touch. The last one has no end if the
+/// latest entry is the customer's.
+fn parts_of(history: &[Entry], customer_id: u32) -> Vec<CustomerSensorPart> {
+    let mut parts: Vec<CustomerSensorPart> = Vec::new();
+    let ends = history
+        .iter()
+        .skip(1)
+        .map(|next| Some(next.time))
+        .chain(iter::once(None));
+    for (entry, end) in history.iter().zip(ends) {
+        if entry.customer_id != Some(customer_id) {
+            continue;
+        }
+        match parts.last_mut() {
+            Some(last) if last.end == Some(entry.time) => last.end = end,
+            _ => parts.push(CustomerSensorPart {
+                start: Some(entry.time).filter(|time| *time != BEGINNING),
+                end,
+            }),
+        }
+    }
+    parts
+}
+
+/// Returns the time of the first entry of `history`, or `None` if it holds from
+/// the beginning of time or there is none.
+fn registered_since(history: &[Entry]) -> Option<i64> {
+    history
+        .first()
+        .map(|entry| entry.time)
+        .filter(|time| *time != BEGINNING)
+}
+
+/// Returns every sensor `customer_id` has or had, sorted by name, by the rows
+/// `histories` of the `sensor_customers` table and `given`, the sensor names the
+/// nodes give, each with the customer of the node.
+///
+/// Both have to be read as of one moment, from one snapshot or in one
+/// transaction.
+fn sensors_from(
+    customer_id: u32,
+    histories: impl Iterator<Item = Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>>,
+    given: &BTreeSet<(u32, String)>,
+) -> Result<Vec<CustomerSensor>> {
+    // The names the nodes of the customer give, each with whether a node of
+    // another customer gives it too.
+    let mut own: BTreeMap<&str, bool> = given
+        .iter()
+        .filter(|(customer, _)| *customer == customer_id)
+        .map(|(_, name)| (name.as_str(), false))
+        .collect();
+    for (customer, name) in given {
+        if *customer != customer_id
+            && let Some(shared) = own.get_mut(name.as_str())
+        {
+            *shared = true;
+        }
+    }
+
+    let mut sensors = Vec::new();
+    for item in histories {
+        let (key, row) = item.context("failed to read the customers of the sensors")?;
+        let history = decode(&key, &row)?;
+        if history.is_empty() {
+            continue;
+        }
+        let name = std::str::from_utf8(&key)
+            .with_context(|| format!("invalid sensor name {}", key.escape_ascii()))?;
+        let current = own.remove(name).is_some();
+        let parts = parts_of(&history, customer_id);
+        if current || !parts.is_empty() {
+            sensors.push(CustomerSensor {
+                sensor: name.to_string(),
+                current,
+                registered: registered_since(&history),
+                parts,
+            });
+        }
+    }
+    // What is left has no entry. With nodes of two customers it is not clear
+    // whose the name is.
+    sensors.extend(
+        own.into_iter()
+            .filter(|(_, shared)| !shared)
+            .map(|(name, _)| CustomerSensor {
+                sensor: name.to_string(),
+                current: true,
+                registered: None,
+                parts: parts_of(&[from_beginning(customer_id)], customer_id),
+            }),
+    );
+    sensors.sort_unstable_by(|a, b| a.sensor.cmp(&b.sensor));
+    Ok(sensors)
 }
 
 /// Returns the history of a name with the entries `new`, at least one, after it
