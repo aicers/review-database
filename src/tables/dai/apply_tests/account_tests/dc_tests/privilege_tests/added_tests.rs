@@ -1136,6 +1136,7 @@ fn no_read_of_a_device_has_the_check() {
             let item = DaiResolveItem {
                 ip: ip("10.0.0.1"),
                 sensors: vec![A.to_string()],
+                channels: Vec::new(),
                 site: None,
                 when: DaiResolveWhen::At(m(4)),
             };

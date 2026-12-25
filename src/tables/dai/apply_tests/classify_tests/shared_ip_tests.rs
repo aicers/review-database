@@ -281,6 +281,7 @@ fn resolve_evidence_gap_retains_named_owner_and_ip_subject() {
             &[DaiResolveItem {
                 site: None,
                 sensors: vec![],
+                channels: Vec::new(),
                 ip: ip(ADDR),
                 when: DaiResolveWhen::At(NOON + 2 * NS),
             }],
@@ -518,6 +519,7 @@ fn resolve_exposes_only_the_owner_metadata_and_undeclaration_removes_the_role() 
             &[DaiResolveItem {
                 site: None,
                 sensors: vec![],
+                channels: Vec::new(),
                 ip: ip(ADDR),
                 when: DaiResolveWhen::At(NOON),
             }],
@@ -551,6 +553,7 @@ fn resolve_exposes_only_the_owner_metadata_and_undeclaration_removes_the_role() 
             &[DaiResolveItem {
                 site: None,
                 sensors: vec![],
+                channels: Vec::new(),
                 ip: ip(ADDR),
                 when: DaiResolveWhen::At(NOON),
             }],
@@ -801,6 +804,7 @@ fn merge_racing_a_second_owned_address_transfers_both_stored_owners() {
                 &[DaiResolveItem {
                     site: Some(entry.site.clone()),
                     sensors: vec![],
+                    channels: Vec::new(),
                     ip: entry.ip,
                     when: DaiResolveWhen::At(NOON),
                 }],
@@ -984,26 +988,29 @@ fn owner_changes_update_both_devices_and_resolve_name_and_clear_missing_owners()
         f.stored(second).unwrap().roles[0].role,
         DaiDeviceRole::SharedIpOwner
     );
-    let answer = f
-        .store
-        .dai_resolve(
-            CUSTOMER,
-            &[DaiResolveItem {
-                site: None,
-                sensors: vec![],
-                ip: ip(ADDR),
-                when: DaiResolveWhen::At(NOON),
-            }],
-            crate::DaiResolveOptions {
-                with_explanation: false,
-                ..Default::default()
-            },
-            NOW + NS,
-        )
-        .unwrap()
-        .pop()
-        .unwrap()
-        .unwrap();
+    let resolve = || {
+        f.store
+            .dai_resolve(
+                CUSTOMER,
+                &[DaiResolveItem {
+                    site: None,
+                    sensors: vec![],
+                    channels: Vec::new(),
+                    ip: ip(ADDR),
+                    when: DaiResolveWhen::At(NOON),
+                }],
+                crate::DaiResolveOptions {
+                    with_explanation: false,
+                    ..Default::default()
+                },
+                NOW + NS,
+            )
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap()
+    };
+    let answer = resolve();
     assert_eq!(answer.owner_device_name.as_deref(), Some("gateway"));
     assert_eq!(
         f.store.dai_shared_ips(CUSTOMER).unwrap().entries[0].declared_at,
@@ -1043,26 +1050,7 @@ fn owner_changes_update_both_devices_and_resolve_name_and_clear_missing_owners()
         f.store.dai_shared_ips(CUSTOMER).unwrap().entries[0].owner_device,
         None
     );
-    let answer = f
-        .store
-        .dai_resolve(
-            CUSTOMER,
-            &[DaiResolveItem {
-                site: None,
-                sensors: vec![],
-                ip: ip(ADDR),
-                when: DaiResolveWhen::At(NOON),
-            }],
-            crate::DaiResolveOptions {
-                with_explanation: false,
-                ..Default::default()
-            },
-            NOW + NS,
-        )
-        .unwrap()
-        .pop()
-        .unwrap()
-        .unwrap();
+    let answer = resolve();
     assert!(answer.owner_device.is_none() && answer.owner_device_name.is_none());
 }
 

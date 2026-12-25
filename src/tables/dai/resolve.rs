@@ -25,7 +25,7 @@ use super::{
         reported_end,
     },
 };
-use crate::classification::DaiClassificationSummary;
+use crate::{ChannelMember, classification::DaiClassificationSummary};
 
 mod endpoint;
 mod enrichment;
@@ -66,16 +66,25 @@ impl DaiResolveWhen {
 /// One item of a resolve call.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiResolveItem {
-    /// The site token; mutually exclusive with a non-empty sensor list.
-    /// With neither, uses the customer's one site in use.
+    /// The site token. An item gives at most one of a site token, sensors and
+    /// channels; with none, it uses the customer's one site in use.
     pub site: Option<String>,
     /// The sensors whose site history chooses the site; empty for none.
+    ///
+    /// A sensor stands for its own site and the sites of its listed channels,
+    /// so one with a channel in another site names no single site.
     ///
     /// An entry that has the form of a UUID and is no sensor of the customer
     /// is an endpoint id. For an address in one of the customer's internal
     /// networks its site is the customer's one site in use, or the one the
     /// network-to-site table gives now, whatever time the item asks about.
     pub sensors: Vec<String>,
+    /// The capture channels whose site history chooses the site; empty for
+    /// none.
+    ///
+    /// The site of a channel is its own if a site listed exactly this one, else
+    /// that of its sensor, which is never taken as an endpoint id.
+    pub channels: Vec<ChannelMember>,
     /// The IP address.
     pub ip: IpAddr,
     /// The time or window.
@@ -102,21 +111,25 @@ pub enum DaiResolveError {
 /// so [`InvertedWindow`](Self::InvertedWindow) is the only one it can get.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum DaiResolveItemError {
-    /// The item supplies both a site token and sensors.
-    #[error("the item supplies both a site token and sensors")]
+    /// The item gives more than one of a site token, sensors and channels,
+    /// whichever they are.
+    #[error("the item gives more than one of a site token, sensors and channels")]
     SiteAndSensors,
-    /// The sensors, or the sensors and endpoints, name more than one site over
-    /// the item's time or window.
-    #[error("the sensors name more than one site")]
+    /// The sensors, the sensors and endpoints, or the channels name more than
+    /// one site over the item's time or window. One sensor does if a channel of
+    /// it is in another site than its own.
+    #[error("the sensors or channels name more than one site")]
     SiteAmbiguous,
     /// The site token is not one of the customer's sites.
     #[error("no site has token {site:?}")]
     UnknownSite { site: String },
-    /// The item has neither a site token nor sensors and the customer is multi-site.
-    #[error("the customer is multi-site, so the item needs a site token")]
+    /// The item has no site token, sensors or channels and the customer is
+    /// multi-site.
+    #[error("the customer is multi-site, so the item needs a site token, sensors or channels")]
     SiteRequired,
-    /// No site can be chosen: the customer has no site at all, or a sensor has
-    /// neither history nor a default site, or the site of an endpoint id among
+    /// No site can be chosen: the customer has no site at all, or a sensor, also
+    /// that of a channel, has no history at the item's time or its window's
+    /// start and there is no default site, or the site of an endpoint id among
     /// the sensors is unknown.
     ///
     /// The last happens to an address in an internal network of a multi-site
@@ -130,7 +143,8 @@ pub enum DaiResolveItemError {
     InvertedWindow { from: i64, to: i64 },
 }
 
-/// The kind of a resolve answer.
+/// The kind of a resolve answer; always `Ip` while device identification is
+/// off.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DaiSubjectKind {
     /// One device.
@@ -282,6 +296,11 @@ pub struct DaiPastIp {
 }
 
 /// The answer to one resolve item.
+///
+/// While the customer has device identification off, it has an IP subject,
+/// `multi_site`, `site` and `site_name`, and nothing of devices, owners,
+/// accounts or evidence: the lists are empty, `shared_adapter` is `false` and
+/// the other fields are `None`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiResolveAnswer {
     /// Current accounts; present exactly when requested.
@@ -299,9 +318,9 @@ pub struct DaiResolveAnswer {
     pub shared_adapter: bool,
     pub kind: DaiSubjectKind,
     /// `dev:<device id>` for a device; otherwise `ip:<site token>/<IP>` for
-    /// a multi-site customer with device identification on and the IP in
-    /// one of its internal networks, else `ip:<IP>`. For an evidence gap it
-    /// is the id the evidence so far gives.
+    /// a multi-site customer and the IP in one of its internal networks,
+    /// else `ip:<IP>`, whether device identification is on or off. For an
+    /// evidence gap it is the id the evidence so far gives.
     pub subject: String,
     /// The site the item was resolved at.
     pub site: String,
@@ -331,7 +350,8 @@ pub struct DaiResolveAnswer {
     /// observation kinds in kind number order and the fixed IP last; empty
     /// for an IP subject.
     pub evidence_sources: Vec<DaiEvidenceSource>,
-    /// The explanation, if one was asked for.
+    /// The explanation, if one was asked for; empty while device identification
+    /// is off.
     pub explanation: Option<DaiExplanation>,
 }
 
@@ -385,6 +405,15 @@ impl Dai<'_> {
         let snapshot = self.db.snapshot();
         let view = self.customer_view(&snapshot, customer)?;
         let endpoint_sites = self.endpoint_sites(&snapshot, &view, items)?;
+        if !view.settings.device_account_identification {
+            return Ok(items
+                .iter()
+                .map(|item| {
+                    let (site, _) = place(&view, &endpoint_sites, item)?;
+                    Ok(ip_answer(&view, site, item.ip, options))
+                })
+                .collect());
+        }
         let collections = self.collections(&snapshot, &view)?;
         let gap_kinds = gap_kinds(&view.settings);
         let gaps = self
@@ -443,8 +472,8 @@ impl Dai<'_> {
         })
     }
 
-    /// Resolves one item; the outer error is a database failure, the inner
-    /// one the item's own.
+    /// Resolves one item of a customer with device identification on; the outer
+    /// error is a database failure, the inner one the item's own.
     // Keep the deciding evidence and its optional explanation in one calculation.
     #[allow(clippy::too_many_lines)]
     fn resolve_item(
@@ -453,58 +482,14 @@ impl Dai<'_> {
         item: &DaiResolveItem,
     ) -> Result<Result<DaiResolveAnswer, DaiResolveItemError>> {
         let view = &context.view;
-        let (from, to) = match item.when.bounds() {
-            Ok(bounds) => bounds,
+        let (site, (from, to)) = match place(view, &context.endpoint_sites, item) {
+            Ok(placed) => placed,
             Err(error) => return Ok(Err(error)),
         };
         let when = if from == to {
             DaiResolveWhen::At(from)
         } else {
             item.when
-        };
-        if item.site.is_some() && !item.sensors.is_empty() {
-            return Ok(Err(DaiResolveItemError::SiteAndSensors));
-        }
-        let site = match &item.site {
-            Some(site) => {
-                if !view.has_site(site) {
-                    return Ok(Err(DaiResolveItemError::UnknownSite { site: site.clone() }));
-                }
-                site.clone()
-            }
-            None if !item.sensors.is_empty() => {
-                let internal = view.is_internal(item.ip);
-                let mut candidates = BTreeSet::new();
-                for sensor in &item.sensors {
-                    if internal && let Some(endpoint) = view.endpoint_named(sensor) {
-                        let site = view
-                            .single_site
-                            .as_deref()
-                            .or_else(|| context.endpoint_sites.site_of(endpoint, item.ip));
-                        let Some(site) = site else {
-                            return Ok(Err(DaiResolveItemError::NoSite));
-                        };
-                        candidates.insert(site);
-                        continue;
-                    }
-                    let Some(sites) = view.sites_during(sensor, from, to) else {
-                        return Ok(Err(DaiResolveItemError::NoSite));
-                    };
-                    candidates.extend(sites);
-                }
-                if candidates.len() > 1 {
-                    return Ok(Err(DaiResolveItemError::SiteAmbiguous));
-                }
-                let Some(site) = candidates.first() else {
-                    return Ok(Err(DaiResolveItemError::NoSite));
-                };
-                (*site).to_string()
-            }
-            None if view.multi_site => return Ok(Err(DaiResolveItemError::SiteRequired)),
-            None => match &view.single_site {
-                Some(site) => site.clone(),
-                None => return Ok(Err(DaiResolveItemError::NoSite)),
-            },
         };
         let snapshot = context.snapshot;
         let customer = view.customer;
@@ -792,6 +777,100 @@ fn has_undecided(bindings: &[(i64, BindingRow)]) -> bool {
     bindings.iter().any(|(_, row)| row.shared_mac)
 }
 
+/// Returns the site `item` is resolved at, and the first and the last time it
+/// asks about.
+fn place(
+    view: &CustomerView,
+    endpoint_sites: &EndpointSites,
+    item: &DaiResolveItem,
+) -> Result<(String, (i64, i64)), DaiResolveItemError> {
+    let (from, to) = item.when.bounds()?;
+    let given = [
+        item.site.is_some(),
+        !item.sensors.is_empty(),
+        !item.channels.is_empty(),
+    ];
+    if given.into_iter().filter(|is_given| *is_given).count() > 1 {
+        return Err(DaiResolveItemError::SiteAndSensors);
+    }
+    let site = if let Some(site) = &item.site {
+        if !view.has_site(site) {
+            return Err(DaiResolveItemError::UnknownSite { site: site.clone() });
+        }
+        site.clone()
+    } else if item.sensors.is_empty() && item.channels.is_empty() {
+        if view.multi_site {
+            return Err(DaiResolveItemError::SiteRequired);
+        }
+        view.single_site
+            .clone()
+            .ok_or(DaiResolveItemError::NoSite)?
+    } else {
+        let internal = view.is_internal(item.ip);
+        let mut candidates = BTreeSet::new();
+        for sensor in &item.sensors {
+            if internal && let Some(endpoint) = view.endpoint_named(sensor) {
+                let site = view
+                    .single_site
+                    .as_deref()
+                    .or_else(|| endpoint_sites.site_of(endpoint, item.ip))
+                    .ok_or(DaiResolveItemError::NoSite)?;
+                candidates.insert(site);
+                continue;
+            }
+            let sites = view
+                .sites_during(sensor, from, to)
+                .ok_or(DaiResolveItemError::NoSite)?;
+            candidates.extend(sites);
+        }
+        for channel in &item.channels {
+            let sites = view
+                .channel_sites_during(channel, from, to)
+                .ok_or(DaiResolveItemError::NoSite)?;
+            candidates.extend(sites);
+        }
+        if candidates.len() > 1 {
+            return Err(DaiResolveItemError::SiteAmbiguous);
+        }
+        candidates
+            .first()
+            .map(|site| (*site).to_string())
+            .ok_or(DaiResolveItemError::NoSite)?
+    };
+    Ok((site, (from, to)))
+}
+
+/// Returns the answer for `ip` at `site` of a customer with device
+/// identification off: the IP subject, with nothing DAI stores about devices
+/// and addresses.
+fn ip_answer(
+    view: &CustomerView,
+    site: String,
+    ip: IpAddr,
+    options: DaiResolveOptions,
+) -> DaiResolveAnswer {
+    DaiResolveAnswer {
+        accounts: options.with_accounts.then(Vec::new),
+        past_ips: options.with_past_ips.then(Vec::new),
+        multi_site: view.multi_site,
+        certainty: None,
+        shared_adapter: false,
+        kind: DaiSubjectKind::Ip,
+        subject: ip_subject(view, &site, ip),
+        site_name: site_name(view, &site),
+        site,
+        device_name: None,
+        owner_device: None,
+        owner_device_name: None,
+        classification: None,
+        criticality: None,
+        checks: BTreeSet::new(),
+        devices: Vec::new(),
+        evidence_sources: Vec::new(),
+        explanation: options.with_explanation.then(DaiExplanation::default),
+    }
+}
+
 /// Computes device certainty centrally. `static_ip` tells whether the reports of
 /// the device's endpoints make the answer certain, whatever started its bindings.
 ///
@@ -901,18 +980,17 @@ fn covers(bindings: &[(i64, BindingRow)], from: i64, to: i64) -> bool {
 }
 
 /// Returns the IP subject id of `ip` at `site`: `ip:<site>/<IP>` for a
-/// multi-site customer with device identification on and `ip` in one of its
-/// internal networks, else `ip:<IP>`.
-pub(super) fn ip_subject(view: &CustomerView, site: &str, ip: IpAddr) -> String {
-    site_ip_subject(
-        view.multi_site && view.settings.device_account_identification && view.is_internal(ip),
-        site,
-        ip,
-    )
+/// multi-site customer and `ip` in one of its internal networks, else
+/// `ip:<IP>`, whether device identification is on or off.
+fn ip_subject(view: &CustomerView, site: &str, ip: IpAddr) -> String {
+    site_ip_subject(view.multi_site && view.is_internal(ip), site, ip)
 }
 
 /// Returns the IP subject id of `ip` at `site`: `ip:<site>/<IP>` if
 /// `scoped`, else `ip:<IP>`.
+///
+/// The subjects stored with logons are scoped only while device identification
+/// is on, unlike those of [`ip_subject`].
 pub(super) fn site_ip_subject(scoped: bool, site: &str, ip: IpAddr) -> String {
     if scoped {
         format!("ip:{site}/{ip}")

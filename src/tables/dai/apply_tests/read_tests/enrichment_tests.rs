@@ -10,13 +10,13 @@ use crate::tables::dai::{
 };
 use crate::{DaiAccountEvidenceSource as Source, DaiResolveOptions};
 
-const OPTIONS: DaiResolveOptions = DaiResolveOptions {
+pub(super) const OPTIONS: DaiResolveOptions = DaiResolveOptions {
     with_explanation: true,
     with_accounts: true,
     with_past_ips: true,
 };
 
-fn account(f: &Fixture, n: u128) -> Uuid {
+pub(super) fn account(f: &Fixture, n: u128) -> Uuid {
     let id = Uuid::from_u128(n);
     let name = format!("user{n}@EXAMPLE");
     f.put(
@@ -47,7 +47,7 @@ fn account(f: &Fixture, n: u128) -> Uuid {
     );
     id
 }
-fn evidence(
+pub(super) fn evidence(
     f: &Fixture,
     site: &str,
     addr: IpAddr,
@@ -61,7 +61,7 @@ fn evidence(
         &(),
     );
 }
-fn radius(
+pub(super) fn radius(
     f: &Fixture,
     site: &str,
     addr: IpAddr,
@@ -561,6 +561,7 @@ fn resolve_thousand_items_with_accounts_and_past_ips_under_two_seconds() {
         items.push(DaiResolveItem {
             site: Some(site.clone()),
             sensors: vec![],
+            channels: Vec::new(),
             ip: addr,
             when: DaiResolveWhen::At(NOON),
         });

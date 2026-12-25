@@ -28,7 +28,7 @@ use super::{
     observation::decode_gap_key,
     sensor_key,
 };
-use crate::{HostNetworkGroup, OwnedNetworkTable};
+use crate::{ChannelMember, HostNetworkGroup, OwnedNetworkTable};
 
 /// The observation kinds whose collection always decides an evidence gap:
 /// O1, O4 and O5.
@@ -184,16 +184,47 @@ impl CustomerView {
             .or(self.default_site.as_deref())
     }
 
-    /// Returns the sites of `sensor` itself, not those of its channels, over
-    /// the closed window `[from, to]`, or `None` if it has no site at `from`.
-    /// Equal endpoints name one time.
+    /// Returns the sites of `sensor`, its own and those of its listed channels,
+    /// over the closed window `[from, to]`, or `None` if it has no site at
+    /// `from`. Equal endpoints name one time.
     pub(super) fn sites_during(&self, sensor: &str, from: i64, to: i64) -> Option<BTreeSet<&str>> {
-        let mut sites = BTreeSet::from([self.site_at(sensor, from)?]);
+        self.assigned_during(sensor, (from, to), SensorSite::sites)
+    }
+
+    /// Returns the sites of `channel` over the closed window `[from, to]`, or
+    /// `None` if it has no site at `from`. Equal endpoints name one time.
+    ///
+    /// At a time it is the site `Dai::channel_site` gives.
+    pub(super) fn channel_sites_during(
+        &self,
+        channel: &ChannelMember,
+        from: i64,
+        to: i64,
+    ) -> Option<BTreeSet<&str>> {
+        self.assigned_during(&channel.sensor, (from, to), |row| {
+            std::iter::once(row.channel_site(&channel.input_port, channel.channel_vlan))
+        })
+    }
+
+    /// Returns the sites `sites_of` takes from the history row of `sensor` in
+    /// effect at `from`, the default site if there is none, and from each row
+    /// that took effect in `(from, to]`. Returns `None` if there is neither a
+    /// row at `from` nor a default site.
+    fn assigned_during<'a, I: Iterator<Item = &'a str>>(
+        &'a self,
+        sensor: &str,
+        (from, to): (i64, i64),
+        sites_of: impl Fn(&'a SensorSite) -> I,
+    ) -> Option<BTreeSet<&'a str>> {
+        let mut sites = match self.row_at(sensor, from) {
+            Some(row) => sites_of(row).collect(),
+            None => BTreeSet::from([self.default_site.as_deref()?]),
+        };
         if let Some(rows) = self.histories.get(sensor) {
             sites.extend(
                 rows.iter()
                     .filter(|(effective, _)| *effective > from && *effective <= to)
-                    .map(|(_, row)| row.site.as_str()),
+                    .flat_map(|(_, row)| sites_of(row)),
             );
         }
         Some(sites)
@@ -893,7 +924,33 @@ mod tests {
         }
         assert_eq!(
             view.sites_during("s", 10, 30),
-            Some(BTreeSet::from(["east", "west"]))
+            Some(BTreeSet::from(["east", "north", "west"]))
+        );
+        assert_eq!(
+            view.sites_during("s", 10, 19),
+            Some(BTreeSet::from(["east"]))
+        );
+        let channel_sites = |sensor: &str, input_port: &str, from, to| {
+            let channel = ChannelMember {
+                sensor: sensor.to_string(),
+                input_port: input_port.to_string(),
+                channel_vlan: None,
+            };
+            view.channel_sites_during(&channel, from, to)
+        };
+        for (port, from, to, sites) in [
+            ("port of north", 20, 20, &["north"][..]),
+            ("port of north", 10, 19, &["east"]),
+            ("port of north", 10, 20, &["east", "north"]),
+            ("port of north", 9, 9, &["default"]),
+            ("other port", 10, 20, &["east", "west"]),
+        ] {
+            let expected = sites.iter().copied().collect();
+            assert_eq!(channel_sites("s", port, from, to), Some(expected));
+        }
+        assert_eq!(
+            channel_sites("other", "port of north", 0, 30),
+            Some(BTreeSet::from(["default"]))
         );
         // A sensor whose last channel left its site counts before that time
         // only, at its own site too.

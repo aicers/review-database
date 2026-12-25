@@ -241,6 +241,7 @@ fn item(sensors: &[&str], addr: &str, when: DaiResolveWhen) -> DaiResolveItem {
     DaiResolveItem {
         site: None,
         sensors: sensors.iter().map(ToString::to_string).collect(),
+        channels: Vec::new(),
         ip: ip(addr),
         when,
     }
@@ -1085,6 +1086,69 @@ fn an_endpoint_id_changes_nothing_for_other_items() {
         f.resolve(with_site),
         Err(DaiResolveItemError::SiteAndSensors)
     );
+}
+
+#[test]
+fn an_endpoint_id_chooses_the_site_with_device_identification_off() {
+    let off = |f: &Fixture| {
+        f.update_settings(|update| update.device_account_identification = false);
+    };
+    let [e1, e2, e3, unknown] = [E1, E2, E3, UNKNOWN].map(|id| id.to_string());
+    let rows = |all: &str, of_e2: &str| {
+        [
+            row("10.0.0.0/8", None, all),
+            row("10.0.0.0/8", Some(E2), of_e2),
+        ]
+    };
+    let subject = |f: &Fixture, sensors: &[&str], addr: &str| {
+        f.resolve(item(sensors, addr, DaiResolveWhen::At(m(5))))
+            .map(|answer| {
+                assert_eq!(answer.kind, crate::DaiSubjectKind::Ip);
+                (answer.site, answer.subject)
+            })
+    };
+
+    let (f, sites) = multi_setup();
+    f.applied(B, &Lease::ack(m(4), X, 1));
+    off(&f);
+    let none = Err(DaiResolveItemError::NoSite);
+    assert_eq!(subject(&f, &[&e1], X), none);
+    f.set_table(&rows(&sites.east, &sites.west));
+    let at_site = |site: &str| Ok((site.to_string(), format!("ip:{site}/{X}")));
+    assert_eq!(subject(&f, &[&e1], X), at_site(&sites.east));
+    assert_eq!(subject(&f, &[&e1, B], X), at_site(&sites.east));
+    assert_eq!(subject(&f, &[&e2], X), at_site(&sites.west));
+    for id in [&e1, &e2] {
+        assert_eq!(subject(&f, &[id], "fd00::1"), none);
+    }
+    for id in [&e3, &unknown] {
+        assert_eq!(subject(&f, &[id], X), none);
+    }
+    assert_eq!(
+        subject(&f, &[A, &e1], X),
+        Err(DaiResolveItemError::SiteAmbiguous)
+    );
+    assert_eq!(
+        subject(&f, &[&e1], EXTERNAL),
+        Ok((sites.default, format!("ip:{EXTERNAL}")))
+    );
+
+    // With one site in use the table does not matter.
+    let (f, default) = single_setup();
+    let unused = f
+        .dai()
+        .create_site(CUSTOMER, "unused", &[], &[], &(NOON - DAY))
+        .unwrap();
+    off(&f);
+    for table in [&[][..], &rows(&unused, &unused)] {
+        f.set_table(table);
+        for id in [&e1, &e2, &e3, &unknown] {
+            assert_eq!(
+                subject(&f, &[id], X),
+                Ok((default.clone(), format!("ip:{X}")))
+            );
+        }
+    }
 }
 
 #[test]

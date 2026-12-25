@@ -435,8 +435,8 @@ impl<'a> HostLogons<'a> {
     /// Returns the subject of `ip`, which `endpoint` names as the source of a
     /// logon seen from `first` to `last`, or `None` without an address: the
     /// device of the binding that covers the logon at the site of the address,
-    /// else the IP subject id there. An address whose site is unknown is
-    /// recorded.
+    /// else the IP subject id there, which carries the site only while device
+    /// identification is on. An address whose site is unknown is recorded.
     fn remote_subject(
         &mut self,
         endpoint: Uuid,

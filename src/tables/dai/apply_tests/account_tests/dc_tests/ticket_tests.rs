@@ -59,6 +59,7 @@ impl Fixture {
         let item = DaiResolveItem {
             site: None,
             sensors: vec![A.to_string()],
+            channels: Vec::new(),
             ip: ip(addr),
             when: DaiResolveWhen::At(time),
         };

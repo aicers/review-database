@@ -394,6 +394,7 @@ fn a_recomputation_keeps_a_binding_an_exclusion_closed() {
             &[DaiResolveItem {
                 site: None,
                 sensors: Vec::new(),
+                channels: Vec::new(),
                 ip: ip(&a),
                 when: DaiResolveWhen::At(crossing + MINUTE),
             }],

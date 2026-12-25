@@ -823,6 +823,23 @@ fn the_remote_subject_of_a_customer_with_several_sites() {
 }
 
 #[test]
+fn the_remote_subject_carries_no_site_with_device_identification_off() {
+    let f = hosts();
+    let sensors = [B.to_string()];
+    let east = f
+        .dai()
+        .create_site(CUSTOMER, "east", &sensors, &[], &(NOON - DAY))
+        .unwrap();
+    f.network_sites(&[at_site("10.0.0.0/24", None, &east)]);
+    f.at_now(NOON, &start(X, m(1)).from(INSIDE).on(1));
+    f.send_record(&start(X, m(1)).from(INSIDE).on(2), 1, NOON);
+    f.update_settings(|update| update.device_account_identification = false);
+    f.apply_records(NOON);
+    assert_eq!(f.subject_of(1), Some(format!("ip:{east}/{INSIDE}")));
+    assert_eq!(f.subject_of(2), Some(format!("ip:{INSIDE}")));
+}
+
+#[test]
 fn a_network_logon_is_of_the_device_bound_over_its_whole_range() {
     let plain = format!("ip:{INSIDE}");
     // A binding of minutes 6 to 9 and, in some cases, another device's then.

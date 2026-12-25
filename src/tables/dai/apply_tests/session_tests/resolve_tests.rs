@@ -100,6 +100,7 @@ impl Fixture {
         let item = DaiResolveItem {
             site: None,
             sensors: Vec::new(),
+            channels: Vec::new(),
             ip: ip(addr),
             when,
         };
@@ -680,6 +681,7 @@ fn without_the_request_for_accounts_no_session_or_account_is_read() {
         let item = DaiResolveItem {
             site: None,
             sensors: Vec::new(),
+            channels: Vec::new(),
             ip: ip(ADDR),
             when: At(NOON),
         };
@@ -734,6 +736,7 @@ fn the_sessions_of_an_endpoint_are_read_once_for_a_time_from_thirty_days_before(
     let items = [ADDR, second, ADDR].map(|addr| DaiResolveItem {
         site: None,
         sensors: Vec::new(),
+        channels: Vec::new(),
         ip: ip(addr),
         when: At(NOON),
     });
