@@ -116,7 +116,7 @@ fn observation_rows() -> Vec<Stored> {
     let mut rows = Vec::new();
     // No node names the first two and the fourth.
     for sensor in ["", "piglet", A, &longer, D, SHARED] {
-        for kind in [Kind::DhcpLease, Kind::DnsName, Kind::IpActivity] {
+        for kind in [Kind::DhcpLease, Kind::DnsName, Kind::NeighborDiscovery] {
             for channel in [None, Some(&untagged), Some(&tagged)] {
                 for (n, start) in [
                     (1, limit - 3 * DAY),
@@ -277,7 +277,18 @@ fn further_rows(n: u8, past: i64) -> Vec<Stored> {
                 .finish(),
             nothing.clone(),
         ),
+        (
+            tables::DAI_NDP_EXCLUSIONS,
+            key().str("site").str(&mac).i64(history - HOUR).finish(),
+            // The earliest and the latest time.
+            serialize(&(history - HOUR, history)).unwrap(),
+        ),
         // The other periods.
+        (
+            tables::DAI_NDP_MACS,
+            arp_mac_key(CUSTOMER, "site", &mac, None),
+            serialize(&ArpMacRow::from([(ip(&format!("fd00::{n}")), aged(DAY))])).unwrap(),
+        ),
         (
             tables::DAI_HOST_SNAPSHOTS,
             snapshot.clone(),
@@ -574,6 +585,7 @@ fn store_devices(f: &Fixture) {
                 exclusion_close: false,
                 lease_end: None,
                 dhcpv6_client: None,
+                tentative: false,
                 endpoint: None,
                 shared_mac: false,
             },

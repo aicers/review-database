@@ -2,8 +2,7 @@
 //! a run does while another one is under way.
 
 use super::super::super::super::{
-    Map, PrefixStep, ROWS_PER_TRANSACTION, clear_prefix_hook, observation::decode_observation_key,
-    set_prefix_hook,
+    Map, PrefixStep, clear_prefix_hook, observation::decode_observation_key, set_prefix_hook,
 };
 use super::*;
 
@@ -228,23 +227,16 @@ fn without_cursor(f: &Fixture) -> Vec<Vec<u8>> {
     pairs.into_iter().filter(has_none).collect()
 }
 
-/// Returns a store whose sensor [`A`] has more observations than one transaction
-/// deletes, and those of a second kind.
-fn many_observations() -> Fixture {
-    let f = history();
-    let mut rows = observations(DNS_OF_A, OLD - 10 * DAY, ROWS_PER_TRANSACTION + 1);
-    rows.extend(observations((A, Kind::Kerberos), OLD, 2));
-    store_with_cursors(&f, &rows);
-    f
-}
-
 #[test]
 fn a_run_finds_every_observation_an_interrupted_deletion_left() {
     let sensors = [A.to_string(), B.to_string()];
     let mut left = BTreeSet::new();
-    // The deletion stops at its first point, at its second, and so on.
+    // The deletion stops at its first point, at its second, and so on, until the
+    // observations and the cursor rows of both sensors are gone.
     for stop in 0_usize.. {
-        let f = many_observations();
+        let f = history();
+        // A second kind.
+        store_with_cursors(&f, &observations((A, Kind::Kerberos), OLD, 2));
         let mut points = 0;
         set_prefix_hook(Box::new(move |_, _, _| {
             assert!(points < stop, "deletion interrupted");
@@ -256,7 +248,9 @@ fn a_run_finds_every_observation_an_interrupted_deletion_left() {
         }));
         clear_prefix_hook();
         left.insert(observation_count(&f));
+        assert!(deleted.is_err(), "{stop}");
         assert_eq!(without_cursor(&f), Vec::<Vec<u8>>::new(), "{stop}");
+        let is_done = f.count(tables::DAI_CURSORS) == 2;
         let f = reopened(f);
         f.retention(NOON);
         // Only new ones are left.
@@ -268,13 +262,13 @@ fn a_run_finds_every_observation_an_interrupted_deletion_left() {
         f.store.delete_dai_customer(CUSTOMER, &sensors).unwrap();
         assert!(summaries(&f).iter().all(|row| row.customer_id != CUSTOMER));
         assert_eq!(observation_count(&f), 2);
-        if let Ok(deleted) = deleted {
-            deleted.unwrap();
+        if is_done {
             break;
         }
     }
-    // It stopped before, between and after the observations of the sensors.
-    assert!(left.len() > 2, "{left:?}");
+    // It stopped before, between and after the observations of the sensors. The
+    // others have 4 each.
+    assert_eq!(left, BTreeSet::from([18, 12, 8]));
 }
 
 #[test]
