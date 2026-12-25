@@ -81,18 +81,31 @@ pub(crate) fn time() -> Timestamp {
     crate::test::utc(2026, 1, 2, 3, 4, 5)
 }
 
+/// The customer of [`stamp`]; its four bytes all differ, which the
+/// stored-format tests rely on.
+pub(crate) const STAMP_CUSTOMER: u32 = 0x0102_0304;
+
 pub(crate) fn stamp() -> DetectionEventStamp {
     DetectionEventStamp {
         engine_instance: ModelInstance {
             node_id: 1,
             agent_key: "semi-supervised".to_string(),
         },
+        customer_id: STAMP_CUSTOMER,
         clustering_model_id: None,
         trained_at: Some(crate::test::utc(2025, 12, 1, 0, 0, 0)),
         installed_version: Some("1.2.3".to_string()),
         installed_commit: Some("0123abcd".to_string()),
         config_revision: Some(7),
         clustering_model_type: None,
+    }
+}
+
+/// [`stamp`] with `customer_id` as the customer.
+pub(crate) fn stamp_of_customer(customer_id: u32) -> DetectionEventStamp {
+    DetectionEventStamp {
+        customer_id,
+        ..stamp()
     }
 }
 

@@ -15,10 +15,11 @@ use super::{ArrivalHookPoint, ArrivalKey, ArrivalKeyLengthError, ArrivalPage, ne
 use crate::{
     Store,
     event::{
-        EventDb, EventFilter, NO_FREE_KEY, PutOutcome, StoredDetectionEvent, TOO_MANY_EVENTS,
-        TimeSeriesPolicySensors,
+        EVENT_DELETION_BATCH_SIZE, EventDb, EventFilter, NO_FREE_KEY, PutOutcome,
+        REMOVAL_WRITES_LEFT, StoredDetectionEvent, TOO_MANY_EVENTS, TimeSeriesPolicySensors,
         fixture::{
-            SENSOR, conn_body, host, ip, raw_event_event, setup_store, stamp, subject_event, time,
+            SENSOR, STAMP_CUSTOMER, conn_body, host, ip, raw_event_event, setup_store, stamp,
+            stamp_of_customer, subject_event, time,
         },
     },
     tables::{DETECTION_EVENT_ARRIVAL, LAST_DETECTION_EVENT_ARRIVAL, META},
@@ -794,51 +795,110 @@ fn remove_before_removes_the_rows_of_the_records_it_removes() {
     assert_eq!(index_rows(&db), Vec::new());
 }
 
+/// Checks that `db` holds exactly the records `keys`, given in their arrival
+/// order, each with one index row.
+fn assert_records_and_rows(db: &EventDb, keys: &[i128]) {
+    assert_eq!(index_event_keys(db), keys);
+    let mut records = record_keys(db);
+    records.sort_unstable();
+    let mut sorted = keys.to_vec();
+    sorted.sort_unstable();
+    assert_eq!(records, sorted);
+    let page = db.read_by_arrival(&all(), None, NO_CAP, NO_CAP).unwrap();
+    assert_eq!(event_keys(&page), keys);
+}
+
+/// Records of two customers that share the time, the detection model and
+/// the sensor, before and after the epoch, are told apart by the customer.
 #[test]
-fn remove_by_sensors_removes_the_rows_of_the_records_it_removes() {
+fn remove_by_customer_removes_the_rows_of_the_records_it_removes() {
     let (_permit, store) = setup_store();
     let db = store.events();
     let mut kept = Vec::new();
-    for offset in 0..4 {
-        db.put(&sensor_event("a1", offset * 3), &stamp()).unwrap();
-        db.put(&sensor_event("a2", offset * 3 + 1), &stamp())
-            .unwrap();
-        kept.push(
-            db.put(&sensor_event("b1", offset * 3 + 2), &stamp())
-                .unwrap(),
-        );
+    let mut removed = Vec::new();
+    for time in [crate::event::fixture::at(-SECOND), time()] {
+        for sensor in ["shared", "own"] {
+            let mut event = sensor_event(sensor, 0);
+            event.time = time;
+            for _ in 0..3 {
+                removed.push(db.put(&event, &stamp_of_customer(1)).unwrap());
+                kept.push(db.put(&event, &stamp_of_customer(2)).unwrap());
+            }
+        }
     }
-    kept.push(
-        db.put(&sensorless_series_event("7/192.0.2.1"), &stamp())
-            .unwrap(),
-    );
-    assert_eq!(index_rows(&db).len(), 13);
+    let series = sensorless_series_event("7/192.0.2.1");
+    removed.push(db.put(&series, &stamp_of_customer(1)).unwrap());
+    kept.push(db.put(&series, &stamp_of_customer(2)).unwrap());
+    assert_eq!(index_rows(&db).len(), 26);
 
-    db.remove_by_sensors(&["a1".to_string(), "a2".to_string()])
-        .unwrap();
-    let mut records = record_keys(&db);
-    records.sort_unstable();
+    db.remove_by_customer(1).unwrap();
+    assert_records_and_rows(&db, &kept);
+
+    // Records stored later, some under the freed keys, are read once each,
+    // after the ones kept.
+    for _ in 0..3 {
+        let key = db.put(&series, &stamp_of_customer(1)).unwrap();
+        kept.push(key);
+    }
+    assert!(kept.iter().any(|key| removed.contains(key)));
+    assert_records_and_rows(&db, &kept);
+}
+
+/// A removal that fails after some records leaves the others with their
+/// rows, and the next one removes them.
+#[test]
+fn remove_by_customer_removes_what_a_failed_removal_left() {
+    // A record and its row are two deletions, so this fills two batches and
+    // begins a third.
+    const EVENTS: i64 = 1_001;
+    const EVENTS_PER_BATCH: usize = EVENT_DELETION_BATCH_SIZE / 2;
+
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let mut kept = Vec::new();
+    for offset in 0..EVENTS {
+        let event = sensor_event(SENSOR, offset);
+        db.put(&event, &stamp_of_customer(1)).unwrap();
+        if offset % 100 == 0 {
+            kept.push(db.put(&event, &stamp_of_customer(2)).unwrap());
+        }
+    }
+    let total = record_keys(&db).len();
+
+    REMOVAL_WRITES_LEFT.set(Some(1));
+    let failed = db.remove_by_customer(1);
+    REMOVAL_WRITES_LEFT.set(None);
+    assert!(failed.is_err());
+    let mut left = record_keys(&db);
+    assert_eq!(left.len(), total - EVENTS_PER_BATCH);
+    assert!(kept.iter().all(|key| left.contains(key)));
+    left.sort_unstable();
     let mut rows = index_event_keys(&db);
     rows.sort_unstable();
-    kept.sort_unstable();
-    assert_eq!(records, kept);
-    assert_eq!(rows, kept);
+    assert_eq!(rows, left);
+
+    db.remove_by_customer(1).unwrap();
+    assert_records_and_rows(&db, &kept);
+    db.remove_by_customer(1).unwrap();
+    assert_records_and_rows(&db, &kept);
 }
 
 /// Removes, through `remove`, the record of `removed` and keeps the one of
-/// `retained`, stored after it; when the first batch of deletions is
-/// written, stores `removed` again, which takes the key just freed, and
-/// reads the index. Checks that the read and the store afterwards have the
-/// retained record before the new one, each once.
+/// `retained`, stored after it for another customer; when the first batch of
+/// deletions is written, stores `removed` again, which takes the key just
+/// freed, and reads the index. Checks that the read and the store afterwards
+/// have the retained record before the new one, each once.
 fn check_a_freed_key_reused_during_a_removal(
     removed: &DetectionEvent,
     retained: &DetectionEvent,
     remove: impl FnOnce(&EventDb),
 ) {
+    const RETAINED: u32 = 2;
+
     let (_permit, store) = setup_store();
     let db = store.events();
     let key_removed = db.put(removed, &stamp()).unwrap();
-    let key_retained = db.put(retained, &stamp()).unwrap();
+    let key_retained = db.put(retained, &stamp_of_customer(RETAINED)).unwrap();
 
     let (read_tx, read_rx) = mpsc::channel::<(i128, Vec<i128>)>();
     let read_tx = Mutex::new(Some(read_tx));
@@ -878,11 +938,13 @@ fn remove_before_leaves_no_row_to_name_a_record_stored_under_a_freed_key() {
 }
 
 #[test]
-fn remove_by_sensors_leaves_no_row_to_name_a_record_stored_under_a_freed_key() {
+fn remove_by_customer_leaves_no_row_to_name_a_record_stored_under_a_freed_key() {
+    // The record stored while the removal runs is of the same customer, and
+    // stays.
     check_a_freed_key_reused_during_a_removal(
-        &sensor_event("a1", 0),
-        &sensor_event("b1", 1),
-        |db| db.remove_by_sensors(&["a1".to_string()]).unwrap(),
+        &sensor_event(SENSOR, 0),
+        &sensor_event(SENSOR, 1),
+        |db| db.remove_by_customer(STAMP_CUSTOMER).unwrap(),
     );
 }
 
@@ -912,6 +974,8 @@ fn latest(db: &EventDb) -> i64 {
 /// event or all events are removed.
 #[test]
 fn the_latest_arrival_time_outlives_its_event() {
+    const REMOVED: u32 = 2;
+
     let (_permit, store) = setup_store();
     let now = manual_clock(&store, T0);
     let db = store.events();
@@ -924,13 +988,14 @@ fn the_latest_arrival_time_outlives_its_event() {
     db.put(&sensor_event("kept", -3600), &stamp()).unwrap();
     now.fetch_add(SECOND, Ordering::SeqCst);
     let removed = sensor_event("removed", 1);
-    db.put(&removed, &stamp()).unwrap();
+    db.put(&removed, &stamp_of_customer(REMOVED)).unwrap();
     assert_eq!(latest(&db), T0 + 2 * SECOND);
 
     // An event already stored does not arrive again.
     now.fetch_add(SECOND, Ordering::SeqCst);
     assert_eq!(
-        db.put_unless_stored(&removed, &stamp()).unwrap(),
+        db.put_unless_stored(&removed, &stamp_of_customer(REMOVED))
+            .unwrap(),
         PutOutcome::AlreadyStored
     );
     assert_eq!(latest(&db), T0 + 2 * SECOND);
@@ -938,7 +1003,7 @@ fn the_latest_arrival_time_outlives_its_event() {
     // The clock goes back, so that only the stored time keeps the next
     // arrival after it.
     now.store(T0, Ordering::SeqCst);
-    db.remove_by_sensors(&["removed".to_string()]).unwrap();
+    db.remove_by_customer(REMOVED).unwrap();
     assert_eq!(index_rows(&db).last().unwrap().arrival(), T0 + SECOND);
     assert_eq!(latest(&db), T0 + 2 * SECOND);
     let key = db.put(&sensor_event("kept", 2), &stamp()).unwrap();

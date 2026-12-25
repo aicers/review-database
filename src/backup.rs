@@ -726,6 +726,7 @@ mod tests {
                 node_id: 1,
                 agent_key: "semi-supervised".to_string(),
             },
+            customer_id: 1,
             clustering_model_id: None,
             trained_at: None,
             installed_version: Some("1.0.0".to_string()),

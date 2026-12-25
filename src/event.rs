@@ -31,7 +31,7 @@ mod network_fixture;
 #[cfg(test)]
 mod traffic_filter_tests;
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
@@ -166,6 +166,12 @@ thread_local! {
     /// tests can reach the outcome of a full time and detection model
     /// without writing 2^32 records.
     static NO_FREE_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Makes [`Removal::write`] fail on this thread once it has written this
+    /// many batches, so that the tests can reach a removal that fails after
+    /// some records.
+    static REMOVAL_WRITES_LEFT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Returns a key no record occupies with the time and detection model of
@@ -448,10 +454,10 @@ impl<'a> EventDb<'a> {
     /// The event is already stored when a record of the same time and
     /// detection model holds a `DetectionEvent` serialized to identical
     /// bytes, with the same `engine_instance` and `clustering_model_id` in
-    /// its stamp; the other stamp fields and the country codes are not
-    /// compared. Then nothing is written and the outcome is
-    /// [`PutOutcome::AlreadyStored`]. Otherwise the event is stored as
-    /// [`EventDb::put`] stores it and the outcome is [`PutOutcome::Stored`]
+    /// its stamp; the other stamp fields, `customer_id` among them, and the
+    /// country codes are not compared. Then nothing is written and the
+    /// outcome is [`PutOutcome::AlreadyStored`]. Otherwise the event is stored
+    /// as [`EventDb::put`] stores it and the outcome is [`PutOutcome::Stored`]
     /// with its key. An event that can never be stored — it cannot be
     /// serialized, or no key is free at its time and detection model — is
     /// [`PutOutcome::Rejected`] with the reason, and nothing is written.
@@ -845,25 +851,32 @@ impl<'a> EventDb<'a> {
         Ok(found)
     }
 
-    /// Removes all records whose event's `sensor` is `Some` and exactly
-    /// matches one of `sensors`. A record with no sensor is kept.
+    /// Removes every record whose stamp has `customer_id` as its
+    /// [`customer_id`](DetectionEventStamp::customer_id), with or without a
+    /// `sensor`, and no other record.
+    ///
+    /// That is the customer the caller stored with the event: the one of the
+    /// node that the engine which sent it ran on, when it was received. The
+    /// deletion of a customer's data relies on it. Nothing else is looked at:
+    /// not the event's `sensor`, nor a customer its target names, nor whose
+    /// the node, sensor or endpoint is now.
     ///
     /// Each record removed goes in the same write as its arrival index rows,
-    /// as in [`EventDb::remove_before`], and no other row is removed. The
-    /// keys of the records removed, and their rows, are held in memory until
-    /// they are deleted.
+    /// as in [`EventDb::remove_before`], and no other row is removed. A
+    /// record stored while the removal runs is kept, with its row. The keys
+    /// of the records removed, and their rows, are held in memory until they
+    /// are deleted.
+    ///
+    /// The records are removed in several writes, so an error may leave some
+    /// of them; calling this again removes what is left. A call that finds no
+    /// record of the customer succeeds.
     ///
     /// # Errors
     ///
-    /// Returns an error if a record cannot be read or decoded, or if a
-    /// database operation fails, including when the database lacks the
-    /// arrival index column family.
-    pub fn remove_by_sensors(&self, sensors: &[String]) -> Result<()> {
-        if sensors.is_empty() {
-            return Ok(());
-        }
-
-        let sensors: HashSet<&str> = sensors.iter().map(String::as_str).collect();
+    /// Returns an error if the customer of any stored record cannot be read,
+    /// in which case nothing is removed, or if a database operation fails,
+    /// including when the database lacks the arrival index column family.
+    pub fn remove_by_customer(&self, customer_id: u32) -> Result<()> {
         // Held until the last record is removed; see `remove_before`.
         let _removal = self.arrival.lock_removal();
         // The records and the index rows removed are those of one snapshot,
@@ -875,13 +888,9 @@ impl<'a> EventDb<'a> {
             let Some(signed_key) = signed_event_key(&key) else {
                 bail!("event key must be 16 bytes, got {}", key.len());
             };
-            let record = record::decode_record(&value).context("invalid event value")?;
-            if record
-                .event
-                .sensor
-                .as_deref()
-                .is_some_and(|sensor| sensors.contains(sensor))
-            {
+            let owner = record::decode_customer_id(&value)
+                .with_context(|| format!("cannot read the customer of event key {signed_key}"))?;
+            if owner == customer_id {
                 removed.push(signed_key);
             }
         }
@@ -891,7 +900,7 @@ impl<'a> EventDb<'a> {
 
         removed.sort_unstable();
         let rows = self.arrival_rows(&snapshot, |key| removed.binary_search(&key).is_ok())?;
-        let mut removal = Removal::new(self, rows, "failed to delete events by sensor")?;
+        let mut removal = Removal::new(self, rows, "failed to delete events by customer")?;
         for key in removed {
             removal.remove(key)?;
         }
@@ -1045,6 +1054,13 @@ impl<'d> Removal<'d> {
     fn write(&mut self) -> Result<()> {
         if self.batch_count == 0 {
             return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(left) = REMOVAL_WRITES_LEFT.get() {
+            let Some(left) = left.checked_sub(1) else {
+                bail!("{}: no write is left", self.context);
+            };
+            REMOVAL_WRITES_LEFT.set(Some(left));
         }
         self.inner
             .write(std::mem::take(&mut self.batch))
