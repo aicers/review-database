@@ -747,6 +747,33 @@ fn a_rename_to_a_name_another_customer_had_starts_it_anew() {
 }
 
 #[test]
+fn a_closed_name_starts_anew_when_a_node_gives_it_again() {
+    let f = setup();
+    f.collect_c();
+    let of_c = || {
+        let mut rows = f.state_rows().concat();
+        rows.retain(|(key, _)| key.starts_with(&sensor_key(C)));
+        rows
+    };
+    let before = of_c();
+    let epoch = f.sensor_state(C).epoch;
+    // The write closes the old name, which no node gives after it.
+    edit_node(f.db(), "c", MOVE - 10 * MINUTE, |profile| {
+        profile.hostname = "new.example".to_string();
+        profile.customer_id = OTHER;
+    })
+    .unwrap();
+    assert_eq!(of_c(), before);
+
+    // The closed time belongs to nobody, so the earlier customer doesn't go on
+    // from where it was.
+    node_table(f.db(), MOVE)
+        .put(&node("again", CUSTOMER, "c.example"))
+        .unwrap();
+    f.assert_anew(epoch + 1, MOVE, BORDER);
+}
+
+#[test]
 fn only_a_move_changes_the_state() {
     let f = setup();
     f.collect_c();
