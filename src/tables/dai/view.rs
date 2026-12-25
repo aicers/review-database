@@ -140,6 +140,11 @@ pub(super) struct CustomerView {
     /// the node table gives for this customer only), every sensor its sites
     /// list, every sensor a channel of its sites names, and those of
     /// `known_until`.
+    ///
+    /// The customer's storage sensors are left out, even if a site lists them:
+    /// they send no traffic records, so they take no part in the evidence gap,
+    /// the active query targets and the collection status, which read this.
+    /// `multi_site`, `single_site` and `histories` count them.
     pub(super) sensors: BTreeSet<String>,
     /// The sensors known only by the history of their channels, since no site
     /// lists one any more, each with the time its last channel left its site.
@@ -234,7 +239,8 @@ impl CustomerView {
 
     /// Returns the endpoint id `name`, an entry of a resolve item's sensors,
     /// is, or `None` if it does not have the form of a UUID or names a sensor
-    /// of the customer: one it has now, or one with site history.
+    /// of the customer: one it has now, or one with site history. A storage
+    /// sensor is no exception: the name of a node's sensor is never a UUID.
     pub(super) fn endpoint_named(&self, name: &str) -> Option<Uuid> {
         let sensor = self.sensors.contains(name) || self.histories.contains_key(name);
         (!sensor).then(|| Uuid::parse_str(name).ok()).flatten()
@@ -246,7 +252,8 @@ impl CustomerView {
     }
 
     /// Returns the sensors that belong to `site` at `time`, by their own site
-    /// or by a channel, in name order. A sensor can belong to several sites.
+    /// or by a channel, in name order. A sensor can belong to several sites. A
+    /// storage sensor belongs to none here.
     pub(super) fn sensors_in(&self, site: &str, time: i64) -> impl Iterator<Item = &str> {
         self.sensors
             .iter()
@@ -388,10 +395,12 @@ impl Dai<'_> {
             .iter()
             .find(|site| site.is_default)
             .map(|site| site.token.clone());
-        let names = self.nodes()?.sensor_names_in_snapshot(snapshot)?;
+        let names = self
+            .nodes()?
+            .sensor_names_with_storage_in_snapshot(snapshot, customer)?;
         let (multi_site, single_site) =
-            sites_in_use(&sites, &counted_sensors(&names, &sites, customer));
-        let mut sensors: BTreeSet<String> = CustomerSensors::new(names)
+            sites_in_use(&sites, &counted_sensors(&names.all, &sites, customer));
+        let mut sensors: BTreeSet<String> = CustomerSensors::new(names.all)
             .iter()
             .filter(|(_, owner)| *owner == customer)
             .map(|(name, _)| name.to_string())
@@ -407,6 +416,7 @@ impl Dai<'_> {
             .filter_map(|(sensor, rows)| Some((sensor.clone(), last_channel_end(rows)?)))
             .collect();
         sensors.extend(known_until.keys().cloned());
+        sensors.retain(|sensor| !names.storage.contains(sensor));
         let internal = OwnedNetworkTable::open(self.db)
             .context("customer network table must be present")?
             .get_with(snapshot, customer)?

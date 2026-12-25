@@ -61,6 +61,20 @@
 //!   counts in the same way, at its own site too, while a site lists a channel
 //!   of it. Once none does, it counts for the times before the removal of its
 //!   last channel took effect, and for no later time.
+//! - **Storage sensors.** A storage sensor stores packets and sends no traffic
+//!   records, so it takes no part in the evidence gaps of
+//!   [`Store::dai_resolve`], the targets of [`Store::dai_active_query_targets`]
+//!   and [`Store::dai_collection_status`], even if a site lists it or a channel
+//!   of it. What it collected before it became one is left out too, and counts
+//!   again once it is none any more. A sensor name is a storage sensor of a
+//!   customer if every sensor agent that gives the customer this name has the
+//!   role [`SensorRole::Storage`](crate::SensorRole::Storage), as
+//!   [`sensor_role`](crate::sensor_role) reads it from the applied configuration
+//!   in the same snapshot as the rest of the answer. A name that no node gives
+//!   the customer is none. Everywhere else a storage sensor counts as any other:
+//!   for the sites in use, the site of a resolve item that names it, the
+//!   customer it belongs to, the application of its observations, the policies
+//!   and the deletion of the customer's data.
 //!
 //! The observations keep the site of their sensor, whatever channel they were
 //! captured on, and relayed DHCP that of the relay site table. An online restore
@@ -4805,6 +4819,13 @@ impl Store {
     ///   the item's site, by its own site or by a channel, even if a binding
     ///   was opened there later.
     ///
+    /// Storage sensors are left out of both: neither their values nor their
+    /// catch-up gaps make an evidence gap, even if a site lists them. They
+    /// still decide the site of an item that names them. A sensor name is one
+    /// if every sensor agent that gives the customer this name has the role
+    /// [`SensorRole::Storage`](crate::SensorRole::Storage), read by
+    /// [`sensor_role`](crate::sensor_role) from the same snapshot.
+    ///
     /// **Explanation.** Each deciding binding with its start, end, whether
     /// the end is estimated, its evidence kind and up to
     /// [`DAI_EXPLANATION_EVIDENCE_ROWS`] evidence rows at the address last
@@ -5883,6 +5904,12 @@ impl Store {
     /// ranges, those from host evidence included, as
     /// [`dai_range_candidates`](Self::dai_range_candidates) computes them.
     ///
+    /// Storage sensors, as [`dai_resolve`](Self::dai_resolve) tells them, are
+    /// left out of the sensors, the catch-up gaps and each site's receipts,
+    /// quiet sensors and unsent pairs, even if a site lists them, and the
+    /// waiting targets are chosen without them. The daily counts and the
+    /// candidate ranges still include what such a sensor added.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
@@ -6845,7 +6872,8 @@ impl Store {
     /// Uses one snapshot, applying internal and query ranges, exclusions, current bindings,
     /// fixed IPs, resolution progress and the one-day or seven-day re-query windows. The
     /// progress is that of the sensors that belong to the site, by their own site or by a
-    /// listed channel.
+    /// listed channel, without the storage sensors, as [`dai_resolve`](Self::dai_resolve)
+    /// tells them.
     /// Orders never-queried addresses first, then oldest query, latest activity and IP.
     /// Writes no selection state. Times are UTC nanoseconds since the UNIX epoch.
     ///

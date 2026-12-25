@@ -29,7 +29,8 @@ pub struct DaiKindReceipt {
 /// The collection state of a site.
 ///
 /// Its *current sensors* are those whose own site it is now and those with a
-/// listed channel in it now, so one sensor can count for several sites.
+/// listed channel in it now, so one sensor can count for several sites. The
+/// customer's storage sensors are none of them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiSiteCollection {
     /// The site's active query state and counters.
@@ -105,7 +106,8 @@ pub struct DaiCollectionStatus {
     pub sites: Vec<DaiSiteCollection>,
     /// Each sensor of the customer, in name order. One that is no longer the
     /// customer's is among them while a site lists a channel of it, and then
-    /// until the removal of the last one takes effect.
+    /// until the removal of the last one takes effect. The customer's storage
+    /// sensors are left out.
     pub sensors: Vec<DaiSensorCollection>,
     /// The catch-up gaps of `sensors` still stored, ordered by sensor, kind
     /// number and start.

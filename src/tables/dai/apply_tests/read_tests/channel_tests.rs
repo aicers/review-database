@@ -4,7 +4,7 @@
 use super::*;
 use crate::ChannelMember;
 
-fn channel(sensor: &str) -> ChannelMember {
+pub(super) fn channel(sensor: &str) -> ChannelMember {
     ChannelMember {
         sensor: sensor.to_string(),
         input_port: "0000:3b:00.0".to_string(),
@@ -157,7 +157,7 @@ fn the_collection_status_lists_a_sensor_at_the_sites_of_its_channels() {
 
 /// Moves A's node to [`OTHER`], so nothing but a channel names A for
 /// [`CUSTOMER`].
-fn move_a_away(f: &Fixture) {
+pub(super) fn move_a_away(f: &Fixture) {
     let nodes = f.store.node_map();
     let old = nodes
         .iter(rocksdb::Direction::Forward, None)
@@ -287,7 +287,7 @@ fn the_collection_status_keeps_a_sensor_until_its_last_channel_leaves() {
 }
 
 /// Turns active queries on at `site` for 10.0.0.0/16.
-fn query(f: &Fixture, site: &str) {
+pub(super) fn query(f: &Fixture, site: &str) {
     let networks = f.store.customer_networks_map();
     let revision = networks
         .get(CUSTOMER)

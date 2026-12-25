@@ -648,7 +648,7 @@ mod tests {
     use crate::test::acquire_db_permit;
     use crate::{
         ChannelFields, ChannelMember, ChannelSegment, DEFAULT_STATES, DetectionEventStamp,
-        ModelInstance, Store,
+        ModelInstance, PacketHold, Store,
         migration::DATABASE_FORMAT_VERSION,
         tables::{
             CONFIG_REVISIONS, DAI_ACCOUNT_ALIASES, DAI_ACCOUNT_BARE_NAMES, DAI_ACCOUNT_EVIDENCE,
@@ -1388,7 +1388,7 @@ mod tests {
                                       \"indicator list definitions\", \
                                       \"indicator list sets\", \"indicator list versions\", \
                                       \"indicator lists\", \"indicator push revision\", \
-                                      \"senta active list\", \
+                                      \"packet_holds\", \"senta active list\", \
                                       \"senta document results\", \
                                       \"senta endpoint address roots\", \
                                       \"senta endpoint commands\", \
@@ -1522,6 +1522,9 @@ mod tests {
     /// The family of the channels of each customer, which every backup of the
     /// `0.102.0` release and earlier lacks.
     const CHANNEL_FAMILY: &str = "channels";
+    /// The family of the packet holds of each customer, which every backup of
+    /// the `0.103.0` release and earlier lacks.
+    const PACKET_HOLD_FAMILY: &str = "packet_holds";
     /// The families of the sites of each customer and of their history, which
     /// every backup of the `0.103.0` release and earlier lacks.
     const SITE_FAMILIES: [&str; 2] = ["dai customer sites", "dai sensor site history"];
@@ -1567,6 +1570,7 @@ mod tests {
         names.extend(DUID_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(ALERT_FAMILIES.map(|name| format!("\"{name}\"")));
         names.push(format!("\"{CHANNEL_FAMILY}\""));
+        names.push(format!("\"{PACKET_HOLD_FAMILY}\""));
         names.extend(SITE_FAMILIES.map(|name| format!("\"{name}\"")));
         // As the names sort, not the quoted ones: one can start another.
         names.sort_unstable_by(|a, b| a.trim_matches('"').cmp(b.trim_matches('"')));
@@ -2084,6 +2088,7 @@ mod tests {
             ALERT_FAMILIES[0],
             ALERT_FAMILIES[1],
             CHANNEL_FAMILY,
+            PACKET_HOLD_FAMILY,
             SITE_FAMILIES[0],
             SITE_FAMILIES[1],
         ] {
@@ -2134,7 +2139,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 200);
+        assert_eq!(MAP_NAMES.len(), 201);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2161,6 +2166,7 @@ mod tests {
                     || DUID_FAMILIES.contains(name)
                     || ALERT_FAMILIES.contains(name)
                     || *name == CHANNEL_FAMILY
+                    || *name == PACKET_HOLD_FAMILY
                 {
                     return false;
                 }
@@ -2216,6 +2222,7 @@ mod tests {
         missing.extend(DUID_FAMILIES);
         missing.extend(ALERT_FAMILIES);
         missing.push(CHANNEL_FAMILY);
+        missing.push(PACKET_HOLD_FAMILY);
         missing.extend(SITE_FAMILIES);
         missing.sort_unstable();
         let missing = missing
@@ -2267,7 +2274,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // Every family group, one after the other.
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 200);
+        assert_eq!(MAP_NAMES.len(), 201);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2294,6 +2301,7 @@ mod tests {
                     || DUID_FAMILIES.contains(name)
                     || ALERT_FAMILIES.contains(name)
                     || *name == CHANNEL_FAMILY
+                    || *name == PACKET_HOLD_FAMILY
                 {
                     return false;
                 }
@@ -2347,6 +2355,7 @@ mod tests {
         missing.extend(DUID_FAMILIES);
         missing.extend(ALERT_FAMILIES);
         missing.push(CHANNEL_FAMILY);
+        missing.push(PACKET_HOLD_FAMILY);
         missing.extend(SITE_FAMILIES);
         missing.sort_unstable();
         let missing = missing
@@ -2397,7 +2406,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 200);
+        assert_eq!(MAP_NAMES.len(), 201);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2419,6 +2428,7 @@ mod tests {
                     || DUID_FAMILIES.contains(name)
                     || ALERT_FAMILIES.contains(name)
                     || *name == CHANNEL_FAMILY
+                    || *name == PACKET_HOLD_FAMILY
                 {
                     return false;
                 }
@@ -2486,7 +2496,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 200);
+        assert_eq!(MAP_NAMES.len(), 201);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2508,6 +2518,7 @@ mod tests {
                     || DUID_FAMILIES.contains(name)
                     || ALERT_FAMILIES.contains(name)
                     || *name == CHANNEL_FAMILY
+                    || *name == PACKET_HOLD_FAMILY
                 {
                     return false;
                 }
@@ -2595,6 +2606,7 @@ mod tests {
                     || DUID_FAMILIES.contains(name)
                     || ALERT_FAMILIES.contains(name)
                     || *name == CHANNEL_FAMILY
+                    || *name == PACKET_HOLD_FAMILY
                 {
                     return false;
                 }
@@ -2628,7 +2640,7 @@ mod tests {
              \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \"dai device classification\", \
              \"dai domains\", \"dai duid devices\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing \
+             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"packet_holds\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2670,6 +2682,7 @@ mod tests {
                     || DUID_FAMILIES.contains(name)
                     || ALERT_FAMILIES.contains(name)
                     || *name == CHANNEL_FAMILY
+                    || *name == PACKET_HOLD_FAMILY
                 {
                     return false;
                 }
@@ -2702,7 +2715,7 @@ mod tests {
              \"dai coverage daily\", \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \
              \"dai domains\", \"dai duid devices\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\"]; nothing was restored"
+             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"packet_holds\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);
@@ -3168,6 +3181,98 @@ mod tests {
         assert_still_open(&store, data.path(), backup.path(), &before);
     }
 
+    /// A backup without the family of the packet holds is refused by id and as
+    /// the latest, naming it, and the holds of the running database stay.
+    #[test]
+    fn online_restore_refuses_a_backup_before_the_packet_holds() {
+        let _permit = acquire_db_permit();
+        let families: Vec<_> = MAP_NAMES
+            .into_iter()
+            .filter(|name| *name != PACKET_HOLD_FAMILY)
+            .collect();
+        assert_eq!(families.len(), MAP_NAMES.len() - 1);
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        put_event(&store);
+        let hold = packet_hold(1);
+        let holds = || store.read().unwrap().packet_holds_map().list(1).unwrap();
+        store
+            .read()
+            .unwrap()
+            .packet_holds_map()
+            .add(1, &hold)
+            .unwrap();
+        add_backup_with_families(backup.path(), &families);
+        let before = RestoreState::read(&store, data.path(), backup.path());
+
+        let expected = format!(
+            "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
+             column families [], missing column families [\"packet_holds\"]; nothing was restored"
+        );
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let error = store
+            .write()
+            .unwrap()
+            .restore_from_latest_backup()
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(holds(), [hold]);
+        assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    fn packet_hold(id: u128) -> PacketHold {
+        let time = |text: &str| text.parse().unwrap();
+        PacketHold {
+            id: uuid::Uuid::from_u128(id),
+            sensors: vec!["sensor2".to_string(), "sensor1".to_string()],
+            start: time("2026-12-24T01:02:03.123456789Z"),
+            end: time("2026-12-24T02:00:00.000000001Z"),
+            memo: "case".to_string(),
+            marked_by: "alice".to_string(),
+            marked_at: time("2026-12-25T00:00:00.5Z"),
+        }
+    }
+
+    /// A backup holds the packet holds of every customer, and restoring it
+    /// brings back those removed since and loses those added since.
+    #[test]
+    fn restoring_a_backup_brings_back_the_packet_holds() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        let list = |customer_id| {
+            let store = store.read().unwrap();
+            store.packet_holds_map().list(customer_id).unwrap()
+        };
+        {
+            let store = store.read().unwrap();
+            let table = store.packet_holds_map();
+            for (customer_id, id) in [(1, 1), (1, 2), (2, 1)] {
+                table.add(customer_id, &packet_hold(id)).unwrap();
+            }
+        }
+        let backed_up = [vec![packet_hold(1), packet_hold(2)], vec![packet_hold(1)]];
+        assert_eq!([list(1), list(2)], backed_up);
+        create(&store, true, 3).unwrap();
+        {
+            let store = store.read().unwrap();
+            let table = store.packet_holds_map();
+            table.remove(1, packet_hold(1).id).unwrap();
+            table.add(1, &packet_hold(3)).unwrap();
+            table.remove_all(2).unwrap();
+        }
+        assert_eq!(list(1), [packet_hold(2), packet_hold(3)]);
+        assert_eq!(list(2), []);
+
+        restore(&store, Some(1)).unwrap();
+
+        assert_eq!([list(1), list(2)], backed_up);
+    }
+
     /// A backup of the `0.103.0` release, which has the sites and their history
     /// in the retired families, is refused by id and as the latest, naming the
     /// families it lacks, and the sites of the running database stay.
@@ -3220,6 +3325,7 @@ mod tests {
                     channel_vlan,
                 })
                 .to_vec(),
+            store_all: Some(true),
         }
     }
 

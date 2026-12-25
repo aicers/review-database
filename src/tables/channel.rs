@@ -41,6 +41,9 @@ pub struct Channel {
     pub segment: ChannelSegment,
     /// The capture points the channel names, in the order they were given.
     pub members: Vec<ChannelMember>,
+    /// Whether sensors store every packet of the channel. [`ChannelTable`]
+    /// says what each value means for each role of a sensor.
+    pub store_all: Option<bool>,
 }
 
 /// The editable fields of a channel, to add one or to change one.
@@ -54,6 +57,9 @@ pub struct ChannelFields {
     /// The capture points the channel names; may be empty. See
     /// [`ChannelMember`] for the rules.
     pub members: Vec<ChannelMember>,
+    /// Whether sensors store every packet of the channel. [`ChannelTable`]
+    /// says what each value means for each role of a sensor.
+    pub store_all: Option<bool>,
 }
 
 /// The side of decryption a channel is on.
@@ -155,6 +161,23 @@ pub enum ChannelError {
 /// * The table does not check that a sensor exists or belongs to the customer.
 ///   A caller that needs this must check it before the write.
 ///
+/// # Packet storage
+///
+/// What [`Channel::store_all`] means for a sensor of the channel depends on
+/// the sensor's role, which [`sensor_role`](crate::sensor_role) reads:
+///
+/// | Role | `Some(true)` | `Some(false)` | `None` |
+/// | --- | --- | --- | --- |
+/// | [`Integrated`] | Every packet of the channel is stored | A packet is stored or not according to the result of parsing it | As `Some(false)` |
+/// | [`Storage`] | Every packet of the channel is stored | Nothing of the channel is stored | As `Some(true)` |
+/// | [`Collector`] | No effect | No effect | No effect |
+///
+/// The table only keeps the value and does not interpret it.
+///
+/// [`Integrated`]: crate::SensorRole::Integrated
+/// [`Storage`]: crate::SensorRole::Storage
+/// [`Collector`]: crate::SensorRole::Collector
+///
 /// # Refusals
 ///
 /// Each write is one transaction, retried on a conflicting write, so of two
@@ -228,8 +251,8 @@ impl<'d> ChannelTable<'d> {
         })
     }
 
-    /// Changes the name, segment and members of the channel `old` of the
-    /// customer `customer_id` to `new`, keeping its ID.
+    /// Changes the name, segment, members and `store_all` of the channel `old`
+    /// of the customer `customer_id` to `new`, keeping its ID.
     ///
     /// `old` is the channel as the caller last read it. If the stored one
     /// differs in anything, including the order of its members, nothing is
@@ -356,6 +379,7 @@ fn channel(id: u32, fields: &ChannelFields) -> Channel {
         name: fields.name.clone(),
         segment: fields.segment,
         members: fields.members.clone(),
+        store_all: fields.store_all,
     }
 }
 
@@ -457,6 +481,7 @@ mod tests {
             name: name.to_string(),
             segment: ChannelSegment::Unspecified,
             members: members.to_vec(),
+            store_all: None,
         }
     }
 
@@ -522,18 +547,30 @@ mod tests {
                 member("sensor1", "", None),
                 member("sensor1", PORT, Some(210)),
             ],
+            store_all: Some(true),
         };
         let empty = ChannelFields {
             name: "empty".to_string(),
             segment: ChannelSegment::Decrypted,
             members: Vec::new(),
+            store_all: Some(false),
         };
+        let unset = fields("unset", &[]);
 
         let store = open(data.path(), backup.path());
         let table = store.channels_map();
         let line_id = table.add(1, &line).unwrap();
         let empty_id = table.add(1, &empty).unwrap();
-        let expected = vec![channel(line_id, &line), channel(empty_id, &empty)];
+        let unset_id = table.add(1, &unset).unwrap();
+        let expected = vec![
+            channel(line_id, &line),
+            channel(empty_id, &empty),
+            channel(unset_id, &unset),
+        ];
+        assert_eq!(
+            expected.iter().map(|c| c.store_all).collect::<Vec<_>>(),
+            [Some(true), Some(false), None]
+        );
         assert_eq!(table.list(1).unwrap(), expected);
         drop(store);
 
@@ -701,6 +738,36 @@ mod tests {
     }
 
     #[test]
+    fn a_change_can_alter_only_store_all() {
+        const VALUES: [Option<bool>; 3] = [None, Some(true), Some(false)];
+
+        let test = setup_store();
+        let table = test.store.channels_map();
+        let line = fields("line", &[member("s", PORT, None)]);
+        for (from, to) in VALUES
+            .iter()
+            .flat_map(|from| VALUES.map(|to| (*from, to)))
+            .filter(|(from, to)| from != to)
+        {
+            table.remove_all(1).unwrap();
+            let with = |store_all| ChannelFields {
+                store_all,
+                ..line.clone()
+            };
+            let id = table.add(1, &with(from)).unwrap();
+            let old = table.get(1, id).unwrap().unwrap();
+            assert_eq!(old, channel(id, &with(from)));
+            table.update(1, &old, &with(to)).unwrap();
+            assert_eq!(table.list(1).unwrap(), [channel(id, &with(to))]);
+
+            // The reading before the change is outdated by `store_all` alone.
+            assert_refused(&table, &ChannelError::Changed { id }, || {
+                table.update(1, &old, &fields("mine", &[]))
+            });
+        }
+    }
+
+    #[test]
     fn a_change_based_on_an_outdated_reading_is_refused() {
         let test = setup_store();
         let table = test.store.channels_map();
@@ -719,6 +786,10 @@ mod tests {
             },
             Channel {
                 members: vec![member("s", PORT, None)],
+                ..stored.clone()
+            },
+            Channel {
+                store_all: Some(false),
                 ..stored.clone()
             },
             // The same members in another order.
