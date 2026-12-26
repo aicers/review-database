@@ -1,5 +1,5 @@
 //! The catalog of time-series types: fixed recipes for generating time series
-//! from one network raw event kind and training a timeseries model on them.
+//! from one network raw event kind and detecting deviations in them.
 //!
 //! A time-series generation policy either names a type, in which case the
 //! type's generation-spec values cannot be changed and the policy may not
@@ -58,7 +58,7 @@ const HOST_DAILY_TLS_EPS: f64 = 3.01;
 const SERVER_DAILY_TLS_EPS: f64 = 52.0;
 
 /// A time-series type: a fixed recipe for generating time series from one
-/// raw event kind and training a timeseries model on them.
+/// raw event kind and detecting deviations in them.
 ///
 /// The values a policy's operator sets whatever the type (its name, its
 /// sensors, its assigned generator and its `utc_offset`) are not part of a
@@ -78,7 +78,7 @@ pub struct TimeSeriesType {
     pub method: ModelMethod,
     /// The value counted per slot.
     pub measure: Measure,
-    /// The endpoint whose IP splits the series. Every type splits by one.
+    /// The endpoint whose IP or customer network splits the series.
     pub group_by: EndpointRole,
     /// The unit `group_by` splits by.
     pub group_by_unit: GroupByUnit,
@@ -175,6 +175,16 @@ const CATALOG: &[TimeSeriesType] = &[
     SERVER_DAILY_TLS,
     HOST_DAILY_EXTERNAL_INBOUND,
     SERVER_DAILY_EXTERNAL_RDP,
+    NETWORK_DAILY_ACTIVITY_SOURCE,
+    NETWORK_DAILY_ACTIVITY_DESTINATION,
+    NETWORK_DAILY_SENT_BYTES,
+    NETWORK_DAILY_RESPONSE_BYTES,
+    NETWORK_DAILY_DNS,
+    NETWORK_DAILY_RDP_DESTINATION,
+    NETWORK_DAILY_RDP_SOURCE,
+    NETWORK_DAILY_HTTP,
+    NETWORK_DAILY_TLS_SOURCE,
+    NETWORK_DAILY_TLS_DESTINATION,
 ];
 
 /// The length of one slot of every type, in seconds, as the training
@@ -209,7 +219,7 @@ const UNTRAINED_MODELS: &[DetectionModel] = &[
     DetectionModel::TimeSeriesFirstSeen,
 ];
 
-/// The values every type shares. Each type sets the others; the ones given
+/// The values the IP types share. Each type sets the others; the ones given
 /// here for them are only placeholders.
 const IP_DAILY: TimeSeriesType = TimeSeriesType {
     id: "",
@@ -555,6 +565,183 @@ const SERVER_DAILY_EXTERNAL_RDP: TimeSeriesType = TimeSeriesType {
     ..IP_DAILY
 };
 
+/// The shared recipe for customer networks, used only by `TimeOfWeekDeviation`.
+const NETWORK_DAILY: TimeSeriesType = TimeSeriesType {
+    group_by_unit: GroupByUnit::OwnedNetwork,
+    detection_models: &[DetectionModel::TimeOfWeekDeviation],
+    ..IP_DAILY
+};
+
+const NETWORK_DAILY_ACTIVITY_SOURCE: TimeSeriesType = TimeSeriesType {
+    id: "network_daily_activity_source",
+    order: 12,
+    raw_event_kind: RawEventKind::Conn,
+    measure: Measure::Count,
+    group_by: EndpointRole::Source,
+    threat_role: ThreatRole::Actor,
+    description_en: "Network daily activity (source). Counts the Conn events of each source \
+        customer network registered as Intranet or Gateway, per 5-minute slot of a day. \
+        An address in overlapping networks counts in each of them. An address whose \
+        narrowest network is Extranet counts in none.",
+    description_ko: "네트워크 하루 행동(출발지). Intranet 또는 Gateway로 등록된 출발지 고객 네트워크마다 \
+        하루의 5분 슬롯별로 Conn 이벤트 수를 센다. 여러 네트워크가 겹치는 주소는 각 네트워크에 \
+        집계된다. 가장 좁은 네트워크가 Extranet인 주소는 어느 네트워크에도 집계되지 않는다.",
+    ..NETWORK_DAILY
+};
+
+const NETWORK_DAILY_ACTIVITY_DESTINATION: TimeSeriesType = TimeSeriesType {
+    id: "network_daily_activity_destination",
+    order: 13,
+    raw_event_kind: RawEventKind::Conn,
+    measure: Measure::Count,
+    group_by: EndpointRole::Destination,
+    threat_role: ThreatRole::Target,
+    description_en: "Network daily activity (destination). Counts the Conn events of each destination \
+        customer network registered as Intranet or Gateway, per 5-minute slot of a day. \
+        An address in overlapping networks counts in each of them. An address whose \
+        narrowest network is Extranet counts in none.",
+    description_ko: "네트워크 하루 행동(목적지). Intranet 또는 Gateway로 등록된 목적지 고객 네트워크마다 \
+        하루의 5분 슬롯별로 Conn 이벤트 수를 센다. 여러 네트워크가 겹치는 주소는 각 네트워크에 \
+        집계된다. 가장 좁은 네트워크가 Extranet인 주소는 어느 네트워크에도 집계되지 않는다.",
+    ..NETWORK_DAILY
+};
+
+const NETWORK_DAILY_SENT_BYTES: TimeSeriesType = TimeSeriesType {
+    id: "network_daily_sent_bytes",
+    order: 14,
+    raw_event_kind: RawEventKind::Conn,
+    measure: Measure::Sum(ConnField::OrigBytes),
+    group_by: EndpointRole::Source,
+    threat_role: ThreatRole::Actor,
+    description_en: "Network daily bytes sent. Sums Conn orig_bytes of each source \
+        customer network registered as Intranet or Gateway, per 5-minute slot of a day. \
+        An address in overlapping networks counts in each of them. An address whose \
+        narrowest network is Extranet counts in none.",
+    description_ko: "네트워크 하루 송신량. Intranet 또는 Gateway로 등록된 출발지 고객 네트워크마다 \
+        하루의 5분 슬롯별로 Conn orig_bytes를 합산한다. 여러 네트워크가 겹치는 주소는 각 네트워크에 \
+        집계된다. 가장 좁은 네트워크가 Extranet인 주소는 어느 네트워크에도 집계되지 않는다.",
+    ..NETWORK_DAILY
+};
+
+const NETWORK_DAILY_RESPONSE_BYTES: TimeSeriesType = TimeSeriesType {
+    id: "network_daily_response_bytes",
+    order: 15,
+    raw_event_kind: RawEventKind::Conn,
+    measure: Measure::Sum(ConnField::RespBytes),
+    group_by: EndpointRole::Destination,
+    threat_role: ThreatRole::Actor,
+    description_en: "Network daily response bytes. Sums Conn resp_bytes of each destination \
+        customer network registered as Intranet or Gateway, per 5-minute slot of a day. \
+        An address in overlapping networks counts in each of them. An address whose \
+        narrowest network is Extranet counts in none.",
+    description_ko: "네트워크 하루 응답량. Intranet 또는 Gateway로 등록된 목적지 고객 네트워크마다 \
+        하루의 5분 슬롯별로 Conn resp_bytes를 합산한다. 여러 네트워크가 겹치는 주소는 각 네트워크에 \
+        집계된다. 가장 좁은 네트워크가 Extranet인 주소는 어느 네트워크에도 집계되지 않는다.",
+    ..NETWORK_DAILY
+};
+
+const NETWORK_DAILY_DNS: TimeSeriesType = TimeSeriesType {
+    id: "network_daily_dns",
+    order: 16,
+    raw_event_kind: RawEventKind::Dns,
+    measure: Measure::Count,
+    group_by: EndpointRole::Source,
+    threat_role: ThreatRole::Actor,
+    description_en: "Network daily DNS. Counts the DNS events of each source \
+        customer network registered as Intranet or Gateway, per 5-minute slot of a day. \
+        An address in overlapping networks counts in each of them. An address whose \
+        narrowest network is Extranet counts in none.",
+    description_ko: "네트워크 하루 DNS. Intranet 또는 Gateway로 등록된 출발지 고객 네트워크마다 \
+        하루의 5분 슬롯별로 DNS 이벤트 수를 센다. 여러 네트워크가 겹치는 주소는 각 네트워크에 \
+        집계된다. 가장 좁은 네트워크가 Extranet인 주소는 어느 네트워크에도 집계되지 않는다.",
+    ..NETWORK_DAILY
+};
+
+const NETWORK_DAILY_RDP_DESTINATION: TimeSeriesType = TimeSeriesType {
+    id: "network_daily_rdp_destination",
+    order: 17,
+    raw_event_kind: RawEventKind::Rdp,
+    measure: Measure::Count,
+    group_by: EndpointRole::Destination,
+    threat_role: ThreatRole::Target,
+    description_en: "Network daily RDP (destination). Counts the RDP events of each destination \
+        customer network registered as Intranet or Gateway, per 5-minute slot of a day. \
+        An address in overlapping networks counts in each of them. An address whose \
+        narrowest network is Extranet counts in none.",
+    description_ko: "네트워크 하루 RDP(목적지). Intranet 또는 Gateway로 등록된 목적지 고객 네트워크마다 \
+        하루의 5분 슬롯별로 RDP 이벤트 수를 센다. 여러 네트워크가 겹치는 주소는 각 네트워크에 \
+        집계된다. 가장 좁은 네트워크가 Extranet인 주소는 어느 네트워크에도 집계되지 않는다.",
+    ..NETWORK_DAILY
+};
+
+const NETWORK_DAILY_RDP_SOURCE: TimeSeriesType = TimeSeriesType {
+    id: "network_daily_rdp_source",
+    order: 18,
+    raw_event_kind: RawEventKind::Rdp,
+    measure: Measure::Count,
+    group_by: EndpointRole::Source,
+    threat_role: ThreatRole::Actor,
+    description_en: "Network daily RDP (source). Counts the RDP events of each source \
+        customer network registered as Intranet or Gateway, per 5-minute slot of a day. \
+        An address in overlapping networks counts in each of them. An address whose \
+        narrowest network is Extranet counts in none.",
+    description_ko: "네트워크 하루 RDP(출발지). Intranet 또는 Gateway로 등록된 출발지 고객 네트워크마다 \
+        하루의 5분 슬롯별로 RDP 이벤트 수를 센다. 여러 네트워크가 겹치는 주소는 각 네트워크에 \
+        집계된다. 가장 좁은 네트워크가 Extranet인 주소는 어느 네트워크에도 집계되지 않는다.",
+    ..NETWORK_DAILY
+};
+
+const NETWORK_DAILY_HTTP: TimeSeriesType = TimeSeriesType {
+    id: "network_daily_http",
+    order: 19,
+    raw_event_kind: RawEventKind::Http,
+    measure: Measure::Count,
+    group_by: EndpointRole::Destination,
+    threat_role: ThreatRole::Target,
+    description_en: "Network daily HTTP. Counts the HTTP events of each destination \
+        customer network registered as Intranet or Gateway, per 5-minute slot of a day. \
+        An address in overlapping networks counts in each of them. An address whose \
+        narrowest network is Extranet counts in none.",
+    description_ko: "네트워크 하루 HTTP. Intranet 또는 Gateway로 등록된 목적지 고객 네트워크마다 \
+        하루의 5분 슬롯별로 HTTP 이벤트 수를 센다. 여러 네트워크가 겹치는 주소는 각 네트워크에 \
+        집계된다. 가장 좁은 네트워크가 Extranet인 주소는 어느 네트워크에도 집계되지 않는다.",
+    ..NETWORK_DAILY
+};
+
+const NETWORK_DAILY_TLS_SOURCE: TimeSeriesType = TimeSeriesType {
+    id: "network_daily_tls_source",
+    order: 20,
+    raw_event_kind: RawEventKind::Tls,
+    measure: Measure::Count,
+    group_by: EndpointRole::Source,
+    threat_role: ThreatRole::Actor,
+    description_en: "Network daily TLS (source). Counts the TLS events of each source \
+        customer network registered as Intranet or Gateway, per 5-minute slot of a day. \
+        An address in overlapping networks counts in each of them. An address whose \
+        narrowest network is Extranet counts in none.",
+    description_ko: "네트워크 하루 TLS(출발지). Intranet 또는 Gateway로 등록된 출발지 고객 네트워크마다 \
+        하루의 5분 슬롯별로 TLS 이벤트 수를 센다. 여러 네트워크가 겹치는 주소는 각 네트워크에 \
+        집계된다. 가장 좁은 네트워크가 Extranet인 주소는 어느 네트워크에도 집계되지 않는다.",
+    ..NETWORK_DAILY
+};
+
+const NETWORK_DAILY_TLS_DESTINATION: TimeSeriesType = TimeSeriesType {
+    id: "network_daily_tls_destination",
+    order: 21,
+    raw_event_kind: RawEventKind::Tls,
+    measure: Measure::Count,
+    group_by: EndpointRole::Destination,
+    threat_role: ThreatRole::Target,
+    description_en: "Network daily TLS (destination). Counts the TLS events of each destination \
+        customer network registered as Intranet or Gateway, per 5-minute slot of a day. \
+        An address in overlapping networks counts in each of them. An address whose \
+        narrowest network is Extranet counts in none.",
+    description_ko: "네트워크 하루 TLS(목적지). Intranet 또는 Gateway로 등록된 목적지 고객 네트워크마다 \
+        하루의 5분 슬롯별로 TLS 이벤트 수를 센다. 여러 네트워크가 겹치는 주소는 각 네트워크에 \
+        집계된다. 가장 좁은 네트워크가 Extranet인 주소는 어느 네트워크에도 집계되지 않는다.",
+    ..NETWORK_DAILY
+};
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -730,7 +917,7 @@ mod tests {
         ];
 
         let catalog = time_series_types();
-        assert_eq!(catalog.len(), expected.len());
+        assert_eq!(catalog.len(), expected.len() + 10);
         for ((order, t), row) in (0_u32..).zip(catalog).zip(expected) {
             let (id, kind, measure, group_by, scope, threat_role, transform, models) = row;
             assert_eq!(t.id, id);
@@ -760,6 +947,128 @@ mod tests {
         }
         for id in ["", "custom", "http_url", "Server_daily_tls"] {
             assert_eq!(time_series_type(id), None, "{id:?}");
+        }
+    }
+
+    #[test]
+    // Keep the expected recipes together so the catalog order is explicit.
+    #[allow(clippy::too_many_lines)]
+    fn the_catalog_ends_with_ten_network_types() {
+        let expected = [
+            (
+                "network_daily_activity_source",
+                RawEventKind::Conn,
+                Measure::Count,
+                EndpointRole::Source,
+                ThreatRole::Actor,
+            ),
+            (
+                "network_daily_activity_destination",
+                RawEventKind::Conn,
+                Measure::Count,
+                EndpointRole::Destination,
+                ThreatRole::Target,
+            ),
+            (
+                "network_daily_sent_bytes",
+                RawEventKind::Conn,
+                Measure::Sum(ConnField::OrigBytes),
+                EndpointRole::Source,
+                ThreatRole::Actor,
+            ),
+            (
+                "network_daily_response_bytes",
+                RawEventKind::Conn,
+                Measure::Sum(ConnField::RespBytes),
+                EndpointRole::Destination,
+                ThreatRole::Actor,
+            ),
+            (
+                "network_daily_dns",
+                RawEventKind::Dns,
+                Measure::Count,
+                EndpointRole::Source,
+                ThreatRole::Actor,
+            ),
+            (
+                "network_daily_rdp_destination",
+                RawEventKind::Rdp,
+                Measure::Count,
+                EndpointRole::Destination,
+                ThreatRole::Target,
+            ),
+            (
+                "network_daily_rdp_source",
+                RawEventKind::Rdp,
+                Measure::Count,
+                EndpointRole::Source,
+                ThreatRole::Actor,
+            ),
+            (
+                "network_daily_http",
+                RawEventKind::Http,
+                Measure::Count,
+                EndpointRole::Destination,
+                ThreatRole::Target,
+            ),
+            (
+                "network_daily_tls_source",
+                RawEventKind::Tls,
+                Measure::Count,
+                EndpointRole::Source,
+                ThreatRole::Actor,
+            ),
+            (
+                "network_daily_tls_destination",
+                RawEventKind::Tls,
+                Measure::Count,
+                EndpointRole::Destination,
+                ThreatRole::Target,
+            ),
+        ];
+        let catalog = time_series_types();
+        assert_eq!(catalog.len(), 22);
+        for ((order, t), (id, kind, measure, group_by, role)) in
+            (12_u32..).zip(catalog.iter().skip(12)).zip(expected)
+        {
+            assert_eq!(t.id, id);
+            assert_eq!(t.order, order, "{id}");
+            assert_eq!(t.version, 1, "{id}");
+            assert_eq!(t.raw_event_kind, kind, "{id}");
+            assert_eq!(t.measure, measure, "{id}");
+            assert_eq!(t.group_by, group_by, "{id}");
+            assert_eq!(t.threat_role, role, "{id}");
+            assert_eq!(t.method, ModelMethod::Timeseries, "{id}");
+            assert_eq!(t.group_by_unit, GroupByUnit::OwnedNetwork, "{id}");
+            assert_eq!(t.counterpart_scope, CounterpartScope::Any, "{id}");
+            assert_eq!(t.slot_size, SlotSize::FiveMinutes, "{id}");
+            assert_eq!(t.window_size, WindowSize::OneDay, "{id}");
+            assert_eq!(
+                t.detection_models,
+                &[DetectionModel::TimeOfWeekDeviation],
+                "{id}"
+            );
+            assert!(t.fixed.is_empty(), "{id}");
+            assert!(t.operator_values.is_empty(), "{id}");
+            assert!(t.ip_columns.is_empty(), "{id}");
+            assert!(!t.trains(), "{id}");
+            assert_eq!(time_series_type(id), Some(t));
+            assert!(
+                t.description_en
+                    .contains("overlapping networks counts in each"),
+                "{id}"
+            );
+            assert!(
+                t.description_en
+                    .contains("narrowest network is Extranet counts in none"),
+                "{id}"
+            );
+            assert!(t.description_ko.contains("각 네트워크에 집계된다"), "{id}");
+            assert!(
+                t.description_ko
+                    .contains("Extranet인 주소는 어느 네트워크에도"),
+                "{id}"
+            );
         }
     }
 
@@ -820,12 +1129,13 @@ mod tests {
 
         let mut trained = 0;
         for t in time_series_types() {
-            if [
-                "host_daily_rdp",
-                "host_daily_external_inbound",
-                "server_daily_external_rdp",
-            ]
-            .contains(&t.id)
+            if t.group_by_unit == GroupByUnit::OwnedNetwork
+                || [
+                    "host_daily_rdp",
+                    "host_daily_external_inbound",
+                    "server_daily_external_rdp",
+                ]
+                .contains(&t.id)
             {
                 assert_eq!(t.fixed, &[] as &[FixedValue], "{}", t.id);
                 assert_eq!(t.operator_values, &[] as &[TypeOperatorValue], "{}", t.id);
@@ -951,6 +1261,28 @@ mod tests {
             ("서버 하루 TLS", "Server daily TLS"),
             ("호스트 하루 외부 수신", "Host daily external inbound"),
             ("서버 하루 외부 RDP", "Server daily external RDP"),
+            (
+                "네트워크 하루 행동(출발지)",
+                "Network daily activity (source)",
+            ),
+            (
+                "네트워크 하루 행동(목적지)",
+                "Network daily activity (destination)",
+            ),
+            ("네트워크 하루 송신량", "Network daily bytes sent"),
+            ("네트워크 하루 응답량", "Network daily response bytes"),
+            ("네트워크 하루 DNS", "Network daily DNS"),
+            (
+                "네트워크 하루 RDP(목적지)",
+                "Network daily RDP (destination)",
+            ),
+            ("네트워크 하루 RDP(출발지)", "Network daily RDP (source)"),
+            ("네트워크 하루 HTTP", "Network daily HTTP"),
+            ("네트워크 하루 TLS(출발지)", "Network daily TLS (source)"),
+            (
+                "네트워크 하루 TLS(목적지)",
+                "Network daily TLS (destination)",
+            ),
         ];
         assert_eq!(time_series_types().len(), names.len());
         for (t, (ko, en)) in time_series_types().iter().zip(names) {

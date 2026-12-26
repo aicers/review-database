@@ -144,6 +144,9 @@ type Txn<'a> = Transaction<'a, OptimisticTransactionDB>;
 /// A time series generation policy: what a Time Series Generator counts, how
 /// it splits the counts into series, and how it slots and windows them.
 ///
+/// Grouped series split by internal IP or by a customer network registered as
+/// Intranet or Gateway. Grouping by customer network requires a catalog type.
+///
 /// The fields from `raw_event_kind` to `time_series_type` are the generation
 /// spec. The customer's internal networks, which the policy is sent with, are
 /// not stored: the Central Manager fills them when it sends the policy.
@@ -155,8 +158,8 @@ pub struct TimeSeriesGenerationPolicy {
     pub raw_event_kind: RawEventKind,
     /// The value counted per slot.
     pub measure: Measure,
-    /// The endpoint whose internal IP splits the series; `None` for one
-    /// series for the whole policy.
+    /// The endpoint whose internal IP or customer network splits the series;
+    /// `None` for one series for the whole policy.
     pub group_by: Option<EndpointRole>,
     /// The unit `group_by` splits by.
     pub group_by_unit: GroupByUnit,
@@ -513,8 +516,8 @@ pub enum TimeSeriesGenerationPolicyError {
     /// `counterpart_scope` is not `Any`.
     #[error("a policy without group_by has the group_by_unit Ip and the counterpart_scope Any")]
     UngroupedScope,
-    /// `group_by_unit` is not `Ip`.
-    #[error("only the group_by_unit Ip is supported")]
+    /// A custom policy uses `OwnedNetwork`, which requires a time-series type.
+    #[error("the group_by_unit OwnedNetwork requires a time-series type")]
     NetworkUnitNotSupported,
     /// A custom policy filters by the IP of the endpoint it groups by.
     #[error("a custom policy grouped by {group_by:?} cannot filter by the IP of that endpoint")]
@@ -1293,7 +1296,7 @@ fn check_spec(
     {
         return Err(E::UngroupedScope);
     }
-    if policy.group_by_unit != GroupByUnit::Ip {
+    if policy.group_by_unit == GroupByUnit::OwnedNetwork && policy.time_series_type.is_none() {
         return Err(E::NetworkUnitNotSupported);
     }
     let Some(type_ref) = &policy.time_series_type else {
@@ -1356,7 +1359,7 @@ fn first_type_mismatch(
 /// Checks, within `txn`, that the customer of a `policy` that groups by an
 /// endpoint has at least one internal address, the
 /// [`OwnedNetworkSet::internal_group`](crate::OwnedNetworkSet::internal_group)
-/// of its networks being the IPs the policy splits its series by. The
+/// of its networks defining the addresses eligible for either unit. The
 /// customer's networks are read for update, so a concurrent change of them
 /// conflicts with `txn`.
 fn check_internal_network(
@@ -3018,7 +3021,7 @@ mod test {
     }
 
     #[test]
-    fn the_owned_network_unit_is_not_supported() {
+    fn the_owned_network_unit_requires_a_type() {
         let f = setup();
         assert_eq!(
             refused(
@@ -3027,19 +3030,16 @@ mod test {
             ),
             TimeSeriesGenerationPolicyError::NetworkUnitNotSupported
         );
-        // The check comes before the type is looked up.
-        assert_eq!(
-            refused(
-                &f,
-                custom("refused", |p| {
-                    p.group_by_unit = GroupByUnit::OwnedNetwork;
-                    p.time_series_type = Some(TimeSeriesTypeRef {
-                        id: "test_network_unit".to_string(),
-                        version: 1,
-                    });
-                })
-            ),
-            TimeSeriesGenerationPolicyError::NetworkUnitNotSupported
+        accepted(
+            &f,
+            custom("network", |p| {
+                p.group_by_unit = GroupByUnit::OwnedNetwork;
+                p.window_size = WindowSize::OneDay;
+                p.time_series_type = Some(TimeSeriesTypeRef {
+                    id: "test_network_unit".to_string(),
+                    version: 1,
+                });
+            }),
         );
     }
 
@@ -3129,7 +3129,7 @@ mod test {
     #[test]
     fn a_policy_of_each_shipped_type_passes_every_save_check() {
         let f = setup();
-        assert_eq!(time_series_types().len(), 12);
+        assert_eq!(time_series_types().len(), 22);
         for t in time_series_types() {
             let policy = NewTimeSeriesGenerationPolicy {
                 name: t.id.to_string(),
@@ -3151,11 +3151,217 @@ mod test {
                 customer_id: CUSTOMER,
                 site: None,
             };
+            let expected = input_update(policy.clone());
             let id = f
                 .table()
                 .insert(policy)
                 .unwrap_or_else(|e| panic!("{}: {e:#}", t.id));
-            assert_eq!(f.policy(id).name, t.id);
+            let inserted = f.policy(id);
+            assert!(expected.verify(&inserted), "{}", t.id);
+            assert_eq!(inserted.name, t.id);
+            assert_eq!(inserted.group_by_unit, t.group_by_unit);
+            let old: TimeSeriesGenerationPolicyUpdate = inserted.clone().into();
+            let new = changed(&old, |u| {
+                u.name = format!("{} renamed", t.id);
+                u.utc_offset = 3600;
+            });
+            f.table().update(id, &old, &new).unwrap();
+            let updated = f.policy(id);
+            assert!(new.verify(&updated), "{}", t.id);
+            assert_eq!(updated.state, PolicyState::Draft);
+            f.table().fix(id).unwrap();
+            assert_eq!(
+                f.policy(id),
+                TimeSeriesGenerationPolicy {
+                    state: PolicyState::Fixed,
+                    ..updated
+                }
+            );
+            let old: TimeSeriesGenerationPolicyUpdate = f.policy(id).into();
+            let changed_spec = changed(&old, |u| u.utc_offset = 0);
+            assert_eq!(
+                refused_unwritten(&f, || f.table().update(id, &old, &changed_spec)),
+                TimeSeriesGenerationPolicyError::SpecFixed { id }
+            );
+        }
+    }
+
+    fn input_update(input: NewTimeSeriesGenerationPolicy) -> TimeSeriesGenerationPolicyUpdate {
+        TimeSeriesGenerationPolicyUpdate {
+            name: input.name,
+            raw_event_kind: input.raw_event_kind,
+            measure: input.measure,
+            group_by: input.group_by,
+            group_by_unit: input.group_by_unit,
+            counterpart_scope: input.counterpart_scope,
+            slot_size: input.slot_size,
+            window_size: input.window_size,
+            utc_offset: input.utc_offset,
+            src_ip: input.src_ip,
+            dst_ip: input.dst_ip,
+            sensors: input.sensors,
+            time_series_type: input.time_series_type,
+            site: input.site,
+        }
+    }
+
+    #[test]
+    fn a_draft_can_change_between_ip_and_network_types() {
+        let f = setup();
+        let id = shipped_policy(&f, "draft", "host_daily_activity_source");
+        let original = f.policy(id);
+        for type_id in [
+            "network_daily_activity_source",
+            "host_daily_activity_source",
+        ] {
+            let old = f.policy(id).into();
+            let new = input_update(shipped_input("draft", type_id));
+            f.table().update(id, &old, &new).unwrap();
+            assert!(new.verify(&f.policy(id)));
+            assert_eq!(f.policy(id).site_history, original.site_history);
+        }
+        assert_eq!(f.policy(id), original);
+        f.table().fix(id).unwrap();
+        let old = f.policy(id).into();
+        let new = input_update(shipped_input("draft", "network_daily_activity_source"));
+        assert_eq!(
+            refused_unwritten(&f, || f.table().update(id, &old, &new)),
+            TimeSeriesGenerationPolicyError::SpecFixed { id }
+        );
+    }
+
+    #[test]
+    fn network_type_refusals_apply_on_insert_and_draft_update() {
+        use TimeSeriesGenerationPolicyError as E;
+        type Change = fn(&mut NewTimeSeriesGenerationPolicy);
+
+        let f = setup();
+        for t in time_series_types()
+            .iter()
+            .filter(|t| t.group_by_unit == GroupByUnit::OwnedNetwork)
+        {
+            let id = shipped_policy(&f, t.id, t.id);
+            let old = f.policy(id).into();
+            let cases: [(Change, E); 8] = [
+                (|p| p.time_series_type = None, E::NetworkUnitNotSupported),
+                (
+                    |p| {
+                        p.group_by = None;
+                        p.time_series_type = None;
+                    },
+                    E::UngroupedScope,
+                ),
+                (|p| p.group_by = None, E::UngroupedScope),
+                (
+                    |p| p.time_series_type.as_mut().unwrap().id = "unknown".to_string(),
+                    E::UnknownTimeSeriesType {
+                        id: "unknown".to_string(),
+                        version: 1,
+                    },
+                ),
+                (
+                    |p| p.time_series_type.as_mut().unwrap().version = 2,
+                    E::UnknownTimeSeriesType {
+                        id: t.id.to_string(),
+                        version: 2,
+                    },
+                ),
+                (
+                    |p| p.group_by_unit = GroupByUnit::Ip,
+                    E::TypeMismatch {
+                        field: "group_by_unit",
+                    },
+                ),
+                (
+                    |p| p.src_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    E::AddressFilterWithType,
+                ),
+                (
+                    |p| p.dst_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    E::AddressFilterWithType,
+                ),
+            ];
+            for (change, expected) in cases {
+                let mut input = shipped_input("refused", t.id);
+                change(&mut input);
+                assert_eq!(
+                    refused_unwritten(&f, || f.table().insert(input.clone())),
+                    expected,
+                    "{}",
+                    t.id
+                );
+                let new = input_update(input);
+                assert_eq!(
+                    refused_unwritten(&f, || f.table().update(id, &old, &new)),
+                    expected,
+                    "{}",
+                    t.id
+                );
+            }
+        }
+        // The reverse mismatch must also reach the type comparison.
+        let id = shipped_policy(&f, "ip", "host_daily_activity_source");
+        let old = f.policy(id).into();
+        let mut input = shipped_input("refused", "host_daily_activity_source");
+        input.group_by_unit = GroupByUnit::OwnedNetwork;
+        let expected = E::TypeMismatch {
+            field: "group_by_unit",
+        };
+        assert_eq!(
+            refused_unwritten(&f, || f.table().insert(input.clone())),
+            expected
+        );
+        let new = input_update(input);
+        assert_eq!(
+            refused_unwritten(&f, || f.table().update(id, &old, &new)),
+            expected
+        );
+    }
+
+    #[test]
+    fn network_policy_checks_precede_the_internal_address_check() {
+        use TimeSeriesGenerationPolicyError as E;
+
+        let f = setup();
+        let id = shipped_policy(&f, "network", "network_daily_activity_source");
+        let old = f.policy(id).into();
+        set_networks(&f.store, CUSTOMER, &[NetworkType::Extranet]);
+        let mut input = shipped_input("refused", "network_daily_activity_source");
+        input.group_by = None;
+        input.time_series_type = None;
+        input.src_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        for expected in [
+            E::UngroupedScope,
+            E::NetworkUnitNotSupported,
+            E::SameRoleAddressFilter {
+                group_by: EndpointRole::Source,
+            },
+            E::AddressFilterWithType,
+            E::NoInternalNetwork {
+                customer_id: CUSTOMER,
+            },
+        ] {
+            assert_eq!(
+                refused_unwritten(&f, || f.table().insert(input.clone())),
+                expected
+            );
+            let new = input_update(input.clone());
+            assert_eq!(
+                refused_unwritten(&f, || f.table().update(id, &old, &new)),
+                expected
+            );
+            match expected {
+                E::UngroupedScope => input.group_by = Some(EndpointRole::Source),
+                E::NetworkUnitNotSupported => input.group_by_unit = GroupByUnit::Ip,
+                E::SameRoleAddressFilter { .. } => {
+                    input.group_by_unit = GroupByUnit::OwnedNetwork;
+                    input.time_series_type =
+                        shipped_input("", "network_daily_activity_source").time_series_type;
+                }
+                E::AddressFilterWithType => input.src_ip = None,
+                E::NoInternalNetwork { .. } => {}
+                error => panic!("unexpected check {error}"),
+            }
         }
     }
 
@@ -4378,24 +4584,26 @@ mod test {
     /// `type_id`, with every value of the type, reading [`SENSOR_NAME`], at
     /// UTC+9, and returns its id.
     fn shipped_policy(f: &Fixture, name: &str, type_id: &str) -> u32 {
+        f.table().insert(shipped_input(name, type_id)).unwrap()
+    }
+
+    fn shipped_input(name: &str, type_id: &str) -> NewTimeSeriesGenerationPolicy {
         let t = crate::time_series_type::time_series_type(type_id).unwrap();
-        f.table()
-            .insert(NewTimeSeriesGenerationPolicy {
-                raw_event_kind: t.raw_event_kind,
-                measure: t.measure,
-                group_by: Some(t.group_by),
-                group_by_unit: t.group_by_unit,
-                counterpart_scope: t.counterpart_scope,
-                slot_size: t.slot_size,
-                window_size: t.window_size,
-                utc_offset: 32_400,
-                time_series_type: Some(TimeSeriesTypeRef {
-                    id: type_id.to_string(),
-                    version: t.version,
-                }),
-                ..new_policy(name)
-            })
-            .unwrap()
+        NewTimeSeriesGenerationPolicy {
+            raw_event_kind: t.raw_event_kind,
+            measure: t.measure,
+            group_by: Some(t.group_by),
+            group_by_unit: t.group_by_unit,
+            counterpart_scope: t.counterpart_scope,
+            slot_size: t.slot_size,
+            window_size: t.window_size,
+            utc_offset: 32_400,
+            time_series_type: Some(TimeSeriesTypeRef {
+                id: type_id.to_string(),
+                version: t.version,
+            }),
+            ..new_policy(name)
+        }
     }
 
     /// A Hog document selecting the policies `ids`.
@@ -4583,8 +4791,9 @@ mod test {
         let f = setup();
         let rdp = shipped_policy(&f, "rdp", "server_daily_rdp");
         let bytes = shipped_policy(&f, "bytes", "host_daily_sent_bytes");
+        let network = shipped_policy(&f, "network", "network_daily_activity_destination");
         let custom = f.insert("custom");
-        let applied = sources(&[rdp, bytes, custom, 999]);
+        let applied = sources(&[rdp, bytes, network, custom, 999]);
         let draft = format!("{}[detection_models.port_scan]\n", sources(&[rdp]));
         set_hog(&f, f.node, Some(&applied), Some(&draft));
 
@@ -4613,7 +4822,7 @@ mod test {
         let parsed: toml::Table = expected.parse().unwrap();
         let policies = parsed["time_series_policies"].as_table().unwrap();
         let keys: Vec<_> = policies.keys().cloned().collect();
-        let mut wanted = vec![rdp.to_string(), bytes.to_string()];
+        let mut wanted = vec![rdp.to_string(), bytes.to_string(), network.to_string()];
         wanted.sort_unstable();
         assert_eq!(keys, wanted);
         let entry = &policies[&rdp.to_string()];
@@ -4628,6 +4837,21 @@ mod test {
             policies[&bytes.to_string()]["measure"].as_str(),
             Some("sum_orig_bytes")
         );
+        for (id, unit) in [(rdp, "ip"), (bytes, "ip"), (network, "owned_network")] {
+            let entry = &policies[&id.to_string()];
+            assert_eq!(entry["group_by_unit"].as_str(), Some(unit));
+            assert_eq!(entry["customer"].as_integer(), Some(i64::from(CUSTOMER)));
+        }
+        let entry = &policies[&network.to_string()];
+        assert_eq!(
+            entry["type"].as_str(),
+            Some("network_daily_activity_destination")
+        );
+        assert_eq!(entry["threat_role"].as_str(), Some("target"));
+        assert_eq!(
+            entry["models"].as_array().unwrap(),
+            &vec![toml::Value::from("time_of_week_deviation")]
+        );
 
         // Writing the completed document again changes nothing.
         set_hog(&f, f.node, Some(&expected), Some(&draft));
@@ -4635,10 +4859,10 @@ mod test {
         assert_eq!(f.store.recomplete_applied_documents().unwrap(), Vec::new());
 
         // Recompletion follows a change of a policy's value.
-        let old = f.policy(bytes);
+        let old = f.policy(network);
         let mut new: TimeSeriesGenerationPolicyUpdate = old.clone().into();
         new.utc_offset = 3_600;
-        f.table().update(bytes, &old.into(), &new).unwrap();
+        f.table().update(network, &old.into(), &new).unwrap();
         let recompleted = crate::complete_engine_document(
             AgentKind::SemiSupervised,
             &expected,

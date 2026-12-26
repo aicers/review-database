@@ -2101,6 +2101,16 @@ mod tests {
             "host_daily_rdp",
             "host_daily_external_inbound",
             "server_daily_external_rdp",
+            "network_daily_activity_source",
+            "network_daily_activity_destination",
+            "network_daily_sent_bytes",
+            "network_daily_response_bytes",
+            "network_daily_dns",
+            "network_daily_rdp_destination",
+            "network_daily_rdp_source",
+            "network_daily_http",
+            "network_daily_tls_source",
+            "network_daily_tls_destination",
         ];
         assert_eq!(
             crate::time_series_types().len(),
@@ -2108,13 +2118,14 @@ mod tests {
         );
         for id in trained.into_iter().chain(hog_only) {
             let model = format!("{SERIES_PREFIX}{id}");
-            let head = format!("{}source_sensors = {{}}\n", detector(&model));
+            let document = sourced(&model, r#"["43"]"#);
+            let head = format!("{document}source_sensors = {{ \"43\" = [\"s3\"] }}\n");
             let expected = if trained.contains(&id) {
                 format!("{head}\n{TIME_SERIES_SECTIONS}")
             } else {
                 head.clone()
             };
-            both(&detector(&model), &expected);
+            both(&document, &expected);
             assert_eq!(
                 trained.contains(&id),
                 crate::time_series_type::time_series_type(id)
