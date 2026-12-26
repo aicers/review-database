@@ -206,6 +206,26 @@ impl World {
             .unwrap();
     }
 
+    /// Returns the rows of the DUID `n`: their device, reason, whether they rest on a
+    /// shared MAC and their slots.
+    fn shown_to(&self, n: u8) -> BTreeSet<(Uuid, &'static str, bool, Vec<i64>)> {
+        let rows = self.rows_of(DAI_DUID_SIGHTINGS, CUSTOMER);
+        rows.iter()
+            .map(|(key, value)| (decode_sighting_key(key).unwrap(), value))
+            .filter(|((of, _), _)| *of == duid(n))
+            .map(|((_, (sighting, _)), value)| {
+                let reason = match sighting.reason {
+                    Reason::Client => "client",
+                    Reason::Disagreement { .. } => "seen",
+                    Reason::Shown => "shown",
+                };
+                let slots: Slots = deserialize(value).unwrap();
+                let slots = slots.iter().map(minute).collect();
+                (sighting.device, reason, sighting.shared, slots)
+            })
+            .collect()
+    }
+
     /// Returns every stored pair.
     fn stored_pairs(&self) -> Vec<DaiDuplicateCandidate> {
         let request = DaiPageRequest {
@@ -721,6 +741,105 @@ fn a_docking_station_with_endpoints_makes_no_pair() {
     }
 }
 
+/// Returns an office in which two PCs, the endpoints 2 and 3, share the adapter
+/// [`DOCK`] and the MACs 1, 4 and 5 have devices of their own, and the device that
+/// evidence of the adapter at [`V`] is of: that of endpoint 3, which is chosen for it, if
+/// `is_chosen`, and otherwise the one that holds its MAC.
+fn shared_adapter(is_chosen: bool) -> (World, Uuid) {
+    let mut w = office();
+    let [_, user] = [2, 3].map(|n: u8| {
+        let nics = [wired(n, Y), wired(DOCK, X)];
+        w.joins(n.into(), &nics, -300 + i64::from(n))
+    });
+    for n in [1, 4, 5] {
+        w.applied(A, &lease(n, X, -200, 86_400));
+    }
+    let holder = w.owner(DOCK);
+    assert_ne!(holder, user);
+    if is_chosen {
+        w.told(3, V, 0, 60);
+    }
+    (w, if is_chosen { user } else { holder })
+}
+
+#[test]
+fn a_disagreement_by_a_shared_mac_makes_no_pair_but_counts() {
+    for is_chosen in [false, true] {
+        let (w, device) = shared_adapter(is_chosen);
+        w.gives(&with_mac(1, 1, V, 0));
+        for time in [2, 7] {
+            w.seen(DOCK, Claimed, time);
+            let choice = w.evidence_at(V, time).choice.unwrap();
+            assert!(choice.is_shared());
+            assert_eq!(matches!(choice, MacChoice::Endpoint(_)), is_chosen);
+        }
+        assert_eq!(w.by(0), By::Mac);
+        assert_eq!(
+            w.shown_to(1),
+            [
+                (w.owner(1), "client", false, vec![0]),
+                (device, "seen", true, vec![0, 5]),
+            ]
+            .into()
+        );
+        assert_eq!(w.raised(60), [], "{is_chosen}");
+        // One by a MAC of its own does, as the third device.
+        for time in [12, 17] {
+            w.seen(4, Claimed, time);
+        }
+        assert_eq!(w.raised(60), [(1, 4)], "{is_chosen}");
+        // With one more, that of the shared MAC makes four.
+        w.seen(5, Claimed, 22);
+        assert_eq!(w.raised(60), [(1, 4)], "{is_chosen}");
+        w.seen(5, Claimed, 27);
+        assert_eq!(w.raised(60), [], "{is_chosen}");
+    }
+    // Without the shared MAC, these are three.
+    let (w, _) = shared_adapter(false);
+    w.gives(&with_mac(1, 1, V, 0));
+    for (mac, time) in [(4, 12), (4, 17), (5, 22), (5, 27)] {
+        w.seen(mac, Claimed, time);
+    }
+    assert_eq!(w.raised(60), [(1, 4), (1, 5)]);
+}
+
+#[test]
+fn a_disagreement_with_a_lease_by_a_shared_mac_makes_no_pair_but_counts() {
+    for is_chosen in [false, true] {
+        let (w, device) = shared_adapter(is_chosen);
+        w.gives(&with_mac(1, DOCK, V, 0));
+        assert_eq!(w.by(0), By::Mac);
+        let choice = w.evidence_at(V, 0).choice.unwrap();
+        assert!(choice.is_shared());
+        assert_eq!(matches!(choice, MacChoice::Endpoint(_)), is_chosen);
+        for time in [2, 7] {
+            w.seen(4, Claimed, time);
+            assert_eq!(w.evidence_at(V, time).choice, Some(MacChoice::NotShared));
+        }
+        assert_eq!(
+            w.shown_to(1),
+            [
+                (device, "client", true, vec![0]),
+                (w.owner(4), "seen", true, vec![0, 5]),
+            ]
+            .into()
+        );
+        assert_eq!(w.raised(60), [], "{is_chosen}");
+        // One with a lease by a MAC of its own does, of three devices.
+        w.happens(Release(1, 30));
+        w.gives(&with_mac(1, 1, V, 35));
+        for time in [37, 42] {
+            w.seen(4, Claimed, time);
+        }
+        assert_eq!(w.raised(60), [(1, 4)], "{is_chosen}");
+        // With one more seen in the first lease, they are four.
+        w.seen(5, Claimed, 12);
+        assert_eq!(w.raised(60), [(1, 4)], "{is_chosen}");
+        w.seen(5, Claimed, 17);
+        assert_eq!(w.raised(60), [], "{is_chosen}");
+    }
+}
+
 #[test]
 fn choosing_again_changes_the_rows_of_the_lease() {
     let mut w = office();
@@ -963,6 +1082,13 @@ fn an_exclusion_at_another_site_leaves_the_lease() {
     }
     w.apply(B, slot);
     assert_eq!(w.count(crate::tables::DAI_NDP_EXCLUSIONS), 1);
+    let by_5 = |slots| (w.owner(5), "shown", false, slots);
+    assert!(w.shown_to(1).contains(&by_5(vec![0])));
+    assert_eq!(w.raised(65), [(5, 6)]);
+    // Also when a late Reply has the lease written again.
+    w.gives(&given(1, V, 5));
+    assert_eq!(w.by(5), By::Ndp(5));
+    assert!(w.shown_to(1).contains(&by_5(vec![0, 5])));
     assert_eq!(w.raised(65), [(5, 6)]);
 }
 
