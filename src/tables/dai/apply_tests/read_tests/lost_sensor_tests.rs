@@ -443,9 +443,18 @@ impl Choices {
     }
 }
 
+/// Where a sensor of the customer is in a test.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Place {
+    Own,
+    /// Its node was removed at the time.
+    Removed(i64),
+    Lost,
+}
+
 /// Whatever the sites, the channels and the states are, the answers for the time
-/// before a sensor is lost, or comes back, are the same right before and right
-/// after it.
+/// before a sensor is removed or lost, or comes back, are the same right before and
+/// right after it.
 #[test]
 fn a_loss_and_a_return_change_no_answer_for_the_time_before() {
     let sensors = [("a", A), ("b", B), ("c", C), ("e", "piglet.e.example")];
@@ -510,23 +519,42 @@ fn a_loss_and_a_return_change_no_answer_for_the_time_before() {
             edges = collect(&f, &mut choices, index, LOSS, false);
         }
 
-        let mut lost = [false; 4];
-        for step in 0..6 {
+        let mut places = [Place::Own; 4];
+        for step in 0..10 {
             let now = LOSS + step * 2 * HOUR;
             let index = choices.below(sensors.len());
             let mut times: Vec<i64> = (1..150).map(|n| now - n * 67 * MINUTE).collect();
             times.extend(edges.iter().flat_map(|edge| [edge - 1, *edge, edge + 1]));
             times.retain(|time| *time < now);
+            let (name, place) = (sensors[index].0, places[index]);
+            let next = match (place, choices.below(2)) {
+                (Place::Own, 0) => Place::Removed(now),
+                (Place::Own, _) | (Place::Removed(_), 0) => Place::Lost,
+                (Place::Removed(_) | Place::Lost, _) => Place::Own,
+            };
+            if let (Place::Removed(removed), Place::Own) = (place, next) {
+                // It counts for the time since its removal too once it is back.
+                times.retain(|time| *time < removed);
+            }
             let read = || -> Vec<_> {
                 let answers = sites.iter().map(|site| gaps(&f, site, &times, now));
                 answers.collect()
             };
             let before = read();
-            let customer = if lost[index] { CUSTOMER } else { OTHER };
-            give(&f, sensors[index].0, customer, now);
-            assert_eq!(read(), before, "seed {seed}, step {step}, {customer}");
-            lost[index] = !lost[index];
-            if !lost[index] {
+            match (place, next) {
+                (_, Place::Removed(_)) => remove(&f, name, now),
+                (Place::Removed(_), Place::Own) => put(&f, name, CUSTOMER, now),
+                (Place::Removed(_), _) => put(&f, name, OTHER, now),
+                (_, Place::Own) => give(&f, name, CUSTOMER, now),
+                (_, Place::Lost) => give(&f, name, OTHER, now),
+            }
+            assert_eq!(
+                read(),
+                before,
+                "seed {seed}, step {step}, {place:?} {next:?}"
+            );
+            places[index] = next;
+            if next == Place::Own {
                 // What it collects once it is back.
                 edges = collect(&f, &mut choices, index, now + 90 * MINUTE, true);
             }
@@ -647,7 +675,8 @@ fn a_sensor_given_on_and_back_leaves_each_customer_its_own_gap() {
         each_kind(C, m(100) + 1, m(120))
     );
     let mut own = each_kind(C, LOSS - 10 * MINUTE + 1, LOSS);
-    own.extend(each_kind(C, m(130) + 1, m(160)));
+    // No site lists it, so it counts until its node was removed.
+    own.extend(each_kind(C, m(130) + 1, m(150)));
     own.sort_unstable_by_key(|(_, kind, start, _)| {
         (super::super::super::kind_number(*kind), *start)
     });
@@ -680,15 +709,15 @@ fn a_removal_alone_changes_nothing_and_a_later_move_reaches_back_no_further() {
             times.iter().map(|time| *time >= back).collect::<Vec<_>>()
         );
 
-        // It is read as long as a site lists it, and not if none does.
+        // It is read as long as a site lists it. If none does, it is no sensor of
+        // the present, and the answers for the time before stay.
         remove(&f, name, now);
+        assert_eq!(gaps(&f, site, &times, now), is_gap);
         if listed {
             assert_eq!(status(&f, CUSTOMER, now), with_node);
-            assert_eq!(gaps(&f, site, &times, now), is_gap);
         } else {
             assert!(!status_sensors(&f, CUSTOMER, now).contains(&sensor.to_string()));
             assert_none(&status_gaps(&f, CUSTOMER, now));
-            assert!(!gaps(&f, site, &times, now).contains(&true));
         }
 
         for moved in [now, back + 7 * DAY] {
@@ -704,11 +733,167 @@ fn a_removal_alone_changes_nothing_and_a_later_move_reaches_back_no_further() {
                 .into_iter()
                 .filter(|gap| !before.contains(gap))
                 .collect();
-            let start = if moved == now { back } else { now + 2 };
-            assert_eq!(added, each_kind(sensor, start, moved), "{listed} {moved}");
+            // Without a site that lists it, it counts until its node was removed.
+            let expected = match (moved == now, listed) {
+                (true, _) => each_kind(sensor, back, now),
+                (false, true) => each_kind(sensor, now + 2, moved),
+                (false, false) => Vec::new(),
+            };
+            assert_eq!(added, expected, "{listed} {moved}");
             assert_eq!(gaps(&f, site, &times, now), is_gap, "{listed} {moved}");
         }
     }
+}
+
+/// A sensor of the default site is known by its node alone, and by the history once
+/// that is removed.
+#[test]
+fn a_move_after_a_removal_changes_no_answer_of_an_unlisted_sensor() {
+    let since = LOSS - 20 * MINUTE;
+    for (moved, other_on) in [
+        (LOSS, true),
+        (LOSS + HOUR, false),
+        (LOSS + HOUR, true),
+        (LOSS + 7 * DAY, true),
+    ] {
+        let (f, default, east) = three(other_on);
+        give(&f, "b", OTHER, m(-500));
+        collected(&f, A, LOSS, LOSS);
+        collected(&f, C, since, LOSS);
+        set_gap(&f, C, Kind::Kerberos, m(0), m(5));
+        let all = |end| {
+            let hours = (1..48).map(|n| end - n * HOUR);
+            minutes_before(LOSS + 5 * MINUTE)
+                .into_iter()
+                .chain(hours)
+                .filter(move |time| *time < end)
+                .collect::<Vec<_>>()
+        };
+        let read = |end, now| [&default, &east].map(|site| gaps(&f, site, &all(end), now));
+        let before = read(LOSS, LOSS);
+        for (index, time) in all(LOSS).iter().enumerate() {
+            let is_gap = (m(0)..m(5)).contains(time) || *time > since;
+            assert_eq!(before[0][index], is_gap, "{time}");
+        }
+        remove(&f, "c", LOSS);
+        assert_eq!(read(LOSS, LOSS), before, "{moved}");
+
+        // Nothing depends on it from its removal on.
+        let after: Vec<i64> = (0..60).map(|n| LOSS + n * MINUTE).collect();
+        assert!(!gaps(&f, &default, &after, moved).contains(&true));
+        assert!(!status_sensors(&f, CUSTOMER, moved).contains(&C.to_string()));
+
+        let right_before = read(moved, moved);
+        assert!(right_before[0].contains(&true));
+        put(&f, "c", OTHER, moved);
+        assert_eq!(read(moved, moved), right_before, "{moved}");
+        assert!(!gaps(&f, &default, &after, moved).contains(&true));
+        let named = BTreeSet::from([C.to_string()]);
+        for time in [m(2), since + 1, LOSS - 1] {
+            assert_eq!(gap_sensors(&f, &default, time, moved), named, "{moved}");
+        }
+        let mut own = each_kind(C, since + 1, LOSS);
+        own.insert(1, (C.to_string(), Kind::Kerberos, m(0), m(5)));
+        assert_eq!(status_gaps(&f, CUSTOMER, moved), own, "{moved}");
+        assert_none(&status_gaps(&f, OTHER, moved));
+    }
+}
+
+/// The removal is the end of what a sensor counts for also if a site listed it until
+/// later, and if its host got another name.
+#[test]
+fn a_sensor_that_is_listed_no_more_counts_until_its_node_was_removed() {
+    for renamed in [false, true] {
+        let (f, _, east) = three(true);
+        give(&f, "b", OTHER, m(-500));
+        collected(&f, A, m(40), LOSS);
+        let times = minutes_before(LOSS);
+        let before = gaps(&f, &east, &times, LOSS);
+        assert!(before.contains(&true));
+        if renamed {
+            edit(&f, "a", LOSS, |profile| {
+                profile.hostname = "new.example".to_string();
+            });
+        } else {
+            remove(&f, "a", LOSS);
+        }
+        let update = DaiSiteUpdate {
+            sensors: Some(&[]),
+            ..DaiSiteUpdate::default()
+        };
+        let unlisted = LOSS + HOUR;
+        f.dai()
+            .update_site(CUSTOMER, &east, &update, &unlisted)
+            .unwrap();
+        let now = unlisted + HOUR;
+        let read = || {
+            (
+                gaps(&f, &east, &times, now),
+                gaps(&f, &east, &[LOSS, LOSS + MINUTE, unlisted], now),
+            )
+        };
+        let expected = (before, vec![false; 3]);
+        assert_eq!(read(), expected, "{renamed}");
+        put(&f, "n", OTHER, now);
+        edit(&f, "n", now, |profile| {
+            profile.hostname = "a.example".to_string();
+        });
+        assert_eq!(read(), expected, "{renamed}");
+        assert_eq!(
+            status_gaps(&f, CUSTOMER, now),
+            each_kind(A, m(40) + 1, LOSS)
+        );
+    }
+}
+
+/// What a sensor had not delivered before its removal is never delivered, so no
+/// address waits for it.
+#[test]
+fn a_removed_sensor_that_no_site_lists_holds_back_no_active_query() {
+    let (f, default, _) = three(true);
+    give(&f, "b", OTHER, m(-500));
+    query(&f, &default);
+    collected(&f, C, LOSS - HOUR, LOSS);
+    let now = LOSS + HOUR;
+    set_activity(&f, &default, "10.0.0.1", LOSS - 30 * MINUTE, now);
+    let read = || {
+        let targets = f
+            .store
+            .dai_active_query_targets(CUSTOMER, &default, now, 10)
+            .unwrap();
+        let sites = status(&f, CUSTOMER, now).sites;
+        let site = sites.into_iter().find(|site| site.site == default).unwrap();
+        (targets.len(), site.active_query.waiting_ips)
+    };
+    assert_eq!(read(), (0, 0));
+    remove(&f, "c", LOSS);
+    assert_eq!(read(), (1, 1));
+    assert_eq!(
+        gaps(&f, &default, &[LOSS - MINUTE, LOSS], now),
+        [true, false]
+    );
+    put(&f, "c", OTHER, now);
+    assert_eq!(read(), (1, 1));
+}
+
+/// A sensor that was a storage sensor when its node was removed counts for no time,
+/// before a move and after it.
+#[test]
+fn a_removed_storage_sensor_makes_no_gap() {
+    let (f, default, _) = three(true);
+    give(&f, "b", OTHER, m(-500));
+    collected(&f, C, m(40), LOSS);
+    set_gap(&f, C, Kind::Kerberos, m(0), m(5));
+    let times = minutes_before(LOSS);
+    assert!(gaps(&f, &default, &times, LOSS).contains(&true));
+    super::storage_tests::set_agents(&f, "c", &[super::storage_tests::STORAGE]);
+    let is_complete = || !gaps(&f, &default, &times, LOSS).contains(&true);
+    assert!(is_complete());
+    remove(&f, "c", LOSS);
+    assert!(is_complete());
+    put(&f, "c", OTHER, LOSS);
+    assert!(is_complete());
+    assert_none(&gap_rows(&f, CUSTOMER).concat());
 }
 
 #[test]

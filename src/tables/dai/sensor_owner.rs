@@ -59,6 +59,17 @@ impl SensorOwners {
             .filter(move |(_, owner)| *owner == customer)
             .map(|(name, _)| name)
     }
+
+    /// Returns the sensors that belong to `customer` now by their latest entry
+    /// alone, since no node gives them, in name order.
+    pub(super) fn left_to(&self, customer: u32) -> impl Iterator<Item = &str> {
+        self.latest
+            .iter()
+            .filter(move |(name, latest)| {
+                latest.customer_id == Some(customer) && self.given.customer(name).is_none()
+            })
+            .map(|(name, _)| name.as_str())
+    }
 }
 
 impl Dai<'_> {

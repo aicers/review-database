@@ -174,7 +174,7 @@ impl Dai<'_> {
     pub(crate) fn collection_status(&self, customer: u32, now: i64) -> Result<DaiCollectionStatus> {
         let snapshot = self.db.snapshot();
         let view = self.customer_view(&snapshot, customer)?;
-        let collections = self.collections(&snapshot, &view)?;
+        let collections = self.present_collections(&snapshot, &view)?;
         let gap_kinds = gap_kinds(&view.settings);
 
         let mut sites = Vec::with_capacity(view.sites.len());

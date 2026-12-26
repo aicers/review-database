@@ -796,12 +796,12 @@ fn only_a_move_changes_the_state() {
     // Removed, and added again for the same customer.
     replace_node(f.db(), "c", CUSTOMER, MOVE);
     assert_eq!(f.state_rows(), before);
-    // Renamed for the same customer.
+    // Renamed for the same customer, and back.
     edit_node(f.db(), "c", MOVE, |profile| {
         profile.hostname = "c2.example".to_string();
     })
     .unwrap();
-    assert_eq!(f.state_rows(), before);
+    assert_eq!(f.sensor_state(C).removed, Some(MOVE));
     edit_node(f.db(), "c", MOVE, |profile| {
         profile.hostname = "c.example".to_string();
     })
@@ -812,10 +812,53 @@ fn only_a_move_changes_the_state() {
         .put(&node("n", OTHER, "n.example"))
         .unwrap();
     assert_eq!(f.state_rows(), before);
-    // A removal alone.
+    // A removal alone leaves its time, and nothing else, until the node is back.
     let id = node_named(f.db(), "c").id;
     node_table(f.db(), MOVE).remove(id).unwrap();
+    assert_ne!(f.state_rows(), before);
+    let state = f.sensor_state(C);
+    assert_eq!(state.removed, Some(MOVE));
+    let dai = f.dai();
+    let without = SensorState {
+        removed: None,
+        ..state
+    };
+    let put = |state: &SensorState| dai.write(|txn| dai.put_sensor_state(txn, C, state));
+    put(&without).unwrap();
     assert_eq!(f.state_rows(), before);
+    put(&SensorState {
+        removed: Some(MOVE),
+        ..without
+    })
+    .unwrap();
+    node_table(f.db(), at(60))
+        .put(&node("c", CUSTOMER, "c.example"))
+        .unwrap();
+    assert_eq!(f.state_rows(), before);
+}
+
+/// A send that finishes before the removal commits is in the state it leaves.
+#[test]
+fn a_removal_racing_a_store_keeps_both() {
+    let f = setup();
+    f.cursors(&[C], at(0));
+    let mut batch = f.batch(C, Kind::DhcpLease, at(0), Vec::new());
+    batch.last_record_time = Some(at(4));
+    let attempts = std::cell::Cell::new(0);
+    let id = node_named(f.db(), "c").id;
+    let mut nodes = node_table(f.db(), MOVE);
+    nodes.set_before_commit_hook(Some(Box::new(|| {
+        attempts.set(attempts.get() + 1);
+        if attempts.get() == 1 {
+            f.stored(&batch, at(6));
+        }
+        Ok(())
+    })));
+    nodes.remove(id).unwrap();
+    assert_eq!(attempts.get(), 2);
+    let state = f.sensor_state(C);
+    assert_eq!(state.last_record_time, Some(at(4)));
+    assert_eq!(state.removed, Some(MOVE));
 }
 
 #[test]
@@ -839,6 +882,8 @@ fn a_node_write_that_does_not_commit_changes_nothing() {
     let mut nodes = node_table(f.db(), MOVE);
     nodes.set_before_commit_hook(Some(Box::new(|| anyhow::bail!("the disk is full"))));
     assert!(nodes.update(node.id, &old, &new).is_err());
+    assert_eq!(f.dump(), before);
+    assert!(nodes.remove(node.id).is_err());
     assert_eq!(f.dump(), before);
 }
 

@@ -1550,13 +1550,13 @@ mod tests {
     const RETIRED_COUNT_FAMILIES: [&str; 2] =
         ["engine exclusion counts", "signature truncation daily"];
     /// The family of the evidence gaps of each customer, which every backup of
-    /// the `0.104.0` release and earlier lacks.
+    /// the `0.105.0` release and earlier lacks.
     const SENSOR_GAP_FAMILY: &str = "dai sensor gaps";
     /// The family that held them until then, without a customer. Its rows cannot
     /// be read any more.
     const RETIRED_GAP_FAMILY: &str = "dai catchup gaps";
     /// The family of the times in which customers had sensors they lost, which
-    /// every backup of the `0.104.0` release and earlier lacks.
+    /// every backup of the `0.105.0` release and earlier lacks.
     const SENSOR_DEPARTURE_FAMILY: &str = "dai sensor departures";
     /// The family of the removed triage responses, which every backup of the
     /// `0.104.0` release and earlier has.

@@ -17,6 +17,11 @@
 //!   a site only if no other sensor is recent or has a later record. Were the lost
 //!   one forgotten, a quiet one that decided nothing until then would turn the
 //!   answers for all the time since it fell silent into evidence gaps.
+//!
+//! A removal of the node is no loss, and the customer can add it again. But a sensor
+//! that no site lists is known by its node alone, so the state keeps the time of the
+//! removal. The sensor counts until then, and if it is lost later, that is where what
+//! it had not delivered ends.
 
 use std::collections::BTreeSet;
 
@@ -32,7 +37,10 @@ use super::{
     sensor_key,
     view::{CustomerView, SensorCollection, gap_kinds, is_recent},
 };
-use crate::{EXCLUSIVE, tables::sensor_customer::LostSensor};
+use crate::{
+    EXCLUSIVE,
+    tables::sensor_customer::{LostSensor, SensorHost},
+};
 
 /// The stored value of a `dai sensor departures` row.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -135,15 +143,18 @@ impl Dai<'_> {
             .nodes()?
             .readable_sensor_names_with_storage_in_snapshot(&snapshot, customer)?;
         let view = self.customer_view_with(&snapshot, customer, names)?;
-        let is_storage = view.storage.contains(sensor);
-        // The customer may have known the sensor only by channels that left.
+        // A storage sensor is none that counts, nor is one that nothing tells of:
+        // no node gives it, no site lists it, and no removal is known.
+        let counts = view.has_sensor(sensor);
+        // The customer may have known the sensor only by channels that left, or by a
+        // node that was removed.
         let end = view
             .known_until(sensor)
             .map_or(lost.time, |until| until.min(lost.time));
 
         let mut missing = Vec::new();
         let mut counted = Vec::new();
-        if settings.device_account_identification && !is_storage {
+        if settings.device_account_identification && counts {
             let gap_kinds = gap_kinds(&settings);
             let collection = self.collection(&ForUpdate(txn), sensor, &settings, &gap_kinds)?;
             if let Some(last_record_time) = collection.last_record_time
@@ -166,14 +177,15 @@ impl Dai<'_> {
             let mut stored = self.gaps_for_update(txn, customer, sensor, kind, &scanned)?;
             // Those of a time before are complete.
             stored.retain(|(start, _)| *start >= lost.since);
-            // A storage sensor makes no gap, and this would bring its old ones back.
-            let kept: Vec<(i64, i64)> = if is_storage {
-                Vec::new()
-            } else {
+            // One that doesn't count makes no gap, and this would bring its old ones
+            // back.
+            let kept: Vec<(i64, i64)> = if counts {
                 stored
                     .iter()
                     .map(|(start, stored_end)| (*start, end.min(*stored_end)))
                     .collect()
+            } else {
+                Vec::new()
             };
             let missing = if counted.contains(&kind) {
                 missing.as_slice()
@@ -196,6 +208,47 @@ impl Dai<'_> {
                 let key = gap_key(customer, sensor, kind, *start);
                 Self::put_row(txn, &self.sensor_gaps, &key, row)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Notes, within `txn`, the transaction of the node write after which no node
+    /// gives the sensor name of `host` any more, the time `now` of the write in the
+    /// state of the sensor, if it has one.
+    pub(in crate::tables) fn note_sensor_removal(
+        &self,
+        txn: &Txn<'_>,
+        host: &SensorHost,
+        now: impl FnOnce() -> Result<i64>,
+    ) -> Result<()> {
+        let sensor = host.name.as_str();
+        let state: Option<SensorState> =
+            Self::value_in(&ForUpdate(txn), &self.sensor_state, &sensor_key(sensor))?;
+        let Some(mut state) = state else {
+            return Ok(());
+        };
+        // The write is not committed, so this is the role right before it.
+        let is_storage = self
+            .nodes()?
+            .readable_sensor_names_with_storage_in_snapshot(&self.db.snapshot(), host.customer_id)?
+            .storage
+            .contains(sensor);
+        state.removed = if is_storage { None } else { Some(now()?) };
+        self.put_sensor_state(txn, sensor, &state)
+    }
+
+    /// Takes, within `txn`, the transaction of the node write from which on a node
+    /// gives `sensor` again, the time of the last removal out of its state.
+    pub(in crate::tables) fn forget_sensor_removal(
+        &self,
+        txn: &Txn<'_>,
+        sensor: &str,
+    ) -> Result<()> {
+        let state: Option<SensorState> =
+            Self::value_in(&ForUpdate(txn), &self.sensor_state, &sensor_key(sensor))?;
+        if let Some(mut state) = state.filter(|state| state.removed.is_some()) {
+            state.removed = None;
+            self.put_sensor_state(txn, sensor, &state)?;
         }
         Ok(())
     }

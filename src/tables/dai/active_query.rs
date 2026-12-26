@@ -624,7 +624,7 @@ impl Dai<'_> {
                 return Ok(Vec::new());
             }
             let view = self.customer_view(&snapshot, customer)?;
-            let collections = self.collections(&snapshot, &view)?;
+            let collections = self.present_collections(&snapshot, &view)?;
             self.active_query_targets_in(&snapshot, &view, &collections, token, now, max)
         })
     }

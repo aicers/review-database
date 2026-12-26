@@ -144,8 +144,10 @@ fn the_collection_status_lists_a_sensor_at_the_sites_of_its_channels() {
 }
 
 /// Removes A's node, so nothing but a channel names A for [`CUSTOMER`].
+/// Removes the node of A long before the times the tests ask for.
 fn remove_a(f: &Fixture) {
-    let nodes = f.store.node_map();
+    let mut nodes = f.store.node_map();
+    nodes.set_clock(m(-600));
     let old = nodes
         .iter(rocksdb::Direction::Forward, None)
         .map(Result::unwrap)

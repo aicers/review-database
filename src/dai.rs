@@ -71,9 +71,10 @@
 //!   [`Store::dai_collection_status`], the targets of
 //!   [`Store::dai_active_query_targets`] and the sites of
 //!   [`Store::dai_range_candidates`]. A sensor that no node gives any more counts
-//!   in the same way while a site lists it or a channel of it. If it is known by
-//!   its channels only, and none is listed any more, it counts for the times
-//!   before the removal of its last channel took effect, and for no later time.
+//!   in the same way while a site lists it or a channel of it. Once none does, as
+//!   none ever did for a sensor of the default site, it counts for the times before
+//!   its node was removed or, if that is later, before the removal of its last
+//!   channel took effect, and for no later time.
 //! - **Whose a sensor is.** A sensor counts as a customer's only in the time in
 //!   which it belonged to it, whatever the sites and channels of the customer still
 //!   name; see "Moving a sensor to another customer" below.
@@ -255,9 +256,15 @@
 //! - **A sensor that returned** is the customer's again from then on. For the time in
 //!   between it decides nothing, and for the time before, only the gaps do.
 //! - **A removal alone** is no loss. While no node gives the sensor, its state and its
-//!   gaps are read as long as a site lists it. They are not read if none does, as for a
-//!   sensor of the default site. If it then moves, the gaps are read again, and what
-//!   was not delivered until the move becomes one.
+//!   gaps are read as long as a site lists it. If none does, as for a sensor of the
+//!   default site, they decide only the answers for the time before the removal, which
+//!   so stay as they were: [`Store::dai_collection_status`] shows neither the sensor
+//!   nor its gaps, and it holds back no target of
+//!   [`Store::dai_active_query_targets`]. If it then moves, what it had not delivered
+//!   until the removal becomes a gap, and nothing of the time since. The time of the
+//!   removal is not known if the agent was deleted through
+//!   [`Store::agents_map`] and not by a write of the node. Such a sensor, like one that
+//!   was a storage sensor then, counts for no time and leaves no gap.
 //!
 //! # Host evidence
 //!
@@ -7764,7 +7771,8 @@ impl Store {
     /// fixed IPs, resolution progress and the one-day or seven-day re-query windows. The
     /// progress is that of the sensors that belong to the site, by their own site or by a
     /// listed channel, without the storage sensors, as [`dai_resolve`](Self::dai_resolve)
-    /// tells them.
+    /// tells them, and without a sensor that counts only for the time before its node
+    /// was removed.
     /// Orders never-queried addresses first, then oldest query, latest activity and IP.
     /// Writes no selection state. Times are UTC nanoseconds since the UNIX epoch.
     ///

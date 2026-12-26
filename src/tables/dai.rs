@@ -22,8 +22,8 @@
 //!   save, reads for update and increments;
 //! - `dai sensor state`: the configuration epoch, the configuration hash and
 //!   the observation state (last record and store times, next mark number,
-//!   first cursor time, last move to another customer) of each sensor, keyed
-//!   by sensor name; see `sensor_move`.
+//!   first cursor time, last move to another customer, last removal of its node)
+//!   of each sensor, keyed by sensor name; see `sensor_move` and `lost_sensor`.
 //!
 //! Thirteen more hold the observations agents send and the agents' read
 //! positions; see `cursor` (the restore generation and the cursors),
@@ -1214,6 +1214,10 @@ struct SensorState {
     /// The last move of the sensor name to another customer, or `None` if it
     /// never moved.
     moved: Option<sensor_move::SensorMove>,
+    /// Since when no node gives the sensor name any more. `None` while one does, if
+    /// none ever did, and if the sensor was a storage sensor then, which counts for
+    /// no time.
+    removed: Option<i64>,
 }
 
 impl SensorState {

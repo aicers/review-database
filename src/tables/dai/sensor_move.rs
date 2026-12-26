@@ -85,7 +85,7 @@ impl Dai<'_> {
     /// It stores the move, increments the configuration epoch, sets every existing
     /// cursor row to the border as one that is created there, sets the first
     /// cursor time, if there is one, to `time`, and clears the last record and
-    /// store times. It reads no observation, and leaves the gaps, each of which
+    /// store times and the last removal. It reads no observation, and leaves the gaps, each of which
     /// names its customer.
     ///
     /// A store of a part that finishes a send writes the sensor state, and a
@@ -104,6 +104,7 @@ impl Dai<'_> {
         state.last_store_time = None;
         state.first_cursor_time = state.first_cursor_time.map(|_| time);
         state.moved = Some(moved);
+        state.removed = None;
         self.put_sensor_state(txn, sensor, &state)?;
         for kind in KINDS {
             if self.cursor_in(txn, sensor, kind)?.is_some() {

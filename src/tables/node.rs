@@ -405,7 +405,9 @@ impl<'d> Table<'d> {
     /// a customer loses a name by it, what its device identification had not
     /// received from the sensor becomes evidence gaps of that customer, and if the
     /// name moves to another customer, the device identification of the sensor
-    /// starts anew.
+    /// starts anew. If no node gives the name of `before` any more, the state of the
+    /// sensor keeps the time of that until a node gives the name again. So `txn`
+    /// holds the write already.
     fn record_sensor_host(
         &self,
         txn: &rocksdb::Transaction<OptimisticTransactionDB>,
@@ -415,7 +417,11 @@ impl<'d> Table<'d> {
         let changes = self
             .sensor_customers
             .record(txn, before, after, || self.now())?;
-        if changes.lost.is_empty() && changes.moved.is_none() {
+        let given_before = before.filter(|host| host.has_sensor);
+        let given_after = after.filter(|host| host.has_sensor);
+        let is_same_name =
+            given_before.map(|host| &host.name) == given_after.map(|host| &host.name);
+        if changes.lost.is_empty() && changes.moved.is_none() && is_same_name {
             return Ok(());
         }
         let dai = Dai::open(self.node.raw().db())
@@ -426,6 +432,19 @@ impl<'d> Table<'d> {
         }
         if let Some((after, time)) = after.zip(changes.moved) {
             dai.start_sensor_anew(txn, &after.name, time)?;
+        }
+        if is_same_name {
+            return Ok(());
+        }
+        // A name the write closed is nobody's, so it counts for no customer.
+        if let Some(removed) = given_before
+            && !changes.lost.iter().any(|lost| lost.name == removed.name)
+            && !self.gives_sensor_name_in_transaction(txn, &removed.name)?
+        {
+            dai.note_sensor_removal(txn, removed, || self.now())?;
+        }
+        if let Some(added) = given_after {
+            dai.forget_sensor_removal(txn, &added.name)?;
         }
         Ok(())
     }
@@ -999,7 +1018,6 @@ impl<'d> Table<'d> {
                 return Err(self.node.raw().absence::<Inner>(&txn, id, "No such id"));
             };
             let before = self.sensor_host(&txn, id, inner.profile.as_ref(), &inner.agents)?;
-            self.record_sensor_host(&txn, before.as_ref(), None)?;
             for agent in &inner.agents {
                 let mut key = id.to_be_bytes().to_vec();
                 key.extend(agent.as_bytes());
@@ -1011,6 +1029,7 @@ impl<'d> Table<'d> {
                 key.extend(external_service.as_bytes());
                 self.external_service.delete_with_transaction(&key, &txn)?;
             }
+            self.record_sensor_host(&txn, before.as_ref(), None)?;
             // The id is retired rather than freed, so no later node is given
             // it.
             let key = self.node.raw().deactivate_with_transaction(id, &txn)?;
