@@ -27,10 +27,10 @@ use super::{
     sensor_customer::SensorHost,
 };
 use crate::{
-    Agent, AgentKind, EXCLUSIVE, ExternalService, Indexable, IndexedMap, IndexedMapUpdate,
-    IndexedTable, Iterable, Map, Table as CrateTable, UniqueKey, collections::Indexed,
-    model_guard::InstanceRecords, timestamp::ts_nanoseconds_saturating, training::INSTANCE_REMOVED,
-    types::FromKeyValue,
+    Agent, AgentKind, EXCLUSIVE, EntryError, ExternalService, Indexable, IndexedMap,
+    IndexedMapUpdate, IndexedTable, Iterable, Map, Table as CrateTable, UniqueKey,
+    collections::Indexed, model_guard::InstanceRecords, timestamp::ts_nanoseconds_saturating,
+    training::INSTANCE_REMOVED, types::FromKeyValue,
 };
 
 #[derive(
@@ -788,6 +788,9 @@ impl<'d> Table<'d> {
     ///
     /// # Errors
     ///
+    /// Returns [`EntryError::Empty`] inside the error if the name is empty, and
+    /// [`EntryError::Taken`] if a node has it.
+    ///
     /// Returns an error if the database operation fails or if the hostname is already in use.
     ///
     /// Returns an error, and stores nothing, if an engine agent's `config`
@@ -945,15 +948,14 @@ impl<'d> Table<'d> {
     ///
     /// # Errors
     ///
-    /// Returns an error if no node has the `id` or the database operation
-    /// fails.
+    /// Returns [`EntryError::NotFound`] inside the error if no node has the
+    /// `id`. Returns an error if the database operation fails.
     pub fn remove(&self, id: u32) -> Result<(Vec<u8>, Vec<String>, Vec<String>)> {
         crate::util::retry_on_contention(|| {
             let txn = self.node.raw().db().transaction();
-            let inner: Inner = self
-                .node
-                .get_by_id_in_transaction(id, &txn)?
-                .ok_or_else(|| anyhow::anyhow!("No such id"))?;
+            let Some(inner) = self.node.get_by_id_in_transaction(id, &txn)? else {
+                return Err(self.node.raw().absence::<Inner>(&txn, id, "No such id"));
+            };
             let before = self.sensor_host(&txn, id, inner.profile.as_ref(), &inner.agents)?;
             self.record_sensor_host(&txn, before.as_ref(), None)?;
             for agent in &inner.agents {
@@ -1027,7 +1029,16 @@ impl<'d> Table<'d> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the `id` is invalid, the database operation fails, or if the hostname is already in use.
+    /// Returns an [`EntryError`] inside the error, and changes nothing:
+    /// `Empty` if the new name is empty; `NotFound` if no node has the `id`,
+    /// or an agent or external service changed from `old` is not stored;
+    /// `Changed` if the stored node, or such an agent or external service, is
+    /// not the one in `old`; `Taken` if another node has the new name. The
+    /// node is checked before its agents, and these before its external
+    /// services.
+    ///
+    /// Returns an error, and changes nothing, if the database operation
+    /// fails, or if the hostname is already in use.
     ///
     /// Returns an error, and changes nothing, if an engine agent's added or
     /// changed `config` fails completion; the error carries the
@@ -1362,7 +1373,7 @@ impl<'d> Table<'d> {
             // Node observes the same snapshot that ultimately commits.
             let existing_inner: Inner = match self.node.get_by_id_in_transaction(id, &txn)? {
                 Some(inner) => inner,
-                None => bail!("no such id"),
+                None => return Err(self.node.raw().absence::<Inner>(&txn, id, "no such id")),
             };
 
             let before = self.sensor_host(
@@ -1376,6 +1387,9 @@ impl<'d> Table<'d> {
 
             self.node
                 .update_with_transaction(id, &old_inner, &new_inner, &txn)?;
+
+            #[cfg(test)]
+            super::run_hook(super::HookPoint::NodeParts, self.node.raw().db());
 
             // Process Agent diffs within the same transaction
             let mut old_agents: HashMap<_, _> = old.agents.iter().map(|a| (&a.key, a)).collect();
@@ -1438,7 +1452,7 @@ impl<'d> Table<'d> {
                         stored_agents.insert(written.row.key.clone(), written.row);
                     }
                     Err(e) => {
-                        return Err(e);
+                        return Err(self.part_refusal(id, &existing_inner, e));
                     }
                 }
             }
@@ -1484,7 +1498,8 @@ impl<'d> Table<'d> {
                 let mut new_es = (*new_es).clone();
                 new_es.node_id = id;
                 self.external_service
-                    .update_with_transaction(&old_es, &new_es, &txn)?;
+                    .update_with_transaction(&old_es, &new_es, &txn)
+                    .map_err(|e| self.part_refusal(id, &existing_inner, e))?;
             }
 
             self.write_engine_documents(&txn, id, new, documents)?;
@@ -1536,6 +1551,24 @@ impl<'d> Table<'d> {
         })
     }
 
+    /// Returns `error`, met while an update of the node `id` wrote one of its
+    /// agents or external services, or a conflict if it is a refusal and the
+    /// node is no longer `read`, as the update read it before.
+    ///
+    /// The node and its parts are read one after the other. If somebody else
+    /// changes them together in between, the refusal is that of the node. A
+    /// commit would find the conflict; a refusal never gets there.
+    fn part_refusal(&self, id: u32, read: &Inner, error: anyhow::Error) -> anyhow::Error {
+        if !error.is::<EntryError>() {
+            return error;
+        }
+        match self.node.get_by_id(id) {
+            Ok(Some(now)) if now.value() == read.value() => error,
+            Ok(_) => crate::util::conflict("the node changed while its parts were read"),
+            Err(error) => error,
+        }
+    }
+
     /// Updates the status of an agent specified by `agent_key`, which belongs to the node whose
     /// hostname matches the given `hostname`.
     ///
@@ -1567,16 +1600,17 @@ impl<'d> Table<'d> {
         let node =
             target_node.ok_or_else(|| anyhow::anyhow!("No node found for hostname: {hostname}"))?;
 
-        let agent = node
-            .agents
-            .iter()
-            .find(|agent| agent.key == agent_key)
-            .ok_or_else(|| {
-                anyhow::anyhow!("No agent found with key: {agent_key} for hostname: {hostname}")
-            })?;
-        let mut updated_agent = agent.clone();
-        updated_agent.status = new_status;
-        self.agent.update(agent, &updated_agent)
+        #[cfg(test)]
+        super::run_hook(super::HookPoint::EntryRead, self.node.raw().db());
+
+        let updated = match node.agents.iter().find(|agent| agent.key == agent_key) {
+            Some(agent) => self.agent.set_status(&agent.unique_key(), new_status)?,
+            None => false,
+        };
+        if !updated {
+            bail!("No agent found with key: {agent_key} for hostname: {hostname}");
+        }
+        Ok(())
     }
 }
 
@@ -4018,5 +4052,244 @@ mod test {
         assert_eq!(invalid_agents, Vec::<String>::new());
         assert_eq!(after.profile, Some(profile));
         assert_eq!(after.agents, node.agents);
+    }
+
+    /// The caller gives no old agent, so a write of it between the read and
+    /// the update is kept rather than refused, and one that is gone is
+    /// reported as one that was never there.
+    #[test]
+    fn a_status_update_racing_another_write_has_no_shared_refusal() {
+        use crate::tables::{HookPoint, set_hook};
+
+        const HOSTNAME: &str = "host.example.com";
+        for point in [HookPoint::EntryRead, HookPoint::EntryCommit] {
+            let (_permit, store) = setup_store();
+            let mut table = store.node_map();
+            let id = table.put(&host_address_node("host")).unwrap();
+            let agent = stored_node(&table, id).agents.remove(0);
+            let key = agent.key.clone();
+
+            let mut other = agent.clone();
+            other.installed_version = Some("1.2.3".to_string());
+            let hook_other = other.clone();
+            set_hook(point, move |db| {
+                let table = CrateTable::<Agent>::open(db).unwrap();
+                table.update(&agent, &hook_other).unwrap();
+            });
+            table
+                .update_agent_status_by_hostname(HOSTNAME, &key, Status::Disabled)
+                .unwrap();
+            other.status = Status::Disabled;
+            assert_eq!(table.agent.get(id, &key).unwrap(), Some(other));
+
+            let hook_key = key.clone();
+            set_hook(point, move |db| {
+                let table = CrateTable::<Agent>::open(db).unwrap();
+                table.delete(id, &hook_key).unwrap();
+            });
+            let error = table
+                .update_agent_status_by_hostname(HOSTNAME, &key, Status::Enabled)
+                .unwrap_err();
+            assert!(!error.is::<EntryError>(), "{error:?}");
+            assert_eq!(
+                error.to_string(),
+                format!("No agent found with key: {key} for hostname: {HOSTNAME}")
+            );
+            assert_eq!(table.agent.get(id, &key).unwrap(), None);
+        }
+    }
+
+    /// A lifecycle this build does not know reads as `Unknown`, and a status
+    /// update does not store that over it.
+    #[test]
+    fn a_status_update_keeps_what_it_cannot_store_back() {
+        use crate::tables::Value;
+
+        let (_permit, store) = setup_store();
+        let mut table = store.node_map();
+        let id = table.put(&host_address_node("host")).unwrap();
+        let mut agent = stored_node(&table, id).agents.remove(0);
+        let row = agent.value();
+        agent.lifecycle = Lifecycle::Unknown;
+        let unknown = agent.value();
+        // The two rows differ in the byte of the lifecycle alone.
+        let mut newer = unknown.clone();
+        let at = row.iter().zip(&unknown).position(|(a, b)| a != b).unwrap();
+        *newer.get_mut(at).unwrap() = 7;
+        let key = agent.unique_key();
+        table.agent.raw().put(&key, &newer).unwrap();
+
+        let error = table
+            .update_agent_status_by_hostname("host.example.com", &agent.key, Status::Disabled)
+            .unwrap_err();
+        assert!(!error.is::<EntryError>(), "{error:?}");
+        assert_eq!(error.to_string(), "old value mismatch");
+        let stored = table.agent.raw().get(&key).unwrap().unwrap();
+        assert_eq!(stored.as_ref(), newer);
+    }
+
+    fn assert_refusal(error: &anyhow::Error, variant: EntryError, text: &str) {
+        assert_eq!(error.downcast_ref(), Some(&variant), "{error:?}");
+        assert_eq!(error.to_string(), text);
+    }
+
+    #[test]
+    fn the_refusals_have_a_type() {
+        let (_permit, store) = setup_store();
+        let mut table = store.node_map();
+        let id = table.put(&host_address_node("host")).unwrap();
+        table.put(&host_address_node("other")).unwrap();
+        let node = stored_node(&table, id);
+        let old: Update = node.clone().into();
+
+        let mut taken = host_address_node("third");
+        taken.name = "other".to_string();
+        let error = table.put(&taken).unwrap_err();
+        assert_refusal(&error, EntryError::Taken, "key already exists");
+        taken.name = String::new();
+        let error = table.put(&taken).unwrap_err();
+        assert_refusal(&error, EntryError::Empty, "key shouldn't be empty");
+
+        let unknown: Update = host_address_node("unknown").into();
+        let error = table.update(9, &unknown, &unknown).unwrap_err();
+        assert_refusal(&error, EntryError::NotFound, "no such id");
+        let error = table.remove(9).unwrap_err();
+        assert_refusal(&error, EntryError::NotFound, "No such id");
+
+        let update = |change: fn(&mut Node)| -> Update {
+            let mut node = node.clone();
+            change(&mut node);
+            node.into()
+        };
+        let edit_agent = |node: &mut Node| {
+            node.agents.first_mut().unwrap().draft = Some(Config::default());
+        };
+        let edit_service = |node: &mut Node| {
+            node.external_services.first_mut().unwrap().draft = Some(Config::default());
+        };
+        for (old, new, variant, text) in [
+            (
+                update(|_| ()),
+                update(|node| node.name = String::new()),
+                EntryError::Empty,
+                "key shouldn't be empty",
+            ),
+            (
+                update(|node| node.name = "stale".to_string()),
+                update(|_| ()),
+                EntryError::Changed,
+                "entry changed",
+            ),
+            (
+                update(|_| ()),
+                update(|node| node.name = "other".to_string()),
+                EntryError::Taken,
+                "new key already exists",
+            ),
+            (
+                update(edit_agent),
+                update(|_| ()),
+                EntryError::Changed,
+                "old value mismatch",
+            ),
+            (
+                update(edit_service),
+                update(|_| ()),
+                EntryError::Changed,
+                "old value mismatch",
+            ),
+        ] {
+            let error = table.update(id, &old, &new).unwrap_err();
+            assert_refusal(&error, variant, text);
+            assert_eq!(stored_node(&table, id), node);
+        }
+
+        // An agent or external service that is not stored.
+        table.agent.delete(id, &node.agents[0].key).unwrap();
+        let error = table.update(id, &old, &update(edit_agent)).unwrap_err();
+        assert_refusal(&error, EntryError::NotFound, "no such entry");
+        table
+            .external_service
+            .delete(id, &node.external_services[0].key)
+            .unwrap();
+        let error = table.update(id, &old, &update(edit_service)).unwrap_err();
+        assert_refusal(&error, EntryError::NotFound, "no such entry");
+    }
+
+    /// An id whose row is missing is not one that no node has.
+    #[test]
+    fn a_missing_row_of_a_listed_node_is_untyped() {
+        let (_permit, store) = setup_store();
+        let mut table = store.node_map();
+        let id = table.put(&host_address_node("host")).unwrap();
+        let old: Update = stored_node(&table, id).into();
+        let raw = table.node.raw();
+        raw.db().delete_cf(raw.cf(), "host").unwrap();
+
+        let error = table.update(id, &old, &old).unwrap_err();
+        assert!(!error.is::<EntryError>(), "{error:?}");
+        assert_eq!(format!("{error:#}"), "no such id: corrupt index");
+        let error = table.remove(id).unwrap_err();
+        assert!(!error.is::<EntryError>(), "{error:?}");
+        assert_eq!(format!("{error:#}"), "No such id: corrupt index");
+    }
+
+    /// A node update that loses against another write of the node is refused
+    /// as it is if it comes second, also when the other commits between its
+    /// reads of the node and of the node's agents and external services.
+    #[test]
+    fn the_loser_of_two_node_writes_is_refused_as_the_second() {
+        use crate::tables::{HookPoint, set_hook};
+
+        type Winner = fn(&mut Table<'_>, u32, &Node);
+        let winners: [(Winner, EntryError); 4] = [
+            (
+                |table, id, old| {
+                    let mut new = old.clone();
+                    new.agents.clear();
+                    new.external_services.clear();
+                    table.update(id, &old.clone().into(), &new.into()).unwrap();
+                },
+                EntryError::Changed,
+            ),
+            (
+                |table, id, old| {
+                    let mut new = old.clone();
+                    new.name = "renamed".to_string();
+                    new.agents.clear();
+                    table.update(id, &old.clone().into(), &new.into()).unwrap();
+                },
+                EntryError::Changed,
+            ),
+            (
+                |table, id, _| drop(table.remove(id).unwrap()),
+                EntryError::NotFound,
+            ),
+            (
+                |table, id, old| {
+                    let mut new = old.clone();
+                    new.agents.first_mut().unwrap().status = Status::Disabled;
+                    table.update(id, &old.clone().into(), &new.into()).unwrap();
+                },
+                EntryError::Changed,
+            ),
+        ];
+        for (winner, variant) in winners {
+            for point in [HookPoint::IndexedUpdate, HookPoint::NodeParts] {
+                let (_permit, store) = setup_store();
+                let mut table = store.node_map();
+                let id = table.put(&host_address_node("host")).unwrap();
+                let old = stored_node(&table, id);
+                let mut new = old.clone();
+                new.agents.first_mut().unwrap().draft = Some(Config::default());
+                new.external_services.first_mut().unwrap().draft = Some(Config::default());
+                let hook_old = old.clone();
+                set_hook(point, move |db| {
+                    winner(&mut Table::open(db).unwrap(), id, &hook_old);
+                });
+                let error = table.update(id, &old.into(), &new.into()).unwrap_err();
+                assert_eq!(error.downcast_ref(), Some(&variant), "{point:?} {error:?}");
+            }
+        }
     }
 }

@@ -282,12 +282,15 @@ impl<'d> Table<'d, CoreComponent> {
     ///
     /// # Errors
     ///
-    /// Returns an error if `old` does not match the stored row, if it does not
-    /// exist, or if the database operation fails.
+    /// Returns an [`EntryError`](crate::EntryError) inside the error, and
+    /// changes nothing, checked in this order: `NotFound` if `old` is not
+    /// stored; `Changed` if the stored row is not `old`; `Taken` if the key
+    /// of `new` is not that of `old` and a row has it. Returns an error if
+    /// the database operation fails.
     pub fn update(&self, old: &CoreComponent, new: &CoreComponent) -> Result<()> {
         let (ok, ov) = (old.unique_key(), old.value());
         let (nk, nv) = (new.unique_key(), new.value());
-        self.map.update((&ok, &ov), (&nk, &nv))
+        self.replace_row((&ok, &ov), (&nk, &nv))
     }
 }
 

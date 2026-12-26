@@ -71,7 +71,7 @@ pub use self::clustering_model_type::{
     DefinitionValueRange, DefinitionValueType, FixedValue, SourceColumn, TypeOperatorValue,
     clustering_model_type, clustering_model_types,
 };
-pub use self::collections::Indexable;
+pub use self::collections::{EntryError, Indexable};
 pub(crate) use self::collections::{IndexedMap, IndexedMapUpdate, Map};
 pub use self::column_statistics::*;
 pub use self::config_revision::{RecompletedDocument, RecompletionError};
@@ -555,8 +555,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if config is invalid, any of the config values have
-    /// already been initialized or if database operation fails.
+    /// Returns [`EntryError::Taken`] inside the error, and changes nothing, if
+    /// any of the config values have already been initialized. Returns an
+    /// error if config is invalid or if database operation fails.
     pub fn init_backup_config(&self, config: &BackupConfig) -> Result<()> {
         config.validate()?;
 
@@ -582,10 +583,11 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if the new config is invalid, if any old value does not
-    /// match the current value in the database (indicating concurrent
-    /// modification), if the key does not exist, or if the database operation
-    /// fails.
+    /// Returns an [`EntryError`] inside the error, and changes nothing, for the
+    /// first value that is refused: `NotFound` if the key does not exist;
+    /// `Changed` if the old value does not match the current value in the
+    /// database (indicating concurrent modification). Returns an error if the
+    /// new config is invalid or if the database operation fails.
     pub fn update_backup_config(
         &self,
         old_config: &BackupConfig,
@@ -742,8 +744,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if config is invalid, the config value has already
-    /// been initialized, or if the database operation fails.
+    /// Returns [`EntryError::Taken`] inside the error if the config value has
+    /// already been initialized. Returns an error if config is invalid or if
+    /// the database operation fails.
     pub fn init_retention_config(&self, config: &RetentionConfig) -> Result<()> {
         config.validate()?;
 
@@ -762,9 +765,10 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if the new config is invalid, if the old value does
-    /// not match the current value in the database (indicating concurrent
-    /// modification), if the key does not exist, or if the database
+    /// Returns [`EntryError::NotFound`] inside the error if the key does not
+    /// exist, and [`EntryError::Changed`] if the old value does not match the
+    /// current value in the database (indicating concurrent modification).
+    /// Returns an error if the new config is invalid or if the database
     /// operation fails.
     pub fn update_retention_config(
         &self,

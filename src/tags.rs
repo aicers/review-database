@@ -77,7 +77,9 @@ impl TagSet<'_, WorkflowTagId> {
     ///
     /// # Errors
     ///
-    /// Returns an error if `id` is invalid or any database operation fails.
+    /// Returns [`EntryError::NotFound`](crate::EntryError::NotFound) inside the
+    /// error if no tag has the ID. Returns an error if any database operation
+    /// fails.
     pub fn remove_workflow_tag(&mut self, id: u32) -> anyhow::Result<String> {
         let key = self.set.remove(id)?;
         let name = String::from_utf8(key)?;

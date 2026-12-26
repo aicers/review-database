@@ -333,11 +333,14 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
     /// # Errors
     ///
     /// Returns an error if the customer IDs differ, the endpoint IDs or the sensor periods of `new`
-    /// differ from those of `old`, a new service result is invalid, the new abandoned hosts are not
-    /// sorted, have duplicates or name a host outside the `Review` result, the job does not exist,
-    /// the stored value does not match `old`, or a database operation fails. Returns a
-    /// [`CustomerDeletionFinished`] inside the error if `old` is finished, `new` is not, and a
-    /// sensor period has no end.
+    /// differ from those of `old`, a new service result is invalid, or the new abandoned hosts are
+    /// not sorted, have duplicates or name a host outside the `Review` result.
+    /// Returns a [`CustomerDeletionFinished`] inside the error if `old` is finished, `new` is not,
+    /// and a sensor period has no end.
+    ///
+    /// After these checks, returns [`EntryError::NotFound`](crate::EntryError::NotFound) inside the
+    /// error if the job does not exist, and [`EntryError::Changed`](crate::EntryError::Changed) if
+    /// the stored value does not match `old`. Returns an error if a database operation fails.
     pub fn update(
         &self,
         old: &CustomerDataDeletionJob,
@@ -354,7 +357,7 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
         new.validate()?;
 
         let key = old.unique_key();
-        self.map.update((&key, &old.value()), (&key, &new.value()))
+        self.replace_row((&key, &old.value()), (&key, &new.value()))
     }
 
     /// Gives up on hosts of a deletion job, replacing the job if its stored value has not changed.
@@ -369,10 +372,14 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
     /// Returns an error if the customer IDs differ, the endpoint IDs or the sensor periods of `new`
     /// differ from those of `old`, a new service result is invalid, the new abandoned hosts are not
     /// sorted, have duplicates, name a host outside the `Review` result or leave out one of
-    /// `old`'s, the service results of `new` differ from those of `old` in length or in the service
-    /// or host FQDNs at any position, the job does not exist, the stored value does not match
-    /// `old`, or a database operation fails. Returns a [`CustomerDeletionFinished`] inside the
-    /// error if `old` is finished, `new` is not, and a sensor period has no end.
+    /// `old`'s, or the service results of `new` differ from those of `old` in length or in the
+    /// service or host FQDNs at any position.
+    /// Returns a [`CustomerDeletionFinished`] inside the error if `old` is finished, `new` is not,
+    /// and a sensor period has no end.
+    ///
+    /// After these checks, returns [`EntryError::NotFound`](crate::EntryError::NotFound) inside the
+    /// error if the job does not exist, and [`EntryError::Changed`](crate::EntryError::Changed) if
+    /// the stored value does not match `old`. Returns an error if a database operation fails.
     pub fn give_up(
         &self,
         old: &CustomerDataDeletionJob,
@@ -405,7 +412,7 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
         }
 
         let key = old.unique_key();
-        self.map.update((&key, &old.value()), (&key, &new.value()))
+        self.replace_row((&key, &old.value()), (&key, &new.value()))
     }
 
     /// Adds a service result to an existing customer deletion job.

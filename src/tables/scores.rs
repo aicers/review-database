@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rocksdb::OptimisticTransactionDB;
 
-use crate::{Map, Table, scores::Scores};
+use crate::{Map, Table, scores::Scores, types::FromKeyValue};
 
 impl<'d> Table<'d, Scores> {
     /// Opens the scores table in the database.
@@ -33,9 +33,7 @@ impl<'d> Table<'d, Scores> {
         let Some(value) = self.map.get(&key)? else {
             return Ok(None);
         };
-        let value = super::deserialize(value.as_ref())?;
-        let scores = Scores::new(model, value);
-        Ok(Some(scores))
+        Scores::from_key_value(&key, value.as_ref()).map(Some)
     }
 }
 

@@ -53,6 +53,7 @@ mod private {
     impl Sealed for tables::OutlierInfo {}
     impl Sealed for tables::PortAllocation {}
     impl Sealed for types::Qualifier {}
+    impl Sealed for crate::Scores {}
     impl Sealed for tables::SentaEndpoint {}
     impl Sealed for tables::SentaEndpointAddressRoot {}
     impl Sealed for tables::SentaEndpointCommand {}

@@ -1,44 +1,28 @@
+mod entry_error;
 mod indexed_map;
 mod indexed_set;
 mod map;
 
 use std::{borrow::Cow, cmp::Ordering, convert::TryFrom, mem};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use bincode::Options;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
-pub use self::{indexed_map::IndexedMap, indexed_set::IndexedSet, map::Map};
+pub(crate) use self::map::OLD_VALUE_MISMATCH;
+pub use self::{
+    entry_error::EntryError, indexed_map::IndexedMap, indexed_set::IndexedSet, map::Map,
+};
 use super::types::FromKeyValue;
-use crate::EXCLUSIVE;
+use crate::{EXCLUSIVE, util::conflict};
 
-/// A refusal of an insert or update within a transaction that its arguments
-/// cause, rather than a failure or damage of the database.
-///
-/// It is returned inside the `anyhow::Error`, so that a table can
-/// `downcast_ref` it and return a refusal of its own.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub(crate) enum IndexedRefusal {
-    /// The key to insert or to change to is empty.
-    #[error("key shouldn't be empty")]
-    EmptyKey,
-    /// An entry has the key to insert.
-    #[error("key already exists")]
-    KeyExists,
-    /// Another entry has the key to change to.
-    #[error("new key already exists")]
-    NewKeyExists,
-    /// The stored entry is not the old one of the update.
-    #[error("entry changed")]
-    EntryChanged,
-    /// The ID was handed out, and no entry has it now.
-    #[error("no such ID")]
-    NoSuchId,
-    /// The ID was never handed out.
-    #[error("index out of range")]
-    IdOutOfRange,
-}
+/// The text of a refusal of an ID that was handed out and that no entry has
+/// now.
+const NO_SUCH_ID: &str = "no such ID";
+/// The text of a refusal of an ID that was never handed out.
+const ID_OUT_OF_RANGE: &str = "index out of range";
+/// The text of a refusal of a key to change to that another entry has.
+pub(crate) const NEW_KEY_EXISTS: &str = "new key already exists";
 
 #[derive(Deserialize, Serialize)]
 enum KeyIndexEntry {
@@ -72,7 +56,7 @@ impl KeyIndex {
 
     /// Retrieves the key corresponding to the given index.
     pub(crate) fn get(&self, index: u32) -> Result<Option<&[u8]>> {
-        let i = usize::try_from(index).context("index out of range")?;
+        let i = position(index)?;
         Ok(match self.keys.get(i) {
             Some(KeyIndexEntry::Inactive(_) | KeyIndexEntry::Index(_)) | None => None,
             Some(KeyIndexEntry::Key(key)) => Some(key),
@@ -87,14 +71,19 @@ impl KeyIndex {
     }
 
     /// Deactivate the key at the given index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EntryError::NotFound`] inside the error if no key has the
+    /// index.
     fn deactivate(&mut self, id: u32) -> Result<Vec<u8>> {
-        let i = usize::try_from(id).context("index out of range")?;
+        let i = position(id)?;
         let key = match self.keys.get_mut(i) {
             Some(KeyIndexEntry::Key(key)) => mem::take(key),
             Some(KeyIndexEntry::Inactive(_) | KeyIndexEntry::Index(_)) => {
-                bail!("no such ID");
+                return Err(EntryError::NotFound.reading(NO_SUCH_ID));
             }
-            None => bail!("index out of range"),
+            None => return Err(EntryError::NotFound.reading(ID_OUT_OF_RANGE)),
         };
         self.keys[i] = KeyIndexEntry::Inactive(self.inactive);
         self.inactive = Some(id);
@@ -172,14 +161,19 @@ impl KeyIndex {
     }
 
     /// Removes a key at the given index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EntryError::NotFound`] inside the error if no key has the
+    /// index.
     fn remove(&mut self, id: u32) -> Result<Vec<u8>> {
-        let i = usize::try_from(id).context("index out of range")?;
+        let i = position(id)?;
         let key = match self.keys.get_mut(i) {
             Some(KeyIndexEntry::Key(key)) => mem::take(key),
             Some(KeyIndexEntry::Inactive(_) | KeyIndexEntry::Index(_)) => {
-                bail!("no such ID");
+                return Err(EntryError::NotFound.reading(NO_SUCH_ID));
             }
-            None => bail!("index out of range"),
+            None => return Err(EntryError::NotFound.reading(ID_OUT_OF_RANGE)),
         };
         self.keys[i] = KeyIndexEntry::Index(self.available);
         self.available = id;
@@ -187,17 +181,28 @@ impl KeyIndex {
     }
 
     /// Updates a key for the given index to a new one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EntryError::NotFound`] inside the error if no key has the
+    /// index.
     pub(crate) fn update(&mut self, id: u32, key: &[u8]) -> Result<Vec<u8>> {
-        let i = usize::try_from(id).context("index out of range")?;
+        let i = position(id)?;
         let key = match self.keys.get_mut(i) {
             Some(KeyIndexEntry::Key(old_key)) => mem::replace(old_key, key.to_vec()),
             Some(KeyIndexEntry::Inactive(_) | KeyIndexEntry::Index(_)) => {
-                bail!(IndexedRefusal::NoSuchId);
+                return Err(EntryError::NotFound.reading(NO_SUCH_ID));
             }
-            None => bail!(IndexedRefusal::IdOutOfRange),
+            None => return Err(EntryError::NotFound.reading(ID_OUT_OF_RANGE)),
         };
         Ok(key)
     }
+}
+
+/// Returns the position of the entry `id` in the index. An ID that is no
+/// position is one never handed out.
+fn position(id: u32) -> Result<usize> {
+    usize::try_from(id).map_err(|_| EntryError::NotFound.reading(ID_OUT_OF_RANGE))
 }
 
 pub struct KeyIndexIterator<'a> {
@@ -282,11 +287,14 @@ pub trait Indexed {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns [`EntryError::NotFound`] inside the error if no entry has the
+    /// ID. Returns an error if the database operation fails.
     fn deactivate(&self, id: u32) -> Result<Vec<u8>> {
         crate::util::retry_on_contention(|| {
             let txn = self.db().transaction();
             let key = self.deactivate_with_transaction(id, &txn)?;
+            #[cfg(test)]
+            crate::tables::run_hook(crate::tables::HookPoint::EntryCommit, self.db());
             txn.commit().context("failed to remove entry")?;
             Ok(key)
         })
@@ -296,7 +304,8 @@ pub trait Indexed {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns [`EntryError::NotFound`] inside the error if no entry has the
+    /// ID. Returns an error if the database operation fails.
     fn deactivate_with_transaction(
         &self,
         id: u32,
@@ -392,35 +401,17 @@ pub trait Indexed {
     ///
     /// # Errors
     ///
-    /// Returns an error if the key already exists.
+    /// Returns [`EntryError::Empty`] inside the error if the key is empty, and
+    /// [`EntryError::Taken`] if an entry has it. Returns an error if the
+    /// database operation fails.
     fn insert<T: Indexable>(&self, mut entry: T) -> Result<u32> {
-        if entry.key().is_empty() {
-            bail!("key shouldn't be empty");
-        }
         crate::util::retry_on_contention(|| {
             let txn = self.db().transaction();
-            let mut index = self.index_in_transaction(&txn)?;
-            let i = index.insert(&entry.key()).context("cannot insert key")?;
-            entry.set_index(i);
-            if txn
-                .get_for_update_cf(self.cf(), entry.indexed_key(), super::EXCLUSIVE)
-                .context("cannot read from database")?
-                .is_some()
-            {
-                bail!("key already exists");
-            }
-            txn.put_cf(
-                self.cf(),
-                [],
-                bincode::DefaultOptions::new()
-                    .serialize(&index)
-                    .expect("serializable"),
-            )
-            .context("failed to update database index")?;
-            txn.put_cf(self.cf(), entry.indexed_key(), entry.value())
-                .context("failed to write new entry")?;
+            let id = self.insert_in_transaction(&mut entry, &txn, false)?;
+            #[cfg(test)]
+            crate::tables::run_hook(crate::tables::HookPoint::EntryCommit, self.db());
             txn.commit().context("failed to store new entry")?;
-            Ok(i)
+            Ok(id)
         })
     }
 
@@ -428,13 +419,15 @@ pub trait Indexed {
     ///
     /// # Errors
     ///
-    /// Returns an error if the key already exists.
+    /// Returns [`EntryError::Empty`] inside the error if the key is empty, and
+    /// [`EntryError::Taken`] if an entry has it. Returns an error if the
+    /// database operation fails.
     fn insert_with_transaction<T: Indexable>(
         &self,
-        entry: T,
+        mut entry: T,
         txn: &rocksdb::Transaction<rocksdb::OptimisticTransactionDB>,
     ) -> Result<u32> {
-        self.insert_in_transaction(entry, txn, false)
+        self.insert_in_transaction(&mut entry, txn, false)
     }
 
     /// Inserts a new key-value pair within a transaction under an ID never
@@ -446,26 +439,27 @@ pub trait Indexed {
     ///
     /// # Errors
     ///
-    /// Returns an error if the key already exists, the free list is corrupt,
-    /// or the database operation fails.
+    /// Returns [`EntryError::Empty`] inside the error if the key is empty, and
+    /// [`EntryError::Taken`] if an entry has it. Returns an error if the free
+    /// list is corrupt or the database operation fails.
     fn insert_fresh_with_transaction<T: Indexable>(
         &self,
-        entry: T,
+        mut entry: T,
         txn: &rocksdb::Transaction<rocksdb::OptimisticTransactionDB>,
     ) -> Result<u32> {
-        self.insert_in_transaction(entry, txn, true)
+        self.insert_in_transaction(&mut entry, txn, true)
     }
 
     /// Inserts a new key-value pair within a transaction, retiring the free
     /// list first if `retire_free` is set.
     fn insert_in_transaction<T: Indexable>(
         &self,
-        mut entry: T,
+        entry: &mut T,
         txn: &rocksdb::Transaction<rocksdb::OptimisticTransactionDB>,
         retire_free: bool,
     ) -> Result<u32> {
         if entry.key().is_empty() {
-            bail!(IndexedRefusal::EmptyKey);
+            bail!(EntryError::Empty);
         }
         let mut index = self.index_in_transaction(txn)?;
         if retire_free {
@@ -478,7 +472,7 @@ pub trait Indexed {
             .context("cannot read from database")?
             .is_some()
         {
-            bail!(IndexedRefusal::KeyExists);
+            bail!(EntryError::Taken);
         }
         txn.put_cf(
             self.cf(),
@@ -497,28 +491,14 @@ pub trait Indexed {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns [`EntryError::NotFound`] inside the error if no entry has the
+    /// ID. Returns an error if the database operation fails.
     fn remove<T: Indexable>(&self, id: u32) -> Result<Vec<u8>> {
         crate::util::retry_on_contention(|| {
             let txn = self.db().transaction();
-            let mut index = self
-                .index_in_transaction(&txn)
-                .context("cannot read index")?;
-            let key = index.remove(id).context("cannot remove key")?;
-            if key.is_empty() {
-                bail!("corrupt index");
-            }
-            let indexed_key = T::make_indexed_key(Cow::Borrowed(&key), id);
-            txn.put_cf(
-                self.cf(),
-                [],
-                bincode::DefaultOptions::new()
-                    .serialize(&index)
-                    .context("failed to serialize index")?,
-            )
-            .context("failed to update database index")?;
-            txn.delete_cf(self.cf(), indexed_key)
-                .context("failed to remove entry")?;
+            let key = self.remove_with_transaction::<T>(id, &txn)?;
+            #[cfg(test)]
+            crate::tables::run_hook(crate::tables::HookPoint::EntryCommit, self.db());
             txn.commit().context("failed to remove entry")?;
             Ok(key)
         })
@@ -528,7 +508,8 @@ pub trait Indexed {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns [`EntryError::NotFound`] inside the error if no entry has the
+    /// ID. Returns an error if the database operation fails.
     fn remove_with_transaction<T: Indexable>(
         &self,
         id: u32,
@@ -559,7 +540,11 @@ pub trait Indexed {
     ///
     /// # Errors
     ///
-    /// Returns an error if the `id` is invalid or the database operation fails.
+    /// Returns an [`EntryError`] inside the error, and changes nothing,
+    /// checked in this order: `Empty` if the new key is empty; `NotFound` if
+    /// no entry has the ID; `Changed` if the stored entry is not `old`;
+    /// `Taken` if another entry has the new key. Returns an error if the
+    /// database operation fails.
     fn update<O, V>(&self, id: u32, old: &O, new: &V) -> Result<()>
     where
         O: IndexedMapUpdate,
@@ -569,70 +554,9 @@ pub trait Indexed {
     {
         crate::util::retry_on_contention(|| {
             let txn = self.db().transaction();
-            let mut index = self
-                .index_in_transaction(&txn)
-                .context("cannot read index")?;
-            let cur_key = if let Some(key) = new.key() {
-                if key.is_empty() {
-                    bail!("key shouldn't be empty");
-                }
-                index.update(id, &key).context("cannot update index")?
-            } else {
-                Vec::new()
-            };
-            let key = if new.key().is_some() {
-                V::Entry::make_indexed_key(Cow::Owned(cur_key), id)
-            } else if let Some(key) = index.get(id).context("invalid ID")? {
-                V::Entry::make_indexed_key(Cow::Borrowed(key), id)
-            } else {
-                bail!("no such ID");
-            };
-
-            let entry = if let Some(value) = txn
-                .get_for_update_cf(self.cf(), &key, super::EXCLUSIVE)
-                .context("cannot read entry")?
-            {
-                O::Entry::from_key_value(&key, &value).context("invalid entry in database")?
-            } else {
-                bail!("corrupt index");
-            };
-            if !old.verify(&entry) {
-                bail!("entry changed");
-            }
-            let new_key = if let Some(new_key) = new.key() {
-                let new_key = V::Entry::make_indexed_key(new_key, id);
-
-                if new_key != key {
-                    txn.delete_cf(self.cf(), &key)
-                        .context("failed to delete old entry")?;
-                    if txn
-                        .get_pinned_cf(self.cf(), &new_key)
-                        .context("cannot read from database")?
-                        .is_some()
-                    {
-                        bail!("new key already exists");
-                    }
-                }
-                new_key
-            } else {
-                key
-            };
-
-            let new_entry = new.apply(entry.into());
-            txn.put_cf(
-                self.cf(),
-                new_key,
-                new_entry.context("invalid update")?.value(),
-            )
-            .context("failed to write updated entry")?;
-            txn.put_cf(
-                self.cf(),
-                [],
-                bincode::DefaultOptions::new()
-                    .serialize(&index)
-                    .context("failed to serialize index")?,
-            )
-            .context("failed to update database index")?;
+            self.update_with_transaction(id, old, new, &txn)?;
+            #[cfg(test)]
+            crate::tables::run_hook(crate::tables::HookPoint::EntryCommit, self.db());
             txn.commit().context("failed to update entry")?;
             Ok(())
         })
@@ -642,7 +566,10 @@ pub trait Indexed {
     ///
     /// # Errors
     ///
-    /// Returns an error if the `id` is invalid or the database operation fails.
+    /// Returns an [`EntryError`] inside the error, and stages nothing, as
+    /// [`update`](Self::update) does. Returns an error if somebody else
+    /// changed the entry while it was read, which calls for a new transaction
+    /// as a conflict at the commit does, or if the database operation fails.
     fn update_with_transaction<O, V>(
         &self,
         id: u32,
@@ -661,46 +588,53 @@ pub trait Indexed {
             .context("cannot read index")?;
         #[cfg(test)]
         crate::tables::run_hook(crate::tables::HookPoint::IndexedUpdate, self.db());
-        let cur_key = if let Some(key) = new.key() {
+        // The key the index has for the entry before the update.
+        let listed = if let Some(key) = new.key() {
             if key.is_empty() {
-                bail!(IndexedRefusal::EmptyKey);
+                bail!(EntryError::Empty);
             }
             index.update(id, &key).context("cannot update index")?
-        } else {
-            Vec::new()
-        };
-        let key = if new.key().is_some() {
-            V::Entry::make_indexed_key(Cow::Owned(cur_key), id)
         } else if let Some(key) = index.get(id).context("invalid ID")? {
-            V::Entry::make_indexed_key(Cow::Borrowed(key), id)
+            key.to_vec()
         } else {
-            bail!(IndexedRefusal::NoSuchId);
+            return Err(EntryError::NotFound.reading(NO_SUCH_ID));
         };
+        if listed.is_empty() {
+            bail!("corrupt index");
+        }
+        let key = V::Entry::make_indexed_key(Cow::Borrowed(&listed), id);
 
-        let entry = if let Some(value) = txn
+        let Some(value) = txn
             .get_for_update_cf(self.cf(), &key, super::EXCLUSIVE)
             .context("cannot read entry")?
-        {
-            O::Entry::from_key_value(&key, &value).context("invalid entry in database")?
-        } else {
-            bail!("corrupt index");
+        else {
+            return Err(self.missing_row(id, &listed, &key));
         };
+        let entry = O::Entry::from_key_value(&key, &value).context("invalid entry in database")?;
         if !old.verify(&entry) {
-            bail!(IndexedRefusal::EntryChanged);
+            self.check_listed(txn, id, &listed)?;
+            bail!(EntryError::Changed);
         }
         let new_key = if let Some(new_key) = new.key() {
             let new_key = V::Entry::make_indexed_key(new_key, id);
 
             if new_key != key {
-                txn.delete_cf(self.cf(), &key)
-                    .context("failed to delete old entry")?;
+                #[cfg(test)]
+                crate::tables::run_hook(crate::tables::HookPoint::KeyChange, self.db());
                 if txn
-                    .get_pinned_cf(self.cf(), &new_key)
+                    .get_for_update_cf(self.cf(), &new_key, super::EXCLUSIVE)
                     .context("cannot read from database")?
                     .is_some()
                 {
-                    bail!(IndexedRefusal::NewKeyExists);
+                    self.check_listed(txn, id, &listed)?;
+                    let now = txn.get_cf(self.cf(), &key).context("cannot read entry")?;
+                    if now != Some(value) {
+                        return Err(conflict("the entry changed while its new key was read"));
+                    }
+                    return Err(EntryError::Taken.reading(NEW_KEY_EXISTS));
                 }
+                txn.delete_cf(self.cf(), &key)
+                    .context("failed to delete old entry")?;
             }
             new_key
         } else {
@@ -723,6 +657,74 @@ pub trait Indexed {
         )
         .context("failed to update database index")?;
         Ok(())
+    }
+
+    /// Checks that the index, read again, still has the key `listed` for the
+    /// entry `id`.
+    ///
+    /// The index and the entry's row are read one after the other. If the
+    /// entry is renamed or removed in between, the row may be another
+    /// entry's, and what an update finds in it is no refusal of either
+    /// state. A commit would find the conflict; a refusal never gets there.
+    fn check_listed(
+        &self,
+        txn: &rocksdb::Transaction<rocksdb::OptimisticTransactionDB>,
+        id: u32,
+        listed: &[u8],
+    ) -> Result<()> {
+        let index = self
+            .index_in_transaction(txn)
+            .context("cannot read index")?;
+        if index.get(id)? != Some(listed) {
+            return Err(conflict("the index changed while the entry was read"));
+        }
+        Ok(())
+    }
+
+    /// Returns the error for the entry `id`, which the index has with the key
+    /// `listed` and whose row, under `key`, is missing: a conflict if somebody
+    /// else renamed or removed the entry between the two reads, and otherwise
+    /// a damaged index.
+    fn missing_row(&self, id: u32, listed: &[u8], key: &[u8]) -> anyhow::Error {
+        let damaged = || {
+            let snapshot = self.db().snapshot();
+            let Some(index) = snapshot.get_cf(self.cf(), []).context("database error")? else {
+                return Ok(false);
+            };
+            let index = KeyIndex::from_bytes(index).context("invalid index in database")?;
+            let row = snapshot
+                .get_cf(self.cf(), key)
+                .context("cannot read entry")?;
+            anyhow::Ok(index.get(id)? == Some(listed) && row.is_none())
+        };
+        match damaged() {
+            Ok(true) => anyhow!("corrupt index"),
+            Ok(false) => conflict("the index changed while the entry was read"),
+            Err(error) => error,
+        }
+    }
+
+    /// Returns the error, which reads `text`, for an entry `id` that a read
+    /// for update within `txn` did not find: [`EntryError::NotFound`] if the
+    /// index does not have the ID, a conflict if somebody else renamed or
+    /// removed the entry during that read, and otherwise a damaged index.
+    fn absence<T: Indexable>(
+        &self,
+        txn: &rocksdb::Transaction<rocksdb::OptimisticTransactionDB>,
+        id: u32,
+        text: &'static str,
+    ) -> anyhow::Error {
+        let listed = self
+            .index_in_transaction(txn)
+            .and_then(|index| Ok(index.get(id)?.map(<[u8]>::to_vec)));
+        match listed {
+            Ok(None) => EntryError::NotFound.reading(text),
+            Ok(Some(listed)) => {
+                let key = T::make_indexed_key(Cow::Borrowed(&listed), id);
+                self.missing_row(id, &listed, &key).context(text)
+            }
+            Err(error) => error,
+        }
     }
 }
 

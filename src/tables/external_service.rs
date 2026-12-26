@@ -299,11 +299,15 @@ impl<'d> Table<'d, ExternalService> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the serialization fails or the database operation fails.
+    /// Returns an [`EntryError`](crate::EntryError) inside the error, and
+    /// changes nothing, checked in this order: `NotFound` if `old` is not
+    /// stored; `Changed` if the stored service is not `old`; `Taken` if the key
+    /// of `new` is not that of `old` and a service has it. Returns an error if
+    /// the database operation fails.
     pub fn update(&self, old: &ExternalService, new: &ExternalService) -> Result<()> {
         let (ok, ov) = (old.unique_key(), old.value());
         let (nk, nv) = (new.unique_key(), new.value());
-        self.map.update((&ok, &ov), (&nk, &nv))
+        self.replace_row((&ok, &ov), (&nk, &nv))
     }
 }
 

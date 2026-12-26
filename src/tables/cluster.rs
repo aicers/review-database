@@ -162,7 +162,8 @@ impl<'d> Table<'d, Cluster> {
                     score: update.score,
                     last_modification_time: Some(now),
                 };
-                self.insert_with_transaction(&entry, txn)?;
+                // Another insert of it since the read above makes the commit conflict.
+                self.put_with_transaction(&entry, txn)?;
                 continue;
             };
             let mut entry: Cluster = FromKeyValue::from_key_value(&key, value.as_ref())?;

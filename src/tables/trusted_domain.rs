@@ -50,9 +50,13 @@ impl<'d> Table<'d, TrustedDomain> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the serialization fails or the database operation fails.
+    /// Returns an [`EntryError`](crate::EntryError) inside the error, and
+    /// changes nothing, checked in this order: `NotFound` if `old` is not
+    /// stored; `Changed` if the stored domain is not `old`; `Taken` if the key
+    /// of `new` is not that of `old` and a domain has it. Returns an error if
+    /// the database operation fails.
     pub fn update(&self, old: &TrustedDomain, new: &TrustedDomain) -> Result<()> {
-        self.map.update(
+        self.replace_row(
             (old.unique_key(), old.value()),
             (new.unique_key(), new.value()),
         )

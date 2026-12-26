@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use strum_macros::EnumString;
 
 use super::{AgentConfig, AgentStatus, ConfigRevisions, CustomerOf, Lifecycle, WrittenAgent};
-use crate::{EXCLUSIVE, Map, Table, UniqueKey, tables::Value as ValueTrait, types::FromKeyValue};
+use crate::{
+    EXCLUSIVE, EntryError, Map, Table, UniqueKey, collections::OLD_VALUE_MISMATCH,
+    tables::Value as ValueTrait, types::FromKeyValue,
+};
 
 #[derive(
     Serialize,
@@ -389,8 +392,9 @@ impl<'d> Table<'d, Agent> {
     ///
     /// # Errors
     ///
-    /// Returns an error, and changes nothing, if an agent is stored under the
-    /// key, or if the agent gives an engine document that fails completion;
+    /// Returns [`EntryError::Taken`] inside the error, and changes nothing, if
+    /// an agent is stored under the key. Returns an error, and changes
+    /// nothing, if the agent gives an engine document that fails completion;
     /// the error then carries the
     /// [`DetectionModelsSectionError`](crate::DetectionModelsSectionError).
     /// Returns an error if the database operation fails.
@@ -404,8 +408,9 @@ impl<'d> Table<'d, Agent> {
     ///
     /// # Errors
     ///
-    /// Returns an error, and stages nothing, if an agent is stored under the
-    /// key, or if the agent gives an engine document that fails completion;
+    /// Returns [`EntryError::Taken`] inside the error, and stages nothing, if
+    /// an agent is stored under the key. Returns an error, and stages
+    /// nothing, if the agent gives an engine document that fails completion;
     /// the error then carries the
     /// [`DetectionModelsSectionError`](crate::DetectionModelsSectionError).
     /// Returns an error if the database operation fails.
@@ -471,9 +476,11 @@ impl<'d> Table<'d, Agent> {
     ///
     /// # Errors
     ///
-    /// Returns an error, and changes nothing, if the old key holds no agent
-    /// or one other than `old`, if the keys differ and the new key holds an
-    /// agent, or if `new` gives an engine document that fails completion;
+    /// Returns an [`EntryError`] inside the error, and changes nothing,
+    /// checked in this order: `NotFound` if the old key holds no agent;
+    /// `Changed` if it holds one other than `old`; `Taken` if the keys differ
+    /// and the new key holds an agent. Returns an error, and changes nothing,
+    /// if `new` gives an engine document that fails completion;
     /// the error then carries the
     /// [`DetectionModelsSectionError`](crate::DetectionModelsSectionError).
     /// Returns an error if the serialization fails or the database operation
@@ -491,8 +498,10 @@ impl<'d> Table<'d, Agent> {
     /// # Errors
     ///
     /// Returns an error, and stages nothing, in the cases
-    /// [`update`](Self::update) changes nothing. Returns an error if the
-    /// database operation fails.
+    /// [`update`](Self::update) changes nothing, with the same
+    /// [`EntryError`]. Returns an error if somebody else changed the old
+    /// agent while the new key was read, which calls for a new transaction as
+    /// a conflict at the commit does, or if the database operation fails.
     pub fn update_with_transaction(
         &self,
         old: &Agent,
@@ -501,6 +510,40 @@ impl<'d> Table<'d, Agent> {
     ) -> Result<()> {
         self.update_in_transaction(txn, old, new, CustomerOf::Node)
             .map(drop)
+    }
+
+    /// Sets the status of the agent stored under `key` and leaves the rest of
+    /// it as it is. Returns `false`, and changes nothing, if there is none.
+    ///
+    /// The caller gives no old agent, so nothing here is an [`EntryError`]:
+    /// a concurrent write of the agent is read again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and changes nothing, if the stored agent holds
+    /// something this build cannot store back as it is, or if the database
+    /// operation fails.
+    pub(crate) fn set_status(&self, key: &[u8], status: AgentStatus) -> Result<bool> {
+        crate::util::retry_on_contention(|| {
+            let txn = self.map.db.transaction();
+            let Some(stored) = txn
+                .get_for_update_cf(self.map.cf, key, EXCLUSIVE)
+                .context("cannot read old entry")?
+            else {
+                return Ok(false);
+            };
+            let prior = Agent::from_key_value(key, &stored)?;
+            if stored != prior.value() {
+                bail!(OLD_VALUE_MISMATCH);
+            }
+            let mut new = prior.clone();
+            new.status = status;
+            self.stage(&txn, None, Some(&prior), &new, CustomerOf::Node)?;
+            #[cfg(test)]
+            super::run_hook(super::HookPoint::EntryCommit, self.map.db);
+            txn.commit().context("failed to update agent")?;
+            Ok(true)
+        })
     }
 
     /// Stores `record` within `txn` as [`put`](Self::put) does, and returns
@@ -524,7 +567,7 @@ impl<'d> Table<'d, Agent> {
         record: &Agent,
     ) -> Result<WrittenAgent> {
         if self.get_for_update(txn, &record.unique_key())?.is_some() {
-            bail!("key already exists");
+            bail!(EntryError::Taken);
         }
         self.stage(txn, None, None, record, CustomerOf::Node)
     }
@@ -543,18 +586,21 @@ impl<'d> Table<'d, Agent> {
             .get_for_update_cf(self.map.cf, &old_key, EXCLUSIVE)
             .context("cannot read old entry")?
         else {
-            bail!("no such entry");
+            bail!(EntryError::NotFound);
         };
         if stored != old.value() {
-            bail!("old value mismatch");
+            Self::check_row(&old_key, &stored)?;
+            return Err(EntryError::Changed.reading(OLD_VALUE_MISMATCH));
         }
         let new_key = new.unique_key();
         if old_key == new_key {
             let prior = Agent::from_key_value(&old_key, &stored)?;
             return self.stage(txn, None, Some(&prior), new, customer);
         }
+        #[cfg(test)]
+        super::run_hook(super::HookPoint::KeyChange, self.map.db);
         if self.get_for_update(txn, &new_key)?.is_some() {
-            bail!("new key already exists");
+            return Err(self.map.key_change_refusal(txn, &old_key, &stored));
         }
         self.stage(txn, Some(old), None, new, customer)
     }
@@ -1259,5 +1305,109 @@ mod test {
         table.delete(1, "001.piglet").unwrap();
         assert!(table.get(1, "001.piglet").unwrap().is_none());
         assert_eq!(table.get(1, "002.piglet").unwrap().unwrap(), second);
+    }
+
+    fn assert_refusal(error: &anyhow::Error, variant: EntryError, text: &str) {
+        assert_eq!(error.downcast_ref(), Some(&variant), "{error:?}");
+        assert_eq!(error.to_string(), text);
+        // The keys and documents of these tests all have a digit.
+        assert!(!format!("{error:#}").contains(|c: char| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn the_refusals_have_a_type() {
+        let (_permit, store) = setup_store();
+        let table = store.agents_map();
+        let agent = |key, config| create_agent(1, key, AgentKind::Sensor, Some(config), None);
+        let (first, second) = (agent("key1", "a = 1"), agent("key2", "a = 2"));
+        table.insert(&first).unwrap();
+        table.insert(&second).unwrap();
+        let stored = || {
+            table
+                .iter(rocksdb::Direction::Forward, None)
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+        };
+        let before = stored();
+
+        let taken = agent("key1", "a = 3");
+        assert_refusal(
+            &table.insert(&taken).unwrap_err(),
+            EntryError::Taken,
+            "key already exists",
+        );
+        let txn = table.transaction();
+        let error = table.insert_with_transaction(&taken, &txn).unwrap_err();
+        assert_refusal(&error, EntryError::Taken, "key already exists");
+        txn.commit().unwrap();
+
+        for (old, new, variant, text) in [
+            // The old agent is looked at before the new key.
+            (
+                agent("key3", "a = 1"),
+                second.clone(),
+                EntryError::NotFound,
+                "no such entry",
+            ),
+            (
+                agent("key1", "a = 3"),
+                second.clone(),
+                EntryError::Changed,
+                OLD_VALUE_MISMATCH,
+            ),
+            (
+                first.clone(),
+                agent("key2", "a = 3"),
+                EntryError::Taken,
+                "new key already exists",
+            ),
+        ] {
+            assert_refusal(&table.update(&old, &new).unwrap_err(), variant, text);
+            let txn = table.transaction();
+            let error = table.update_with_transaction(&old, &new, &txn).unwrap_err();
+            assert_refusal(&error, variant, text);
+            txn.commit().unwrap();
+        }
+        assert_eq!(stored(), before);
+
+        // A stored agent that does not decode is damage.
+        let mut key = 1_u32.to_be_bytes().to_vec();
+        key.extend(b"key2");
+        table.raw().put(&key, &[0xff]).unwrap();
+        let error = table.insert(&second).unwrap_err();
+        assert!(!error.is::<EntryError>());
+        let error = table.update(&second, &first).unwrap_err();
+        assert!(!error.is::<EntryError>());
+        table.update(&first, &agent("key3", "a = 1")).unwrap();
+    }
+
+    #[test]
+    fn the_loser_of_two_key_changes_is_refused_as_the_second() {
+        type Write = fn(&Table<'_, Agent>, &Agent, &Agent) -> Result<()>;
+
+        let agent = |key, config| create_agent(1, key, AgentKind::Sensor, Some(config), None);
+        let cases: [(Write, EntryError); 3] = [
+            (
+                |table, old, new| table.update(old, new),
+                EntryError::NotFound,
+            ),
+            (|table, _, new| table.insert(new), EntryError::Taken),
+            (
+                |table, old, _| table.delete(old.node_id, &old.key),
+                EntryError::NotFound,
+            ),
+        ];
+        for (winner, variant) in cases {
+            let (_permit, store) = setup_store();
+            let table = store.agents_map();
+            let (old, new) = (agent("key1", "a = 1"), agent("key2", "a = 2"));
+            table.insert(&old).unwrap();
+            let (hook_old, hook_new) = (old.clone(), new.clone());
+            crate::tables::set_hook(crate::tables::HookPoint::KeyChange, move |db| {
+                winner(&Table::<Agent>::open(db).unwrap(), &hook_old, &hook_new).unwrap();
+            });
+            let error = table.update(&old, &new).unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&variant), "{error:?}");
+        }
     }
 }

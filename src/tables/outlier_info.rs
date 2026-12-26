@@ -7,7 +7,9 @@ use rocksdb::{Direction, OptimisticTransactionDB};
 use serde::{Deserialize, Serialize};
 
 use super::TableIter;
-use crate::{Iterable, Map, Table, UniqueKey, tables::Value as ValueTrait, types::FromKeyValue};
+use crate::{
+    EntryError, Iterable, Map, Table, UniqueKey, tables::Value as ValueTrait, types::FromKeyValue,
+};
 
 #[derive(Debug, PartialEq)]
 pub struct OutlierInfo {
@@ -173,18 +175,22 @@ impl<'d> Table<'d, OutlierInfo> {
     /// Returns an error if the `key` is invalid or the database operation fails.
     pub fn update_is_saved(&self, key: &Key) -> Result<bool> {
         let key = key.to_bytes();
-        let Some(old_value) = self.map.get(&key)? else {
-            bail!("key doesn't exist");
-        };
-        let mut value: Value = super::deserialize(old_value.as_ref())?;
-        if value.is_saved {
-            return Ok(false);
-        }
-        value.is_saved = true;
-        let new_value = super::serialize(&value)?;
-        self.map
-            .update((&key, old_value.as_ref()), (&key, &new_value))?;
-        Ok(true)
+        EntryError::retry_stale(|| {
+            let Some(old_value) = self.map.get(&key)? else {
+                bail!("key doesn't exist");
+            };
+            #[cfg(test)]
+            super::run_hook(super::HookPoint::EntryRead, self.map.db);
+            let mut value: Value = super::deserialize(old_value.as_ref())?;
+            if value.is_saved {
+                return Ok(false);
+            }
+            value.is_saved = true;
+            let new_value = super::serialize(&value)?;
+            self.map
+                .update((&key, old_value.as_ref()), (&key, &new_value))?;
+            Ok(true)
+        })
     }
 
     #[allow(unused)]
@@ -207,8 +213,9 @@ mod tests {
 
     use rocksdb::Direction;
 
+    use crate::tables::{HookPoint, Value, set_hook};
     use crate::test::{DbGuard, acquire_db_permit};
-    use crate::{Iterable, OutlierInfo, Store, UniqueKey, tables::Value, types::FromKeyValue};
+    use crate::{Iterable, OutlierInfo, Store, UniqueKey, types::FromKeyValue};
 
     #[test]
     fn serde() {
@@ -326,5 +333,28 @@ mod tests {
             distance,
             is_saved,
         }
+    }
+
+    /// The caller gives no old value, so a change between the read and the
+    /// update is read again rather than refused.
+    #[test]
+    fn update_is_saved_starts_over_when_the_entry_changes() {
+        let (_permit, store) = setup_store();
+        let table = store.outlier_map();
+        let entry = create_entry(1, 2, 3, 4, "some sensor", 0.5, false);
+        table.put(&entry).unwrap();
+        let key = super::Key::from_be_bytes(&entry.unique_key()).unwrap();
+
+        let changed = create_entry(1, 2, 3, 4, "some sensor", 0.7, false);
+        set_hook(HookPoint::EntryRead, move |db| {
+            let table = crate::Table::<OutlierInfo>::open(db).unwrap();
+            table.put(&changed).unwrap();
+        });
+        assert!(table.update_is_saved(&key).unwrap());
+        let stored: Vec<_> = table
+            .iter(Direction::Forward, None)
+            .collect::<anyhow::Result<_>>()
+            .unwrap();
+        assert_eq!(stored, [create_entry(1, 2, 3, 4, "some sensor", 0.7, true)]);
     }
 }

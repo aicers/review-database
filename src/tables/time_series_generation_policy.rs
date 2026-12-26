@@ -91,7 +91,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{
-    Dai, EngineInstanceRow, EngineInstances, IndexedRefusal, Model, ModelInstance, ModelMethod,
+    Dai, EngineInstanceRow, EngineInstances, EntryError, Model, ModelInstance, ModelMethod,
     OwnedNetworkTable, TrainingDefinition, TrainingDefinitions, UniqueKey, dai::Snapshot,
     engine_instance_key,
 };
@@ -899,7 +899,14 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
             if !uses.is_empty() {
                 return Err(TimeSeriesGenerationPolicyError::PolicyInUse(uses).into());
             }
-            self.indexed_map.deactivate_with_transaction(id, txn)
+            self.indexed_map
+                .deactivate_with_transaction(id, txn)
+                .map_err(|error| match error.downcast_ref() {
+                    Some(EntryError::NotFound) => {
+                        TimeSeriesGenerationPolicyError::NotFound { id }.into()
+                    }
+                    _ => error,
+                })
         })
     }
 
@@ -916,7 +923,13 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// Returns an error, and changes nothing, if the database operation
     /// fails.
     pub fn remove_customer_policies(&self, customer_id: u32) -> Result<Vec<u32>> {
+        let db = self.indexed_map.db();
+        let committed_index = || {
+            db.get_cf(self.indexed_map.cf(), [])
+                .context("cannot read the time series generation policy index")
+        };
         self.write(|txn| {
+            let index = committed_index()?;
             let mut ids: Vec<u32> = self
                 .scan(txn)?
                 .into_iter()
@@ -924,8 +937,20 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
                 .map(|policy| policy.id)
                 .collect();
             ids.sort_unstable();
+            #[cfg(test)]
+            super::run_hook(super::HookPoint::PolicyScan, db);
             for &id in &ids {
-                self.indexed_map.deactivate_with_transaction(id, txn)?;
+                if let Err(error) = self.indexed_map.deactivate_with_transaction(id, txn) {
+                    // The ID is one the scan found, not the caller's: either
+                    // somebody else deleted the policy since, or the index
+                    // is damaged.
+                    if committed_index()? != index {
+                        return Err(crate::util::conflict(
+                            "a time series generation policy changed",
+                        ));
+                    }
+                    return Err(EntryError::untyped(error));
+                }
             }
             Ok(ids)
         })
@@ -1175,13 +1200,11 @@ fn policies_from(
 /// the indexed map, and any other `error` as it is.
 fn name_refusal(error: anyhow::Error, name: &str) -> anyhow::Error {
     match error.downcast_ref() {
-        Some(IndexedRefusal::EmptyKey) => TimeSeriesGenerationPolicyError::EmptyName.into(),
-        Some(IndexedRefusal::KeyExists | IndexedRefusal::NewKeyExists) => {
-            TimeSeriesGenerationPolicyError::NameTaken {
-                name: name.to_string(),
-            }
-            .into()
+        Some(EntryError::Empty) => TimeSeriesGenerationPolicyError::EmptyName.into(),
+        Some(EntryError::Taken) => TimeSeriesGenerationPolicyError::NameTaken {
+            name: name.to_string(),
         }
+        .into(),
         _ => error,
     }
 }
@@ -1191,12 +1214,8 @@ fn name_refusal(error: anyhow::Error, name: &str) -> anyhow::Error {
 /// `error` as it is.
 fn update_refusal(error: anyhow::Error, id: u32, name: &str) -> anyhow::Error {
     match error.downcast_ref() {
-        Some(IndexedRefusal::NoSuchId | IndexedRefusal::IdOutOfRange) => {
-            TimeSeriesGenerationPolicyError::NotFound { id }.into()
-        }
-        Some(IndexedRefusal::EntryChanged) => {
-            TimeSeriesGenerationPolicyError::Changed { id }.into()
-        }
+        Some(EntryError::NotFound) => TimeSeriesGenerationPolicyError::NotFound { id }.into(),
+        Some(EntryError::Changed) => TimeSeriesGenerationPolicyError::Changed { id }.into(),
         _ => name_refusal(error, name),
     }
 }
@@ -4787,5 +4806,51 @@ mod test {
                 );
             }
         }
+    }
+
+    /// Deletes that meet a policy that is gone return the table's own
+    /// refusal or none, not that of the shared tables.
+    #[test]
+    fn a_delete_racing_a_delete_has_no_shared_refusal() {
+        let f = setup();
+        let id = f.insert("a");
+        set_hook(HookPoint::PolicyUses, move |db| {
+            IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+                .unwrap()
+                .remove_unused(id)
+                .unwrap();
+        });
+        let error = f.table().remove_unused(id).unwrap_err();
+        assert_eq!(
+            policy_error(&error),
+            &TimeSeriesGenerationPolicyError::NotFound { id }
+        );
+        assert!(!error.is::<EntryError>());
+
+        let (first, second) = (f.insert("b"), f.insert("c"));
+        set_hook(HookPoint::PolicyScan, move |db| {
+            IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+                .unwrap()
+                .remove_unused(second)
+                .unwrap();
+        });
+        assert_eq!(
+            f.table().remove_customer_policies(CUSTOMER).unwrap(),
+            vec![first]
+        );
+        assert_eq!(f.table().count().unwrap(), 0);
+
+        // A stored policy that the index does not have is damage.
+        let id = f.insert("d");
+        let db = f.store.states.db();
+        let cf = db
+            .cf_handle(crate::tables::TIME_SERIES_GENERATION_POLICY)
+            .unwrap();
+        let row = db.get_cf(cf, "d").unwrap().unwrap();
+        f.table().remove_unused(id).unwrap();
+        db.put_cf(cf, "d", row).unwrap();
+        let error = f.table().remove_customer_policies(CUSTOMER).unwrap_err();
+        assert!(!error.is::<EntryError>());
+        assert_eq!(error.to_string(), "cannot deactivate key");
     }
 }

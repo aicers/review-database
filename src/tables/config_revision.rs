@@ -38,7 +38,7 @@ use crate::{
 
 /// The points in this module where a test can commit a concurrent write.
 #[cfg(test)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HookPoint {
     /// Between reading the node index and reading the node row it names.
     NodeLookup,
@@ -58,6 +58,23 @@ pub(crate) enum HookPoint {
     /// Within a transaction updating an entry of an indexed map, between
     /// reading the index and reading the entry's row.
     IndexedUpdate,
+    /// Between reading an entry and updating it, in a write whose caller gives
+    /// no old entry.
+    EntryRead,
+    /// Within a transaction changing the key of an entry of a shared table,
+    /// between reading the entry and reading what has the new key.
+    KeyChange,
+    /// Within a transaction updating several entries of a map, after each.
+    MultiUpdate,
+    /// Before the commit of a shared table's write in a transaction of its
+    /// own.
+    EntryCommit,
+    /// Within a node update's transaction, between the node and its agents and
+    /// external services.
+    NodeParts,
+    /// Between the scan for the time series generation policies of a customer
+    /// and their deletion.
+    PolicyScan,
     /// Before the commit of a time series generation policy write.
     PolicyCommit,
 }

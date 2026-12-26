@@ -6,7 +6,7 @@ use rocksdb::OptimisticTransactionDB;
 
 use super::Value;
 use crate::{
-    Map, Table, UniqueKey,
+    EntryError, Map, Table, UniqueKey,
     timestamp::{from_i64_nanos, saturating_i64_nanos},
     types::FromKeyValue,
 };
@@ -68,16 +68,22 @@ impl<'d> Table<'d, TrustedUserAgent> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns [`EntryError::Taken`] inside the error if the new user agent is
+    /// not `old` and is stored already. Returns an error if `old` is not
+    /// stored. Returns an error if the database operation fails.
     pub fn update(&self, old: &str, new: &TrustedUserAgent) -> Result<()> {
-        let Some(value) = self.map.get(old.as_bytes())? else {
-            return Err(anyhow::anyhow!("{old} doesn't exist in database"));
-        };
+        EntryError::retry_stale(|| {
+            let Some(value) = self.map.get(old.as_bytes())? else {
+                return Err(anyhow::anyhow!("{old} doesn't exist in database"));
+            };
+            #[cfg(test)]
+            super::run_hook(super::HookPoint::EntryRead, self.map.db);
 
-        self.map.update(
-            (old.as_bytes(), value.as_ref()),
-            (new.unique_key(), &new.value()),
-        )
+            self.map.update(
+                (old.as_bytes(), value.as_ref()),
+                (new.unique_key(), &new.value()),
+            )
+        })
     }
 }
 

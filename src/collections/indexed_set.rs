@@ -64,7 +64,9 @@ impl<'a> IndexedSet<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the index is invalid or any database operation fails.
+    /// Returns [`EntryError::NotFound`](super::EntryError::NotFound) inside
+    /// the error if no entry has the ID. Returns an error if the index is
+    /// invalid or any database operation fails.
     pub fn remove(&self, id: u32) -> Result<Vec<u8>> {
         crate::util::retry_on_contention(|| {
             let txn = self.db.transaction();

@@ -1,6 +1,6 @@
 //! The `configs` map.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rocksdb::OptimisticTransactionDB;
 
 use crate::{Map, Table};
@@ -29,8 +29,9 @@ impl<'d> Table<'d, String> {
     ///
     /// # Errors
     ///
-    /// Returns an error if it has already been initialized or
-    /// if database operation fails.
+    /// Returns [`EntryError::Taken`](crate::EntryError::Taken) inside the
+    /// error if it has already been initialized. Returns an error if database
+    /// operation fails.
     pub fn init(&self, key: &str, value: &str) -> Result<()> {
         self.map.insert(key.as_bytes(), value.as_bytes())
     }
@@ -39,8 +40,9 @@ impl<'d> Table<'d, String> {
     ///
     /// # Errors
     ///
-    /// Returns an error if any parameter already exists or
-    /// if database operation fails.
+    /// Returns [`EntryError::Taken`](crate::EntryError::Taken) inside the
+    /// error, and changes nothing, if any parameter already exists. Returns
+    /// an error if database operation fails.
     pub fn init_multi(&self, updates: &[(&str, &str)]) -> Result<()> {
         let updates: Vec<_> = updates
             .iter()
@@ -55,14 +57,7 @@ impl<'d> Table<'d, String> {
     ///
     /// Returns an error if database operation fails.
     pub fn update(&self, key: &str, value: &str) -> Result<()> {
-        if let Some(old) = self.map.get(key.as_bytes())? {
-            self.map.update(
-                (key.as_bytes(), old.as_ref()),
-                (key.as_bytes(), value.as_bytes()),
-            )
-        } else {
-            self.init(key, value)
-        }
+        self.map.put(key.as_bytes(), value.as_bytes())
     }
 
     /// Updates a config value with compare-and-swap semantics.
@@ -72,12 +67,16 @@ impl<'d> Table<'d, String> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the old value does not match the value in the
-    /// database, the key does not exist, or the database operation fails.
+    /// Returns [`EntryError::NotFound`](crate::EntryError::NotFound) inside
+    /// the error if the key does not exist, and
+    /// [`EntryError::Changed`](crate::EntryError::Changed) if the old value
+    /// does not match the value in the database. Returns an error if the
+    /// stored value cannot be decoded or the database operation fails.
     pub fn update_compare(&self, key: &str, old_value: &str, new_value: &str) -> Result<()> {
-        self.map.update(
+        self.map.update_checked(
             (key.as_bytes(), old_value.as_bytes()),
             (key.as_bytes(), new_value.as_bytes()),
+            check_value,
         )
     }
 
@@ -85,14 +84,17 @@ impl<'d> Table<'d, String> {
     ///
     /// # Errors
     ///
-    /// Returns an error if any old value does not match, any key does not exist,
-    /// or database operation fails.
+    /// Returns an [`EntryError`](crate::EntryError) inside the error, and
+    /// changes nothing, for the first of `updates` that is refused:
+    /// `NotFound` if the key does not exist; `Changed` if the old value does
+    /// not match. Returns an error if a stored value cannot be decoded or
+    /// database operation fails.
     pub fn update_compare_multi(&self, updates: &[(&str, &str, &str)]) -> Result<()> {
         let updates: Vec<_> = updates
             .iter()
             .map(|(k, o, n)| (k.as_bytes(), o.as_bytes(), n.as_bytes()))
             .collect();
-        self.map.update_compare_multi(&updates)
+        self.map.update_compare_multi(&updates, check_value)
     }
 
     /// Deletes a config value by key.
@@ -120,6 +122,14 @@ impl<'d> Table<'d, String> {
     }
 }
 
+/// Checks that a stored value decodes, so that a damaged one is not reported
+/// as one that somebody changed.
+fn check_value(stored: &[u8]) -> Result<()> {
+    std::str::from_utf8(stored)
+        .map(drop)
+        .context("invalid config value in database")
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -129,7 +139,9 @@ mod tests {
         KEY_NUM_OF_BACKUPS_TO_KEEP, KEY_RETENTION_PERIOD,
     };
     use crate::test::{DbGuard, acquire_db_permit};
-    use crate::{BackupConfig, BackupConfigUpdate, RetentionConfig, RetentionConfigUpdate, Store};
+    use crate::{
+        BackupConfig, BackupConfigUpdate, EntryError, RetentionConfig, RetentionConfigUpdate, Store,
+    };
 
     fn setup_store() -> (DbGuard<'static>, Arc<Store>) {
         let permit = acquire_db_permit();
@@ -203,6 +215,51 @@ mod tests {
 
         // Try to update a key that doesn't exist - should fail
         assert!(table.update_compare("nonexistent", "old", "new").is_err());
+    }
+
+    #[test]
+    fn the_refusals_have_a_type() {
+        let (_permit, store) = setup_store();
+        let table = store.config_map();
+        table.init("key1", "value1").unwrap();
+        table.init("key2", "value2").unwrap();
+
+        for error in [
+            table.init("key1", "x").unwrap_err(),
+            table
+                .init_multi(&[("key3", "x"), ("key1", "x")])
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.downcast_ref(), Some(&EntryError::Taken));
+        }
+        for (key, old, variant) in [
+            ("key3", "value3", EntryError::NotFound),
+            ("key2", "value3", EntryError::Changed),
+        ] {
+            for error in [
+                table.update_compare(key, old, "x").unwrap_err(),
+                table
+                    .update_compare_multi(&[("key1", "value1", "x"), (key, old, "x")])
+                    .unwrap_err(),
+            ] {
+                assert_eq!(error.downcast_ref(), Some(&variant));
+            }
+        }
+        assert_eq!(table.current("key1").unwrap().as_deref(), Some("value1"));
+
+        // A stored value that does not decode is damage, not somebody's
+        // change.
+        table.map.put(b"key2", &[0xff]).unwrap();
+        assert!(table.current("key2").is_err());
+        for error in [
+            table.update_compare("key2", "value2", "x").unwrap_err(),
+            table
+                .update_compare_multi(&[("key1", "value1", "x"), ("key2", "value2", "x")])
+                .unwrap_err(),
+        ] {
+            assert!(!error.is::<EntryError>(), "{error:?}");
+        }
+        assert_eq!(table.current("key1").unwrap().as_deref(), Some("value1"));
     }
 
     fn assert_backup_config_values(
