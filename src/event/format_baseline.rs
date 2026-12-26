@@ -11,14 +11,18 @@
 //! ```
 //!
 //! - `<name>.bin` holds the `encode_event` (bincode 1) bytes of the event
-//!   [`baseline_events`] names `<name>`;
+//!   [`baseline_events`] or [`time_series_events`] names `<name>`;
 //! - `data/` and `backup/` are a data directory and its backup directory,
 //!   initialized by `migrate_data_dir` (format marker "0.63.0"). Each holds
-//!   every one of those events, `backup/` as backup [`BACKUP_ID`] of `data/`.
-//!   They were stored with [`EventDb::put`] and the stamp [`stamp`], one
-//!   second apart, in [`baseline_events`] order. RocksDB's informational
+//!   every one of [`baseline_events`], `backup/` as backup [`BACKUP_ID`] of
+//!   `data/`. They were stored with [`EventDb::put`] and the stamp [`stamp`],
+//!   one second apart, in [`baseline_events`] order. RocksDB's informational
 //!   `LOG` file was deleted from `data/states.db/` before the commit; nothing
 //!   reads it.
+//!
+//! The files of [`time_series_events`] were added later, on the same release,
+//! without generating the others again, so `data/` and `backup/` do not hold
+//! those events.
 //!
 //! The tests compare against the committed files and never regenerate them;
 //! the generator stays only to document how they were made.
@@ -61,8 +65,9 @@ use serde_json::Value;
 use super::{
     DetectionEventStamp, EventDb, EventFilter,
     fixture::{
-        arp_body, conn_body, dns_body, host, http_body, ip, kind_of, netflow5_body, netflow9_body,
-        raw_event_event, related, stamp, subject_event, time,
+        arp_body, conn_body, device_history, device_history_events, dns_body, host, http_body, ip,
+        kind_of, netflow5_body, netflow9_body, raw_event_event, related, stamp, subject_event,
+        time,
     },
     network_fixture::{flag_variants, network_bodies},
     record,
@@ -273,6 +278,27 @@ fn unfilled_events() -> Vec<(&'static str, DetectionEvent)> {
     ]
 }
 
+/// The names of [`device_history_events`] in the baseline, in their order.
+const TIME_SERIES_NAMES: [&str; 3] = [
+    "window_cluster_shift",
+    "time_of_week_deviation",
+    "time_series_first_seen",
+];
+
+/// The time-series detections of the baseline, one of each model whose detail
+/// has a device history, without one and with one.
+fn time_series_events() -> Vec<(String, DetectionEvent)> {
+    [("no_history", None), ("history", Some(device_history()))]
+        .iter()
+        .flat_map(|(form, history)| {
+            TIME_SERIES_NAMES
+                .into_iter()
+                .zip(device_history_events(history.as_ref()))
+                .map(move |(name, event)| (format!("{name}_{form}"), event))
+        })
+        .collect()
+}
+
 /// Returns the baseline events as stored in the data directory: the
 /// `index`-th one at [`time`] plus `index` seconds, in its time and in the
 /// time of its raw event or window.
@@ -303,7 +329,7 @@ fn generate_detection_event_fixtures() {
     let dir = crate_path(FIXTURE_DIR);
     assert!(!dir.exists(), "remove {} first", dir.display());
     std::fs::create_dir_all(&dir).unwrap();
-    for (name, event) in baseline_events() {
+    for (name, event) in baseline_events().into_iter().chain(time_series_events()) {
         let bytes = record::encode_event(&event).unwrap();
         std::fs::write(dir.join(format!("{name}.bin")), bytes).unwrap();
     }
@@ -338,7 +364,8 @@ fn read_fixture(dir: &Path, name: &str) -> Vec<u8> {
 #[test]
 fn encode_event_matches_the_baseline() {
     let dir = crate_path(FIXTURE_DIR);
-    let events = baseline_events();
+    let mut events = baseline_events();
+    events.extend(time_series_events());
     let names: BTreeSet<_> = events.iter().map(|(name, _)| name.clone()).collect();
     assert_eq!(names.len(), events.len());
     assert_eq!(fixture_names(&dir), names);
@@ -403,6 +430,41 @@ fn an_event_without_later_fields_is_its_earlier_bytes_and_zero_bytes() {
                 "the bytes of {name} in {dir} decode only if no field came after"
             );
         }
+    }
+}
+
+/// A device history in the fixtures, written out by hand, so that a field of
+/// it that is removed, added, moved or retyped shows here by its name.
+#[test]
+fn a_device_history_is_its_addresses_their_count_and_the_adapter_flag() {
+    // `origin` and `site`, both `None`.
+    const AFTER_THE_DETAIL: &[u8] = &[0, 0];
+    let history = [
+        // `device_history`
+        &[1][..],
+        // `other_ips`
+        &2_u64.to_le_bytes(),
+        &[0, 0, 0, 0, 198, 51, 100, 7],
+        &[1, 0, 0, 0, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0],
+        &[0, 0, 0, 0, 0, 0, 0, 7],
+        // `other_ip_count`
+        &[0xf8, 0xf7, 0xf6, 0xf5, 0xf4, 0xf3, 0xf2, 0xf1],
+        // `shared_adapter`
+        &[1],
+    ]
+    .concat();
+    let dir = crate_path(FIXTURE_DIR);
+    for name in TIME_SERIES_NAMES {
+        let without = read_fixture(&dir, &format!("{name}_no_history"));
+        let before = without
+            .strip_suffix(AFTER_THE_DETAIL)
+            .and_then(|bytes| bytes.strip_suffix(&[0]))
+            .unwrap();
+        assert_eq!(
+            read_fixture(&dir, &format!("{name}_history")),
+            [before, &history, AFTER_THE_DETAIL].concat(),
+            "{name}"
+        );
     }
 }
 
@@ -528,6 +590,7 @@ fn assert_fields_are_told_apart(values: &[&Value], path: &str) {
 fn the_baseline_tells_apart_every_field_of_its_events() {
     let events: Vec<Value> = baseline_events()
         .iter()
+        .chain(&time_series_events())
         .map(|(_, event)| {
             // Through text, since a `Value` cannot be made from a `u128`.
             serde_json::from_str(&serde_json::to_string(event).unwrap()).unwrap()

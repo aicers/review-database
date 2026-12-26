@@ -111,6 +111,19 @@ mod optional_i128_nanoseconds {
 /// [`PrimarySubject::Endpoint`]) and every related IP. A body without both
 /// fields, such as a Sysmon, an endpoint log or a Netflow v5 body, has no
 /// endpoint address; the addresses in a body's host header never count.
+///
+/// The `device_history` of a [`WindowClusterShiftDetail`], a
+/// [`TimeOfWeekDeviationDetail`] or a [`TimeSeriesFirstSeenDetail`] is stored
+/// and returned as received: it is not checked, cut or sorted. It is what the
+/// engine was told about the device when it judged, so a later lookup of the
+/// device can give another answer, and it only explains the detection. The
+/// addresses in its `other_ips` are not endpoint addresses: they get no
+/// country code, and no filter, count, triage policy or DAI read considers
+/// them.
+///
+/// [`TimeOfWeekDeviationDetail`]: review_protocol::types::TimeOfWeekDeviationDetail
+/// [`TimeSeriesFirstSeenDetail`]: review_protocol::types::TimeSeriesFirstSeenDetail
+/// [`WindowClusterShiftDetail`]: review_protocol::types::WindowClusterShiftDetail
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredDetectionEvent {
     pub(super) event: DetectionEvent,
