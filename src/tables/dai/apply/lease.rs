@@ -584,13 +584,10 @@ impl Env<'_> {
             }
         }
 
-        // What concerns the DUID. A Reply by its link is without a device by MAC,
-        // whatever became of the MAC.
+        // What concerns the DUID.
         let row = &indexed.row;
         let (dai, txn, customer) = (self.dai, self.txn, self.customer);
-        if row.duid_endpoint.is_some()
-            || !dai.has_device_by_mac(txn, customer, &reply, row.choice)?
-        {
+        if !dai.has_device_by_mac(txn, customer, &reply, row)? {
             dai.sign_late_reply(txn, customer, &reply, self.now)?;
         }
         if row.duid_endpoint.is_some()
@@ -926,6 +923,9 @@ impl Env<'_> {
 
     /// Records the decision `step` in those of `evidence` that the order keys `replies`
     /// name, Replies for (`site`, `ip`), and touches the device it gives each.
+    ///
+    /// An empty one whose MAC a device got since counts as without a device by MAC from
+    /// now on, so that its DUID can be linked, and leaves a sign if it is late.
     fn change_replies(
         &self,
         address: &mut Address,
@@ -936,11 +936,19 @@ impl Env<'_> {
     ) -> Result<()> {
         let decision = Decision::Ndp(step);
         let end = self.holds_until(site, &step)?;
-        for (order, last, row) in evidence {
+        for (order, last, stored) in evidence {
             if !replies.contains(order) {
                 continue;
             }
-            let mut row = row.clone();
+            if let Some(reply) = Reply::of(&stored.body)
+                && self
+                    .dai
+                    .has_device_by_mac(self.txn, self.customer, &reply, stored)?
+            {
+                self.dai
+                    .sign_late_reply(self.txn, self.customer, &reply, self.now)?;
+            }
+            let mut row = stored.clone();
             row.decide(Some(decision));
             let kind = body_kind(&row.body);
             let key = evidence_key(self.customer, site, ip, *last, kind, &order.hash);

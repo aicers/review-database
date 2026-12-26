@@ -1955,15 +1955,15 @@
 //! lifetime. It is *without a device by MAC* if its DUID holds no MAC, or if no device
 //! held the MAC at the time of the Reply and no endpoint was chosen for it (see "MACs
 //! several devices share"). The first device to get a MAC counts for the time before
-//! too. A Reply that has a stored endpoint, see below, always is one, whatever became
-//! of the MAC, and that neighbor discovery showed its device makes no difference.
+//! too. A Reply that has a stored endpoint, see below, or whose device neighbor discovery
+//! showed always is one, whatever became of the MAC.
 //!
 //! Two tables hold what this needs:
 //!
 //! - `dai duid devices`, by (customer, DUID): the endpoint that supports the DUID,
 //!   whether the DUID *overlaps*, and the time of last use;
 //! - `dai late dhcpv6 replies`, by (customer, IP): a sign that a Reply without a device
-//!   by MAC arrived late, with when the latest one did.
+//!   by MAC arrived late, or became one late, with when the latest one did.
 //!
 //! An online restore refuses an older backup lacking the two tables, without a
 //! format-version change or migration. They start empty.
@@ -1996,13 +1996,15 @@
 //! by their reports up to 15 minutes before "now", since the evidence of the sensors
 //! comes late. Later ones are left to the next call. Reports from before the endpoint
 //! had a device count too. A Reply that is applied when the reports of its time may have
-//! been handled, 15 minutes or more after it, leaves another sign for its address, by
-//! which the next call with each endpoint that reported the address looks at all of its
-//! reports again. [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) keeps in
-//! memory which reports were handled and with which sign. So it does not matter for the
-//! DUIDs an endpoint supports when it is processed, when a Reply arrives, or whether
-//! that record is lost, as long as the periods and the evidence are stored, the
-//! interface table says the same of the address, and no device got the MAC in the DUID.
+//! been handled, 15 minutes or more after it, leaves another sign for its address, and
+//! so does an empty one whose MAC a device got and that neighbor discovery decides that
+//! late. By the sign, the next call with each endpoint that reported the address looks
+//! at all of its reports again.
+//! [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) keeps in memory which
+//! reports were handled and with which sign. So it does not matter for the DUIDs an
+//! endpoint supports when it is processed, when a Reply arrives, or whether that record
+//! is lost, as long as the periods and the evidence are stored, the interface table
+//! says the same of the address, and no device got the MAC in the DUID.
 //! For exceptions, see "When the time of processing matters" below.
 //!
 //! Support is never taken back, also if a Release or the Reply of another client that

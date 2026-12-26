@@ -73,6 +73,61 @@ fn the_address_of_a_lease_neighbor_discovery_found_links_the_duid() {
 }
 
 #[test]
+fn a_device_that_gets_the_mac_later_prevents_no_link_of_a_reply_by_neighbor_discovery() {
+    let mut w = with_pc();
+    w.gives(&with_mac(1, LOST, V, 0));
+    w.seen(1, Claimed, 1);
+    // The first device to get the MAC counts for the time before too.
+    w.applied(A, &lease(LOST, Y, 10, 86_400));
+    assert_eq!(w.by(0), By::Ndp(1));
+    w.told(1, V, 5, 20);
+    w.settles(&[1], m(42));
+    assert_eq!(w.link(1), Some((1, false, 20)));
+    w.stays();
+}
+
+#[test]
+fn a_late_reply_that_takes_neighbor_discovery_over_leaves_a_sign_whoever_has_the_mac() {
+    let mut w = with_pc();
+    w.gives(&with_mac(1, LOST, V, 0));
+    w.seen(1, Claimed, 1);
+    w.gives(&with_mac(1, LOST, V, 130));
+    w.applied(A, &lease(LOST, Y, 10, 86_400));
+    // More than two hours after the first Reply, and before the second.
+    w.told(1, V, 125, 125);
+    w.settles(&[1], m(150));
+    assert_eq!(w.link(1), None);
+    assert_eq!(w.count(DAI_LATE_DHCPV6_REPLIES), 0);
+    w.arrives(&with_mac(1, LOST, V, 30), 151);
+    assert_eq!([0, 30, 130].map(|t| w.by(t)), [By::Ndp(1); 3]);
+    assert_eq!(w.count(DAI_LATE_DHCPV6_REPLIES), 1);
+    w.settles(&[1], m(152));
+    assert_eq!(w.link(1), Some((1, false, 125)));
+    w.stays();
+}
+
+#[test]
+fn an_empty_reply_that_neighbor_discovery_decides_late_links_whoever_has_the_mac() {
+    let mut w = with_pc();
+    w.gives(&with_mac(1, LOST, V, 0));
+    w.applied(A, &lease(LOST, Y, 10, 86_400));
+    w.told(1, V, 5, 20);
+    w.settles(&[1], m(42));
+    // While it is empty it goes by the MAC.
+    assert_eq!((w.by(0), w.link(1)), (By::Nothing, None));
+    assert_eq!(w.count(DAI_LATE_DHCPV6_REPLIES), 0);
+    w.enqueue(A, &ndp(1, V, Claimed), m(1), m(1));
+    w.dai()
+        .apply_slot(A, m(0), DAI_APPLY_DEFAULT_MAX_COUNT, m(43))
+        .unwrap();
+    assert_eq!(w.by(0), By::Ndp(1));
+    assert_eq!(w.count(DAI_LATE_DHCPV6_REPLIES), 1);
+    w.settles(&[1], m(44));
+    assert_eq!(w.link(1), Some((1, false, 20)));
+    w.stays();
+}
+
+#[test]
 fn a_reply_that_takes_a_link_over_uses_it() {
     let day = 24 * 60;
     let w = with_pc();
