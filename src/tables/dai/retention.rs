@@ -844,7 +844,8 @@ impl Dai<'_> {
     ///
     /// The periods of an unfinished job are right. Once it is finished, the sensor
     /// can have been given to another customer, so a period without an end tells
-    /// nothing any more. One with an end stays right.
+    /// nothing any more. One with an end stays right. A finished job with a period
+    /// without an end does not become unfinished again.
     fn delete_sends_of_job(&self, customer_id: u32, names: &BTreeSet<String>) -> Result<()> {
         let Some(job) = Table::<CustomerDataDeletionJob>::open(self.db)
             .context("the customer deletion job table does not exist")?

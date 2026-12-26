@@ -14,6 +14,9 @@ const MOVE: i64 = NOON + 31 * MINUTE;
 /// The border of a move at [`MOVE`].
 const BORDER: i64 = NOON + 35 * MINUTE;
 
+/// Every way a test gives a sensor to another customer.
+const VIAS: [Via; 2] = [Via::Update, Via::RemoveAndPut];
+
 /// How a test gives a sensor to another customer.
 #[derive(Clone, Copy, Debug)]
 enum Via {
@@ -174,7 +177,7 @@ impl Fixture {
 #[test]
 fn a_move_starts_the_state_anew_at_the_border() {
     let mut states = Vec::new();
-    for via in [Via::Update, Via::RemoveAndPut] {
+    for via in VIAS {
         for (old_on, new_on) in [(true, true), (true, false), (false, true), (false, false)] {
             let f = setup();
             f.set_enabled(OTHER, true, at(-60));
@@ -211,7 +214,7 @@ fn a_move_starts_the_state_anew_at_the_border() {
 
 #[test]
 fn a_move_leaves_the_devices_and_their_history_as_they_are() {
-    for via in [Via::Update, Via::RemoveAndPut] {
+    for via in VIAS {
         for new_on in [true, false] {
             let f = setup();
             f.set_enabled(OTHER, new_on, at(-60));
@@ -241,7 +244,7 @@ fn a_move_leaves_the_devices_and_their_history_as_they_are() {
 fn a_move_drops_the_range_days_that_wait() {
     let time = MOVE + 5 * DAY;
     let day = date_of(NOON).unwrap();
-    for via in [Via::Update, Via::RemoveAndPut] {
+    for via in VIAS {
         let f = setup();
         f.set_enabled(OTHER, true, at(-60));
         f.collect_c();
@@ -1107,7 +1110,7 @@ fn begun(ids: &[u64]) -> Vec<(u64, Vec<u32>)> {
 #[test]
 fn deleting_an_earlier_customer_removes_its_unfinished_sends_only() {
     for (first, second) in [(CUSTOMER, OTHER), (OTHER, CUSTOMER)] {
-        for via in [Via::Update, Via::RemoveAndPut] {
+        for via in VIAS {
             let f = setup_for(first);
             f.begin(at(0), 1, at(6));
             // Just before the move, and at the moment of it and just after it by
@@ -1154,6 +1157,12 @@ fn deleting_the_customer_a_sensor_has_now_removes_all_its_sends() {
 
 #[test]
 fn a_sensor_that_came_back_has_the_sends_of_both_its_periods_removed() {
+    for via in VIAS {
+        check_a_sensor_that_came_back(via);
+    }
+}
+
+fn check_a_sensor_that_came_back(via: Via) {
     // The slots begin after each move, 10 minutes apart.
     let moves = [(at(11), OTHER), (at(21), CUSTOMER), (at(31), OTHER)];
     let sends = [(at(0), 1), (at(15), 2), (at(25), 3), (at(35), 4)];
@@ -1162,7 +1171,7 @@ fn a_sensor_that_came_back_has_the_sends_of_both_its_periods_removed() {
         let (slot, id) = sends[0];
         f.begin(slot, id, slot + 6 * MINUTE);
         for (&(time, customer), &(slot, id)) in moves.iter().zip(&sends[1..]) {
-            f.move_c(customer, time);
+            give_c_to(f.db(), via, customer, time);
             f.cursors(&[C], time);
             f.begin(slot, id, slot + 5 * MINUTE);
         }
@@ -1173,7 +1182,7 @@ fn a_sensor_that_came_back_has_the_sends_of_both_its_periods_removed() {
     let f = collect(&moves);
     f.create_job(CUSTOMER);
     f.delete_dai(CUSTOMER);
-    assert_eq!(f.sends(), begun(&[2, 4]));
+    assert_eq!(f.sends(), begun(&[2, 4]), "{via:?}");
     f.finish(at(35), 4);
     drop(f);
 
@@ -1181,7 +1190,7 @@ fn a_sensor_that_came_back_has_the_sends_of_both_its_periods_removed() {
     let f = collect(&moves[..2]);
     f.create_job(OTHER);
     f.delete_dai(OTHER);
-    assert_eq!(f.sends(), begun(&[1, 3]));
+    assert_eq!(f.sends(), begun(&[1, 3]), "{via:?}");
     f.finish(at(25), 3);
     drop(f);
 
@@ -1189,7 +1198,7 @@ fn a_sensor_that_came_back_has_the_sends_of_both_its_periods_removed() {
     let f = collect(&moves[..2]);
     f.create_job(CUSTOMER);
     f.delete_dai(CUSTOMER);
-    assert_eq!(f.sends(), []);
+    assert_eq!(f.sends(), [], "{via:?}");
 }
 
 #[test]
@@ -1237,29 +1246,48 @@ fn without_a_job_the_sends_of_a_moved_sensor_stay() {
 
 #[test]
 fn an_open_period_of_a_finished_job_removes_no_send_of_a_later_customer() {
-    let f = setup_for(CUSTOMER);
-    f.create_job(CUSTOMER);
-    f.delete_dai(CUSTOMER);
-    f.finish_job(CUSTOMER);
-    f.move_c(OTHER, MOVE);
-    f.cursors(&[C], at(32));
-    f.begin(BORDER, 1, at(41));
-    f.delete_dai(CUSTOMER);
-    assert_eq!(f.sends(), begun(&[1]));
-    // Nor if no node gives the sensor by then.
-    let id = node_named(f.db(), "c").id;
-    node_table(f.db(), at(50)).remove(id).unwrap();
-    f.delete_dai(CUSTOMER);
-    assert_eq!(f.sends(), begun(&[1]));
+    for via in VIAS {
+        let f = setup_for(CUSTOMER);
+        f.create_job(CUSTOMER);
+        f.delete_dai(CUSTOMER);
+        f.finish_job(CUSTOMER);
+        give_c_to(f.db(), via, OTHER, MOVE);
+        f.cursors(&[C], at(32));
+        f.begin(BORDER, 1, at(41));
+        f.delete_dai(CUSTOMER);
+        assert_eq!(f.sends(), begun(&[1]), "{via:?}");
+
+        // Nor can the job be taken up again, which would use that period.
+        let jobs = f.store.customer_data_deletion_map();
+        let result = deletion_result(crate::CustomerDataDeletionStatus::InProgress);
+        let error = jobs.update_service(CUSTOMER, &result).unwrap_err();
+        assert!(error.is::<crate::CustomerDeletionFinished>(), "{error:#}");
+        f.delete_dai(CUSTOMER);
+        assert_eq!(f.sends(), begun(&[1]), "{via:?}");
+
+        // Nor if no node gives the sensor by then.
+        let node = node_named(f.db(), "c");
+        node_table(f.db(), at(50)).remove(node.id).unwrap();
+        f.delete_dai(CUSTOMER);
+        assert_eq!(f.sends(), begun(&[1]), "{via:?}");
+        node_table(f.db(), at(51)).put(&node).unwrap();
+        f.finish(BORDER, 1);
+    }
 }
 
 #[test]
 fn a_deletion_checks_each_send_again_and_can_be_interrupted() {
+    for via in VIAS {
+        check_an_interrupted_deletion(via);
+    }
+}
+
+fn check_an_interrupted_deletion(via: Via) {
     let f = setup_for(CUSTOMER);
     for id in 1..=3 {
         f.begin(at(0), id, at(6));
     }
-    f.move_c(OTHER, MOVE);
+    give_c_to(f.db(), via, OTHER, MOVE);
     f.cursors(&[C], at(32));
     f.begin(BORDER, 4, at(41));
     f.create_job(CUSTOMER);
@@ -1269,7 +1297,7 @@ fn a_deletion_checks_each_send_again_and_can_be_interrupted() {
         f.delete_dai(CUSTOMER);
     }));
     assert!(interrupted.is_err());
-    assert_eq!(f.sends(), begun(&[1, 2, 3, 4]));
+    assert_eq!(f.sends(), begun(&[1, 2, 3, 4]), "{via:?}");
 
     // Between the scan and the transactions, send 1 is finished, 2 begins anew
     // in the time of OTHER, and 3 goes.
@@ -1294,17 +1322,23 @@ fn a_deletion_checks_each_send_again_and_can_be_interrupted() {
         }
     }));
     f.delete_dai(CUSTOMER);
-    assert_eq!(f.sends(), begun(&[1, 2, 4]));
+    assert_eq!(f.sends(), begun(&[1, 2, 4]), "{via:?}");
 }
 
 #[test]
 fn a_deletion_interrupted_halfway_and_made_again_leaves_the_same_rows() {
+    for via in VIAS {
+        check_a_deletion_made_again(via);
+    }
+}
+
+fn check_a_deletion_made_again(via: Via) {
     let prepared = || {
         let f = setup_for(CUSTOMER);
         for id in 1..=3 {
             f.begin(at(0), id, at(6));
         }
-        f.move_c(OTHER, MOVE);
+        give_c_to(f.db(), via, OTHER, MOVE);
         f.cursors(&[C], at(32));
         f.begin(BORDER, 4, at(41));
         f.create_job(CUSTOMER);
@@ -1336,11 +1370,11 @@ fn a_deletion_interrupted_halfway_and_made_again_leaves_the_same_rows() {
     let interrupted =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.delete_dai(CUSTOMER)));
     assert!(interrupted.is_err());
-    assert_eq!(f.sends(), begun(&[2, 3, 4]));
+    assert_eq!(f.sends(), begun(&[2, 3, 4]), "{via:?}");
 
     f.delete_dai(CUSTOMER);
     assert_eq!(f.sends(), begun(&[4]));
-    assert_eq!(left(&f), uninterrupted);
+    assert_eq!(left(&f), uninterrupted, "{via:?}");
     f.finish(BORDER, 4);
 }
 

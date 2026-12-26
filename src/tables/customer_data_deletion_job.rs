@@ -53,7 +53,9 @@ pub struct CustomerDataDeletionJob {
     ///
     /// While the job is unfinished, a write of a node that would make the list wrong is refused
     /// with [`CustomerDeletionInProgress`](crate::CustomerDeletionInProgress). Once the job is
-    /// finished, such writes are accepted, so a period without an end may have ended since.
+    /// finished, such writes are accepted, so a period without an end may have ended since. A
+    /// finished job with such a period therefore cannot become unfinished again: see
+    /// [`CustomerDeletionFinished`].
     pub sensor_periods: Vec<CustomerSensorPeriods>,
 }
 
@@ -91,6 +93,24 @@ pub enum CustomerDataDeletionStatus {
     Failed,
 }
 
+/// The refusal of a change that would make a finished deletion job unfinished again.
+///
+/// A job is finished once every service result is `Succeeded`, also if it has none. From then on
+/// its sensors can be given to other customers, so a period without an end in
+/// [`CustomerDataDeletionJob::sensor_periods`] may cover the time of the next customer. Were the
+/// job unfinished again, that period would count again. A finished job without such a period can
+/// become unfinished.
+///
+/// [`Table::update`], [`Table::give_up`], [`Table::add_service`] and [`Table::update_service`]
+/// return it inside their error, where [`anyhow::Error::downcast_ref`] finds it. Nothing was
+/// written.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("the data deletion of customer {customer_id} is finished and cannot be taken up again")]
+pub struct CustomerDeletionFinished {
+    /// The customer whose deletion job is finished.
+    pub customer_id: u32,
+}
+
 impl CustomerDataDeletionJob {
     /// Creates a job with the given service results, no periodic time series IDs, no abandoned
     /// hosts, no endpoint IDs and no sensor periods.
@@ -110,9 +130,7 @@ impl CustomerDataDeletionJob {
     ///
     /// A job with no service result has none that is not `Succeeded`.
     pub(crate) fn is_unfinished(&self) -> bool {
-        self.service_results
-            .iter()
-            .any(|result| result.status != CustomerDataDeletionStatus::Succeeded)
+        any_unfinished(&self.service_results)
     }
 
     /// Validates every service result and the abandoned hosts.
@@ -317,7 +335,9 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
     /// Returns an error if the customer IDs differ, the endpoint IDs or the sensor periods of `new`
     /// differ from those of `old`, a new service result is invalid, the new abandoned hosts are not
     /// sorted, have duplicates or name a host outside the `Review` result, the job does not exist,
-    /// the stored value does not match `old`, or a database operation fails.
+    /// the stored value does not match `old`, or a database operation fails. Returns a
+    /// [`CustomerDeletionFinished`] inside the error if `old` is finished, `new` is not, and a
+    /// sensor period has no end.
     pub fn update(
         &self,
         old: &CustomerDataDeletionJob,
@@ -325,6 +345,12 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
     ) -> Result<()> {
         check_same_customer(old, new)?;
         check_same_fixed_lists(old, new)?;
+        check_stays_finished(
+            old.customer_id,
+            &old.sensor_periods,
+            old.is_unfinished(),
+            new.is_unfinished(),
+        )?;
         new.validate()?;
 
         let key = old.unique_key();
@@ -345,7 +371,8 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
     /// sorted, have duplicates, name a host outside the `Review` result or leave out one of
     /// `old`'s, the service results of `new` differ from those of `old` in length or in the service
     /// or host FQDNs at any position, the job does not exist, the stored value does not match
-    /// `old`, or a database operation fails.
+    /// `old`, or a database operation fails. Returns a [`CustomerDeletionFinished`] inside the
+    /// error if `old` is finished, `new` is not, and a sensor period has no end.
     pub fn give_up(
         &self,
         old: &CustomerDataDeletionJob,
@@ -353,6 +380,12 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
     ) -> Result<()> {
         check_same_customer(old, new)?;
         check_same_fixed_lists(old, new)?;
+        check_stays_finished(
+            old.customer_id,
+            &old.sensor_periods,
+            old.is_unfinished(),
+            new.is_unfinished(),
+        )?;
         new.validate()?;
         let same_results = old.service_results.len() == new.service_results.len()
             && old
@@ -383,7 +416,9 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
     /// # Errors
     ///
     /// Returns an error if the result is invalid, the customer does not exist, the service result
-    /// already exists, the stored value is invalid, or the database operation fails.
+    /// already exists, the stored value is invalid, or the database operation fails. Returns a
+    /// [`CustomerDeletionFinished`] inside the error if the job is finished, the result is not
+    /// `Succeeded`, and a sensor period has no end.
     pub fn add_service(
         &self,
         customer_id: u32,
@@ -413,7 +448,14 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
             {
                 bail!("customer deletion service result already exists");
             }
+            let was_unfinished = any_unfinished(&service_results);
             service_results.push(result.clone());
+            check_stays_finished(
+                customer_id,
+                &sensor_periods,
+                was_unfinished,
+                any_unfinished(&service_results),
+            )?;
 
             let value = super::serialize(&(
                 &service_results,
@@ -438,7 +480,9 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
     /// # Errors
     ///
     /// Returns an error if the result is invalid, the customer or service result does not exist,
-    /// the stored value is invalid, or the database operation fails.
+    /// the stored value is invalid, or the database operation fails. Returns a
+    /// [`CustomerDeletionFinished`] inside the error if the job is finished, the result is not
+    /// `Succeeded`, and a sensor period has no end.
     pub fn update_service(
         &self,
         customer_id: u32,
@@ -462,6 +506,7 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
                 endpoint_ids,
                 sensor_periods,
             ): StoredCustomerDataDeletionJob = super::deserialize(value.as_ref())?;
+            let was_unfinished = any_unfinished(&service_results);
             let Some(existing) = service_results
                 .iter_mut()
                 .find(|existing| result.matches(existing))
@@ -472,6 +517,12 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
             existing.requested_at = result.requested_at;
             existing.completed_at = result.completed_at;
             existing.error.clone_from(&result.error);
+            check_stays_finished(
+                customer_id,
+                &sensor_periods,
+                was_unfinished,
+                any_unfinished(&service_results),
+            )?;
 
             let value = super::serialize(&(
                 &service_results,
@@ -487,6 +538,33 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
             Ok(())
         })
     }
+}
+
+/// Returns whether any of `results` is not `Succeeded`.
+fn any_unfinished(results: &[CustomerDataDeletionServiceResult]) -> bool {
+    results
+        .iter()
+        .any(|result| result.status != CustomerDataDeletionStatus::Succeeded)
+}
+
+/// Refuses to make a finished job unfinished if one of its `periods` has no end; see
+/// [`CustomerDeletionFinished`].
+fn check_stays_finished(
+    customer_id: u32,
+    periods: &[CustomerSensorPeriods],
+    was_unfinished: bool,
+    becomes_unfinished: bool,
+) -> Result<()> {
+    let open = || {
+        periods
+            .iter()
+            .flat_map(|of_sensor| &of_sensor.periods)
+            .any(|period| period.end.is_none())
+    };
+    if !was_unfinished && becomes_unfinished && open() {
+        return Err(CustomerDeletionFinished { customer_id }.into());
+    }
+    Ok(())
 }
 
 /// Refuses a `new` job whose endpoint IDs or sensor periods differ from those of `old`, which are
@@ -1867,5 +1945,110 @@ mod tests {
         given_up.abandoned_hosts = vec!["a.example".to_owned(), "b.example".to_owned()];
         table.give_up(&new, &given_up).unwrap();
         assert_eq!(table.get(old.customer_id).unwrap(), Some(given_up));
+    }
+
+    /// Changes the service results of the stored job `old` to `results` by the
+    /// method named `method`. The last result is the one that is changed or new.
+    fn change(
+        store: &Store,
+        method: &str,
+        old: &CustomerDataDeletionJob,
+        results: &[CustomerDataDeletionServiceResult],
+    ) -> Result<()> {
+        let table = store.customer_data_deletion_map();
+        let mut new = old.clone();
+        new.service_results = results.to_vec();
+        let last = results.last().unwrap();
+        match method {
+            "update" => table.update(old, &new),
+            "give_up" => table.give_up(old, &new),
+            "add_service" => table.add_service(old.customer_id, last),
+            "update_service" => table.update_service(old.customer_id, last),
+            _ => unreachable!("{method}"),
+        }
+    }
+
+    #[test]
+    fn a_finished_job_with_an_open_period_does_not_become_unfinished() {
+        let (_permit, _db_dir, _backup_dir, store) = setup_store();
+        let table = store.customer_data_deletion_map();
+        let review = |status| {
+            let hosts = ["review.example"];
+            service_result(CustomerDataDeletionService::Review, &hosts, status, 1)
+        };
+        let sensor = |status| {
+            let hosts = ["a.example"];
+            service_result(CustomerDataDeletionService::Sensor, &hosts, status, 1)
+        };
+        let period = |start, end| CustomerSensorPeriods {
+            sensor: "piglet.a.example".to_owned(),
+            periods: vec![CustomerSensorPart { start, end }],
+        };
+        let open = vec![period(None, Some(5)), period(Some(5), None)];
+        let done = review(CustomerDataDeletionStatus::Succeeded);
+        let changing = ["update", "give_up", "update_service"].as_slice();
+        let adding = ["update", "add_service"].as_slice();
+
+        for status in [
+            CustomerDataDeletionStatus::InProgress,
+            CustomerDataDeletionStatus::Failed,
+        ] {
+            for (methods, before, after) in [
+                (changing, vec![done.clone()], vec![review(status)]),
+                (
+                    adding,
+                    vec![done.clone()],
+                    vec![done.clone(), sensor(status)],
+                ),
+                // A job without any result is finished, too.
+                (adding, Vec::new(), vec![review(status)]),
+            ] {
+                let mut job = CustomerDataDeletionJob::new(7, before);
+                for method in methods {
+                    job.sensor_periods.clone_from(&open);
+                    table.put(&job).unwrap();
+                    let error = change(&store, method, &job, &after).unwrap_err();
+                    assert_eq!(
+                        error.downcast_ref(),
+                        Some(&CustomerDeletionFinished { customer_id: 7 }),
+                        "{method}: {error:#}"
+                    );
+                    assert_eq!(table.get(7).unwrap().as_ref(), Some(&job), "{method}");
+
+                    for periods in [Vec::new(), vec![period(None, Some(5))]] {
+                        job.sensor_periods = periods;
+                        table.put(&job).unwrap();
+                        change(&store, method, &job, &after).unwrap();
+                        assert_eq!(table.get(7).unwrap().unwrap().service_results, after);
+                    }
+                }
+            }
+        }
+
+        // One that stays finished can change, and one that is not finished.
+        let failed = review(CustomerDataDeletionStatus::Failed);
+        let again = review(CustomerDataDeletionStatus::InProgress);
+        let added = sensor(CustomerDataDeletionStatus::Succeeded);
+        for (methods, before, after) in [
+            (adding, &done, vec![done.clone(), added]),
+            (
+                adding,
+                &failed,
+                vec![
+                    failed.clone(),
+                    sensor(CustomerDataDeletionStatus::InProgress),
+                ],
+            ),
+            (changing, &failed, vec![again]),
+            (changing, &failed, vec![done.clone()]),
+        ] {
+            let mut job = CustomerDataDeletionJob::new(7, vec![before.clone()]);
+            job.sensor_periods.clone_from(&open);
+            for method in methods {
+                table.put(&job).unwrap();
+                change(&store, method, &job, &after).unwrap();
+                assert_eq!(table.get(7).unwrap().unwrap().service_results, after);
+            }
+        }
     }
 }

@@ -82,7 +82,7 @@ pub use self::core_component::CoreComponent;
 pub use self::csv_column_extra::CsvColumnExtra;
 pub use self::customer_data_deletion_job::{
     CustomerDataDeletionJob, CustomerDataDeletionService, CustomerDataDeletionServiceResult,
-    CustomerDataDeletionStatus,
+    CustomerDataDeletionStatus, CustomerDeletionFinished,
 };
 pub use self::customer_references::CustomerReferences;
 #[cfg(test)]
