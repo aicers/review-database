@@ -862,8 +862,9 @@ impl Store {
     /// completion is logged as a warning, naming the node id, agent key and
     /// error, and left unchanged with its history; the others are completed
     /// and the run is completed all the same. Drafts are never changed. A
-    /// commit conflict, such as with a concurrent write of an applied
-    /// document that names the model, retries the whole transaction.
+    /// conflict, such as with a concurrent write of an applied document that
+    /// names the model, retries the whole transaction, which then sees what
+    /// the other write stored.
     ///
     /// # Errors
     ///
@@ -877,7 +878,14 @@ impl Store {
     /// run active, and the model, every applied document, revision and
     /// history unchanged, if [`Store::replace_model`] refuses the model or a
     /// file or database operation fails, including reading an agent or a
-    /// model record while completing the applied documents again.
+    /// model record while completing the applied documents again. The same
+    /// holds, with the error `old value mismatch`, if an agent whose document
+    /// is completed again holds something this build cannot store back as it
+    /// is, such as an unknown lifecycle index.
+    ///
+    /// None of these errors holds an [`EntryError`](crate::EntryError): the
+    /// caller gives no old entry, and an agent that somebody else changes or
+    /// removes during the call is read again.
     // The upload is handed over by value, as its decoded body is; the retry
     // after a commit conflict reads it again, so the body works on references.
     #[allow(clippy::needless_pass_by_value)]
@@ -4826,6 +4834,124 @@ mod tests {
         assert_eq!(applied(store, node, ENGINE), Some(detector_doc("a")));
         assert_eq!(revision(store, node, ENGINE), Some(3));
         assert_eq!(recorded(store, node, ENGINE, 4), None);
+    }
+
+    /// The run reads the agents itself, so a write of one between that read
+    /// and the update is read again rather than refused.
+    #[test]
+    fn a_write_racing_the_completion_of_a_type_change_is_read_again() {
+        // The document the other write leaves with another status, or none if
+        // it removes the agent; and the one stored in the end, with its
+        // revision.
+        let cases = [
+            (Some(with_sections("a")), Some((detector_doc("a"), 2))),
+            (
+                Some(with_sections("a").replace("id = 1", "id = 2")),
+                Some((detector_doc("a").replace("id = 1", "id = 2"), 3)),
+            ),
+            (Some(detector_doc("b")), None),
+            (None, None),
+        ];
+        for (n, (left, completed)) in cases.into_iter().enumerate() {
+            let f = setup();
+            let store = f.store();
+            let node = f.node;
+            let engine = instance(node, ENGINE);
+            store
+                .insert_training_definition(new_definition("a", engine.clone()))
+                .unwrap();
+            retrain(store, &engine, "a", http_url_v1());
+            write_documents(store, node, ENGINE, Some(&with_sections("a")), None).unwrap();
+            assert_eq!(revision(store, node, ENGINE), Some(1));
+            let id = store.start_training_run("a").unwrap().run.id;
+
+            let mut other = agent_row(store, node, ENGINE);
+            let hook_left = left.clone();
+            other.status = crate::AgentStatus::Disabled;
+            if let Some(document) = &left {
+                other.config = Some(document.clone().try_into().unwrap());
+            }
+            let written = other.clone();
+            crate::tables::set_hook(crate::tables::HookPoint::EntryRead, move |db| {
+                let table = crate::Table::<Agent>::open(db).unwrap();
+                if hook_left.is_some() {
+                    table.put(&written).unwrap();
+                } else {
+                    table.delete(node, ENGINE).unwrap();
+                }
+            });
+            let body = typed_body("a", ClusteringModelTypeRef::Custom);
+            let done = store.complete_run(id, &engine, body).unwrap();
+            assert_eq!(
+                model(store, "a").clustering_model_type,
+                ClusteringModelTypeRef::Custom
+            );
+
+            if let Some((document, number)) = completed {
+                assert_eq!(
+                    done.recompleted,
+                    vec![recompleted(node, ENGINE, number, &document)],
+                    "case {n}"
+                );
+                assert_eq!(
+                    recorded(store, node, ENGINE, number),
+                    Some(document.clone())
+                );
+                assert_eq!(recorded(store, node, ENGINE, number + 1), None);
+                other.config = Some(document.try_into().unwrap());
+            } else {
+                assert_eq!(done.recompleted, Vec::new(), "case {n}");
+                assert_eq!(recorded(store, node, ENGINE, 3), None);
+            }
+            assert_eq!(
+                store.agents_map().get(node, ENGINE).unwrap(),
+                left.is_some().then_some(other),
+                "case {n}"
+            );
+        }
+    }
+
+    /// A row this build cannot store back as it is was changed by nobody, so
+    /// the error does not say so, and the run stays as it is.
+    #[test]
+    fn a_type_change_keeps_what_it_cannot_store_back() {
+        use crate::tables::{UniqueKey as _, Value as _};
+
+        let f = setup();
+        let store = f.store();
+        let node = f.node;
+        let engine = instance(node, ENGINE);
+        store
+            .insert_training_definition(new_definition("a", engine.clone()))
+            .unwrap();
+        retrain(store, &engine, "a", http_url_v1());
+        write_documents(store, node, ENGINE, Some(&with_sections("a")), None).unwrap();
+        let id = store.start_training_run("a").unwrap().run.id;
+        let before = model(store, "a");
+
+        let row = agent_row(store, node, ENGINE);
+        let (key, value) = (row.unique_key(), row.value());
+        let newer = crate::tables::with_newer_lifecycle(&row);
+        let agents = store.agents_map();
+        agents.raw().put(&key, &newer).unwrap();
+
+        let body = || typed_body("a", ClusteringModelTypeRef::Custom);
+        let error = store.complete_run(id, &engine, body()).unwrap_err();
+        assert_eq!(format!("{error:#}"), "old value mismatch");
+        assert!(!error.is::<crate::EntryError>());
+        let stored = agents.raw().get(&key).unwrap().unwrap();
+        assert_eq!(stored.as_ref(), newer);
+        assert_eq!(model(store, "a"), before);
+        assert_eq!(revision(store, node, ENGINE), Some(1));
+        assert_eq!(recorded(store, node, ENGINE, 2), None);
+
+        // The run is still active, and completes once the row can be stored.
+        agents.raw().put(&key, &value).unwrap();
+        let done = store.complete_run(id, &engine, body()).unwrap();
+        assert_eq!(
+            done.recompleted,
+            vec![recompleted(node, ENGINE, 2, &detector_doc("a"))]
+        );
     }
 
     #[test]

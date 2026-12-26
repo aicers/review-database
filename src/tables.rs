@@ -61,6 +61,8 @@ use anyhow::{Context, Result, anyhow};
 use rocksdb::Direction;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+pub(crate) use self::agent::with_newer_lifecycle;
 pub use self::agent::{Agent, AgentKind, SensorRole, sensor_role};
 pub use self::backup_config::{BackupConfig, BackupConfigUpdate};
 pub use self::channel::{

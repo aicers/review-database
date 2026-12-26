@@ -39,9 +39,14 @@ pub struct RecompletionError {
     /// Exactly the changes the call committed before it failed, in the order
     /// it committed them; they stay in place.
     pub committed: Vec<RecompletedDocument>,
-    /// The error that ended the call, one of the failures listed above; an
+    /// The error that ended the call, one of the failures listed above. An
     /// error from the agent update is passed on whatever it is, including
-    /// `old value mismatch` after a successful completion.
+    /// `old value mismatch` after a successful completion, for a stored agent
+    /// this build cannot store back as it is.
+    ///
+    /// It never holds an [`EntryError`](crate::EntryError): the caller gives
+    /// no old agent, and an agent that somebody else changes or removes during
+    /// the call is read again.
     pub error: anyhow::Error,
 }
 
@@ -143,8 +148,10 @@ impl Store {
     /// equals its stored bytes is not written. Any other is stored completed
     /// with a new revision, in a transaction of its own, so a later failure
     /// leaves earlier changes in place. A `config` that another write changed
-    /// after this call read it is never overwritten. A commit that conflicts
-    /// with another write is retried. A draft is never changed.
+    /// after this call read it is never overwritten. An agent that another
+    /// write changes or removes before the commit is read again: it is skipped
+    /// if it is gone or its kind or `config` changed, and completed with the
+    /// other changes kept if not. A draft is never changed.
     ///
     /// # Errors
     ///
@@ -155,10 +162,11 @@ impl Store {
     ///   Unsupervised Engine document names, or a policy a document names,
     ///   cannot be read;
     /// * the completed document cannot be converted into an [`AgentConfig`];
-    /// * the agent update fails, whatever its error. This includes `old value
-    ///   mismatch` after a successful completion, for a stored row whose
-    ///   bytes differ from its re-encoding, such as a Hog row with an unknown
-    ///   lifecycle index;
+    /// * the agent update fails other than on a write conflict. This includes
+    ///   `old value mismatch` after a successful completion, for a stored row
+    ///   whose bytes differ from its re-encoding, such as a Hog row with an
+    ///   unknown lifecycle index. Nobody else changed such a row, so the error
+    ///   is not [`EntryError::Changed`](crate::EntryError::Changed);
     /// * the commit fails other than on a write conflict.
     ///
     /// Its `committed` lists exactly the changes this call committed before
@@ -227,7 +235,9 @@ impl Store {
     /// # Errors
     ///
     /// Returns an error if a model record or a policy cannot be read, or if
-    /// staging the change fails.
+    /// staging the change fails; it is a conflict, for which the caller starts
+    /// over with a new transaction, if somebody else changed or removed the
+    /// agent since `stored` was read.
     pub(crate) fn recomplete_in_transaction(
         &self,
         txn: &rocksdb::Transaction<'_, rocksdb::OptimisticTransactionDB>,
@@ -255,7 +265,8 @@ impl Store {
 /// Stages, within `txn`, `completed` as the `config` of `stored`, an
 /// agent row read for update within `txn`, with a new revision, unless it
 /// equals the stored bytes; returns the change, or `None` if it staged
-/// none.
+/// none. Returns a conflict if somebody else changed or removed the agent
+/// since `stored` was read.
 fn stage_recompleted(
     txn: &rocksdb::Transaction<'_, rocksdb::OptimisticTransactionDB>,
     agents: &Table<'_, Agent>,
@@ -273,7 +284,7 @@ fn stage_recompleted(
         .context("the completed engine document is not valid TOML")?;
     let mut new = stored.clone();
     new.config = Some(config.clone());
-    let written = agents.update_in_transaction(txn, stored, &new, CustomerOf::Node)?;
+    let written = agents.update_read_in_transaction(txn, stored, &new, CustomerOf::Node)?;
     Ok(written.revision.map(|revision| RecompletedDocument {
         instance: ModelInstance {
             node_id: stored.node_id,
@@ -347,6 +358,7 @@ mod tests {
         complete_engine_document,
         tables::{
             ConfigRevisions, HookPoint, InnerNode, NODES, Value as _, fail_model_reads, set_hook,
+            with_newer_lifecycle,
         },
         test::{DbGuard, acquire_db_permit, capture_warnings},
     };
@@ -2034,6 +2046,118 @@ mod tests {
             Some(completed(HOG_B))
         );
         assert_eq!(record(&store, node.id, HOG, 2), None);
+    }
+
+    /// The call reads the agent itself, so a write of it between that read and
+    /// the update is read again rather than refused.
+    #[test]
+    fn a_recompletion_racing_another_write_starts_over() {
+        type Change = fn(&mut Agent);
+
+        // What the other write changes, and whether the document is completed
+        // again.
+        let cases: [(Change, bool); 4] = [
+            (|agent| agent.status = AgentStatus::Disabled, true),
+            (
+                |agent| agent.installed_version = Some("1.2.3".to_string()),
+                true,
+            ),
+            (|agent| agent.config = Some(document(HOG_B)), false),
+            (|agent| agent.kind = AgentKind::Unsupervised, false),
+        ];
+        for (n, (change, again)) in cases.into_iter().enumerate() {
+            let f = setup();
+            let store = &f.store;
+            let node = put_node(store, "n", CUSTOMER, Vec::new());
+            let old = hog(node.id, HOG, Some(HOG_A));
+            put_raw(store, &old);
+
+            let mut other = old.clone();
+            change(&mut other);
+            let written = other.clone();
+            set_hook(HookPoint::EntryRead, move |db| {
+                let table = crate::Table::<Agent>::open(db).unwrap();
+                table
+                    .raw()
+                    .put(&written.unique_key(), &written.value())
+                    .unwrap();
+            });
+            let done = store.recomplete_applied_documents().unwrap();
+            if again {
+                assert_eq!(
+                    done,
+                    vec![RecompletedDocument {
+                        instance: instance(node.id, HOG),
+                        revision: 1,
+                        document: completed(HOG_A),
+                    }],
+                    "case {n}"
+                );
+                other.config = Some(document(&completed(HOG_A)));
+                assert_eq!(
+                    recorded_document(store, node.id, HOG, 1),
+                    Some(completed(HOG_A))
+                );
+                assert_eq!(record(store, node.id, HOG, 2), None);
+            } else {
+                assert_eq!(done, Vec::new(), "case {n}");
+                assert_eq!(revision(store, node.id, HOG), None);
+                assert_eq!(record(store, node.id, HOG, 1), None);
+            }
+            assert_eq!(stored_agent(store, node.id, HOG), Some(other), "case {n}");
+        }
+
+        let f = setup();
+        let store = &f.store;
+        let node = put_node(store, "n", CUSTOMER, Vec::new());
+        put_raw(store, &hog(node.id, HOG, Some(HOG_A)));
+        put_raw(store, &hog(node.id, OTHER_HOG, Some(HOG_B)));
+        let id = node.id;
+        set_hook(HookPoint::EntryRead, move |db| {
+            let table = crate::Table::<Agent>::open(db).unwrap();
+            table.delete(id, HOG).unwrap();
+        });
+        // The call goes on with the next agent.
+        assert_eq!(
+            store.recomplete_applied_documents().unwrap(),
+            vec![RecompletedDocument {
+                instance: instance(node.id, OTHER_HOG),
+                revision: 1,
+                document: completed(HOG_B),
+            }]
+        );
+        assert_eq!(stored_agent(store, node.id, HOG), None);
+        assert_eq!(record(store, node.id, HOG, 1), None);
+    }
+
+    /// A row this build cannot store back as it is was changed by nobody, so
+    /// the error does not say so.
+    #[test]
+    fn a_recompletion_keeps_what_it_cannot_store_back() {
+        let f = setup();
+        let store = &f.store;
+        let node = put_node(store, "n", CUSTOMER, Vec::new());
+        put_raw(store, &hog(node.id, HOG, Some(HOG_A)));
+        let newer = with_newer_lifecycle(&hog(node.id, OTHER_HOG, Some(HOG_B)));
+        let key = hog(node.id, OTHER_HOG, None).unique_key();
+        store.agents_map().raw().put(&key, &newer).unwrap();
+
+        let failed = store.recomplete_applied_documents().unwrap_err();
+        assert_eq!(
+            failed.committed,
+            vec![RecompletedDocument {
+                instance: instance(node.id, HOG),
+                revision: 1,
+                document: completed(HOG_A),
+            }]
+        );
+        assert_eq!(format!("{:#}", failed.error), "old value mismatch");
+        assert!(!failed.error.is::<crate::EntryError>());
+        let agents = store.agents_map();
+        let stored = agents.raw().get(&key).unwrap().unwrap();
+        assert_eq!(stored.as_ref(), newer);
+        assert_eq!(revision(store, node.id, OTHER_HOG), None);
+        assert_eq!(record(store, node.id, OTHER_HOG, 1), None);
     }
 
     #[test]
