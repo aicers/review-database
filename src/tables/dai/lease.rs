@@ -12,9 +12,16 @@
 //! and neighbor discovery. Only if the lease turns out to have ended before the O37 that
 //! decided is it decided anew. Each Reply stores the step its device was decided by
 //! ([`ReplyRow`]), and later ones take it over. `apply::lease` has the rules. A
-//! Reply without a step is *empty*, and binds nothing. Whatever asks whose a lease is
-//! goes by the [`Decision`] of its Replies alone. What only asks whether a MAC was seen
-//! goes by the one in the DUID.
+//! Reply without a step is *empty*, and binds nothing.
+//!
+//! Whatever asks whose a lease is goes by the [`Decision`] of its Replies alone: the
+//! bindings, a recomputation, and the certainty by confirmed reports (see
+//! `host_evidence`). What only asks whether a MAC was seen goes by the one in the DUID
+//! (see `address_site::evidence_mac`), whatever the step, and also for an empty Reply:
+//! among others the confirmation of endpoint reports (`apply::report`), the sightings
+//! that tell the site of an address (`address_site`) and those for automatic merges
+//! (`auto_merge`). Whether a DUID can be linked asks for both (see
+//! `Dai::has_device_by_mac`).
 //!
 //! A Reply also stores the inactivity time a binding it starts has. What a setting
 //! was when a Reply was applied would otherwise be lost, and with it when its lease
