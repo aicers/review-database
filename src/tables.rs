@@ -46,7 +46,6 @@ mod tor_exit_node;
 mod traffic_filter;
 mod training_definition;
 mod triage_policy;
-mod triage_response;
 mod trusted_domain;
 mod trusted_user_agent;
 
@@ -255,7 +254,6 @@ pub use self::training_definition::{
 pub use self::triage_policy::{
     AttrCmpKind, PacketAttr, Response, ResponseKind, ScoreCondition, TriagePolicyInput, ValueKind,
 };
-pub use self::triage_response::{TriageResponse, Update as TriageResponseUpdate};
 pub use self::trusted_domain::TrustedDomain;
 pub use self::trusted_user_agent::TrustedUserAgent;
 use super::{IndexedMap, Map, event};
@@ -685,7 +683,6 @@ pub(super) const TIME_SERIES_GENERATION_POLICY: &str = "time series generation p
 pub(super) const TOR_EXIT_NODES: &str = "Tor exit nodes";
 pub(super) const TRAFFIC_FILTER_RULES: &str = "traffic filter rules";
 pub(super) const TRAINING_DEFINITIONS: &str = "training definitions";
-pub(super) const TRIAGE_RESPONSE: &str = "triage response";
 pub(super) const TRUSTED_DNS_SERVERS: &str = "trusted DNS servers";
 pub(super) const TRUSTED_USER_AGENTS: &str = "trusted user agents";
 
@@ -693,7 +690,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 204] = [
+pub(crate) const MAP_NAMES: [&str; 203] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -758,7 +755,6 @@ pub(crate) const MAP_NAMES: [&str; 204] = [
     TOR_EXIT_NODES,
     TRAFFIC_FILTER_RULES,
     TRAINING_DEFINITIONS,
-    TRIAGE_RESPONSE,
     TRUSTED_DNS_SERVERS,
     SENTA_ENDPOINT_ADDRESS_ROOTS,
     SENTA_ENDPOINT_COMMANDS,
@@ -901,7 +897,6 @@ pub(crate) const MAP_NAMES: [&str; 204] = [
 ];
 
 // Keys for the meta map.
-pub(super) const EVENT_TAGS: &[u8] = b"event tags";
 pub(super) const WORKFLOW_TAGS: &[u8] = b"workflow tags";
 /// The last allocated model run id, as a big-endian `u32`; absent before the
 /// first run.
@@ -1111,13 +1106,6 @@ impl StateDb {
         let inner = self.inner.as_ref().expect("database must be open");
         IndexedTable::<CsvColumnExtra>::open(inner)
             .expect("{CSV_COLUMN_EXTRAS} table must be present")
-    }
-
-    #[must_use]
-    pub(crate) fn triage_responses(&self) -> IndexedTable<'_, TriageResponse> {
-        let inner = self.inner.as_ref().expect("database must be open");
-        IndexedTable::<TriageResponse>::open(inner)
-            .expect("{TRIAGE_RESPONSE} table must be present")
     }
 
     #[must_use]
@@ -1608,7 +1596,6 @@ mod iteration {
     impl Eligible for tables::TimeSeriesGenerationPolicy {}
     impl Eligible for tables::TorExitNode {}
     impl Eligible for tables::TrafficFilter {}
-    impl Eligible for tables::TriageResponse {}
     impl Eligible for tables::TrustedDomain {}
     impl Eligible for tables::TrustedUserAgent {}
 }
@@ -1681,7 +1668,6 @@ mod indexed_writes {
     impl Eligible for tables::Network {}
     impl Eligible for types::Qualifier {}
     impl Eligible for types::Status {}
-    impl Eligible for tables::TriageResponse {}
 
     /// The opt-in list of [`Eligible`] record types whose [`IndexedTable`]
     /// may be written through `remove` and `remove_with_transaction`, which
@@ -1702,7 +1688,6 @@ mod indexed_writes {
     impl Recycling for tables::Network {}
     impl Recycling for types::Qualifier {}
     impl Recycling for types::Status {}
-    impl Recycling for tables::TriageResponse {}
 
     /// The opt-in list of [`Eligible`] record types whose [`IndexedTable`]
     /// may be written through `put` and `put_with_transaction`, which store
@@ -1722,7 +1707,6 @@ mod indexed_writes {
     impl Inserting for tables::Network {}
     impl Inserting for types::Qualifier {}
     impl Inserting for types::Status {}
-    impl Inserting for tables::TriageResponse {}
 
     /// The opt-in list of [`Eligible`] record types whose [`IndexedTable`]
     /// may be written through `deactivate`, which deletes a record without
@@ -1739,7 +1723,6 @@ mod indexed_writes {
     impl Deactivating for tables::Network {}
     impl Deactivating for types::Qualifier {}
     impl Deactivating for types::Status {}
-    impl Deactivating for tables::TriageResponse {}
 }
 
 /// Represents a table that can be iterated over.

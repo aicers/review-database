@@ -71,7 +71,6 @@ mod private {
     impl Sealed for tables::TimeSeriesGenerationPolicy {}
     impl Sealed for tables::TorExitNode {}
     impl Sealed for tables::TrafficFilter {}
-    impl Sealed for tables::TriageResponse {}
     impl Sealed for tables::TrustedDomain {}
     impl Sealed for tables::TrustedUserAgent {}
     impl Sealed for tables::ColumnStats {}

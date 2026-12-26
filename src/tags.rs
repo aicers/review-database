@@ -1,9 +1,6 @@
-use crate::{IndexedTable, TriageResponse, collections::IndexedSet};
+use crate::collections::IndexedSet;
 
 // Kinds of tag IDs. They are used to define the behavior of tag sets.
-
-/// A compile-time tag indicating that tag IDs are for event tags.
-pub struct EventTagId;
 
 /// A compile-time tag indicating that tag IDs are for workflow tags.
 pub struct WorkflowTagId;
@@ -14,8 +11,8 @@ pub struct Tag {
     pub name: String,
 }
 
-/// A set of tags. `T` represents the removal behavior. When a tag is removed,
-/// `TagSet<T>::remove` removes all the references to the tag in the database.
+/// A set of tags. `IdKind` is the kind of its tag IDs, which defines how a tag
+/// is removed.
 pub struct TagSet<'a, IdKind> {
     set: IndexedSet<'a>, // will be needed when we implement write operations
     tags: Vec<Tag>,
@@ -75,26 +72,6 @@ impl<'a, IdKind> TagSet<'a, IdKind> {
     }
 }
 
-impl TagSet<'_, EventTagId> {
-    /// Removes a tag from the event tag set, returning its name.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `id` is invalid or any database operation fails.
-    pub fn remove_event_tag(
-        &mut self,
-        id: u32,
-        triage_responses: &IndexedTable<TriageResponse>,
-    ) -> anyhow::Result<String> {
-        let key = self.set.deactivate(id)?;
-        triage_responses.remove_tag(id)?;
-        self.set.clear_inactive()?;
-
-        let name = String::from_utf8(key)?;
-        Ok(name)
-    }
-}
-
 impl TagSet<'_, WorkflowTagId> {
     /// Removes a tag from the workflow tag set, returning its name.
     ///
@@ -131,7 +108,7 @@ impl<'a> Iterator for Tags<'a> {
 #[cfg(test)]
 mod tests {
     use super::TagSet;
-    use crate::{tags::WorkflowTagId, test};
+    use crate::{DEFAULT_STATES, Store, tags::WorkflowTagId, test};
 
     #[test]
     fn workflow_tag_set() {
@@ -157,5 +134,41 @@ mod tests {
         assert!(!updated);
         let updated = tag_set.update(2, "tag5", "tag5.1").unwrap();
         assert!(!updated);
+    }
+
+    /// A new database has no column family of triage responses, and its workflow
+    /// tags are kept over a reopen.
+    #[test]
+    fn a_new_store_has_workflow_tags_and_no_triage_responses() {
+        fn stored(store: &Store) -> Vec<(u32, String)> {
+            let set = store.workflow_tag_set().unwrap();
+            set.tags().map(|tag| (tag.id, tag.name.clone())).collect()
+        }
+
+        let _permit = test::acquire_db_permit();
+        let data_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(data_dir.path(), backup_dir.path(), None).unwrap();
+        assert_eq!(stored(&store), []);
+        let mut set = store.workflow_tag_set().unwrap();
+        for (name, id) in [("tag1", 0), ("tag2", 1), ("tag3", 2)] {
+            assert_eq!(set.insert(name).unwrap(), id);
+        }
+        assert_eq!(set.remove_workflow_tag(1).unwrap(), "tag2");
+        assert!(set.update(2, "tag3", "tag3.1").unwrap());
+        drop(set);
+        let expected = [(0, "tag1".to_string()), (2, "tag3.1".to_string())];
+        assert_eq!(stored(&store), expected);
+        drop(store);
+
+        let path = data_dir.path().join(DEFAULT_STATES);
+        let families = rocksdb::DB::list_cf(&rocksdb::Options::default(), path).unwrap();
+        assert!(!families.iter().any(|name| name == "triage response"));
+
+        let store = Store::new(data_dir.path(), backup_dir.path(), None).unwrap();
+        assert_eq!(stored(&store), expected);
+        // The ID of the removed tag is free again.
+        let mut set = store.workflow_tag_set().unwrap();
+        assert_eq!(set.insert("tag4").unwrap(), 1);
     }
 }
