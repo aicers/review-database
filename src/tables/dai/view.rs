@@ -68,7 +68,13 @@ pub(super) fn gap_kinds(settings: &DaiSettings) -> Vec<DaiObservationKind> {
 /// How recent a sensor's last received record time must be for the sensor
 /// to count toward its site's compared time: 24 hours, ending at "now"; a
 /// time after "now" is not recent.
-pub(super) const QUIET_AFTER: i64 = DAY;
+const QUIET_AFTER: i64 = DAY;
+
+/// Returns whether a sensor with the last received record time `last` is recent
+/// at `now`, by [`QUIET_AFTER`]. One that is not is quiet.
+pub(super) fn is_recent(last: Option<i64>, now: i64) -> bool {
+    last.is_some_and(|last| (now.saturating_sub(QUIET_AFTER)..=now).contains(&last))
+}
 
 /// The value of a sensor that set its compared time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -400,8 +406,9 @@ impl CustomerView {
     /// after `now`, count, and the earliest of their compared times is the
     /// site's; if none does, the one with the latest last received record time
     /// decides. If a sensor the customer had at `site` at `time`, and lost since,
-    /// had a later one at its end, that one decides, and what it had not delivered
-    /// is in its gaps, so the site has no compared time then.
+    /// goes before that one (see [`Departure::precedes`]), the lost one decides, and
+    /// what it had not delivered is in its gaps, so the site has no compared time
+    /// then.
     pub(super) fn select(
         &self,
         collections: &BTreeMap<String, SensorCollection>,
@@ -409,17 +416,13 @@ impl CustomerView {
         time: i64,
         now: i64,
     ) -> SiteSelection {
-        let recent_from = now.saturating_sub(QUIET_AFTER);
         let mut active = Vec::new();
         let mut quiet = Vec::new();
         for sensor in self.sensors_in(site, time) {
             let Some(collection) = collections.get(sensor) else {
                 continue;
             };
-            if collection
-                .last_record_time
-                .is_some_and(|last| (recent_from..=now).contains(&last))
-            {
+            if is_recent(collection.last_record_time, now) {
                 active.push((sensor, collection));
             } else {
                 quiet.push((sensor, collection));
@@ -454,7 +457,7 @@ impl CustomerView {
                 .get(index)
                 .and_then(|(_, collection)| collection.last_record_time);
             if self.departures.iter().any(|departure| {
-                Some(departure.last_record_time) > last && self.had_in_site(departure, site, time)
+                departure.precedes(last, now) && self.had_in_site(departure, site, time)
             }) {
                 return SiteSelection {
                     compared: None,

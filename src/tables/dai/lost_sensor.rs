@@ -13,10 +13,10 @@
 //!   sensor that was quiet it is only what it decided: such a gap can name the
 //!   sites it counts at.
 //! - **The departure**, the time in which the customer had the sensor and its last
-//!   record time at the end. A quiet sensor decides at a site only if no other
-//!   sensor has a more recent record. Were the lost one forgotten, a quiet one
-//!   that decided nothing until then would turn the answers for all the time since
-//!   it fell silent into evidence gaps.
+//!   record time at the end, and whether that was recent. A quiet sensor decides at
+//!   a site only if no other sensor is recent or has a later record. Were the lost
+//!   one forgotten, a quiet one that decided nothing until then would turn the
+//!   answers for all the time since it fell silent into evidence gaps.
 
 use std::collections::BTreeSet;
 
@@ -30,7 +30,7 @@ use super::{
     customer_key,
     observation::{GapRow, gap_key, subtract},
     sensor_key,
-    view::{CustomerView, QUIET_AFTER, SensorCollection, gap_kinds},
+    view::{CustomerView, SensorCollection, gap_kinds, is_recent},
 };
 use crate::{EXCLUSIVE, tables::sensor_customer::LostSensor};
 
@@ -41,6 +41,8 @@ struct DepartureRow {
     since: i64,
     /// The last received record time of the sensor when it was lost.
     last_record_time: i64,
+    /// Whether the sensor was recent when it was lost; see [`is_recent`].
+    was_recent: bool,
 }
 
 /// A time in which a customer had a sensor that it lost at its end.
@@ -52,7 +54,22 @@ pub(super) struct Departure {
     /// The end of the time, excluded.
     pub(super) until: i64,
     /// The last received record time of the sensor at the end.
-    pub(super) last_record_time: i64,
+    last_record_time: i64,
+    /// Whether the sensor was recent when it was lost, which can be after the end.
+    was_recent: bool,
+}
+
+impl Departure {
+    /// Returns whether the lost sensor goes before one that is quiet at `now` and
+    /// has the last received record time `last`, so that this one decides nothing.
+    ///
+    /// It does if its record is later, and also, if it was recent, while `last` is
+    /// ahead of `now`: a recent sensor goes before every quiet one, and a time
+    /// ahead tells of no more recent record.
+    pub(super) fn precedes(&self, last: Option<i64>, now: i64) -> bool {
+        Some(self.last_record_time) > last
+            || (self.was_recent && last.is_some_and(|last| last > now))
+    }
 }
 
 fn departure_key(customer: u32, sensor: &str, until: i64) -> Vec<u8> {
@@ -135,6 +152,7 @@ impl Dai<'_> {
                 let row = DepartureRow {
                     since: lost.since,
                     last_record_time,
+                    was_recent: is_recent(Some(last_record_time), lost.time),
                 };
                 let key = departure_key(customer, sensor, end);
                 Self::put_row(txn, &self.sensor_departures, &key, &row)?;
@@ -201,21 +219,19 @@ impl Dai<'_> {
         if start >= end {
             return Ok(Vec::new());
         }
-        // As `CustomerView::select` tells them: a time ahead is none.
-        let active = lost.time.saturating_sub(QUIET_AFTER)..=lost.time;
-        let recent = collection.last_record_time;
-        if recent.is_some_and(|time| active.contains(&time)) {
+        let last_record_time = collection.last_record_time;
+        if is_recent(last_record_time, lost.time) {
             return Ok(vec![(start, GapRow::everywhere(end))]);
         }
 
         // A quiet sensor decides nothing at a site while another one there is not, or
-        // has a more recent record, be it one the customer has or one it lost before.
+        // has a later record, be it one the customer has or one it lost before.
         let mut later = BTreeSet::new();
         for other in view.sensors().filter(|other| *other != lost.name) {
             let state: Option<SensorState> =
                 Self::value_in(snapshot, &self.sensor_state, &sensor_key(other))?;
             let record = state.and_then(|state| state.last_record_time);
-            if record > recent || record.is_some_and(|time| active.contains(&time)) {
+            if record > last_record_time || is_recent(record, lost.time) {
                 later.insert(other);
             }
         }
@@ -224,7 +240,7 @@ impl Dai<'_> {
                 .sensors_in(site, time)
                 .any(|other| later.contains(other))
                 && !view.departures.iter().any(|departure| {
-                    Some(departure.last_record_time) > recent
+                    departure.precedes(last_record_time, lost.time)
                         && view.had_in_site(departure, site, time)
                 })
         };
@@ -270,6 +286,7 @@ impl Dai<'_> {
                         since: row.since,
                         until,
                         last_record_time: row.last_record_time,
+                        was_recent: row.was_recent,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -296,18 +313,15 @@ impl SensorCollection {
     }
 }
 
-/// Returns the gaps `kept` with `missing`, which starts right after a compared
-/// time, each with its start.
+/// Returns the gaps `kept` with `missing`, each with its start.
 ///
 /// Those that count at every site are joined where they touch or overlap. One that
-/// names sites is only what they leave, so no two gaps overlap.
+/// names sites is only what they leave, so no two gaps overlap. A kept gap that ends
+/// at the compared time stays apart from what is missing right after it: neither
+/// contains that time, whose answer is no evidence gap.
 fn with_missing(mut kept: Vec<(i64, i64)>, missing: &[(i64, GapRow)]) -> Vec<(i64, GapRow)> {
     for (start, row) in missing.iter().filter(|(_, row)| row.sites.is_none()) {
-        // A gap that ends at the compared time touches this one.
-        let touches = kept
-            .iter()
-            .any(|(_, end)| end.checked_add(1) == Some(*start));
-        kept.push((start - i64::from(touches), row.end));
+        kept.push((*start, row.end));
     }
     let kept = joined(kept);
     let mut gaps: Vec<(i64, GapRow)> = kept
@@ -364,12 +378,14 @@ mod tests {
             sites: Some(BTreeSet::from(["east".to_string()])),
         };
         assert_eq!(with_missing(Vec::new(), &[]), []);
-        // Apart, touching at the compared time 4, touching, and overlapping.
-        assert_eq!(
-            with_missing(vec![(0, 3)], &[(5, all(9))]),
-            [(0, all(3)), (5, all(9))]
-        );
-        for end in [4, 5, 7] {
+        // Apart, also if only by the compared time 4, touching, and overlapping.
+        for end in [3, 4] {
+            assert_eq!(
+                with_missing(vec![(0, end)], &[(5, all(9))]),
+                [(0, all(end)), (5, all(9))]
+            );
+        }
+        for end in [5, 7] {
             assert_eq!(with_missing(vec![(0, end)], &[(5, all(9))]), [(0, all(9))]);
         }
         // One that names a site fills only what the others leave.

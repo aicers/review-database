@@ -481,18 +481,20 @@ fn a_loss_and_a_return_change_no_answer_for_the_time_before() {
         }
         // No two last records are the same time.
         let mut collect = |f: &Fixture, choices: &mut Choices, index: usize, now: i64, new| {
+            // A negative one is that of a clock ahead.
             let ages = if new {
-                [MINUTE, 2 * MINUTE, 3 * MINUTE, 4 * MINUTE]
+                [MINUTE, 2 * MINUTE, 3 * MINUTE, 4 * MINUTE, -3 * HOUR]
             } else {
-                [10 * MINUTE, 3 * HOUR, 2 * DAY, 4 * DAY]
+                [10 * MINUTE, 3 * HOUR, 2 * DAY, 4 * DAY, -5 * DAY]
             };
             let last = now - choices.of(&ages) - i64::try_from(index).unwrap() * 1_000;
             let lag = choices.of(&[0, 17 * MINUTE, 26 * HOUR]);
-            let cursor = if new { last } else { last - lag };
+            let cursor = if new { last } else { last.min(now) - lag };
             collected(f, sensors[index].1, cursor, last);
             changes.push(cursor);
             if !new && choices.below(2) == 0 {
-                let start = cursor - choices.of(&[HOUR, 30 * HOUR]);
+                // The first one ends at the cursor.
+                let start = cursor - choices.of(&[40 * MINUTE, HOUR, 30 * HOUR]);
                 set_gap(
                     f,
                     sensors[index].1,
@@ -741,15 +743,20 @@ fn a_sensor_known_by_a_channel_leaves_no_gap_after_the_channel_left() {
 #[test]
 fn the_gaps_of_a_kind_are_joined_and_end_with_the_loss() {
     for (cursor, stored, expected) in [
-        // Apart, overlapping, touching at the compared time, spanning the loss, and
-        // ending exactly there.
+        // Apart, overlapping, touching, apart by the compared time alone, spanning the
+        // loss, and ending exactly there.
         (
             m(40),
             vec![(m(0), m(5))],
             vec![(m(0), m(5)), (m(40) + 1, LOSS)],
         ),
         (m(40), vec![(m(0), m(41))], vec![(m(0), LOSS)]),
-        (m(40), vec![(m(0), m(40))], vec![(m(0), LOSS)]),
+        (m(40), vec![(m(0), m(40) + 1)], vec![(m(0), LOSS)]),
+        (
+            m(40),
+            vec![(m(0), m(40))],
+            vec![(m(0), m(40)), (m(40) + 1, LOSS)],
+        ),
         (m(40), vec![(m(50), LOSS + HOUR)], vec![(m(40) + 1, LOSS)]),
         (m(40), vec![(m(50), LOSS)], vec![(m(40) + 1, LOSS)]),
         // Nothing is missing.
@@ -758,12 +765,16 @@ fn the_gaps_of_a_kind_are_joined_and_end_with_the_loss() {
         (LOSS, vec![(LOSS, LOSS + HOUR)], vec![]),
         (LOSS, vec![(m(0), m(5)), (m(5), m(9))], vec![(m(0), m(9))]),
     ] {
-        let (f, _, _) = three(true);
+        let (f, _, east) = three(true);
         collected(&f, A, cursor, LOSS);
+        collected(&f, B, LOSS, LOSS);
         for (start, end) in &stored {
             set_gap(&f, A, Kind::Kerberos, *start, *end);
         }
+        let times = minutes_before(LOSS);
+        let before = gaps(&f, &east, &times, LOSS);
         give(&f, "a", OTHER, LOSS);
+        assert_eq!(gaps(&f, &east, &times, LOSS), before, "{cursor} {stored:?}");
         let kerberos: Vec<_> = status_gaps(&f, CUSTOMER, LOSS)
             .into_iter()
             .filter(|(_, kind, ..)| *kind == Kind::Kerberos)
@@ -891,6 +902,57 @@ fn a_sensor_with_a_clock_ahead_leaves_a_gap_only_if_it_decided() {
         give(&f, "a", OTHER, LOSS);
         assert_eq!(gaps(&f, &east, &times, LOSS), before, "{with_another}");
     }
+}
+
+/// The sensor with the clock ahead is the one that stays, and then is lost as well.
+#[test]
+fn a_sensor_with_a_clock_ahead_does_not_take_the_place_of_a_recent_one() {
+    let (f, _, east) = three(true);
+    let since = LOSS - 10 * MINUTE;
+    collected(&f, A, since, LOSS);
+    collected(&f, B, LOSS - 7 * DAY, LOSS + 3 * DAY);
+    let times: Vec<i64> = (0..8 * 24)
+        .map(|hour| LOSS - 8 * DAY + hour * HOUR)
+        .chain(minutes_before(LOSS))
+        .collect();
+    let before = gaps(&f, &east, &times, LOSS);
+    assert_eq!(
+        before,
+        times.iter().map(|time| *time > since).collect::<Vec<_>>()
+    );
+    give(&f, "a", OTHER, LOSS);
+    // Also once the last record of the lost sensor is more than 24 hours old.
+    for now in [LOSS, LOSS + 2 * DAY] {
+        assert_eq!(gaps(&f, &east, &times, now), before, "{now}");
+    }
+    // It decides for the time since.
+    assert_eq!(gaps(&f, &east, &[LOSS], LOSS + HOUR), [true]);
+    give(&f, "b", OTHER, LOSS + HOUR);
+    assert_eq!(gaps(&f, &east, &times, LOSS + HOUR), before);
+    assert_eq!(gaps(&f, &east, &[LOSS], LOSS + HOUR), [true]);
+}
+
+/// A sensor known only by a channel that left is lost with a last record after the
+/// time the channel left, which was recent all the same.
+#[test]
+fn a_recent_sensor_whose_channel_left_before_the_loss_keeps_its_place() {
+    let (f, _, east) = three(true);
+    give(&f, "c", OTHER, m(-500));
+    remove(&f, "b", m(20));
+    let update = DaiSiteUpdate {
+        channels: Some(&[]),
+        ..DaiSiteUpdate::default()
+    };
+    f.dai()
+        .update_site(CUSTOMER, &east, &update, &m(38))
+        .unwrap();
+    collected(&f, B, m(30), LOSS);
+    collected(&f, A, LOSS - 7 * DAY, LOSS + HOUR);
+    let times = minutes_before(LOSS);
+    let before = gaps(&f, &east, &times, LOSS);
+    assert!(before.contains(&false));
+    put(&f, "b", OTHER, LOSS);
+    assert_eq!(gaps(&f, &east, &times, LOSS), before);
 }
 
 #[test]

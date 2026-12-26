@@ -40,8 +40,8 @@
 //!   by the catch-up limit, or had not delivered when the customer lost the
 //!   sensor, keyed by (customer, sensor, kind, start);
 //! - `dai sensor departures`: since when a customer had a sensor that it lost, and
-//!   the last record time of the sensor then, keyed by (customer, sensor, time of
-//!   the loss);
+//!   the last record time of the sensor then and whether it was recent, keyed by
+//!   (customer, sensor, time of the loss);
 //! - `dai sensor kind state`: when each (sensor, kind) last stored an
 //!   observation;
 //! - `dai counters`: per customer, counter kind and date, and for the counts of

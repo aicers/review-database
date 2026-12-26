@@ -236,18 +236,22 @@
 //!   had not delivered becomes a gap of the customer that loses it: one for each gap
 //!   kind (see [`Store::dai_resolve`]) whose first send has finished, from right after the
 //!   sensor's compared time to the time of the loss, and from no earlier time than the
-//!   customer has the sensor. It is joined with the gaps it touches, and those end at
-//!   the time of the loss too. They are reported like those skipped by a catch-up, in
-//!   [`DaiCollectionStatus::catchup_gaps`] and as
-//!   [`DaiGapCause::SkippedByCatchup`], but no slot of them is counted in
-//!   [`DaiCollectionStatus::skipped_by_catchup`]. There is none if the customer has
-//!   device identification off, and none for a storage sensor, whose earlier gaps,
-//!   left out of every read, are deleted. Of a sensor without a record in the 24 hours
-//!   before, only what it decided becomes one: nothing at a site while another sensor
-//!   of the customer there has a more recent record.
+//!   customer has the sensor. It is joined with the gaps it touches or overlaps, and
+//!   those end at the time of the loss too. A gap that ends at the compared time
+//!   stays apart, as the answer for that time itself is no evidence gap. They are
+//!   reported like those skipped by a catch-up, in
+//!   [`DaiCollectionStatus::catchup_gaps`] and as [`DaiGapCause::SkippedByCatchup`],
+//!   but no slot of them is counted in [`DaiCollectionStatus::skipped_by_catchup`].
+//!   There is none if the customer has device identification off, and none for a
+//!   storage sensor, whose earlier gaps, left out of every read, are deleted. Of a
+//!   sensor without a record in the 24 hours before, only what it decided becomes
+//!   one: nothing at a site while another sensor of the customer there has a more
+//!   recent record.
 //! - **Other sensors at the site.** The last record time of the sensor at the loss is
-//!   kept with the gaps. For a time in which the customer had the sensor, a quiet
-//!   sensor of the same site with an earlier one goes on deciding nothing.
+//!   kept with the gaps, and whether it was within the 24 hours before. For a time in
+//!   which the customer had the sensor, a quiet sensor of the same site with an earlier
+//!   one goes on deciding nothing. If it was within the 24 hours, neither does one
+//!   whose last record time is after now, by a clock ahead.
 //! - **A sensor that returned** is the customer's again from then on. For the time in
 //!   between it decides nothing, and for the time before, only the gaps do.
 //! - **A removal alone** is no loss. While no node gives the sensor, its state and its
@@ -5652,7 +5656,9 @@ impl Store {
     ///   24 hours before `now` (and not after it), or, if none is, that of
     ///   the one with the
     ///   latest last received record time. A site has none if that one is a sensor
-    ///   the customer had at `u` and has lost since, by its last record time then.
+    ///   the customer had at `u` and has lost since, by its last record time then. A
+    ///   lost sensor whose last record time was within 24 hours before the loss also
+    ///   goes before one whose last received record time is after `now`.
     /// - `t` (a part of the window) lies in a catch-up gap of the customer, of a
     ///   pair of a gap kind of a sensor that belonged at that time to
     ///   the item's site, by its own site or by a channel, even if a binding
