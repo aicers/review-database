@@ -131,12 +131,12 @@ pub struct DaiCoverageCounts {
     /// [`Visible`](DaiIpv6Visibility::Visible), resolved or not, but neither
     /// shared nor account only; left out of the coverage. The fields for the
     /// resolved and the unresolved IPs have none of them.
-    // Added after release 0.105.0.
+    // Added after release 0.106.0.
     pub ipv6_not_visible: u64,
 }
 
 impl DaiCoverageCounts {
-    /// Decodes a stored value, also one of release 0.105.0 or earlier, which has
+    /// Decodes a stored value, also one of release 0.106.0 or earlier, which has
     /// no count of the `IPv6` addresses in networks that are not visible, one of
     /// release 0.104.0 or earlier, which has none of the IPs resolved by neighbor
     /// discovery either, and one of release 0.99.1 or earlier, which has none of

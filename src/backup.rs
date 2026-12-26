@@ -1525,7 +1525,7 @@ mod tests {
     /// backup of the `0.101.0` release and earlier lacks.
     const DUID_FAMILIES: [&str; 2] = ["dai duid devices", "dai late dhcpv6 replies"];
     /// The family of what the leases of a DUID showed, which every backup of the
-    /// `0.105.0` release and earlier lacks.
+    /// `0.106.0` release and earlier lacks.
     const DUID_SIGHTING_FAMILY: &str = "dai duid sightings";
     /// The families of the matches of members of privileged groups and of the newly
     /// opened ports, which every backup of the `0.101.0` release and earlier lacks.
@@ -1559,7 +1559,7 @@ mod tests {
     /// be read any more.
     const RETIRED_GAP_FAMILY: &str = "dai catchup gaps";
     /// The family of the last receipt of each sensor and kind, which every
-    /// backup of the `0.105.0` release and earlier lacks.
+    /// backup of the `0.106.0` release and earlier lacks.
     const KIND_RECEIPT_FAMILY: &str = "dai sensor kind receipts";
     /// The family that held them until then, without a customer. Its rows cannot
     /// be read any more.
