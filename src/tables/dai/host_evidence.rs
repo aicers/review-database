@@ -643,7 +643,7 @@ impl Dai<'_> {
     /// carries a shared MAC without telling whose it is. An O31 Reply whose device was
     /// decided by the endpoint its DUID was linked to, or by neighbor discovery, is of
     /// that one, whatever MAC its DUID holds. It is of none if an exclusion ended the
-    /// decision before it.
+    /// decision before it, or if nothing decided its device, and then shows nothing.
     ///
     /// Unconfirmed reports of other devices show nothing: a PC at home can have
     /// the address of a server.
@@ -714,6 +714,11 @@ impl Dai<'_> {
                     let by = (Some(step.choice), mac.as_str());
                     let of = self.evidence_device_in(snapshot, customer, by, (time, time))?;
                     return Ok(step.choice == MacChoice::Undecided || of != Some(device));
+                }
+                // Of none, also if its DUID holds a MAC, whether or not a device got that
+                // since.
+                if row.reply.is_some() && decision.is_none() {
+                    return Ok(false);
                 }
                 let Some(mac) = evidence_mac(&row.body) else {
                     return Ok(false);

@@ -161,6 +161,34 @@ fn a_reply_whose_decision_an_exclusion_ended_shows_no_device() {
 }
 
 #[test]
+fn an_empty_reply_shows_no_device_whatever_its_duid_holds() {
+    for mac in [None, Some(LOST)] {
+        let mut w = office();
+        w.pc(1);
+        // The reports would link the DUID otherwise.
+        w.put_link(1, (1, true, 0));
+        for time in (0..=400).step_by(20) {
+            // Too far apart to show the device of the lease.
+            if time % 80 == 0 {
+                w.seen(1, Confirmed, time);
+            }
+            w.told(1, V, 1, time + 3);
+            w.apply_at(&[1], time + 3);
+        }
+        let sure = || w.sure_at(V, 230..=230, 500);
+        assert_eq!(sure(), HIGH, "{mac:?}");
+        w.gives(&o31(DaiDhcpv6Msg::Reply, 1, mac, V, 200));
+        assert_eq!(w.by(200), By::Nothing);
+        assert_eq!(w.device_at(V, 230), Some(w.owner(1)));
+        assert_eq!(sure(), HIGH, "{mac:?}");
+        // Nor once a device has the MAC, also at the time of the Reply.
+        w.applied(A, &lease(LOST, Y, 190, 86_400));
+        assert_eq!(w.by(200), By::Nothing);
+        assert_eq!(sure(), HIGH, "{mac:?}");
+    }
+}
+
+#[test]
 fn a_verified_o4_neither_attaches_to_a_lease_neighbor_discovery_found_nor_extends_it() {
     let w = after(&[Reply(1, 0), Seen(5, Claimed, 1)]);
     let bound = w.bound();

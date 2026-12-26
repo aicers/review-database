@@ -1537,7 +1537,8 @@
 //!   if none could be, it is of another device for every device (see "MACs several
 //!   devices share"). An O31 Reply whose device was decided through its DUID or by
 //!   neighbor discovery (see "`DHCPv6` leases") is of that device, whatever MAC its
-//!   DUID holds, if any, and of none if an exclusion ended the decision before it.
+//!   DUID holds, if any, and of none if an exclusion ended the decision before it. An
+//!   empty Reply is of no device, and shows none, also if its DUID holds a MAC.
 //!
 //! Any other answer from a self-report binding is of low certainty.
 //!
@@ -1665,8 +1666,11 @@
 //!
 //! - the inactivity time passing without a Reply. That is the one of its binding, by
 //!   default twice the valid lifetime, or, while it has none, the one a binding would
-//!   have. A lease that goes on with the binding of the one before it, see "The binding"
-//!   below, has that of its own first Reply;
+//!   have. A binding has that of the Reply it starts with, see "The binding" below. The
+//!   stored evidence tells that one starts by the decision naming another endpoint or
+//!   MAC, but not that both are of one device, nor that something else than a Reply
+//!   closed the one before. There, and in a lease that goes on with the binding of the one
+//!   before it, the lease can end before or after its binding does;
 //! - a Release, a Decline or a Reply with a zero lifetime of the same client;
 //! - a Reply of another client. One with a zero lifetime does nothing.
 //!

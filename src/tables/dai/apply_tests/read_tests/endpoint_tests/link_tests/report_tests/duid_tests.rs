@@ -1217,7 +1217,8 @@ fn a_linked_reply_is_evidence_of_the_device_of_its_endpoint_at_a_static_address(
         (None, 2, DaiCertainty::Low),
         (Some(LOST), 2, DaiCertainty::Low),
         (None, 0, DaiCertainty::High),
-        (Some(LOST), 0, DaiCertainty::Low),
+        // An empty Reply is of no device, whatever MAC the DUID holds.
+        (Some(LOST), 0, DaiCertainty::High),
     ] {
         let mut w = office();
         w.joins(2, &[wired(2, Y)], -300);
@@ -1240,7 +1241,7 @@ fn a_linked_reply_is_evidence_of_the_device_of_its_endpoint_at_a_static_address(
         );
         let context = format!("{mac:?} {endpoint} {:?}", w.held(X));
         assert_eq!(w.sure_at(X, 0..=0, 300), Some(expected), "{context}");
-        if mac.is_some() && endpoint == 1 {
+        if mac.is_some() && endpoint != 2 {
             // Whoever gets the MAC later changes nothing.
             w.applied(A, &lease(LOST, Y, 250, 86_400));
             assert_eq!(w.sure_at(X, 0..=0, 300), Some(expected), "{context}");

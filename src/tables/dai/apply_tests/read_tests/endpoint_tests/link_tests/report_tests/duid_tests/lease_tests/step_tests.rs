@@ -135,6 +135,51 @@ fn a_link_that_changed_is_not_taken_over() {
 }
 
 #[test]
+fn a_lease_that_changes_its_device_lasts_as_its_new_binding_does() {
+    // The Reply with the new link lasts for an hour only, and arrives last or not.
+    for in_order in [true, false] {
+        let mut w = with_pc();
+        w.joins(2, &[wired(2, V2)], -50);
+        w.put_link(1, (1, false, 0));
+        w.gives(&given(1, V, 0));
+        w.put_link(1, (2, false, 10));
+        let short = |time| with_lifetime(given(1, V, time), 3600);
+        w.gives(&short(60));
+        w.gives(&short(if in_order { 70 } else { 50 }));
+        let (starts, ends) = if in_order { (60, 190) } else { (60, 180) };
+        let expected = [(0, starts, V6, 1, false), (starts, ends, V6, 2, false)];
+        assert_eq!(w.bound(), expected, "{in_order}");
+        w.stays();
+        // The lease ended too: an O37 after it does not decide the next one.
+        w.seen(6, Claimed, ends + 5);
+        w.put_link(1, (2, true, 10));
+        w.gives(&given(1, V, ends + 90));
+        assert_eq!(w.by(ends + 90), By::Nothing, "{in_order}");
+        assert_eq!(w.bound()[..2], expected, "{in_order}");
+        w.stays();
+    }
+}
+
+#[test]
+fn a_binding_that_starts_anew_lasts_as_its_own_first_reply_says() {
+    let mut w = office();
+    w.pc(1);
+    w.gives(&with_mac(1, 1, V, 0));
+    // Another device has the address in between.
+    w.applied(A, &lease(5, V, 30, 86_400));
+    w.gives(&with_lifetime(with_mac(1, 1, V, 60), 3600));
+    assert_eq!(
+        w.bound(),
+        [
+            (0, 30, V6, 1, false),
+            (30, 60, Kind::DhcpLease, 5, false),
+            (60, 180, V6, 1, false)
+        ]
+    );
+    w.stays();
+}
+
+#[test]
 fn an_o37_from_early_in_a_long_lease_does_not_decide_it_anew() {
     for (time, decides) in [(30, false), (60, false), (61, true), (90, true)] {
         let w = with_pc();

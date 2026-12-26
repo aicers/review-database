@@ -45,15 +45,15 @@ impl Env<'_> {
         Ok(claim.map(|claim| (claim, until)))
     }
 
-    /// Applies `row`, the evidence row of an O31 at `site`, to `bindings`; `inactivity`
-    /// is the inactivity time of the binding of its lease at a Reply. `None` has the
-    /// Reply bind nothing, as an empty one.
+    /// Applies `row`, the evidence row of an O31 at `site`, to `bindings`. A binding it
+    /// starts has the inactivity time stored with it. A Reply binds nothing, as an empty
+    /// one, if `is_forgotten`: whether its decision still held can no longer be told.
     pub(super) fn bind_dhcpv6(
         &self,
         bindings: &mut Bindings,
         site: &str,
         row: &EvidenceRow,
-        inactivity: Option<i64>,
+        is_forgotten: bool,
     ) -> Result<()> {
         let DaiObservationBody::Dhcpv6Lease {
             time,
@@ -71,8 +71,8 @@ impl Env<'_> {
                     .decision()
                     .and_then(|decision| decision_mac(decision, row));
                 let claim = self.reply_claim(site, row, mac.as_deref())?;
-                match claim.zip(inactivity) {
-                    Some(((claim, until), inactivity)) => bindings.reply_v6(
+                match claim.zip(row.reply).filter(|_| !is_forgotten) {
+                    Some(((claim, until), reply)) => bindings.reply_v6(
                         *time,
                         &NewBinding {
                             claim,
@@ -83,7 +83,7 @@ impl Env<'_> {
                         },
                         client,
                         until,
-                        inactivity,
+                        reply.inactivity,
                     ),
                     None => bindings.empty_reply_v6(*time, client),
                 }
@@ -126,7 +126,7 @@ impl Env<'_> {
                 {
                     self.recompute_address(address, site, *ip, *time, None)?;
                 } else {
-                    self.bind_dhcpv6(&mut address.bindings, site, &indexed.row, None)?;
+                    self.bind_dhcpv6(&mut address.bindings, site, &indexed.row, false)?;
                     address.lock.raise(pending.order);
                 }
             }

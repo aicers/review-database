@@ -158,9 +158,6 @@ impl LeaseRecord {
 pub(crate) struct LeaseReply<'e> {
     pub(crate) order: OrderKey,
     pub(crate) row: &'e EvidenceRow,
-    /// The inactivity time of the binding of the lease then, or of the one it would
-    /// have: that of the Reply it starts with.
-    pub(crate) inactivity: i64,
 }
 
 impl LeaseReply<'_> {
@@ -179,6 +176,8 @@ pub(crate) struct Lease<'e> {
     pub(crate) start: i64,
     /// When it ended, or ends without another Reply; that time is not part of it.
     pub(crate) end: i64,
+    /// The inactivity time of its binding, or of the one it would have.
+    inactivity: i64,
 }
 
 impl Lease<'_> {
@@ -199,15 +198,21 @@ impl Lease<'_> {
     }
 }
 
-/// Returns whether a binding of a lease goes on from a Reply with the step `last` to
-/// one with the step `next`, given that it is of the same device: both are by the same
-/// MAC of step 3, or neither is by step 3.
-fn goes_on(last: LeaseStep, next: LeaseStep) -> bool {
-    match (last, next) {
-        (LeaseStep::Ndp(last), LeaseStep::Ndp(next)) => last.mac == next.mac,
-        (LeaseStep::Ndp(_), _) | (_, LeaseStep::Ndp(_)) => false,
-        _ => true,
-    }
+/// Returns whether the binding of a lease goes on from a Reply with the decision `last`
+/// to the next decided one, with `next`, as far as the two tell: they name the same
+/// endpoint, or both the holder of the MAC, and are by the same MAC of step 3 or both
+/// not by step 3. The MAC in the DUID is the same, as the client is.
+fn goes_on(last: Decision, next: Decision) -> bool {
+    let chosen = |choice| match choice {
+        Some(MacChoice::Endpoint(endpoint)) => Some(endpoint),
+        Some(MacChoice::NotShared | MacChoice::Undecided) | None => None,
+    };
+    let named = |decision| match decision {
+        Decision::Mac(choice) => (None, chosen(choice)),
+        Decision::Endpoint(endpoint) => (None, Some(endpoint)),
+        Decision::Ndp(step) => (Some(step.mac), chosen(Some(step.choice))),
+    };
+    named(last) == named(next)
 }
 
 /// Returns the leases of an address in order, given `records`, evidence rows of it in
@@ -216,9 +221,12 @@ fn goes_on(last: LeaseStep, next: LeaseStep) -> bool {
 /// A lease starts with a Reply of a client that has none, and ends at the first of
 ///
 /// - the inactivity time without a Reply, that of the binding of the lease or, while
-///   it has none, of the one it would have. If the binding of the lease before goes on
-///   in it, being of the same device by step 1 or 2, it is that of its own first Reply:
-///   the rows do not tell the device;
+///   it has none, of the one it would have. A binding starts with the first decided
+///   Reply and with each whose decision names another endpoint or MAC than the one
+///   before, and has the inactivity time of that Reply. The rows do not tell the
+///   device. So where a binding goes on although they differ, being of the same device
+///   by step 1 or 2, or starts anew although they do not, the inactivity time of the
+///   lease is not that of the binding;
 /// - a Release, a Decline or a Reply with a zero lifetime of the same client;
 /// - a Reply of another client. One with a zero lifetime does nothing.
 ///
@@ -249,23 +257,18 @@ pub(crate) fn leases<'e>(
                     replies: Vec::new(),
                     start: order.time,
                     end: order.time,
+                    inactivity: reply.inactivity,
                 });
-                let step = |reply: &LeaseReply<'_>| reply.row.reply.and_then(|reply| reply.step);
-                let last = lease.replies.iter().rev().find_map(step);
-                let kept = lease.replies.last().map(|last| last.inactivity);
-                let inactivity = match (last, reply.step) {
-                    // The binding goes on, or there is none that could start.
-                    (Some(last), Some(next)) if goes_on(last, next) => kept,
-                    (_, None) => kept,
-                    _ => None,
+                let mut before = lease.replies.iter().rev();
+                let last = before.find_map(|reply| reply.row.decision());
+                // An empty one starts no binding.
+                if let Some(next) = row.decision()
+                    && last.is_none_or(|last| !goes_on(last, next))
+                {
+                    lease.inactivity = reply.inactivity;
                 }
-                .unwrap_or(reply.inactivity);
-                lease.replies.push(LeaseReply {
-                    order,
-                    row,
-                    inactivity,
-                });
-                lease.end = order.time.saturating_add(inactivity);
+                lease.replies.push(LeaseReply { order, row });
+                lease.end = order.time.saturating_add(lease.inactivity);
             }
             (LeaseRecord::Ended, _) if goes_on_with => {
                 if let Some(mut lease) = open.take() {
@@ -393,28 +396,57 @@ mod tests {
 
     #[test]
     fn the_inactivity_time_is_that_of_the_reply_the_binding_starts_with() {
-        let of = |time, hours: i64, step| row(record(X, REPLY, time), hours * HOUR, step);
-        let mac = Some(LeaseStep::Mac);
-        let ndp = |mac| Some(ndp(mac));
-        for (steps, expected) in [
+        let of = |time, hours: i64, decision| {
+            let mut row = row(record(X, REPLY, time), hours * HOUR, None);
+            row.decide(decision);
+            row
+        };
+        let [one, two] = [1, 2].map(Uuid::from_u128);
+        let mac = |choice| Some(Decision::Mac(Some(choice)));
+        let own = mac(MacChoice::NotShared);
+        let linked = |endpoint| Some(Decision::Endpoint(endpoint));
+        let shown = |n, choice| {
+            let LeaseStep::Ndp(step) = ndp(n) else {
+                unreachable!("a step 3");
+            };
+            Some(Decision::Ndp(NdpStep { choice, ..step }))
+        };
+        let ndp = |n| shown(n, MacChoice::NotShared);
+        for (decisions, expected) in [
             // Without a binding, and with one that goes on.
             ([None, None], 1),
-            ([mac, mac], 1),
-            ([mac, Some(LeaseStep::Duid)], 1),
-            ([mac, None], 1),
+            ([own, own], 1),
+            ([own, mac(MacChoice::Undecided)], 1),
+            ([own, None], 1),
+            ([linked(one), linked(one)], 1),
+            ([mac(MacChoice::Endpoint(one)), linked(one)], 1),
             ([ndp(1), ndp(1)], 1),
             // One that starts with the second Reply.
-            ([None, mac], 5),
-            ([ndp(1), mac], 5),
-            ([mac, ndp(1)], 5),
+            ([None, own], 5),
+            ([linked(one), linked(two)], 5),
+            ([own, linked(one)], 5),
+            ([linked(one), own], 5),
+            (
+                [mac(MacChoice::Endpoint(one)), mac(MacChoice::Endpoint(two))],
+                5,
+            ),
+            ([ndp(1), own], 5),
+            ([own, ndp(1)], 5),
             ([ndp(1), ndp(2)], 5),
+            (
+                [
+                    shown(1, MacChoice::Endpoint(one)),
+                    shown(1, MacChoice::Endpoint(two)),
+                ],
+                5,
+            ),
         ] {
-            let rows = [of(0, 1, steps[0]), of(9, 5, steps[1])];
+            let rows = [of(0, 1, decisions[0]), of(9, 5, decisions[1])];
             let end = 9 + expected * HOUR;
-            assert_eq!(spans(&rows), [(0, end, 2)], "{steps:?}");
+            assert_eq!(spans(&rows), [(0, end, 2)], "{decisions:?}");
         }
         // An empty one between two does not make them two bindings.
-        let rows = [of(0, 1, mac), of(5, 7, None), of(9, 5, mac)];
+        let rows = [of(0, 1, own), of(5, 7, None), of(9, 5, own)];
         assert_eq!(spans(&rows), [(0, 9 + HOUR, 3)]);
     }
 }

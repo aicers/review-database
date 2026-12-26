@@ -1469,17 +1469,12 @@ impl<'e> Env<'e> {
         let window = window
             .or_else(|| chosen_from.map(LeaseWindow::chosen_from))
             .filter(|_| facts.has_replies);
-        // The first time and the end of each lease, and the inactivity time of the
-        // binding it has at each Reply.
+        // The first time and the end of each lease.
         let mut spans: Vec<(i64, i64)> = Vec::new();
-        let mut inactivities: BTreeMap<OrderKey, i64> = BTreeMap::new();
         if facts.has_replies {
             events.sort_unstable_by_key(|(order, ..)| *order);
-            for lease in leases_of(&events) {
-                spans.push((lease.start, lease.end));
-                let replies = lease.replies.iter();
-                inactivities.extend(replies.map(|reply| (reply.order, reply.inactivity)));
-            }
+            let leases = leases_of(&events);
+            spans.extend(leases.iter().map(|lease| (lease.start, lease.end)));
         }
         let lease_start = |time: i64| {
             let mut spans = spans.iter();
@@ -1681,8 +1676,7 @@ impl<'e> Env<'e> {
                         && !removed.iter().any(|((start, ..), row)| {
                             row.device_by_ndp && (*start..row.effective_end()).contains(time)
                         });
-                    let inactivity = inactivities.get(&order).copied().filter(|_| !is_forgotten);
-                    self.bind_dhcpv6(bindings, site, &row, inactivity)?;
+                    self.bind_dhcpv6(bindings, site, &row, is_forgotten)?;
                 }
                 DaiObservationBody::Kerberos { .. } => {
                     if let Some(account) = machine_account(&row.body) {

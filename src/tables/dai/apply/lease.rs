@@ -694,12 +694,7 @@ impl Env<'_> {
         if late {
             return self.recompute_address(address, site, ip, own.time, None);
         }
-        let inactivity = leases_of(evidence)
-            .iter()
-            .flat_map(|lease| &lease.replies)
-            .find(|reply| reply.order == own)
-            .map(|reply| reply.inactivity);
-        self.bind_dhcpv6(&mut address.bindings, site, row, inactivity)?;
+        self.bind_dhcpv6(&mut address.bindings, site, row, false)?;
         address.lock.raise(own);
         Ok(())
     }
