@@ -5,6 +5,21 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.107.0](https://github.com/aicers/review-database/compare/0.106.0...0.107.0) - 2026-12-26
+
+### Added
+
+- return a typed error for a hostname in use, an overlapping traffic filter rule and missing entries ([#1543](https://github.com/aicers/review-database/pull/1543))
+- [**breaking**] record when the ranges of a customer's networks change, and store network subjects in TimeOfWeekDeviation detections ([#1512](https://github.com/aicers/review-database/pull/1512))
+- [**breaking**] count IPv6 addresses in DAI coverage only where sensors see evidence, and list networks without evidence, last receipts per sensor and IPv6 networks without a device ([#1536](https://github.com/aicers/review-database/pull/1536))
+- [**breaking**] suggest devices that share a DHCPv6 client ID across leases as duplicate candidates in DAI ([#1533](https://github.com/aicers/review-database/pull/1533))
+
+### Other
+
+- correct the release numbers and a deletion rule in the DAI docs ([#1540](https://github.com/aicers/review-database/pull/1540))
+- read each device once when telling which device used which IP ([#1538](https://github.com/aicers/review-database/pull/1538))
+- cover a sensor that changed customers for all settings of both ([#1535](https://github.com/aicers/review-database/pull/1535))
+
 ## [0.106.0](https://github.com/aicers/review-database/compare/0.105.0...0.106.0) - 2026-12-26
 
 ### Added
