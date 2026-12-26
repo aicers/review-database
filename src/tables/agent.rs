@@ -297,6 +297,24 @@ struct Value {
     privilege_profile: Option<String>,
 }
 
+/// Returns the stored value of `agent` with a lifecycle index this build does
+/// not know, which reads as [`Lifecycle::Unknown`].
+#[cfg(test)]
+pub(crate) fn with_newer_lifecycle(agent: &Agent) -> Vec<u8> {
+    use crate::tables::Value as _;
+
+    let value = |lifecycle| {
+        let mut agent = agent.clone();
+        agent.lifecycle = lifecycle;
+        agent.value()
+    };
+    let (mut newer, other) = (value(Lifecycle::Unknown), value(Lifecycle::NotInstalled));
+    // The two differ in the byte of the lifecycle alone.
+    let at = newer.iter().zip(&other).position(|(a, b)| a != b);
+    *newer.get_mut(at.expect("the lifecycle is stored")).unwrap() = 7;
+    newer
+}
+
 /// Functions for the agents table.
 ///
 /// Every writer here stores an agent row as the configuration revisions
@@ -329,7 +347,7 @@ impl<'d> Table<'d, Agent> {
     /// Opens the agents table in the database.
     ///
     /// Returns `None` if the table does not exist.
-    pub(super) fn open(db: &'d OptimisticTransactionDB) -> Option<Self> {
+    pub(crate) fn open(db: &'d OptimisticTransactionDB) -> Option<Self> {
         Map::open(db, super::AGENTS).map(Table::new)
     }
 
@@ -603,6 +621,44 @@ impl<'d> Table<'d, Agent> {
             return Err(self.map.key_change_refusal(txn, &old_key, &stored));
         }
         self.stage(txn, Some(old), None, new, customer)
+    }
+
+    /// Updates `read`, an agent this crate read for update within `txn`, to
+    /// `new`, which has the same key, and returns the row as stored with the
+    /// revision it issued.
+    ///
+    /// The caller of such a write gives no old agent, so nothing here is an
+    /// [`EntryError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and stages nothing, if the stored agent holds
+    /// something this build cannot store back as it is. Returns a conflict,
+    /// which calls for a new transaction as one at the commit does, if somebody
+    /// else changed or removed the agent since it was read. Returns an error
+    /// if the database operation fails.
+    pub(crate) fn update_read_in_transaction(
+        &self,
+        txn: &rocksdb::Transaction<OptimisticTransactionDB>,
+        read: &Agent,
+        new: &Agent,
+        customer: CustomerOf,
+    ) -> Result<WrittenAgent> {
+        #[cfg(test)]
+        super::run_hook(super::HookPoint::EntryRead, self.map.db);
+        let key = read.unique_key();
+        let stored = txn
+            .get_for_update_cf(self.map.cf, &key, EXCLUSIVE)
+            .context("cannot read old entry")?;
+        match stored {
+            Some(stored) if stored == read.value() => {
+                self.stage(txn, None, Some(read), new, customer)
+            }
+            Some(stored) if Agent::from_key_value(&key, &stored)? == *read => {
+                bail!(OLD_VALUE_MISMATCH)
+            }
+            _ => Err(crate::util::conflict("the agent changed after it was read")),
+        }
     }
 
     /// Stages, within `txn`, the removal of `moved_from` if the write moves a
