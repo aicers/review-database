@@ -330,6 +330,11 @@ mod test {
             (RawEventKind::SysmonError, 285),
             (RawEventKind::Amsi, 84),
             (RawEventKind::Etw, 85),
+            (RawEventKind::MacosProcessExec, 87),
+            (RawEventKind::MacosProcessExit, 88),
+            (RawEventKind::MacosFile, 89),
+            (RawEventKind::MacosNetwork, 90),
+            (RawEventKind::MacosEvent, 91),
         ] {
             let attr = PacketAttr {
                 raw_event_kind: kind,

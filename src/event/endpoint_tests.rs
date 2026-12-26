@@ -15,10 +15,10 @@ use super::{
     EventFilter, FlowKind, InternalNetworks, RawEventKey, StoredDetectionEvent,
     TimeSeriesPolicySensors, TrafficDirection,
     fixture::{
-        FakeCountryLookup, HEADER_DEFAULT_ROUTE, HEADER_IPS, SENSOR, STAMP_CUSTOMER,
-        endpoint_event, endpoint_sensor, header_bodies, host, ip, kind_of, raw_event_event,
-        related, setup_store, setup_store_with_lookup, stamp, stamp_of_customer, stored,
-        stored_with, subject_event, time,
+        FakeCountryLookup, HEADER_DEFAULT_ROUTE, HEADER_IPS, MACOS_NETWORK_IPS, SENSOR,
+        STAMP_CUSTOMER, endpoint_event, endpoint_sensor, header_bodies, host, ip, kind_of,
+        raw_event_event, related, setup_store, setup_store_with_lookup, stamp, stamp_of_customer,
+        stored, stored_with, subject_event, time,
     },
 };
 use crate::{HostNetworkGroup, types::Endpoint};
@@ -333,21 +333,23 @@ fn endpoint_ips_count_as_addresses_on_both_sides() {
 
 #[test]
 fn header_bodies_have_no_endpoint_address() {
-    let header_addrs = [HEADER_IPS[0], HEADER_IPS[1], HEADER_DEFAULT_ROUTE];
+    let body_addrs = [
+        HEADER_IPS[0],
+        HEADER_IPS[1],
+        HEADER_DEFAULT_ROUTE,
+        MACOS_NETWORK_IPS[0],
+        MACOS_NETWORK_IPS[1],
+    ];
     for body in header_bodies() {
         let kind = kind_of(&body);
         assert!(super::record::body_endpoints(&body).is_none(), "{kind:?}");
         let record = stored_with(
             raw_event_event(time(), &endpoint_sensor(), body),
-            &[
-                (HEADER_IPS[0], *b"KR"),
-                (HEADER_IPS[1], *b"KR"),
-                (HEADER_DEFAULT_ROUTE, *b"KR"),
-            ],
+            &body_addrs.map(|addr| (addr, *b"KR")),
         );
         assert_eq!(record.country_codes().count(), 0, "{kind:?}");
         assert_eq!(record.stored_country_codes(), &[] as &[[u8; 2]], "{kind:?}");
-        for addr in header_addrs {
+        for addr in body_addrs {
             assert_eq!(address_matches(&record, addr), NO_SIDE, "{kind:?} {addr}");
         }
         assert!(
