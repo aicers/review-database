@@ -2,6 +2,8 @@
 //! count in, the daily counts, the alert with its changes in the feed, the
 //! reads, and what removes the rows of both tables.
 
+mod visibility_tests;
+
 use review_protocol::types::DaiAcctStatus;
 
 use super::{
@@ -350,6 +352,8 @@ fn every_active_ip_counts_in_the_first_group_that_applies() {
             unresolved: 1,
             endpoint_report: 0,
             ndp: 2,
+            // All three of the /64 are bound.
+            ipv6_not_visible: 0,
         }
     );
     assert_eq!((found.resolved(), found.base()), (8, 9));
@@ -1072,8 +1076,7 @@ fn subnets_come_by_coverage_then_base_then_network() {
         ("10.0.4.0/24", 1, 2),
         ("10.0.3.0/24", 33, 66),
         ("10.0.2.0/24", 0, 1),
-        ("fd00:0:0:1::/64", 0, 1),
-        ("fd00::/64", 0, 2),
+        ("10.0.6.0/24", 0, 2),
         ("10.0.1.0/24", 0, 1),
         ("10.0.5.0/24", 2, 0),
     ];
@@ -1082,11 +1085,7 @@ fn subnets_come_by_coverage_then_base_then_network() {
             let [a, b, c, _] = net.octets();
             IpAddr::from([a, b, c, n])
         }
-        IpAddr::V6(net) => {
-            let mut octets = net.octets();
-            octets[15] = n;
-            IpAddr::from(octets)
-        }
+        IpAddr::V6(net) => panic!("{net} is not IPv4"),
     };
     for (network, resolved, unresolved) in subnets {
         for n in 0..resolved + unresolved {
@@ -1099,10 +1098,9 @@ fn subnets_come_by_coverage_then_base_then_network() {
     }
     let found = f.subnets(&site, START);
     let expected = [
-        ("fd00::/64", 0, 2),
+        ("10.0.6.0/24", 0, 2),
         ("10.0.1.0/24", 0, 1),
         ("10.0.2.0/24", 0, 1),
-        ("fd00:0:0:1::/64", 0, 1),
         ("10.0.3.0/24", 33, 66),
         ("10.0.4.0/24", 1, 2),
         ("10.0.5.0/24", 2, 0),
@@ -1136,7 +1134,8 @@ fn subnets_without_a_percentage_come_last_by_network() {
     let f = setup();
     let site = f.default_site();
     let (shared, pool) = ("10.0.1.1", "10.0.2.1");
-    let shared_v6 = ["fd00::1", "fd00::2"];
+    let more_shared = ["10.0.3.1", "10.0.3.2"];
+    let shared_v6 = "fd00::1";
     // Resolved to a device when last seen, and declared shared afterwards.
     f.applied(A, &Lease::ack(t(10), shared, 1));
     f.observed(
@@ -1154,14 +1153,19 @@ fn subnets_without_a_percentage_come_last_by_network() {
     for addr in [
         shared,
         pool,
-        shared_v6[0],
-        shared_v6[1],
+        more_shared[0],
+        more_shared[1],
+        shared_v6,
         resolved,
         unresolved,
     ] {
         f.seen(CUSTOMER, &site, ip(addr), t(60));
     }
-    f.share(&site, &[shared, shared_v6[0], shared_v6[1]], t(70));
+    f.share(
+        &site,
+        &[shared, more_shared[0], more_shared[1], shared_v6],
+        t(70),
+    );
 
     let found = f.subnets(&site, m(5));
     let left_out = |shared, account_only| DaiCoverageCounts {
@@ -1169,13 +1173,14 @@ fn subnets_without_a_percentage_come_last_by_network() {
         account_only,
         ..DaiCoverageCounts::default()
     };
-    // The larger number of left-out IPs does not come first.
+    // The larger number of left-out IPs does not come first. The `IPv6` network is
+    // not visible, and so not listed.
     let expected = [
         ("10.0.9.0/24", counts(0, 1), Some(0)),
         ("10.0.8.0/24", counts(1, 0), Some(100)),
         ("10.0.1.0/24", left_out(1, 0), None),
         ("10.0.2.0/24", left_out(0, 1), None),
-        ("fd00::/64", left_out(2, 0), None),
+        ("10.0.3.0/24", left_out(2, 0), None),
     ];
     let found: Vec<_> = found
         .into_iter()

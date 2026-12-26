@@ -1,6 +1,6 @@
 //! The device reads of device identification: the device list, the IP
-//! device rows, the device detail, the change history of a device and
-//! search.
+//! device rows and their `IPv6` networks, the device detail, the change history
+//! of a device and search.
 
 use std::{
     cmp::Reverse,
@@ -18,6 +18,7 @@ use super::{
     Dai, DaiDeviceCheck, DaiIdentifier, DaiIpActiveQuery, DaiRead, DaiVerdict, KeyReader, Snapshot,
     apply::{side_number, software_source_number},
     context::{ContextFilter, DaiCriticality},
+    coverage::{DaiIpv6Visibility, subnet_of},
     cursor::DAY,
     customer_key,
     device::{
@@ -433,6 +434,27 @@ pub struct DaiIpDeviceFilter {
     pub network: Option<IpNet>,
     /// Matches a row whose `[first seen, last seen]` overlaps it.
     pub seen: Option<DaiTimeRange>,
+    /// Matches a row whose address is of the family.
+    pub family: Option<DaiIpFamily>,
+}
+
+/// The family of an IP address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DaiIpFamily {
+    /// `IPv4`.
+    V4,
+    /// `IPv6`.
+    V6,
+}
+
+impl DaiIpFamily {
+    /// Returns whether `ip` is of the family.
+    fn contains(self, ip: IpAddr) -> bool {
+        match self {
+            Self::V4 => ip.is_ipv4(),
+            Self::V6 => ip.is_ipv6(),
+        }
+    }
 }
 
 /// An address active with no device: a `dai ip activity` row with no
@@ -445,6 +467,26 @@ pub struct DaiIpDeviceRow {
     pub ip: IpAddr,
     pub first_seen: i64,
     pub last_seen: i64,
+}
+
+/// The IP device rows of one `IPv6` /64 network of a site, as
+/// [`Store::dai_ip_only_networks`](crate::Store::dai_ip_only_networks) groups
+/// them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiIpOnlyNetwork {
+    /// The site token.
+    pub site: String,
+    /// The /64 network, also if the filter names a smaller one.
+    pub network: IpNet,
+    /// The number of IP device rows grouped.
+    pub address_count: usize,
+    /// The earliest first seen time of the rows grouped.
+    pub first_seen: i64,
+    /// The latest last seen time of the rows grouped.
+    pub last_seen: i64,
+    /// The visibility of the network, by all its active IPs, not only by the
+    /// rows grouped; `None` if it has no active IP.
+    pub visibility: Option<DaiIpv6Visibility>,
 }
 
 /// A strong identifier a device holds, with when it was last confirmed.
@@ -1201,25 +1243,12 @@ impl Dai<'_> {
         now: i64,
     ) -> Result<DaiPage<DaiIpDeviceRow>> {
         let snapshot = self.db.snapshot();
-        let oldest = now.saturating_sub(IP_DEVICE_DAYS);
         let view = self.customer_view(&snapshot, customer)?;
-        let mut rows = Vec::new();
-        for (key, value) in Self::scan(&self.ip_activity, &snapshot, &customer_key(customer))? {
-            let (_, site, ip) = decode_address_key(&key)?;
-            let activity: ActivityRow = super::super::deserialize(&value)?;
-            if !(oldest..=now).contains(&activity.last_seen)
-                || !location_matches(filter.sites.as_deref(), filter.network.as_ref(), &site, ip)
-                || filter
-                    .seen
-                    .is_some_and(|range| !range.overlaps(activity.first_seen, activity.last_seen))
-            {
-                continue;
-            }
-            if self.bound_at(&snapshot, customer, &site, ip, activity.last_seen)? {
-                continue;
-            }
-            rows.push(((site.clone(), ip), (site, ip, activity)));
-        }
+        let mut rows: Vec<_> = self
+            .ip_only_activity(&snapshot, customer, filter, now)?
+            .into_iter()
+            .map(|(site, ip, activity)| ((site.clone(), ip), (site, ip, activity)))
+            .collect();
         rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let selected = page(rows, request);
         // Answer histories are needed only for the rows returned on this page.
@@ -1241,6 +1270,84 @@ impl Dai<'_> {
             has_more: selected.has_more,
             total: selected.total,
         })
+    }
+
+    /// Returns the site, the address and the activity of each of the customer's
+    /// IP device rows that match `filter`, at `now`, as `snapshot` holds them.
+    fn ip_only_activity(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        filter: &DaiIpDeviceFilter,
+        now: i64,
+    ) -> Result<Vec<(String, IpAddr, ActivityRow)>> {
+        let oldest = now.saturating_sub(IP_DEVICE_DAYS);
+        let mut rows = Vec::new();
+        for (key, value) in Self::scan(&self.ip_activity, snapshot, &customer_key(customer))? {
+            let (_, site, ip) = decode_address_key(&key)?;
+            let activity: ActivityRow = super::super::deserialize(&value)?;
+            if !(oldest..=now).contains(&activity.last_seen)
+                || filter.family.is_some_and(|family| !family.contains(ip))
+                || !location_matches(filter.sites.as_deref(), filter.network.as_ref(), &site, ip)
+                || filter
+                    .seen
+                    .is_some_and(|range| !range.overlaps(activity.first_seen, activity.last_seen))
+            {
+                continue;
+            }
+            if self.bound_at(snapshot, customer, &site, ip, activity.last_seen)? {
+                continue;
+            }
+            rows.push((site, ip, activity));
+        }
+        Ok(rows)
+    }
+
+    /// Returns the customer's `IPv6` IP device rows that match `filter`, at
+    /// `now`, grouped by site and /64, as the page `request` selects, as
+    /// [`Store::dai_ip_only_networks`](crate::Store::dai_ip_only_networks)
+    /// describes.
+    pub(crate) fn ip_only_networks(
+        &self,
+        customer: u32,
+        filter: &DaiIpDeviceFilter,
+        request: &DaiPageRequest<(String, IpNet)>,
+        now: i64,
+    ) -> Result<DaiPage<DaiIpOnlyNetwork>> {
+        let snapshot = self.db.snapshot();
+        let mut networks: BTreeMap<(String, IpNet), DaiIpOnlyNetwork> = BTreeMap::new();
+        if filter.family != Some(DaiIpFamily::V4) {
+            let filter = DaiIpDeviceFilter {
+                family: Some(DaiIpFamily::V6),
+                ..filter.clone()
+            };
+            for (site, ip, activity) in self.ip_only_activity(&snapshot, customer, &filter, now)? {
+                let network = subnet_of(ip)?;
+                let row =
+                    networks
+                        .entry((site.clone(), network))
+                        .or_insert_with(|| DaiIpOnlyNetwork {
+                            site,
+                            network,
+                            address_count: 0,
+                            first_seen: activity.first_seen,
+                            last_seen: activity.last_seen,
+                            visibility: None,
+                        });
+                row.address_count += 1;
+                row.first_seen = row.first_seen.min(activity.first_seen);
+                row.last_seen = row.last_seen.max(activity.last_seen);
+            }
+        }
+        let mut selected = page(networks.into_iter().collect(), request);
+        // Only the networks returned on this page need their other addresses.
+        for row in &mut selected.rows {
+            if let IpNet::V6(network) = row.network {
+                row.visibility =
+                    self.ipv6_visibility(&snapshot, customer, &row.site, network.network(), now)?;
+            }
+        }
+        Ok(selected)
     }
 
     /// Returns whether a binding of (`customer`, `site`, `ip`) is in effect

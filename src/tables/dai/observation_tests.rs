@@ -15,6 +15,7 @@ use tempfile::TempDir;
 
 use super::cursor::{CursorRow, DAY, date_of, pair_key, slot_floor};
 use super::hash::identifier_hash;
+use super::kind_receipt::KindReceiptRow;
 use super::observation::{
     ActivityRow, DaiCounterKind, GapRow, ObservationRow, SeenRow, decode_observation_key,
     decode_pending_key, observation_key, pending_key, summary_key,
@@ -58,7 +59,7 @@ const FAMILIES: [&str; 19] = [
     super::super::DAI_SEND_PARTS,
     super::super::DAI_SENSOR_GAPS,
     super::super::DAI_SENSOR_DEPARTURES,
-    super::super::DAI_SENSOR_KIND_STATE,
+    super::super::DAI_SENSOR_KIND_RECEIPTS,
     super::super::DAI_COUNTERS,
     super::super::DAI_EARLIEST_PENDING,
     super::super::DAI_OBSERVATIONS,
@@ -320,6 +321,15 @@ impl Fixture {
             .into_iter()
             .map(|(_, value)| super::super::deserialize(&value).unwrap())
             .collect()
+    }
+
+    /// Returns the customer and the time of the receipt of (`sensor`, `kind`).
+    fn receipt(&self, sensor: &str, kind: Kind) -> Option<(u32, i64)> {
+        let dai = self.dai();
+        let row: Option<KindReceiptRow> = dai
+            .read(|txn| Dai::get_row(txn, &dai.sensor_kind_receipts, &pair_key(sensor, kind)))
+            .unwrap();
+        row.map(|row| (row.customer_id, row.time))
     }
 
     fn earliest(&self, sensor: &str, kind: Kind) -> Option<i64> {
@@ -2014,16 +2024,9 @@ fn filtered_observations_are_counted_and_not_stored() {
         6
     );
     assert_eq!(f.observations().len(), 2);
-    // Nothing stored, so no sensor kind state.
-    let dai = f.dai();
-    let state: Option<i64> = dai
-        .read(|txn| Dai::get_row(txn, &dai.sensor_kind_state, &pair_key(A, Kind::Kerberos)))
-        .unwrap();
-    assert_eq!(state, None);
-    let state: Option<i64> = dai
-        .read(|txn| Dai::get_row(txn, &dai.sensor_kind_state, &pair_key(A, Kind::DnsName)))
-        .unwrap();
-    assert_eq!(state, Some(at(6)));
+    // Nothing stored, so no receipt of the kind.
+    assert_eq!(f.receipt(A, Kind::Kerberos), None);
+    assert_eq!(f.receipt(A, Kind::DnsName), Some((CUSTOMER, at(6))));
 }
 
 #[test]
@@ -2706,7 +2709,7 @@ fn sensor_rows(f: &Fixture, sensor: &str) -> Vec<RawRow> {
         super::super::DAI_CURSORS,
         super::super::DAI_SLOT_SENDS,
         super::super::DAI_SEND_PARTS,
-        super::super::DAI_SENSOR_KIND_STATE,
+        super::super::DAI_SENSOR_KIND_RECEIPTS,
         super::super::DAI_EARLIEST_PENDING,
         super::super::DAI_OBSERVATIONS,
         super::super::DAI_OBSERVATION_SUMMARIES,
@@ -2806,14 +2809,17 @@ fn deleting_a_customer_removes_its_observation_rows_only() {
         assert!(sensor_rows(&f, sensor).is_empty(), "{sensor}");
     }
     assert_eq!(sensor_rows(&f, D), d_rows);
-    // C keeps every row but its observations, summaries and pending ones
-    // naming CUSTOMER, and the earliest slot of those.
+    // C keeps every row but its observations, summaries, pending ones and
+    // receipts naming CUSTOMER, and the earliest slot of the pending ones.
     let c_after = sensor_rows(&f, C);
     let removed = c_rows.iter().filter(|row| !c_after.contains(row)).count();
-    // Two observations, a summary and two pending rows, and the earliest slot of
-    // the pending rows, which is now another.
-    assert_eq!(removed, 6);
-    assert_eq!(c_after.len(), c_rows.len() - 5);
+    // Two observations, a summary, two pending rows and the receipt of the kind
+    // OTHER has not received, and the earliest slot of the pending rows, which is
+    // now another.
+    assert_eq!(removed, 7);
+    assert_eq!(c_after.len(), c_rows.len() - 6);
+    assert_eq!(f.receipt(C, Kind::IpActivity), None);
+    assert_eq!(f.receipt(C, Kind::DnsName), Some((OTHER, at(11))));
     assert_eq!(f.earliest(C, Kind::DnsName), Some(at(5)));
     let of_c: Vec<u32> = f
         .observations()

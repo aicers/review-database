@@ -407,13 +407,14 @@ fn addresses_resolved_by_reports_are_a_group_of_the_coverage() {
     assert_eq!(subnets.len(), 1);
     assert_eq!(subnets[0].counts, expected);
 
-    // The counts earlier releases stored, without `ndp`, or without that and
-    // `endpoint_report`, are read as they are.
+    // The counts earlier releases stored, without `ipv6_not_visible`, without
+    // `ndp` too, or without `endpoint_report` too, are read as they are.
     let (key, _) = w.rows_of(DAI_COVERAGE_DAILY, CUSTOMER).remove(0);
     let without_reports: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 300];
     let without_ndp: [u64; 9] = [1, 2, 3, 4, 5, 6, 7, 300, 400];
-    let current: [u64; 10] = [1, 2, 3, 4, 5, 6, 7, 300, 400, 500];
-    let reads = |endpoint_report, ndp| {
+    let without_not_visible: [u64; 10] = [1, 2, 3, 4, 5, 6, 7, 300, 400, 500];
+    let current: [u64; 11] = [1, 2, 3, 4, 5, 6, 7, 300, 400, 500, 600];
+    let reads = |endpoint_report, ndp, ipv6_not_visible| {
         let stored = w.rows_of(DAI_COVERAGE_DAILY, CUSTOMER);
         let found = w.store.dai_coverage(CUSTOMER, now).unwrap();
         let expected = DaiCoverageCounts {
@@ -427,14 +428,17 @@ fn addresses_resolved_by_reports_are_a_group_of_the_coverage() {
             unresolved: 300,
             endpoint_report,
             ndp,
+            ipv6_not_visible,
         };
         assert_eq!(found.sites[0].days[0].counts, expected);
         assert_eq!(w.rows_of(DAI_COVERAGE_DAILY, CUSTOMER), stored);
     };
     w.put(DAI_COVERAGE_DAILY, &key, &without_reports);
-    reads(0, 0);
+    reads(0, 0, 0);
     w.put(DAI_COVERAGE_DAILY, &key, &without_ndp);
-    reads(400, 0);
+    reads(400, 0, 0);
+    w.put(DAI_COVERAGE_DAILY, &key, &without_not_visible);
+    reads(400, 500, 0);
     w.put(DAI_COVERAGE_DAILY, &key, &current);
-    reads(400, 500);
+    reads(400, 500, 600);
 }

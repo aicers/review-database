@@ -1235,7 +1235,7 @@ fn deleting_a_customer_leaves_the_state_of_a_sensor_it_only_lists() {
         [
             super::super::super::super::DAI_CURSORS,
             super::super::super::super::DAI_SENSOR_STATE,
-            super::super::super::super::DAI_SENSOR_KIND_STATE,
+            super::super::super::super::DAI_SENSOR_KIND_RECEIPTS,
         ]
         .map(|family| {
             let mut rows = f.rows(family);

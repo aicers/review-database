@@ -8,9 +8,7 @@ use anyhow::Result;
 use review_protocol::types::DaiObservationKind;
 
 use super::{
-    Dai, DaiSiteActiveQuery, Snapshot,
-    cursor::pair_key,
-    customer_key,
+    Dai, DaiSiteActiveQuery, Snapshot, customer_key,
     observation::{CounterSubject, DaiCounterKind, decode_counter_key},
     view::gap_kinds,
 };
@@ -20,7 +18,10 @@ use super::{
 pub struct DaiKindReceipt {
     pub kind: DaiObservationKind,
     /// The latest time a send carrying observations of the kind finished
-    /// for one of the site's current sensors; `None` if none ever did.
+    /// for one of the site's current sensors, or `None` if there is none.
+    ///
+    /// Only the last such send of each sensor is kept, with the customer it
+    /// was stored for, and it counts only if that is the customer asked for.
     pub time: Option<i64>,
     /// The sensor of that send.
     pub sensor: Option<String>,
@@ -184,12 +185,7 @@ impl Dai<'_> {
             for kind in gap_kinds.iter().copied() {
                 let mut latest: Option<(i64, &str)> = None;
                 for sensor in &current {
-                    let time: Option<i64> = Self::value_in(
-                        &snapshot,
-                        &self.sensor_kind_state,
-                        &pair_key(sensor, kind),
-                    )?;
-                    if let Some(time) = time
+                    if let Some(time) = self.kind_receipt_in(&snapshot, customer, sensor, kind)?
                         && latest.is_none_or(|(held, _)| time > held)
                     {
                         latest = Some((time, sensor));

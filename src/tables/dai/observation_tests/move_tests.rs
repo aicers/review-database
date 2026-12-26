@@ -9,6 +9,8 @@ use super::super::observation::SendRow;
 use super::super::retention::set_sensor_rows_scanned_hook;
 use super::*;
 
+mod receipt_tests;
+
 /// The time [`C`] moves at in most tests, in the middle of a slot.
 const MOVE: i64 = NOON + 31 * MINUTE;
 /// The border of a move at [`MOVE`].
@@ -72,7 +74,7 @@ fn give_c_to(db: &OptimisticTransactionDB, via: Via, customer: u32, time: i64) {
 const STATE_FAMILIES: [&str; 5] = [
     super::super::super::DAI_CURSORS,
     super::super::super::DAI_SENSOR_STATE,
-    super::super::super::DAI_SENSOR_KIND_STATE,
+    super::super::super::DAI_SENSOR_KIND_RECEIPTS,
     super::super::super::DAI_SENSOR_GAPS,
     super::super::super::DAI_SENSOR_DEPARTURES,
 ];
@@ -171,11 +173,6 @@ impl Fixture {
                 assert!(gaps.iter().all(|(_, end)| *end <= time), "{gaps:?}");
             }
         }
-        assert!(
-            self.rows(super::super::super::DAI_SENSOR_KIND_STATE)
-                .iter()
-                .all(|(key, _)| !key.starts_with(&sensor_key(C)))
-        );
     }
 }
 

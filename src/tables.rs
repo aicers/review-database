@@ -96,9 +96,9 @@ pub use self::dai::{
     DAI_CONTEXT_EDIT_MAX_DEVICES, DAI_COVERAGE_MAX_SUBNETS, DAI_DEVICE_MAX_TAGS,
     DAI_DEVICES_BY_ID_MAX_IDS, DAI_ENDPOINT_MISSING_MAX_DAYS, DAI_ENDPOINT_MISSING_MIN_DAYS,
     DAI_EXPLANATION_EVIDENCE_ROWS, DAI_HOST_APPLY_DEFAULT_MAX_COUNT, DAI_HOST_READ_MAX_LIMIT,
-    DAI_IMPORT_MAX_ROWS, DAI_LOGON_SESSION_MAX_ROWS, DAI_MERGE_DEFAULT_MAX_COUNT,
-    DAI_NAMES_BY_ID_MAX_IDS, DAI_NETWORK_SITES_MAX_ROWS, DAI_OWNER_MAX_CHARS,
-    DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS, DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS,
+    DAI_IMPORT_MAX_ROWS, DAI_IPV6_NETWORKS_MAX, DAI_LOGON_SESSION_MAX_ROWS,
+    DAI_MERGE_DEFAULT_MAX_COUNT, DAI_NAMES_BY_ID_MAX_IDS, DAI_NETWORK_SITES_MAX_ROWS,
+    DAI_OWNER_MAX_CHARS, DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS, DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS,
     DAI_PROCESS_MAX_ENDPOINTS, DAI_RESOLVE_MAX_ITEMS, DAI_SEARCH_MAX_ACCOUNTS,
     DAI_SEARCH_MAX_MATCHES, DAI_SELF_REPORT_MAX_DEVICES, DAI_SERVER_RANGES_MAX,
     DAI_STATE_CHANGE_MAX_DEVICES, DAI_TAG_MAX_CHARS, DAI_UNKNOWN_SITE_MAX_NETWORKS,
@@ -136,19 +136,20 @@ pub use self::dai::{
     DaiHostReadError, DaiHostSnapshotOutcome, DaiHostSoftware, DaiHostState, DaiHostTableRows,
     DaiHostTableSource, DaiIdentifier, DaiIdentifierKind, DaiIgnoredRange, DaiImportOutcome,
     DaiImportRow, DaiImportRowError, DaiIpActiveKind, DaiIpActiveQuery, DaiIpDeviceFilter,
-    DaiIpDeviceRow, DaiKindReceipt, DaiLocalAccount, DaiLogon, DaiLogonEndReason, DaiLogonKey,
-    DaiLogonSession, DaiLogonSessionKey, DaiMacEndpoint, DaiMergeRun, DaiMergeValue,
-    DaiMobileInServerRangeSettings, DaiNameById, DaiNameSource, DaiNames, DaiNamesByIdError,
-    DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites,
-    DaiNetworks, DaiNotJudgedReason, DaiObservationKindSetting, DaiObservedAttribute,
-    DaiOperatorPrivilege, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiPastIp,
-    DaiPendingHead, DaiPrivilegedDomain, DaiPrivilegedGroup, DaiPrivilegedGroupAddedSettings,
-    DaiRangeCandidate, DaiRangeCandidateEvidence, DaiRangeError, DaiRecomputeState, DaiRelaySite,
-    DaiRelaySites, DaiReportedEndpoint, DaiResolveAnswer, DaiResolveError, DaiResolveItem,
-    DaiResolveItemError, DaiResolveOptions, DaiResolveWhen, DaiResolvedAccount,
-    DaiResolvedEndpoint, DaiRetentionRun, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult,
-    DaiSearchTarget, DaiSensorCollection, DaiServerDailyCount, DaiServerRange, DaiService,
-    DaiSettings, DaiSettingsUpdate, DaiSharedFingerprint, DaiSharedIp, DaiSharedIpCandidate,
+    DaiIpDeviceRow, DaiIpFamily, DaiIpOnlyNetwork, DaiIpv6Network, DaiIpv6Visibility,
+    DaiKindReceipt, DaiLocalAccount, DaiLogon, DaiLogonEndReason, DaiLogonKey, DaiLogonSession,
+    DaiLogonSessionKey, DaiMacEndpoint, DaiMergeRun, DaiMergeValue, DaiMobileInServerRangeSettings,
+    DaiNameById, DaiNameSource, DaiNames, DaiNamesByIdError, DaiNetbiosLearned, DaiNetbiosRealm,
+    DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites, DaiNetworks, DaiNotJudgedReason,
+    DaiObservationKindSetting, DaiObservedAttribute, DaiOperatorPrivilege, DaiOrigin, DaiPage,
+    DaiPageDirection, DaiPageRequest, DaiPastIp, DaiPendingHead, DaiPrivilegedDomain,
+    DaiPrivilegedGroup, DaiPrivilegedGroupAddedSettings, DaiRangeCandidate,
+    DaiRangeCandidateEvidence, DaiRangeError, DaiRecomputeState, DaiRelaySite, DaiRelaySites,
+    DaiReportedEndpoint, DaiResolveAnswer, DaiResolveError, DaiResolveItem, DaiResolveItemError,
+    DaiResolveOptions, DaiResolveWhen, DaiResolvedAccount, DaiResolvedEndpoint, DaiRetentionRun,
+    DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiSensorCollection,
+    DaiSensorKindReceipt, DaiServerDailyCount, DaiServerRange, DaiService, DaiSettings,
+    DaiSettingsUpdate, DaiSharedFingerprint, DaiSharedIp, DaiSharedIpCandidate,
     DaiSharedIpCandidateError, DaiSharedIpCandidateState, DaiSharedIpEntry, DaiSharedIps,
     DaiSharedMac, DaiSharedName, DaiSite, DaiSiteActiveQuery, DaiSiteCollection, DaiSiteCoverage,
     DaiSiteUpdate, DaiSiteWriteCheck, DaiSitesInUse, DaiSoftware, DaiSoftwareProduct,
@@ -333,8 +334,9 @@ pub(super) const DAI_SENSOR_GAPS: &str = "dai sensor gaps";
 /// The times in which each customer had a sensor it lost, with the last record
 /// time of the sensor then.
 pub(super) const DAI_SENSOR_DEPARTURES: &str = "dai sensor departures";
-/// When each sensor and observation kind last stored an observation.
-pub(super) const DAI_SENSOR_KIND_STATE: &str = "dai sensor kind state";
+/// When each sensor and observation kind last stored an observation, and for
+/// which customer.
+pub(super) const DAI_SENSOR_KIND_RECEIPTS: &str = "dai sensor kind receipts";
 /// The DAI counters of each customer, per counter kind and date.
 pub(super) const DAI_COUNTERS: &str = "dai counters";
 /// The earliest slot start of the pending observations of each sensor and
@@ -793,7 +795,7 @@ pub(crate) const MAP_NAMES: [&str; 204] = [
     DAI_SEND_PARTS,
     DAI_SENSOR_GAPS,
     DAI_SENSOR_DEPARTURES,
-    DAI_SENSOR_KIND_STATE,
+    DAI_SENSOR_KIND_RECEIPTS,
     DAI_COUNTERS,
     DAI_EARLIEST_PENDING,
     DAI_OBSERVATIONS,

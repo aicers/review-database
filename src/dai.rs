@@ -195,7 +195,17 @@
 //!   the sensor, of whatever kind, is set to the border as if created there; the
 //!   first cursor time, if there is one, becomes the time of the move, so that the
 //!   range days to collect begin with the day after it; the configuration epoch is
-//!   incremented; and the last record time and the last store times are cleared.
+//!   incremented; and the last record time and the last store time are cleared.
+//! - **Receipts.** `dai sensor kind receipts` holds when observations of each
+//!   (sensor, kind) were last stored, and the customer they were stored for, and
+//!   the move leaves it alone. A row counts for that customer only: for any other,
+//!   [`Store::dai_sensor_kind_receipts`] and [`Store::dai_collection_status`]
+//!   answer as if nothing of the kind was ever received. The first receipt for the
+//!   new customer replaces the row of that kind only. So if the sensor returns, the
+//!   earlier customer has no time for the kind until it is received again, and has
+//!   its own time back for a kind the other one never received. An online restore
+//!   refuses an older backup, which has `dai sensor kind state` without customers
+//!   instead, and a database that still has that table does not open.
 //! - **Slots.** A part of a slot from before the border is answered with a resync,
 //!   and nothing of it is stored. No cursor row is ever created at or moved to a
 //!   time before the border.
@@ -2738,19 +2748,61 @@
 //! - *unresolved*: any other.
 //!
 //! Shared and account-only IPs are not expected to resolve to a device, so
-//! they are left out of the coverage, but still counted. The *base* is the
+//! they are left out of the coverage, but still counted. So are the `IPv6`
+//! addresses of networks where no evidence is visible, as told below. The *base* is the
 //! resolved and unresolved IPs, and the coverage is the resolved divided by
 //! the base, a whole percent rounded down; with a base of 0 there is none.
+//!
+//! ## Networks where no evidence is visible
+//!
+//! Sensors see neither the `DHCPv6` leases nor the neighbor discovery of a network
+//! behind a router. Its `IPv6` addresses stay unresolved, and there can be hundreds,
+//! as hosts change them often. An operator can do nothing about it at the addresses,
+//! so they do not count in the coverage.
+//!
+//! Whether evidence is visible is decided per site and `IPv6` /64, from the active
+//! IPs of the network, by their groups above:
+//!
+//! - its *active count* are those that are not shared, not account only, not resolved
+//!   by a report of an endpoint and not resolved only by a fixed IP. Reports and fixed
+//!   IPs say nothing of what sensors see;
+//! - its *bound count* are those of them resolved by `DHCPv6` or by neighbor
+//!   discovery. As for the groups, the binding in effect at the last seen time of the
+//!   IP decides, also if it has ended since or another one has followed it.
+//!
+//! | [`DaiIpv6Visibility`](crate::DaiIpv6Visibility) | condition |
+//! | --- | --- |
+//! | `Visible` | the bound count is at least 1 and at least half of the active count |
+//! | `Partial` | the bound count is at least 1 and less than half of the active count |
+//! | `None` | the bound count is 0, also if the active count is 0 |
+//!
+//! Only the `IPv6` addresses of `Visible` networks are resolved or unresolved. Those
+//! of any other count as `ipv6_not_visible` instead, also those that a report or a
+//! fixed IP resolves, and so are in neither the resolved IPs nor the base. Shared and
+//! account-only IPs stay in their own groups in every network, so each active IP is
+//! in exactly one field of [`DaiCoverageCounts`](crate::DaiCoverageCounts). `IPv4`
+//! addresses count as ever. The visibility changes only what the coverage counts, not
+//! what an address resolves to. It is computed when it is needed, and not stored.
+//!
+//! [`Store::dai_ipv6_networks`] lists the networks of a site that are not `Visible`.
+//! [`Store::dai_ip_only_networks`] gives the visibility of each network with addresses
+//! without a device, and [`Store::dai_sensor_kind_receipts`] tells when each sensor
+//! last delivered `DHCPv6` leases or neighbor discovery. When a missing receipt is a
+//! problem is for the caller to decide.
+//!
+//! ## Evaluations and reads
 //!
 //! A caller runs [`Store::evaluate_dai_coverage`] about once an hour. It
 //! keeps the counts of each site per UTC date, for 30 dates, and writes to
 //! the change feed when the coverage of a site falls below the customer's
 //! threshold, [`DaiSettings::coverage_alert_percent`], and when it recovers.
-//! Counts stored by release 0.104.0 or earlier are not converted, and are read
-//! with none resolved by neighbor discovery, and those of release 0.99.1 or earlier
-//! with none resolved by a report either.
+//! Counts stored by release 0.105.0 or earlier are not converted, and are read
+//! with no `IPv6` address in a network that is not visible, those of release 0.104.0
+//! or earlier with none resolved by neighbor discovery either, and those of release
+//! 0.99.1 or earlier with none resolved by a report either.
 //! [`Store::dai_coverage`] reads the counts now, the stored dates and the
-//! alerts, and [`Store::dai_coverage_subnets`] the subnets of a site. Dates
+//! alerts, and [`Store::dai_coverage_subnets`] the subnets of a site, without the
+//! `IPv6` ones that are not `Visible`. Dates
 //! before the first evaluation are not filled in. Backups and online restores
 //! preserve the stored counts and alerts; an online restore refuses an older
 //! backup lacking their tables, without a format-version change or migration.
@@ -2873,16 +2925,24 @@
 //!
 //! [`Store::dai_resolve`], [`Store::dai_resolve_endpoints`],
 //! [`Store::dai_device_occupancies`], [`Store::dai_devices`],
-//! [`Store::dai_devices_by_id`], [`Store::dai_ip_only_devices`], [`Store::dai_device`],
+//! [`Store::dai_devices_by_id`], [`Store::dai_ip_only_devices`],
+//! [`Store::dai_ip_only_networks`], [`Store::dai_device`],
 //! [`Store::dai_device_changes`], [`Store::dai_device_hosts`],
 //! [`Store::dai_device_software`], [`Store::dai_device_ports`],
 //! [`Store::dai_conflicts`], [`Store::dai_search`],
 //! [`Store::dai_names_by_id`], [`Store::dai_coverage`],
-//! [`Store::dai_coverage_subnets`] and [`Store::dai_collection_status`] read
+//! [`Store::dai_coverage_subnets`], [`Store::dai_ipv6_networks`],
+//! [`Store::dai_sensor_kind_receipts`] and [`Store::dai_collection_status`] read
 //! one customer's devices, bindings and collection state, each from one
 //! database snapshot taken as it starts, and write nothing. A device id given to one,
 //! or held by a row it reads, is followed through the aliases a merge or an
 //! import left to the current device.
+//!
+//! An address without a device is an *IP device row*.
+//! [`Store::dai_ip_only_devices`] lists one per address, of both families or of the
+//! one its filter names. As `IPv6` addresses can be many,
+//! [`Store::dai_ip_only_networks`] gives those of the same filter as one row per site
+//! and /64.
 //!
 //! The *MAC ownership history* of a MAC is the device that held it at each
 //! time: the device a late ACK, or the replay of one by a recomputation,
@@ -2903,6 +2963,7 @@
 use std::net::IpAddr;
 
 use anyhow::Result;
+use ipnet::IpNet;
 use review_protocol::types::{
     DaiCursors, DaiHostConfirmation, DaiHostObservationBatch, DaiHostSnapshot, DaiHostStatus,
     DaiHostTable, DaiHostTableId, DaiObservationBatch, DeviceOccupancyAnswer,
@@ -2922,14 +2983,15 @@ use crate::{
     DaiEndpointResolveAnswer, DaiEndpointResolveItem, DaiFeedPage, DaiFeedRequest,
     DaiHostAdministrators, DaiHostBacklog, DaiHostCollectionStatus, DaiHostGap, DaiHostPage,
     DaiHostPort, DaiHostSnapshotOutcome, DaiHostSoftware, DaiHostState, DaiIdentifier,
-    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiLogon, DaiLogonKey,
-    DaiLogonSession, DaiLogonSessionKey, DaiMergeRun, DaiNames, DaiNetbiosRealm, DaiNetbiosRealms,
-    DaiNetworkSite, DaiNetworkSites, DaiOperatorClassification, DaiOperatorPrivilege, DaiPage,
-    DaiPageRequest, DaiPendingHead, DaiPrivilegedDomain, DaiRecomputeState, DaiRelaySite,
-    DaiRelaySites, DaiReportedEndpoint, DaiResolveAnswer, DaiResolveItem, DaiResolveItemError,
-    DaiResolveOptions, DaiRetentionRun, DaiSearchResult, DaiSettings, DaiSettingsUpdate,
-    DaiSharedIpEntry, DaiSharedIps, DaiSharedMac, DaiSite, DaiSiteUpdate, DaiSiteWriteCheck,
-    DaiSitesInUse, DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
+    DaiImportOutcome, DaiImportRow, DaiIpDeviceFilter, DaiIpDeviceRow, DaiIpOnlyNetwork,
+    DaiIpv6Network, DaiLogon, DaiLogonKey, DaiLogonSession, DaiLogonSessionKey, DaiMergeRun,
+    DaiNames, DaiNetbiosRealm, DaiNetbiosRealms, DaiNetworkSite, DaiNetworkSites,
+    DaiOperatorClassification, DaiOperatorPrivilege, DaiPage, DaiPageRequest, DaiPendingHead,
+    DaiPrivilegedDomain, DaiRecomputeState, DaiRelaySite, DaiRelaySites, DaiReportedEndpoint,
+    DaiResolveAnswer, DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiRetentionRun,
+    DaiSearchResult, DaiSensorKindReceipt, DaiSettings, DaiSettingsUpdate, DaiSharedIpEntry,
+    DaiSharedIps, DaiSharedMac, DaiSite, DaiSiteUpdate, DaiSiteWriteCheck, DaiSitesInUse,
+    DaiStoreOutcome, DaiSubnetCoverage, DaiTimeRange, DaiVerdict, Store,
     tables::{Dai, now_nanos},
 };
 
@@ -3857,7 +3919,7 @@ impl Store {
     /// It deletes, in this order and in separate transactions: the
     /// observations, the cursors, each together with the observations of its
     /// kind stored meanwhile, the sends, staged parts, sensor
-    /// kind states, summaries, pending observations and earliest pending slots
+    /// kind receipts, summaries, pending observations and earliest pending slots
     /// of the names it owns, each name's resolver point after its pending
     /// observations; the range days of the names it owns, except the late
     /// subnets reported for another customer, and the late subnets reported
@@ -3867,8 +3929,10 @@ impl Store {
     /// pending observations that name this customer of every other sensor, as
     /// one that has moved to another customer, whose earliest pending slots and
     /// resolver point, if it has one, it determines anew in the same
-    /// transaction; every sensor site history row of the customer, and
-    /// the sensor state rows of the names it owns; the customer's address
+    /// transaction; the sensor kind receipts that name this customer of every
+    /// other sensor, found by reading all of them once; every sensor site
+    /// history row of the customer, and the sensor state rows of the names it
+    /// owns; the customer's address
     /// activity, range blocks, range subnets and ignored ranges; the
     /// customer's devices, device identifiers and device aliases; its
     /// bindings with their reverse index rows, evidence, that of its endpoints
@@ -6194,6 +6258,14 @@ impl Store {
     /// the resolved and unresolved IPs, that is resolved, a whole percent
     /// rounded down. Shared and account-only IPs are left out of it.
     ///
+    /// So are the `IPv6` addresses of each /64 of the site that is not
+    /// [`Visible`](crate::DaiIpv6Visibility::Visible) at `now`: one where sensors see
+    /// `DHCPv6` or neighbor discovery of fewer than half of the addresses, or of none;
+    /// see "Coverage" in the module documentation of `dai` for the rule. Resolved or
+    /// not, they count in
+    /// [`ipv6_not_visible`](crate::DaiCoverageCounts::ipv6_not_visible) instead, but
+    /// for the shared and account-only ones, and take no part in the alert.
+    ///
     /// The counts replace those stored for the date, so the last evaluation
     /// of a date is the one kept. A site without active IPs gets zeros.
     ///
@@ -6236,7 +6308,8 @@ impl Store {
     /// [`evaluate_dai_coverage`](Self::evaluate_dai_coverage) counts them,
     /// whether or not device identification is on.
     /// [`DaiCoverageCounts::percent`](crate::DaiCoverageCounts::percent) gives
-    /// the coverage, without the shared and account-only IPs, or `None` with
+    /// the coverage, without the shared and account-only IPs and the `IPv6`
+    /// addresses in networks that are not visible, or `None` with
     /// no other active IP. The dates run up to that of `now`, oldest first,
     /// and one without an evaluation is left out. All of it comes from one
     /// database snapshot, and nothing is written.
@@ -6253,8 +6326,11 @@ impl Store {
     ///
     /// It counts the site's active IPs per subnet, as
     /// [`evaluate_dai_coverage`](Self::evaluate_dai_coverage) counts them for
-    /// the site, in one database snapshot, and stores nothing. Every subnet
-    /// with an active IP is included. The lowest coverage, in whole percent,
+    /// the site, in one database snapshot, and stores nothing. Every `IPv4` subnet
+    /// with an active IP is included, and every `IPv6` one that is
+    /// [`Visible`](crate::DaiIpv6Visibility::Visible).
+    /// [`dai_ipv6_networks`](Self::dai_ipv6_networks) returns the others.
+    /// The lowest coverage, in whole percent,
     /// comes first, then the larger base, then the network, `IPv4` before
     /// `IPv6`. A subnet whose active IPs are all shared or account only has a
     /// base of 0 and so no coverage percentage; such subnets come after all
@@ -6273,6 +6349,36 @@ impl Store {
         now: i64,
     ) -> Result<Vec<DaiSubnetCoverage>> {
         self.dai().coverage_subnets(customer_id, site, now)
+    }
+
+    /// Returns the /64 `IPv6` networks of the customer's site `site` that have an
+    /// active IP at `now` and are not
+    /// [`Visible`](crate::DaiIpv6Visibility::Visible): those where sensors see the
+    /// evidence of fewer than half of the addresses, or of none, whose addresses
+    /// the coverage leaves out.
+    ///
+    /// Each comes with its visibility and the two counts that decide it, as
+    /// [`DaiIpv6Network`] describes them; "Coverage" in the module documentation of
+    /// `dai` has the rule. The one with the most addresses that are not bound,
+    /// `active_count` minus `bound_count`, comes first, then the lower network. At
+    /// most the first [`DAI_IPV6_NETWORKS_MAX`](crate::DAI_IPV6_NETWORKS_MAX) in this
+    /// order are returned. A network whose active IPs are all shared, account only, or
+    /// resolved by reports or only by fixed IPs has counts of 0. A site the customer
+    /// does not have gives an empty list.
+    ///
+    /// Everything comes from one database snapshot, whether or not device
+    /// identification is on, and nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_ipv6_networks(
+        &self,
+        customer_id: u32,
+        site: &str,
+        now: i64,
+    ) -> Result<Vec<DaiIpv6Network>> {
+        self.dai().ipv6_networks(customer_id, site, now)
     }
 
     /// Returns the customer's checks at `now`: the settings with their
@@ -6575,6 +6681,9 @@ impl Store {
     /// active query answers valid at `now`, last-round results and query status;
     /// stored results remain visible when queries are off or the IP is excluded.
     ///
+    /// [`DaiIpDeviceFilter::family`] limits the rows to `IPv4` or `IPv6`
+    /// addresses. Without it, the rows of both are returned.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
@@ -6586,6 +6695,37 @@ impl Store {
         now: i64,
     ) -> Result<DaiPage<DaiIpDeviceRow>> {
         self.dai().ip_device_list(customer_id, filter, page, now)
+    }
+
+    /// Returns the page `page` selects of the /64 `IPv6` networks of the
+    /// customer's IP device rows that match `filter`, ordered by (site, network),
+    /// with their number, as one database snapshot holds them at `now`.
+    ///
+    /// The rows grouped are the `IPv6` ones that
+    /// [`dai_ip_only_devices`](Self::dai_ip_only_devices) returns for `filter`, on
+    /// all its pages. Every network with one is returned, whatever its visibility,
+    /// with the number of rows and the earliest first seen and the latest last seen
+    /// time of them. The network is always the /64, also if the filter names a
+    /// smaller one; only the rows in the smaller one are then grouped. A filter for
+    /// `IPv4` gives no network.
+    ///
+    /// The visibility is that of the /64 at `now` from all its active IPs, not only
+    /// from the rows grouped; see "Coverage" in the module documentation of `dai`.
+    /// It is `None` if no IP of the /64 was last seen in the 24 hours up to `now`.
+    ///
+    /// It answers whether or not device identification is on, and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_ip_only_networks(
+        &self,
+        customer_id: u32,
+        filter: &DaiIpDeviceFilter,
+        page: &DaiPageRequest<(String, IpNet)>,
+        now: i64,
+    ) -> Result<DaiPage<DaiIpOnlyNetwork>> {
+        self.dai().ip_only_networks(customer_id, filter, page, now)
     }
 
     /// Returns the device `device` names, in detail, as one database
@@ -6942,7 +7082,10 @@ impl Store {
     ///
     /// A sensor that has moved to another customer has no last received record
     /// time, no receipt and no catch-up gap from before the move for that customer, as
-    /// a new one. For the earlier customer it is no sensor any more, whether or not a
+    /// a new one. A receipt counts only for the customer it was stored for, as for
+    /// [`dai_sensor_kind_receipts`](Self::dai_sensor_kind_receipts), so a sensor that
+    /// returned has its earlier one of each kind that no other customer received
+    /// meanwhile. For the earlier customer it is no sensor any more, whether or not a
     /// site still lists it or a channel of it: nothing here shows it but the catch-up
     /// gaps, which are the customer's own up to the move, with what the sensor had not
     /// delivered by then. Its state holds back no waiting target.
@@ -6958,6 +7101,39 @@ impl Store {
     /// Returns an error if the database operation fails.
     pub fn dai_collection_status(&self, customer_id: u32, now: i64) -> Result<DaiCollectionStatus> {
         self.dai().collection_status(customer_id, now)
+    }
+
+    /// Returns when observations of each kind were last stored for the customer
+    /// from each of its sensors, in the order of the sensor name and the kind
+    /// number, as one database snapshot holds it.
+    ///
+    /// The sensors are those the node table gives this customer, and no other one,
+    /// now, storage sensors included. One that only a site still lists, for example
+    /// because it has moved to another customer, is left out. Every kind received is
+    /// returned, also one the customer has off by now, and also neighbor discovery
+    /// (O37), which [`dai_collection_status`](Self::dai_collection_status) lists no
+    /// receipt of. A sensor and kind without a receipt has no entry, and nothing here
+    /// tells whether one was to be expected.
+    ///
+    /// The time is that at which a send with at least one observation of the kind was
+    /// stored. It is kept with the customer it was stored for, and the last one
+    /// replaces any before it:
+    ///
+    /// - right after a sensor has moved to this customer, it has no entry from the
+    ///   network of the earlier one;
+    /// - when a kind is received for this customer, the earlier customer's time of
+    ///   that kind is gone. If the sensor returns there, it has no entry for the kind
+    ///   until it is received again;
+    /// - a kind not received for this customer meanwhile has the earlier customer's
+    ///   time again once the sensor returns there.
+    ///
+    /// It answers whether or not device identification is on, and writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn dai_sensor_kind_receipts(&self, customer_id: u32) -> Result<Vec<DaiSensorKindReceipt>> {
+        self.dai().kind_receipts(customer_id)
     }
 }
 

@@ -6,6 +6,7 @@ use ipnet::IpNet;
 
 use super::super::cursor::CursorRow;
 use super::super::device::{FixedIpRow, alias_key};
+use super::super::kind_receipt::KindReceiptRow;
 use super::super::observation::{ActivityRow, GapRow, gap_key};
 use super::ndp_tests::ndp;
 use super::*;
@@ -180,6 +181,19 @@ fn set_gap(f: &Fixture, sensor: &str, kind: Kind, start: i64, end: i64) {
         super::super::super::DAI_SENSOR_GAPS,
         &key,
         &GapRow::everywhere(end),
+    );
+}
+
+/// Stores that observations of (`sensor`, `kind`) were last stored for `customer`
+/// at `time`.
+fn set_receipt(f: &Fixture, sensor: &str, kind: Kind, customer: u32, time: i64) {
+    f.put(
+        super::super::super::DAI_SENSOR_KIND_RECEIPTS,
+        &pair_key(sensor, kind),
+        &KindReceiptRow {
+            customer_id: customer,
+            time,
+        },
     );
 }
 
@@ -2000,11 +2014,7 @@ fn the_collection_status_reports_sites_sensors_gaps_and_counters() {
     set_last_record(&f, B, NOW - 2 * DAY);
     collecting(&f, C, m(40));
     let receipt = |sensor: &str, kind, time: i64| {
-        f.put(
-            super::super::super::DAI_SENSOR_KIND_STATE,
-            &pair_key(sensor, kind),
-            &time,
-        );
+        set_receipt(&f, sensor, kind, CUSTOMER, time);
     };
     receipt(A, Kind::DhcpLease, m(11));
     receipt(B, Kind::DhcpLease, m(15));
@@ -2801,11 +2811,7 @@ fn the_collection_status_shows_only_kinds_on() {
     set_cursor(&f, A, Kind::ArpPair, m(5), false);
     set_cursor(&f, A, Kind::Dhcpv6Lease, m(6), true);
     set_cursor(&f, A, Kind::SynFingerprint, m(7), true);
-    f.put(
-        super::super::super::DAI_SENSOR_KIND_STATE,
-        &pair_key(A, Kind::ArpPair),
-        &m(8),
-    );
+    set_receipt(&f, A, Kind::ArpPair, CUSTOMER, m(8));
     let status_kinds = |f: &Fixture| {
         let status = f.store.dai_collection_status(CUSTOMER, NOW).unwrap();
         let site = status.sites.iter().find(|s| s.site == default).unwrap();
@@ -3159,6 +3165,7 @@ mod conflict_tests;
 mod disabled_tests;
 mod endpoint_tests;
 mod enrichment_tests;
+mod ip_network_tests;
 mod lost_sensor_tests;
 mod occupancy_tests;
 mod storage_tests;

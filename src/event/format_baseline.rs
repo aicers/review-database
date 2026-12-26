@@ -95,9 +95,10 @@ const EARLIER_FIXTURES: [(&str, &[u8]); 3] = [
 ];
 
 /// The column families of the baseline database that no store has any more.
-const RETIRED_FAMILIES: [&str; 5] = [
+const RETIRED_FAMILIES: [&str; 6] = [
     "customer deletion jobs",
     "dai catchup gaps",
+    "dai sensor kind state",
     "engine exclusion counts",
     "signature truncation daily",
     "triage response",
