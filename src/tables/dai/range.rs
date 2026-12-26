@@ -15,7 +15,9 @@
 //! before it are collected for nobody; see `sensor_move`.
 //!
 //! The blocks and subnets of a unit are stored under the sensor's customer
-//! at the time of the send. The candidate read folds the blocks of the last
+//! at the time of the send, and a late subnet under that at the time of the
+//! report. So whose they are never depends on what becomes of the sensor's name
+//! later. The candidate read folds the blocks of the last
 //! 14 complete dates into ranges, widening each block to the widest DHCP
 //! subnet seen around it, and adds the ranges of the addresses that endpoints
 //! reported on these dates (see `host_range`). It lists those that one evidence
@@ -41,8 +43,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{
-    super::sensor_customer::SensorCustomerTable,
-    Dai, DaiRead, DaiStoreOutcome, FIVE_MINUTES, KeyReader, KeyWriter, SensorSite, Txn,
+    Dai, DaiRead, DaiStoreOutcome, FIVE_MINUTES, KeyReader, KeyWriter, ROWS_PER_TRANSACTION,
+    SensorSite, Txn,
     cursor::{DAY, LOOKBACK, RECENT_DAYS, RestoredCursor, date_of, is_recent},
     customer_key, dai_network_digest, sensor_key,
 };
@@ -263,11 +265,34 @@ pub(super) struct DayRow {
     pub(super) stored_version: Option<u64>,
     /// The recollect mark.
     pub(super) mark: Option<u64>,
-    /// The subnets late records were seen in, as network addresses.
-    pub(super) late_subnets: BTreeSet<IpNet>,
+    /// The subnets late records were seen in, as network addresses, by the
+    /// customer the sensor had when they were reported. No customer has an
+    /// empty set.
+    ///
+    /// Those of an earlier customer stay when the sensor moves to another one,
+    /// and count only for the earlier.
+    pub(super) late_subnets: BTreeMap<u32, BTreeSet<IpNet>>,
     /// The longest delay of a late record reported for the unit, in
     /// nanoseconds.
     pub(super) longest_delay: i64,
+}
+
+impl DayRow {
+    /// Returns what a deletion of the data of `customer_id` leaves of the row:
+    /// the late subnets of other customers, and the rest unless `owned`, that
+    /// is, unless the deletion owns the sensor.
+    fn without_customer(&self, customer_id: u32, owned: bool) -> Self {
+        let mut left = if owned {
+            Self {
+                late_subnets: self.late_subnets.clone(),
+                ..Self::default()
+            }
+        } else {
+            self.clone()
+        };
+        left.late_subnets.remove(&customer_id);
+        left
+    }
 }
 
 /// The rows of a sensor's units: each key with its date and row.
@@ -741,13 +766,12 @@ impl Dai<'_> {
             check_evidence(day.evidence)?;
         }
         self.write_if(|txn| {
-            if self
-                .customer_sensors_in(txn)?
-                .customer(&late.sensor)
-                .is_none()
-            {
+            // Read for update before the customer, so that a move of the sensor
+            // that commits after the customer is read conflicts.
+            let mut state = self.sensor_state_for_update(txn, &late.sensor)?;
+            let Some(customer) = self.customer_sensors_in(txn)?.customer(&late.sensor) else {
                 return Ok((Vec::new(), false));
-            }
+            };
             if self.current_generation(txn)? != late.restore_generation {
                 return Err(DaiRangeError::StaleRestoreGeneration {
                     restore_generation: late.restore_generation,
@@ -764,7 +788,6 @@ impl Dai<'_> {
             }
 
             let mut rows: BTreeMap<Vec<u8>, DayRow> = BTreeMap::new();
-            let mut state = self.sensor_state_for_update(txn, &late.sensor)?;
             let mut marks = Vec::new();
             let mut marked = BTreeSet::new();
             for late_day in &late.late_days {
@@ -800,6 +823,8 @@ impl Dai<'_> {
                 rows.get_mut(&key)
                     .context("the unit row is read")?
                     .late_subnets
+                    .entry(customer)
+                    .or_default()
                     .insert(normalize_subnet(late_subnet.subnet));
             }
             for (key, row) in &rows {
@@ -809,6 +834,8 @@ impl Dai<'_> {
                 self.put_sensor_state(txn, &late.sensor, &state)?;
             }
             let commit = !rows.is_empty();
+            #[cfg(test)]
+            super::run_before_commit_hook(self.db);
             Ok((marks, commit))
         })
     }
@@ -950,6 +977,45 @@ impl Dai<'_> {
         })
     }
 
+    /// Deletes the range days of `names`, the names the deletion of the customer
+    /// owns, and the late subnets of the customer of every sensor.
+    ///
+    /// The late subnets of another customer stay, also of a name in `names`:
+    /// they widen the blocks that customer keeps.
+    pub(super) fn delete_range_days(
+        &self,
+        customer_id: u32,
+        names: &BTreeSet<String>,
+    ) -> Result<()> {
+        let left_of = |key: &[u8], row: &DayRow| -> Result<DayRow> {
+            let (sensor, _, _) = decode_day_key(key)?;
+            Ok(row.without_customer(customer_id, names.contains(&sensor)))
+        };
+        let rows = self.scan_rows(&self.range_days, &[], |key, value| {
+            let row: DayRow = super::super::deserialize(value)?;
+            Ok(left_of(key, &row)? != row)
+        })?;
+        #[cfg(test)]
+        super::run_prefix_hook(self.db, &self.range_days, super::PrefixStep::Listed);
+        for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
+            self.write(|txn| {
+                for (key, _) in chunk {
+                    let Some(row) = Self::get_row::<DayRow>(txn, &self.range_days, key)? else {
+                        continue;
+                    };
+                    let left = left_of(key, &row)?;
+                    if left == DayRow::default() {
+                        Self::delete_row(txn, &self.range_days, key)?;
+                    } else if left != row {
+                        Self::put_row(txn, &self.range_days, key, &left)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// Returns the customer's candidate ranges at the time `now`, as
     /// [`Store::dai_range_candidates`] describes.
     pub(super) fn range_candidates(
@@ -998,23 +1064,18 @@ impl Dai<'_> {
                 subnets.entry(sensor).or_default().push((date, subnet));
             }
         }
-        // The rows of the days name no customer. A late subnet counts only for
-        // the one the sensor belonged to on the day.
-        let sensor_customers =
-            SensorCustomerTable::open(self.db).context("the sensor customers table must exist")?;
         for sensor in &sensors {
-            let owners = sensor_customers.owners(txn, sensor)?;
             for (key, value) in Self::scan(&self.range_days, txn, &sensor_key(sensor))? {
                 let (_, date, evidence) = decode_day_key(&key)?;
-                if evidence != DaiRangeEvidence::Sensor
-                    || !near(date)
-                    || !owners.has_day(customer_id, date_start(date))
-                {
+                if evidence != DaiRangeEvidence::Sensor || !near(date) {
                     continue;
                 }
                 let row: DayRow = super::super::deserialize(&value)?;
+                let Some(late_subnets) = row.late_subnets.get(&customer_id) else {
+                    continue;
+                };
                 let entry = subnets.entry(sensor.clone()).or_default();
-                for subnet in row.late_subnets.iter().filter(|s| is_private(s)) {
+                for subnet in late_subnets.iter().filter(|s| is_private(s)) {
                     entry.push((date, *subnet));
                 }
             }
@@ -1358,8 +1419,8 @@ impl Store {
     /// longer. Each `late_subnets` entry adds its subnet, as its network
     /// address (an `IPv4` subnet longer than /24 as its /24, an `IPv6` one
     /// longer than /64 as its /64), to the late subnets of the unit (sensor,
-    /// date, `Sensor`); a later replace of the unit keeps it. A unit row is
-    /// created if it has none.
+    /// date, `Sensor`), under the customer the sensor has at the report; a
+    /// later replace of the unit keeps it. A unit row is created if it has none.
     ///
     /// An entry dated on the day of the sensor's last move to another customer
     /// or before it records nothing and gets no mark.
@@ -1402,9 +1463,9 @@ impl Store {
     /// A block of sensor S on date D,
     /// stored under the customer, belongs to the widest subnet containing it
     /// among S's subnets under the customer and S's late subnets dated D − 13
-    /// through D that lie in a private prefix, or to the block itself. Of a
-    /// sensor that has moved to another customer, only the late subnets of days
-    /// that were the customer's count; the day of a move is the earlier one's. The
+    /// through D that lie in a private prefix, or to the block itself. A late
+    /// subnet counts only for the customer the sensor had when it was reported,
+    /// also after the sensor moved or another node took over its name. The
     /// value of a range for (sensor, date) sums those of the sensor's blocks
     /// of the date: their distinct addresses (65,536 for a saturated block)
     /// and connections, saturating, and whether one is saturated. Only ranges

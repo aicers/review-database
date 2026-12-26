@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use rocksdb::{IteratorMode, OptimisticTransactionDB, Transaction};
 use serde::{Deserialize, Serialize};
 
-use super::{NodeTable, dai::DaiRead};
+use super::NodeTable;
 use crate::{EXCLUSIVE, Map};
 
 /// The time of an entry that holds from the beginning of time.
@@ -89,30 +89,6 @@ pub struct CustomerSensorPart {
     pub end: Option<i64>,
 }
 
-/// The history of a sensor name, for the days of the name.
-///
-/// After a move, device identification collects the days from the one after the
-/// move on for the new customer. So a day belongs as a whole to the customer the
-/// name had before it began.
-pub(super) struct SensorOwners(Vec<Entry>);
-
-impl SensorOwners {
-    /// Returns whether the UTC day that starts at `day_start` belongs to the
-    /// customer: whether the name was the customer's right before the day, or,
-    /// if the name was not registered by then, at its first entry.
-    ///
-    /// A name without an entry never moved, so its days are those of whoever
-    /// asks.
-    pub(super) fn has_day(&self, customer_id: u32, day_start: i64) -> bool {
-        self.0
-            .iter()
-            .rev()
-            .find(|entry| entry.time < day_start)
-            .or(self.0.first())
-            .is_none_or(|entry| entry.customer_id == Some(customer_id))
-    }
-}
-
 /// What the applied profile and the agents of a node say about a sensor name,
 /// before or after a write of the node.
 pub(super) struct SensorHost {
@@ -146,8 +122,8 @@ pub(super) struct SensorHost {
 /// name a customer has or had.
 ///
 /// Device identification starts the state of a sensor anew when a name with an
-/// entry gets one for another customer; see `sensor_move` in `dai`. It reads the
-/// history only to tell whose the late subnets of a day are.
+/// entry gets one for another customer; see `sensor_move` in `dai`. It reads
+/// nothing else of the history.
 ///
 /// # History
 ///
@@ -361,19 +337,6 @@ impl<'d> SensorCustomerTable<'d> {
             snapshot.iterator_cf(self.map.cf, IteratorMode::Start),
             &given,
         )
-    }
-
-    /// Returns the history of the sensor name `sensor` as `reader` sees it.
-    pub(super) fn owners(
-        &self,
-        reader: &(impl DaiRead + ?Sized),
-        sensor: &str,
-    ) -> Result<SensorOwners> {
-        reader
-            .value(&self.map, sensor.as_bytes())
-            .with_context(|| format!("failed to read the customers of sensor {sensor}"))?
-            .map_or_else(|| Ok(Vec::new()), |row| decode(sensor.as_bytes(), &row))
-            .map(SensorOwners)
     }
 
     /// Forgets the customer `customer_id`, for the deletion of its data.

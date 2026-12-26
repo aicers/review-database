@@ -425,6 +425,11 @@ fn late_report(
     }
 }
 
+/// Returns the late subnets of a unit of which `customer` alone has any.
+fn late_of(customer: u32, subnets: &[IpNet]) -> BTreeMap<u32, BTreeSet<IpNet>> {
+    BTreeMap::from([(customer, subnets.iter().copied().collect())])
+}
+
 fn mark(date: i32, mark: u64) -> DaiRangeMark {
     DaiRangeMark {
         date,
@@ -845,7 +850,7 @@ fn a_replace_removes_the_earlier_counts_and_keeps_late_subnets() {
     assert_eq!(f.subnets(CUSTOMER, A, date), [net("10.1.2.0/24")]);
     let row = f.day_row(A, date).unwrap();
     assert_eq!(row.stored_version, Some(2));
-    assert_eq!(row.late_subnets, BTreeSet::from([net("10.9.0.0/22")]));
+    assert_eq!(row.late_subnets, late_of(CUSTOMER, &[net("10.9.0.0/22")]));
     assert_eq!(f.blocks(CUSTOMER, A, date - 1).len(), 1);
     assert_eq!(f.subnets(CUSTOMER, A, date - 1), [net("10.1.0.0/23")]);
     assert_eq!(f.blocks(CUSTOMER, B, date).len(), 1);
@@ -980,7 +985,7 @@ fn subnets_are_stored_as_their_network_address_and_no_longer_than_a_block() {
     f.late(A, &[], &[(date, "10.3.0.200/30")]);
     assert_eq!(
         f.day_row(A, date).unwrap().late_subnets,
-        BTreeSet::from([net("10.3.0.0/24")])
+        late_of(CUSTOMER, &[net("10.3.0.0/24")])
     );
 }
 
@@ -1311,7 +1316,10 @@ fn a_late_report_marks_each_unit_once_and_keeps_the_longest_delay() {
     assert_eq!(row.stored_version, None);
     assert_eq!(f.day_row(A, TODAY - 1).unwrap().longest_delay, 0);
     let subnets = f.day_row(A, TODAY - 2).unwrap();
-    assert_eq!(subnets.late_subnets, BTreeSet::from([net("10.1.0.0/22")]));
+    assert_eq!(
+        subnets.late_subnets,
+        late_of(CUSTOMER, &[net("10.1.0.0/22")])
+    );
     assert_eq!((subnets.mark, subnets.last_granted), (None, 0));
 
     // A later report replaces the mark and keeps the longer delay.
@@ -1356,7 +1364,7 @@ fn a_late_subnet_reported_before_the_replace_survives_it() {
     day.mark = listed[0].mark;
     f.stored(&day, NOW + LEASE);
     let row = f.day_row(A, date).unwrap();
-    assert_eq!(row.late_subnets, BTreeSet::from([net("10.1.4.0/22")]));
+    assert_eq!(row.late_subnets, late_of(CUSTOMER, &[net("10.1.4.0/22")]));
     assert_eq!((row.mark, row.stored_version), (None, Some(2)));
     assert_eq!(f.subnets(CUSTOMER, A, date), Vec::new());
 }
@@ -1514,7 +1522,7 @@ fn prepare_restore(store: &Store) -> Tokens {
             lease_end: Some(now + 365 * DAY),
             stored_version: stored.then_some(1),
             mark: None,
-            late_subnets: BTreeSet::new(),
+            late_subnets: BTreeMap::new(),
             longest_delay: delay,
         };
         let date = today - days;
@@ -2147,8 +2155,9 @@ fn retention_removes_the_rows_older_than_30_days() {
     assert_eq!(days, [TODAY - 30]);
 }
 
-/// Moves the node named `name` to `customer` at `time`.
-fn change_node(f: &Fixture, name: &str, customer: u32, time: i64) {
+/// Writes the node named `name` with its applied profile as `edit` leaves it, at
+/// `time`.
+fn edit_node(f: &Fixture, name: &str, time: i64, edit: impl FnOnce(&mut NodeProfile)) {
     let mut nodes = f.store.node_map();
     nodes.set_clock(time);
     let node = nodes
@@ -2158,10 +2167,13 @@ fn change_node(f: &Fixture, name: &str, customer: u32, time: i64) {
         .unwrap();
     let old = crate::NodeUpdate::from(node.clone());
     let mut new = crate::NodeUpdate::from(node.clone());
-    if let Some(profile) = new.profile.as_mut() {
-        profile.customer_id = customer;
-    }
+    edit(new.profile.as_mut().unwrap());
     nodes.update(node.id, &old, &new).unwrap();
+}
+
+/// Moves the node named `name` to `customer` at `time`.
+fn change_node(f: &Fixture, name: &str, customer: u32, time: i64) {
+    edit_node(f, name, time, |profile| profile.customer_id = customer);
 }
 
 #[test]
@@ -2184,9 +2196,12 @@ fn deleting_a_customer_removes_its_range_rows_only() {
     f.store
         .ignore_dai_range(OTHER, net("10.1.0.0/24"), "bob", NOW)
         .unwrap();
-    // C moves to OTHER's node: its unit rows stay with it.
+    // C moves to OTHER's node: its unit rows stay with it, but for the late
+    // subnets of CUSTOMER.
     change_node(&f, "c", OTHER, NOW);
-    let c_day = f.day_row(C, date);
+    let mut c_day = f.day_row(C, date).unwrap();
+    assert_eq!(c_day.late_subnets, late_of(CUSTOMER, &[net("10.2.0.0/24")]));
+    c_day.late_subnets.clear();
     let d_day = f.day_row(D, date);
     let of = |family: &str, customer: u32| -> Vec<RawRow> {
         f.rows(family)
@@ -2206,7 +2221,7 @@ fn deleting_a_customer_removes_its_range_rows_only() {
 
     f.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
     assert_eq!(f.day_row(A, date), None);
-    assert_eq!(f.day_row(C, date), c_day);
+    assert_eq!(f.day_row(C, date), Some(c_day));
     assert_eq!(f.day_row(D, date), d_day);
     for family in [
         super::super::DAI_RANGE_BLOCKS,
@@ -2283,7 +2298,7 @@ fn a_late_report_records_nothing_of_a_day_up_to_that_of_the_move() {
     assert_eq!(f.day_row(C, moved), None);
     assert_eq!(
         f.day_row(C, moved + 1).unwrap().late_subnets,
-        BTreeSet::from([net("10.2.0.0/22")])
+        late_of(OTHER, &[net("10.2.0.0/22")])
     );
 }
 
@@ -2292,7 +2307,6 @@ fn a_late_subnet_widens_only_the_ranges_of_the_customer_of_its_day() {
     let f = setup();
     let blocks = [("10.1.1.0/24", 1)];
     let of = |customer| ranges(&f.store.dai_range_candidates(customer, NOW).unwrap());
-    let noon = |date: i32| i64::from(date) * DAY + 12 * HOUR;
     // C is CUSTOMER's up to TODAY - 9, OTHER's up to TODAY - 5, and CUSTOMER's
     // again. Each reports a late subnet of its last day of its own, that of a
     // move, before the move.
@@ -2316,6 +2330,234 @@ fn a_late_subnet_widens_only_the_ranges_of_the_customer_of_its_day() {
     // From TODAY - 9 on, also the subnet of that day counts for CUSTOMER.
     assert_eq!(of(CUSTOMER), [net("10.1.0.0/19"), net("10.1.0.0/20")]);
     assert_eq!(of(OTHER), [net("10.1.0.0/22")]);
+}
+
+/// The hostname [`CUSTOMER`] gives up and [`OTHER`] takes over, as a sensor name.
+const TAKEN: &str = "piglet.taken.example";
+
+/// Returns noon of `date`.
+fn noon(date: i32) -> i64 {
+    i64::from(date) * DAY + 12 * HOUR
+}
+
+/// Returns a store in which [`CUSTOMER`] had [`TAKEN`] from day 5 to day 12, and
+/// the node `x` of [`OTHER`] has another name from day 1 on, with day 0 at `day_0`.
+///
+/// [`CUSTOMER`] has blocks there on days 8 to 10, and a late subnet of day 8 that
+/// contains them, and another of day 14, after its time. [`rename_to_taken`]
+/// lets [`OTHER`] take over the name.
+fn setup_given_up(day_0: i32) -> Fixture {
+    let f = setup();
+    let mut nodes = f.store.node_map();
+    nodes.set_clock(noon(day_0 + 1));
+    nodes.put(&node("x", OTHER, "x.example")).unwrap();
+    nodes.set_clock(noon(day_0 + 5));
+    let own = nodes
+        .put(&node("taken", CUSTOMER, "taken.example"))
+        .unwrap();
+    let dates = [day_0 + 8, day_0 + 9, day_0 + 10];
+    store_on(&f, TAKEN, &dates, &[("10.1.1.0/24", 1)], &[]);
+    let late = [(day_0 + 8, "10.1.0.0/20"), (day_0 + 14, "10.1.0.0/21")];
+    f.late(TAKEN, &[], &late);
+    nodes.set_clock(noon(day_0 + 12));
+    nodes.remove(own).unwrap();
+    drop(nodes);
+    f
+}
+
+/// Renames the node `x` to the hostname of [`TAKEN`] at `time`.
+fn rename_to_taken(f: &Fixture, time: i64) {
+    edit_node(f, "x", time, |profile| {
+        profile.hostname = "taken.example".to_string();
+    });
+    // The takeover closes the time of CUSTOMER in the history of the name.
+    let parts = f
+        .store
+        .sensor_customers_map()
+        .parts(CUSTOMER, TAKEN, 0..NOW)
+        .unwrap();
+    assert_eq!(parts.parts, []);
+}
+
+#[test]
+fn a_hostname_takeover_leaves_the_late_subnets_of_the_earlier_customer() {
+    let day_0 = TODAY - 14;
+    let f = setup_given_up(day_0);
+    let stored = |f: &Fixture| {
+        [
+            super::super::DAI_RANGE_BLOCKS,
+            super::super::DAI_RANGE_SUBNETS,
+            super::super::DAI_RANGE_DAYS,
+        ]
+        .map(|family| f.rows(family))
+    };
+    let before = f.candidates(CUSTOMER);
+    assert_eq!(ranges(&before), [net("10.1.0.0/20")]);
+    let rows = stored(&f);
+
+    rename_to_taken(&f, noon(day_0 + 13));
+    assert_eq!(f.candidates(CUSTOMER), before);
+    assert_eq!(f.candidates(OTHER), []);
+    assert_eq!(stored(&f), rows);
+}
+
+#[test]
+fn a_late_subnet_stays_with_its_customer_through_a_takeover_and_later_moves() {
+    let day_0 = TODAY - 25;
+    let f = setup_given_up(day_0);
+    let blocks = [("10.1.1.0/24", 1)];
+    let store = |days: [i32; 3]| store_on(&f, TAKEN, &days.map(|day| day_0 + day), &blocks, &[]);
+    // As of the day after `day`.
+    let of = |customer, day: i32| {
+        let now = noon(day_0 + day + 1);
+        let candidates = f.store.dai_range_candidates(customer, now).unwrap();
+        candidates
+            .into_iter()
+            .map(|c| (c.range, c.values[&DaiRangeCandidateEvidence::Sensor]))
+            .collect::<Vec<_>>()
+    };
+
+    rename_to_taken(&f, noon(day_0 + 13));
+    store([14, 15, 16]);
+    // Not even the subnet of a day that is OTHER's by now.
+    assert_eq!(of(OTHER, 16), [(net("10.1.1.0/24"), 3)]);
+    f.late(TAKEN, &[], &[(day_0 + 15, "10.1.0.0/22")]);
+    // The subnet widens the blocks from its day on.
+    assert_eq!(of(OTHER, 16), []);
+    f.late(TAKEN, &[], &[(day_0 + 14, "10.1.0.0/22")]);
+    assert_eq!(of(OTHER, 16), [(net("10.1.0.0/22"), 3)]);
+    assert_eq!(of(CUSTOMER, 16), [(net("10.1.0.0/20"), 3)]);
+
+    // CUSTOMER gets the name back. Its subnet from before the takeover widens
+    // what it collects now.
+    change_node(&f, "x", CUSTOMER, noon(day_0 + 17));
+    store([18, 19, 20]);
+    assert_eq!(of(CUSTOMER, 20), [(net("10.1.0.0/20"), 6)]);
+    assert_eq!(of(OTHER, 20), [(net("10.1.0.0/22"), 3)]);
+
+    change_node(&f, "x", OTHER, noon(day_0 + 21));
+    store([22, 23, 24]);
+    assert_eq!(of(OTHER, 24), [(net("10.1.0.0/22"), 6)]);
+    assert_eq!(of(CUSTOMER, 24), [(net("10.1.0.0/20"), 3)]);
+}
+
+/// Returns a store after a takeover in which both customers have blocks and late
+/// subnets under [`TAKEN`], those of one day in one row.
+fn setup_shared_row() -> Fixture {
+    let day_0 = TODAY - 17;
+    let f = setup_given_up(day_0);
+    rename_to_taken(&f, noon(day_0 + 13));
+    let dates = [day_0 + 14, day_0 + 15, day_0 + 16];
+    store_on(&f, TAKEN, &dates, &[("10.1.1.0/24", 1)], &[]);
+    f.late(TAKEN, &[], &[(day_0 + 14, "10.1.0.0/22")]);
+    assert_eq!(ranges(&f.candidates(CUSTOMER)), [net("10.1.0.0/20")]);
+    assert_eq!(ranges(&f.candidates(OTHER)), [net("10.1.0.0/22")]);
+    f
+}
+
+/// Returns the range days of [`TAKEN`] by date.
+fn taken_days(f: &Fixture) -> BTreeMap<i32, DayRow> {
+    f.rows(super::super::DAI_RANGE_DAYS)
+        .into_iter()
+        .map(|(key, value)| {
+            let (sensor, date, _) = decode_day_key(&key).unwrap();
+            assert_eq!(sensor, TAKEN);
+            (date, super::super::deserialize(&value).unwrap())
+        })
+        .collect()
+}
+
+/// Returns the range days that a deletion of [`OTHER`] leaves of those of
+/// [`setup_shared_row`]: the late subnets of [`CUSTOMER`].
+fn late_days_of_the_earlier() -> BTreeMap<i32, DayRow> {
+    [
+        (TODAY - 9, net("10.1.0.0/20")),
+        (TODAY - 3, net("10.1.0.0/21")),
+    ]
+    .into_iter()
+    .map(|(date, subnet)| {
+        let row = DayRow {
+            late_subnets: late_of(CUSTOMER, &[subnet]),
+            ..DayRow::default()
+        };
+        (date, row)
+    })
+    .collect()
+}
+
+#[test]
+fn deleting_a_customer_removes_its_late_subnets_of_a_sensor_another_has() {
+    let f = setup_shared_row();
+    let candidates = f.candidates(OTHER);
+    let mut expected = taken_days(&f);
+    for row in expected.values_mut() {
+        row.late_subnets.remove(&CUSTOMER);
+    }
+
+    f.store.delete_dai_customer(CUSTOMER, &[]).unwrap();
+    assert_eq!(taken_days(&f), expected);
+    assert_eq!(f.candidates(OTHER), candidates);
+    assert_eq!(f.candidates(CUSTOMER), []);
+}
+
+#[test]
+fn deleting_the_customer_of_a_sensor_keeps_the_late_subnets_of_an_earlier_one() {
+    let f = setup_shared_row();
+    let candidates = f.candidates(CUSTOMER);
+    let expected = late_days_of_the_earlier();
+
+    for _ in 0..2 {
+        f.store.delete_dai_customer(OTHER, &[]).unwrap();
+        assert_eq!(taken_days(&f), expected);
+        assert_eq!(f.candidates(CUSTOMER), candidates);
+        assert_eq!(f.candidates(OTHER), []);
+    }
+}
+
+#[test]
+fn deletions_of_a_customer_racing_each_other_keep_the_late_subnets_of_another() {
+    let f = setup_shared_row();
+    let candidates = f.candidates(CUSTOMER);
+    // The first deletes the rows of OTHER alone and takes its part off the one
+    // both have, after the second has listed them.
+    set_prefix_hook(Box::new(|db, map, step| {
+        let listed = step == PrefixStep::Listed
+            && std::ptr::eq(map.cf, db.cf_handle(super::super::DAI_RANGE_DAYS).unwrap());
+        if listed {
+            Dai::open(db).unwrap().delete_customer(OTHER, &[]).unwrap();
+        }
+        listed
+    }));
+    f.store.delete_dai_customer(OTHER, &[]).unwrap();
+    assert!(!clear_prefix_hook(), "the other deletion did not run");
+    assert_eq!(taken_days(&f), late_days_of_the_earlier());
+    assert_eq!(f.candidates(CUSTOMER), candidates);
+    assert_eq!(f.candidates(OTHER), []);
+}
+
+#[test]
+fn a_late_report_racing_a_move_counts_for_the_customer_it_commits_under() {
+    let f = setup();
+    set_before_commit_hook(Box::new(|db| {
+        let mut nodes = crate::NodeTable::open(db).unwrap();
+        nodes.set_clock(NOW);
+        let node = nodes
+            .iter(rocksdb::Direction::Forward, None)
+            .map(Result::unwrap)
+            .find(|node| node.name == "c")
+            .unwrap();
+        let old = crate::NodeUpdate::from(node.clone());
+        let mut new = crate::NodeUpdate::from(node.clone());
+        new.profile.as_mut().unwrap().customer_id = OTHER;
+        nodes.update(node.id, &old, &new).unwrap();
+    }));
+    let subnets = [(TODAY, "10.1.0.0/22"), (TODAY + 1, "10.2.0.0/22")];
+    f.late(C, &[], &subnets);
+    assert_eq!(f.day_row(C, TODAY), None);
+    assert_eq!(
+        f.day_row(C, TODAY + 1).unwrap().late_subnets,
+        late_of(OTHER, &[net("10.2.0.0/22")])
+    );
 }
 
 #[test]

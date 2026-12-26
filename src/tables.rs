@@ -353,7 +353,8 @@ pub(super) const DAI_IP_ACTIVITY: &str = "dai ip activity";
 pub(super) const DAI_RANGE_BLOCKS: &str = "dai range blocks";
 /// The DHCP subnets each customer's sensors saw on each date.
 pub(super) const DAI_RANGE_SUBNETS: &str = "dai range subnets";
-/// The lease, version, recollect mark and late subnets of each range day.
+/// The lease, version, recollect mark and late subnets, by customer, of each
+/// range day.
 pub(super) const DAI_RANGE_DAYS: &str = "dai range days";
 /// The candidate ranges each customer ignores.
 pub(super) const DAI_RANGE_IGNORES: &str = "dai range ignores";

@@ -193,7 +193,9 @@
 //!   and nothing of it is stored. No cursor row is ever created at or moved to a
 //!   time before the border.
 //! - **Range days.** Nothing is stored or recorded for the day of the move and
-//!   those before it.
+//!   those before it. A late subnet names the customer it was reported for, and
+//!   widens only the ranges of that one, also after another node takes over the
+//!   name.
 //! - **Pending observations and summaries** name the customer they belong to. A
 //!   pending one of another customer than the sensor has now is deleted unapplied,
 //!   and a summary of another customer is replaced, never merged with.
@@ -3385,9 +3387,11 @@ impl Store {
     ///
     /// It deletes, in this order and in separate transactions: the cursors,
     /// sends, staged parts, catch-up gaps, sensor kind states, earliest
-    /// pending slots, observations, summaries, range days and pending
-    /// observations of the names it owns, each name's resolver point after
-    /// its pending observations, and then the observations, summaries and
+    /// pending slots, observations, summaries and pending observations of the
+    /// names it owns, each name's resolver point after its pending
+    /// observations; the range days of the names it owns, except the late
+    /// subnets reported for another customer, and the late subnets reported
+    /// for this customer of every other sensor; the observations, summaries and
     /// pending observations that name this customer of every other sensor, as
     /// one that has moved to another customer, whose earliest pending slots and
     /// resolver point, if it has one, it determines anew in the same
