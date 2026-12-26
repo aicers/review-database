@@ -11,8 +11,9 @@ use review_protocol::types::{
     DayTotal, Detail, DetectionEvent, DetectionModel, DeviatingSlot, DeviationBasis,
     DeviationHistory, DeviceHistory, EndpointRole, EventCategory, HostStateChange,
     HostStateChangeDetail, PortScanDetail, PrimarySubject, RawEventBody, RawEventKind, RelatedIp,
-    SlotDeviation, Target, ThreatRole, TimeOfWeekDeviationDetail, TimeSeriesFirstSeenDetail,
-    TimeWindow, WindowClusterShiftDetail, encode_network_series,
+    ScenarioGroupBy, ScenarioMatchDetail, ScenarioMethod, SlotDeviation, Target, ThreatRole,
+    TimeOfWeekDeviationDetail, TimeSeriesFirstSeenDetail, TimeWindow, WindowClusterShiftDetail,
+    encode_network_series,
     raw_event::{
         self, AuditRecord, CaptureOrigin, CollectionMode, EndpointHeader, EventData,
         HostStateValue, LogField, LogValue, NetStateSource, OsFamily,
@@ -294,6 +295,62 @@ pub(crate) fn network_connect_body(source: IpAddr, destination: IpAddr) -> RawEv
         destination_port_name: "https".to_string(),
         endpoint: None,
     })
+}
+
+/// The detail of a detection of the scenario `id`.
+pub(crate) fn scenario_detail(
+    id: u128,
+    method: ScenarioMethod,
+    group_by: ScenarioGroupBy,
+) -> ScenarioMatchDetail {
+    ScenarioMatchDetail {
+        scenario_id: Uuid::from_u128(id),
+        scenario_revision: 3,
+        scenario_name: "large upload".to_string(),
+        method,
+        field: (method != ScenarioMethod::EventCount).then(|| "orig_bytes".to_string()),
+        group_by,
+        timespan_secs: 600,
+        threshold: 40,
+        observed: 100,
+        observed_capped: method == ScenarioMethod::ValueCount,
+        record_count: 7,
+        truncated_related_ips: 2,
+        repeated: group_by == ScenarioGroupBy::Pair,
+    }
+}
+
+/// A well-formed detection of a scenario on `Conn` records, made from
+/// `detail`, which gives the model: a threat scenario has a category and a
+/// policy scenario none.
+///
+/// Its host is 10.0.0.1 and its related IP 198.51.100.7. The host is the source
+/// and the actor, unless the scenario groups by destination.
+pub(crate) fn scenario_event(detail: Detail) -> DetectionEvent {
+    let (Detail::ScenarioMatch(scenario) | Detail::PolicyScenarioMatch(scenario)) = &detail else {
+        panic!("not the detail of a scenario: {detail:?}");
+    };
+    let (role, peer) = match scenario.group_by {
+        ScenarioGroupBy::Source | ScenarioGroupBy::Pair => {
+            (ThreatRole::Actor, EndpointRole::Destination)
+        }
+        ScenarioGroupBy::Destination => (ThreatRole::Target, EndpointRole::Source),
+    };
+    let host = PrimarySubject::Host {
+        ip: ip("10.0.0.1"),
+        role,
+    };
+    let event = DetectionEvent {
+        detection_model: detail.detection_model(),
+        raw_event_kind: RawEventKind::Conn,
+        category: matches!(detail, Detail::ScenarioMatch(_)).then_some(EventCategory::Exfiltration),
+        score: 2.5,
+        detail,
+        site: Some("k3x9q0ab".to_string()),
+        ..subject_event(host, vec![related("198.51.100.7", peer)])
+    };
+    event.validate().expect("the event is well-formed");
+    event
 }
 
 /// The host header of an endpoint record from [`ENDPOINT_ID`], with the
