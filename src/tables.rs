@@ -691,6 +691,8 @@ pub(crate) const SIGNATURE_TRUNCATION_SUMS: &str = "signature truncation sums";
 /// The record of each indicator list, by list id; see
 /// `crate::indicator_list`.
 pub(crate) const INDICATOR_LISTS: &str = "indicator lists";
+/// The highest recorded manual revision of each indicator list, by list id.
+pub(crate) const INDICATOR_LIST_MANUAL_REVISIONS: &str = "indicator list manual revisions";
 /// The parsing definitions of each indicator list, by list id and
 /// definition revision.
 pub(crate) const INDICATOR_LIST_DEFINITIONS: &str = "indicator list definitions";
@@ -718,7 +720,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 208] = [
+pub(crate) const MAP_NAMES: [&str; 209] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -892,6 +894,7 @@ pub(crate) const MAP_NAMES: [&str; 208] = [
     DAI_ACTIVE_ANSWERS,
     DAI_ACTIVE_QUERY_DAILY,
     INDICATOR_LISTS,
+    INDICATOR_LIST_MANUAL_REVISIONS,
     INDICATOR_LIST_DEFINITIONS,
     INDICATOR_LIST_VERSIONS,
     INDICATOR_LIST_ARCHIVES,

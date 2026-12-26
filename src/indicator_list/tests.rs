@@ -1,5 +1,7 @@
 //! Tests of the indicator list storage.
 
+mod manual;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
