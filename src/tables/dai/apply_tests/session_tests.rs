@@ -1337,7 +1337,10 @@ fn the_account_of_a_second_start_is_kept_for_a_session_of_its_own() {
     assert_eq!(starts(&f, f.id_of_account("BOB@CORP.EXAMPLE")), [b]);
 
     // Both rows go with the session.
-    f.store.apply_dai_retention(NOON + 400 * DAY).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(NOON + 400 * DAY)
+        .unwrap();
     assert_eq!(f.session_rows().len(), 0);
     f.assert_consistent();
 }

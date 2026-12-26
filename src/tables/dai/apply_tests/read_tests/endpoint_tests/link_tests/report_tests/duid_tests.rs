@@ -1369,7 +1369,7 @@ fn retention_keeps_the_earlier_owner_a_linked_reply_binds() {
         let body = with_lifetime(given(1, V2, 30), u32::MAX);
         arrive_in(&dai, A, &body, m(100) + 366 * DAY);
     }));
-    dai.apply_retention(m(100) + history).unwrap();
+    dai.apply_whole_retention(m(100) + history).unwrap();
     let owners = |w: &World| w.identifier(&endpoint_id(1)).unwrap().earlier_owners;
     assert_eq!(owners(&w).len(), 1);
     assert_eq!(w.binding(V2, m(30)).device, pc);

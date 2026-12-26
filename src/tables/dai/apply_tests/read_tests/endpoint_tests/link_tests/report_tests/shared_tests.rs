@@ -1657,7 +1657,7 @@ fn evidence_that_binds_an_earlier_owner_of_an_endpoint_has_retention_keep_it() {
         put_dock_macs(&dai);
         apply_in(&dai, &lease(DOCK, X, 0, u32::MAX).body(), 0);
     }));
-    dai.apply_retention(m(100) + history).unwrap();
+    dai.apply_whole_retention(m(100) + history).unwrap();
     let owners = w.identifier(&endpoint_id(2)).unwrap().earlier_owners;
     assert_eq!(owners.len(), 1);
     assert_eq!(w.binding(X, m(0)).device, b);

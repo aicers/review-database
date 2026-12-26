@@ -1802,7 +1802,9 @@ fn retention_takes_a_vdi_off_its_device_after_the_history_period() {
         Some(device)
     );
     let before = w.written();
-    w.dai().apply_endpoint_retention(now).unwrap();
+    let dai = w.dai();
+    let starts = dai.history_starts(now).unwrap();
+    dai.apply_endpoint_retention(now, &starts).unwrap();
     assert_eq!(w.written(), before);
 
     // It reports again: it has no device, as any new one.
@@ -1819,37 +1821,51 @@ fn retention_takes_a_vdi_off_its_device_after_the_history_period() {
 }
 
 #[test]
-fn a_longer_history_period_saved_during_the_retention_keeps_a_vdi() {
-    let save: fn(&rocksdb::OptimisticTransactionDB) = |db| {
-        let dai = open_dai(db);
-        let mut stored = dai.settings(CUSTOMER).unwrap();
-        stored.history_retention_days = 180;
-        dai.write(|txn| {
-            dai.lock_customer(txn, CUSTOMER)?;
-            dai.put_settings(txn, CUSTOMER, &stored)
-        })
-        .unwrap();
+fn a_history_period_saved_while_a_vdi_is_taken_off_counts_from_the_next_run() {
+    let retain = |w: &World, now, hook: Option<u32>| {
+        let dai = w.dai();
+        let starts = dai.history_starts(now).unwrap();
+        if let Some(days) = hook {
+            set_before_commit_hook(Box::new(move |db| {
+                let dai = open_dai(db);
+                let mut stored = dai.settings(CUSTOMER).unwrap();
+                stored.history_retention_days = days;
+                dai.write(|txn| {
+                    dai.lock_customer(txn, CUSTOMER)?;
+                    dai.put_settings(txn, CUSTOMER, &stored)
+                })
+                .unwrap();
+            }));
+        }
+        dai.apply_endpoint_retention(now, &starts).unwrap();
     };
-    // Saved before the endpoint is taken off, after its settings were read.
-    let mut w = world();
-    w.update_settings(|update| update.history_retention_days = Some(90));
-    let device = w.device_of_mac(1);
-    w.on_device(2, hw(2, Some(2)), device);
-    w.place(2);
-    set_vdi_in(&w.dai(), 2, true);
-    set_before_commit_hook(Box::new(save));
-    w.dai().apply_endpoint_retention(m(1) + 100 * DAY).unwrap();
-    assert_eq!(
-        w.dai().settings(CUSTOMER).unwrap().history_retention_days,
-        180
-    );
-    assert_eq!(w.device_of(2), Some(device));
-    assert!(w.placed(2));
-    w.dai()
-        .apply_endpoint_retention(m(1) + 180 * DAY + 1)
-        .unwrap();
-    assert_eq!(w.device_of(2), None);
-    assert!(!w.placed(2));
+    // Saved right before the transaction that takes it off commits, which then
+    // runs again.
+    for (days, saved) in [(90, 180), (180, 90)] {
+        let mut w = world();
+        w.update_settings(|update| update.history_retention_days = Some(days));
+        let device = w.device_of_mac(1);
+        w.on_device(2, hw(2, Some(2)), device);
+        w.place(2);
+        set_vdi_in(&w.dai(), 2, true);
+        let now = m(1) + 100 * DAY;
+        retain(&w, now, Some(saved));
+        assert_eq!(
+            w.dai().settings(CUSTOMER).unwrap().history_retention_days,
+            saved
+        );
+        let stays = days == 180;
+        assert_eq!(w.device_of(2), stays.then_some(device));
+        assert_eq!(w.placed(2), stays);
+        // Placed there again if it was taken off.
+        if !stays {
+            w.put_on(2, device, now);
+            w.place(2);
+        }
+        retain(&w, now, None);
+        assert_eq!(w.device_of(2), (!stays).then_some(device));
+        assert_eq!(w.placed(2), !stays);
+    }
 }
 
 #[test]

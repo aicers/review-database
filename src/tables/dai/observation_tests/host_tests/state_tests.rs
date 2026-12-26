@@ -1295,7 +1295,7 @@ fn nothing_is_written_while_identification_or_the_kind_is_off() {
         assert_eq!(f.state_dump(), before);
         assert_eq!(f.installed(), state);
         // Neither has the table an age limit.
-        f.store.apply_dai_retention(at(1)).unwrap();
+        f.store.dai().apply_whole_retention(at(1)).unwrap();
         assert_eq!(f.state_dump(), before);
     }
     save_host(&f.dai(), CUSTOMER, true, Some(&[Kind::HostState]), at(2));
@@ -1431,12 +1431,21 @@ fn retention_deletes_discarded_parts_and_no_table() {
     }
     f.store_snapshot(&parts(2)[0], at(2));
     let state = f.installed();
-    f.store.apply_dai_retention(at(1) + HOLD_TIME).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(at(1) + HOLD_TIME)
+        .unwrap();
     assert_eq!(f.held(), (2, 3));
-    f.store.apply_dai_retention(at(1) + HOLD_TIME + 1).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(at(1) + HOLD_TIME + 1)
+        .unwrap();
     assert_eq!(f.held(), (1, 1));
     assert_eq!(f.store_snapshot(&parts(2)[1], at(12)), Outcome::Staged);
-    f.store.apply_dai_retention(at(0) + 1000 * DAY).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(at(0) + 1000 * DAY)
+        .unwrap();
     assert_eq!(f.held(), (0, 0));
     assert_eq!(f.installed(), state);
 }

@@ -155,7 +155,7 @@ impl Dai<'_> {
         self.expire_ndp_exclusions(starts)?;
         self.estimate_binding_ends(now)?;
         self.expire_activity(now)?;
-        self.apply_endpoint_retention(now)?;
+        self.apply_endpoint_retention(now, starts)?;
         self.apply_duid_retention(now, starts)?;
         self.delete_ended_bindings(starts)?;
         self.delete_old_evidence(starts)?;

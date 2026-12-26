@@ -748,7 +748,7 @@ fn an_unheld_fingerprint_expiring_while_its_mac_is_attached_does_not_count() {
             f.retention(now);
         } else {
             set_before_operation_commit_hook(Box::new(move |_| {
-                store.apply_dai_retention(now).unwrap();
+                store.dai().apply_whole_retention(now).unwrap();
             }));
             f.import_rows(&rows);
         }
@@ -772,7 +772,7 @@ fn an_application_racing_retention_leaves_the_result_of_what_is_stored() {
         let recent = m(0) + 179 * DAY;
         if retention_first {
             set_before_apply_commit_hook(Box::new(move |_| {
-                store.apply_dai_retention(now).unwrap();
+                store.dai().apply_whole_retention(now).unwrap();
             }));
             observe(&f.store, &printer("", "_a._tcp"), recent, 11);
         } else {

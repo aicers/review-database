@@ -10,14 +10,50 @@
 //! How long the history of a customer is kept is a setting of the customer.
 //! A run reads the settings of every customer once, at its start, into
 //! [`HistoryStarts`], and decides every row of the history by it.
+//!
+//! # Steps
+//!
+//! A run is made step by step, so that a caller that shares the store under a
+//! lock can release it between two steps; other callers get their turn only if
+//! it does. [`DaiRetentionRun`] holds the time of the run, the periods and the
+//! [`Place`] where the next step goes on, and none of it is stored. A step
+//! belongs to one rule:
+//!
+//! - Folding deals with one sensor and kind in a step, at most
+//!   [`OBSERVATIONS_PER_STEP`] rows of it. The sensors and kinds are those of
+//!   `dai cursors`: storing an observation requires the cursor row of its
+//!   sensor and kind, and the deletion of a customer's data removes the cursor
+//!   row only together with the last observation of it, so one that is cut short
+//!   leaves no observation that a run does not find. The old rows of a sensor
+//!   and kind are the first of it, and the search for them is bounded on both
+//!   sides, so it visits no other row, nor the markers `RocksDB` keeps for the
+//!   rows deleted of other sensors and kinds.
+//! - Deleting the expired summaries visits at most
+//!   [`SUMMARIES_VISITED_PER_STEP`] rows in a step and deletes at most
+//!   [`SUMMARIES_DELETED_PER_STEP`].
+//! - Every other rule is one step.
+//!
+//! The place moves on only after a transaction has committed, so a step that
+//! failed leaves what it committed, and the next one repeats at most the
+//! transaction that failed and the search after it.
+//!
+//! Anything can happen between two steps. `dai observations` and `dai
+//! observation summaries` are read only where observations are stored, folded
+//! and deleted, so a run that is half done changes no other answer. Folding a
+//! row and deleting it are one transaction, as is storing an observation of an
+//! old slot into its summary together with the row of the slot, so what was
+//! stored for a slot is always in exactly one of the two tables. A row that is
+//! gone when its turn comes is passed over. A run that finds the database
+//! reopened, as a restore leaves it, starts from the beginning.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
 use review_protocol::types::DaiObservationKind;
+use rocksdb::{IteratorMode, ReadOptions};
 
 use super::{
-    CustomerSensors, Dai, DaiSettings, KeyReader, ROWS_PER_TRANSACTION, RawRow, Txn,
+    CustomerSensors, Dai, DaiSettings, KeyReader, KeyWriter, ROWS_PER_TRANSACTION, RawRow, Txn,
     cursor::{CursorRow, DAY, RECENT_DAYS, date_of, decode_pair_key, pair_key},
     customer_key,
     observation::{
@@ -33,9 +69,153 @@ use crate::Map;
 const RECENT_AGE: i64 = 30 * DAY;
 /// The age after which a send is deleted, finished or not: one day.
 const SEND_AGE: i64 = DAY;
+/// The most old observations one step of a run folds.
+const OBSERVATIONS_PER_STEP: usize = 25_000;
+/// The most observation summaries one step of a run visits.
+const SUMMARIES_VISITED_PER_STEP: usize = 200_000;
+/// The most expired observation summaries one step of a run deletes.
+const SUMMARIES_DELETED_PER_STEP: usize = 50_000;
+
+/// One run of retention, made step by step.
+///
+/// [`Store::apply_dai_retention_step`](crate::Store::apply_dai_retention_step)
+/// makes the next step and describes the rules. The run holds its time, the
+/// history periods it read in its first step and the place where the next step
+/// goes on. Nothing of it is stored: a run can be dropped at any time, and a
+/// new one finds what is left.
+///
+/// A run is used with one [`Store`](crate::Store) only.
+#[derive(Debug)]
+pub struct DaiRetentionRun {
+    /// The time the rules are applied at, in every step.
+    now: i64,
+    limits: StepLimits,
+    /// What the first step read; `None` before it.
+    begun: Option<Begun>,
+    place: Place,
+}
+
+impl DaiRetentionRun {
+    /// Creates a run that applies the rules at the time `now`, in nanoseconds
+    /// since the UNIX epoch, in every step.
+    #[must_use]
+    pub fn new(now: i64) -> Self {
+        Self::with_limits(now, StepLimits::default())
+    }
+
+    /// Creates a run at the time `now` whose steps keep to `limits`.
+    pub(super) fn with_limits(now: i64, limits: StepLimits) -> Self {
+        Self {
+            now,
+            limits,
+            begun: None,
+            place: Place::default(),
+        }
+    }
+
+    /// Returns the rule the next step belongs to.
+    #[cfg(test)]
+    pub(super) fn place(&self) -> &Place {
+        &self.place
+    }
+}
+
+/// How much a step of a run does at most. Each limit is at least 1.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StepLimits {
+    /// The old observations folded.
+    pub(super) folded: usize,
+    /// The expired summaries looked for.
+    pub(super) summaries: ExpiryLimits,
+}
+
+impl Default for StepLimits {
+    fn default() -> Self {
+        Self {
+            folded: OBSERVATIONS_PER_STEP,
+            summaries: ExpiryLimits {
+                visited: SUMMARIES_VISITED_PER_STEP,
+                deleted: SUMMARIES_DELETED_PER_STEP,
+            },
+        }
+    }
+}
+
+/// How many rows a deletion of expired rows visits and deletes at most.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ExpiryLimits {
+    pub(super) visited: usize,
+    pub(super) deleted: usize,
+}
+
+impl ExpiryLimits {
+    /// The whole table at once.
+    const NONE: Self = Self {
+        visited: usize::MAX,
+        deleted: usize::MAX,
+    };
+}
+
+/// What a run holds from its first step on.
+#[derive(Debug)]
+struct Begun {
+    /// How often the database had been reopened; see
+    /// [`StateDb::reopens`](crate::tables::StateDb::reopens).
+    reopens: u64,
+    starts: HistoryStarts,
+}
+
+/// The rule the next step of a run belongs to, in the order the rules are
+/// applied in, and where in it the step goes on.
+#[derive(Debug)]
+pub(super) enum Place {
+    Observations(FoldPlace),
+    Pending,
+    Sends,
+    Marks,
+    /// The expired summaries, with the first key not visited yet; `None` before
+    /// the first.
+    Summaries(Option<Vec<u8>>),
+    IpActivity,
+    Gaps,
+    HostRows,
+    Counters,
+    RangeRows,
+    ActiveQueries,
+    Coverage,
+    Devices,
+    Netbios,
+    Radius,
+    Accounts,
+    /// Every rule is applied.
+    Finished,
+}
+
+impl Default for Place {
+    fn default() -> Self {
+        Self::Observations(FoldPlace::default())
+    }
+}
+
+/// Where a run goes on folding the old observations.
+#[derive(Debug, Default)]
+pub(super) struct FoldPlace {
+    /// The key in `dai cursors` of the sensor and kind dealt with last; `None`
+    /// before the first.
+    pair: Option<Box<[u8]>>,
+    /// The first key that an old observation of `pair` not folded yet can have;
+    /// `None` once all are folded.
+    from: Option<Vec<u8>>,
+}
+
+/// Returns the first key after `key`.
+fn key_after(key: &[u8]) -> Vec<u8> {
+    [key, &[0]].concat()
+}
 
 /// The start of the history period of each customer in one retention run: a
 /// row of the history whose time is before its customer's has expired.
+#[derive(Debug)]
 pub(super) struct HistoryStarts {
     /// That of the default settings, for a customer without stored ones and
     /// for a sensor without a customer.
@@ -71,40 +251,120 @@ impl HistoryStarts {
 }
 
 impl Dai<'_> {
-    /// Applies the retention rules at the time `now`, as
-    /// [`Store::apply_dai_retention`](crate::Store::apply_dai_retention)
-    /// describes.
-    pub(crate) fn apply_retention(&self, now: i64) -> Result<()> {
-        let starts = self.history_starts(now)?;
-        self.fold_observations(now)?;
-        self.expire_pending(now)?;
-        self.expire_sends(now)?;
-        self.expire_marks(now)?;
-        self.delete_expired_of_sensors(&self.summaries, &starts, |value| {
-            Ok(super::super::deserialize::<SeenRow>(value)?.last_seen)
-        })?;
-        self.delete_expired(&self.ip_activity, &starts, |value| {
-            Ok(super::super::deserialize::<ActivityRow>(value)?.last_seen)
-        })?;
-        self.delete_expired_of_sensors(&self.catchup_gaps, &starts, |value| {
-            super::super::deserialize::<i64>(value)
-        })?;
-        self.apply_host_retention(now, &starts)?;
-        let today = date_of(now)?;
-        let oldest_counter = i64::from(today) - i64::from(RECENT_DAYS);
-        // A per-day account creation tally is read only on its own day.
-        self.delete_where(&self.counters, |key, _| {
-            let (_, counter, date, _) = decode_counter_key(key)?;
-            Ok(i64::from(date) < oldest_counter
-                || (DaiCounterKind::is_creation_tally(counter) && date < today))
-        })?;
-        self.expire_range_rows(now)?;
-        self.apply_active_query_retention(now, &starts)?;
-        self.expire_coverage(now)?;
-        self.apply_device_retention(now, &starts)?;
-        self.apply_netbios_retention(now, &starts)?;
-        self.apply_radius_retention(now, &starts)?;
-        self.apply_account_retention(now, &starts)
+    /// Makes the next step of `run` and returns whether the run is finished, as
+    /// [`Store::apply_dai_retention_step`](crate::Store::apply_dai_retention_step)
+    /// describes. `reopens` is how often the database has been reopened.
+    pub(crate) fn retention_step(&self, run: &mut DaiRetentionRun, reopens: u64) -> Result<bool> {
+        if matches!(run.place, Place::Finished) {
+            return Ok(true);
+        }
+        let now = run.now;
+        let begun = match run.begun.take() {
+            Some(begun) if begun.reopens == reopens => begun,
+            _ => {
+                // The first step, or a restored database, to which neither the
+                // periods nor the place applies.
+                run.place = Place::default();
+                Begun {
+                    reopens,
+                    starts: self.history_starts(now)?,
+                }
+            }
+        };
+        let starts = &run.begun.insert(begun).starts;
+        run.place = match &mut run.place {
+            Place::Observations(place) => {
+                if !self.fold_next_observations(now, run.limits.folded, place)? {
+                    return Ok(false);
+                }
+                Place::Pending
+            }
+            Place::Pending => {
+                self.expire_pending(now)?;
+                Place::Sends
+            }
+            Place::Sends => {
+                self.expire_sends(now)?;
+                Place::Marks
+            }
+            Place::Marks => {
+                self.expire_marks(now)?;
+                Place::Summaries(None)
+            }
+            Place::Summaries(from) => {
+                let last_seen =
+                    |value: &[u8]| Ok(super::super::deserialize::<SeenRow>(value)?.last_seen);
+                let limits = run.limits.summaries;
+                if !self.delete_expired_of_sensors(
+                    &self.summaries,
+                    starts,
+                    last_seen,
+                    limits,
+                    from,
+                )? {
+                    return Ok(false);
+                }
+                Place::IpActivity
+            }
+            Place::IpActivity => {
+                self.delete_expired(&self.ip_activity, starts, |value| {
+                    Ok(super::super::deserialize::<ActivityRow>(value)?.last_seen)
+                })?;
+                Place::Gaps
+            }
+            Place::Gaps => {
+                let end = |value: &[u8]| super::super::deserialize::<i64>(value);
+                let limits = ExpiryLimits::NONE;
+                self.delete_expired_of_sensors(&self.catchup_gaps, starts, end, limits, &mut None)?;
+                Place::HostRows
+            }
+            Place::HostRows => {
+                self.apply_host_retention(now, starts)?;
+                Place::Counters
+            }
+            Place::Counters => {
+                self.expire_counters(now)?;
+                Place::RangeRows
+            }
+            Place::RangeRows => {
+                self.expire_range_rows(now)?;
+                Place::ActiveQueries
+            }
+            Place::ActiveQueries => {
+                self.apply_active_query_retention(now, starts)?;
+                Place::Coverage
+            }
+            Place::Coverage => {
+                self.expire_coverage(now)?;
+                Place::Devices
+            }
+            Place::Devices => {
+                self.apply_device_retention(now, starts)?;
+                Place::Netbios
+            }
+            Place::Netbios => {
+                self.apply_netbios_retention(now, starts)?;
+                Place::Radius
+            }
+            Place::Radius => {
+                self.apply_radius_retention(now, starts)?;
+                Place::Accounts
+            }
+            Place::Accounts => {
+                self.apply_account_retention(now, starts)?;
+                Place::Finished
+            }
+            Place::Finished => Place::Finished,
+        };
+        Ok(matches!(run.place, Place::Finished))
+    }
+
+    /// Makes a whole run at the time `now`, for the tests.
+    #[cfg(test)]
+    pub(crate) fn apply_whole_retention(&self, now: i64) -> Result<()> {
+        let mut run = DaiRetentionRun::new(now);
+        while !self.retention_step(&mut run, 0)? {}
+        Ok(())
     }
 
     /// Reads the start of the history period of every customer at `now`.
@@ -136,9 +396,13 @@ impl Dai<'_> {
         self.delete_where(map, |key, value| Ok(time(value)? < starts.of_key(key)?))
     }
 
-    /// Deletes every row of `map`, a table keyed by sensor, whose time, which
+    /// Deletes the rows of `map`, a table keyed by sensor, whose time, which
     /// `time` reads from its value, is before the start of the history
-    /// period of the sensor's current customer.
+    /// period of the sensor's current customer, from the key `from` on, or from
+    /// the first row without one, until `limits` are reached.
+    ///
+    /// Returns whether it came to the end of the table. If it did not, or if it
+    /// fails, `from` is where to go on.
     ///
     /// The customer is decided again in the transaction that deletes a row,
     /// so a sensor that moved since the scan follows its new customer.
@@ -147,24 +411,51 @@ impl Dai<'_> {
         map: &Map<'_>,
         starts: &HistoryStarts,
         time: impl Fn(&[u8]) -> Result<i64>,
-    ) -> Result<()> {
+        limits: ExpiryLimits,
+        from: &mut Option<Vec<u8>>,
+    ) -> Result<bool> {
         let expired = |sensors: &CustomerSensors, key: &[u8], value: &[u8]| -> Result<bool> {
             Ok(time(value)? < starts.of_sensor_key(sensors, key)?)
         };
         let sensors = self.read(|txn| self.customer_sensors_in(txn))?;
-        let rows = self.scan_rows(map, &[], |key, value| expired(&sensors, key, value))?;
+        let mut opts = ReadOptions::default();
+        if let Some(from) = from.as_deref() {
+            opts.set_iterate_lower_bound(from);
+        }
+        // The values, which can be large, are not kept.
+        let mut keys = Vec::new();
+        let mut visited = 0;
+        let mut rest = None;
+        for entry in self.db.iterator_cf_opt(map.cf, opts, IteratorMode::Start) {
+            let (key, value) = entry.context("cannot read DAI tables")?;
+            visited += 1;
+            let is_expired = expired(&sensors, &key, &value)?;
+            let after = key_after(&key);
+            if is_expired {
+                keys.push(key);
+            }
+            if visited == limits.visited || keys.len() == limits.deleted {
+                rest = Some(after);
+                break;
+            }
+        }
         #[cfg(test)]
         run_sensor_rows_scanned_hook(self.db);
-        for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
+        for chunk in keys.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
                 let sensors = self.customer_sensors_in(txn)?;
-                for (key, _) in chunk {
+                for key in chunk {
                     Self::delete_if(txn, map, key, |key, value| expired(&sensors, key, value))?;
                 }
                 Ok(())
             })?;
+            *from = chunk.last().map(|key| key_after(key));
         }
-        Ok(())
+        let is_end = rest.is_none();
+        if !is_end {
+            *from = rest;
+        }
+        Ok(is_end)
     }
 
     /// Deletes every row of `map` that `expired` selects, each read for
@@ -204,51 +495,133 @@ impl Dai<'_> {
         Ok(())
     }
 
-    /// Folds the per-slot observations whose slot started more than 7 days
-    /// before `now` into the summaries, each into that of its channel, deleting
-    /// them; each row's summary write and deletion are one transaction.
+    /// Deletes the counters dated more than 30 days before the date of `now`,
+    /// and the per-day account creation tallies, each read only on its own day,
+    /// of the days before it.
+    fn expire_counters(&self, now: i64) -> Result<()> {
+        let today = date_of(now)?;
+        let oldest = i64::from(today) - i64::from(RECENT_DAYS);
+        self.delete_where(&self.counters, |key, _| {
+            let (_, counter, date, _) = decode_counter_key(key)?;
+            Ok(i64::from(date) < oldest
+                || (DaiCounterKind::is_creation_tally(counter) && date < today))
+        })
+    }
+
+    /// Folds at most `max` of the per-slot observations of one sensor and kind
+    /// whose slot started more than 7 days before `now`, going on at `place`:
+    /// with the rest of the sensor and kind there, or with the next one.
+    ///
+    /// Returns whether no sensor and kind was left. `place` moves on with each
+    /// transaction committed.
+    fn fold_next_observations(&self, now: i64, max: usize, place: &mut FoldPlace) -> Result<bool> {
+        let (pair, from) = match (&place.pair, &place.from) {
+            (Some(pair), Some(from)) => (pair.clone(), from.clone()),
+            (last, _) => {
+                let Some(next) = self.pair_after(last.as_deref())? else {
+                    return Ok(true);
+                };
+                let from = next.to_vec();
+                (next, from)
+            }
+        };
+        let keys = self.old_observations(&pair, &from, now, max)?;
+        let is_last = keys.len() < max;
+        place.pair = Some(pair);
+        place.from = Some(from);
+        for chunk in keys.chunks(ROWS_PER_TRANSACTION) {
+            self.fold_observations(chunk)?;
+            if let Some(last) = chunk.last() {
+                place.from = Some(key_after(last));
+            }
+        }
+        if is_last {
+            place.from = None;
+        }
+        Ok(false)
+    }
+
+    /// Returns the key of the row of `dai cursors` after the one of the key
+    /// `last`, or of the first row, or `None` if there is none.
+    fn pair_after(&self, last: Option<&[u8]>) -> Result<Option<Box<[u8]>>> {
+        let mut opts = ReadOptions::default();
+        if let Some(last) = last {
+            opts.set_iterate_lower_bound(key_after(last));
+        }
+        self.db
+            .iterator_cf_opt(self.cursors.cf, opts, IteratorMode::Start)
+            .next()
+            .map(|entry| entry.map(|(key, _)| key))
+            .transpose()
+            .context("cannot read DAI cursors")
+    }
+
+    /// Returns the keys, in order and at most `max`, of the per-slot
+    /// observations of the sensor and kind `pair` whose slot started more than 7
+    /// days before `now`, from the key `from` on.
+    ///
+    /// These rows come first of their sensor and kind. Both ends are bounds of
+    /// the iterator, so it visits no other row, and none of the markers of
+    /// deleted rows that `RocksDB` keeps outside of them.
+    pub(super) fn old_observations(
+        &self,
+        pair: &[u8],
+        from: &[u8],
+        now: i64,
+        max: usize,
+    ) -> Result<Vec<Box<[u8]>>> {
+        let oldest = now.saturating_sub(PER_SLOT_AGE);
+        let end = [pair, &KeyWriter::default().i64(oldest).finish()].concat();
+        let mut opts = ReadOptions::default();
+        opts.set_iterate_lower_bound(from);
+        opts.set_iterate_upper_bound(end);
+        self.db
+            .iterator_cf_opt(self.observations.cf, opts, IteratorMode::Start)
+            .take(max)
+            .map(|entry| {
+                #[cfg(test)]
+                OBSERVATIONS_VISITED.with(|count| count.set(count.get() + 1));
+                entry
+                    .map(|(key, _)| key)
+                    .context("cannot read DAI observations")
+            })
+            .collect()
+    }
+
+    /// Folds, in one transaction, the per-slot observations stored under `keys`
+    /// into the summaries, each into that of its channel, deleting them. One
+    /// that is gone is passed over.
     ///
     /// Rows of two customers are never merged: a row replaces a summary of
     /// another customer, except that one of an earlier customer is dropped if
     /// the summary is of the customer the sensor has now.
-    fn fold_observations(&self, now: i64) -> Result<()> {
-        let oldest = now.saturating_sub(PER_SLOT_AGE);
-        let old = |key: &[u8]| -> Result<bool> {
-            let (_, _, slot_start, _, _) = decode_observation_key(key)?;
-            Ok(slot_start < oldest)
-        };
-        let rows = self.scan_rows(&self.observations, &[], |key, _| old(key))?;
-        for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
-            self.write(|txn| {
-                let sensors = self.customer_sensors_in(txn)?;
-                for (key, _) in chunk {
-                    let Some(row) = Self::get_row::<ObservationRow>(txn, &self.observations, key)?
-                    else {
-                        continue;
-                    };
-                    let (sensor, kind, _, hash, channel) = decode_observation_key(key)?;
-                    let summary = summary_key(&sensor, kind, &hash, channel.as_ref());
-                    let folded = match Self::get_row::<SeenRow>(txn, &self.summaries, &summary)? {
-                        Some(stored) if stored.customer_id == row.customer_id => {
-                            stored.widened(&row.body, row.first_seen, row.last_seen)
-                        }
-                        Some(stored) if sensors.customer(&sensor) == Some(stored.customer_id) => {
-                            stored
-                        }
-                        _ => SeenRow {
-                            customer_id: row.customer_id,
-                            body: row.body,
-                            first_seen: row.first_seen,
-                            last_seen: row.last_seen,
-                        },
-                    };
-                    Self::put_row(txn, &self.summaries, &summary, &folded)?;
-                    Self::delete_row(txn, &self.observations, key)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
+    fn fold_observations(&self, keys: &[Box<[u8]>]) -> Result<()> {
+        self.write(|txn| {
+            let sensors = self.customer_sensors_in(txn)?;
+            for key in keys {
+                let Some(row) = Self::get_row::<ObservationRow>(txn, &self.observations, key)?
+                else {
+                    continue;
+                };
+                let (sensor, kind, _, hash, channel) = decode_observation_key(key)?;
+                let summary = summary_key(&sensor, kind, &hash, channel.as_ref());
+                let folded = match Self::get_row::<SeenRow>(txn, &self.summaries, &summary)? {
+                    Some(stored) if stored.customer_id == row.customer_id => {
+                        stored.widened(&row.body, row.first_seen, row.last_seen)
+                    }
+                    Some(stored) if sensors.customer(&sensor) == Some(stored.customer_id) => stored,
+                    _ => SeenRow {
+                        customer_id: row.customer_id,
+                        body: row.body,
+                        first_seen: row.first_seen,
+                        last_seen: row.last_seen,
+                    },
+                };
+                Self::put_row(txn, &self.summaries, &summary, &folded)?;
+                Self::delete_row(txn, &self.observations, key)?;
+            }
+            Ok(())
+        })
     }
 
     /// Deletes the pending observations whose slot started more than 30
@@ -412,15 +785,14 @@ impl Dai<'_> {
         names: &BTreeSet<String>,
     ) -> Result<()> {
         let maps = [
-            &self.cursors,
             &self.slot_sends,
             &self.send_parts,
             &self.catchup_gaps,
             &self.sensor_kind_state,
-            &self.observations,
             &self.summaries,
         ];
         for name in names {
+            self.delete_observations_and_cursors(name)?;
             let prefix = sensor_key(name);
             for map in maps {
                 self.delete_prefix(map, &prefix)?;
@@ -430,6 +802,32 @@ impl Dai<'_> {
         }
         self.delete_range_days(customer_id, names)?;
         self.delete_observations_naming(customer_id)
+    }
+
+    /// Deletes the per-slot observations of `sensor`, and then its cursor rows,
+    /// each in one transaction with what was stored of its kind meanwhile.
+    ///
+    /// Retention finds the observations by the cursor rows, so none may be left
+    /// without its own, also if the deletion is cut short. A store writes the
+    /// cursor row it needs. The row is read for update before the untracked scan
+    /// of the observations, so a store that commits after that read conflicts,
+    /// and the scan sees what one before it stored.
+    fn delete_observations_and_cursors(&self, sensor: &str) -> Result<()> {
+        let prefix = sensor_key(sensor);
+        self.delete_prefix(&self.observations, &prefix)?;
+        for pair in self.scan_keys(&self.cursors, &prefix)? {
+            self.write(|txn| {
+                txn.get_for_update_cf(self.cursors.cf, &pair, crate::EXCLUSIVE)
+                    .context("cannot read DAI cursors")?;
+                for (key, _) in Self::scan(&self.observations, txn, &pair)? {
+                    Self::delete_row(txn, &self.observations, &key)?;
+                }
+                #[cfg(test)]
+                super::run_prefix_hook(self.db, &self.cursors, super::PrefixStep::Listed);
+                Self::delete_row(txn, &self.cursors, &pair)
+            })?;
+        }
+        Ok(())
     }
 
     /// Deletes the observations, summaries and pending observations of the
@@ -526,6 +924,9 @@ fn pending_by_sensor(rows: Vec<RawRow>) -> Result<BTreeMap<String, Vec<Box<[u8]>
 
 #[cfg(test)]
 thread_local! {
+    /// How many rows the searches for old observations visited in this thread.
+    pub(super) static OBSERVATIONS_VISITED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     /// A hook the tests run once, in the thread that set it, in the next
     /// expiry of a table keyed by sensor in that thread, right after its scan
     /// and before the transactions that delete rows.

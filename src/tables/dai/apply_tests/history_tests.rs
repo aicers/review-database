@@ -905,6 +905,12 @@ fn the_other_periods_do_not_follow_the_setting() {
             );
             key
         };
+        // As every sensor and kind with observations has one.
+        f.put(
+            tables::DAI_CURSORS,
+            &pair_key(A, Kind::DnsName),
+            &CursorRow::at(NOON).unwrap(),
+        );
         let recent = observation(1, NOON - 7 * DAY);
         let folded = observation(2, NOON - 7 * DAY - 300 * NS);
         // Pending observations and daily counts of 30 days.
@@ -1192,7 +1198,9 @@ fn settings_stored_without_the_period_are_an_error_and_delete_nothing() {
             ),
         );
         assert!(f.store.dai_settings(OTHER).is_err());
-        assert!(f.store.apply_dai_retention(NOON).is_err());
+        assert!(f.store.dai().apply_whole_retention(NOON).is_err());
         assert!(all(&f, &rows, true));
     }
 }
+
+mod step_tests;

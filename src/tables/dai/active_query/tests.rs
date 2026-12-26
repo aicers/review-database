@@ -1047,11 +1047,17 @@ fn removing_a_site_deletes_only_its_configuration_and_refused_removal_deletes_no
         .store_dai_active_round(CUSTOMER, &token, NOW + 1, &[named("10.1.0.1", "B")])
         .unwrap();
     assert_eq!(f.rows(&dai.active_answers).len(), 1);
-    f.store.apply_dai_retention(NOW + 180 * DAY).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(NOW + 180 * DAY)
+        .unwrap();
     assert_eq!(f.rows(&dai.active_answers).len(), 1);
     assert_eq!(f.rows(&dai.active_query_ips).len(), 1);
     assert_empty(&f.rows(&dai.active_query_daily));
-    f.store.apply_dai_retention(NOW + 180 * DAY + 1).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(NOW + 180 * DAY + 1)
+        .unwrap();
     assert_empty(&f.rows(&dai.active_answers));
     assert_empty(&f.rows(&dai.active_query_ips));
 }
@@ -1082,7 +1088,7 @@ fn retention_boundaries_and_customer_deletion_preserve_other_customers_and_guard
     f.store
         .set_dai_active_query_settings(CUSTOMER, 1, false, &[])
         .unwrap();
-    f.store.apply_dai_retention(NOW).unwrap();
+    f.store.dai().apply_whole_retention(NOW).unwrap();
     assert_eq!(f.rows(&dai.active_answers).len(), 4);
     assert_eq!(f.rows(&dai.active_query_ips).len(), 4);
     assert_eq!(f.rows(&dai.active_query_daily).len(), 2);
@@ -1145,14 +1151,14 @@ fn answers_and_ip_states_follow_the_history_period_of_their_customer() {
     for map in [&dai.active_answers, &dai.active_query_ips] {
         assert_eq!(f.rows(map).len(), 8);
     }
-    f.store.apply_dai_retention(NOW).unwrap();
+    f.store.dai().apply_whole_retention(NOW).unwrap();
     for customer in 1..=4_u32 {
         for map in [&dai.active_answers, &dai.active_query_ips] {
             let rows = Dai::scan(map, &dai.db.snapshot(), &customer_key(customer)).unwrap();
             assert_eq!(rows.len(), 1, "customer {customer}");
         }
     }
-    f.store.apply_dai_retention(NOW + 1).unwrap();
+    f.store.dai().apply_whole_retention(NOW + 1).unwrap();
     assert_empty(&f.rows(&dai.active_answers));
     assert_empty(&f.rows(&dai.active_query_ips));
 }

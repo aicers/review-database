@@ -1260,11 +1260,13 @@ fn retention_rechecks_an_old_candidate_after_a_concurrent_dismissal() {
     assert_eq!(remaining[0].state, DaiSharedIpCandidateState::Dismissed);
     assert_eq!(remaining[0].dismissed_at, Some(dismissed));
     f.store
-        .apply_dai_retention(dismissed + 365 * DAY_NS)
+        .dai()
+        .apply_whole_retention(dismissed + 365 * DAY_NS)
         .unwrap();
     assert_eq!(candidates(&f), remaining);
     f.store
-        .apply_dai_retention(dismissed + 365 * DAY_NS + 1)
+        .dai()
+        .apply_whole_retention(dismissed + 365 * DAY_NS + 1)
         .unwrap();
     assert_eq!(candidates(&f), Vec::new());
 }

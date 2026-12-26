@@ -27,7 +27,7 @@
 //!
 //! Twelve more hold the observations agents send and the agents' read
 //! positions; see `cursor` (the restore generation and the cursors),
-//! `observation` (storing a send) and `retention`:
+//! `observation` (storing a send) and `retention` (which is applied in steps):
 //!
 //! - `dai meta`: the restore generation, under a fixed key;
 //! - `dai cursors`: the cursor, read floor, confirmed slots, re-extract
@@ -541,6 +541,7 @@ pub use self::resolve::{
     DaiResolveItem, DaiResolveItemError, DaiResolveOptions, DaiResolveWhen, DaiResolvedAccount,
     DaiResolvedEndpoint, DaiSubjectKind,
 };
+pub use self::retention::DaiRetentionRun;
 pub use self::self_report::DAI_SELF_REPORT_MAX_DEVICES;
 pub use self::shared_candidate::{
     DaiSharedIpCandidate, DaiSharedIpCandidateError, DaiSharedIpCandidateState,
@@ -688,7 +689,7 @@ pub struct DaiSettings {
     /// The *history period*: the days the history of the customer's devices
     /// and accounts is kept, 90 to 365, 180 by default. It holds whether
     /// device identification is on or off. See
-    /// [`Store::apply_dai_retention`](crate::Store::apply_dai_retention).
+    /// [`Store::apply_dai_retention_step`](crate::Store::apply_dai_retention_step).
     pub history_retention_days: u32,
     /// The settings revision, incremented by every settings write.
     pub revision: u64,

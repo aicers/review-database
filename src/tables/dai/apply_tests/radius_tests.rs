@@ -586,11 +586,13 @@ fn retention_and_customer_erasure_include_all_radius_families() {
     apply(&f, 0, DaiAcctStatus::Start, Some(Y));
     apply(&f, 10, DaiAcctStatus::Stop, None);
     f.store
-        .apply_dai_retention(m(10) + 180 * super::super::cursor::DAY)
+        .dai()
+        .apply_whole_retention(m(10) + 180 * super::super::cursor::DAY)
         .unwrap();
     assert_eq!(products(&f, ACCOUNT_CF).len(), 1);
     f.store
-        .apply_dai_retention(m(11) + 180 * super::super::cursor::DAY)
+        .dai()
+        .apply_whole_retention(m(11) + 180 * super::super::cursor::DAY)
         .unwrap();
     for cf in [SESSION_CF, ACCOUNT_CF, DEVICE_CF] {
         assert_eq!(f.count(cf), 0);
@@ -912,7 +914,7 @@ fn an_estimated_product_keeps_its_account_after_the_session_row_expires() {
     let f = setup();
     apply(&f, 0, DaiAcctStatus::Start, Some(Y));
     let now = m(30) + 180 * super::super::cursor::DAY;
-    f.store.apply_dai_retention(now).unwrap();
+    f.store.dai().apply_whole_retention(now).unwrap();
     assert_eq!(f.count(SESSION_CF), 0);
     assert_eq!(f.count("dai accounts"), 1);
     let before = f.bindings();
@@ -932,7 +934,8 @@ fn expired_session_bindings_are_preserved_between_replayed_dhcp_records() {
         apply(&f, 0, DaiAcctStatus::Start, Some(Y));
         let device = f.binding(Y, m(0)).device;
         f.store
-            .apply_dai_retention(m(30) + 180 * super::super::cursor::DAY)
+            .dai()
+            .apply_whole_retention(m(30) + 180 * super::super::cursor::DAY)
             .unwrap();
         assert_eq!(f.count(SESSION_CF), 0);
 
@@ -1252,7 +1255,8 @@ fn vpn_replay_keeps_unexpired_products_after_old_evidence_expires() {
         .unwrap();
     assert_eq!(products(&f, ACCOUNT_CF).len(), 2);
     f.store
-        .apply_dai_retention(m(11) + 180 * super::super::cursor::DAY)
+        .dai()
+        .apply_whole_retention(m(11) + 180 * super::super::cursor::DAY)
         .unwrap();
     assert_eq!(products(&f, ACCOUNT_CF).len(), 2);
     replay(&f, Y);
@@ -1372,7 +1376,7 @@ fn retained_sessions_do_not_restore_expired_account_products() {
                 .unwrap();
         }
         let now = m(0) + 182 * DAY;
-        f.store.apply_dai_retention(now).unwrap();
+        f.store.dai().apply_whole_retention(now).unwrap();
         let assert_expired = || {
             assert!(!f.rows("dai accounts").iter().any(|(key, _)| {
                 key.as_ref() == super::super::account::account_key(CUSTOMER, expired_account)
@@ -1467,7 +1471,7 @@ fn reused_session_key_preserves_archived_products_until_their_own_expiry() {
     let f = setup();
     apply(&f, 0, DaiAcctStatus::Start, Some(Y));
     let now = m(30) + 180 * super::super::cursor::DAY;
-    f.store.apply_dai_retention(now).unwrap();
+    f.store.dai().apply_whole_retention(now).unwrap();
     assert_eq!(f.count(SESSION_CF), 0);
     let old_account = f.rows(ACCOUNT_CF)[0].clone();
     let old_device = f.rows(DEVICE_CF)[0].clone();
@@ -1487,11 +1491,13 @@ fn reused_session_key_preserves_archived_products_until_their_own_expiry() {
         assert_eq!(f.count(cf), 2);
     }
     f.store
-        .apply_dai_retention(m(60) + 180 * super::super::cursor::DAY)
+        .dai()
+        .apply_whole_retention(m(60) + 180 * super::super::cursor::DAY)
         .unwrap();
     assert_eq!(f.count(ACCOUNT_CF), 2);
     f.store
-        .apply_dai_retention(m(60) + 180 * super::super::cursor::DAY + 1)
+        .dai()
+        .apply_whole_retention(m(60) + 180 * super::super::cursor::DAY + 1)
         .unwrap();
     assert_eq!(f.count(ACCOUNT_CF), 1);
     assert_eq!(f.count(DEVICE_CF), 1);
@@ -1778,7 +1784,7 @@ fn retention_before_ipless_discovery_never_restores_a_deleted_account() {
                 .any(|(key, _)| key.as_ref() == account_key(CUSTOMER, account))
         };
         let now = m(2) + RADIUS_AGE;
-        f.store.apply_dai_retention(now).unwrap();
+        f.store.dai().apply_whole_retention(now).unwrap();
         assert!(!exists(deleted));
         assert!(exists(retained));
         assert_eq!(f.count(SESSION_CF), 1);
@@ -1804,7 +1810,10 @@ fn retention_before_ipless_discovery_never_restores_a_deleted_account() {
         );
         // When the late record changes user, B is stale by last_seen but its
         // original unexpired product still protects it from retention.
-        f.store.apply_dai_retention(m(6) + RADIUS_AGE).unwrap();
+        f.store
+            .dai()
+            .apply_whole_retention(m(6) + RADIUS_AGE)
+            .unwrap();
         assert!(exists(retained));
         assert!(
             products(&f, DEVICE_CF)

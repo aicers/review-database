@@ -441,7 +441,10 @@ fn retention_folds_each_channel_into_its_own_summary() {
             at(slot + 6),
         );
     }
-    f.store.apply_dai_retention(at(5) + 8 * DAY).unwrap();
+    f.store
+        .dai()
+        .apply_whole_retention(at(5) + 8 * DAY)
+        .unwrap();
     assert_eq!(f.by_place(), BTreeMap::new());
     assert_eq!(f.summaries().len(), 3);
     for (place, first, last) in folded() {
@@ -561,7 +564,7 @@ fn pending_rows_with_channels_expire_and_go_with_the_customer() {
     send(recent);
     assert_eq!(f.pending_by_place().len(), 8);
     let now = at(0) + 31 * DAY;
-    f.store.apply_dai_retention(now).unwrap();
+    f.store.dai().apply_whole_retention(now).unwrap();
     assert_eq!(
         f.pending_by_place().into_keys().collect::<Vec<_>>(),
         places().map(|place| (recent, place))

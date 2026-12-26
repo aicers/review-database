@@ -118,9 +118,10 @@ use super::{
     endpoint_link::TablesSeen,
     kind_number,
     logon_session::RebootSeen,
+    retention::HistoryStarts,
 };
 use crate::{
-    SentaEndpoint,
+    EXCLUSIVE, SentaEndpoint,
     classification::DaiOperatorClassification,
     tables::senta_endpoint::{next_period, trust},
     types::FromKeyValue,
@@ -1881,12 +1882,9 @@ impl Dai<'_> {
 
     /// Deletes the periods of the addresses that ended more than 30 days
     /// before `now`, and takes the VDI endpoints whose latest report is older
-    /// than their customer's history off their devices. The other rows stay as
-    /// long as their endpoint.
-    ///
-    /// Taking one off reads the settings in its own transaction, not those the
-    /// retention run started with, so it conflicts with a save of them.
-    pub(super) fn apply_endpoint_retention(&self, now: i64) -> Result<()> {
+    /// than their customer's history, from its start in `starts` on, off their
+    /// devices. The other rows stay as long as their endpoint.
+    pub(super) fn apply_endpoint_retention(&self, now: i64, starts: &HistoryStarts) -> Result<()> {
         let oldest = now.saturating_sub(ADDRESS_AGE);
         self.delete_where(&self.endpoint_addresses, |_, value| {
             Ok(super::super::deserialize::<i64>(value)? < oldest)
@@ -1911,7 +1909,7 @@ impl Dai<'_> {
         for chunk in expired.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
                 for &(customer, endpoint) in chunk {
-                    self.expire_vdi(txn, customer, endpoint, now)?;
+                    self.expire_vdi(txn, customer, endpoint, now, starts.of(customer))?;
                 }
                 #[cfg(test)]
                 super::run_before_commit_hook(self.db);
@@ -1922,17 +1920,28 @@ impl Dai<'_> {
     }
 
     /// Takes the endpoint `endpoint` off its device at `now`, within `txn`, if
-    /// it is a VDI whose latest report was received before its customer's
-    /// history, and forgets that an operator placed it.
-    fn expire_vdi(&self, txn: &Txn<'_>, customer: u32, endpoint: Uuid, now: i64) -> Result<()> {
-        let long_ago = self.host_settings(txn, customer)?.history_start(now);
+    /// it is a VDI whose latest report was received before `history_start`, and
+    /// forgets that an operator placed it.
+    ///
+    /// It reads the customer's guard for update, without incrementing it, so
+    /// `txn` conflicts with the customer's deletion.
+    fn expire_vdi(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        endpoint: Uuid,
+        now: i64,
+        history_start: i64,
+    ) -> Result<()> {
+        txn.get_for_update_cf(self.guard.cf, customer_key(customer), EXCLUSIVE)
+            .context("cannot read the DAI site policy guard")?;
         if self.endpoint_in(txn, customer, endpoint)?.vdi != DaiVdiState::Yes {
             return Ok(());
         }
         // For update: a report that arrives meanwhile keeps it where it is.
         let key = endpoint_key(customer, endpoint);
         if Self::get_row::<ReportRow>(txn, &self.endpoint_reports, &key)?
-            .is_none_or(|report| report.received_at >= long_ago)
+            .is_none_or(|report| report.received_at >= history_start)
         {
             return Ok(());
         }
