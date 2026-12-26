@@ -607,7 +607,10 @@ fn a_map_is_of_one_moment_and_disturbs_no_write() {
         f.store.ensure_default_site(OTHER_CUSTOMER).unwrap();
         let id = f.save("p", &[A], None).unwrap();
         let seoul = f.create("Seoul", &[], at(0, 0)).unwrap();
+        // Without a node, C goes by the latest entry of its name.
+        remove_node(&f, "c");
         let before = f.map_from(CUSTOMER, at(0, 0));
+        assert_eq!(listed(&before), [A, B, C]);
 
         let count = Cell::new(0);
         let clock = SequenceClock::new(&[at(1, 0)]);
@@ -621,6 +624,7 @@ fn a_map_is_of_one_moment_and_disturbs_no_write() {
                         .update_site(CUSTOMER, &seoul, &site_update("Seoul", &sensors), &clock)
                         .unwrap();
                     move_node(&f, "b", OTHER_CUSTOMER);
+                    add_node(&f, "new-c", "c", OTHER_CUSTOMER);
                 }
             })
             .unwrap();
@@ -628,7 +632,7 @@ fn a_map_is_of_one_moment_and_disturbs_no_write() {
         assert_eq!(clock.samples(), 1, "the site write was not retried");
 
         let after = f.map_from(CUSTOMER, at(0, 0));
-        assert_eq!(listed(&after), [A, C]);
+        assert_eq!(listed(&after), [A]);
         assert_eq!(rows_of(&after, A).last(), Some(&row(at(5, 0), &seoul, &[])));
         assert_eq!(
             policy_rows(&after, id).last(),
