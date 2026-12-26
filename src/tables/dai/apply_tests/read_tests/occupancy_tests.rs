@@ -745,6 +745,108 @@ fn what_another_ip_was_given_after_the_window_decides_rule_8() {
     }
 }
 
+#[test]
+fn an_ip_that_stays_fixed_to_the_device_is_not_given_up() {
+    let w = world();
+    let site = w.site.clone();
+    // Of X, there is no binding, one that was over long before Y started, or one of
+    // another device at that time.
+    for of_x in [
+        vec![],
+        vec![seen(1, -100, -99).ended(-99)],
+        vec![seen(2, -32, -28).ended(-28)],
+    ] {
+        w.clear();
+        w.bind(X, &of_x);
+        w.bind(Y, &[seen(1, -30, 20)]);
+        w.put_device(1, &[(&site, X)]);
+        w.put_device(2, &[]);
+        let answer = w.ask(&[Y]);
+        // While another device has X, only the time of that device is not its own.
+        let is_lent = of_x.iter().any(|of| of.device == 2);
+        let expected: &[(i64, i64)] = if is_lent {
+            &[(FROM, -32), (-28, 24)]
+        } else {
+            &[(FROM, 24)]
+        };
+        assert_eq!(used(&answer, 1, X), expected, "{of_x:?}");
+        if !is_lent {
+            assert_eq!(used(&answer, 1, Y), [(FROM, 24)], "{of_x:?}");
+        }
+        // Without the declaration, X was given up if it had a binding of the device,
+        // and Y inherits only what follows the day on which that ended.
+        w.put_device(1, &[]);
+        let key = address_key(CUSTOMER, &site, ip(X));
+        let cf = w.db().cf_handle(crate::tables::DAI_FIXED_IPS).unwrap();
+        w.db().delete_cf(cf, key).unwrap();
+        let is_given_up = of_x.iter().any(|of| of.device == 1);
+        let expected = if is_given_up { -96 } else { FROM };
+        assert_eq!(used(&w.ask(&[Y]), 1, Y), [(expected, 24)], "{of_x:?}");
+    }
+}
+
+// ---- What is read ----
+
+/// Asserts that the read of `ips` reads the row of each device once at most, and
+/// returns the devices whose rows it read, with its answer.
+fn devices_read(w: &World, ips: &[&str]) -> (DeviceOccupancyAnswer, BTreeSet<u128>) {
+    let cf = w.db().cf_handle(crate::tables::DAI_DEVICES).unwrap();
+    let (answer, keys) = crate::tables::dai::snapshot_reads::of(cf, || w.ask(ips));
+    let mut devices = BTreeSet::new();
+    for key in keys {
+        let device = Uuid::from_slice(key.get(key.len() - 16..).unwrap()).unwrap();
+        assert_eq!(key, device_key(CUSTOMER, device));
+        assert!(devices.insert(device.as_u128()), "{device} was read again");
+    }
+    (answer, devices)
+}
+
+#[test]
+fn the_row_of_a_device_is_read_once() {
+    let w = world();
+    let (site, other) = (w.site.clone(), w.create_site("other"));
+    w.put_device(1, &[(&site, Z)]);
+    w.bind(X, &[seen(1, -30, 20)]);
+    let (answer, devices) = devices_read(&w, &[X]);
+    assert_eq!(used(&answer, 1, X), [(FROM, 24)]);
+    // Found through the row alone.
+    assert_eq!(used(&answer, 1, Z), [(FROM, 24)]);
+    assert_eq!(devices, BTreeSet::from([1]));
+
+    // Several addresses and periods, an id that was merged into the device, one of
+    // a device without a row, and an address of the past.
+    w.move_policy(&[(-60, &other), (-20, &site)]);
+    let alias = AliasRow {
+        current: dev(1),
+        time: NOON,
+        reason: AliasReason::Merged,
+    };
+    let key = alias_key(CUSTOMER, dev(7));
+    w.put(crate::tables::DAI_DEVICE_ALIASES, &key, &alias);
+    w.bind(X, &[seen(7, -300, -290), seen(7, -100, -90)]);
+    w.bind(Y, &[seen(1, -10, 20), seen(8, 21, 22)]);
+    w.bind_at(&other, X, &[seen(1, -50, -30)]);
+    w.bind_at(&other, Y, &[seen(8, -50, -30)]);
+    w.bind("10.0.0.4", &[seen(1, -400, -390), seen(8, -380, -370)]);
+    let (answer, devices) = devices_read(&w, &[X, Y]);
+    assert!(entry(&answer, 1).is_some() && entry(&answer, 8).is_some());
+    assert_eq!(devices, BTreeSet::from([1, 7, 8]));
+
+    // A device that rule 8 leaves without an asked address.
+    w.clear();
+    w.put_device(1, &[]);
+    w.bind(X, &[seen(1, -30, 20).ended(21)]);
+    w.bind(Y, &[seen(1, 60, 70)]);
+    let (answer, devices) = devices_read(&w, &[Y]);
+    assert_eq!(answer.devices, []);
+    assert_eq!(devices, BTreeSet::from([1]));
+
+    // The next call sees what was changed.
+    w.put_device(1, &[(&w.site.clone(), Z)]);
+    let (answer, _) = devices_read(&w, &[X]);
+    assert_eq!(used(&answer, 1, Z), [(FROM, 24)]);
+}
+
 // ---- Special addresses ----
 
 #[test]

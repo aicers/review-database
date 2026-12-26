@@ -1748,7 +1748,47 @@ impl<D: rocksdb::DBAccess> DaiRead for Snapshot<'_, D> {
     }
 
     fn value(&self, map: &Map<'_>, key: &[u8]) -> Result<Option<Vec<u8>>, rocksdb::Error> {
+        #[cfg(test)]
+        snapshot_reads::note(map.cf, key);
         self.get_cf(map.cf, key)
+    }
+}
+
+/// The rows a thread reads by their keys from a [`Snapshot`], for tests of how
+/// often one is read.
+#[cfg(test)]
+pub(crate) mod snapshot_reads {
+    use std::{cell::RefCell, ptr};
+
+    use rocksdb::ColumnFamily;
+
+    /// The column family and the key of a read.
+    type Read = (*const ColumnFamily, Vec<u8>);
+
+    thread_local! {
+        /// The reads of the thread, while they are noted.
+        static NOTED: RefCell<Option<Vec<Read>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn note(cf: &ColumnFamily, key: &[u8]) {
+        NOTED.with_borrow_mut(|noted| {
+            if let Some(noted) = noted {
+                noted.push((ptr::from_ref(cf), key.to_vec()));
+            }
+        });
+    }
+
+    /// Returns what `read` returns, with the keys it read in `cf`, in order.
+    pub(crate) fn of<T>(cf: &ColumnFamily, read: impl FnOnce() -> T) -> (T, Vec<Vec<u8>>) {
+        NOTED.set(Some(Vec::new()));
+        let result = read();
+        let noted = NOTED.take().unwrap_or_default();
+        let keys = noted
+            .into_iter()
+            .filter(|(of, _)| ptr::eq(*of, cf))
+            .map(|(_, key)| key)
+            .collect();
+        (result, keys)
     }
 }
 
