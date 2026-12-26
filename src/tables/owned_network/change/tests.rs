@@ -732,11 +732,7 @@ fn a_deletion_and_a_write_conflict() {
 
     f.save(3, &[office(Intranet)]);
     let deletion = table.map.db.transaction();
-    table
-        .get_in_transaction(&deletion, CUSTOMER)
-        .unwrap()
-        .unwrap();
-    table.changes.remove_all(&deletion, CUSTOMER).unwrap();
+    table.forget_changes_in(&deletion, CUSTOMER).unwrap();
     f.save(4, &[]);
     assert!(crate::util::is_contention(&deletion.commit().unwrap_err()));
     f.assert_times(&[("office", &[4])]);

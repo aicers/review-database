@@ -719,15 +719,26 @@ impl<'d> OwnedNetworkTable<'d> {
     pub fn forget_changes(&self, customer_id: u32) -> Result<()> {
         crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
-            // A concurrent write of the networks can add a time the scan does not
-            // see. It then conflicts on this row.
-            txn.get_for_update_cf(self.map.cf, customer_id.to_be_bytes(), EXCLUSIVE)
-                .with_context(|| format!("failed to read networks of customer {customer_id}"))?;
-            self.changes.remove_all(&txn, customer_id)?;
+            self.forget_changes_in(&txn, customer_id)?;
             txn.commit().with_context(|| {
                 format!("failed to delete network changes of customer {customer_id}")
             })
         })
+    }
+
+    /// Deletes every time recorded for the networks of the customer
+    /// `customer_id` within `txn`, which then conflicts with a concurrent write
+    /// of the networks.
+    fn forget_changes_in(
+        &self,
+        txn: &Transaction<'_, OptimisticTransactionDB>,
+        customer_id: u32,
+    ) -> Result<()> {
+        // A concurrent write of the networks can add a time the scan does not
+        // see. It then conflicts on this row.
+        txn.get_for_update_cf(self.map.cf, customer_id.to_be_bytes(), EXCLUSIVE)
+            .with_context(|| format!("failed to read networks of customer {customer_id}"))?;
+        self.changes.remove_all(txn, customer_id)
     }
 
     /// Returns an iterator over every row, in ascending customer ID order.
