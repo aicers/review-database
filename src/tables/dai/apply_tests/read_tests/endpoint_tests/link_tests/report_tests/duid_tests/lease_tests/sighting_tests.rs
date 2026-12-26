@@ -919,18 +919,21 @@ fn choosing_again_takes_back_what_a_late_release_left() {
     }
 }
 
+/// Returns the steps that make the leases of the DUID `n` pair the device of `mac`, which
+/// the DUID holds, with that of the MAC 3, from minute `time` on.
+fn disagrees(n: u8, mac: u8, time: i64) -> [Step; 4] {
+    [
+        WithMac(n, mac, time),
+        Sees(3, Claimed, time + 2),
+        Sees(3, Claimed, time + 7),
+        Step::End(End::Release, n, time + 9),
+    ]
+}
+
 #[test]
 fn a_device_that_two_duids_pair_is_in_no_pair() {
     let w = office();
     let place = Place::new(&w, 0).known(&[1, 2]);
-    let disagrees = |n, mac, time| {
-        [
-            WithMac(n, mac, time),
-            Sees(3, Claimed, time + 2),
-            Sees(3, Claimed, time + 7),
-            Step::End(End::Release, n, time + 9),
-        ]
-    };
     place.does(&disagrees(1, 1, 0));
     assert_eq!(place.raised(90), [(1, 3)]);
     // With another device, and with the same one.
@@ -947,6 +950,33 @@ fn a_device_that_two_duids_pair_is_in_no_pair() {
     place.does(&disagrees(2, 1, 20));
     place.does(&disagrees(3, 2, 40));
     assert_eq!(place.raised(90), []);
+}
+
+/// What counts is how many DUIDs pair a device, not in how many pairs it is.
+#[test]
+fn two_duids_that_pair_the_same_devices_make_no_pair() {
+    let w = office();
+    // Each of the two alone does.
+    for (nth, n, time) in [(0, 1, 0), (1, 2, 20)] {
+        let place = Place::new(&w, nth).known(&[1]);
+        place.does(&disagrees(n, 1, time));
+        assert_eq!(place.raised(90), [(1, 3)], "{n}");
+    }
+
+    let place = Place::new(&w, 2).known(&[1]);
+    place.does(&disagrees(1, 1, 0));
+    assert_eq!(place.raised(90), [(1, 3)]);
+    let both = [1, 3].map(|n| w.owner(place.base + n));
+    assert_eq!(w.evidence_of(both), Some(vec![Evidence::SameDhcpv6Lease]));
+    // The open pair, which nobody dismissed, goes with the second DUID.
+    place.does(&disagrees(2, 1, 20));
+    assert_eq!(place.raised(90), []);
+    assert_eq!(w.evidence_of(both), None);
+    // Nothing else kept the pair out: no MAC is shared, and each DUID has two devices.
+    let rows = place.rows(90);
+    assert!(rows.iter().all(|(.., shared, _, _)| !shared), "{rows:?}");
+    let devices: BTreeSet<u8> = rows.iter().map(|row| row.0).collect();
+    assert_eq!(devices, BTreeSet::from([1, 3]));
 }
 
 // ---- Exclusions ----

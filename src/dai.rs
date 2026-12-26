@@ -2797,7 +2797,7 @@
 //! keeps the counts of each site per UTC date, for 30 dates, and writes to
 //! the change feed when the coverage of a site falls below the customer's
 //! threshold, [`DaiSettings::coverage_alert_percent`], and when it recovers.
-//! Counts stored by release 0.105.0 or earlier are not converted, and are read
+//! Counts stored by release 0.106.0 or earlier are not converted, and are read
 //! with no `IPv6` address in a network that is not visible, those of release 0.104.0
 //! or earlier with none resolved by neighbor discovery either, and those of release
 //! 0.99.1 or earlier with none resolved by a report either.
@@ -6667,9 +6667,11 @@ impl Store {
     /// is ignored or hidden and one of them holds a MAC that an endpoint of the
     /// other, and by condition 1 of "Endpoints and MACs" in the module
     /// documentation of `dai` no endpoint of a third one, reported in the 30 days
-    /// before `now`. After that it loses this evidence, and is deleted if the two
-    /// share no name as above. One that meets all conditions there by now is no
-    /// candidate any more: the run first queues each such pair for
+    /// before `now`. After that it loses this evidence, and is deleted if it has no
+    /// other: if the two neither share a name as above nor have the evidence
+    /// [`SameDhcpv6Lease`](crate::DaiDuplicateEvidence::SameDhcpv6Lease) below. One that
+    /// meets all conditions there by now is no candidate any more: the run first queues
+    /// each such pair for
     /// [`merge_dai_queued_devices`](Self::merge_dai_queued_devices).
     ///
     /// Two devices, neither ignored or hidden, are a candidate with the evidence
