@@ -3160,6 +3160,7 @@ mod disabled_tests;
 mod endpoint_tests;
 mod enrichment_tests;
 mod lost_sensor_tests;
+mod occupancy_tests;
 mod storage_tests;
 
 /// Each number of a kind of host evidence, stored as the evidence kind of a

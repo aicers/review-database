@@ -1062,16 +1062,13 @@ fn site_name(view: &CustomerView, site: &str) -> Option<String> {
 fn gap_causes(context: &ResolveContext<'_>, site: &str, from: i64, to: i64) -> Vec<DaiGapCause> {
     let view = &context.view;
     let mut causes = Vec::new();
-    let selection = view.select(&context.collections, site, to, context.now);
-    if let Some(compared) = selection.compared
-        && to > compared.time
-    {
-        causes.push(DaiGapCause::AfterComparedTime {
-            sensor: compared.sensor,
-            value: compared.value,
-            time: compared.time,
-        });
-    }
+    causes.extend(after_compared_time(
+        view,
+        &context.collections,
+        site,
+        to,
+        context.now,
+    ));
     let past_to = to.saturating_add(1);
     for gap in &context.gaps {
         let lo = gap.start.max(from);
@@ -1086,6 +1083,25 @@ fn gap_causes(context: &ResolveContext<'_>, site: &str, from: i64, to: i64) -> V
         }
     }
     causes
+}
+
+/// Returns the cause of an evidence gap that `time` is after the compared time of
+/// `site` then, if it is.
+pub(super) fn after_compared_time(
+    view: &CustomerView,
+    collections: &BTreeMap<String, SensorCollection>,
+    site: &str,
+    time: i64,
+    now: i64,
+) -> Option<DaiGapCause> {
+    view.select(collections, site, time, now)
+        .compared
+        .filter(|compared| time > compared.time)
+        .map(|compared| DaiGapCause::AfterComparedTime {
+            sensor: compared.sensor,
+            value: compared.value,
+            time: compared.time,
+        })
 }
 
 /// Returns whether the bindings `bindings`, each in effect over `[start,

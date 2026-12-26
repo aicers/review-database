@@ -2224,6 +2224,101 @@
 //!   device, so its earlier sessions are missing from the answers of
 //!   [`Store::dai_resolve`] for the old device.
 //!
+//! # Which device used an IP when
+//!
+//! An engine judges a window of a time series by comparing it with earlier windows of
+//! the same IP. When a device gets another IP, its history is lost or is another
+//! device's. [`Store::dai_device_occupancies`] therefore tells, for the IPs of one window
+//! of a time series generation policy, which device used which IP when. An *occupancy*
+//! is a time range in which one device used one IP. All ranges exclude their end.
+//!
+//! It differs from [`Store::dai_resolve`], which tells who has an IP at a time:
+//!
+//! - `dai_resolve` leaves the time between bindings open. Here fixed rules divide it, so
+//!   that every caller gets the same division.
+//! - `dai_resolve` answers for one IP. Here every device that used an asked IP inside the
+//!   window comes with all IPs it used in the asked range.
+//! - `dai_resolve` answers at one site. Here the site is at each time the one the policy
+//!   had then, by its whole site history. What a device used in another site is left out.
+//!
+//! A *day* is 24 hours, cut at the start of the asked window and at multiples of 24 hours
+//! before and after it. An end that falls exactly on a day boundary belongs to the day
+//! before it, but never to a day before the start of the binding. The *effective end* of a
+//! binding is its end, or its last strong evidence plus its inactivity time if that is
+//! earlier or the end is an estimate of retention. The device of a binding is always the
+//! current one, followed through aliases.
+//!
+//! ## The rules of occupancies
+//!
+//! They divide the time of one IP among devices, so that it has at most one at a time.
+//!
+//! 1. **Shared IP.** An IP that is declared shared now has no occupancy in that site. Time
+//!    in which it was declared shared earlier has none either, and is taken out of the
+//!    result of rules 2 to 7.
+//! 2. **Fixed IP.** If an operator fixed the IP to a device, the time of a binding, from
+//!    its start to its effective end, is that of its device, and all other time is that
+//!    of the fixed device. Rules 3 to 8 do not divide it.
+//! 3. **Certain time** of a binding runs from its start, never past its effective end or
+//!    the start of the next binding, to its effective end if that is an *observed* end,
+//!    which is one stored and not an estimate, and no next binding starts at or before
+//!    it. Otherwise it runs to the later of its lease end and its last strong evidence.
+//! 4. **The next binding is of another device.** If it starts on the day on which the
+//!    certain time ended, it gets all the time between. Otherwise the rest of that day is
+//!    the earlier device's, and the days after it are the next one's. Exception: if the
+//!    lease end ended the certain time, the next binding starts on that same day, and the
+//!    midpoint of the last strong evidence and the lease end is before that day, the next
+//!    device gets the whole day, from its start.
+//! 5. **The next binding is of the same device.** The time between is that device's.
+//! 6. **No earlier binding.** All time before the first binding is that of its device.
+//! 7. **No later binding.** The time up to the end of the day of the effective end is that
+//!    of the device. After it there is no occupancy.
+//! 8. **Only one inherited past.** The time rules 4 and 6 gave a binding before its start
+//!    is *inherited*. If the device had given up another IP of the same family, the time
+//!    it occupied that IP is taken out of the inherited time, but for the day the binding
+//!    starts on, and has no occupancy. It had given up the other IP if the last of its
+//!    bindings there that started before this one started on another day and its certain
+//!    time ended before this one starts. The bindings of a device are handled in the order
+//!    of their starts, and of the other IP only the time counts that bindings started
+//!    earlier still have after this rule.
+//!
+//! Bindings that start after the window count too: as next bindings, in rule 6 and in rule
+//! 8. A window can be asked about long after it ended.
+//!
+//! If the policy's site changed, an IP still has one time line. For each period of a site,
+//! the bindings, shared times and fixed IP of that site are cut to the period, and the
+//! rules are applied to the joined line, so that time is filled across the change too. An
+//! end that the cut moved is not observed, and a lease end that it moved did not end the
+//! certain time. Each piece that rule 2 gives in a period in which the IP is fixed counts
+//! as a binding that is certain for its whole length, for the periods next to it and in
+//! rule 8. A site that has been removed since is used like any other.
+//!
+//! ## The answer about occupancies
+//!
+//! - **`enabled`** is whether device identification is on. If not, there is no device.
+//! - **`settled`** is false if, for a site the policy had at any time in the window, the
+//!   last nanosecond of the window is after the compared time of the site
+//!   ([`DaiGapCause::AfterComparedTime`](crate::DaiGapCause::AfterComparedTime)). A part
+//!   skipped by the catch-up limit does not make it false.
+//! - **`devices`** has an entry for exactly each device with an occupancy of an asked IP
+//!   inside the window, in the order of their ids. `ipv6_since` is the start of its
+//!   earliest stored `IPv6` binding in any site. `fixed_ipv6` are the `IPv6` addresses
+//!   fixed to it in the policy's site at the end of the window.
+//! - **`occupancies`** are all of the device in the asked range, ordered by IP and then
+//!   start. Of more than 1,000 those with the latest ends are kept, and `truncated` is
+//!   true. Adjoining time of a device on an IP is one occupancy, split only where one of
+//!   the next two changes.
+//! - **`bound`** is, inside the window, whether the subject [`Store::dai_resolve`] gives
+//!   for the IP and time is the device, asked in the policy's site at the end of the
+//!   window. An evidence gap does not matter if its subject is the device. Outside the
+//!   window it is false.
+//! - **`shared_adapter`** is that of the binding that gave the time; see "MACs several
+//!   devices share". The time between two bindings goes with the binding whose device gets
+//!   it, by rule 5 with the earlier one. The time of a fixed device without a binding has
+//!   it false.
+//! - **`mixed`** are the starts of the days that overlap the occupancy and in which another
+//!   device also has the IP. That device counts even without an entry, and its time counts
+//!   in the whole day, also where the asked range begins or ends within it.
+//!
 //! # Unregistered ranges
 //!
 //! Per sensor and per UTC date, an agent also sends counts of two evidences,
@@ -2776,7 +2871,8 @@
 //!
 //! # Reads
 //!
-//! [`Store::dai_resolve`], [`Store::dai_resolve_endpoints`], [`Store::dai_devices`],
+//! [`Store::dai_resolve`], [`Store::dai_resolve_endpoints`],
+//! [`Store::dai_device_occupancies`], [`Store::dai_devices`],
 //! [`Store::dai_devices_by_id`], [`Store::dai_ip_only_devices`], [`Store::dai_device`],
 //! [`Store::dai_device_changes`], [`Store::dai_device_hosts`],
 //! [`Store::dai_device_software`], [`Store::dai_device_ports`],
@@ -2809,7 +2905,8 @@ use std::net::IpAddr;
 use anyhow::Result;
 use review_protocol::types::{
     DaiCursors, DaiHostConfirmation, DaiHostObservationBatch, DaiHostSnapshot, DaiHostStatus,
-    DaiHostTable, DaiHostTableId, DaiObservationBatch, SiteMap,
+    DaiHostTable, DaiHostTableId, DaiObservationBatch, DeviceOccupancyAnswer,
+    DeviceOccupancyRequest, SiteMap,
 };
 use uuid::Uuid;
 
@@ -5892,6 +5989,57 @@ impl Store {
     ) -> Result<Vec<Result<DaiEndpointResolveAnswer, DaiResolveItemError>>> {
         self.dai()
             .resolve_endpoints(customer_id, items, with_accounts, now)
+    }
+
+    /// Returns which device used which IP when, for the IPs of one window of a time
+    /// series generation policy of the customer, at `now`.
+    ///
+    /// Everything is read from one database snapshot, and nothing is written. The same
+    /// state, request and `now` give an equal answer.
+    ///
+    /// The answer has an entry for each device that used an asked IP inside the window,
+    /// with every IP the device used from the start of the history to the end of the
+    /// window. At each time only the site the policy had then counts. "Which device used
+    /// an IP when" in the module documentation of `dai` has the rules and describes the
+    /// answer.
+    ///
+    /// Unlike [`dai_resolve`](Self::dai_resolve), which tells who has an IP at a time and
+    /// leaves the time between bindings open, this divides that time among the devices
+    /// by fixed rules. An occupancy tells with `bound` where the two agree.
+    ///
+    /// While the customer has device identification off, `enabled` is false and there is
+    /// no device.
+    ///
+    /// # Errors
+    ///
+    /// Returns, inside the error, the first of these that applies:
+    ///
+    /// - [`DaiDeviceOccupancyError::PolicyNotFound`] if no policy has the ID;
+    /// - [`DaiDeviceOccupancyError::PolicyOfOtherCustomer`] if the policy belongs to
+    ///   another customer;
+    /// - [`DaiDeviceOccupancyError::TooManyIps`] if there are more than
+    ///   [`MAX_OCCUPANCY_IPS`] IPs;
+    /// - [`DaiDeviceOccupancyError::HistoryTooLong`] if the history starts more than
+    ///   [`MAX_OCCUPANCY_HISTORY_NANOS`] before the window;
+    /// - [`DaiDeviceOccupancyError::InvalidTimes`] if the window does not end after its
+    ///   start, or the history starts after the window does.
+    ///
+    /// Returns an error if the database operation fails.
+    ///
+    /// [`DaiDeviceOccupancyError::PolicyNotFound`]: crate::DaiDeviceOccupancyError::PolicyNotFound
+    /// [`DaiDeviceOccupancyError::PolicyOfOtherCustomer`]: crate::DaiDeviceOccupancyError::PolicyOfOtherCustomer
+    /// [`DaiDeviceOccupancyError::TooManyIps`]: crate::DaiDeviceOccupancyError::TooManyIps
+    /// [`DaiDeviceOccupancyError::HistoryTooLong`]: crate::DaiDeviceOccupancyError::HistoryTooLong
+    /// [`DaiDeviceOccupancyError::InvalidTimes`]: crate::DaiDeviceOccupancyError::InvalidTimes
+    /// [`MAX_OCCUPANCY_IPS`]: review_protocol::types::MAX_OCCUPANCY_IPS
+    /// [`MAX_OCCUPANCY_HISTORY_NANOS`]: review_protocol::types::MAX_OCCUPANCY_HISTORY_NANOS
+    pub fn dai_device_occupancies(
+        &self,
+        customer_id: u32,
+        request: &DeviceOccupancyRequest,
+        now: i64,
+    ) -> Result<DeviceOccupancyAnswer> {
+        self.dai().device_occupancies(customer_id, request, now)
     }
 
     /// Returns the page `page` selects of the customer's devices that match
