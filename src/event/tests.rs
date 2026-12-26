@@ -15,9 +15,10 @@ use super::{
     DetectionEventStamp, Direction, EVENT_DELETION_BATCH_SIZE, EventDb, EventFilter, InvalidEvent,
     MAX_RAW_EVENT_KEYS, PutOutcome, RawEventKey, StoredDetectionEvent,
     fixture::{
-        FakeCountryLookup, SENSOR, STAMP_CUSTOMER, arp_body, at, conn_body, conn_event, dns_body,
-        endpoint, host, http_body, ip, netflow5_body, netflow9_body, network_connect_body,
-        raw_event_event, related, setup_store, setup_store_with_lookup, stamp, stamp_of_customer,
+        FakeCountryLookup, SENSOR, STAMP_CUSTOMER, arp_body, at, conn_body, conn_event,
+        device_history, device_history_events, dns_body, endpoint, host, http_body, ip,
+        netflow5_body, netflow9_body, network_connect_body, raw_event_event, related,
+        set_device_history, setup_store, setup_store_with_lookup, stamp, stamp_of_customer,
         subject_event, time,
     },
     network_fixture::{NUMBER_FIELDS, body_of, network_bodies, origin_mut},
@@ -1194,12 +1195,7 @@ fn a_device_history_reads_back_as_received() {
     ] {
         let without = time_series_event(model, &vec![1.0; floats]);
         let mut with = without.clone();
-        match &mut with.detail {
-            Detail::WindowClusterShift(detail) => detail.device_history = Some(history.clone()),
-            Detail::TimeOfWeekDeviation(detail) => detail.device_history = Some(history.clone()),
-            Detail::TimeSeriesFirstSeen(detail) => detail.device_history = Some(history.clone()),
-            other => panic!("no device history in {other:?}"),
-        }
+        set_device_history(&mut with, Some(history.clone()));
         assert!(with.validate().is_err(), "{model:?}");
         for event in [&without, &with] {
             let outcome = db.put_unless_stored(event, &stamp()).unwrap();
@@ -1212,6 +1208,51 @@ fn a_device_history_reads_back_as_received() {
                 .unwrap();
             assert_eq!(&record.into_parts().0, event, "{model:?}");
         }
+    }
+}
+
+/// A detection of each model with a device history reads back equal, with one
+/// and without, also after the store is reopened and after a backup is
+/// restored.
+#[test]
+fn device_histories_survive_a_reopen_and_a_restore() {
+    let mut events: Vec<_> = [None, Some(device_history())]
+        .iter()
+        .flat_map(|history| device_history_events(history.as_ref()))
+        .collect();
+    for (event, offset) in events.iter_mut().zip(0..) {
+        event.validate().unwrap();
+        event.time = event
+            .time
+            .checked_add(jiff::SignedDuration::from_secs(offset))
+            .unwrap();
+    }
+    assert_survive_a_reopen_and_a_restore(&events);
+}
+
+/// The addresses in a device history get no country code, even if the lookup
+/// knows them.
+#[test]
+fn put_attaches_no_country_code_to_the_addresses_of_a_device_history() {
+    let history = device_history();
+    let mut codes_by_ip = HashMap::from([(ip("192.0.2.9"), *b"JP"), (ip("203.0.113.1"), *b"DE")]);
+    codes_by_ip.extend(history.other_ips.iter().map(|&addr| (addr, *b"KR")));
+    let (_permit, store) = setup_store_with_lookup(FakeCountryLookup { codes: codes_by_ip });
+    let db = store.events();
+    for history in [None, Some(&history)] {
+        for event in device_history_events(history) {
+            db.put(&event, &stamp()).unwrap();
+        }
+    }
+    let stored = records(&db);
+    assert_eq!(stored.len(), 6);
+    for (_, record) in &stored {
+        assert_eq!(
+            codes(record),
+            [(ip("192.0.2.9"), *b"JP"), (ip("203.0.113.1"), *b"DE")],
+            "{:?}",
+            record.event().detail
+        );
     }
 }
 

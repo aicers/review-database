@@ -783,7 +783,7 @@ mod tests {
     use std::{collections::HashMap, net::IpAddr};
 
     use review_protocol::types::{
-        Detail, DetectionModel, EndpointRole::Destination, EndpointRole::Source,
+        Detail, DetectionModel, DeviceHistory, EndpointRole::Destination, EndpointRole::Source,
         EventCategory as Protocol, PrimarySubject, RawEventKind, ThreatRole, WindowOutlierDetail,
     };
 
@@ -794,9 +794,9 @@ mod tests {
         event::{
             NetworkType, StoredDetectionEvent, TrafficDirection,
             fixture::{
-                SENSOR, STAMP_CUSTOMER, conn_event, endpoint_event, host, ip, network_connect_body,
-                raw_event_event, related, stamp_of_customer, stored, stored_with, subject_event,
-                time,
+                SENSOR, STAMP_CUSTOMER, conn_event, device_history, device_history_events,
+                endpoint_event, host, ip, network_connect_body, raw_event_event, related,
+                stamp_of_customer, stored, stored_with, subject_event, time,
             },
         },
         types::Endpoint,
@@ -1934,5 +1934,236 @@ mod tests {
             record.count_detection_model(&mut models, &filter).unwrap();
         }
         assert_eq!(models, HashMap::from([(DetectionModel::PortScan, 2)]));
+    }
+
+    /// What each count adds for one record.
+    #[derive(Debug, Default, PartialEq)]
+    struct Counts {
+        countries: HashMap<String, usize>,
+        categories: HashMap<Option<EventCategory>, usize>,
+        models: HashMap<DetectionModel, usize>,
+        addrs: HashMap<IpAddr, usize>,
+        pairs: HashMap<(IpAddr, IpAddr), usize>,
+        pair_models: HashMap<(IpAddr, IpAddr, DetectionModel), usize>,
+        originators: HashMap<IpAddr, usize>,
+        responders: HashMap<IpAddr, usize>,
+        networks: HashMap<u32, usize>,
+    }
+
+    impl Counts {
+        fn of(record: &StoredDetectionEvent, networks: &[Network], filter: &EventFilter) -> Self {
+            let mut counts = Self::default();
+            record.count_country(&mut counts.countries, filter).unwrap();
+            record
+                .count_category(&mut counts.categories, filter)
+                .unwrap();
+            record
+                .count_detection_model(&mut counts.models, filter)
+                .unwrap();
+            record.count_ip_address(&mut counts.addrs, filter).unwrap();
+            record
+                .count_ip_address_pair(&mut counts.pairs, filter)
+                .unwrap();
+            record
+                .count_ip_address_pair_and_detection_model(&mut counts.pair_models, filter)
+                .unwrap();
+            record
+                .count_originator_ip_address(&mut counts.originators, filter)
+                .unwrap();
+            record
+                .count_responder_ip_address(&mut counts.responders, filter)
+                .unwrap();
+            record
+                .count_network(&mut counts.networks, networks, filter)
+                .unwrap();
+            counts
+        }
+    }
+
+    /// The filters that look for the address `addr`, the network `net` or the
+    /// country `country`.
+    fn filters_for(addr: &str, net: &str, country: [u8; 2]) -> Vec<EventFilter> {
+        let all_flows = vec![FlowKind::Inbound, FlowKind::Outbound, FlowKind::Internal];
+        let mut filters: Vec<_> = [
+            None,
+            Some(TrafficDirection::From),
+            Some(TrafficDirection::To),
+        ]
+        .into_iter()
+        .map(|direction| EventFilter {
+            endpoints: Some(vec![endpoint(direction, net)]),
+            ..empty()
+        })
+        .collect();
+        filters.extend([
+            EventFilter {
+                originator: Some(ip(addr)),
+                ..empty()
+            },
+            EventFilter {
+                responder: Some(ip(addr)),
+                ..empty()
+            },
+            directions(all_flows, &[net]),
+            EventFilter {
+                countries: Some(vec![country]),
+                ..empty()
+            },
+        ]);
+        filters
+    }
+
+    /// The filters that do not look for an address, each with whether it
+    /// selects an event of `model` from [`device_history_events`].
+    fn filters_without_address(model: DetectionModel) -> Vec<(EventFilter, bool)> {
+        let method = crate::properties(model).learning_method;
+        let category = EventCategory::Reconnaissance;
+        let condition = ScoreCondition {
+            threat_category: Some(category),
+            detection_model: model,
+            score: 3.0,
+            weight: Some(2.0),
+        };
+        let triage =
+            |minimum_score| Some(vec![policy(1, &[minimum_score], vec![condition.clone()])]);
+        vec![
+            (empty(), true),
+            (
+                EventFilter {
+                    categories: Some(vec![Some(category)]),
+                    detection_models: Some(vec![model]),
+                    raw_event_kinds: Some(vec![RawEventKind::Conn]),
+                    learning_methods: Some(vec![method]),
+                    score_min: Some(3.0),
+                    score_max: Some(3.0),
+                    ..customers(&[STAMP_CUSTOMER])
+                },
+                true,
+            ),
+            (sensors(&[SENSOR]), true),
+            (sensors(&["s1"]), false),
+            (customers(&[STAMP_CUSTOMER + 1]), false),
+            (
+                EventFilter {
+                    triage_policies: triage(2.0),
+                    ..empty()
+                },
+                true,
+            ),
+            (
+                EventFilter {
+                    triage_policies: triage(2.5),
+                    ..empty()
+                },
+                false,
+            ),
+            (
+                EventFilter {
+                    resp_ports: Some(vec![0..=1023, 1024..=u16::MAX]),
+                    ..empty()
+                },
+                false,
+            ),
+            (
+                EventFilter {
+                    protocols: Some((0..=u8::MAX).collect()),
+                    ..empty()
+                },
+                false,
+            ),
+            (
+                EventFilter {
+                    vlans: Some(vec![0]),
+                    ..empty()
+                },
+                false,
+            ),
+        ]
+    }
+
+    /// A detection matches and counts by what it is about, not by the
+    /// addresses in its device history or by whether it has one.
+    #[test]
+    fn a_device_history_takes_no_part_in_filters_and_counts() {
+        let history = device_history();
+        let codes = [
+            ("192.0.2.9", *b"JP"),
+            ("203.0.113.1", *b"DE"),
+            ("198.51.100.7", *b"KR"),
+            ("2001:db8::7", *b"US"),
+        ];
+        let networks = [
+            network(1, &["198.51.100.0/24", "2001:db8::/32"]),
+            network(2, &["192.0.2.0/24"]),
+            network(3, &["203.0.113.0/24"]),
+        ];
+        let others = [
+            // Other addresses, the event's own among them.
+            DeviceHistory {
+                other_ips: vec![ip("192.0.2.9"), ip("203.0.113.1"), ip("10.0.0.1")],
+                ..history.clone()
+            },
+            DeviceHistory {
+                other_ips: Vec::new(),
+                other_ip_count: 0,
+                shared_adapter: false,
+            },
+        ];
+        let without = device_history_events(None);
+        for (index, without) in without.into_iter().enumerate() {
+            let model = without.detection_model;
+            let without = stored_with(without, &codes);
+            let with: Vec<_> = std::iter::once(&history)
+                .chain(&others)
+                .map(|history| {
+                    let event = device_history_events(Some(history))[index].clone();
+                    stored_with(event, &codes)
+                })
+                .collect();
+
+            let expected = Counts {
+                countries: HashMap::from([("JP".to_string(), 1), ("DE".to_string(), 1)]),
+                categories: HashMap::from([(Some(EventCategory::Reconnaissance), 1)]),
+                models: HashMap::from([(model, 1)]),
+                addrs: HashMap::from([(ip("192.0.2.9"), 1), (ip("203.0.113.1"), 1)]),
+                pairs: HashMap::from([
+                    ((ip("192.0.2.9"), ip("192.0.2.9")), 1),
+                    ((ip("192.0.2.9"), ip("203.0.113.1")), 1),
+                ]),
+                pair_models: HashMap::from([
+                    ((ip("192.0.2.9"), ip("192.0.2.9"), model), 1),
+                    ((ip("192.0.2.9"), ip("203.0.113.1"), model), 1),
+                ]),
+                originators: HashMap::from([(ip("192.0.2.9"), 1)]),
+                responders: HashMap::from([(ip("192.0.2.9"), 1), (ip("203.0.113.1"), 1)]),
+                networks: HashMap::from([(2, 1), (3, 1)]),
+            };
+            assert_eq!(Counts::of(&without, &networks, &empty()), expected);
+
+            let filters = filters_without_address(model)
+                .into_iter()
+                .chain(
+                    filters_for("192.0.2.9", "192.0.2.0/24", *b"JP")
+                        .into_iter()
+                        .map(|filter| (filter, true)),
+                )
+                .chain(
+                    filters_for("198.51.100.7", "198.51.100.0/24", *b"KR")
+                        .into_iter()
+                        .chain(filters_for("2001:db8::7", "2001:db8::/32", *b"US"))
+                        .map(|filter| (filter, false)),
+                );
+            for (number, (filter, selected)) in filters.enumerate() {
+                let about = format!("{model:?}, filter {number}");
+                let result = without.matches(&filter).unwrap();
+                assert_eq!(result.0, selected, "{about}");
+                let counts = Counts::of(&without, &networks, &filter);
+                for with in &with {
+                    assert_eq!(with.stored_country_codes(), [*b"JP", *b"DE"], "{about}");
+                    assert_eq!(with.matches(&filter).unwrap(), result, "{about}");
+                    assert_eq!(Counts::of(with, &networks, &filter), counts, "{about}");
+                }
+            }
+        }
     }
 }

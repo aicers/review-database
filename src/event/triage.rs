@@ -1905,12 +1905,13 @@ mod tests {
             StoredDetectionEvent,
             fixture::{
                 SENSOR, amsi_body, arp_body, auditd_body, bytes_field, conn_body,
-                create_remote_thread_body, dns_body, driver_load_body, endpoint_sensor, etw_body,
-                header_bodies, host, http_body, ip, journald_body, kind_of, netflow5_body,
-                netflow9_body, network_connect_body, process_access_body, process_create_body,
-                raw_access_read_body, raw_event_event, registry_object_add_del_body, related,
-                stored, subject_event, sysmon_config_change_body, sysmon_error_body,
-                sysmon_service_state_change_body, text_field, time, windows_event_log_body,
+                create_remote_thread_body, device_history, device_history_events, dns_body,
+                driver_load_body, endpoint_sensor, etw_body, header_bodies, host, http_body, ip,
+                journald_body, kind_of, netflow5_body, netflow9_body, network_connect_body,
+                process_access_body, process_create_body, raw_access_read_body, raw_event_event,
+                registry_object_add_del_body, related, stored, subject_event,
+                sysmon_config_change_body, sysmon_error_body, sysmon_service_state_change_body,
+                text_field, time, windows_event_log_body,
             },
             network_fixture::network_bodies,
         },
@@ -2336,6 +2337,33 @@ mod tests {
             ),
             0.0,
         );
+    }
+
+    /// A time-series detection scores the same with and without a device
+    /// history, and a policy looking for one of its addresses finds nothing.
+    #[test]
+    fn a_device_history_scores_nothing() {
+        let history = device_history();
+        let other_ip = history.other_ips[0].to_string();
+        let attrs = vec![
+            addr_equal(RawEventKind::Conn, ConnAttr::SrcAddr, &other_ip, 5.0),
+            addr_equal(RawEventKind::Conn, ConnAttr::DstAddr, &other_ip, 5.0),
+        ];
+        for history in [None, Some(&history)] {
+            for event in device_history_events(history) {
+                let category = event.category.map(EventCategory::from);
+                let conditions = vec![condition(category, event.detection_model, 3.0, Some(1.5))];
+                let record = stored(event);
+                assert_eq!(
+                    record.score_against_policies(&[policy(1, attrs.clone(), Vec::new(), 0.01)]),
+                    Vec::new()
+                );
+                assert_score(
+                    score_of(&record, policy(2, attrs.clone(), conditions, 0.0)),
+                    1.5,
+                );
+            }
+        }
     }
 
     #[test]

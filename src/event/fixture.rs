@@ -8,9 +8,11 @@ use std::{
 
 use jiff::Timestamp;
 use review_protocol::types::{
-    Detail, DetectionEvent, DetectionModel, EndpointRole, EventCategory, HostStateChange,
+    DayTotal, Detail, DetectionEvent, DetectionModel, DeviatingSlot, DeviationBasis,
+    DeviationHistory, DeviceHistory, EndpointRole, EventCategory, HostStateChange,
     HostStateChangeDetail, PortScanDetail, PrimarySubject, RawEventBody, RawEventKind, RelatedIp,
-    Target, ThreatRole, TimeWindow,
+    SlotDeviation, Target, ThreatRole, TimeOfWeekDeviationDetail, TimeSeriesFirstSeenDetail,
+    TimeWindow, WindowClusterShiftDetail,
     raw_event::{
         self, AuditRecord, CaptureOrigin, CollectionMode, EndpointHeader, EventData,
         HostStateValue, LogField, LogValue, NetStateSource, OsFamily,
@@ -1212,6 +1214,112 @@ pub(crate) fn subject_event(
         origin: None,
         site: None,
     }
+}
+
+/// A device history whose addresses are in no other part of
+/// [`device_history_events`]. The bytes of its count all differ, and the count
+/// fits no `i64`.
+pub(crate) fn device_history() -> DeviceHistory {
+    DeviceHistory {
+        other_ips: vec![ip("198.51.100.7"), ip("2001:db8::7")],
+        other_ip_count: 0xf1f2_f3f4_f5f6_f7f8,
+        shared_adapter: true,
+    }
+}
+
+/// Replaces the device history of `event`, whose detail must have one.
+pub(crate) fn set_device_history(event: &mut DetectionEvent, history: Option<DeviceHistory>) {
+    match &mut event.detail {
+        Detail::WindowClusterShift(detail) => detail.device_history = history,
+        Detail::TimeOfWeekDeviation(detail) => detail.device_history = history,
+        Detail::TimeSeriesFirstSeen(detail) => detail.device_history = history,
+        other => panic!("no device history in {other:?}"),
+    }
+}
+
+/// A detection about the host 192.0.2.9 of each model whose detail has a
+/// device history, with `history` as that and every other field of the detail
+/// filled with a value of its own.
+pub(crate) fn device_history_events(history: Option<&DeviceHistory>) -> [DetectionEvent; 3] {
+    let time_series_id = "7/192.0.2.9".to_string();
+    let seconds_later = |seconds| {
+        time()
+            .checked_add(jiff::SignedDuration::from_secs(seconds))
+            .expect("in range")
+    };
+    let shift = WindowClusterShiftDetail {
+        time_series_id: time_series_id.clone(),
+        window_start: seconds_later(1),
+        usual_cluster_id: 2,
+        usual_windows: 10,
+        history_windows: 14,
+        current_cluster_id: Some(5),
+        distance: 2.5,
+        top_slots: vec![SlotDeviation {
+            slot_start: seconds_later(2),
+            value: 6.5,
+            centroid_value: 1.5,
+        }],
+        truncated: 3,
+        pcap_truncated: Some(250),
+        device_history: None,
+    };
+    let deviation = TimeOfWeekDeviationDetail {
+        time_series_id: time_series_id.clone(),
+        window_start: seconds_later(1),
+        basis: DeviationBasis::DayTotal,
+        history: DeviationHistory::WeekdayOrWeekend,
+        history_windows: 4,
+        value: 40.5,
+        usual_max: 2.5,
+        usual_mean: 1.5,
+        usual_std_dev: 0.5,
+        slots: vec![DeviatingSlot {
+            slot_start: seconds_later(2),
+            value: 30.5,
+            usual_max: 3.5,
+            score: 12.5,
+        }],
+        slot_count: 5,
+        day_total: Some(DayTotal {
+            value: 900.5,
+            usual_max: 400.5,
+            usual_mean: 300.5,
+            score: Some(6.5),
+        }),
+        co_deviating_hosts: 7,
+        truncated: 3,
+        pcap_truncated: Some(250),
+        device_history: None,
+    };
+    let first_seen = TimeSeriesFirstSeenDetail {
+        time_series_id,
+        window_start: seconds_later(1),
+        last_seen: Some(seconds_later(-20 * 86_400)),
+        idle_days: 19,
+        first_slot: seconds_later(2),
+        active_slots: 4,
+        value: 12.5,
+        new_hosts: 2,
+        truncated: 3,
+        pcap_truncated: Some(250),
+        device_history: None,
+    };
+    [
+        Detail::WindowClusterShift(shift),
+        Detail::TimeOfWeekDeviation(deviation),
+        Detail::TimeSeriesFirstSeen(first_seen),
+    ]
+    .map(|detail| {
+        let mut event = subject_event(
+            host("192.0.2.9"),
+            vec![related("203.0.113.1", EndpointRole::Destination)],
+        );
+        event.detection_model = detail.detection_model();
+        event.detail = detail;
+        set_device_history(&mut event, history.cloned());
+        event
+    })
 }
 
 /// Returns `event` as a stored record with unresolved country codes.
