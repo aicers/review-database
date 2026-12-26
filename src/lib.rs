@@ -874,7 +874,8 @@ impl Store {
     }
 
     /// Returns the history of the customer of each sensor name, which tells to
-    /// which customer a sensor belonged at the time of a packet it stored.
+    /// which customer a sensor belonged at the time of a packet it stored or of a
+    /// record of its traffic.
     ///
     /// The table does not check whether a sensor belongs to the customer now; a
     /// caller that shows packets must check it. See [`SensorCustomerTable`] for

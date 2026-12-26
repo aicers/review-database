@@ -50,7 +50,8 @@
 //!   detections are not assigned again.
 //! - **Site map.** [`Store::dai_site_map`] reads the histories of the last 30
 //!   days of all sensors and policies of a customer at once, for those that
-//!   decide the site of a record elsewhere.
+//!   decide the site of a record elsewhere. It also lists every time in which a
+//!   sensor was not the customer's.
 //! - **Sites in use.** They are the sites of the customer's sensors and the site
 //!   of every listed channel. A customer is *multi-site* if there are two or
 //!   more. [`Store::dai_sites_in_use`] reads them.
@@ -3106,7 +3107,7 @@ impl Store {
 
     /// Returns the customer's site map at the time `now`: the site of each of
     /// its sensors, of their listed channels and of its time series generation
-    /// policies over time.
+    /// policies over time, and the times in which a sensor was not its own.
     ///
     /// It is for those that decide the site of a record at the record's own time
     /// without this store, with [`SiteMap::site_of`]. For a sensor in the map,
@@ -3115,8 +3116,9 @@ impl Store {
     ///
     /// # Range
     ///
-    /// The *cutoff* is 30 days before `now`, for every sensor and policy alike.
-    /// The rows of each are:
+    /// The *cutoff* is 30 days before `now`, for every sensor and policy alike,
+    /// but does not apply to the closed periods. The rows of each sensor and
+    /// policy are:
     ///
     /// 1. The *base row*, whose `from` is [`i64::MIN`], with the value in effect
     ///    at the cutoff: that of the last history row effective at or before it.
@@ -3158,19 +3160,56 @@ impl Store {
     ///
     /// # Closed periods
     ///
-    /// [`SiteMap::closed_periods`] is not filled yet and always empty. So an
-    /// empty list does not mean that no sensor has moved from another customer,
-    /// and [`SiteMap::is_closed`] returns `false` for every record.
+    /// A sensor can move from one customer to another, and its old records stay
+    /// in storage. [`SiteMap::closed_periods`] lists the times in which a sensor
+    /// was not that of the customer, so that whoever counts records for the
+    /// customer can leave out those for which [`SiteMap::is_closed`] returns
+    /// `true`. They come from the history that
+    /// [`SensorCustomerTable`](crate::SensorCustomerTable) keeps.
+    ///
+    /// All time of a sensor is closed, from [`i64::MIN`] to [`i64::MAX`], except:
+    ///
+    /// - The time of each entry of the customer, until the next entry of the
+    ///   name, whoever's that is. Only the last entry of the name goes on to
+    ///   [`i64::MAX`].
+    /// - The time before the name was registered, if its first entry is the
+    ///   customer's. For every other customer this time is closed, with
+    ///   [`i64::MIN`] as the start. Once the data of the first customer was
+    ///   deleted, it is closed for everyone.
+    ///
+    /// So time that belongs to nobody, as that of a customer whose data was
+    /// deleted, is closed. The end of a period is excluded, and that of a period
+    /// that has not ended is [`i64::MAX`], not `now`. Periods that touch are one.
+    /// A name without an entry has no closed period: nobody is known to have had
+    /// it before.
+    ///
+    /// The list has the periods of:
+    ///
+    /// - every sensor in [`SiteMap::sensors`];
+    /// - every *lost sensor*: a name that is not in `sensors`, has an entry of the
+    ///   customer, and whose latest entry is that of another customer or of
+    ///   nobody. It stays in the list however long ago it was lost, also if its
+    ///   node was removed since or the data of the later customer was deleted.
+    ///
+    /// **`sensors` alone decides whether a sensor belongs to the customer.** A
+    /// name in `closed_periods` does not tell it, and a lost sensor is not added
+    /// to `sensors`.
+    ///
+    /// No period is dropped or cut for its age, and `now` changes nothing in the
+    /// list. A sensor without a closed period is not in it, so an empty list
+    /// means that no time is known to be closed. If this server was installed
+    /// anew without its backup, it does not know of earlier moves; see the limits
+    /// of [`SensorCustomerTable`](crate::SensorCustomerTable).
     ///
     /// # Order
     ///
-    /// Sensors are sorted by name, policies by id, rows by `from`, and channels
-    /// by input port and then channel VLAN tag, `None` first. So two maps of the
-    /// same content are equal.
+    /// Sensors are sorted by name, policies by id, rows by `from`, channels by
+    /// input port and then channel VLAN tag, `None` first, and closed periods by
+    /// sensor and then start. So two maps of the same content are equal.
     ///
     /// A customer without a stored site, or an unknown one, gets an empty map:
-    /// no default site, no sensors and no policies. The default site is not
-    /// created.
+    /// no default site, no sensors, no policies and no closed periods, also if it
+    /// had sensors. The default site is not created.
     ///
     /// The answer is the same with device identification on and off. Everything
     /// is read from one database snapshot. Nothing is written, and no concurrent

@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod channel_tests;
+mod closed_period_tests;
 mod policy_site_tests;
 mod site_map_tests;
 

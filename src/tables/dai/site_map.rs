@@ -1,17 +1,24 @@
-//! The site map of a customer: its sensor site histories and the site
-//! histories of its time series generation policies, as the one value
-//! `review-protocol` defines for whoever decides the site of a record.
+//! The site map of a customer: its sensor site histories, the site histories of
+//! its time series generation policies and the times in which a sensor was not
+//! the customer's, as the one value `review-protocol` defines for whoever
+//! decides the site of a record.
 
-use std::{collections::HashMap, iter};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    iter,
+};
 
 use anyhow::{Context, Result};
 use review_protocol::types::{self as protocol, SiteMap};
 
 use super::{Dai, SensorSite, cursor::DAY, sensor_only};
-use crate::{SensorCustomerTable, TimeSeriesGenerationPolicy};
+use crate::{
+    SensorCustomerTable, TimeSeriesGenerationPolicy, tables::sensor_customer::SensorHistory,
+};
 
-/// The time before "now" from which on a site map holds every change: 30 days.
-/// Of the time before it, a map holds only the values in effect at its end.
+/// The time before "now" from which on a site map holds every change of a site:
+/// 30 days. Of the time before it, a map holds only the sites in effect at its
+/// end. The closed periods are not limited by it.
 const SITE_MAP_RANGE: i64 = 30 * DAY;
 
 impl Dai<'_> {
@@ -47,9 +54,9 @@ impl Dai<'_> {
         before_read();
         let given = self.nodes()?.sensor_names_in_snapshot(&snapshot)?;
         before_read();
-        let latest = SensorCustomerTable::open(self.db)
+        let customers = SensorCustomerTable::open(self.db)
             .context("the sensor customers table must exist")?
-            .latest_customers(&snapshot)?;
+            .histories(&snapshot)?;
         before_read();
         let mut histories = self.sensor_histories(&snapshot, customer)?;
         before_read();
@@ -72,22 +79,22 @@ impl Dai<'_> {
             let of_channels = site.channels.iter().map(|channel| &channel.sensor);
             site.sensors.iter().chain(of_channels)
         });
-        let of_entries = latest
+        let of_entries = customers
             .iter()
-            .filter(|(_, owner)| **owner == Some(customer))
+            .filter(|(_, history)| history.latest_customer() == Some(customer))
             .map(|(name, _)| name);
         for name in of_nodes.chain(of_sites).chain(of_entries) {
             if !histories.contains_key(name) {
                 histories.insert(name.clone(), Vec::new());
             }
         }
-        let sensors = histories
+        let sensors: Vec<_> = histories
             .into_iter()
             .filter(|(name, _)| {
                 only_own.get(name.as_str()).copied().unwrap_or_else(|| {
-                    latest
+                    customers
                         .get(name)
-                        .is_none_or(|owner| *owner == Some(customer))
+                        .is_none_or(|history| history.latest_customer() == Some(customer))
                 })
             })
             .map(|(sensor, history)| protocol::SensorSites {
@@ -107,12 +114,39 @@ impl Dai<'_> {
 
         Ok(SiteMap {
             default_site: Some(default_site),
+            closed_periods: closed_periods(&customers, &sensors, customer),
             sensors,
             policies,
-            // Not filled yet, as the documentation of the read says.
-            closed_periods: Vec::new(),
         })
     }
+}
+
+/// Returns the closed periods of a map of `customer` that lists `sensors`: those
+/// of each of these and of each sensor the customer has lost, by the customers
+/// each sensor name had. They are sorted by sensor and then by start.
+fn closed_periods(
+    customers: &BTreeMap<String, SensorHistory>,
+    sensors: &[protocol::SensorSites],
+    customer: u32,
+) -> Vec<protocol::SensorClosedPeriod> {
+    let listed: HashSet<&str> = sensors.iter().map(|entry| entry.sensor.as_str()).collect();
+    // The names are in order, and so are the periods of each.
+    customers
+        .iter()
+        .filter(|(name, history)| {
+            let is_lost = || history.names(customer) && history.latest_customer() != Some(customer);
+            listed.contains(name.as_str()) || is_lost()
+        })
+        .flat_map(|(name, history)| {
+            history.closed_periods(customer).into_iter().map(|period| {
+                protocol::SensorClosedPeriod {
+                    sensor: name.clone(),
+                    start: period.start,
+                    end: period.end,
+                }
+            })
+        })
+        .collect()
 }
 
 /// Returns the row of `assignment`, effective at `from`. The channels keep their
