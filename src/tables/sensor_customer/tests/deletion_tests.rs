@@ -222,11 +222,25 @@ fn touching_periods_are_joined_and_nothing_is_cut_off() {
 
 #[test]
 fn a_job_keeps_its_periods_after_its_customer_left_the_history() {
+    for how in MOVES {
+        check_that_a_job_keeps_its_periods(how);
+    }
+}
+
+fn check_that_a_job_keeps_its_periods(how: Move) {
     let f = Fixture::new();
     let moved = f.put(100, &node(A, "moved"));
-    f.move_to(200, moved, B);
+    f.move_by(how, 200, moved, B);
     let kept = f.put(100, &node(A, "kept"));
     let job = f.job(A);
+    assert_eq!(
+        periods(&job),
+        [
+            ("piglet.kept", vec![(None, None)]),
+            ("piglet.moved", vec![(None, Some(200))]),
+        ],
+        "{how:?}"
+    );
 
     // What the deletion writes is not refused.
     f.remove(300, kept);
