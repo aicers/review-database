@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use ipnet::IpNet;
 use jiff::Timestamp;
 use rocksdb::{Direction, OptimisticTransactionDB};
@@ -190,7 +190,8 @@ impl<'d> Table<'d, TrafficFilter> {
     ///
     /// # Errors
     ///
-    /// * Returns an error if duplicate rule is already exist in database
+    /// * Returns [`EntryError::Taken`] inside the error, and adds nothing, if
+    ///   `network` equals or overlaps that of a rule of `host_fqdn`
     /// * Returns an error if it fails to open database
     /// * Returns an error if it fails to encode rules
     /// * Returns an error if it fails to insert rule in database
@@ -207,7 +208,8 @@ impl<'d> Table<'d, TrafficFilter> {
             return self.put(&entry).map(|()| entry.len());
         };
         if let Some(net) = entry.check_duplicate(network) {
-            bail!("Duplicate rule found. \"{net}\"");
+            return Err(anyhow::Error::new(EntryError::Taken)
+                .context(format!("Duplicate rule found. \"{net}\"")));
         }
         entry.rules.insert(
             network,
@@ -440,10 +442,14 @@ mod test {
         let entry = create_entry(host_fqdn, any, tcp.clone());
         assert!(table.insert(&entry).is_ok());
 
-        assert!(
-            table
-                .add_rules(host_fqdn, any.parse().unwrap(), Some(vec![80]), None, None)
-                .is_err()
+        let error = table
+            .add_rules(host_fqdn, any.parse().unwrap(), Some(vec![80]), None, None)
+            .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&crate::EntryError::Taken));
+        assert_eq!(error.to_string(), "Duplicate rule found. \"0.0.0.0/0\"");
+        assert_eq!(
+            table.get(host_fqdn).unwrap().unwrap().rules(),
+            entry.rules()
         );
 
         let network = "172.30.0.0/16".parse().unwrap();
@@ -451,17 +457,25 @@ mod test {
 
         let new_tcp_ports = vec![8080, 8888];
         let subnet_network = "172.30.1.0/24".parse().unwrap();
-        assert!(
-            table
-                .add_rules(
-                    host_fqdn,
-                    subnet_network,
-                    Some(new_tcp_ports.clone()),
-                    None,
-                    None
-                )
-                .is_err()
-        );
+        // The rules come in no fixed order.
+        let rules = || {
+            let mut rules = table.get(host_fqdn).unwrap().unwrap().rules();
+            rules.sort_unstable_by_key(|(network, ..)| *network);
+            rules
+        };
+        let before = rules();
+        let error = table
+            .add_rules(
+                host_fqdn,
+                subnet_network,
+                Some(new_tcp_ports.clone()),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&crate::EntryError::Taken));
+        assert_eq!(error.to_string(), "Duplicate rule found. \"172.30.0.0/16\"");
+        assert_eq!(rules(), before);
 
         assert!(
             table

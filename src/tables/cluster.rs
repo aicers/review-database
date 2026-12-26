@@ -1,12 +1,12 @@
 use std::{cmp::Reverse, mem::size_of};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use jiff::Timestamp;
 use rocksdb::{Direction, OptimisticTransactionDB};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Iterable, Map, Table, UniqueKey, tables::Value as ValueTrait,
+    EntryError, Iterable, Map, Table, UniqueKey, tables::Value as ValueTrait,
     timestamp::ts_nanoseconds_saturating_option, types::FromKeyValue,
 };
 
@@ -63,7 +63,9 @@ impl<'d> Table<'d, Cluster> {
     ///
     /// # Errors
     ///
-    /// Returns an error if a database operation fails.
+    /// Returns [`EntryError::NotFound`] inside the error if the cluster is not
+    /// stored. Returns an error if there is nothing to update, or if a database
+    /// operation fails.
     pub fn update_cluster(
         &self,
         model_id: u32,
@@ -82,7 +84,9 @@ impl<'d> Table<'d, Cluster> {
         }
         .to_bytes();
         let Some(value) = self.map.get(&key)? else {
-            bail!("cluster with model_id {model_id} and id {id} not found")
+            return Err(anyhow::Error::new(EntryError::NotFound).context(format!(
+                "cluster with model_id {model_id} and id {id} not found"
+            )));
         };
         let mut entry: Cluster = FromKeyValue::from_key_value(&key, value.as_ref())?;
         if let Some(category) = category {
@@ -601,6 +605,23 @@ mod tests {
         let mut c1 = make_cluster(1, 42);
         c1.category_id = 10;
         table.insert(&c1).unwrap();
+
+        for (model_id, id) in [(1, 43), (2, 42)] {
+            let error = table
+                .update_cluster(model_id, id, Some(20), None, None)
+                .unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&crate::EntryError::NotFound));
+            assert_eq!(
+                error.to_string(),
+                format!("cluster with model_id {model_id} and id {id} not found")
+            );
+            assert_eq!(
+                table
+                    .count_clusters(model_id, None, None, None, None)
+                    .unwrap(),
+                usize::from(model_id == 1)
+            );
+        }
 
         // Update cluster’s category, qualifier, and status
         table

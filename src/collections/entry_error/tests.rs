@@ -1042,7 +1042,7 @@ fn backup_configuration_returns_the_refusals() {
 
 /// A write whose caller gives no old entry starts over when somebody else
 /// writes between its read and its update: it is not told that an entry the
-/// caller never gave has changed.
+/// caller never gave has changed. If the entry is gone, it is told so.
 #[test]
 fn a_write_without_an_old_entry_starts_over() {
     let f = setup_store();
@@ -1063,7 +1063,7 @@ fn a_write_without_an_old_entry_starts_over() {
         map.delete(b"name2").unwrap();
     });
     let error = table.update("name2", &agent("name3", 3)).unwrap_err();
-    assert_untyped(&error);
+    assert_eq!(error.downcast_ref(), Some(&EntryError::NotFound));
     assert_eq!(error.to_string(), "name2 doesn't exist in database");
 
     table.insert(&agent("name1", 1)).unwrap();
@@ -1080,7 +1080,7 @@ fn a_write_without_an_old_entry_starts_over() {
     let error = table
         .update(id, None, Some(&[true]), None, None, None)
         .unwrap_err();
-    assert_untyped(&error);
+    assert_eq!(error.downcast_ref(), Some(&EntryError::NotFound));
     assert_eq!(
         error.to_string(),
         format!("csv column extra {id} unavailable")
