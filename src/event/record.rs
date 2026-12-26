@@ -283,7 +283,12 @@ pub(super) fn body_endpoints(body: &RawEventBody) -> Option<(IpAddr, IpAddr)> {
         | RawEventBody::Amsi(_)
         | RawEventBody::Etw(_)
         | RawEventBody::Auditd(_)
-        | RawEventBody::EndpointVerdict(_) => None,
+        | RawEventBody::EndpointVerdict(_)
+        | RawEventBody::MacosProcessExec(_)
+        | RawEventBody::MacosProcessExit(_)
+        | RawEventBody::MacosFile(_)
+        | RawEventBody::MacosNetwork(_)
+        | RawEventBody::MacosEvent(_) => None,
     }
 }
 
@@ -382,7 +387,12 @@ pub(super) fn body_traffic(body: &RawEventBody) -> Traffic<'_> {
         | RawEventBody::Amsi(_)
         | RawEventBody::Etw(_)
         | RawEventBody::Auditd(_)
-        | RawEventBody::EndpointVerdict(_) => Traffic::default(),
+        | RawEventBody::EndpointVerdict(_)
+        | RawEventBody::MacosProcessExec(_)
+        | RawEventBody::MacosProcessExit(_)
+        | RawEventBody::MacosFile(_)
+        | RawEventBody::MacosNetwork(_)
+        | RawEventBody::MacosEvent(_) => Traffic::default(),
     }
 }
 

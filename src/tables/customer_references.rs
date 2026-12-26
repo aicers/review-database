@@ -27,6 +27,7 @@ use crate::{Store, types::FromKeyValue};
 /// - the capture channels;
 /// - the packet holds;
 /// - the times at which customer networks changed;
+/// - the detection scenario lists and the statuses engines report about them;
 /// - the history of sensor names.
 ///
 /// So a customer that is in no field can still be named there.

@@ -14,6 +14,7 @@ mod csv_column_extra;
 mod customer_data_deletion_job;
 mod customer_references;
 mod dai;
+mod detection_scenario;
 mod engine_instance;
 mod external_service;
 mod instance_allocation;
@@ -160,9 +161,13 @@ pub use self::dai::{
 pub(crate) use self::dai::{
     Dai, DaiRead, PortAlert, RECOMPUTE_KEY, RecomputeRow, mark_restored, now_nanos,
 };
+pub(crate) use self::detection_scenario::decode as decode_detection_scenarios;
+pub use self::detection_scenario::{
+    DetectionScenarioList, DetectionScenarioReplaceOutcome, DetectionScenarioTable,
+};
 pub(crate) use self::engine_instance::{
     DetectorIdMarks, EngineExclusionReports, EngineInstances, Row as EngineInstanceRow,
-    key as engine_instance_key,
+    instance_of as engine_instance_of, key as engine_instance_key,
 };
 pub use self::engine_instance::{
     DetectorSourceStatus, DetectorState, DetectorStatus, EngineDetectorRef, EngineDocumentError,
@@ -562,6 +567,8 @@ pub(super) const DAI_MERGE_BLOCKS: &str = "dai merge blocks";
 /// stored record, keyed by its arrival time and its key; see
 /// `event::arrival`.
 pub(crate) const DETECTION_EVENT_ARRIVAL: &str = "detection event arrival";
+/// The detection scenario list of each customer.
+pub(crate) const DETECTION_SCENARIOS: &str = "detection scenarios";
 pub(super) const DETECTOR_ID_MARKS: &str = "detector id marks";
 /// The last exclusion report of each Semi-supervised Engine instance, with
 /// the customer its counts were made for.
@@ -672,6 +679,9 @@ pub(crate) const SIGNATURE_RULE_SETS: &str = "signature rule sets";
 pub(crate) const SIGNATURE_RULE_OVERRIDES: &str = "signature rule overrides";
 /// The revision of the signature rule sets pushed to engines.
 pub(crate) const SIGNATURE_PUSH_REVISION: &str = "signature push revision";
+/// The last scenario status report of each Semi-supervised Engine instance,
+/// with the customer it belongs to, keyed as the instance's agent row.
+pub(crate) const SCENARIO_STATUS: &str = "scenario status";
 /// The last signature status report of each Semi-supervised Engine
 /// instance, keyed as the instance's agent row.
 pub(crate) const SIGNATURE_STATUS: &str = "signature status";
@@ -708,7 +718,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 206] = [
+pub(crate) const MAP_NAMES: [&str; 208] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -915,6 +925,8 @@ pub(crate) const MAP_NAMES: [&str; 206] = [
     DAI_DUID_DEVICES,
     DAI_DUID_SIGHTINGS,
     DAI_LATE_DHCPV6_REPLIES,
+    DETECTION_SCENARIOS,
+    SCENARIO_STATUS,
 ];
 
 // Keys for the meta map.
@@ -1162,6 +1174,12 @@ impl StateDb {
             .expect("table access requires a successfully opened StateDb");
         NetworkListTable::open(inner)
             .expect("StateDb::open initializes the network lists column family")
+    }
+
+    #[must_use]
+    pub(crate) fn detection_scenarios(&self) -> DetectionScenarioTable<'_> {
+        DetectionScenarioTable::open(self.db())
+            .expect("StateDb::open creates the detection scenarios column family")
     }
 
     #[must_use]

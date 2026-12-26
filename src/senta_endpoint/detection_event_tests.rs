@@ -336,7 +336,7 @@ fn raw_record(store: &Store, key: i128) -> Vec<u8> {
 fn read_by_arrival(store: &Store) -> Vec<i128> {
     let all = EventFilter::new(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None, None,
+        None, None, None, None,
     );
     store
         .events()

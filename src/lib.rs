@@ -19,6 +19,7 @@ mod migration;
 mod model;
 mod model_guard;
 mod model_lifecycle;
+mod scenario_status;
 mod scores;
 mod senta_endpoint;
 mod signature;
@@ -97,6 +98,7 @@ pub use self::migration::{migrate_data_dir, write_version_markers};
 pub use self::model::{DetectionModelState, Digest, Model, TrainingRead, TrainingReadDay};
 pub use self::model_guard::{Referrer, RemovalRefused, SourceReference};
 pub use self::model_lifecycle::RemovedUnsupervisedRecords;
+pub use self::scenario_status::EngineScenarioStatus;
 pub use self::scores::Scores;
 pub use self::senta_endpoint::EndpointDetectionEventError;
 pub use self::signature::{
@@ -180,22 +182,23 @@ pub use self::tables::{
     DaiSiteUpdate, DaiSiteWriteCheck, DaiSitesInUse, DaiSoftware, DaiSoftwareProduct,
     DaiSoftwareProductVersion, DaiStatedDomain, DaiStoreOutcome, DaiSubjectKind, DaiSubnetCoverage,
     DaiTimeRange, DaiUnknownFingerprint, DaiUnknownSiteNetwork, DaiValueChange, DaiVdiState,
-    DaiVerdict, DetectorSourceStatus, DetectorState, DetectorStatus, EngineDetectorRef,
-    EngineDocumentError, EngineDocumentRefs, EngineDocumentWrite, EngineExclusionTotal,
-    EngineInstanceState, ExternalService, ExternalServiceConfig, ExternalServiceKind,
-    ExternalServiceStatus, HostAddressConflict, HostnameInUse, IndexedTable, InstallIntent,
-    InstanceAllocation, InstanceAllocationError, Iterable, LabelDb, LabelDbKind, LabelDbRule,
-    LabelDbRuleKind, Lifecycle, ListenerBinding, ListenerTransport, ManagedSecretRecord,
-    Model as ModelDigest, ModelIndicator, ModelInstance, ModelMethod, ModelOwner, ModelRun,
-    ModelUse, Network, NetworkListEntry, NetworkListReplaceOutcome, NetworkListSet,
-    NetworkListTable, NetworkUpdate, NewTimeSeriesGenerationPolicy, NewTrainingDefinition, Node,
-    NodeProfile, NodeTable, NodeUpdate, OperationAction, OperationAttempt, OperationCleanupState,
-    OperationFailureKind, OperationOnFailure, OperationOutcome, OperationPhase,
-    OperationRetentionBound, OperationRetryPolicy, OutlierInfo, OutlierInfoKey, OutlierInfoValue,
-    OwnedNetwork, OwnedNetworkSet, OwnedNetworkTable, PacketAttr, PacketHold, PacketHoldError,
-    PacketHoldTable, PolicySite, PolicyState, PolicyUse, PortAllocation, PortAllocationError,
-    PortOwner, PreviousTraining, PreviousTrainingResults, ProtocolPorts, ReplaceOutcome,
-    ReplacedModel, ReportedRunState, RequestKeyError, Response, ResponseKind, RetentionConfig,
+    DaiVerdict, DetectionScenarioList, DetectionScenarioReplaceOutcome, DetectionScenarioTable,
+    DetectorSourceStatus, DetectorState, DetectorStatus, EngineDetectorRef, EngineDocumentError,
+    EngineDocumentRefs, EngineDocumentWrite, EngineExclusionTotal, EngineInstanceState,
+    ExternalService, ExternalServiceConfig, ExternalServiceKind, ExternalServiceStatus,
+    HostAddressConflict, HostnameInUse, IndexedTable, InstallIntent, InstanceAllocation,
+    InstanceAllocationError, Iterable, LabelDb, LabelDbKind, LabelDbRule, LabelDbRuleKind,
+    Lifecycle, ListenerBinding, ListenerTransport, ManagedSecretRecord, Model as ModelDigest,
+    ModelIndicator, ModelInstance, ModelMethod, ModelOwner, ModelRun, ModelUse, Network,
+    NetworkListEntry, NetworkListReplaceOutcome, NetworkListSet, NetworkListTable, NetworkUpdate,
+    NewTimeSeriesGenerationPolicy, NewTrainingDefinition, Node, NodeProfile, NodeTable, NodeUpdate,
+    OperationAction, OperationAttempt, OperationCleanupState, OperationFailureKind,
+    OperationOnFailure, OperationOutcome, OperationPhase, OperationRetentionBound,
+    OperationRetryPolicy, OutlierInfo, OutlierInfoKey, OutlierInfoValue, OwnedNetwork,
+    OwnedNetworkSet, OwnedNetworkTable, PacketAttr, PacketHold, PacketHoldError, PacketHoldTable,
+    PolicySite, PolicyState, PolicyUse, PortAllocation, PortAllocationError, PortOwner,
+    PreviousTraining, PreviousTrainingResults, ProtocolPorts, ReplaceOutcome, ReplacedModel,
+    ReportedRunState, RequestKeyError, Response, ResponseKind, RetentionConfig,
     RetentionConfigUpdate, RoundOutcome, RunId, RunKind, RunState, ScoreCondition,
     SensorCustomerParts, SensorCustomerTable, SensorRole, SentaEndpoint, SentaEndpointActiveList,
     SentaEndpointActiveListEntry, SentaEndpointActiveListTable, SentaEndpointAddressRoot,
@@ -852,6 +855,12 @@ impl Store {
     #[must_use]
     pub fn network_lists_map(&self) -> NetworkListTable<'_> {
         self.states.network_lists()
+    }
+
+    /// Returns the table of each customer's detection scenarios.
+    #[must_use]
+    pub fn detection_scenarios_map(&self) -> DetectionScenarioTable<'_> {
+        self.states.detection_scenarios()
     }
 
     /// Returns the table of each customer's channels, which name combinations of

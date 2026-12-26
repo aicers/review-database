@@ -58,8 +58,8 @@ use std::{
 
 use jiff::SignedDuration;
 use review_protocol::types::{
-    Detail, DetectionEvent, DetectionOrigin, EndpointRole, PrimarySubject, RawEventBody, Target,
-    ThreatRole, raw_event,
+    Detail, DetectionEvent, DetectionOrigin, EndpointRole, PrimarySubject, RawEventBody,
+    ScenarioGroupBy, ScenarioMethod, Target, ThreatRole, raw_event,
 };
 use serde_json::Value;
 
@@ -68,8 +68,8 @@ use super::{
     fixture::{
         arp_body, conn_body, device_history, device_history_events, dns_body, host,
         host_time_of_week_event, http_body, ip, kind_of, netflow5_body, netflow9_body,
-        network_time_of_week_event, range_changed, raw_event_event, related, stamp, subject_event,
-        time,
+        network_time_of_week_event, range_changed, raw_event_event, related, scenario_detail,
+        scenario_event, stamp, subject_event, time,
     },
     network_fixture::{flag_variants, network_bodies},
     record,
@@ -604,6 +604,116 @@ fn a_record_is_its_event_its_stamp_and_its_country_codes() {
     );
 }
 
+/// The detections of scenarios, which the fixtures do not have, written out by
+/// hand, so that a field that is removed, added, moved or retyped shows here by
+/// its name.
+#[test]
+fn a_scenario_detection_has_its_pinned_bytes() {
+    const ID: u128 = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+    let nanos = |time: jiff::Timestamp| time.as_nanosecond().to_le_bytes();
+    let start = time().checked_sub(SignedDuration::from_secs(60)).unwrap();
+    let field = [&[1][..], &10_u64.to_le_bytes(), b"orig_bytes"].concat();
+    let exfiltration = &[1, 7, 0, 0, 0][..];
+    // The model with its category and the role of its host, whose peer has the
+    // other endpoint role; then the detail's method, field, grouping,
+    // `observed_capped` and `repeated`.
+    let cases = [
+        (
+            Detail::ScenarioMatch(scenario_detail(
+                ID,
+                ScenarioMethod::EventCount,
+                ScenarioGroupBy::Source,
+            )),
+            (45_u32, exfiltration, 0_u32, 1_u32),
+            (0_u32, &[0][..], 0_u32, 0, 0),
+        ),
+        (
+            Detail::PolicyScenarioMatch(scenario_detail(
+                ID,
+                ScenarioMethod::ValueCount,
+                ScenarioGroupBy::Destination,
+            )),
+            (46, &[0], 1, 0),
+            (1, &field, 1, 1, 0),
+        ),
+        (
+            Detail::ScenarioMatch(scenario_detail(
+                ID,
+                ScenarioMethod::ValueSum,
+                ScenarioGroupBy::Pair,
+            )),
+            (45, exfiltration, 0, 1),
+            (2, &field, 2, 0, 1),
+        ),
+    ];
+    for (detail, (model, category, role, peer), (method, field, group_by, capped, repeated)) in
+        cases
+    {
+        let event = scenario_event(detail);
+        let expected = [
+            &nanos(time())[..],
+            // `sensor`
+            &[1],
+            &8_u64.to_le_bytes(),
+            b"sensor-1",
+            &model.to_le_bytes(),
+            // `raw_event_kind`: `Conn`
+            &0_u32.to_le_bytes(),
+            category,
+            // `target`: a subject, whose `primary` is the host 10.0.0.1
+            &1_u32.to_le_bytes(),
+            &0_u32.to_le_bytes(),
+            &[0, 0, 0, 0, 10, 0, 0, 1],
+            &role.to_le_bytes(),
+            // One related IP, 198.51.100.7
+            &1_u64.to_le_bytes(),
+            &[0, 0, 0, 0, 198, 51, 100, 7],
+            &peer.to_le_bytes(),
+            // `window`
+            &nanos(start),
+            &nanos(time()),
+            // `score`
+            &2.5_f64.to_le_bytes(),
+            // `detail`: the variant, then `scenario_id`
+            &model.to_le_bytes(),
+            &16_u64.to_le_bytes(),
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            // `scenario_revision`
+            &3_u64.to_le_bytes(),
+            // `scenario_name`
+            &12_u64.to_le_bytes(),
+            b"large upload",
+            &method.to_le_bytes(),
+            field,
+            &group_by.to_le_bytes(),
+            // `timespan_secs`
+            &600_u32.to_le_bytes(),
+            // `threshold`
+            &40_u64.to_le_bytes(),
+            // `observed` and `observed_capped`
+            &100_u64.to_le_bytes(),
+            &[capped],
+            // `record_count`
+            &7_u64.to_le_bytes(),
+            // `truncated_related_ips`
+            &2_u64.to_le_bytes(),
+            &[repeated],
+            // No `origin`
+            &[0],
+            // `site`
+            &[1],
+            &8_u64.to_le_bytes(),
+            b"k3x9q0ab",
+        ]
+        .concat();
+        assert_eq!(record::encode_event(&event).unwrap(), expected);
+        assert_eq!(
+            bincode::deserialize::<DetectionEvent>(&expected).unwrap(),
+            event
+        );
+    }
+}
+
 /// Returns whether `value` is one that no zero byte or empty length stands
 /// for.
 fn is_filled(value: &Value) -> bool {
@@ -709,7 +819,7 @@ fn assert_holds_the_baseline(events: &EventDb<'_>) {
         .read_by_arrival(
             &EventFilter::new(
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None, None, None,
+                None, None, None, None, None,
             ),
             None,
             usize::MAX,

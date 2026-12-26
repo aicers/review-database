@@ -69,7 +69,7 @@ fn record_keys(db: &EventDb) -> Vec<i128> {
 fn all() -> EventFilter {
     EventFilter::new(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None, None,
+        None, None, None, None,
     )
 }
 
@@ -88,6 +88,7 @@ fn of_sensors(sensors: &[&str], policies: TimeSeriesPolicySensors) -> EventFilte
         None,
         None,
         Some((sensors.iter().map(ToString::to_string).collect(), policies)),
+        None,
         None,
         None,
         None,
@@ -629,8 +630,8 @@ fn a_row_whose_record_is_unreadable_is_skipped_with_a_warning() {
     assert!(page.has_more);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
 
-    // Model 45 is the first number review-protocol has not assigned.
-    let unknown = (i128::from(T0) << 64) | (45 << 32);
+    // Model 47 is the first number review-protocol has not assigned.
+    let unknown = (i128::from(T0) << 64) | (47 << 32);
     let value = db.inner.get(last.to_be_bytes()).unwrap().unwrap();
     db.put_raw(&unknown.to_be_bytes(), &value);
     let cf = db.inner.cf_handle(DETECTION_EVENT_ARRIVAL).unwrap();
