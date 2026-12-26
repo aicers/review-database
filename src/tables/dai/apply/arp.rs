@@ -23,6 +23,10 @@
 //! itself included: whose O20 it is then does not follow from its MAC. The record
 //! counts again once retention has deleted the reports and that evidence.
 //!
+//! From the first `DHCPv6` Reply for the address on the stored rows decide it at the first
+//! application too, as the switch candidate knows of no lease. A replay goes by the record
+//! there, unless a Reply or the end of a lease came late (see `lease`).
+//!
 //! The state is three column families, every key starting with the
 //! customer id:
 //!
@@ -317,8 +321,9 @@ pub(super) enum ArpSwitch<'s> {
     /// Applied again or replayed: as its first application recorded.
     Recorded(bool),
     /// Applied or replayed where a report starts, or evidence with a shared MAC
-    /// is, at or before it, or, for a `Confirmed`, applied for the first time: by
-    /// the O20 and O37 rows of the address, given its order key and slot.
+    /// is, at or before it, or applied for the first time where a `DHCPv6` Reply is at
+    /// or before it or, for a `Confirmed`, anywhere: by the O20 and O37 rows of the
+    /// address, given its order key and slot.
     Sighted {
         sightings: &'s [ArpSighting],
         order: OrderKey,
@@ -471,9 +476,9 @@ impl Env<'_> {
             return self.record_arp(&indexed, decision);
         };
 
-        // The binding. Where a report starts, or evidence with a shared MAC is, at
-        // or before it, the rows decide, and always for a `Confirmed`, which no
-        // switch candidate tells of.
+        // The binding. Where a report starts, or evidence with a shared MAC or a `DHCPv6`
+        // Reply is, at or before it, the rows decide, and always for a `Confirmed`, which
+        // no switch candidate tells of.
         let address = self.address(addresses, site, ip)?;
         let rows_decide = self.do_rows_decide(address, site, ip, first)?;
         // Of the leases there a binding by neighbor discovery is always switched by the
@@ -1171,7 +1176,8 @@ impl Env<'_> {
     /// Returns whether the stored O20 and O37 rows of `address`, that of
     /// (`site`, `ip`), and not its switch candidate, decide whether one first
     /// seen at `time` switches a binding: a report of the address starts, or
-    /// evidence there with a MAC that was shared then is, at or before `time`.
+    /// evidence there with a MAC that was shared then, or a `DHCPv6` Reply, is at or before
+    /// `time`.
     fn do_rows_decide(&self, address: &Address, site: &str, ip: IpAddr, time: i64) -> Result<bool> {
         let reported = self
             .dai
@@ -1181,12 +1187,13 @@ impl Env<'_> {
             return Ok(true);
         }
         let facts = self.facts(address, site, ip)?;
-        Ok(facts.shared_from.is_some_and(|from| from <= time))
+        let from = [facts.shared_from, facts.replies_from];
+        Ok(from.into_iter().flatten().any(|from| from <= time))
     }
 
     /// Returns whether a Reply for (`site`, `ip`), the address `address`, is stored.
     pub(super) fn has_replies(&self, address: &Address, site: &str, ip: IpAddr) -> Result<bool> {
-        Ok(self.facts(address, site, ip)?.has_replies)
+        Ok(self.facts(address, site, ip)?.has_replies())
     }
 
     /// Returns what the evidence stored at `address`, that of (`site`, `ip`), has,
@@ -1199,7 +1206,7 @@ impl Env<'_> {
             mut replayed,
             facts,
         } = self.stored_evidence(site, ip)?;
-        if facts.has_replies {
+        if facts.has_replies() {
             replayed.sort_unstable_by_key(|(order, ..)| *order);
             address.leases.get_or_init(|| lease_spans(&replayed));
         }

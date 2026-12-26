@@ -9,10 +9,12 @@
 //!
 //! The device of a lease is decided once, by the first of three *steps* that gives
 //! one: the MAC in the DUID, the endpoint the DUID was linked to (see `duid_link`),
-//! and neighbor discovery. Each Reply stores the step its device was decided by
+//! and neighbor discovery. Only if the lease turns out to have ended before the O37 that
+//! decided is it decided anew. Each Reply stores the step its device was decided by
 //! ([`ReplyRow`]), and later ones take it over. `apply::lease` has the rules. A
-//! Reply without a step is *empty*, and binds nothing. Whatever uses a Reply asks
-//! for its [`Decision`] and goes by that alone.
+//! Reply without a step is *empty*, and binds nothing. Whatever asks whose a lease is
+//! goes by the [`Decision`] of its Replies alone. What only asks whether a MAC was seen
+//! goes by the one in the DUID.
 //!
 //! A Reply also stores the inactivity time a binding it starts has. What a setting
 //! was when a Reply was applied would otherwise be lost, and with it when its lease

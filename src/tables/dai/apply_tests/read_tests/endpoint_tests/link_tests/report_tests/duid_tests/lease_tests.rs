@@ -5,12 +5,15 @@
 use DaiNeighborClaim::{Claimed, Confirmed, Tentative};
 
 use super::super::super::super::super::super::super::{
-    apply::arp::ARP_DEVICE_CAP, device::ArpDecision, lease::LeaseStep,
+    apply::arp::ARP_DEVICE_CAP,
+    device::{ArpDecision, OrderKey},
+    lease::{LeaseStep, leases},
 };
 use super::*;
 use crate::tables::DAI_ARP_CREATIONS;
 
 mod certainty_tests;
+mod end_tests;
 mod exclusion_tests;
 mod sighting_tests;
 mod step_tests;
@@ -105,6 +108,34 @@ impl World {
                 (start, end, kind, self.mac_of(device), row.device_by_ndp)
             })
             .collect()
+    }
+
+    /// Returns the rows of the O31s at [`V`] in order.
+    fn o31s(&self) -> Vec<(OrderKey, EvidenceRow)> {
+        let mut rows: Vec<(OrderKey, EvidenceRow)> = self
+            .rows_of(DAI_EVIDENCE, CUSTOMER)
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let key = decode_evidence_key(&key).unwrap();
+                let row: EvidenceRow = deserialize(&value).unwrap();
+                let is_o31 = matches!(row.body, DaiObservationBody::Dhcpv6Lease { .. });
+                (key.ip == ip(V) && is_o31).then(|| (row.order(&key.hash), row))
+            })
+            .collect();
+        rows.sort_unstable_by_key(|(order, _)| *order);
+        rows
+    }
+
+    /// Asserts that no O37 first seen after the end of a lease at [`V`] decided a Reply of
+    /// it.
+    fn leases_go_by_their_time(&self) {
+        let rows = self.o31s();
+        for lease in leases(rows.iter().map(|(order, row)| (*order, row))) {
+            for reply in &lease.replies {
+                let seen = reply.row.ndp_step().map(|step| step.seen);
+                assert!(seen.is_none_or(|seen| seen < lease.end), "{lease:?}");
+            }
+        }
     }
 
     /// Asserts that any recomputation of [`V`], repeated, changes neither a binding nor a
@@ -306,8 +337,6 @@ fn an_o37_after_the_end_of_the_lease_is_not_used() {
                     }
                 }
                 let context = format!("{nth} {time} {order:?}");
-                // Applied before the end, it is the lease the O37 is in.
-                let shows = shows || order == [0, 2, 1] || order == [2, 0, 1];
                 assert_eq!(w.by(0) == By::Ndp(5), shows, "{context}");
                 if time < 10 {
                     assert_eq!(w.bound()[0], shown(0, 10, 5), "{context}");
@@ -839,19 +868,31 @@ fn a_late_reply_of_another_client_leaves_the_later_decisions() {
 }
 
 #[test]
-fn stored_o37s_after_a_reply_that_takes_over_neither_decide_nor_switch() {
+fn stored_o37s_after_the_last_reply_switch_what_it_takes_over() {
     // MAC 6 got the address once the binding had ended, and a late Reply shows that it
     // had not.
     let short = |time| with_lifetime(given(1, V, time), 600);
-    let w = office();
-    w.gives(&short(0));
-    w.seen(5, Claimed, 1);
-    w.seen(6, Claimed, 21);
-    w.seen(6, Claimed, 26);
-    assert_eq!(w.bound(), [shown(0, 20, 5), (21, 86, NDP, 6, false)]);
+    let start = || {
+        let w = office();
+        w.gives(&short(0));
+        w.seen(5, Claimed, 1);
+        w.seen(6, Claimed, 21);
+        w.seen(6, Claimed, 26);
+        assert_eq!(w.bound(), [shown(0, 20, 5), (21, 86, NDP, 6, false)]);
+        w
+    };
+    let w = start();
     w.gives(&short(10));
     assert_eq!(w.by(10), By::Ndp(5));
-    assert_eq!(w.bound(), [shown(0, 30, 5)]);
+    assert_eq!(w.bound(), [shown(0, 26, 5), (26, 86, NDP, 6, false)]);
+    w.stays();
+    // With a later one, they stay as they were recorded.
+    drop(w);
+    let w = start();
+    w.gives(&with_mac(1, 1, V, 40));
+    let before = w.by(40);
+    w.gives(&short(10));
+    assert_eq!([10, 40].map(|time| w.by(time)), [By::Ndp(5), before]);
     w.stays();
 }
 
@@ -895,6 +936,10 @@ fn any_sequence_is_recomputed_alike() {
             let client = u8::try_from(1 + below(5) / 4).unwrap();
             let kind = below(12);
             let before = w.bound();
+            let was_decided_later = w.o31s().iter().any(|(_, row)| {
+                let step = row.ndp_step();
+                row.time() < m(at) && step.is_some_and(|step| m(at) <= step.seen)
+            });
             match kind {
                 0..=3 => w.gives(&with_lifetime(given(client, V, at), 1800)),
                 4 => w.gives(&with_lifetime(with_mac(3, 1, V, at), 1800)),
@@ -911,8 +956,9 @@ fn any_sequence_is_recomputed_alike() {
                 }
             }
             let bound = w.bound();
-            if kind < 5 {
-                // No Reply changes the device of a time before it.
+            // No Reply changes the device of a time before it, unless an O37 from after it
+            // had decided that.
+            if kind < 5 && !was_decided_later {
                 let earlier = |bound: &[Bound]| -> Vec<(i64, i64, u8)> {
                     bound
                         .iter()
@@ -924,6 +970,7 @@ fn any_sequence_is_recomputed_alike() {
             }
             w.recompute_at(V);
             assert_eq!(w.bound(), bound, "{seed} {nth} {kind} {at}");
+            w.leases_go_by_their_time();
         }
         w.stays();
     }

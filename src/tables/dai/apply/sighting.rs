@@ -41,7 +41,7 @@ use anyhow::Result;
 use uuid::Uuid;
 
 use super::{
-    Address, Env, StoredEvidence,
+    Address, Env, EvidenceFacts, StoredEvidence,
     arp::Says,
     lease::{decision_mac, has_switched, lease_spans, leases_of, sighted, step_of},
 };
@@ -71,7 +71,7 @@ impl LeasedAddress {
     /// Returns that of `address`, that of (`site`, `ip`), or `None` if the application
     /// changed nothing of its leases, or it has none.
     pub(super) fn of(site: String, ip: IpAddr, address: Address) -> Option<Self> {
-        let has_replies = address.facts.get().is_none_or(|facts| facts.has_replies);
+        let has_replies = address.facts.get().is_none_or(EvidenceFacts::has_replies);
         let before = address.leased.into_inner().filter(|_| has_replies)?;
         Some(Self {
             site,
@@ -230,13 +230,16 @@ impl Env<'_> {
         if address.leased.get().is_some() {
             return Ok(());
         }
-        let has_none = address.facts.get().is_some_and(|facts| !facts.has_replies);
+        let has_none = address
+            .facts
+            .get()
+            .is_some_and(|facts| !facts.has_replies());
         let before = if has_none {
             Vec::new()
         } else {
             let mut stored = self.stored_evidence(site, ip)?;
             address.facts.get_or_init(|| stored.facts);
-            if stored.facts.has_replies {
+            if stored.facts.has_replies() {
                 stored.replayed.sort_unstable_by_key(|(order, ..)| *order);
                 address.leases.get_or_init(|| lease_spans(&stored.replayed));
                 lease_evidence(&stored.replayed)

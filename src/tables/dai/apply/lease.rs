@@ -32,11 +32,20 @@
 //! rows. A Reply that the steps decide anew asks it, and each O37 that is applied asks
 //! it for the empty Replies it can fill ([`Env::fill_leases`]). Once the device is
 //! decided, an O37 changes it only by a switch, which the stored rows decide too
-//! ([`takes_lease`]). The switch is recorded in the row of the O37 like that of an
-//! O37 binding, and the Replies after it are changed ([`Env::follow_switches`]).
+//! ([`takes_lease`]). So do they for the O37s stored after a Reply that is applied when
+//! no later one is stored ([`Env::revise`]). The switch is recorded in the row of the O37
+//! like that of an O37 binding, and the Replies after it are changed
+//! ([`Env::follow_switches`]).
 //!
 //! A recomputation goes by what the rows record. What it decides anew, and in which
 //! part of the evidence, its caller says by a [`LeaseWindow`].
+//!
+//! # An end that arrives late
+//!
+//! An O31 that ends a lease, or moves its end to an earlier time, can be applied after O37s
+//! from after that end, which then decided Replies of the lease. [`Env::revise`] empties
+//! those Replies and has step 3 decide them again. The Replies after the new end keep
+//! their decisions.
 //!
 //! # Exclusions
 //!
@@ -45,7 +54,7 @@
 //! ([`Env::excluded_after`]). No row is changed then: the bindings end there whenever
 //! they are derived.
 
-use std::net::IpAddr;
+use std::{collections::BTreeMap, net::IpAddr};
 
 use anyhow::Result;
 use review_protocol::types::DaiObservationKind;
@@ -80,7 +89,8 @@ enum Anew {
     /// The same, and whether they switch the O37 binding a switch opened, as what was
     /// open since that is another one now.
     Following,
-    /// Both, whatever was recorded: the device of the lease was decided just now.
+    /// Both, whatever was recorded, and what O37s do to any other binding or with none
+    /// open: the device of the lease was decided just now, or its end is another one.
     Afresh,
 }
 
@@ -122,6 +132,16 @@ impl LeaseWindow {
         }
     }
 
+    /// Returns whether the stored rows decide if the O37 with the order key `order` switches
+    /// a binding that is not one of a lease, or opens one, whatever it recorded.
+    pub(super) fn has_rows_decide(&self, order: OrderKey) -> bool {
+        self.anew == Anew::Afresh && self.contains(order)
+    }
+
+    fn contains(&self, order: OrderKey) -> bool {
+        self.from <= order && order.time < self.until
+    }
+
     /// Returns whether the `Claimed` O37 with the order key and slot `own` of `claim`,
     /// which recorded whether it switched a binding, switches `target`, given the O20
     /// and O37 rows and the lease it was seen in; `None` if that is as recorded.
@@ -133,7 +153,7 @@ impl LeaseWindow {
         claim: &Claim<'_>,
         (sightings, lease_start): (&[ArpSighting], Option<i64>),
     ) -> Option<bool> {
-        if own.0 < self.from || self.until <= own.0.time {
+        if !self.contains(own.0) {
             return None;
         }
         let device = |start| bindings.get(start).map(|row| row.device);
@@ -188,6 +208,94 @@ pub(super) struct LeaseSpan {
     end: i64,
     /// Whether it has an empty Reply.
     has_empty: bool,
+}
+
+/// A run of empty Replies of a lease that no decided one interrupts.
+struct EmptyRun<'r, 'e> {
+    replies: &'r [LeaseReply<'e>],
+    /// The time of the decided Reply before it, if any.
+    after: Option<i64>,
+    /// The order key of the decided Reply after it, if any.
+    before: Option<OrderKey>,
+}
+
+/// What an O37 gives a run of empty Replies.
+struct Filling {
+    /// The Replies it decides, at least one.
+    replies: Vec<OrderKey>,
+    shown: Shown,
+    /// The first time after the lease or at the next decided Reply.
+    until: i64,
+}
+
+/// A lease that ended or ends earlier than before because of an O31 that was applied.
+struct Shortened {
+    end: i64,
+    /// Its Replies that an O37 first seen at the end or later decided.
+    outlasted: Vec<OrderKey>,
+}
+
+/// Returns the runs of empty Replies of `lease`, in order.
+fn empty_runs<'r, 'e>(lease: &'r Lease<'e>) -> Vec<EmptyRun<'r, 'e>> {
+    let mut runs = Vec::new();
+    let mut after = None;
+    for run in lease
+        .replies
+        .chunk_by(|a, b| !a.is_decided() && !b.is_decided())
+    {
+        let (Some(first), Some(last)) = (run.first(), run.last()) else {
+            continue;
+        };
+        if first.is_decided() {
+            after = Some(first.order.time);
+            continue;
+        }
+        let next = lease.replies.iter().find(|reply| last.order < reply.order);
+        runs.push(EmptyRun {
+            replies: run,
+            after,
+            before: next.map(|reply| reply.order),
+        });
+    }
+    runs
+}
+
+/// Returns the leases among `evidence`, that of an address in order, that the O31 with
+/// the order key `own` ended or whose end it moved to an earlier time.
+fn shortened_by(evidence: &[StoredEvidence], own: OrderKey) -> Vec<Shortened> {
+    let others = evidence.iter().filter(|(order, ..)| *order != own);
+    let before: BTreeMap<OrderKey, i64> = leases(others.map(|(order, _, row)| (*order, row)))
+        .iter()
+        .flat_map(|lease| lease.replies.iter().map(|reply| (reply.order, lease.end)))
+        .collect();
+    leases_of(evidence)
+        .iter()
+        .filter(|lease| {
+            let mut ends = lease.replies.iter().filter_map(|it| before.get(&it.order));
+            ends.any(|end| lease.end < *end)
+        })
+        .map(|lease| Shortened {
+            end: lease.end,
+            outlasted: lease
+                .replies
+                .iter()
+                .filter(|reply| {
+                    let step = reply.row.ndp_step();
+                    step.is_some_and(|step| lease.end <= step.seen)
+                })
+                .map(|reply| reply.order)
+                .collect(),
+        })
+        .collect()
+}
+
+/// Returns the time of the last Reply among `evidence`, that of an address in order, but
+/// the one with the order key `own`.
+fn last_reply_but(evidence: &[StoredEvidence], own: OrderKey) -> Option<i64> {
+    let mut others = evidence.iter().rev().filter(|(order, ..)| *order != own);
+    others
+        .find(|(.., row)| row.reply.is_some())
+        .map(|(order, ..)| order.time)
 }
 
 /// Returns the leases of the address whose evidence in order is `evidence`.
@@ -565,22 +673,36 @@ impl Env<'_> {
             (own, &indexed.row),
             late,
         )?;
+        if late && self.revise(address, edits, (site, ip), own)? {
+            // It can have taken over what was decided anew.
+            self.reread(indexed)?;
+            evidence = self.evidence_in_order(site, ip)?;
+        }
         if taken == Taken::Anew
             && decision.is_none()
-            && let Some((step, until)) =
+            && let Some((step, is_later, until)) =
                 self.shown_for((site, &address.bindings), &evidence, own)?
         {
-            self.write_decision(address, indexed, Some(Decision::Ndp(step)))?;
-            if late {
-                let window = LeaseWindow {
-                    from: own,
-                    until,
-                    anew: Anew::Afresh,
-                };
+            // Without a later Reply, what comes after the lease follows from it too.
+            let is_last = last_reply_but(&evidence, own).is_none_or(|last| last < own.time);
+            let window = LeaseWindow {
+                from: own,
+                until: if is_last { i64::MAX } else { until },
+                anew: Anew::Afresh,
+            };
+            if is_last && is_later {
+                // The O37 decides the empty ones before it too, as if it had come later.
+                self.refill(address, edits, (site, ip), &[own])?;
+                self.reread(indexed)?;
                 self.rebind(address, edits, (site, ip), own.time, window)?;
             } else {
-                let row = (own, &indexed.row);
-                self.bind_new_reply(address, (site, ip), &mut evidence, row, late)?;
+                self.write_decision(address, indexed, Some(Decision::Ndp(step)))?;
+                if late {
+                    self.rebind(address, edits, (site, ip), own.time, window)?;
+                } else {
+                    let row = (own, &indexed.row);
+                    self.bind_new_reply(address, (site, ip), &mut evidence, row, late)?;
+                }
             }
         }
 
@@ -598,15 +720,24 @@ impl Env<'_> {
         Ok(())
     }
 
+    /// Has `indexed`, whose decision may have changed since it was written, hold the stored
+    /// row again.
+    fn reread(&self, indexed: &mut Indexed) -> Result<()> {
+        if let Some(row) = Dai::get_row(self.txn, &self.dai.evidence, &indexed.key)? {
+            indexed.row = row;
+        }
+        Ok(())
+    }
+
     /// Returns what step 3 decides the new Reply with the order key `own` to be, which is
-    /// stored as an empty one among `evidence`, and the end of its lease, or `None` if it
-    /// gives no device. `bindings` are those of the address at `site`.
+    /// stored as an empty one among `evidence`, whether by an O37 after it, and the end of
+    /// its lease, or `None` if it gives no device. `bindings` are those of the address at `site`.
     fn shown_for(
         &self,
         (site, bindings): (&str, &Bindings),
         evidence: &[StoredEvidence],
         own: OrderKey,
-    ) -> Result<Option<(NdpStep, i64)>> {
+    ) -> Result<Option<(NdpStep, bool, i64)>> {
         let leases = leases_of(evidence);
         let Some(lease) = leases.iter().find(|lease| lease.has(own)) else {
             return Ok(None);
@@ -619,12 +750,13 @@ impl Env<'_> {
         else {
             return Ok(None);
         };
-        let step = if shown.order < own {
-            self.switched_until(site, evidence, lease, &shown, own)?
-        } else {
+        let is_later = own < shown.order;
+        let step = if is_later {
             shown.step
+        } else {
+            self.switched_until(site, evidence, lease, &shown, own)?
         };
-        Ok(Some((step, lease.end)))
+        Ok(Some((step, is_later, lease.end)))
     }
 
     /// Returns what the new Reply `reply` with the order key `own`, stored as the empty
@@ -729,33 +861,21 @@ impl Env<'_> {
     ) -> Result<()> {
         loop {
             let evidence = self.evidence_in_order(site, ip)?;
-            let Some((replies, step, until)) =
-                self.next_fill((site, &address.bindings), &evidence, own)?
-            else {
+            let Some(filling) = self.next_fill((site, &address.bindings), &evidence, own)? else {
                 return Ok(());
             };
-            let Some(first) = replies.first().copied() else {
-                return Ok(());
-            };
-            self.change_replies(address, edits, (site, ip), &evidence, (&replies, step))?;
-            let window = LeaseWindow {
-                from: first,
-                until,
-                anew: Anew::Afresh,
-            };
-            self.rebind(address, edits, (site, ip), first.time, window)?;
+            self.fill(address, edits, (site, ip), &evidence, &filling)?;
         }
     }
 
-    /// Returns the order keys of the first run of empty Replies in `evidence` that the
-    /// O37 with the order key `own` fills, as [`fill_leases`](Self::fill_leases) has it,
-    /// with the decision it gives them and the first time after that decision matters.
+    /// Returns what the first run of empty Replies in `evidence` gets that the O37 with the
+    /// order key `own` fills, as [`fill_leases`](Self::fill_leases) has it.
     fn next_fill(
         &self,
         at: (&str, &Bindings),
         evidence: &[StoredEvidence],
         own: OrderKey,
-    ) -> Result<Option<(Vec<OrderKey>, NdpStep, i64)>> {
+    ) -> Result<Option<Filling>> {
         let Some((_, own_last, own_row)) = evidence.iter().find(|(order, ..)| *order == own) else {
             return Ok(None);
         };
@@ -767,27 +887,14 @@ impl Env<'_> {
             if lease.end <= own.time {
                 continue;
             }
-            let mut after = None;
-            for run in lease
-                .replies
-                .chunk_by(|a, b| !a.is_decided() && !b.is_decided())
-            {
-                let (Some(first), Some(last)) = (run.first(), run.last()) else {
+            for run in empty_runs(&lease) {
+                let Some(filling) = self.filling(at, evidence, &lease, &run)? else {
                     continue;
                 };
-                if first.is_decided() {
-                    after = Some(first.order.time);
-                    continue;
-                }
-                let next = lease.replies.iter().find(|reply| last.order < reply.order);
-                let before = next.map(|reply| reply.order);
-                let time = first.order.time;
-                let Some(shown) = self.shown(at, evidence, &lease, (after, before), time)? else {
-                    continue;
-                };
+                let shown = &filling.shown;
                 let lies_in = lease.overlaps((own.time, *own_last))
-                    && after.is_none_or(|after| after < own.time)
-                    && before.is_none_or(|before| own < before);
+                    && run.after.is_none_or(|after| after < own.time)
+                    && run.before.is_none_or(|before| own < before);
                 let has_a_part = match shown.why {
                     _ if lies_in => true,
                     Shows::ByItself => false,
@@ -800,23 +907,187 @@ impl Env<'_> {
                             && (since..=shown.order.time).contains(&own.time)
                     }
                 };
-                if !has_a_part {
-                    continue;
-                }
-                let end = self.holds_until(at.0, &shown.step)?;
-                let filled: Vec<OrderKey> = run
-                    .iter()
-                    .map(|reply| reply.order)
-                    .take_while(|order| end.is_none_or(|end| order.time < end))
-                    .collect();
-                if !filled.is_empty() {
-                    let until = before.map_or(lease.end, |before| before.time);
-                    return Ok(Some((filled, shown.step, until)));
+                if has_a_part {
+                    return Ok(Some(filling));
                 }
             }
         }
         Ok(None)
     }
+
+    /// Returns what step 3 gives `run`, one of `lease`, or `None` if that is nothing. If
+    /// the MAC was excluded since, only the Replies before that get it. `bindings` are
+    /// those of the address at `site`, whose evidence in order is `evidence`.
+    fn filling(
+        &self,
+        (site, bindings): (&str, &Bindings),
+        evidence: &[StoredEvidence],
+        lease: &Lease<'_>,
+        run: &EmptyRun<'_, '_>,
+    ) -> Result<Option<Filling>> {
+        let Some(first) = run.replies.first() else {
+            return Ok(None);
+        };
+        let between = (run.after, run.before);
+        let time = first.order.time;
+        let Some(shown) = self.shown((site, bindings), evidence, lease, between, time)? else {
+            return Ok(None);
+        };
+        let end = self.holds_until(site, &shown.step)?;
+        let replies: Vec<OrderKey> = run
+            .replies
+            .iter()
+            .map(|reply| reply.order)
+            .take_while(|order| end.is_none_or(|end| order.time < end))
+            .collect();
+        Ok((!replies.is_empty()).then(|| Filling {
+            replies,
+            shown,
+            until: run.before.map_or(lease.end, |before| before.time),
+        }))
+    }
+
+    /// Records in the empty Replies that `filling` names whose it says they are, and
+    /// derives the bindings of `address`, that of (`site`, `ip`), again from them on.
+    fn fill(
+        &self,
+        address: &mut Address,
+        edits: &mut DeviceEdits,
+        (site, ip): (&str, IpAddr),
+        evidence: &[StoredEvidence],
+        filling: &Filling,
+    ) -> Result<()> {
+        let Some(first) = filling.replies.first().copied() else {
+            return Ok(());
+        };
+        let change = (&filling.replies[..], filling.shown.step);
+        self.change_replies(address, edits, (site, ip), evidence, change)?;
+        let window = LeaseWindow {
+            from: first,
+            until: filling.until,
+            anew: Anew::Afresh,
+        };
+        self.rebind(address, edits, (site, ip), first.time, window)
+    }
+
+    // ---- An earlier end ----
+
+    /// Decides anew what the O31 with the order key `own` made wrong, which was applied late
+    /// at `address`, that of (`site`, `ip`), and returns whether that changed a Reply.
+    ///
+    /// If it ended a lease or moved its end to an earlier time, the Replies of the lease that
+    /// an O37 first seen at the new end or later decided become empty, and the O37s seen
+    /// during the lease fill them as any others.
+    ///
+    /// The O37s after a Reply, or after such an end, recorded what they did to another
+    /// binding, or with none open. The stored rows decide that again, unless a Reply is
+    /// there already: then all after it stays as it is.
+    pub(super) fn revise(
+        &self,
+        address: &mut Address,
+        edits: &mut DeviceEdits,
+        (site, ip): (&str, IpAddr),
+        own: OrderKey,
+    ) -> Result<bool> {
+        let evidence = self.evidence_in_order(site, ip)?;
+        let shortened = shortened_by(&evidence, own);
+        let mut changed = false;
+        for Shortened { end, outlasted } in &shortened {
+            if let Some(first) = outlasted.first().copied() {
+                changed = true;
+                self.empty_replies(address, (site, ip), &evidence, outlasted)?;
+                let window = LeaseWindow {
+                    from: first,
+                    until: *end,
+                    anew: Anew::Afresh,
+                };
+                self.rebind(address, edits, (site, ip), first.time, window)?;
+                self.refill(address, edits, (site, ip), outlasted)?;
+            }
+        }
+        let is_reply = |(order, _, row): &StoredEvidence| *order == own && row.reply.is_some();
+        let given = evidence.iter().any(is_reply).then_some(own.time);
+        let last = last_reply_but(&evidence, own);
+        let from = given
+            .into_iter()
+            .chain(shortened.iter().map(|lease| lease.end))
+            .filter(|from| last.is_none_or(|last| last < *from))
+            .min();
+        if let Some(from) = from {
+            let window = LeaseWindow {
+                from: OrderKey::first_of(from),
+                until: i64::MAX,
+                anew: Anew::Afresh,
+            };
+            self.rebind(address, edits, (site, ip), from, window)?;
+        }
+        Ok(changed)
+    }
+
+    /// Has the O37s stored at `address`, that of (`site`, `ip`), fill the runs of empty
+    /// Replies that have one of `replies`.
+    fn refill(
+        &self,
+        address: &mut Address,
+        edits: &mut DeviceEdits,
+        (site, ip): (&str, IpAddr),
+        replies: &[OrderKey],
+    ) -> Result<()> {
+        loop {
+            let evidence = self.evidence_in_order(site, ip)?;
+            let at = (site, &address.bindings);
+            let Some(filling) = self.next_refill(at, &evidence, replies)? else {
+                return Ok(());
+            };
+            self.fill(address, edits, (site, ip), &evidence, &filling)?;
+        }
+    }
+
+    /// Returns what step 3 gives the first run of empty Replies in `evidence` that has one
+    /// of `replies` and that it gives something.
+    fn next_refill(
+        &self,
+        at: (&str, &Bindings),
+        evidence: &[StoredEvidence],
+        replies: &[OrderKey],
+    ) -> Result<Option<Filling>> {
+        for lease in leases_of(evidence) {
+            for run in empty_runs(&lease) {
+                let mut orders = run.replies.iter().map(|reply| reply.order);
+                if orders.any(|order| replies.contains(&order))
+                    && let Some(filling) = self.filling(at, evidence, &lease, &run)?
+                {
+                    return Ok(Some(filling));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Records in those of `evidence` that the order keys `replies` name, Replies for
+    /// (`site`, `ip`), that nothing decides them.
+    fn empty_replies(
+        &self,
+        address: &mut Address,
+        (site, ip): (&str, IpAddr),
+        evidence: &[StoredEvidence],
+        replies: &[OrderKey],
+    ) -> Result<()> {
+        for (order, last, stored) in evidence {
+            if !replies.contains(order) {
+                continue;
+            }
+            let mut row = stored.clone();
+            row.decide(None);
+            let kind = body_kind(&row.body);
+            let key = evidence_key(self.customer, site, ip, *last, kind, &order.hash);
+            Dai::put_row(self.txn, &self.dai.evidence, &key, &row)?;
+            address.wrote(&row);
+        }
+        Ok(())
+    }
+
+    // ---- A switch ----
 
     /// Records in the Replies after each of `switches`, which a recomputation of
     /// `address`, that of (`site`, `ip`), found in `window`, that their lease is of the
