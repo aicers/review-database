@@ -1280,22 +1280,64 @@ fn times_at_the_ends_of_their_range_do_not_overflow() {
 #[test]
 fn only_the_bindings_that_can_decide_are_read() {
     let w = world();
+    let other = w.create_site("other");
+    // Device 3, which is in the answer, had both addresses long before, and one
+    // more at a site the policy never had.
     w.bind(
         X,
-        &[seen(1, -200, -190), seen(2, -150, -20), seen(3, 40, 41)],
+        &[seen(3, -200, -190), seen(2, -150, -20), seen(3, 40, 41)],
     );
+    w.bind(
+        Y,
+        &[
+            seen(3, -220, -210),
+            seen(3, -200, -190),
+            seen(2, -150, -145),
+        ],
+    );
+    w.bind_at(&other, V, &[seen(3, -400, -390), seen(3, 1, 2)]);
     let expected = w.ask(&[X]);
-    // Rows that cannot be decoded, before the last binding from before the range
-    // and after the first one from after the window, and of an address no device
-    // of the answer has.
+    // Rows that cannot be decoded: before the last binding from before the range,
+    // after the first one from after the window, of an address no device of the
+    // answer has in the range, and at the other site.
     let db = w.db();
     let cf = db
         .cf_handle(super::super::super::super::DAI_BINDINGS)
         .unwrap();
-    for (addr, hour) in [(X, -300), (X, -200), (X, 60), (Y, 5)] {
-        let key = binding_key(CUSTOMER, &w.site, ip(addr), h(hour));
+    for (site, addr, hour) in [
+        (&w.site, X, -300),
+        (&w.site, X, -200),
+        (&w.site, X, 60),
+        (&w.site, Y, -220),
+        (&w.site, Y, -200),
+        (&w.site, Y, 5),
+        (&w.site, Z, 5),
+        (&other, V, -400),
+        (&other, V, 1),
+    ] {
+        let key = binding_key(CUSTOMER, site, ip(addr), h(hour));
         db.put_cf(cf, key, [0xff]).unwrap();
     }
     assert_eq!(w.ask(&[X]), expected);
     assert_eq!(used(&expected, 3, X), [(0, 24)]);
+    assert_eq!(used(&expected, 3, Y), []);
+    assert_eq!(entry(&expected, 3).unwrap().ipv6_since, Some(h(-400)));
+}
+
+#[test]
+fn an_address_is_found_by_its_last_binding_before_the_range() {
+    let w = world();
+    let other = w.create_site("other");
+    w.move_policy(&[(-48, &other)]);
+    w.bind(X, &[seen(1, 1, 5)]);
+    // In effect at the start of the range, and ended on the day before it.
+    w.bind(Y, &[seen(1, FROM - 100, FROM + 5).inactive_after(1)]);
+    w.bind(Z, &[seen(1, FROM - 100, FROM - 5).inactive_after(5)]);
+    // At the other site it counts from the time the policy came there.
+    w.bind_at(&other, V, &[seen(1, FROM - 100, -30).inactive_after(1)]);
+    w.bind_at(&other, X, &[seen(1, 1, 5)]);
+    let answer = w.ask(&[X]);
+    assert_eq!(used(&answer, 1, Y), [(FROM, FROM + 24)]);
+    assert_eq!(used(&answer, 1, Z), []);
+    assert_eq!(used(&answer, 1, V), [(FROM, -24)]);
 }

@@ -9,7 +9,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     net::IpAddr,
 };
 
@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::{
     Dai,
-    device::{DeviceRow, device_key},
+    device::{DeviceRow, decode_device_binding_key, device_key, device_prefix},
     resolve::after_compared_time,
 };
 use crate::PolicySite;
@@ -250,21 +250,31 @@ impl Call<'_> {
         Ok(entries)
     }
 
-    /// Returns the line of `ip`, reading it the first time.
-    fn read(&mut self, ip: IpAddr) -> Result<&mut Line> {
+    /// Returns the line of `ip`, read at least up to the days of the call.
+    fn begin(&mut self, ip: IpAddr) -> Result<&mut Line> {
         match self.lines.entry(ip) {
-            std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                Ok(entry.insert(self.reads.line(ip)?))
-            }
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => Ok(entry.insert(self.reads.begin(ip)?)),
         }
     }
 
+    /// Returns the line of `ip`, reading what was not read of it before.
+    fn read(&mut self, ip: IpAddr) -> Result<&mut Line> {
+        self.begin(ip)?;
+        let line = self.lines.get_mut(&ip).context("the line was not kept")?;
+        line.finish(&mut self.reads)?;
+        Ok(line)
+    }
+
     /// Reads what is stored of `device`.
-    fn known(&self, device: Uuid) -> Result<Known> {
+    ///
+    /// Of its bindings, only the keys in the device index are read here. Their
+    /// values are read with the line of the address, as far as the line needs
+    /// them.
+    fn known(&mut self, device: Uuid) -> Result<Known> {
         let reads = &self.reads;
         let (customer, snapshot) = (reads.customer, reads.snapshot);
-        let is_of_policy = |site: &str| reads.periods.iter().any(|period| period.site == site);
+        let (from, days) = (reads.range.0, reads.days);
         let mut ipv6_since: Option<i64> = None;
         // The addresses it certainly has.
         let mut ips: BTreeSet<IpAddr> = self
@@ -277,17 +287,32 @@ impl Call<'_> {
             })
             .copied()
             .collect();
-        for (site, ip, start, row) in reads.dai.device_bindings_in(snapshot, customer, device)? {
+        // Each address it had at a site of the policy, with whether it can have a
+        // claim there that starts within the days of the call or after them.
+        let mut had: BTreeMap<IpAddr, bool> = BTreeMap::new();
+        let prefix = device_prefix(customer, device);
+        for (key, _) in Dai::scan(&reads.dai.device_bindings, snapshot, &prefix)? {
+            let (_, _, site, ip, start) = decode_device_binding_key(&key)?;
             if ip.is_ipv6() {
                 ipv6_since = Some(ipv6_since.map_or(start, |since| since.min(start)));
             }
-            // Without a later binding, a binding gives no time after the day it
-            // ends on.
-            let last = reads.days.last(start, row.effective_end());
-            if is_of_policy(&site) && last >= reads.days.of(reads.range.0) {
+            let last_claim = reads
+                .periods
+                .iter()
+                .filter(|period| period.site == site && start < period.to)
+                .map(|period| start.max(period.from))
+                .max();
+            if let Some(last_claim) = last_claim {
+                *had.entry(ip).or_default() |= last_claim >= from;
+            }
+        }
+        for (ip, is_later) in had {
+            // Without such a claim, only the last one before the days counts.
+            if is_later || self.begin(ip)?.reaches(from, device, days) {
                 ips.insert(ip);
             }
         }
+        let reads = &self.reads;
         let key = device_key(customer, device);
         let fixed_ips = Dai::value_in::<DeviceRow>(snapshot, &reads.dai.devices, &key)?
             .map_or_else(BTreeSet::new, |row| row.fixed_ips);
@@ -296,7 +321,7 @@ impl Call<'_> {
             if ip.is_ipv6() && site == reads.end_site {
                 fixed_ipv6.push(ip);
             }
-            if is_of_policy(&site) {
+            if reads.periods.iter().any(|period| period.site == site) {
                 ips.insert(ip);
             }
         }

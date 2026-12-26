@@ -98,6 +98,8 @@ pub(super) struct Line {
     /// The times within the window at which `dai_resolve` gives a device at the
     /// site the policy has at the end of the window, in order, with the device.
     pub(super) bound: Vec<(Range, Uuid)>,
+    /// Whether `held`, `mixed` and `bound` are set.
+    is_finished: bool,
 }
 
 impl<'a> Reads<'a> {
@@ -203,9 +205,9 @@ impl<'a> Reads<'a> {
             })
     }
 
-    /// Reads the line of `ip` as far as it decides who has the address in the
-    /// days of the call.
-    pub(super) fn line(&mut self, ip: IpAddr) -> Result<Line> {
+    /// Reads what was declared of `ip` and its last claim that starts before the
+    /// days of the call. [`Line::finish`] reads the rest of the line.
+    pub(super) fn begin(&mut self, ip: IpAddr) -> Result<Line> {
         let sites: BTreeSet<String> = self
             .periods
             .iter()
@@ -226,12 +228,9 @@ impl<'a> Reads<'a> {
             held: Vec::new(),
             mixed: BTreeSet::new(),
             bound: Vec::new(),
+            is_finished: false,
         };
-        let (from, to) = self.range;
-        line.read_first(self, from)?;
-        line.read_to(self, to)?;
-        line.set_held(self);
-        line.set_bound(self)?;
+        line.read_first(self, self.range.0)?;
         Ok(line)
     }
 }
@@ -248,6 +247,34 @@ fn decode_binding(key: &[u8], value: &[u8]) -> Result<(i64, BindingRow)> {
 impl Line {
     fn fixed(&self, period: &Period) -> Option<Uuid> {
         self.declared.get(&period.site)?.fixed
+    }
+
+    /// Reads on as far as it decides who has the address in the days of the call,
+    /// and finds who has it, unless that was done before.
+    pub(super) fn finish(&mut self, reads: &mut Reads<'_>) -> Result<()> {
+        if !self.is_finished {
+            self.read_to(reads, reads.range.1)?;
+            self.set_held(reads);
+            self.set_bound(reads)?;
+            self.is_finished = true;
+        }
+        Ok(())
+    }
+
+    /// Returns whether the last claim that starts before `from`, the start of the
+    /// days of the call, is one of `device` that can have time in them. Any claim
+    /// before it has none.
+    ///
+    /// Only what starts before those days is looked at, so this can be asked of a
+    /// line that is not finished.
+    pub(super) fn reaches(&self, from: i64, device: Uuid, days: Days) -> bool {
+        self.claims
+            .iter()
+            .rev()
+            .find(|claim| claim.start < from)
+            // Only a later claim of the same device gives it time after the day it
+            // ends on.
+            .is_some_and(|claim| claim.device == device && claim.last_border(days) > from)
     }
 
     /// Reads the last claim that starts before `from`, and puts the position at
