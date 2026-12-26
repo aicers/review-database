@@ -432,6 +432,14 @@ impl StoredDetectionEvent {
         }
 
         if let Some(scenarios) = &filter.scenarios {
+            // Storage takes events that `validate` refuses, so an event of
+            // another model can have the detail of a scenario.
+            if !matches!(
+                event.detection_model,
+                DetectionModel::ScenarioMatch | DetectionModel::PolicyScenarioMatch
+            ) {
+                return false;
+            }
             let (Detail::ScenarioMatch(detail) | Detail::PolicyScenarioMatch(detail)) =
                 &event.detail
             else {
@@ -1545,6 +1553,53 @@ mod tests {
             assert!(!selects(&record, &scenarios(&[0, 1, 2, 3])));
             assert!(!selects(&record, &scenarios(&[])));
         }
+    }
+
+    /// Storage takes an event whose detail is not that of its model, and it is
+    /// of the model it names.
+    #[test]
+    fn scenarios_never_select_an_event_of_another_model() {
+        let (_permit, store) = setup_store();
+        let db = store.events();
+        let mut events: Vec<_> = [threat(1), policy_scenario(1), threat(1), policy_scenario(1)]
+            .map(|record| record.event)
+            .into();
+        for (event, minutes) in events.iter_mut().zip(0..) {
+            event.time = time() + jiff::SignedDuration::from_mins(minutes);
+        }
+        for event in &mut events[..2] {
+            event.detection_model = DetectionModel::WatchlistMatch;
+            assert!(event.validate().is_err());
+        }
+        for event in &events {
+            db.put(event, &stamp_of_customer(7)).unwrap();
+        }
+
+        let read = |filter: &EventFilter| -> Vec<_> {
+            let page = db
+                .read_by_arrival(filter, None, usize::MAX, usize::MAX)
+                .unwrap();
+            page.events.into_iter().map(|(_, r)| r.event).collect()
+        };
+        let count = |filter: &EventFilter| {
+            let mut models = HashMap::new();
+            for item in db.iter_forward() {
+                let (_, record) = item.unwrap();
+                record.count_detection_model(&mut models, filter).unwrap();
+            }
+            models
+        };
+        assert_eq!(read(&scenarios(&[1])), events[2..]);
+        assert_eq!(
+            count(&scenarios(&[1])),
+            HashMap::from([
+                (DetectionModel::ScenarioMatch, 1),
+                (DetectionModel::PolicyScenarioMatch, 1),
+            ])
+        );
+        // Without the condition they are read and counted as they are stored.
+        assert_eq!(read(&empty()), events);
+        assert_eq!(count(&empty())[&DetectionModel::WatchlistMatch], 2);
     }
 
     #[test]
