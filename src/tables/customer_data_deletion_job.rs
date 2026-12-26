@@ -9,7 +9,8 @@ use super::sensor_customer::CustomerSensorPeriods;
 use crate::{EXCLUSIVE, Map, Table, UniqueKey, tables::Value as ValueTrait, types::FromKeyValue};
 
 /// The stored value of a customer deletion job: its service results, its
-/// periodic time series IDs, its abandoned hosts, its endpoint IDs and its sensor periods.
+/// periodic time series IDs, its abandoned hosts, its endpoint IDs and its
+/// sensor periods.
 pub(crate) type StoredCustomerDataDeletionJob = (
     Vec<CustomerDataDeletionServiceResult>,
     Vec<String>,
@@ -314,9 +315,9 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
     /// # Errors
     ///
     /// Returns an error if the customer IDs differ, the endpoint IDs or the sensor periods of `new`
-    /// differ from those of `old`, a new service result is invalid, the new abandoned hosts are not sorted, have
-    /// duplicates or name a host outside the `Review` result, the job does not exist, the stored
-    /// value does not match `old`, or a database operation fails.
+    /// differ from those of `old`, a new service result is invalid, the new abandoned hosts are not
+    /// sorted, have duplicates or name a host outside the `Review` result, the job does not exist,
+    /// the stored value does not match `old`, or a database operation fails.
     pub fn update(
         &self,
         old: &CustomerDataDeletionJob,
@@ -334,17 +335,17 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
     ///
     /// `new` is written whole: its service results, which carry the retry's status reset, its
     /// periodic time series IDs, which may have been read again, and its abandoned hosts, which
-    /// must keep every host of `old` and may add more. Its endpoint IDs and
-    /// its sensor periods must be those of `old`.
+    /// must keep every host of `old` and may add more. Its endpoint IDs and its sensor periods must
+    /// be those of `old`.
     ///
     /// # Errors
     ///
     /// Returns an error if the customer IDs differ, the endpoint IDs or the sensor periods of `new`
-    /// differ from those of `old`, a new service result is invalid, the new abandoned hosts are not sorted, have
-    /// duplicates, name a host outside the `Review` result or leave out one of `old`'s, the service
-    /// results of `new` differ from those of `old` in length or in the service or host FQDNs at any
-    /// position, the job does not exist, the stored value does not match `old`, or a database
-    /// operation fails.
+    /// differ from those of `old`, a new service result is invalid, the new abandoned hosts are not
+    /// sorted, have duplicates, name a host outside the `Review` result or leave out one of
+    /// `old`'s, the service results of `new` differ from those of `old` in length or in the service
+    /// or host FQDNs at any position, the job does not exist, the stored value does not match
+    /// `old`, or a database operation fails.
     pub fn give_up(
         &self,
         old: &CustomerDataDeletionJob,

@@ -3400,9 +3400,9 @@ impl Store {
     /// of the names it owns, each name's resolver point after its pending
     /// observations; the range days of the names it owns, except the late
     /// subnets reported for another customer, and the late subnets reported
-    /// for this customer of every other sensor; the sends that were not finished
-    /// and began while the customer had the sensor, with all their parts, as told
-    /// below; the observations, summaries and
+    /// for this customer of every other sensor; the sends of other sensors that
+    /// were not finished and began while the customer had the sensor, with all
+    /// their parts, as told below; the observations, summaries and
     /// pending observations that name this customer of every other sensor, as
     /// one that has moved to another customer, whose earliest pending slots and
     /// resolver point, if it has one, it determines anew in the same

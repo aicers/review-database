@@ -1296,3 +1296,50 @@ fn a_deletion_checks_each_send_again_and_can_be_interrupted() {
     f.delete_dai(CUSTOMER);
     assert_eq!(f.sends(), begun(&[1, 2, 4]));
 }
+
+#[test]
+fn a_deletion_interrupted_halfway_and_made_again_leaves_the_same_rows() {
+    let prepared = || {
+        let f = setup_for(CUSTOMER);
+        for id in 1..=3 {
+            f.begin(at(0), id, at(6));
+        }
+        f.move_c(OTHER, MOVE);
+        f.cursors(&[C], at(32));
+        f.begin(BORDER, 4, at(41));
+        f.create_job(CUSTOMER);
+        f
+    };
+    // Each store draws values of its own, so not every row is the same in two.
+    let left = |f: &Fixture| {
+        let counts: Vec<usize> = f.dump().iter().map(Vec::len).collect();
+        let parts = f.rows(super::super::super::DAI_SEND_PARTS);
+        (counts, f.sends(), parts)
+    };
+    let f = prepared();
+    f.delete_dai(CUSTOMER);
+    let uninterrupted = left(&f);
+    drop(f);
+
+    // It stops after one of the sends was deleted.
+    let f = prepared();
+    set_sensor_rows_scanned_hook(Box::new(|db| {
+        let dai = Dai::open(db).unwrap();
+        let sends = dai
+            .scan_rows(&dai.slot_sends, &sensor_key(C), |_, _| Ok(true))
+            .unwrap();
+        let (key, value) = sends.first().unwrap();
+        let row: SendRow = super::super::super::deserialize(value).unwrap();
+        dai.write(|txn| dai.discard_send(txn, key, &row)).unwrap();
+        panic!("deletion interrupted");
+    }));
+    let interrupted =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.delete_dai(CUSTOMER)));
+    assert!(interrupted.is_err());
+    assert_eq!(f.sends(), begun(&[2, 3, 4]));
+
+    f.delete_dai(CUSTOMER);
+    assert_eq!(f.sends(), begun(&[4]));
+    assert_eq!(left(&f), uninterrupted);
+    f.finish(BORDER, 4);
+}

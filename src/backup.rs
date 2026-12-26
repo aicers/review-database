@@ -2040,9 +2040,9 @@ mod tests {
 
     /// A store marked with the current format that still has
     /// [`RETIRED_POLICY_AREA`], [`RETIRED_SITE_FAMILIES`],
-    /// [`RETIRED_COUNT_FAMILIES`] or [`RETIRED_JOB_FAMILY`], or that has [`RETIRED_RESPONSE_FAMILY`]
-    /// besides the current ones, is not in the current format, and fails to
-    /// open; nothing migrates it.
+    /// [`RETIRED_COUNT_FAMILIES`] or [`RETIRED_JOB_FAMILY`], or that has
+    /// [`RETIRED_RESPONSE_FAMILY`] besides the current ones, is not in the
+    /// current format, and fails to open; nothing migrates it.
     #[test]
     fn a_current_format_store_with_a_retired_family_fails_to_open() {
         let _permit = acquire_db_permit();
