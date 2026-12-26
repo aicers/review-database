@@ -66,6 +66,19 @@ fn folding_steps(f: &Fixture, run: &mut DaiRetentionRun) -> Vec<usize> {
     folded
 }
 
+/// Returns what `read` returns, and how many entries, markers of deleted rows
+/// included, the iterators of `RocksDB` pass in it.
+fn entries_passed<T>(read: impl FnOnce() -> T) -> (T, u64) {
+    let mut context = PerfContext::default();
+    set_perf_stats(PerfStatsLevel::EnableCount);
+    context.reset();
+    let result = read();
+    let passed = context.metric(PerfMetric::InternalKeySkippedCount)
+        + context.metric(PerfMetric::InternalDeleteSkippedCount);
+    set_perf_stats(PerfStatsLevel::Disable);
+    (result, passed)
+}
+
 fn summaries(f: &Fixture) -> Vec<SeenRow> {
     f.rows(tables::DAI_OBSERVATION_SUMMARIES)
         .into_iter()
@@ -248,16 +261,11 @@ fn the_search_passes_no_marker_of_another_sensor_or_kind() {
     rows.push(observation(DNS_OF_A, NOON, 1, None, CUSTOMER));
     rows.extend(observations((A, Kind::IpActivity), OLD - 10 * DAY, count));
     store_with_cursors(&f, &rows);
-    // Returns how many entries, markers included, `RocksDB` passes.
+    // Returns how many observations are found, and how many entries are passed.
     let passed = |pair: (&str, Kind)| {
         let pair = pair_key(pair.0, pair.1);
-        let mut context = PerfContext::default();
-        set_perf_stats(PerfStatsLevel::EnableCount);
-        context.reset();
-        let found = f.dai().old_observations(&pair, &pair, NOON, usize::MAX);
-        let passed = context.metric(PerfMetric::InternalKeySkippedCount)
-            + context.metric(PerfMetric::InternalDeleteSkippedCount);
-        set_perf_stats(PerfStatsLevel::Disable);
+        let (found, passed) =
+            entries_passed(|| f.dai().old_observations(&pair, &pair, NOON, usize::MAX));
         (found.unwrap().len(), passed)
     };
     // The count works.
@@ -269,6 +277,37 @@ fn the_search_passes_no_marker_of_another_sensor_or_kind() {
     assert_eq!(observation_count(&f), 1);
     assert_eq!(passed(DNS_OF_A), (0, 0));
     assert!(passed((A, Kind::IpActivity)).1 > 0);
+}
+
+#[test]
+fn a_step_passes_no_marker_of_the_steps_before_it() {
+    const FOLDED: usize = 200;
+    const STEPS: usize = 6;
+    let f = periods();
+    // All of one sensor and kind, so each step leaves its markers right before
+    // the rows of the next one.
+    let rows = observations(DNS_OF_A, OLD - 10 * DAY, STEPS * FOLDED);
+    store_with_cursors(&f, &rows);
+    let limits = StepLimits {
+        folded: FOLDED,
+        ..ONE
+    };
+    let mut run = DaiRetentionRun::with_limits(NOON, limits);
+    let passed: Vec<u64> = (1..=STEPS)
+        .map(|n| {
+            let (finished, passed) = entries_passed(|| step(&f, &mut run));
+            assert!(!finished);
+            assert_eq!(observation_count(&f), (STEPS - n) * FOLDED);
+            passed
+        })
+        .collect();
+    // The first step has no marker to pass. A later one that began at the first
+    // row of the sensor and kind would pass those of every step before it.
+    assert!(
+        passed[0] >= u64::try_from(FOLDED).unwrap() - 1,
+        "{passed:?}"
+    );
+    assert!(passed.iter().all(|count| *count <= passed[0]), "{passed:?}");
 }
 
 // ---- Failures ----

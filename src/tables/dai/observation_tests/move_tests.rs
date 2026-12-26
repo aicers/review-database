@@ -833,6 +833,76 @@ fn a_node_write_that_does_not_commit_changes_nothing() {
 }
 
 #[test]
+fn a_node_insertion_that_does_not_commit_changes_nothing() {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    f.collect_c();
+    let epoch = f.sensor_state(C).epoch;
+    let removed = node_named(f.db(), "c");
+    node_table(f.db(), at(20)).remove(removed.id).unwrap();
+    let history = || f.rows(super::super::super::SENSOR_CUSTOMERS);
+    let before = (history(), f.state_rows(), f.learned());
+    assert_ne!(before.0, []);
+    let new = node("again", OTHER, "c.example");
+    // Earlier than the one that succeeds, so that its time would show.
+    let failed_at = MOVE - 10 * MINUTE;
+
+    // Refused, as the hostname of the draft is in use.
+    let mut refused = new.clone();
+    let mut draft = refused.profile.clone().unwrap();
+    draft.hostname = "a.example".to_string();
+    refused.profile_draft = Some(draft);
+    let error = node_table(f.db(), failed_at).put(&refused).unwrap_err();
+    assert!(error.to_string().contains("already in use"), "{error:#}");
+    assert_eq!((history(), f.state_rows(), f.learned()), before);
+
+    // Failed before the commit.
+    let mut nodes = node_table(f.db(), failed_at);
+    nodes.set_before_commit_hook(Some(Box::new(|| anyhow::bail!("the disk is full"))));
+    let error = nodes.put(&new).unwrap_err();
+    assert!(error.to_string().contains("the disk is full"), "{error:#}");
+    assert_eq!((history(), f.state_rows(), f.learned()), before);
+
+    // One that commits starts the state anew, once.
+    node_table(f.db(), MOVE).put(&new).unwrap();
+    f.assert_anew(epoch + 1, MOVE, BORDER);
+    assert_ne!(history(), before.0);
+    assert_eq!(f.learned(), before.2);
+}
+
+#[test]
+fn deleting_a_customer_keeps_the_summaries_of_the_next_one() {
+    // Neither the caller nor a site names C, or the caller does.
+    for names in [vec![], vec![C.to_string()]] {
+        let f = setup();
+        f.set_enabled(OTHER, true, at(-60));
+        f.collect_c();
+        f.move_c(OTHER, MOVE);
+        f.store_slot(Kind::DnsName, BORDER, vec![dns("b", at(36), at(37), 1)]);
+        // Retention makes the summaries of both.
+        let later = at(0) + 8 * DAY;
+        f.store.dai().apply_whole_retention(later).unwrap();
+        assert_eq!(f.observations().len(), 0);
+        let summaries_of = |customer| {
+            let mut rows = f.rows(super::super::super::DAI_OBSERVATION_SUMMARIES);
+            rows.retain(|(_, value)| {
+                let row: SeenRow = super::super::super::deserialize(value).unwrap();
+                row.customer_id == customer
+            });
+            rows
+        };
+        assert_ne!(summaries_of(CUSTOMER), []);
+        let kept = summaries_of(OTHER);
+        assert_eq!(kept.len(), 1);
+
+        f.store.delete_dai_customer(CUSTOMER, &names).unwrap();
+        assert_eq!(summaries_of(CUSTOMER), []);
+        assert_eq!(summaries_of(OTHER), kept);
+        assert_eq!(f.summary_times(), [(OTHER, at(36), at(37))]);
+    }
+}
+
+#[test]
 fn deleting_a_customer_removes_what_waits_of_a_moved_sensor() {
     let f = setup();
     f.set_enabled(OTHER, true, at(-60));
