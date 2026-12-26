@@ -2838,8 +2838,8 @@
 //! evidence stored for its address. The order in which evidence is applied therefore does
 //! not matter beyond what it does for the device of a lease, but for two things: if only
 //! the end of a lease moves to an earlier time and no later lease results, as by a late
-//! Release after the last Reply, what was recorded stays; and what the size limits deleted
-//! may be missing.
+//! Release after the last Reply, what was recorded stays, until an endpoint is chosen again
+//! for an O37 it rests on; and what the size limits deleted may be missing.
 //!
 //! A DUID keeps at most 16 devices, and at most 8 leases for each device, reason, device
 //! of the lease, MAC and whether that was shared. Beyond that the devices and leases with

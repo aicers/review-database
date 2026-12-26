@@ -377,6 +377,20 @@ pub(super) struct Kept {
     /// The slots from `from` on in which the lease has a Reply, which the evidence tells
     /// of.
     pub(super) replies: BTreeSet<i64>,
+    /// The MACs and slots of the O37s of the address whose result was chosen again. If
+    /// one of the slots that would stay rests on such an O37, none stays.
+    pub(super) chosen_again: BTreeSet<([u8; 6], i64)>,
+}
+
+impl Kept {
+    fn has(&self, slot: i64) -> bool {
+        (self.from..self.until).contains(&slot)
+    }
+
+    /// Returns whether a slot that stays may rest on an O37 whose result was chosen again.
+    pub(super) fn is_chosen_again(&self) -> bool {
+        self.chosen_again.iter().any(|(_, slot)| self.has(*slot))
+    }
 }
 
 /// What the rows of a lease become.
@@ -398,7 +412,9 @@ pub(super) struct LeaseChange {
 pub(super) type LastExclusion<'f> = &'f mut dyn FnMut(&str, [u8; 6]) -> Result<Option<i64>>;
 
 /// Takes the rows of `lease` from `rows` and returns what `kept` says stays of them. An
-/// O37 from before an exclusion of its MAC does not.
+/// O37 from before an exclusion of its MAC does not, and nothing does if the result of an
+/// O37 it rests on was chosen again: moving its slots would not bring back those that were
+/// pushed out.
 fn take_kept(
     rows: &mut DuidRows,
     lease: &LeaseId,
@@ -420,11 +436,18 @@ fn take_kept(
             None => None,
         };
         let slots = slots.filtered(|slot| {
-            (kept.from..kept.until).contains(&slot)
+            kept.has(slot)
                 && excluded.is_none_or(|excluded| excluded < slot)
                 && !(sighting.reason == Reason::Shown && kept.replies.contains(&slot))
         });
         if let Some(slots) = slots {
+            let is_chosen_again = sighting.mac.is_some_and(|mac| {
+                let mut slots = slots.iter();
+                slots.any(|slot| kept.chosen_again.contains(&(mac, slot)))
+            });
+            if is_chosen_again {
+                return Ok(LeaseSightings::new());
+            }
             stays.insert(sighting, slots);
         }
     }

@@ -15,7 +15,9 @@
 //!
 //! One thing stays although the evidence no longer tells it: where the end of a lease
 //! moved to an earlier time and no later lease results, as by a late Release after the
-//! last Reply, what was recorded after the new end ([`Kept`]).
+//! last Reply, what was recorded after the new end ([`Kept`]). Once the result of an O37
+//! that this rests on is chosen again, the lease is written from the evidence within its
+//! bounds like any other, and none of it stays.
 //!
 //! # What a lease shows
 //!
@@ -134,6 +136,23 @@ fn o37_mark(
     (order, last, row): &StoredEvidence,
 ) -> (OrderKey, i64, Option<ArpDecision>, Option<MacChoice>) {
     (*order, *last, row.arp, row.choice)
+}
+
+/// Returns the MAC and the slot of each O37 whose result is another one in `after` than in
+/// `before`, both evidence of one address that [`lease_evidence`] returned, in order.
+fn chosen_again(before: &[StoredEvidence], after: &[StoredEvidence]) -> BTreeSet<([u8; 6], i64)> {
+    let is_changed = |(order, _, row): &&StoredEvidence| {
+        before
+            .binary_search_by_key(order, |(order, ..)| *order)
+            .ok()
+            .and_then(|nth| before.get(nth))
+            .is_some_and(|(.., earlier)| earlier.choice != row.choice)
+    };
+    after
+        .iter()
+        .filter(is_changed)
+        .filter_map(|(.., row)| Some((sighted(row)?.mac_bytes(), row.slot_start)))
+        .collect()
 }
 
 /// Returns whether `a` and `b` are of one client and started at one time.
@@ -271,6 +290,7 @@ impl Env<'_> {
     ) -> Result<()> {
         let evidence = self.lease_evidence_now(&address.site, address.ip)?;
         let (old, new) = (leases_of(&address.before), leases_of(&evidence));
+        let chosen_again = chosen_again(&address.before, &evidence);
         let id = |lease: &Lease<'_>| LeaseId {
             site: address.site.clone(),
             ip: address.ip,
@@ -286,7 +306,7 @@ impl Env<'_> {
         for (nth, lease) in new.iter().enumerate() {
             let next = new.get(nth.saturating_add(1));
             let before = old.iter().find(|other| is_same_lease(other, lease));
-            let mut stays = false;
+            let mut stays = None;
             if let Some(before) = before {
                 let replies = || lease.replies.iter().map(reply_mark);
                 let seen = || seen_during(&evidence, lease).map(o37_mark);
@@ -294,10 +314,15 @@ impl Env<'_> {
                 let is_cut = next.is_some_and(|next| next.start < before.end);
                 let adds_only = is_part_of(before.replies.iter().map(reply_mark), replies())
                     && is_part_of(seen_before(), seen());
-                stays = adds_only && !is_cut;
+                if adds_only && !is_cut {
+                    stays = Some(Kept {
+                        chosen_again: chosen_again.clone(),
+                        ..kept(lease, next)?
+                    });
+                }
                 let is_next_new =
                     next.is_some_and(|next| !old.iter().any(|other| is_same_lease(other, next)));
-                if stays
+                if stays.as_ref().is_some_and(|kept| !kept.is_chosen_again())
                     && !is_next_new
                     && lease.end <= before.end
                     && before.replies.len() == lease.replies.len()
@@ -308,11 +333,7 @@ impl Env<'_> {
                 }
             }
             let change = LeaseChange {
-                kept: if stays {
-                    Some(kept(lease, next)?)
-                } else {
-                    None
-                },
+                kept: stays,
                 ..self.sightings_in(&address.site, lease, (&evidence, &address.recorded), known)?
             };
             let of_duid = changes.entry(lease.client.0.to_vec()).or_default();
@@ -389,6 +410,7 @@ impl Env<'_> {
                             from: i64::MIN,
                             until: i64::MAX,
                             replies: BTreeSet::new(),
+                            chosen_again: BTreeSet::new(),
                         }),
                         ..LeaseChange::default()
                     }
@@ -607,6 +629,7 @@ fn kept(lease: &Lease<'_>, next: Option<&Lease<'_>>) -> Result<Kept> {
             .map(|reply| reply.row.slot_start)
             .take_while(|slot| from <= *slot)
             .collect(),
+        chosen_again: BTreeSet::new(),
     })
 }
 

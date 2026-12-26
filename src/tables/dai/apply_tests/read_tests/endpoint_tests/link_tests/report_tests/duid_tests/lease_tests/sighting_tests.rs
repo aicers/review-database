@@ -751,6 +751,56 @@ fn choosing_again_changes_the_rows_of_the_lease() {
 }
 
 #[test]
+fn choosing_again_takes_back_what_a_late_release_left() {
+    // Whether what is chosen again for is what was left, or an O37 after the lease that
+    // nothing recorded.
+    for was_left in [true, false] {
+        let mut w = office();
+        for n in [2, 3] {
+            w.joins(n.into(), &[wired(n, Y)], -300);
+        }
+        for n in [1, 4, DOCK] {
+            w.applied(A, &lease(n, X, -200, 86_400));
+        }
+        let holder = w.owner(1);
+        let gives = |time| w.gives(&o31(DaiDhcpv6Msg::Reply, 1, Some(1), V, time));
+        let seen = if was_left { DOCK } else { 4 };
+        let other = w.owner(seen);
+        gives(0);
+        w.seen(seen, Claimed, 12);
+        w.seen(seen, Claimed, 22);
+        // Both slots are after the end of the lease now, and stay.
+        w.gives(&o31(DaiDhcpv6Msg::Release, 1, None, V, 5));
+        if !was_left {
+            w.seen(DOCK, Claimed, 26);
+        }
+        w.run(28);
+        let pair = Some(vec![Evidence::SameDhcpv6Lease]);
+        assert_eq!(w.evidence_of([holder, other]), pair, "{was_left}");
+        // The adapter turns out to be one that both used.
+        for n in [2, 3] {
+            w.nics(n, &[wired(u8::try_from(n).unwrap(), Y), wired(DOCK, V)], 30);
+        }
+        w.told(2, V, 5, 35);
+        w.process(&[2, 3], m(40));
+        for time in if was_left { vec![12, 22] } else { vec![26] } {
+            assert!(w.evidence_at(V, time).choice.unwrap().is_shared());
+        }
+        w.run(45);
+        let pair = pair.filter(|_| !was_left);
+        assert_eq!(w.evidence_of([holder, other]), pair, "{was_left}");
+        // The lease shows its own device, and nothing after its end that changed.
+        let rows = w.rows_of(DAI_DUID_SIGHTINGS, CUSTOMER);
+        assert_eq!(rows.len(), if was_left { 1 } else { 2 });
+        for (key, _) in rows {
+            let sighting = decode_sighting_key(&key).unwrap().1.0;
+            assert!(!sighting.shared);
+            assert!(sighting.device == holder || !was_left);
+        }
+    }
+}
+
+#[test]
 fn a_device_that_two_duids_pair_is_in_no_pair() {
     let w = office();
     let place = Place::new(&w, 0).known(&[1, 2]);
