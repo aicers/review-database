@@ -98,7 +98,7 @@ use super::{
 use crate::{
     Agent, AgentConfig, AgentKind, EXCLUSIVE, Indexable, IndexedMap, IndexedMapUpdate,
     IndexedTable, Iterable, Map, NodeTable, Table, TimeSeriesType,
-    collections::Indexed,
+    collections::{Indexed, KeyIndex},
     detection_model::time_series_source_ids,
     model::ClusteringMethod,
     time_series_type::{find as find_time_series_type, time_series_types},
@@ -1071,6 +1071,38 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
         };
         self.put_row(txn, &policy)?;
         Ok(Some(policy))
+    }
+
+    /// Returns the policy `id` as `snapshot` holds it, or `None` if no policy has
+    /// the ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub(crate) fn get_in_snapshot(
+        &self,
+        snapshot: &rocksdb::SnapshotWithThreadMode<'_, OptimisticTransactionDB>,
+        id: u32,
+    ) -> Result<Option<TimeSeriesGenerationPolicy>> {
+        let cf = self.indexed_map.cf();
+        let Some(index) = snapshot
+            .get_cf(cf, [])
+            .context("cannot read the time series generation policy index")?
+        else {
+            return Ok(None);
+        };
+        let index = KeyIndex::from_bytes(index)?;
+        let Some(key) = index.get(id)? else {
+            return Ok(None);
+        };
+        snapshot
+            .get_cf(
+                cf,
+                TimeSeriesGenerationPolicy::make_indexed_key(Cow::Borrowed(key), id),
+            )
+            .with_context(|| format!("cannot read time series generation policy {id}"))?
+            .map(|value| super::deserialize(&value))
+            .transpose()
     }
 
     /// Returns each policy's id with all of the policy's sensors, in the

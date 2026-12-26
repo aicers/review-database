@@ -347,9 +347,9 @@
 //! states it writes and the ones a settings save, a site removal or a
 //! customer's deletion removes never cross; see `coverage`.
 //!
-//! The reads that answer operators and lookups (`resolve`, `device_read`
-//! and `status`, on the state `view` loads, `host_read`, `name_read` and
-//! `coverage`) read
+//! The reads that answer operators and lookups (`resolve`, `device_read`,
+//! `status` and `occupancy`, on the state `view` loads, `host_read`, `name_read`
+//! and `coverage`) read
 //! through one database [`Snapshot`] each instead of a transaction, so each
 //! answers from one consistent state. Active query operations instead use optimistic transaction
 //! snapshots. Their site writes also take the customer policy guard and a global
@@ -412,6 +412,7 @@ mod netbios;
 mod network_site;
 mod observation;
 mod observed;
+mod occupancy;
 mod operator;
 mod policy_site;
 mod port_alert;
@@ -529,6 +530,7 @@ pub use self::netbios::{DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms};
 pub use self::network_site::{DAI_NETWORK_SITES_MAX_ROWS, DaiNetworkSite, DaiNetworkSites};
 pub use self::observation::{DaiBatchError, DaiStoreOutcome};
 pub use self::observed::{DaiDhcpFingerprint, DaiObservedAttribute};
+pub use self::occupancy::DaiDeviceOccupancyError;
 pub use self::operator::{
     DAI_IMPORT_MAX_ROWS, DAI_STATE_CHANGE_MAX_DEVICES, DaiActivityChange, DaiDeviceError,
     DaiIdentifier, DaiIdentifierKind, DaiImportOutcome, DaiImportRow, DaiImportRowError,
