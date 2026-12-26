@@ -456,6 +456,40 @@ fn existing_origins_keep_their_serialized_discriminants() {
 }
 
 #[test]
+fn malformed_manual_revisions_refuse_reads_and_changes_without_losing_data() {
+    let t = setup_store();
+    let store = t.store();
+    store
+        .insert_indicator_list(&new_list("manual", LINE_DEFINITION))
+        .unwrap();
+    edit(store, "manual", |e| apply_manual(e, 1, 5));
+    let db = store.states.db();
+    let cf = db
+        .cf_handle(tables::INDICATOR_LIST_MANUAL_REVISIONS)
+        .unwrap();
+    for length in [0, 7, 9] {
+        db.put_cf(cf, b"manual", vec![0; length]).unwrap();
+        let before = all_rows(store);
+        assert!(store.indicator_list("manual").is_err());
+        assert!(store.indicator_lists().is_err());
+        let mut called = false;
+        assert!(
+            store
+                .update_indicator_list("manual", |e| {
+                    called = true;
+                    apply_manual(e, 2, 6)?;
+                    e.raise_push_revision();
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!called);
+        assert!(store.remove_indicator_list("manual", true).is_err());
+        assert_eq!(all_rows(store), before);
+    }
+}
+
+#[test]
 fn a_push_revision_overflow_rolls_back_recording_and_removal() {
     let t = setup_store();
     let store = t.store();
