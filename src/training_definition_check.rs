@@ -2528,6 +2528,16 @@ mod tests {
             "host_daily_rdp",
             "host_daily_external_inbound",
             "server_daily_external_rdp",
+            "network_daily_activity_source",
+            "network_daily_activity_destination",
+            "network_daily_sent_bytes",
+            "network_daily_response_bytes",
+            "network_daily_dns",
+            "network_daily_rdp_destination",
+            "network_daily_rdp_source",
+            "network_daily_http",
+            "network_daily_tls_source",
+            "network_daily_tls_destination",
             "http_url",
         ] {
             let table = with(
