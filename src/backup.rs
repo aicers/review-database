@@ -1361,7 +1361,7 @@ mod tests {
                                       \"dai active query ips\", \"dai active query range guard\", \
                                       \"dai active query settings\", \"dai active query sites\", \
                                       \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
-                                      \"dai bindings\", \"dai catchup gaps\", \
+                                      \"dai bindings\", \
                                       \"dai change feed\", \"dai change feed heads\", \
                                       \"dai check account matches\", \"dai check matches\", \"dai check settings\", \"dai check state\", \
                                       \"dai classification pack archives\", \
@@ -1383,6 +1383,7 @@ mod tests {
                                       \"dai range ignores\", \"dai range subnets\", \
                                       \"dai relay sites\", \"dai resolver points\", \
                                       \"dai send parts\", \
+                                      \"dai sensor departures\", \"dai sensor gaps\", \
                                       \"dai sensor kind state\", \"dai sensor site history\", \
                                       \"dai sensor state\", \"dai services\", \
                                       \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \
@@ -1548,6 +1549,15 @@ mod tests {
     /// order of [`COUNT_FAMILIES`]. Their rows cannot be read any more.
     const RETIRED_COUNT_FAMILIES: [&str; 2] =
         ["engine exclusion counts", "signature truncation daily"];
+    /// The family of the evidence gaps of each customer, which every backup of
+    /// the `0.105.0` release and earlier lacks.
+    const SENSOR_GAP_FAMILY: &str = "dai sensor gaps";
+    /// The family that held them until then, without a customer. Its rows cannot
+    /// be read any more.
+    const RETIRED_GAP_FAMILY: &str = "dai catchup gaps";
+    /// The family of the times in which customers had sensors they lost, which
+    /// every backup of the `0.105.0` release and earlier lacks.
+    const SENSOR_DEPARTURE_FAMILY: &str = "dai sensor departures";
     /// The family of the removed triage responses, which every backup of the
     /// `0.104.0` release and earlier has.
     const RETIRED_RESPONSE_FAMILY: &str = "triage response";
@@ -1557,10 +1567,10 @@ mod tests {
     /// The family that held them until then, without the periods of the sensors.
     /// Its rows cannot be read any more.
     const RETIRED_JOB_FAMILY: &str = "customer deletion jobs";
-    /// [`RETIRED_JOB_FAMILY`], [`RETIRED_SITE_FAMILIES`],
+    /// [`RETIRED_JOB_FAMILY`], [`RETIRED_GAP_FAMILY`], [`RETIRED_SITE_FAMILIES`],
     /// [`RETIRED_COUNT_FAMILIES`] and [`RETIRED_RESPONSE_FAMILY`], quoted and in
     /// the order a refusal lists them.
-    const UNEXPECTED_FAMILIES: &str = "\"customer deletion jobs\", \
+    const UNEXPECTED_FAMILIES: &str = "\"customer deletion jobs\", \"dai catchup gaps\", \
                                        \"dai sensor sites\", \"dai sites\", \
                                        \"engine exclusion counts\", \
                                        \"signature truncation daily\", \
@@ -1572,7 +1582,10 @@ mod tests {
             .into_iter()
             .zip(RETIRED_SITE_FAMILIES)
             .chain(COUNT_FAMILIES.into_iter().zip(RETIRED_COUNT_FAMILIES))
-            .chain([(JOB_FAMILY, RETIRED_JOB_FAMILY)])
+            .chain([
+                (JOB_FAMILY, RETIRED_JOB_FAMILY),
+                (SENSOR_GAP_FAMILY, RETIRED_GAP_FAMILY),
+            ])
             .find_map(|(current, retired)| (current == name).then_some(retired))
             .unwrap_or(name)
     }
@@ -1611,6 +1624,8 @@ mod tests {
         names.extend(NDP_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(SITE_FAMILIES.map(|name| format!("\"{name}\"")));
         names.push(format!("\"{SENSOR_CUSTOMER_FAMILY}\""));
+        names.push(format!("\"{SENSOR_GAP_FAMILY}\""));
+        names.push(format!("\"{SENSOR_DEPARTURE_FAMILY}\""));
         names.extend(COUNT_FAMILIES.map(|name| format!("\"{name}\"")));
         names.push(format!("\"{JOB_FAMILY}\""));
         // As the names sort, not the quoted ones: one can start another.
@@ -2235,7 +2250,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 203);
+        assert_eq!(MAP_NAMES.len(), 204);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2265,6 +2280,7 @@ mod tests {
                     || *name == PACKET_HOLD_FAMILY
                     || NDP_FAMILIES.contains(name)
                     || *name == SENSOR_CUSTOMER_FAMILY
+                    || *name == SENSOR_DEPARTURE_FAMILY
                 {
                     return false;
                 }
@@ -2326,6 +2342,8 @@ mod tests {
         missing.extend(SITE_FAMILIES);
         missing.push(SENSOR_CUSTOMER_FAMILY);
         missing.push(JOB_FAMILY);
+        missing.push(SENSOR_GAP_FAMILY);
+        missing.push(SENSOR_DEPARTURE_FAMILY);
         missing.push(ENGINE_EXCLUSION_REPORTS);
         missing.sort_unstable();
         let missing = missing
@@ -2347,8 +2365,9 @@ mod tests {
 
         let expected = format!(
             "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [\"{RETIRED_JOB_FAMILY}\", \"dai sensor sites\", \"dai sites\", \"engine exclusion counts\", \
-             \"{RETIRED_RESPONSE_FAMILY}\"], missing column families [{missing}]; nothing was restored"
+             families [\"{RETIRED_JOB_FAMILY}\", \"{RETIRED_GAP_FAMILY}\", \"dai sensor sites\", \
+             \"dai sites\", \"engine exclusion counts\", \"{RETIRED_RESPONSE_FAMILY}\"], \
+             missing column families [{missing}]; nothing was restored"
         );
         let err = store
             .write()
@@ -2378,7 +2397,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // Every family group, one after the other.
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 203);
+        assert_eq!(MAP_NAMES.len(), 204);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2408,6 +2427,7 @@ mod tests {
                     || *name == PACKET_HOLD_FAMILY
                     || NDP_FAMILIES.contains(name)
                     || *name == SENSOR_CUSTOMER_FAMILY
+                    || *name == SENSOR_DEPARTURE_FAMILY
                 {
                     return false;
                 }
@@ -2467,6 +2487,8 @@ mod tests {
         missing.extend(SITE_FAMILIES);
         missing.push(SENSOR_CUSTOMER_FAMILY);
         missing.push(JOB_FAMILY);
+        missing.push(SENSOR_GAP_FAMILY);
+        missing.push(SENSOR_DEPARTURE_FAMILY);
         missing.extend(COUNT_FAMILIES);
         missing.sort_unstable();
         let missing = missing
@@ -2517,7 +2539,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 203);
+        assert_eq!(MAP_NAMES.len(), 204);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2542,6 +2564,7 @@ mod tests {
                     || *name == PACKET_HOLD_FAMILY
                     || NDP_FAMILIES.contains(name)
                     || *name == SENSOR_CUSTOMER_FAMILY
+                    || *name == SENSOR_DEPARTURE_FAMILY
                 {
                     return false;
                 }
@@ -2610,7 +2633,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 203);
+        assert_eq!(MAP_NAMES.len(), 204);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2635,6 +2658,7 @@ mod tests {
                     || *name == PACKET_HOLD_FAMILY
                     || NDP_FAMILIES.contains(name)
                     || *name == SENSOR_CUSTOMER_FAMILY
+                    || *name == SENSOR_DEPARTURE_FAMILY
                 {
                     return false;
                 }
@@ -2726,6 +2750,7 @@ mod tests {
                     || *name == PACKET_HOLD_FAMILY
                     || NDP_FAMILIES.contains(name)
                     || *name == SENSOR_CUSTOMER_FAMILY
+                    || *name == SENSOR_DEPARTURE_FAMILY
                 {
                     return false;
                 }
@@ -2760,7 +2785,7 @@ mod tests {
              \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \"dai device classification\", \
              \"dai domains\", \"dai duid devices\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"engine exclusion reports\", \"packet_holds\", \"sensor_customers\", \"signature truncation sums\"]; nothing \
+             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"engine exclusion reports\", \"packet_holds\", \"sensor_customers\", \"signature truncation sums\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2805,6 +2830,7 @@ mod tests {
                     || *name == PACKET_HOLD_FAMILY
                     || NDP_FAMILIES.contains(name)
                     || *name == SENSOR_CUSTOMER_FAMILY
+                    || *name == SENSOR_DEPARTURE_FAMILY
                 {
                     return false;
                 }
@@ -2838,7 +2864,7 @@ mod tests {
              \"dai coverage daily\", \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \
              \"dai domains\", \"dai duid devices\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"engine exclusion reports\", \"packet_holds\", \"sensor_customers\", \"signature truncation sums\"]; nothing was restored"
+             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"engine exclusion reports\", \"packet_holds\", \"sensor_customers\", \"signature truncation sums\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);
@@ -3468,7 +3494,7 @@ mod tests {
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
              families [{UNEXPECTED_FAMILIES}], missing column families \
-             [\"{JOB_FAMILY}\", \"dai customer sites\", \"dai sensor site history\", \
+             [\"{JOB_FAMILY}\", \"dai customer sites\", \"dai sensor gaps\", \"dai sensor site history\", \
              \"engine exclusion reports\", \"signature truncation sums\"]; nothing was restored"
         );
         let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -3524,6 +3550,37 @@ mod tests {
         assert_eq!(error.to_string(), expected);
         assert_eq!(counts(), stored);
         assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    /// The gaps of the sensors have their customer in the key, so a backup from
+    /// before is refused, and the gaps stay as they are.
+    #[test]
+    fn online_restore_refuses_a_backup_with_the_gaps_without_customers() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        let families: Vec<&str> = MAP_NAMES
+            .into_iter()
+            .filter(|name| *name != SENSOR_DEPARTURE_FAMILY)
+            .map(|name| match name {
+                SENSOR_GAP_FAMILY => RETIRED_GAP_FAMILY,
+                name => name,
+            })
+            .collect();
+        assert_eq!(families.len(), MAP_NAMES.len() - 1);
+        add_backup_with_families(backup.path(), &families);
+        let before = RestoreState::read(&store, data.path(), backup.path());
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
+                 families [\"dai catchup gaps\"], missing column families \
+                 [\"dai sensor departures\", \"dai sensor gaps\"]; nothing was restored"
+            )
+        );
         assert_still_open(&store, data.path(), backup.path(), &before);
     }
 

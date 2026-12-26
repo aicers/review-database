@@ -56,8 +56,9 @@ use super::{
     CustomerSensors, Dai, DaiSettings, KeyReader, KeyWriter, ROWS_PER_TRANSACTION, RawRow, Txn,
     cursor::{CursorRow, DAY, RECENT_DAYS, date_of, decode_pair_key, pair_key},
     customer_key,
+    lost_sensor::decode_departure_key,
     observation::{
-        ActivityRow, DaiCounterKind, ObservationRow, PER_SLOT_AGE, SeenRow, SendRow,
+        ActivityRow, DaiCounterKind, GapRow, ObservationRow, PER_SLOT_AGE, SeenRow, SendRow,
         decode_counter_key, decode_observation_key, decode_pending_key, summary_key,
     },
     sensor_key,
@@ -146,14 +147,6 @@ impl Default for StepLimits {
 pub(super) struct ExpiryLimits {
     pub(super) visited: usize,
     pub(super) deleted: usize,
-}
-
-impl ExpiryLimits {
-    /// The whole table at once.
-    const NONE: Self = Self {
-        visited: usize::MAX,
-        deleted: usize::MAX,
-    };
 }
 
 /// What a run holds from its first step on.
@@ -313,9 +306,7 @@ impl Dai<'_> {
                 Place::Gaps
             }
             Place::Gaps => {
-                let end = |value: &[u8]| super::super::deserialize::<i64>(value);
-                let limits = ExpiryLimits::NONE;
-                self.delete_expired_of_sensors(&self.catchup_gaps, starts, end, limits, &mut None)?;
+                self.expire_sensor_gaps(starts)?;
                 Place::HostRows
             }
             Place::HostRows => {
@@ -456,6 +447,19 @@ impl Dai<'_> {
             *from = rest;
         }
         Ok(is_end)
+    }
+
+    /// Deletes the gaps, and the times in which customers had sensors they lost,
+    /// that ended before the start of the history period of their customer,
+    /// whoever has the sensor now.
+    fn expire_sensor_gaps(&self, starts: &HistoryStarts) -> Result<()> {
+        self.delete_expired(&self.sensor_gaps, starts, |value| {
+            Ok(super::super::deserialize::<GapRow>(value)?.end)
+        })?;
+        self.delete_where(&self.sensor_departures, |key, _| {
+            let (customer, _, until) = decode_departure_key(key)?;
+            Ok(until < starts.of(customer))
+        })
     }
 
     /// Deletes every row of `map` that `expired` selects, each read for
@@ -789,7 +793,6 @@ impl Dai<'_> {
         let maps = [
             &self.slot_sends,
             &self.send_parts,
-            &self.catchup_gaps,
             &self.sensor_kind_state,
             &self.summaries,
         ];

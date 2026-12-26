@@ -271,7 +271,11 @@ fn setup() -> Fixture {
         ("s1", CUSTOMER, "s.example"),
         ("s2", OTHER, "s2.example"),
     ] {
-        store.node_map().put(&node(name, customer, host)).unwrap();
+        // Before anything a test does, so that it can move a sensor at a time of
+        // its own.
+        let mut nodes = store.node_map();
+        nodes.set_clock(NOON - 100 * DAY);
+        nodes.put(&node(name, customer, host)).unwrap();
     }
     // The node table refuses a hostname in use, so the second node giving
     // the shared name is written as a stored row would hold it.

@@ -11,6 +11,9 @@
 //! in, the UTC day it is in, and all slots and days before them are collected
 //! for nobody once the sensor has moved.
 //!
+//! What a customer that loses a sensor keeps of it, its evidence gaps, is written
+//! before that, in the same transaction; see `lost_sensor`.
+//!
 //! The pending observations and the summaries can be many, so the node write
 //! leaves them alone. Each names its customer, and whoever reads one compares it.
 
@@ -20,7 +23,6 @@ use serde::{Deserialize, Serialize};
 use super::{
     Dai, FIVE_MINUTES, KINDS, SensorState, Txn,
     cursor::{CursorRow, DAY, pair_key, slot_floor},
-    sensor_key,
 };
 
 /// The last move of a sensor name to another customer.
@@ -83,7 +85,8 @@ impl Dai<'_> {
     /// It stores the move, increments the configuration epoch, sets every existing
     /// cursor row to the border as one that is created there, sets the first
     /// cursor time, if there is one, to `time`, and clears the last record and
-    /// store times and the catch-up gaps. It reads no observation.
+    /// store times and the last removal. It reads no observation, and leaves the gaps, each of which
+    /// names its customer.
     ///
     /// A store of a part that finishes a send writes the sensor state, and a
     /// creation of a cursor row reads the missing row for update, so either
@@ -101,15 +104,13 @@ impl Dai<'_> {
         state.last_store_time = None;
         state.first_cursor_time = state.first_cursor_time.map(|_| time);
         state.moved = Some(moved);
+        state.removed = None;
         self.put_sensor_state(txn, sensor, &state)?;
         for kind in KINDS {
             if self.cursor_in(txn, sensor, kind)?.is_some() {
                 self.put_cursor(txn, sensor, kind, &CursorRow::at(moved.border)?)?;
             }
             Self::delete_row(txn, &self.sensor_kind_state, &pair_key(sensor, kind))?;
-        }
-        for (gap, _) in Self::scan(&self.catchup_gaps, txn, &sensor_key(sensor))? {
-            Self::delete_row(txn, &self.catchup_gaps, &gap)?;
         }
         Ok(())
     }

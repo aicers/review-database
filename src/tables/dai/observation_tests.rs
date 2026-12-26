@@ -16,7 +16,7 @@ use tempfile::TempDir;
 use super::cursor::{CursorRow, DAY, date_of, pair_key, slot_floor};
 use super::hash::identifier_hash;
 use super::observation::{
-    ActivityRow, DaiCounterKind, ObservationRow, SeenRow, decode_observation_key,
+    ActivityRow, DaiCounterKind, GapRow, ObservationRow, SeenRow, decode_observation_key,
     decode_pending_key, observation_key, pending_key, summary_key,
 };
 use super::*;
@@ -45,7 +45,7 @@ const GONE: &str = "piglet.g.example";
 /// A name nodes of both customers give, so not a customer sensor.
 const SHARED: &str = "piglet.s.example";
 /// The DAI column families.
-const FAMILIES: [&str; 18] = [
+const FAMILIES: [&str; 19] = [
     super::super::DAI_CUSTOMER_SETTINGS,
     super::super::DAI_RELAY_SITES,
     super::super::DAI_SENSOR_SITE_HISTORY,
@@ -56,7 +56,8 @@ const FAMILIES: [&str; 18] = [
     super::super::DAI_CURSORS,
     super::super::DAI_SLOT_SENDS,
     super::super::DAI_SEND_PARTS,
-    super::super::DAI_CATCHUP_GAPS,
+    super::super::DAI_SENSOR_GAPS,
+    super::super::DAI_SENSOR_DEPARTURES,
     super::super::DAI_SENSOR_KIND_STATE,
     super::super::DAI_COUNTERS,
     super::super::DAI_EARLIEST_PENDING,
@@ -327,9 +328,15 @@ impl Fixture {
             .unwrap()
     }
 
+    /// Returns the gaps of [`CUSTOMER`].
     fn gaps(&self, sensor: &str, kind: Kind) -> Vec<(i64, i64)> {
+        self.gaps_of(CUSTOMER, sensor, kind)
+    }
+
+    fn gaps_of(&self, customer: u32, sensor: &str, kind: Kind) -> Vec<(i64, i64)> {
         let dai = self.dai();
-        dai.read(|txn| dai.gaps_in(txn, sensor, kind)).unwrap()
+        dai.read(|txn| dai.gaps_in(txn, customer, sensor, kind))
+            .unwrap()
     }
 
     fn counter(&self, customer: u32, counter: DaiCounterKind, now: i64) -> u64 {
@@ -2332,7 +2339,7 @@ fn a_second_catch_up_skip_counts_each_slot_once() {
 }
 
 /// A write that races a catch-up skip on the gap starting at `at(0)`,
-/// committed straight to the catch-up gap family.
+/// committed straight to the family of the gaps.
 #[derive(Clone, Copy, Debug)]
 enum GapRace {
     Delete,
@@ -2355,7 +2362,7 @@ fn first_skip_done(f: &Fixture) -> (DaiObservationBatch, Box<[u8]>) {
         3
     );
     let [(key, _)] = f
-        .rows(super::super::DAI_CATCHUP_GAPS)
+        .rows(super::super::DAI_SENSOR_GAPS)
         .try_into()
         .expect("one gap row");
     let mut second = f.batch(A, Kind::DnsName, at(30), Vec::new());
@@ -2367,12 +2374,16 @@ fn first_skip_done(f: &Fixture) -> (DaiObservationBatch, Box<[u8]>) {
 fn gap_race(race: GapRace, key: Box<[u8]>) -> TestHook {
     Box::new(move |db| {
         let cf = db
-            .cf_handle(super::super::DAI_CATCHUP_GAPS)
-            .expect("the catch-up gap family exists");
+            .cf_handle(super::super::DAI_SENSOR_GAPS)
+            .expect("the family of the gaps exists");
         match race {
             GapRace::Delete => db.delete_cf(cf, &key).unwrap(),
             GapRace::Shorten => db
-                .put_cf(cf, &key, super::super::serialize(&at(11)).unwrap())
+                .put_cf(
+                    cf,
+                    &key,
+                    super::super::serialize(&GapRow::everywhere(at(11))).unwrap(),
+                )
                 .unwrap(),
         }
     })
@@ -2695,7 +2706,6 @@ fn sensor_rows(f: &Fixture, sensor: &str) -> Vec<RawRow> {
         super::super::DAI_CURSORS,
         super::super::DAI_SLOT_SENDS,
         super::super::DAI_SEND_PARTS,
-        super::super::DAI_CATCHUP_GAPS,
         super::super::DAI_SENSOR_KIND_STATE,
         super::super::DAI_EARLIEST_PENDING,
         super::super::DAI_OBSERVATIONS,

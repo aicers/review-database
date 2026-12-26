@@ -654,8 +654,8 @@ pub(super) fn every_row() -> Fixture {
     f.store_rows(&dated_rows(date - 30, hour));
     f.store_rows(&dated_rows(date - 31, hour - HOUR));
     for (sensor, days) in [(A, 90), (D, 180), (E, 365), (SHARED, 180), (GONE, 180)] {
-        f.store_rows(&sensor_rows(sensor, 101, NOON - days * DAY));
-        f.store_rows(&sensor_rows(sensor, 102, NOON - days * DAY - 1));
+        f.store_rows(&[summary_row(sensor, 101, NOON - days * DAY)]);
+        f.store_rows(&[summary_row(sensor, 102, NOON - days * DAY - 1)]);
     }
     f.store_rows(&observation_rows());
     store_devices(&f);

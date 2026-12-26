@@ -739,11 +739,12 @@ fn active_read_helpers_keep_the_callers_snapshot() {
     let dai = f.dai();
     let snapshot = dai.db.snapshot();
     let view = dai.customer_view(&snapshot, CUSTOMER).unwrap();
+    let collections = dai.collections(&snapshot, &view).unwrap();
     let before_ip = dai
         .ip_active_query_in(&snapshot, &view, &f.site, ip("10.0.0.1"), NOW)
         .unwrap();
     let before_site = dai
-        .site_active_query_in(&snapshot, CUSTOMER, &f.site, NOW)
+        .site_active_query_in(&snapshot, &view, &collections, &f.site, NOW)
         .unwrap();
     f.round(NOW, &[named("10.0.0.1", "new")]);
     f.deleting(&[CustomerDataDeletionStatus::Failed]);
@@ -753,7 +754,7 @@ fn active_read_helpers_keep_the_callers_snapshot() {
         before_ip
     );
     assert_eq!(
-        dai.site_active_query_in(&snapshot, CUSTOMER, &f.site, NOW)
+        dai.site_active_query_in(&snapshot, &view, &collections, &f.site, NOW)
             .unwrap(),
         before_site
     );

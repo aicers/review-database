@@ -143,16 +143,24 @@ fn the_collection_status_lists_a_sensor_at_the_sites_of_its_channels() {
     assert_eq!(at_site(m(35), &default), of_both);
 }
 
-/// Moves A's node to [`OTHER`], so nothing but a channel names A for
-/// [`CUSTOMER`].
-pub(super) fn move_a_away(f: &Fixture) {
-    let nodes = f.store.node_map();
+/// Removes A's node, so nothing but a channel names A for [`CUSTOMER`].
+/// Removes the node of A long before the times the tests ask for.
+fn remove_a(f: &Fixture) {
+    let mut nodes = f.store.node_map();
+    nodes.set_clock(m(-600));
     let old = nodes
         .iter(rocksdb::Direction::Forward, None)
         .map(Result::unwrap)
         .find(|node| crate::sensor_name(node).as_deref() == Some(A))
         .unwrap();
     nodes.remove(old.id).unwrap();
+}
+
+/// Moves A to [`OTHER`] at [`NOW`].
+pub(super) fn move_a_away(f: &Fixture) {
+    remove_a(f);
+    let mut nodes = f.store.node_map();
+    nodes.set_clock(NOW);
     nodes.put(&node("a", OTHER, "a.example")).unwrap();
 }
 
@@ -190,34 +198,45 @@ fn a_sensor_that_leaves_the_customer_keeps_its_gaps_at_its_own_site() {
     let (f, default, east) = channel_setup();
     collecting(&f, A, m(1));
     collecting(&f, B, m(50));
-    let (early, late) = ((m(2), m(4)), (m(20), m(21)));
-    let set_gaps = || {
-        for (start, end) in [early, late] {
-            set_gap(&f, A, Kind::DhcpLease, start, end);
-        }
-    };
-    set_gaps();
+    let (early, late) = ((m(-4), m(-2)), (m(20), m(21)));
+    for (start, end) in [early, late] {
+        set_gap(&f, A, Kind::DhcpLease, start, end);
+    }
     let of_a = Some(A.to_string());
-    let check = || {
-        // Before the channel joins the second site, and after.
-        for (time, gap) in [(m(3), early), (m(20), late)] {
-            assert_eq!(gaps_at(&f, &default, time, NOW), (of_a.clone(), vec![gap]));
-        }
-        assert_eq!(gaps_at(&f, &east, m(3), NOW), (None, Vec::new()));
-        assert_eq!(gaps_at(&f, &east, m(20), NOW), (of_a.clone(), vec![late]));
-    };
-    check();
-    // The move clears the state of A. What it has then counts in the same way.
+    // Before the channel joins the second site, and after.
+    assert_eq!(gaps_at(&f, &default, m(-3), NOW), (None, vec![early]));
+    assert_eq!(gaps_at(&f, &default, m(3), NOW), (of_a.clone(), Vec::new()));
+    assert_eq!(
+        gaps_at(&f, &default, m(20), NOW),
+        (of_a.clone(), vec![late])
+    );
+    for time in [m(-3), m(3)] {
+        assert_eq!(gaps_at(&f, &east, time, NOW), (None, Vec::new()));
+    }
+    assert_eq!(gaps_at(&f, &east, m(20), NOW), (of_a, vec![late]));
+
+    // Its state is another customer's after the move, whatever it is, and what it
+    // had not delivered is a gap of each kind.
     move_a_away(&f);
-    collecting(&f, A, m(1));
-    set_gaps();
-    check();
+    for state in [m(1), NOW] {
+        collecting(&f, A, state);
+        let lost = vec![(m(1) + 1, NOW); 3];
+        assert_eq!(gaps_at(&f, &default, m(-3), NOW), (None, vec![early]));
+        assert_eq!(gaps_at(&f, &default, m(1), NOW), (None, Vec::new()));
+        for time in [m(3), m(20)] {
+            assert_eq!(gaps_at(&f, &default, time, NOW), (None, lost.clone()));
+        }
+        for time in [m(-3), m(3)] {
+            assert_eq!(gaps_at(&f, &east, time, NOW), (None, Vec::new()));
+        }
+        assert_eq!(gaps_at(&f, &east, m(20), NOW), (None, lost));
+    }
 }
 
 #[test]
 fn a_sensor_counts_until_the_removal_of_its_last_channel_takes_effect() {
     let (f, default, east) = channel_setup();
-    move_a_away(&f);
+    remove_a(&f);
     collecting(&f, A, m(1));
     collecting(&f, B, m(50));
     let (early, across) = ((m(20), m(21)), (m(34), m(36)));
@@ -253,7 +272,7 @@ fn a_sensor_counts_until_the_removal_of_its_last_channel_takes_effect() {
 #[test]
 fn the_collection_status_keeps_a_sensor_until_its_last_channel_leaves() {
     let (f, default, east) = channel_setup();
-    move_a_away(&f);
+    remove_a(&f);
     set_cursor(&f, A, Kind::DhcpLease, m(30), true);
     set_cursor(&f, A, Kind::Kerberos, m(30), false);
     set_last_record(&f, A, m(30));
@@ -337,7 +356,7 @@ fn active_query_targets_wait_for_the_sensors_of_the_channels() {
 fn active_query_targets_wait_for_a_sensor_until_its_last_channel_leaves() {
     let (f, _, east) = channel_setup();
     query(&f, &east);
-    move_a_away(&f);
+    remove_a(&f);
     collecting(&f, B, NOW);
     collecting(&f, A, m(1));
     set_activity(&f, &east, "10.0.0.1", m(10), NOW);

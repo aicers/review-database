@@ -17,7 +17,8 @@ use super::super::cursor::CursorRow;
 use super::super::device::{EarlierOwner, Origin, alias_key, change_key, software_key};
 use super::super::netbios::{AccountAliasRow, LearnedRealm, RealmsRow, account_alias_key};
 use super::super::observation::{
-    ActivityRow, ObservationRow, counter_key, observation_key, part_key, summary_key,
+    ActivityRow, GapRow, ObservationRow, counter_key, gap_key, observation_key, part_key,
+    summary_key,
 };
 use super::super::observed::{AttributeRow, ObservedRow, attribute_key, fingerprint_prefix};
 use super::super::radius::{RadiusAccountRow, RadiusSession, device_account_key};
@@ -137,28 +138,19 @@ fn seen_row(n: u8, time: i64) -> SeenRow {
     }
 }
 
-/// Returns the row a catch-up gap of `sensor` that ended at `end` is, and
-/// that a summary of `sensor` last seen at `end` is.
-fn sensor_rows(sensor: &str, n: u8, end: i64) -> [Stored; 2] {
+/// Returns the row a summary of `sensor` last seen at `end` is.
+fn summary_row(sensor: &str, n: u8, end: i64) -> Stored {
     let row = seen_row(n, end);
-    let gap = KeyWriter::default()
-        .str(sensor)
-        .dai_kind(Kind::DnsName)
-        .i64(end - HOUR)
-        .finish();
-    [
-        (
-            tables::DAI_OBSERVATION_SUMMARIES,
-            summary_key(
-                sensor,
-                Kind::DnsName,
-                &identifier_hash(&row.body).unwrap(),
-                None,
-            ),
-            serialize(&row).unwrap(),
+    (
+        tables::DAI_OBSERVATION_SUMMARIES,
+        summary_key(
+            sensor,
+            Kind::DnsName,
+            &identifier_hash(&row.body).unwrap(),
+            None,
         ),
-        (tables::DAI_CATCHUP_GAPS, gap, serialize(&end).unwrap()),
-    ]
+        serialize(&row).unwrap(),
+    )
 }
 
 /// Returns a row of `customer` of every customer-keyed table that follows the
@@ -201,6 +193,18 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
     let mut fingerprint = fingerprint_prefix(customer, &mac);
     fingerprint.extend_from_slice(&hash);
     vec![
+        // The gaps and the departures of a sensor follow the customer in their key,
+        // also if the sensor is another customer's.
+        (
+            tables::DAI_SENSOR_GAPS,
+            gap_key(customer, E, Kind::DnsName, time - HOUR),
+            serialize(&GapRow::everywhere(time)).unwrap(),
+        ),
+        (
+            tables::DAI_SENSOR_DEPARTURES,
+            KeyWriter::default().u32(customer).str(E).i64(time).finish(),
+            serialize(&(time - DAY, time - HOUR)).unwrap(),
+        ),
         (
             tables::DAI_IP_ACTIVITY,
             address_key(customer, "site", addr),
@@ -609,7 +613,7 @@ fn one_run_ends_the_dhcp_server_flag_by_the_period_of_each_customer() {
 }
 
 #[test]
-fn sensor_rows_follow_the_current_customer_of_their_sensor() {
+fn summaries_follow_the_current_customer_of_their_sensor() {
     let f = periods();
     // B was CUSTOMER's, whose period is 90 days.
     move_node(f.db(), "b", LONG);
@@ -623,10 +627,9 @@ fn sensor_rows_follow_the_current_customer_of_their_sensor() {
         (GONE, 180),
     ] {
         for (n, (age, stays)) in (0..).zip([(days * DAY, true), (days * DAY + 1, false)]) {
-            for row in sensor_rows(sensor, n, NOON - age) {
-                f.store_rows(std::slice::from_ref(&row));
-                cases.push((sensor, row, stays));
-            }
+            let row = summary_row(sensor, n, NOON - age);
+            f.store_rows(std::slice::from_ref(&row));
+            cases.push((sensor, row, stays));
         }
     }
     f.retention(NOON);
@@ -639,21 +642,20 @@ fn sensor_rows_follow_the_current_customer_of_their_sensor() {
 fn a_sensor_that_moves_after_the_scan_keeps_what_its_new_customer_keeps() {
     let f = periods();
     let rows = [
-        sensor_rows(A, 1, NOON - 100 * DAY),
-        sensor_rows(A, 2, NOON - 400 * DAY),
-    ]
-    .concat();
+        summary_row(A, 1, NOON - 100 * DAY),
+        summary_row(A, 2, NOON - 400 * DAY),
+    ];
     f.store_rows(&rows);
     set_sensor_rows_scanned_hook(Box::new(|db| move_node(db, "a", LONG)));
     f.retention(NOON);
-    assert_eq!(f.are_stored(&rows), [true, true, false, false]);
+    assert_eq!(f.are_stored(&rows), [true, false]);
 }
 
 /// Returns rows of [`CUSTOMER`] and of its sensor [`A`] as old as `age`.
 fn aged(n: u8, age: i64) -> Vec<Stored> {
     let time = NOON - age;
     let mut rows = customer_rows(CUSTOMER, n, time, date_of(time).unwrap());
-    rows.extend(sensor_rows(A, n, time));
+    rows.push(summary_row(A, n, time));
     rows
 }
 

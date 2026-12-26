@@ -11,10 +11,12 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rocksdb::{Direction, IteratorMode, OptimisticTransactionDB, Transaction};
+use rocksdb::{
+    DBAccess, Direction, IteratorMode, OptimisticTransactionDB, SnapshotWithThreadMode, Transaction,
+};
 use serde::{Deserialize, Serialize};
 
-use super::{CustomerDataDeletionJob, NodeTable, dai::Snapshot};
+use super::{CustomerDataDeletionJob, NodeTable};
 use crate::{EXCLUSIVE, Iterable, Map, Table};
 
 /// The time of an entry that holds from the beginning of time.
@@ -174,6 +176,44 @@ impl SensorHistory {
     }
 }
 
+/// Whose a sensor name is by the latest entry of its history, and since when.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct LatestCustomer {
+    /// The customer, or `None` if the time is closed.
+    pub(super) customer_id: Option<u32>,
+    /// Since when the name is that customer's, or closed, without a break, in
+    /// nanoseconds since 1970 (UTC). It is the beginning of time, `i64::MIN`, if
+    /// it was never anything else: the time before the name was registered
+    /// counts for the customer that had it first.
+    pub(super) since: i64,
+}
+
+/// A sensor name that a customer lost by a write of a node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct LostSensor {
+    pub(super) name: String,
+    /// The customer that had it.
+    pub(super) customer_id: u32,
+    /// Since when it had it, as [`LatestCustomer::since`].
+    pub(super) since: i64,
+    /// The time of the entry that ends its time, or that such an entry would have
+    /// if the name got none.
+    pub(super) time: i64,
+}
+
+/// What a write of a node changed about whose the sensor names are.
+#[derive(Debug, Default)]
+pub(super) struct SensorChanges {
+    /// The time of the new entry if the write *moved* the name the node has
+    /// after it to another customer: if the name got a new entry after an
+    /// earlier one, which is then of another customer or of none.
+    pub(super) moved: Option<i64>,
+    /// The names that customers lost: the name that moved, or that a node without
+    /// a sensor agent took over so that it is closed, and the old name if the
+    /// write closed it.
+    pub(super) lost: Vec<LostSensor>,
+}
+
 /// What the applied profile and the agents of a node say about a sensor name,
 /// before or after a write of the node.
 pub(super) struct SensorHost {
@@ -208,8 +248,9 @@ pub(super) struct SensorHost {
 /// name a customer has or had.
 ///
 /// Device identification starts the state of a sensor anew when a name with an
-/// entry gets one for another customer; see `sensor_move` in `dai`. It reads
-/// nothing else of the history.
+/// entry gets one for another customer; see `sensor_move` in `dai`. Its reads go
+/// by the latest entry of each name: the state of a sensor counts only for the
+/// customer that has it, and for the time since it has it.
 ///
 /// [`Store::dai_site_map`](crate::Store::dai_site_map) uses the history twice. It
 /// goes by the latest entry of a name that no node gives, to list the sensor for
@@ -491,7 +532,7 @@ impl<'d> SensorCustomerTable<'d> {
     /// holds them.
     pub(super) fn histories(
         &self,
-        snapshot: &Snapshot<'_>,
+        snapshot: &SnapshotWithThreadMode<'_, impl DBAccess>,
     ) -> Result<BTreeMap<String, SensorHistory>> {
         let mut histories = BTreeMap::new();
         for item in snapshot.iterator_cf(self.map.cf, IteratorMode::Start) {
@@ -502,6 +543,19 @@ impl<'d> SensorCustomerTable<'d> {
             }
         }
         Ok(histories)
+    }
+
+    /// Returns whose each sensor name with a history is by its latest entry, as
+    /// `snapshot` holds the table, reading it once.
+    pub(super) fn latest_in_snapshot(
+        &self,
+        snapshot: &SnapshotWithThreadMode<'_, impl DBAccess>,
+    ) -> Result<BTreeMap<String, LatestCustomer>> {
+        Ok(self
+            .histories(snapshot)?
+            .into_iter()
+            .filter_map(|(name, history)| Some((name, latest_of(&history.0)?)))
+            .collect())
     }
 
     /// Forgets the customer `customer_id`, for the deletion of its data.
@@ -604,9 +658,8 @@ impl<'d> SensorCustomerTable<'d> {
     /// [`SensorCustomerTable`]. Either is `None` if the node does not exist then
     /// or has no applied hostname.
     ///
-    /// Returns the time of the new entry if the write *moves* the name of `after`
-    /// to another customer: if the name gets a new entry after an earlier one,
-    /// which is then of another customer or of none.
+    /// Returns whether the write moves the name of `after`, and which names
+    /// customers lose by it.
     ///
     /// Fails with [`CustomerDeletionInProgress`] if the write gives a name to a
     /// customer with an unfinished deletion job, or ends the last period of one.
@@ -614,13 +667,15 @@ impl<'d> SensorCustomerTable<'d> {
     /// `now` is called at most once, after everything the decision depends on
     /// was read for update, so that an attempt that commits never stores a time
     /// from before a write it had to wait for.
+    #[allow(clippy::too_many_lines)] // Every rule, in the order they apply.
     pub(super) fn record(
         &self,
         txn: &Txn<'_>,
         before: Option<&SensorHost>,
         after: Option<&SensorHost>,
         now: impl FnOnce() -> Result<i64>,
-    ) -> Result<Option<i64>> {
+    ) -> Result<SensorChanges> {
+        let mut changes = SensorChanges::default();
         let renamed = before
             .zip(after)
             .is_some_and(|(before, after)| before.name != after.name);
@@ -647,7 +702,7 @@ impl<'d> SensorCustomerTable<'d> {
         }
 
         let Some(after) = after.filter(|after| renamed || after.has_sensor) else {
-            return Ok(None);
+            return Ok(changes);
         };
         let stored = self.read_for_update(txn, after.name.as_bytes())?;
         let mut history = if !renamed {
@@ -670,7 +725,7 @@ impl<'d> SensorCustomerTable<'d> {
                         .nodes()?
                         .gives_sensor_name_in_transaction(txn, &before.name)? =>
             {
-                Some(&before.name)
+                Some(before)
             }
             _ => None,
         };
@@ -691,8 +746,8 @@ impl<'d> SensorCustomerTable<'d> {
         {
             concerned.insert(customer_id, &after.name);
         }
-        if let Some((before, name)) = before.zip(closes) {
-            concerned.insert(before.customer_id, name);
+        if let Some(before) = closes {
+            concerned.insert(before.customer_id, &before.name);
         }
         for (customer_id, sensor) in concerned {
             self.check_deletion_job(txn, customer_id, sensor)?;
@@ -701,10 +756,19 @@ impl<'d> SensorCustomerTable<'d> {
             self.check_forgotten(&after.name, &stored)?;
         }
 
-        let mut moved = None;
-        if registers || closes.is_some() {
+        // Without a sensor agent the name gets no entry, but rule 1 can close it for
+        // the customer of its latest one.
+        let is_taken = !registers
+            && latest_of(&stored).is_some_and(|latest| {
+                latest.customer_id.is_some()
+                    && history.last().and_then(|entry| entry.customer_id) != latest.customer_id
+            })
+            && !self
+                .nodes()?
+                .gives_sensor_name_in_transaction(txn, &after.name)?;
+        if registers || is_taken || closes.is_some() {
             let now = now()?;
-            if registers {
+            if registers || is_taken {
                 // `take_over` can drop the latest entry of either history.
                 let latest = stored
                     .last()
@@ -712,24 +776,50 @@ impl<'d> SensorCustomerTable<'d> {
                     .chain(old.last().filter(|_| renamed))
                     .max_by_key(|entry| entry.time);
                 let time = time_after(latest, now)?;
-                moved = (!history.is_empty()).then_some(time);
-                history.push(Entry {
-                    time,
-                    customer_id: Some(after.customer_id),
-                });
+                // The customer whose node gave the name until now had it, also if
+                // its entry was closed by a deletion of its data.
+                let giver = before
+                    .filter(|before| !renamed && before.has_sensor)
+                    .map(|before| before.customer_id);
+                if let Some(latest) = latest_of(&stored)
+                    && let Some(customer_id) = giver.or(latest.customer_id)
+                {
+                    changes.lost.push(LostSensor {
+                        name: after.name.clone(),
+                        customer_id,
+                        since: latest.since,
+                        time,
+                    });
+                }
+                if registers {
+                    changes.moved = (!history.is_empty()).then_some(time);
+                    history.push(Entry {
+                        time,
+                        customer_id: Some(after.customer_id),
+                    });
+                }
             }
-            if let Some(name) = closes {
+            if let Some(before) = closes {
+                let time = time_after(old.last(), now)?;
+                changes
+                    .lost
+                    .extend(latest_of(&old).map(|latest| LostSensor {
+                        name: before.name.clone(),
+                        customer_id: before.customer_id,
+                        since: latest.since,
+                        time,
+                    }));
                 old.push(Entry {
-                    time: time_after(old.last(), now)?,
+                    time,
                     customer_id: None,
                 });
-                self.write(txn, name.as_bytes(), &old)?;
+                self.write(txn, before.name.as_bytes(), &old)?;
             }
         }
         if history != stored {
             self.write(txn, after.name.as_bytes(), &history)?;
         }
-        Ok(moved)
+        Ok(changes)
     }
 
     /// Refuses, within `txn`, a write that gives `sensor` to `customer_id` or
@@ -832,6 +922,23 @@ fn time_after(latest: Option<&Entry>, now: i64) -> Result<i64> {
             .with_context(|| format!("no time is left after {time}")),
         _ => Ok(now),
     }
+}
+
+/// Returns whose the name of `history` is by its latest entry, or `None` if it
+/// has none.
+fn latest_of(history: &[Entry]) -> Option<LatestCustomer> {
+    let customer_id = history.last()?.customer_id;
+    let since = history
+        .iter()
+        .rev()
+        .take_while(|entry| entry.customer_id == customer_id)
+        .last()?
+        .time;
+    let is_first = history.first().is_some_and(|first| first.time == since);
+    Some(LatestCustomer {
+        customer_id,
+        since: if is_first { BEGINNING } else { since },
+    })
 }
 
 /// Returns the ranges in which `history` gives its name to `customer_id`, in
@@ -970,7 +1077,7 @@ fn entry_at(history: &[Entry], time: i64) -> Option<&Entry> {
     history.iter().rev().find(|entry| entry.time <= time)
 }
 
-/// Returns the sensor name that `key` holds.
+/// Returns the sensor name that `key`, the key of a row, is.
 fn name_of(key: &[u8]) -> Result<&str> {
     std::str::from_utf8(key).with_context(|| format!("invalid sensor name {}", key.escape_ascii()))
 }

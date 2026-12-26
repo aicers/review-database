@@ -69,11 +69,12 @@ fn give_c_to(db: &OptimisticTransactionDB, via: Via, customer: u32, time: i64) {
 }
 
 /// The families the write that moves a sensor may change.
-const STATE_FAMILIES: [&str; 4] = [
+const STATE_FAMILIES: [&str; 5] = [
     super::super::super::DAI_CURSORS,
     super::super::super::DAI_SENSOR_STATE,
     super::super::super::DAI_SENSOR_KIND_STATE,
-    super::super::super::DAI_CATCHUP_GAPS,
+    super::super::super::DAI_SENSOR_GAPS,
+    super::super::super::DAI_SENSOR_DEPARTURES,
 ];
 
 impl Fixture {
@@ -164,7 +165,11 @@ impl Fixture {
             if let Some(row) = self.row(C, kind) {
                 assert_eq!(row, CursorRow::at(border).unwrap(), "{kind:?}");
             }
-            assert!(self.gaps(C, kind).is_empty(), "{kind:?}");
+            // The gaps are those of the customers that had it before.
+            for customer in [CUSTOMER, OTHER, 3] {
+                let gaps = self.gaps_of(customer, C, kind);
+                assert!(gaps.iter().all(|(_, end)| *end <= time), "{gaps:?}");
+            }
         }
         assert!(
             self.rows(super::super::super::DAI_SENSOR_KIND_STATE)
@@ -791,12 +796,12 @@ fn only_a_move_changes_the_state() {
     // Removed, and added again for the same customer.
     replace_node(f.db(), "c", CUSTOMER, MOVE);
     assert_eq!(f.state_rows(), before);
-    // Renamed for the same customer.
+    // Renamed for the same customer, and back.
     edit_node(f.db(), "c", MOVE, |profile| {
         profile.hostname = "c2.example".to_string();
     })
     .unwrap();
-    assert_eq!(f.state_rows(), before);
+    assert_eq!(f.sensor_state(C).removed, Some(MOVE));
     edit_node(f.db(), "c", MOVE, |profile| {
         profile.hostname = "c.example".to_string();
     })
@@ -807,10 +812,53 @@ fn only_a_move_changes_the_state() {
         .put(&node("n", OTHER, "n.example"))
         .unwrap();
     assert_eq!(f.state_rows(), before);
-    // A removal alone.
+    // A removal alone leaves its time, and nothing else, until the node is back.
     let id = node_named(f.db(), "c").id;
     node_table(f.db(), MOVE).remove(id).unwrap();
+    assert_ne!(f.state_rows(), before);
+    let state = f.sensor_state(C);
+    assert_eq!(state.removed, Some(MOVE));
+    let dai = f.dai();
+    let without = SensorState {
+        removed: None,
+        ..state
+    };
+    let put = |state: &SensorState| dai.write(|txn| dai.put_sensor_state(txn, C, state));
+    put(&without).unwrap();
     assert_eq!(f.state_rows(), before);
+    put(&SensorState {
+        removed: Some(MOVE),
+        ..without
+    })
+    .unwrap();
+    node_table(f.db(), at(60))
+        .put(&node("c", CUSTOMER, "c.example"))
+        .unwrap();
+    assert_eq!(f.state_rows(), before);
+}
+
+/// A send that finishes before the removal commits is in the state it leaves.
+#[test]
+fn a_removal_racing_a_store_keeps_both() {
+    let f = setup();
+    f.cursors(&[C], at(0));
+    let mut batch = f.batch(C, Kind::DhcpLease, at(0), Vec::new());
+    batch.last_record_time = Some(at(4));
+    let attempts = std::cell::Cell::new(0);
+    let id = node_named(f.db(), "c").id;
+    let mut nodes = node_table(f.db(), MOVE);
+    nodes.set_before_commit_hook(Some(Box::new(|| {
+        attempts.set(attempts.get() + 1);
+        if attempts.get() == 1 {
+            f.stored(&batch, at(6));
+        }
+        Ok(())
+    })));
+    nodes.remove(id).unwrap();
+    assert_eq!(attempts.get(), 2);
+    let state = f.sensor_state(C);
+    assert_eq!(state.last_record_time, Some(at(4)));
+    assert_eq!(state.removed, Some(MOVE));
 }
 
 #[test]
@@ -835,6 +883,43 @@ fn a_node_write_that_does_not_commit_changes_nothing() {
     nodes.set_before_commit_hook(Some(Box::new(|| anyhow::bail!("the disk is full"))));
     assert!(nodes.update(node.id, &old, &new).is_err());
     assert_eq!(f.dump(), before);
+    assert!(nodes.remove(node.id).is_err());
+    assert_eq!(f.dump(), before);
+}
+
+/// A write that is refused while the data of a customer is being deleted leaves the
+/// gaps as they were, whether the customer would lose the sensor or get it.
+#[test]
+fn a_node_write_refused_for_a_deletion_changes_nothing() {
+    for deleted in [CUSTOMER, OTHER] {
+        for closes in [false, true] {
+            let f = setup();
+            f.set_enabled(OTHER, true, at(-60));
+            f.collect_c();
+            f.create_job(deleted);
+            let before = f.dump();
+            let give = |time| {
+                edit_node(f.db(), "c", time, |profile| {
+                    profile.customer_id = OTHER;
+                    if closes {
+                        profile.hostname = "new.example".to_string();
+                    }
+                })
+            };
+            let error = give(MOVE).unwrap_err();
+            assert!(error.is::<crate::CustomerDeletionInProgress>(), "{error:#}");
+            assert_eq!(f.dump(), before, "{deleted} {closes}");
+
+            // Once the deletion is finished, the same write is accepted.
+            f.finish_job(deleted);
+            give(MOVE + MINUTE).unwrap();
+            assert_eq!(
+                f.gaps(C, Kind::DhcpLease),
+                [(at(-30) + 1, MOVE + MINUTE)],
+                "{deleted} {closes}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -973,6 +1058,106 @@ fn a_restore_moves_no_cursor_before_the_border() {
 }
 
 #[test]
+fn collecting_for_one_customer_leaves_the_gaps_of_the_other() {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    f.collect_c();
+    f.move_c(OTHER, MOVE);
+    let rows_of = |customer| {
+        let mut rows = f.rows(super::super::super::DAI_SENSOR_GAPS);
+        rows.retain(|(key, _)| key.starts_with(&customer_key(customer)));
+        rows
+    };
+    // The skipped range of the names, and the leases that were not sent.
+    let earlier = rows_of(CUSTOMER);
+    assert_eq!(f.gaps(C, Kind::DnsName), [(at(-30), at(0))]);
+    assert_eq!(f.gaps(C, Kind::DhcpLease), [(at(-30) + 1, MOVE)]);
+    let skipped = |customer| f.counter(customer, DaiCounterKind::SkippedByCatchup, at(66));
+    let counted = skipped(CUSTOMER);
+
+    // Skipped, and sent after all in part.
+    let mut batch = f.batch(C, Kind::DhcpLease, at(60), Vec::new());
+    batch.lost_before = Some(at(60));
+    f.stored(&batch, at(66));
+    assert_eq!(f.gaps_of(OTHER, C, Kind::DhcpLease), [(BORDER, at(60))]);
+    f.stored(&f.batch(C, Kind::DhcpLease, at(45), Vec::new()), at(66));
+    assert_eq!(
+        f.gaps_of(OTHER, C, Kind::DhcpLease),
+        [(BORDER, at(45)), (at(50), at(60))]
+    );
+    assert_eq!(rows_of(CUSTOMER), earlier);
+    assert_eq!((skipped(CUSTOMER), skipped(OTHER)), (counted, 5));
+
+    // Back, and skipped again.
+    f.move_c(CUSTOMER, at(70));
+    let own = f.gaps(C, Kind::DhcpLease);
+    let of_other = rows_of(OTHER);
+    let mut batch = f.batch(C, Kind::DhcpLease, at(90), Vec::new());
+    batch.lost_before = Some(at(80));
+    f.stored(&batch, at(96));
+    assert_eq!(own, [(at(-30) + 1, MOVE)]);
+    assert_eq!(
+        f.gaps(C, Kind::DhcpLease),
+        [(at(-30) + 1, MOVE), (at(70), at(80))]
+    );
+    assert_eq!(rows_of(OTHER), of_other);
+}
+
+/// What is stored or applied before the node write commits is not missing.
+#[test]
+fn a_move_racing_a_store_or_an_application_writes_the_gap_of_the_last_state() {
+    for applies in [true, false] {
+        let f = setup();
+        f.set_enabled(OTHER, true, at(-60));
+        f.cursors(&[C], at(0));
+        for kind in [Kind::DhcpLease, Kind::Kerberos, Kind::Ntlm] {
+            for slot in [at(0), at(5)] {
+                f.store_slot(kind, slot, Vec::new());
+            }
+        }
+        let mut last = f.batch(C, Kind::Ntlm, at(10), Vec::new());
+        last.last_record_time = Some(at(30));
+        f.stored(&last, at(16));
+        f.store_slot(Kind::Kerberos, at(10), Vec::new());
+        // The slot is sent, or the lease in it waits, until the write is about to
+        // commit.
+        let observations = if applies {
+            vec![lease(at(11), Some("pc"))]
+        } else {
+            Vec::new()
+        };
+        let batch = f.batch(C, Kind::DhcpLease, at(10), observations);
+        if applies {
+            f.stored(&batch, at(16));
+        }
+        let node = node_named(f.db(), "c");
+        let old = crate::NodeUpdate::from(node.clone());
+        let mut new = crate::NodeUpdate::from(node.clone());
+        new.profile.as_mut().unwrap().customer_id = OTHER;
+        let attempts = std::cell::Cell::new(0);
+        let mut nodes = node_table(f.db(), MOVE);
+        nodes.set_before_commit_hook(Some(Box::new(|| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                if applies {
+                    f.store.apply_dai_slot(C, at(10), 100, at(31)).unwrap();
+                } else {
+                    f.stored(&batch, at(31));
+                }
+            }
+            Ok(())
+        })));
+        nodes.update(node.id, &old, &new).unwrap();
+        assert_eq!(attempts.get(), 2, "{applies}");
+        // The cursor of all three.
+        let start = at(15);
+        for kind in [Kind::DhcpLease, Kind::Kerberos, Kind::Ntlm] {
+            assert_eq!(f.gaps(C, kind), [(start + 1, MOVE)], "{applies} {kind:?}");
+        }
+    }
+}
+
+#[test]
 fn a_store_and_a_cursor_read_racing_a_move_follow_it() {
     let f = setup();
     f.set_enabled(OTHER, true, at(-60));
@@ -993,6 +1178,37 @@ fn a_store_and_a_cursor_read_racing_a_move_follow_it() {
     let entries = f.cursors(&[C], at(30)).entries;
     assert!(!entries.is_empty() && entries.iter().all(|entry| entry.cursor == BORDER));
     assert_eq!(f.sensor_state(C).first_cursor_time, Some(MOVE));
+}
+
+/// A write that only closes the name starts no state anew, but a store that began
+/// before it conflicts all the same, and adds nothing to what the customer lost.
+#[test]
+fn a_store_racing_the_close_of_a_name_follows_it() {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    f.collect_c();
+    let states = || {
+        let mut rows = f.rows(super::super::super::DAI_SENSOR_STATE);
+        rows.retain(|(key, _)| **key == *sensor_key(C));
+        rows
+    };
+    let state = states();
+    let cursor = f.row(C, Kind::DhcpLease);
+    let batch = f.batch(C, Kind::DhcpLease, at(-30), Vec::new());
+    set_before_commit_hook(Box::new(|db| {
+        edit_node(db, "c", MOVE, |profile| {
+            profile.customer_id = OTHER;
+            profile.hostname = "new.example".to_string();
+        })
+        .unwrap();
+    }));
+    assert!(matches!(
+        f.store(&batch, at(31)),
+        DaiStoreOutcome::NotCollected { .. }
+    ));
+    assert_eq!(states(), state);
+    assert_eq!(f.row(C, Kind::DhcpLease), cursor);
+    assert_eq!(f.gaps(C, Kind::DhcpLease), [(at(-30) + 1, MOVE)]);
 }
 
 // ---- The sends of a deleted customer ----
