@@ -247,7 +247,7 @@ pub(super) struct SendRow {
     meta: SendMeta,
     /// When the send's first part arrived.
     pub(super) created: i64,
-    finished: bool,
+    pub(super) finished: bool,
     /// The marks the finished send returned.
     marks: Vec<DaiReextractMark>,
 }
@@ -944,7 +944,7 @@ impl Dai<'_> {
 
     /// Deletes, within `txn`, the send whose key is `send` and its staged
     /// parts.
-    fn discard_send(&self, txn: &Txn<'_>, send: &[u8], row: &SendRow) -> Result<()> {
+    pub(super) fn discard_send(&self, txn: &Txn<'_>, send: &[u8], row: &SendRow) -> Result<()> {
         for part in &row.received {
             Self::delete_row(txn, &self.send_parts, &part_key(send, *part))?;
         }

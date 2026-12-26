@@ -14,8 +14,8 @@ use anyhow::{Context, Result};
 use rocksdb::{IteratorMode, OptimisticTransactionDB, Transaction};
 use serde::{Deserialize, Serialize};
 
-use super::NodeTable;
-use crate::{EXCLUSIVE, Map};
+use super::{CustomerDataDeletionJob, NodeTable};
+use crate::{EXCLUSIVE, Map, Table};
 
 /// The time of an entry that holds from the beginning of time.
 const BEGINNING: i64 = i64::MIN;
@@ -81,12 +81,54 @@ pub struct CustomerSensor {
 /// A range of time in which a sensor belonged to a customer.
 ///
 /// The times are in nanoseconds since 1970 (UTC).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CustomerSensorPart {
     /// The start, included, or `None` for the beginning of time.
     pub start: Option<i64>,
     /// The end, excluded, or `None` if the range goes on.
     pub end: Option<i64>,
+}
+
+impl CustomerSensorPart {
+    /// Returns whether `time` is in the range.
+    pub(super) fn contains(&self, time: i64) -> bool {
+        self.start.is_none_or(|start| start <= time) && self.end.is_none_or(|end| time < end)
+    }
+}
+
+/// A sensor that a customer had when the deletion of the customer's data began,
+/// or before, and when, as [`CustomerDataDeletionJob::sensor_periods`] keeps it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CustomerSensorPeriods {
+    /// The sensor name, as [`sensor_name`](crate::sensor_name) makes it.
+    pub sensor: String,
+    /// The periods in which the sensor belonged to the customer, at least one,
+    /// in order of time. None is empty, and no two of them touch.
+    ///
+    /// Unlike in [`CustomerSensor::parts`], the first one has no start if the
+    /// customer had the sensor first: what the sensor saw before it was
+    /// registered is then deleted with the rest. The last one has no end if the
+    /// sensor was not given to another customer, also if no node gives the name
+    /// any more.
+    pub periods: Vec<CustomerSensorPart>,
+}
+
+/// The refusal of a write of a node that would change which sensors a customer
+/// has while the customer's data is being deleted.
+///
+/// [`NodeTable::put`], [`NodeTable::update`] and
+/// [`NodeTable::update_with_engine_documents`] return it inside their error,
+/// where [`anyhow::Error::downcast_ref`] finds it. Nothing was written.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error(
+    "sensor {sensor} cannot be given to customer {customer_id} or taken from it while the \
+     customer's data is being deleted"
+)]
+pub struct CustomerDeletionInProgress {
+    /// The customer with an unfinished deletion job.
+    pub customer_id: u32,
+    /// The sensor name the write would give to the customer or take from it.
+    pub sensor: String,
 }
 
 /// What the applied profile and the agents of a node say about a sensor name,
@@ -206,6 +248,27 @@ pub(super) struct SensorHost {
 /// A name without an entry, as one stored before this table existed, belongs to
 /// the customer whose node gives it now, for all time, and to nobody if no node
 /// gives it.
+///
+/// # Deletion of a customer's data
+///
+/// The job of a deletion, [`CustomerDataDeletionJob`], holds the sensors of its
+/// customer with their periods. So that they stay right, a write of a node is
+/// refused with [`CustomerDeletionInProgress`] while the job of a customer is
+/// unfinished, if it
+///
+/// * gives a sensor name to the customer. That includes a name whose latest
+///   entry is the customer's already, if the node did not give it before, and a
+///   new name that takes over time of the customer by rule 1, also if the node
+///   is that of another customer by now;
+/// * ends the last period of the customer under a name, by rule 1, 3 or 4.
+///
+/// Every other write is accepted, such as a move of a sensor from one of the
+/// other customers to another under the same name. So is every removal of a
+/// node, since the deletion itself removes those of the customer.
+///
+/// A write that does either reads the job of the customer in its own transaction,
+/// and conflicts with a concurrent creation of the job: either the job knows the
+/// write, or the write is refused.
 ///
 /// # Limits
 ///
@@ -339,6 +402,31 @@ impl<'d> SensorCustomerTable<'d> {
         )
     }
 
+    /// Returns every sensor the customer `customer_id` has or had, sorted by
+    /// name, with the periods the deletion job of the customer keeps. Those are
+    /// the parts [`Self::sensors_of_customer`] returns, but with the time before
+    /// the registration for the customer that had the sensor first.
+    pub(crate) fn periods_of_customer(
+        &self,
+        customer_id: u32,
+    ) -> Result<Vec<CustomerSensorPeriods>> {
+        Ok(self
+            .sensors_of_customer(customer_id)?
+            .into_iter()
+            .filter_map(|sensor| {
+                let mut periods = sensor.parts;
+                let first = periods.first_mut()?;
+                if first.start == sensor.registered {
+                    first.start = None;
+                }
+                Some(CustomerSensorPeriods {
+                    sensor: sensor.sensor,
+                    periods,
+                })
+            })
+            .collect())
+    }
+
     /// Forgets the customer `customer_id`, for the deletion of its data.
     ///
     /// Every entry of the customer stays, but without the customer, so its time
@@ -443,6 +531,9 @@ impl<'d> SensorCustomerTable<'d> {
     /// to another customer: if the name gets a new entry after an earlier one,
     /// which is then of another customer or of none.
     ///
+    /// Fails with [`CustomerDeletionInProgress`] if the write gives a name to a
+    /// customer with an unfinished deletion job, or ends the last period of one.
+    ///
     /// `now` is called at most once, after everything the decision depends on
     /// was read for update, so that an attempt that commits never stores a time
     /// from before a write it had to wait for.
@@ -456,6 +547,9 @@ impl<'d> SensorCustomerTable<'d> {
         let renamed = before
             .zip(after)
             .is_some_and(|(before, after)| before.name != after.name);
+        // The customers whose periods the write changes in a way their deletion
+        // job would have to know, each with a name it changes them under.
+        let mut concerned: BTreeMap<u32, &str> = BTreeMap::new();
 
         // The history of the name the node had, with the entry it is owed if
         // the node was stored before this table existed.
@@ -467,6 +561,11 @@ impl<'d> SensorCustomerTable<'d> {
             if old.is_empty() && before.has_sensor {
                 old.push(from_beginning(before.customer_id));
                 self.write(txn, before.name.as_bytes(), &old)?;
+                if renamed {
+                    // If a node of another customer gives the name too, it was
+                    // nobody's until this entry.
+                    concerned.insert(before.customer_id, &before.name);
+                }
             }
         }
 
@@ -498,6 +597,30 @@ impl<'d> SensorCustomerTable<'d> {
             }
             _ => None,
         };
+        let given_before = !renamed
+            && before
+                .is_some_and(|before| before.has_sensor && before.customer_id == after.customer_id);
+        if registers || (after.has_sensor && !given_before) {
+            concerned.insert(after.customer_id, &after.name);
+        }
+        if stored.is_empty() {
+            for customer_id in history.iter().filter_map(|entry| entry.customer_id) {
+                concerned.insert(customer_id, &after.name);
+            }
+        }
+        if let Some(customer_id) = stored.last().and_then(|entry| entry.customer_id)
+            && (registers
+                || parts_of(&stored, customer_id).last() != parts_of(&history, customer_id).last())
+        {
+            concerned.insert(customer_id, &after.name);
+        }
+        if let Some((before, name)) = before.zip(closes) {
+            concerned.insert(before.customer_id, name);
+        }
+        for (customer_id, sensor) in concerned {
+            self.check_deletion_job(txn, customer_id, sensor)?;
+        }
+
         let mut moved = None;
         if registers || closes.is_some() {
             let now = now()?;
@@ -527,6 +650,22 @@ impl<'d> SensorCustomerTable<'d> {
             self.write(txn, after.name.as_bytes(), &history)?;
         }
         Ok(moved)
+    }
+
+    /// Refuses, within `txn`, a write that gives `sensor` to `customer_id` or
+    /// takes it from the customer if the customer has an unfinished deletion
+    /// job. Otherwise `txn` conflicts with a concurrent creation of that job.
+    fn check_deletion_job(&self, txn: &Txn<'_>, customer_id: u32, sensor: &str) -> Result<()> {
+        let jobs = Table::<CustomerDataDeletionJob>::open(self.map.db)
+            .context("the customer deletion job table does not exist")?;
+        if jobs.is_unfinished_against_creation(txn, customer_id)? {
+            return Err(CustomerDeletionInProgress {
+                customer_id,
+                sensor: sensor.to_string(),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// Returns the entries of `name`, in order of time, read for update within

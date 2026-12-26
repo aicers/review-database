@@ -1559,3 +1559,5 @@ fn a_history_that_cannot_be_decoded_fails_the_list_of_every_customer() {
         assert!(error.to_string().contains(&name), "{error}");
     }
 }
+
+mod deletion_tests;
