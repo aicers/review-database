@@ -268,10 +268,10 @@ pub use self::trusted_user_agent::TrustedUserAgent;
 use super::{IndexedMap, Map, event};
 use crate::{
     Indexable, IndexedMapUpdate,
+    backup::RestoreRefusal,
     batch_info::BatchInfo,
     category::Category,
     collections::{EntryError, Indexed, IndexedSet},
-    migration::DATABASE_FORMAT_VERSION,
     scores::Scores,
     types::{FromKeyValue, Qualifier, Status},
 };
@@ -1451,12 +1451,13 @@ impl StateDb {
     ///
     /// # Errors
     ///
-    /// Returns an error, before closing anything, if there is no backup, or
-    /// if the format of the latest backup cannot be determined or is not the
-    /// current one. Only the latest backup is checked; an older one is never
-    /// restored in its place. A refused call leaves `states.db`, the backups
-    /// and the `VERSION` markers unchanged, and the database stays open. A
-    /// backup taken at another format is restored offline with
+    /// Returns a [`RestoreRefusal`] inside the error, before closing anything,
+    /// if the backups cannot be opened, if there is none, or if the format of
+    /// the latest backup cannot be determined or is not the current one. Only
+    /// the latest backup is checked; an older one is never restored in its
+    /// place. A refused call leaves `states.db`, the backups and the `VERSION`
+    /// markers unchanged, and the database stays open. A backup taken at
+    /// another format is restored offline with
     /// [`crate::backup::restore_states_offline`] followed by
     /// [`crate::write_version_markers`].
     ///
@@ -1466,14 +1467,15 @@ impl StateDb {
     /// state of the reopened database cannot be written, in which case the
     /// next open of the database writes it.
     pub fn restore_from_latest_backup(&mut self) -> Result<()> {
-        let mut engine = open_rocksdb_backup_engine(self.backup.as_path())?;
+        let mut engine = open_rocksdb_backup_engine(self.backup.as_path())
+            .map_err(|source| RestoreRefusal::OpenBackupEngine { source })?;
 
         let latest = engine
             .get_backup_info()
             .iter()
             .map(|info| info.backup_id)
             .max()
-            .ok_or_else(|| anyhow!("no backup to restore; nothing was restored"))?;
+            .ok_or(RestoreRefusal::NoBackup)?;
         check_backup_format(&engine, &self.backup, latest)?;
 
         let mut opts = rocksdb::backup::RestoreOptions::default();
@@ -1494,11 +1496,12 @@ impl StateDb {
     ///
     /// # Errors
     ///
-    /// Returns an error, before closing anything, if no backup has id `id`,
-    /// or if the backup's format cannot be determined or is not the current
-    /// one. A refused call leaves `states.db`, the backups and the `VERSION`
-    /// markers unchanged, and the database stays open. A backup taken at
-    /// another format is restored offline with
+    /// Returns a [`RestoreRefusal`] inside the error, before closing anything,
+    /// if the backups cannot be opened, if no backup has id `id`, or if the
+    /// backup's format cannot be determined or is not the current one. A
+    /// refused call leaves `states.db`, the backups and the `VERSION` markers
+    /// unchanged, and the database stays open. A backup taken at another
+    /// format is restored offline with
     /// [`crate::backup::restore_states_offline`] followed by
     /// [`crate::write_version_markers`].
     ///
@@ -1508,7 +1511,8 @@ impl StateDb {
     /// state of the reopened database cannot be written, in which case the
     /// next open of the database writes it.
     pub fn restore_from_backup(&mut self, id: u32) -> Result<()> {
-        let mut engine = open_rocksdb_backup_engine(self.backup.as_path())?;
+        let mut engine = open_rocksdb_backup_engine(self.backup.as_path())
+            .map_err(|source| RestoreRefusal::OpenBackupEngine { source })?;
 
         check_backup_format(&engine, &self.backup, id)?;
 
@@ -2347,44 +2351,36 @@ pub(crate) fn open_rocksdb_backup_engine(
 /// Checks that backup `id` in the backup engine directory `backup` exists and
 /// is in the current database format, without restoring it.
 ///
-/// A backup is taken to be in [`DATABASE_FORMAT_VERSION`] exactly when its
-/// column families other than `default` are [`MAP_NAMES`]. The format is
-/// deployed by a fresh install only, so a backup that lacks a family, or has
-/// one the format does not, was not taken by this build and is refused;
-/// nothing converts it. The backup engine
-/// keeps each backup's `CURRENT` and `MANIFEST` in `private/<id>`, which is
-/// where RocksDB opens a backup from, so the families are listed from there.
-/// Listing them reads those two files only and writes nothing.
+/// A backup is taken to be in the current format exactly when its column
+/// families other than `default` are [`MAP_NAMES`]. The format is deployed by
+/// a fresh install only, so a backup that lacks a family, or has one the
+/// format does not, was not taken by this build and is refused; nothing
+/// converts it. The backup engine keeps each backup's `CURRENT` and
+/// `MANIFEST` in `private/<id>`, which is where RocksDB opens a backup from,
+/// so the families are listed from there. Listing them reads those two files
+/// only and writes nothing.
 ///
-/// Every message is the error's own `Display` text, with no context layered
-/// on, because callers such as review-web show only the outermost one.
+/// # Errors
+///
+/// Returns the [`RestoreRefusal`] that says why the backup is refused.
 fn check_backup_format(
     engine: &rocksdb::backup::BackupEngine,
     backup: &Path,
     id: u32,
-) -> Result<()> {
-    fn quoted<'a>(names: impl Iterator<Item = &'a &'a str>) -> String {
-        names
-            .map(|name| format!("\"{name}\""))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
+) -> Result<(), RestoreRefusal> {
     if !engine
         .get_backup_info()
         .iter()
         .any(|info| info.backup_id == id)
     {
-        return Err(anyhow!("no backup with id {id}; nothing was restored"));
+        return Err(RestoreRefusal::BackupNotFound { id });
     }
 
     let families = rocksdb::DB::list_cf(
         &rocksdb::Options::default(),
         backup.join("private").join(id.to_string()),
     )
-    .map_err(|e| {
-        anyhow!("cannot determine the database format of backup {id}: {e}; nothing was restored")
-    })?;
+    .map_err(|source| RestoreRefusal::UnknownFormat { id, source })?;
 
     let found: BTreeSet<&str> = families
         .iter()
@@ -2396,12 +2392,12 @@ fn check_backup_format(
         return Ok(());
     }
 
-    Err(anyhow!(
-        "backup {id} is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-         families [{}], missing column families [{}]; nothing was restored",
-        quoted(found.difference(&expected)),
-        quoted(expected.difference(&found)),
-    ))
+    let names = |names: BTreeSet<&str>| names.into_iter().map(str::to_string).collect();
+    Err(RestoreRefusal::OtherFormat {
+        id,
+        unexpected: names(&found - &expected),
+        missing: names(&expected - &found),
+    })
 }
 
 /// Restores backup `id` into the closed database at `db`.
