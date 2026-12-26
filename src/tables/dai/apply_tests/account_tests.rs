@@ -889,6 +889,7 @@ fn seed_binding(f: &Fixture, site: &str, addr: &str, device: Uuid, kind: Kind) {
         end_estimated: false,
         exclusion_close: false,
         tentative: false,
+        device_by_ndp: false,
         lease_end: None,
         dhcpv6_client: (kind == Kind::Dhcpv6Lease).then(|| (vec![1, 2, 3], 42)),
         endpoint: None,

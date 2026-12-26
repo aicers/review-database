@@ -42,6 +42,7 @@ use super::{
     classify::Classifier,
     context::DaiCriticality,
     kind_number,
+    lease::ReplyRow,
     mac_choice::MacChoice,
     observation::IdHash,
     sensor_key,
@@ -566,7 +567,8 @@ pub(crate) struct BindingRow {
     /// a DECLINE, an INFORM ACK and an exclusion find the binding by it.
     ///
     /// Of an O31 whose DUID was linked to an endpoint (see `duid_link`) it is the
-    /// `EndpointId`, as for a report of the endpoint.
+    /// `EndpointId`, as for a report of the endpoint, and of one whose device
+    /// neighbor discovery showed the MAC that did.
     pub(crate) evidence_identifier: Identifier,
     /// The endpoint chosen as the one that was using the MAC of that observation,
     /// if endpoints of several devices had it: the binding is of its device, not
@@ -598,6 +600,9 @@ pub(crate) struct BindingRow {
     /// the device checked whether the address is free, and may never have got it.
     /// Only an O37 binding is so.
     pub(crate) tentative: bool,
+    /// Whether it is an O31 binding whose device neighbor discovery showed, by the MAC
+    /// that is its evidence identifier: weaker knowledge than the lease itself.
+    pub(crate) device_by_ndp: bool,
 }
 
 impl BindingRow {
@@ -644,6 +649,15 @@ impl OrderKey {
             time,
             rank: RANK_REPORT,
             hash: *hash,
+        }
+    }
+
+    /// Returns the order key nothing of `time` is before.
+    pub(crate) fn first_of(time: i64) -> Self {
+        Self {
+            time,
+            rank: 0,
+            hash: IdHash::default(),
         }
     }
 
@@ -720,12 +734,15 @@ pub(crate) struct EvidenceRow {
     /// it. `None` for any other observation, and for an O27 without an address,
     /// which goes by another record of its session.
     pub(crate) choice: Option<MacChoice>,
-    /// For an O31 Reply for an address whose MAC gave it no device when it was
-    /// first applied, the endpoint its DUID was linked to then: the evidence is of
-    /// the device that endpoint was on at its time, whatever `choice` is and
-    /// whatever became of the link and the MAC since (see `duid_link`). `None` for
-    /// any other observation.
+    /// For an O31 Reply for an address decided by the endpoint its DUID was linked
+    /// to, that endpoint: the evidence is of the device it was on at its time,
+    /// whatever `choice` is and whatever became of the link and the MAC since (see
+    /// `duid_link`). `None` for any other observation.
     pub(crate) duid_endpoint: Option<Uuid>,
+    /// For an O31 Reply for an address with a positive valid lifetime, how its
+    /// device was decided (see `lease`), which every replay acts by and none decides
+    /// again; `None` for any other observation.
+    pub(crate) reply: Option<ReplyRow>,
 }
 
 /// What the first application of an O20 or O37 decided.
@@ -815,9 +832,11 @@ impl EvidenceRow {
         OrderKey::time_of(&self.body, self.first_seen)
     }
 
-    /// Returns whether it carries a MAC that was shared at its time.
+    /// Returns whether it carries a MAC that was shared at its time, or is a Reply
+    /// whose device an O37 with such a MAC decided.
     pub(crate) fn has_shared_mac(&self) -> bool {
-        self.choice.is_some_and(MacChoice::is_shared)
+        let shown = self.ndp_step().map(|ndp| ndp.choice);
+        self.choice.is_some_and(MacChoice::is_shared) || shown.is_some_and(MacChoice::is_shared)
     }
 
     /// Returns whether the row is binding evidence: an O1 ACK, RELEASE or
@@ -2469,6 +2488,7 @@ mod tests {
             exclusion_end: None,
             choice: None,
             duid_endpoint: None,
+            reply: None,
         };
         let end = EvidenceRow {
             exclusion_end: Some(ArpExclusionEnd {

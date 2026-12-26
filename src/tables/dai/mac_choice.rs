@@ -7,9 +7,10 @@
 //! [`MacChoice`], which is stored in its row. Everything that uses the evidence
 //! afterwards goes by that result, since the addresses it was decided from are
 //! deleted after 30 days. Only the processing of endpoints chooses again, for the
-//! evidence of the last hour (see `apply::choice`). An O31 whose DUID was linked to
-//! an endpoint when it was first applied keeps its result, but goes by that endpoint
-//! (see `duid_link`).
+//! evidence of the last hour (see `apply::choice`). An O31 keeps its result too, but
+//! goes by it only if the MAC in its DUID decided its device, and not if an endpoint the
+//! DUID was linked to or an O37 did (see `lease`). In the last case it stores the result
+//! of the O37 as well.
 //!
 //! An endpoint *has* a MAC at a time by [`mac_times`], and counts for the device
 //! it was on then. A MAC is *shared* at a time if the endpoints that have it then

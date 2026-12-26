@@ -626,7 +626,8 @@
 //!   3. the site of the bindings of the address that are in effect at `t` and
 //!      that one of the MACs started, if all of them are at one site. An O1
 //!      or O31 binding counts up to its lease end, and not at all without one,
-//!      an O27 (`RadiusSession`) binding always, and any other never;
+//!      an O27 (`RadiusSession`) binding always, and any other never, nor an O31
+//!      one found by neighbor discovery (see "`DHCPv6` leases" below);
 //!   4. the lookup.
 //!
 //! An address no step gives a site is *unknown*: it is not used as evidence
@@ -1430,7 +1431,8 @@
 //! A *self-report binding* is one a report started. It has the evidence kind
 //! `EndpointReport`, the endpoint id as its evidence identifier, and an inactivity
 //! time of 60 minutes, and it ends like any other. A verified O4 attaches its
-//! machine account to it and extends it, as for O1, O27 and O31. At an address
+//! machine account to it and extends it, as for O1, O27 and O31, but for an O31 one
+//! found by neighbor discovery (see "`DHCPv6` leases" below). At an address
 //! declared shared none is made.
 //!
 //! A device *reports* an address at a time if a row of an endpoint that is on it
@@ -1446,7 +1448,7 @@
 //! | other device, any sensor | report | the report is stored but not used, and counted ([`Store::dai_host_collection_status`]) |
 //! | same device, self-report, also of another endpoint | report | extended |
 //! | other device, self-report | report | see below |
-//! | self-report, any device | O1, O27 or O31 | closes, and the new evidence opens a binding |
+//! | self-report, any device | O1, O27 or O31 with a device | closes, and the new evidence opens a binding |
 //! | self-report, same device | O20 or `Claimed` O37 | closes, and the O20 or O37 opens a binding |
 //! | self-report, other device | O20 or `Claimed` O37 | stays until one switches it, see below, whether or not the reports are confirmed |
 //! | self-report, any device | `Confirmed` or `Tentative` O37 | stays |
@@ -1536,9 +1538,10 @@
 //!   count, so that a PC at home makes no server uncertain. Evidence with a MAC
 //!   several devices shared is of the device whose endpoint was chosen for it, and
 //!   if none could be, it is of another device for every device (see "MACs several
-//!   devices share"). An O31 that was bound through its DUID (see "DUIDs of
-//!   endpoints") is of the device whose endpoint is stored with it, whatever MAC its
-//!   DUID holds, if any.
+//!   devices share"). An O31 Reply whose device was decided through its DUID or by
+//!   neighbor discovery (see "`DHCPv6` leases") is of that device, whatever MAC its
+//!   DUID holds, if any, and of none if an exclusion ended the decision before it. An
+//!   empty Reply is of no device, and shows none, also if its DUID holds a MAC.
 //!
 //! Any other answer from a self-report binding is of low certainty.
 //!
@@ -1563,7 +1566,8 @@
 //! addresses of the host become those of one device. It is weak evidence like O20
 //! (ARP), as neither is authenticated, and what this section does not say is as for
 //! O20: its time is its first seen time, and its last seen time is what it extends a
-//! binding to; O1, O27 and O31 replace its bindings and it leaves theirs alone; a
+//! binding to; O1, O27 and O31 replace its bindings and it leaves theirs alone, but for
+//! the leases it showed the device of (see "`DHCPv6` leases" below); a
 //! binding ends after the no-lease inactivity time; and the same O37 applied again,
 //! late evidence, addresses declared shared, MACs several devices share and the
 //! touching of the device are handled alike. [`Store::apply_dai_slot`] has these rules.
@@ -1596,7 +1600,8 @@
 //! | O37, other device | switches it as an O20 does, with the MAC seen as `Claimed` in two slots | nothing | nothing |
 //! | self-report, same device | closes it and opens a binding | nothing | nothing |
 //! | self-report, other device | switches it as an O20 does | nothing | nothing |
-//! | O1, O27 or O31 | nothing | nothing | nothing |
+//! | O31 found by neighbor discovery, other device | switches it, by the stored rows only | nothing | nothing |
+//! | any other O1, O27 or O31 | nothing | nothing | nothing |
 //!
 //! With nothing open, a `Confirmed` opens a binding
 //!
@@ -1609,7 +1614,8 @@
 //!   server that ran before device identification was turned on may send nothing else.
 //!
 //! An O37 of the device of the open binding, whatever its claim, between the two
-//! sightings of another device prevents a switch. Where an O37 would extend a binding
+//! sightings of another device prevents a switch; for a binding of a lease, which has
+//! more rules of its own, a `Tentative` does not. Where an O37 would extend a binding
 //! that is marked as resting on a shared MAC and the O37 is not, or the reverse, it
 //! closes that one and opens its own, which is tentative only if the O37 is `Tentative`
 //! and the closed one was.
@@ -1625,7 +1631,8 @@
 //! are counted apart from those of O20. The O37s of a MAC are excluded while 64 or more
 //! distinct addresses of its (site, MAC, VLAN) were last seen within 24 hours, whatever
 //! the claims. The one that reaches 64 closes the open O37 bindings of the MAC at the
-//! site, on any VLAN, and no binding of another kind. An exclusion by the addresses of
+//! site, on any VLAN, and those of the `DHCPv6` leases whose device an O37 of the MAC
+//! showed, and no other binding. An exclusion by the addresses of
 //! O20 does not affect O37, and the reverse. The MACs of virtual routers are excluded
 //! for both.
 //!
@@ -1641,11 +1648,160 @@
 //!   the last 24 hours, at most 128, past which the oldest is replaced;
 //! - `dai ndp exclusions`, by (customer, site, MAC, slot start): the first seen times of
 //!   the earliest and the latest O37 of the slot that reached 64 addresses, whether or
-//!   not a binding was closed. A row is deleted when the latest is older than the
-//!   customer's history period.
+//!   not a binding was closed. They end what neighbor discovery showed of `DHCPv6`
+//!   leases, for which every time between the two of a slot counts. A row is deleted when
+//!   the latest is older than the customer's history period. A recomputation then has a
+//!   decision from before that period bind only what it did.
 //!
 //! Backups and online restores preserve both, and an online restore refuses an older
 //! backup lacking one of them, without a format-version change or migration.
+//!
+//! # `DHCPv6` leases
+//!
+//! A `DHCPv6` server gives an address to a client id (DUID), and a DUID is no
+//! identifier of a device. This section says which device the address of a lease is
+//! bound to. A *Reply* here is an O31 Reply for an address, not a prefix, with a
+//! positive valid lifetime, and its *client* is its DUID with its IAID: the same DUID
+//! with another IAID is another client.
+//!
+//! A *lease* is the run of Replies of one client at one site and address. It ends at
+//! the first of:
+//!
+//! - the inactivity time passing without a Reply. That is the one of its binding, by
+//!   default twice the valid lifetime, or, while it has none, the one a binding would
+//!   have. A binding has that of the Reply it starts with, see "The binding" below. The
+//!   stored evidence tells that one starts by the decision naming another endpoint or
+//!   MAC, but not that both are of one device, nor that something else than a Reply
+//!   closed the one before. There, and in a lease that goes on with the binding of the one
+//!   before it, the lease can end before or after its binding does;
+//! - a Release, a Decline or a Reply with a zero lifetime of the same client;
+//! - a Reply of another client. One with a zero lifetime does nothing.
+//!
+//! These bounds come from the stored evidence alone. A lease does not end because its
+//! binding was closed, as by a switch, an exclusion or a declaration of the address as
+//! shared.
+//!
+//! ## The device of a lease
+//!
+//! It is decided once per lease and not at each Reply, by the first of these *steps*
+//! that gives a device:
+//!
+//! 1. the device that holds the MAC in the DUID;
+//! 2. the device of the endpoint the DUID is linked to, unless the DUID overlaps (see
+//!    "DUIDs of endpoints" below);
+//! 3. the device neighbor discovery shows. The O37s seen during the lease (see
+//!    "Neighbor discovery" above) are looked at in the order they are applied in, and
+//!    the first that is one of these decides:
+//!    - an O37 with any claim of the device whose O37 binding was already open when the
+//!      lease started;
+//!    - a `Claimed` or `Tentative` of any device;
+//!    - the `Confirmed` that opens an O37 binding as the second of two in different
+//!      slots.
+//!
+//! A Reply decided by none of them is *empty*: it binds nothing, and neither extends nor
+//! closes the binding of its own lease. For a MAC several devices share, steps 1 and 3
+//! go by the endpoint chosen for the evidence (see "MACs several devices share").
+//!
+//! An O37 is seen during the lease if its last seen time is at or after the start of the
+//! lease and its first seen time before its end. If the lease has a decided Reply before
+//! the one being decided, only O37s after the latest such Reply count: an O37 from long
+//! ago does not decide who has the address now. O37s that were excluded or capped are
+//! skipped, and so are those from before an exclusion of their MAC (see "MACs with many
+//! addresses" above) that was before the Reply.
+//!
+//! ## What is recorded
+//!
+//! The evidence row of a Reply records the step its device was decided by, or that it is
+//! empty. For step 1 it has the result for the MAC in the DUID, for step 2 the endpoint,
+//! and for step 3 the MAC, the result for that and the slot and first seen time of the
+//! O37 that decided. It also records the inactivity time of a binding the Reply opens, by
+//! the settings of then. Whatever uses the Reply goes by these alone. A recomputation
+//! decides nothing again: an empty Reply stays empty in it, also if a device got the MAC
+//! in the DUID since, and the Reply keeps its step if it is applied again.
+//!
+//! ## Taking a decision over
+//!
+//! A new Reply takes over the step of the Reply right before it in its lease or, if there
+//! is none, of the one right after it. If the device was switched since the one before, see
+//! below, it takes over the new device, by step 3. For a MAC in the DUID that several
+//! devices share, the latest Reply takes over the step only, and goes by the result for its
+//! own time, as all evidence does. With a later decided Reply it takes over the result too,
+//! which only choosing again changes.
+//!
+//! If no later Reply of the lease is decided, the steps decide it instead, and leave it
+//! empty if they give nothing, when
+//!
+//! - it would take over step 3, and the MAC was excluded since the O37 that decided. That
+//!   decision does not come back when the exclusion ends;
+//! - it would take over step 2, and the DUID overlaps or is linked to another endpoint
+//!   now;
+//! - it would take over step 3, and step 1 or 2 gives a device now;
+//! - there is no other Reply, or the one to take over from is empty.
+//!
+//! If a later one is decided, the time has passed, and the Reply is not decided again, which
+//! would change the device of that time. There are two exceptions: it is empty where the MAC
+//! was excluded as above, and right after an empty Reply step 1 or 2 decides it if one gives
+//! a device now. A decision that gives no device at the time of the Reply, as after a
+//! detachment of the endpoint, is never taken over: the steps decide, but only 1 and 2 if a
+//! later Reply is decided.
+//!
+//! None of this changes a stored Reply. One of another client that arrives late and splits
+//! a lease leaves the decisions of the later Replies too.
+//!
+//! ## Replies and O37s in any order
+//!
+//! A Reply that the steps decide by step 3 is treated as if the O37s stored before had
+//! come after it: the first that qualifies decides, and later ones can only switch the
+//! device. At any other Reply stored O37s neither decide nor switch.
+//!
+//! An O37 that is applied where Replies are empty can decide them by step 3, also in a
+//! lease that has ended. It decides a whole run of empty Replies with no decided one
+//! between them, by the O37s between the decided Replies next to it, and every run that it
+//! can. If its MAC was excluded after it, only Replies from before that are filled. Once a
+//! device is decided an O37 changes it only by a switch.
+//!
+//! ## The binding
+//!
+//! It is an O31 binding, and follows the lease from its start, also if an O37 decided that
+//! later. Where the decision changes during the lease, a new binding starts with the first
+//! Reply that has the new one. A Reply of another client closes it, also if that is empty,
+//! unless both are of one device by step 1 or 2: that extends it, and keeps its inactivity
+//! time, although another lease starts. An O37 binding stays open at an empty Reply.
+//!
+//! One by step 3 is *found by neighbor discovery*
+//! ([`DaiDeviceBinding::device_by_ndp`](crate::DaiDeviceBinding::device_by_ndp),
+//! [`DaiDecidingBinding::device_by_ndp`](crate::DaiDecidingBinding::device_by_ndp)), and has
+//! the MAC of the O37 as its evidence identifier. As O37 is not authenticated, its device is
+//! weaker knowledge than the lease itself. Only a Reply of the same client by step 3 with the
+//! same MAC extends it. Any other one with a device closes it and opens its own binding, also
+//! for the same device, so that the certainty of the time before stays; and a Reply by step 3
+//! does so with any other binding. Of such a binding:
+//!
+//! - It is of low certainty, unless confirmed reports of endpoints make an answer certain.
+//! - A verified O4 neither attaches its machine account to it nor extends it. It does not
+//!   tell the site of an endpoint's address either.
+//! - O37s of another device switch it: a `Claimed` of a MAC that was seen as `Claimed` in
+//!   another slot within the hour before, both during the lease, without a `Claimed` or
+//!   `Confirmed` of the bound device between the two. The stored rows always decide that.
+//!   It closes and an O37 binding opens. The Replies of the lease after the switch and
+//!   before the next change of device that are by step 3 or empty record the new device as
+//!   step 3, also those stored already. A switch stays, whatever O37 arrives later.
+//! - One `Claimed` of another device does not replace it, nor does a `Confirmed` close it,
+//!   also if a `Tentative` decided the lease. It is never tentative.
+//! - It ends when its MAC is excluded for its many `IPv6` addresses. A decision by step 3
+//!   holds until the first exclusion of its MAC at the site after the O37 that decided, on
+//!   whatever VLAN, as `dai ndp exclusions` has them: a binding that a late Reply or O37
+//!   makes only then ends there too, and a Reply after it binds nothing by that decision,
+//!   whatever its row says.
+//!
+//! O37s do not change a binding by step 1 or 2.
+//!
+//! ## When neighbor discovery disagrees
+//!
+//! An answer that rests on a lease bound by step 1 or 2 is of low certainty at a time `t`
+//! if one other device was seen with `Claimed` at the address in two different slots within
+//! the hour up to `t`, and over a window if that holds at any time in it. One slot changes
+//! nothing, and O37s that were excluded or capped do not count. The binding stays.
 //!
 //! # MACs several devices share
 //!
@@ -1707,8 +1863,10 @@
 //! the MAC then. The binding, the RADIUS accounts, the last seen time and the DHCP
 //! host name go to it when the evidence is first applied and when it is applied again.
 //! A recomputation passes on only the bindings, the RADIUS accounts and the last seen
-//! times of RADIUS records. An O31 that has a stored endpoint its DUID was linked to
-//! goes by that and not by the result; see "DUIDs of endpoints" below.
+//! times of RADIUS records. An O31 Reply goes by the result only if its device was decided
+//! by the MAC in its DUID. One decided by an endpoint its DUID was linked to goes by that,
+//! and one decided by an O37 by the result of that, which is stored with it; see "`DHCPv6`
+//! leases" above.
 //!
 //! What evidence does to the MAC itself does not depend on the result: it creates a
 //! device for a MAC nobody holds, confirms the MAC, and moves it by evidence aging.
@@ -1772,8 +1930,9 @@
 //! evidence on, and whether the O20s and O37s there switch a binding is decided anew.
 //! For an O27, so are those of every address of its session, and the RADIUS accounts. An
 //! address where no result changed is not recomputed, and choosing again with the same
-//! rows changes nothing. An O31 that has a stored endpoint its DUID was linked to is
-//! left alone.
+//! rows changes nothing. An O31 Reply decided by the endpoint its DUID was linked to is
+//! left alone. One decided by an O37 goes by the result of that O37 and not by the MAC in
+//! its DUID: where that changes, the Replies of the last hour that rest on it change too.
 //!
 //! ## Limits
 //!
@@ -1787,9 +1946,9 @@
 //!
 //! # DUIDs of endpoints
 //!
-//! A `DHCPv6` address is bound to the device that holds the MAC inside the client's
-//! DUID. Many clients send a DUID without a MAC, or with that of an adapter they no
-//! longer have. If an enrolled endpoint reports the address of such a lease soon after
+//! The address of a `DHCPv6` lease is bound to the device that holds the MAC inside the
+//! client's DUID. Many clients send a DUID without a MAC, or with that of an adapter they
+//! no longer have. If an enrolled endpoint reports the address of such a lease soon after
 //! the lease was given, the DUID is its own, and later leases of the DUID are bound to
 //! the device of the endpoint. The DUID is no identifier of a device all the same: it
 //! is not among those of the device, makes no conflict and no duplicate candidate, and
@@ -1799,15 +1958,15 @@
 //! lifetime. It is *without a device by MAC* if its DUID holds no MAC, or if no device
 //! held the MAC at the time of the Reply and no endpoint was chosen for it (see "MACs
 //! several devices share"). The first device to get a MAC counts for the time before
-//! too. A Reply that has a stored endpoint, see below, always is one, whatever became
-//! of the MAC.
+//! too. A Reply that has a stored endpoint, see below, or whose device neighbor discovery
+//! showed always is one, whatever became of the MAC.
 //!
 //! Two tables hold what this needs:
 //!
 //! - `dai duid devices`, by (customer, DUID): the endpoint that supports the DUID,
 //!   whether the DUID *overlaps*, and the time of last use;
 //! - `dai late dhcpv6 replies`, by (customer, IP): a sign that a Reply without a device
-//!   by MAC arrived late, with when the latest one did.
+//!   by MAC arrived late, or became one late, with when the latest one did.
 //!
 //! An online restore refuses an older backup lacking the two tables, without a
 //! format-version change or migration. They start empty.
@@ -1840,13 +1999,15 @@
 //! by their reports up to 15 minutes before "now", since the evidence of the sensors
 //! comes late. Later ones are left to the next call. Reports from before the endpoint
 //! had a device count too. A Reply that is applied when the reports of its time may have
-//! been handled, 15 minutes or more after it, leaves another sign for its address, by
-//! which the next call with each endpoint that reported the address looks at all of its
-//! reports again. [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) keeps in
-//! memory which reports were handled and with which sign. So it does not matter for the
-//! DUIDs an endpoint supports when it is processed, when a Reply arrives, or whether
-//! that record is lost, as long as the periods and the evidence are stored, the
-//! interface table says the same of the address, and no device got the MAC in the DUID.
+//! been handled, 15 minutes or more after it, leaves another sign for its address, and
+//! so does an empty one whose MAC a device got and that neighbor discovery decides that
+//! late. By the sign, the next call with each endpoint that reported the address looks
+//! at all of its reports again.
+//! [`DaiEndpointReportTimes`](crate::DaiEndpointReportTimes) keeps in memory which
+//! reports were handled and with which sign. So it does not matter for the DUIDs an
+//! endpoint supports when it is processed, when a Reply arrives, or whether that record
+//! is lost, as long as the periods and the evidence are stored, the interface table
+//! says the same of the address, and no device got the MAC in the DUID.
 //! For exceptions, see "When the time of processing matters" below.
 //!
 //! Support is never taken back, also if a Release or the Reply of another client that
@@ -1858,25 +2019,28 @@
 //!
 //! ## Using the link
 //!
-//! The link only fills in where the MAC gives no device: a Reply whose MAC a device held
-//! goes by the MAC, whatever the row of its DUID says, and so does one of a shared MAC,
-//! whether an endpoint was chosen or not.
+//! The link is step 2 of deciding the device of a lease (see "`DHCPv6` leases" above),
+//! and only fills in where the MAC gives no device: a Reply that the steps decide and whose
+//! MAC a device held goes by the MAC, whatever the row of its DUID says, and so does one of
+//! a shared MAC, whether an endpoint was chosen or not.
 //!
-//! When a Reply without a device by MAC is first applied and its DUID has a row and does
-//! not overlap, it belongs to the device the endpoint of the row was on at the time of
-//! the Reply. If that was on none, the Reply binds nothing. Otherwise it is applied like
+//! If the DUID of such a Reply without a device by MAC has a row and does not overlap, the
+//! Reply belongs to the device the endpoint of the row was on at the time of the Reply. If
+//! that was on none, neighbor discovery can decide. Otherwise it is applied like
 //! one whose MAC the device holds, and touches the device. A binding it opens has the
 //! `EndpointId` as its evidence identifier and is not one of a shared MAC, and so goes
 //! with the endpoint in a split and a detachment. It extends an open O31 binding of the
-//! device whichever identifier started that.
+//! device whichever identifier started that, but for one found by neighbor discovery.
 //!
 //! The endpoint is *stored* with the evidence, and goes before the result for a shared
 //! MAC wherever the evidence is used: when the same observation is applied again and in
 //! every recomputation, also if the DUID overlaps by then, its row is gone or a device
 //! got the MAC. The device is each time the one the endpoint was on at the time of the
-//! Reply. A Reply stored without an endpoint never gets one, and keeps following its
-//! MAC. So the Reply that led to a link is not bound afterwards; until the next one,
-//! only the reports of the endpoint can bind the address.
+//! Reply. The later Replies of the lease take it over, as long as the DUID does not overlap
+//! and is linked to no other endpoint, and each counts as a use of the link. A Reply stored
+//! without an endpoint never gets one. So the Reply that led to a link is not bound by it
+//! afterwards; until the next one, only the reports of the endpoint and neighbor discovery
+//! can bind the address.
 //!
 //! ## Limits of the links
 //!
@@ -3263,8 +3427,9 @@ impl Store {
     ///   sensor saw it with one of the endpoint's MAC addresses in the hour
     ///   before `t`; else at the one site in use; else at the site of the
     ///   DHCP or `DHCPv6` binding within its lease, or RADIUS binding, in effect
-    ///   at `t` that one of the MAC addresses started; else at the site of the
-    ///   lookup. Evidence or bindings at two sites decide nothing.
+    ///   at `t` that one of the MAC addresses started, but for one found by neighbor
+    ///   discovery; else at the site of the lookup. Evidence or bindings at two sites
+    ///   decide nothing.
     ///
     /// An address without a site by its rule is not used as evidence but
     /// counted in
@@ -4095,24 +4260,30 @@ impl Store {
     ///   `chaddr` closes the open binding. RELEASE and DECLINE close the open
     ///   binding with their MAC and `server_id`. Past its last strong
     ///   evidence time plus inactivity time a binding counts as ended.
-    /// - **O31 (`DHCPv6`).** The device is the existing holder of `duid_mac`
-    ///   at body `time`; absent or unheld MACs create no device or identifier.
-    ///   A positive-lifetime Reply address record that this gives no device goes to
-    ///   the device of the endpoint its DUID is linked to, if there is one and the
-    ///   DUID does not overlap. That is decided when it is first applied, and the
-    ///   endpoint is stored with it. If it is applied 15 minutes or more after its
-    ///   time, it leaves a sign for the processing of endpoints. "DUIDs of
-    ///   endpoints" in the module documentation of `dai` has the rules.
-    ///   A positive-lifetime Reply address record extends the device's open
-    ///   O31 binding, otherwise closes any open binding and opens an O31
+    /// - **O31 (`DHCPv6`).** The positive-lifetime Reply address records of one
+    ///   DUID and IAID at a site and address are a lease, whose device is decided
+    ///   once: it is the existing holder of `duid_mac` at body `time`, else that of
+    ///   the endpoint the DUID is linked to, if there is one and the DUID does not
+    ///   overlap, else the one neighbor discovery (O37) shows during the lease, which
+    ///   can also be applied later. None of these creates a device or identifier. What
+    ///   decided is stored with the Reply when it is first applied, and later Replies
+    ///   of the lease take it over. "`DHCPv6` leases" in the module documentation of
+    ///   `dai` has the rules. One without a device by its MAC that is applied 15 minutes
+    ///   or more after its time leaves a sign for the processing of endpoints, see
+    ///   "DUIDs of endpoints" there.
+    ///   A positive-lifetime Reply address record with a device extends the device's
+    ///   open O31 binding, otherwise closes any open binding and opens an O31
     ///   binding by the MAC or the endpoint, with no `server_id` and inactivity
     ///   computed as
-    ///   for an O1 ACK with lease length `valid_lifetime`. Each Reply stores
+    ///   for an O1 ACK with lease length `valid_lifetime`. A binding whose device
+    ///   neighbor discovery showed is extended only by a Reply that rests on the same
+    ///   MAC so, and such a Reply extends no other. Each Reply stores
     ///   its DUID and IAID on that binding. A zero-lifetime Reply, Release or
     ///   Decline closes only an open O31 binding matching that latest DUID
     ///   and IAID, with an observed end, even without a device. Positive
     ///   Replies touch the device at body `time`, without confirming the MAC
-    ///   or aging identifiers. Without a device they leave bindings alone.
+    ///   or aging identifiers. Without a device they close only an open O31 binding
+    ///   of another DUID or IAID, as the server gave the address away.
     ///   A prefix Reply instead attaches an observed `Dhcpv6Lease` attribute
     ///   through (site, prefix IP) and touches the device, opening no binding.
     ///   Its key hashes (DUID, IAID, prefix IP, prefix length), keeping one row
@@ -4124,11 +4295,11 @@ impl Store {
     ///   do not classify devices.
     ///   Late address records replay all binding evidence at their site and
     ///   IP in time order, as late O1 records do; every other recomputation
-    ///   replays O31 too. Replay resolves the ownership of the MAC, or of the stored
+    ///   replays O31 too. Replay goes by the stored decisions and makes none, resolves
+    ///   the ownership of the MAC, or of the stored
     ///   endpoint, at body `time`, creates
-    ///   and touches no device, and keeps stored inactivity for a binding
-    ///   with the same start, device and evidence kind, otherwise computing it
-    ///   from `valid_lifetime`.
+    ///   and touches no device, and gives a binding the inactivity stored with its
+    ///   Reply, by `valid_lifetime` and the settings of when that was first applied.
     /// - **O20 (ARP).** An O20's time is its first seen time, which decides
     ///   the device holding its MAC, the binding open at its site and `ip`,
     ///   where a binding it opens starts and when one it closes ends; a
@@ -4209,8 +4380,12 @@ impl Store {
     ///   device's and ended by inactivity or after an earlier one from another slot. A
     ///   `Tentative` one extends an O37 binding of its device and else opens a
     ///   tentative binding where none is open. Neither replaces a self-report
-    ///   binding. The O37s of a MAC are excluded from 64 distinct addresses on,
-    ///   counted apart from those of O20, and the time of each exclusion is stored.
+    ///   binding. An O37 also shows the device of a `DHCPv6` lease that nothing else
+    ///   gives one, for the Replies before it too, and a second `Claimed` of another
+    ///   device takes such a lease; see **O31**. The O37s of a MAC are excluded from 64
+    ///   distinct addresses on, counted apart from those of O20, and the time of each
+    ///   exclusion is stored. It ends the bindings of the leases an O37 of the MAC showed
+    ///   the device of too.
     ///   Devices are created under the cap O20 and O37 share, and those not created are
     ///   counted together. "Neighbor discovery" in the module documentation of `dai`
     ///   has the rules, and what is recorded in the evidence row.
@@ -4221,7 +4396,8 @@ impl Store {
     ///   everything in order under the identifier ownership history. A late
     ///   O20 or O37 is decided in its place in that replay. The replay acts by the
     ///   decisions each O20 and O37 recorded, but for the switches the stored rows
-    ///   decide, and by the endpoints chosen for shared MACs and stored for DUIDs, never
+    ///   decide, and by the endpoints chosen for shared MACs and what is stored of the
+    ///   device of `DHCPv6` leases, never
     ///   deciding again from the current
     ///   counting rows or switch candidates, binds with the device holding
     ///   the MAC at the O20's or O37's time, and changes no device and no O20 or O37
@@ -4242,7 +4418,8 @@ impl Store {
     ///   in effect over their whole first-to-last-seen range: they confirm
     ///   it, and a verified O4, when that binding's evidence kind is
     ///   `DhcpLease`, `RadiusSession`, `Dhcpv6Lease` or `EndpointReport` (never
-    ///   `ArpPair` or `NeighborDiscovery`),
+    ///   `ArpPair` or `NeighborDiscovery`, nor for a `Dhcpv6Lease` whose device neighbor
+    ///   discovery showed),
     ///   attaches its machine account (or records a conflict if another
     ///   device holds it, see below) and moves the binding's last strong
     ///   evidence time, alike when applied and when a recomputation replays
@@ -5414,16 +5591,24 @@ impl Store {
     /// either
     ///
     /// - all of them are DHCP, `DHCPv6` or RADIUS bindings, before every lease
-    ///   expiry and outside estimated tails after last strong evidence; or
+    ///   expiry and outside estimated tails after last strong evidence, and none is of
+    ///   a `DHCPv6` lease whose device neighbor discovery showed
+    ///   ([`device_by_ndp`](crate::DaiDecidingBinding::device_by_ndp)); or
     /// - confirmed reports of its endpoints cover the address from 1 hour before
     ///   to 1 hour after, or up to the last hour before `now` if that is not over,
     ///   without a gap of more than 1 hour, and in that period neither is sensor
     ///   evidence at the address of another device, by the holder of its MAC then or
-    ///   the endpoint chosen for a shared one or stored for its DUID, or of an
-    ///   undecided one, nor
+    ///   the endpoint chosen for a shared one, or by what is stored of the device of a
+    ///   `DHCPv6` lease, or of an undecided one, nor
     ///   does another device report it confirmed. The kind of the bindings does
     ///   not matter then. "Addresses endpoints report" in the module
     ///   documentation of `dai` has the rules and their limits.
+    ///
+    /// Either way the certainty is low if the answer rests on any other `DHCPv6` lease
+    /// binding and one other device was seen with `Claimed` neighbor discovery at the
+    /// address in two different slots within the hour up to a time asked about at which
+    /// that binding was in effect. See "`DHCPv6` leases" in the module documentation of
+    /// `dai`.
     ///
     /// **Shared adapters.** An answer whose subject is a device, evidence gaps
     /// included, has `shared_adapter` if at least one of its deciding bindings was
@@ -7153,7 +7338,9 @@ impl Store {
     ///
     /// 9. chooses again which endpoint was using a MAC that several devices share, for
     ///    the evidence of the last hour at the addresses the endpoint reported in it,
-    ///    and has the bindings and RADIUS accounts derived again where that changed.
+    ///    and has the bindings and RADIUS accounts derived again where that changed. The
+    ///    `DHCPv6` Replies of that hour whose device such evidence of neighbor discovery
+    ///    showed change with it.
     ///
     /// Then, for those of `endpoints` with a stored report and a device, by the rules of
     /// "DUIDs of endpoints" in the module documentation of `dai`:

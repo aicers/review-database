@@ -6,7 +6,9 @@
 //!
 //! O37 (neighbor discovery) is applied here too, since it goes by the same rules
 //! but for what `ndp` has: a `Claimed` does what an O20 does, and `Confirmed` and
-//! `Tentative` do less. What is said of an O20 below holds for an O37.
+//! `Tentative` do less. What is said of an O20 below holds for an O37. An O37 can also
+//! show the device of a `DHCPv6` lease and switch the binding it gets, for which it
+//! never goes by the switch candidate ([`takes_lease`]); `lease` has those rules.
 //!
 //! An O20's time is its first seen time. The first application of an O20
 //! records what it decided in its evidence row (`EvidenceRow::arp`); every
@@ -44,7 +46,12 @@ use rocksdb::{Direction, IteratorMode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Address, Addresses, Claim, Env, Indexed, Pending, StoredEvidence, ndp};
+use super::{
+    Address, AddressEvidence, Addresses, Claim, Env, EvidenceFacts, Indexed, Pending,
+    StoredEvidence,
+    lease::{LeaseWindow, lease_spans},
+    ndp,
+};
 use crate::Map;
 use crate::tables::dai::{
     Dai, DaiRead, KeyReader, KeyWriter, ROWS_PER_TRANSACTION,
@@ -79,10 +86,11 @@ pub(in crate::tables::dai) const ARP_CANDIDATE_AGE: i64 = HOUR;
 
 /// The step a recomputation runs in place of the replay of a late
 /// observation: its order key and what applies it to the bindings, given how to
-/// decide a switch if the evidence at the address decides it.
+/// decide a switch if the evidence at the address decides it, and how to decide one
+/// of a lease. It returns whether the observation switched a binding.
 pub(super) type LiveStep<'s> = (
     OrderKey,
-    &'s mut dyn FnMut(&mut Bindings, Option<ArpSwitch<'_>>) -> Result<()>,
+    &'s mut dyn FnMut(&mut Bindings, Option<ArpSwitch<'_>>, LeaseSwitch<'_>) -> Result<bool>,
 );
 
 /// What an O20 or O37 says of its MAC and IP address.
@@ -159,12 +167,23 @@ impl Pair {
     pub(super) fn mac(&self) -> String {
         mac_text(self.mac)
     }
+
+    pub(super) fn mac_bytes(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    /// Returns whether it is an O37, and no O20.
+    pub(super) fn is_o37(&self) -> bool {
+        self.says != Says::Arp
+    }
 }
 
 /// An O20 or O37 decided as evidence, as it counts for whether another one
 /// switches a binding, or opens one.
 pub(super) struct ArpSighting {
     pub(super) order: OrderKey,
+    /// When it was last seen.
+    pub(super) last: i64,
     pub(super) slot: i64,
     pub(super) mac: String,
     /// The device it is of.
@@ -178,7 +197,7 @@ pub(super) struct ArpSighting {
 /// one of the same MAC and device, from a different slot, was first seen within the
 /// hour before it, and none of `bound`, an O37 of any claim included, between the
 /// two.
-fn seen_twice(
+pub(super) fn seen_twice(
     sightings: &[ArpSighting],
     (order, slot): (OrderKey, i64),
     claim: &Claim<'_>,
@@ -203,6 +222,66 @@ fn seen_twice(
             }
         })
         .unwrap_or_default()
+}
+
+/// Returns whether a `Claimed` O37 of `claim` with the order key `order`, from the slot
+/// starting at `slot`, switches the binding of the device `bound` that a lease started
+/// at `lease_start` has by neighbor discovery, given `sightings` as [`seen_twice`] has
+/// them: whether another one of the same MAC and device, from a different slot, was
+/// first seen within the hour before it and last seen during the lease, and no
+/// `Claimed` or `Confirmed` of `bound` between the two.
+pub(super) fn takes_lease(
+    sightings: &[ArpSighting],
+    lease_start: i64,
+    (order, slot): (OrderKey, i64),
+    claim: &Claim<'_>,
+    bound: Uuid,
+) -> bool {
+    let since = order.time.saturating_sub(ARP_CANDIDATE_AGE);
+    let before = sightings.partition_point(|seen| seen.order < order);
+    sightings
+        .iter()
+        .take(before)
+        .rev()
+        .take_while(|seen| seen.order.time >= since)
+        .filter(|seen| seen.last >= lease_start)
+        .find_map(|seen| {
+            if seen.device == Some(bound) {
+                (seen.says != Says::Tentative).then_some(false)
+            } else {
+                (seen.says.claims()
+                    && claim.id == ClaimId::Mac(&seen.mac)
+                    && seen.device == Some(claim.device)
+                    && seen.slot != slot)
+                    .then_some(true)
+            }
+        })
+        .unwrap_or_default()
+}
+
+/// How a `Claimed` O37 meeting another device's open O31 binding by neighbor discovery
+/// decides whether it switches it. The switch candidate of the address, which knows of
+/// no lease, never does.
+#[derive(Clone, Copy, Default)]
+pub(super) struct LeaseSwitch<'s> {
+    /// Whether it did when it was applied before. A lease that was taken from a device
+    /// never goes back to it because of what is found out later.
+    pub(super) recorded: bool,
+    /// The O20 and O37 rows of the address, the order key and slot of the O37 and the
+    /// start of the lease it is in, if they decide whether it does now.
+    pub(super) rows: Option<(&'s [ArpSighting], (OrderKey, i64), i64)>,
+}
+
+impl LeaseSwitch<'_> {
+    fn decide(&self, claim: &Claim<'_>, bound: Option<Uuid>) -> bool {
+        self.recorded
+            || self
+                .rows
+                .zip(bound)
+                .is_some_and(|((sightings, own, lease_start), bound)| {
+                    takes_lease(sightings, lease_start, own, claim, bound)
+                })
+    }
 }
 
 /// The stored value of a `dai arp macs` or `dai ndp macs` row: each IP address with
@@ -343,6 +422,7 @@ fn open_binding_of(
 
 impl Env<'_> {
     /// Applies an O20 or O37 at its site `site` and its `ip`.
+    #[allow(clippy::too_many_lines)] // Deciding, binding and recording it are one step.
     pub(super) fn apply_pair(
         &self,
         addresses: &mut Addresses,
@@ -396,40 +476,59 @@ impl Env<'_> {
         // switch candidate tells of.
         let address = self.address(addresses, site, ip)?;
         let rows_decide = self.do_rows_decide(address, site, ip, first)?;
-        let sightings = if rows_decide || matches!(pair.says, Says::Confirmed { .. }) {
-            Some(self.recent_sightings(site, ip, first)?)
+        // Of the leases there a binding by neighbor discovery is always switched by the
+        // rows.
+        let leased = pair.says != Says::Arp && self.has_replies(address, site, ip)?;
+        let sightings = if rows_decide || leased || matches!(pair.says, Says::Confirmed { .. }) {
+            self.recent_sightings(site, ip, first)?
         } else {
-            None
+            Vec::new()
         };
-        let switch = match &sightings {
-            Some(sightings) => ArpSwitch::Sighted {
-                sightings,
+        let own = (pending.order, pending.slot_start);
+        let (lease_start, has_empty) = if leased {
+            self.lease_at(address, (site, ip), first)?
+        } else {
+            (None, false)
+        };
+        let lease = LeaseSwitch {
+            recorded: false,
+            rows: lease_start.map(|start| (&sightings[..], own, start)),
+        };
+        let switch = if rows_decide || matches!(pair.says, Says::Confirmed { .. }) {
+            ArpSwitch::Sighted {
+                sightings: &sightings,
                 order: pending.order,
                 slot: pending.slot_start,
-            },
-            None => ArpSwitch::Decide {
+            }
+        } else {
+            ArpSwitch::Decide {
                 site,
                 ip,
                 slot: pending.slot_start,
-            },
+            }
         };
         let address = self.address(addresses, site, ip)?;
         let late = address
             .lock
             .current
             .is_some_and(|latest| pending.order < latest);
+        let window = leased.then(|| LeaseWindow::after(pending.order, last));
+        let mut switches = Vec::new();
         let bound = if late {
             let mut bound = ArpBound::default();
-            let mut step =
-                |bindings: &mut Bindings, sighted: Option<ArpSwitch<'_>>| -> Result<()> {
-                    let switch = sighted.unwrap_or(switch);
-                    bound =
-                        self.bind_pair(bindings, pair.says, &claim, (first, last), switch, || {
-                            self.inactivity(None)
-                        })?;
-                    Ok(())
-                };
-            self.recompute_address(address, site, ip, first, Some((pending.order, &mut step)))?;
+            let mut step = |bindings: &mut Bindings,
+                            sighted: Option<ArpSwitch<'_>>,
+                            lease: LeaseSwitch<'_>|
+             -> Result<bool> {
+                let switch = (sighted.unwrap_or(switch), lease);
+                bound =
+                    self.bind_pair(bindings, pair.says, &claim, (first, last), switch, || {
+                        self.inactivity(None)
+                    })?;
+                Ok(bound.by_sighting)
+            };
+            let live = Some((pending.order, &mut step as _));
+            switches = self.recompute_window(address, site, ip, first, window, live)?;
             bound
         } else {
             let bound = self.bind_pair(
@@ -437,7 +536,7 @@ impl Env<'_> {
                 pair.says,
                 &claim,
                 (first, last),
-                switch,
+                (switch, lease),
                 || self.inactivity(None),
             )?;
             address.lock.raise(pending.order);
@@ -452,7 +551,15 @@ impl Env<'_> {
         self.record_arp(
             &indexed,
             ArpDecision::evidence(&pending.row.body, bound.by_sighting),
-        )
+        )?;
+        if let Some(window) = window {
+            let address = self.address(addresses, site, ip)?;
+            self.follow_switches(address, edits, (site, ip), window, switches)?;
+            if has_empty {
+                self.fill_leases(address, edits, (site, ip), pending.order)?;
+            }
+        }
+        Ok(())
     }
 
     /// Returns whether `pending`, an O20 or O37 that `pair` holds the content of and
@@ -557,14 +664,23 @@ impl Env<'_> {
         let choice = indexed.row.choice;
         let address = self.address(addresses, site, ip)?;
         let stored_order = OrderKey::of(&stored.body, stored.first_seen, pending.hash);
-        if !earlier && later && address.lock.current == Some(stored_order) {
+        let leased = pair.says != Says::Arp && self.has_replies(address, site, ip)?;
+        if (earlier || later) && leased {
+            // With other times it can be during a lease it was not during before.
+            let order = OrderKey::of(&indexed.row.body, merged_first, pending.hash);
+            let window = LeaseWindow::after(order, merged_last);
+            let switches =
+                self.recompute_window(address, site, ip, merged_first, Some(window), None)?;
+            self.follow_switches(address, edits, (site, ip), window, switches)?;
+            self.fill_leases(address, edits, (site, ip), order)?;
+        } else if !earlier && later && address.lock.current == Some(stored_order) {
             if let Some(claim) = self.claim(choice, &mac, merged_first)? {
                 self.bind_pair(
                     &mut address.bindings,
                     pair.says,
                     &claim,
                     (merged_first, merged_last),
-                    ArpSwitch::Recorded(by_sighting),
+                    (ArpSwitch::Recorded(by_sighting), LeaseSwitch::default()),
                     || self.inactivity(None),
                 )?;
             }
@@ -576,7 +692,9 @@ impl Env<'_> {
             // An O37 may leave its device's own binding as it is.
             let holds = matches!(target, ArpTarget::Own(_))
                 || pair.says != Says::Arp
-                    && matches!(target, ArpTarget::OwnReplaced(_) | ArpTarget::OwnReport(_));
+                    && matches!(target, ArpTarget::OwnReplaced(_) | ArpTarget::OwnReport(_))
+                || matches!(pair.says, Says::Claimed | Says::Confirmed { .. })
+                    && matches!(target, ArpTarget::Lease { same: true, .. });
             if holds && !self.do_rows_decide(address, site, ip, merged_first)? {
                 // A sighting of the bound MAC clears the switch candidate,
                 // whether or not it merged into an earlier row: the
@@ -586,7 +704,10 @@ impl Env<'_> {
                 self.clear_candidate(site, ip, last)?;
             }
             if holds
-                || matches!(target, ArpTarget::Strong { same: true })
+                || matches!(
+                    target,
+                    ArpTarget::Strong { same: true } | ArpTarget::Lease { same: true, .. }
+                )
                 || address.bindings.suppressed(first)
             {
                 self.touch(edits, claim.device, first, last)?;
@@ -685,6 +806,11 @@ impl Env<'_> {
     /// first: a writer adding a binding of the device writes it, so it
     /// conflicts with this application. An address where the close is late
     /// is recomputed, replaying its new row.
+    ///
+    /// The exclusion of an O37 also ends the bindings of the leases whose device an
+    /// O37 of `mac` showed before it. Those go by the exclusions stored for the site
+    /// (see [`excluded_after`](Self::excluded_after)), so their addresses are only
+    /// recomputed.
     fn exclude(
         &self,
         addresses: &mut Addresses,
@@ -727,6 +853,17 @@ impl Env<'_> {
         let hash = exclusion_end_hash(crossing.hash)?;
         for ip in ips {
             let address = self.address(addresses, site, ip)?;
+            // The leases whose device an O37 of the MAC showed end their bindings by the
+            // stored exclusion, also one that started only later.
+            if crossing.kind == DaiObservationKind::NeighborDiscovery
+                && address.bindings.0.values().any(|row| {
+                    row.device_by_ndp
+                        && row.evidence_identifier == Identifier::mac(mac)
+                        && time < row.effective_end()
+                })
+            {
+                self.recompute_address(address, site, ip, time, None)?;
+            }
             let Some(start) = open_binding_of(&address.bindings, crossing.kind, mac, time) else {
                 continue;
             };
@@ -744,6 +881,7 @@ impl Env<'_> {
                 }),
                 choice: None,
                 duid_endpoint: None,
+                reply: None,
             };
             let order = row.order(&hash);
             Dai::put_row(
@@ -863,19 +1001,20 @@ impl Env<'_> {
     /// Applies an O20 or O37 of `claim` that says `says`, seen from the first to the
     /// last time of `seen`, to `bindings` by the binding rules, deciding a switch, or
     /// for a `Confirmed` whether an earlier one lets it open a binding, as `switch`
-    /// says; `inactivity` gives a new binding's inactivity time.
+    /// says, or `lease` for a binding of a lease; `inactivity` gives a new binding's
+    /// inactivity time.
     pub(super) fn bind_pair(
         &self,
         bindings: &mut Bindings,
         says: Says,
         claim: &Claim<'_>,
         seen: (i64, i64),
-        switch: ArpSwitch<'_>,
+        (switch, lease): (ArpSwitch<'_>, LeaseSwitch<'_>),
         inactivity: impl FnOnce() -> i64,
     ) -> Result<ArpBound> {
         match says {
             Says::Arp | Says::Claimed => {
-                self.bind_claimed(bindings, says, claim, seen, switch, inactivity)
+                self.bind_claimed(bindings, says, claim, seen, (switch, lease), inactivity)
             }
             Says::Confirmed { router } => Ok(ndp::bind_confirmed(
                 bindings, claim, router, seen, switch, inactivity,
@@ -891,14 +1030,15 @@ impl Env<'_> {
     /// its open self-report binding and an O20 or O37 one that is marked where it is
     /// not or the reverse; it leaves an open strong binding as it is; it replaces
     /// another device's tentative binding; and it switches another device's open
-    /// O20, O37 or self-report binding only as `switch` decides.
+    /// O20, O37 or self-report binding only as `switch` decides. A `Claimed` O37 also
+    /// switches an O31 one by neighbor discovery, as `lease` decides.
     fn bind_claimed(
         &self,
         bindings: &mut Bindings,
         says: Says,
         claim: &Claim<'_>,
         (first, last): (i64, i64),
-        switch: ArpSwitch<'_>,
+        (switch, lease): (ArpSwitch<'_>, LeaseSwitch<'_>),
         inactivity: impl FnOnce() -> i64,
     ) -> Result<ArpBound> {
         let open = |bindings: &mut Bindings| {
@@ -934,6 +1074,23 @@ impl Env<'_> {
                 open(bindings);
                 bound
             }
+            ArpTarget::Lease { start, same: false } if says == Says::Claimed => {
+                let switched = lease.decide(claim, bindings.get(start).map(|row| row.device));
+                if switched {
+                    bindings.close(start, first);
+                    open(bindings);
+                }
+                ArpBound {
+                    touch: switched,
+                    by_sighting: switched,
+                    shows_holder: false,
+                }
+            }
+            ArpTarget::Lease { same, .. } => ArpBound {
+                touch: same,
+                by_sighting: false,
+                shows_holder: same && says == Says::Claimed,
+            },
             ArpTarget::Strong { same } => ArpBound {
                 touch: same,
                 ..ArpBound::default()
@@ -978,7 +1135,7 @@ impl Env<'_> {
         live: Option<OrderKey>,
     ) -> Result<Vec<ArpSighting>> {
         let mut sightings = Vec::new();
-        for (order, _, row) in events {
+        for (order, last, row) in events {
             let Some(pair) = Pair::of(&row.body) else {
                 continue;
             };
@@ -992,6 +1149,7 @@ impl Env<'_> {
             let mac = pair.mac();
             sightings.push(ArpSighting {
                 order: *order,
+                last: *last,
                 slot: row.slot_start,
                 device: self
                     .claim(row.choice, &mac, order.time)?
@@ -1016,13 +1174,30 @@ impl Env<'_> {
         if reported {
             return Ok(true);
         }
-        let shared_from = if let Some(from) = address.shared_from.get() {
-            *from
-        } else {
-            let from = self.stored_evidence(site, ip)?.shared_from;
-            *address.shared_from.get_or_init(|| from)
-        };
-        Ok(shared_from.is_some_and(|from| from <= time))
+        let facts = self.facts(address, site, ip)?;
+        Ok(facts.shared_from.is_some_and(|from| from <= time))
+    }
+
+    /// Returns whether a Reply for (`site`, `ip`), the address `address`, is stored.
+    pub(super) fn has_replies(&self, address: &Address, site: &str, ip: IpAddr) -> Result<bool> {
+        Ok(self.facts(address, site, ip)?.has_replies)
+    }
+
+    /// Returns what the evidence stored at `address`, that of (`site`, `ip`), has,
+    /// reading it the first time.
+    fn facts(&self, address: &Address, site: &str, ip: IpAddr) -> Result<EvidenceFacts> {
+        if let Some(facts) = address.facts.get() {
+            return Ok(*facts);
+        }
+        let AddressEvidence {
+            mut replayed,
+            facts,
+        } = self.stored_evidence(site, ip)?;
+        if facts.has_replies {
+            replayed.sort_unstable_by_key(|(order, ..)| *order);
+            address.leases.get_or_init(|| lease_spans(&replayed));
+        }
+        Ok(*address.facts.get_or_init(|| facts))
     }
 
     /// Returns the O20 and O37 rows of (`site`, `ip`) that count for whether one

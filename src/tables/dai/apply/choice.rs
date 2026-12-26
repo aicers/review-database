@@ -18,7 +18,7 @@ use review_protocol::types::{DaiObservationBody, DaiObservationKind};
 use rocksdb::{Direction, IteratorMode};
 use uuid::Uuid;
 
-use super::{Addresses, Claim, Env};
+use super::{Addresses, Claim, DeviceEdits, Env, arp::Pair, lease::LeaseWindow};
 use crate::tables::dai::{
     Dai, DaiEndpointReportTimes, DaiRead, FIVE_MINUTES, Txn,
     binding::ClaimId,
@@ -28,6 +28,7 @@ use crate::tables::dai::{
         evidence_key_prefix,
     },
     host::within,
+    lease::{Decision, NdpStep},
     mac_choice::{MacChoice, Subject},
     observation::IdHash,
     radius::{RadiusSession, session_prefix},
@@ -118,6 +119,7 @@ impl Env<'_> {
             id: ClaimId::Mac(mac),
             endpoint,
             shared_mac: choice == Some(MacChoice::Undecided),
+            by_ndp: false,
         }))
     }
 
@@ -185,7 +187,12 @@ impl Env<'_> {
             address.chosen_from = Some(from);
             // From the binding before: the evidence may have closed it and must not
             // any more, or have switched it.
-            self.recompute_address(address, &site, ip, from.saturating_sub(1), None)?;
+            let window = LeaseWindow::chosen_from(from);
+            let before = from.saturating_sub(1);
+            let switches = self.recompute_window(address, &site, ip, before, Some(window), None)?;
+            // When a device was last seen stays, as all that is not a binding.
+            let mut unwritten = DeviceEdits::default();
+            self.follow_switches(address, &mut unwritten, (&site, ip), window, switches)?;
         }
         self.flush(addresses)?;
         Ok(true)
@@ -197,7 +204,9 @@ impl Env<'_> {
     ///
     /// An O27 is stored at every address of its session, so one framed for another
     /// address than `ip` can be among them: it is chosen for by its own address. An
-    /// O31 whose DUID was linked to an endpoint goes by that, and is left out.
+    /// O31 whose DUID was linked to an endpoint goes by that, and is left out. One whose
+    /// device an O37 decided goes by the result of that O37, whatever MAC its DUID
+    /// holds, and is among them if that is another one now.
     ///
     /// The rows are keyed by their last seen time. That of an O1, an O27 or an O31
     /// can be before the time in its body, but is in the same slot, so those last
@@ -229,9 +238,23 @@ impl Env<'_> {
             let row: EvidenceRow = crate::tables::deserialize(&value)?;
             recent.push((decoded.hash, decoded.last_seen, row));
         }
+        // The O37s, each with its identifier hash, slot, first seen time and MAC.
+        let o37s: Vec<(IdHash, i64, i64, [u8; 6])> = recent
+            .iter()
+            .filter(|(.., row)| row.exclusion_end.is_none())
+            .filter_map(|(hash, _, row)| {
+                let pair = Pair::of(&row.body).filter(Pair::is_o37)?;
+                Some((*hash, row.slot_start, row.first_seen, pair.mac_bytes()))
+            })
+            .collect();
         let mut found = Vec::new();
+        let mut shown = Vec::new();
         for (hash, last_seen, row) in recent {
             if row.exclusion_end.is_some() || row.duid_endpoint.is_some() {
+                continue;
+            }
+            if row.ndp_step().is_some() {
+                shown.push((hash, last_seen, row));
                 continue;
             }
             let Some(subject) = Subject::of(&row.body, row.first_seen) else {
@@ -248,6 +271,29 @@ impl Env<'_> {
                     choice: Some(choice),
                     ..row
                 };
+                found.push((hash, last_seen, row));
+            }
+        }
+        for (hash, last_seen, mut row) in shown {
+            let Some(step) = row.ndp_step().copied() else {
+                continue;
+            };
+            // Of several O37s of the MAC in the slot, the one that decided.
+            let mut of_slot = o37s
+                .iter()
+                .filter(|(_, slot, _, mac)| *slot == step.slot_start && *mac == step.mac);
+            let decided = of_slot
+                .clone()
+                .find(|(_, _, first_seen, _)| *first_seen == step.seen)
+                .or_else(|| of_slot.next());
+            let changed = decided.and_then(|(hash, slot, ..)| {
+                let mut changed = found.iter();
+                changed.find(|(other, _, row)| other == hash && row.slot_start == *slot)
+            });
+            if row.time() >= since
+                && let Some(choice) = changed.and_then(|(.., other)| other.choice)
+            {
+                row.decide(Some(Decision::Ndp(NdpStep { choice, ..step })));
                 found.push((hash, last_seen, row));
             }
         }

@@ -5,14 +5,16 @@
 //! address of such a lease soon after the lease was given, the DUID is its own: the
 //! endpoint *supports* it. `dai duid devices` remembers that ([`DuidRow`]), and later
 //! Replies with the DUID that a MAC gives no device go to the device of the endpoint
-//! (see `apply::dhcpv6`, which uses the link and stores the endpoint with the
+//! (see `apply::lease`, which uses the link and stores the endpoint with the
 //! evidence). Machines installed from one image can have one DUID, so one that two
 //! endpoints supported *overlaps*, and is not used for as long as its row exists.
 //!
 //! A *Reply* is an O31 Reply for an address with a positive valid lifetime. It is
 //! *without a device by MAC* if its DUID holds no MAC, or if no device held that at
 //! its time and no endpoint was chosen for it, and always if it has a stored
-//! endpoint ([`Dai::has_device_by_mac`]).
+//! endpoint or neighbor discovery showed its device ([`Dai::has_device_by_mac`]),
+//! also if a device got the MAC since: an endpoint installed later can link its DUID
+//! all the same.
 //!
 //! # Linking
 //!
@@ -54,9 +56,10 @@
 //! handled: the last reported time looked at, which is at most 15 minutes before "now",
 //! as the evidence of the sensors comes up to about 13 minutes late. A Reply applied
 //! later than that leaves a sign for its address in `dai late dhcpv6 replies`
-//! ([`LateReplies`]). It is another one after each such Reply, and each endpoint has
-//! the one it last saw in memory, so that all that reported the address look at it
-//! again, whichever is processed first.
+//! ([`LateReplies`]), and so does an empty one that had a device by MAC and that
+//! neighbor discovery decides later than that. It is another one after each such Reply,
+//! and each endpoint has the one it last saw in memory, so that all that reported the
+//! address look at it again, whichever is processed first.
 //!
 //! With an emptied record, all stored reports are decided again by what is stored then.
 //! That can link a DUID that the record kept leaves without a link, as after such a
@@ -91,6 +94,7 @@ use super::{
     device::{EvidenceRow, Identifier, OrderKey, decode_evidence_key, evidence_key_prefix},
     endpoint::EndpointRow,
     endpoint_binding::{APPLY_DELAY, Interfaces, Reporters},
+    lease::Decision,
     mac_choice::MacChoice,
     observed::mac_text,
     retention::HistoryStarts,
@@ -131,11 +135,11 @@ impl DuidRow {
 }
 
 /// The stored value of a `dai late dhcpv6 replies` row, keyed by (customer, IP): the
-/// sign that Replies without a device by MAC were applied when reports of their time
-/// could have been handled before.
+/// sign that Replies without a device by MAC were applied, or became such, when reports
+/// of their time could have been handled before.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct LateReplies {
-    /// When the latest one was applied.
+    /// When the latest one was applied or became one.
     written: i64,
     /// How many there were, so that each leaves another sign.
     count: u64,
@@ -174,7 +178,7 @@ pub(super) struct Reply<'b> {
     pub(super) time: i64,
     ip: IpAddr,
     pub(super) duid: &'b [u8],
-    mac: Option<[u8; 6]>,
+    pub(super) mac: Option<[u8; 6]>,
 }
 
 impl<'b> Reply<'b> {
@@ -377,21 +381,24 @@ impl Dai<'_> {
         Ok((seen, news))
     }
 
-    /// Returns whether `reply`, whose result is `choice` and which has no stored
-    /// endpoint, has a device by its MAC, or an endpoint was chosen for that: any
-    /// device held the MAC at its time, as the identifier row, read for update within
-    /// `txn`, tells now.
+    /// Returns whether `reply`, whose evidence row is `row`, has a device by its MAC, or
+    /// an endpoint was chosen for that: any device held the MAC at its time, as the
+    /// identifier row, read for update within `txn`, tells now. One decided by a link or
+    /// by neighbor discovery has none, whatever became of the MAC.
     pub(super) fn has_device_by_mac(
         &self,
         txn: &Txn<'_>,
         customer: u32,
         reply: &Reply<'_>,
-        choice: Option<MacChoice>,
+        row: &EvidenceRow,
     ) -> Result<bool> {
+        if let Some(Decision::Endpoint(_) | Decision::Ndp(_)) = row.decision() {
+            return Ok(false);
+        }
         let Some(mac) = reply.mac else {
             return Ok(false);
         };
-        if matches!(choice, Some(MacChoice::Endpoint(_))) {
+        if matches!(row.choice, Some(MacChoice::Endpoint(_))) {
             return Ok(true);
         }
         let held = self.identifier_in(txn, customer, &Identifier::mac(&mac_text(mac)))?;
@@ -413,8 +420,23 @@ impl Dai<'_> {
         Ok(row.filter(|row| !row.overlaps).map(|row| row.endpoint))
     }
 
+    /// Returns whether `duid` overlaps or is linked to another endpoint than `endpoint`
+    /// now, reading its row for update within `txn`. One without a row is neither.
+    pub(super) fn is_linked_otherwise(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        duid: &[u8],
+        endpoint: Uuid,
+    ) -> Result<bool> {
+        let row: Option<DuidRow> =
+            Self::get_row(txn, &self.duid_devices, &duid_key(customer, duid))?;
+        Ok(row.is_some_and(|row| row.overlaps || row.endpoint != endpoint))
+    }
+
     /// Records within `txn` that `reply` goes to the device of the endpoint its DUID
-    /// is linked to, if that moves the time of last use by a day.
+    /// is linked to, also if it takes that over from another Reply of its lease, if
+    /// that moves the time of last use by a day.
     pub(super) fn use_link(&self, txn: &Txn<'_>, customer: u32, reply: &Reply<'_>) -> Result<()> {
         let key = duid_key(customer, reply.duid);
         if let Some(stored) = Self::get_row::<DuidRow>(txn, &self.duid_devices, &key)? {
@@ -427,8 +449,8 @@ impl Dai<'_> {
     }
 
     /// Leaves, within `txn`, another sign for the address of `reply`, a Reply without
-    /// a device by MAC applied for the first time at `now`, if the reports of its time
-    /// may have been handled by now.
+    /// a device by MAC that was applied for the first time, or became one, at `now`, if
+    /// the reports of its time may have been handled by now.
     pub(super) fn sign_late_reply(
         &self,
         txn: &Txn<'_>,
@@ -523,10 +545,9 @@ impl Step<'_> {
                 .iter()
                 .any(|(first, last)| from.max(*first) <= to.min(*last));
             if !is_reported
-                || row.duid_endpoint.is_none()
-                    && self
-                        .dai
-                        .has_device_by_mac(self.txn, self.customer, &reply, row.choice)?
+                || self
+                    .dai
+                    .has_device_by_mac(self.txn, self.customer, &reply, row)?
             {
                 continue;
             }

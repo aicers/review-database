@@ -807,6 +807,15 @@ fn a_binding_of_an_endpoint_in_its_lease_tells_the_site() {
     let end = Some(m(120));
     assert_eq!(with(Kind::DhcpLease, end), [true, false, false]);
     assert_eq!(with(Kind::Dhcpv6Lease, end), [true, false, false]);
+    // Not if neighbor discovery showed the device.
+    let binding = BindingRow {
+        evidence_kind: kind_number(Kind::Dhcpv6Lease),
+        lease_end: end,
+        device_by_ndp: true,
+        ..stored.clone()
+    };
+    f.put(super::super::super::DAI_BINDINGS, &key, &binding);
+    assert_eq!(f.own_site(&ours, m(100)), AddressSite::Unknown);
     assert_eq!(with(Kind::RadiusSession, None), [true, true, false]);
     assert_eq!(with(Kind::ArpPair, None), [false; 3]);
     assert_eq!(with(Kind::ArpPair, end), [false; 3]);

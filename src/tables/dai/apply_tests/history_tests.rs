@@ -224,6 +224,7 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
                 end_estimated: false,
                 exclusion_close: false,
                 tentative: false,
+                device_by_ndp: false,
                 lease_end: None,
                 dhcpv6_client: None,
                 endpoint: None,
@@ -250,6 +251,7 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
                 exclusion_end: None,
                 choice: None,
                 duid_endpoint: None,
+                reply: None,
             })
             .unwrap(),
         ),

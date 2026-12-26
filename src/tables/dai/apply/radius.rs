@@ -246,6 +246,7 @@ impl Env<'_> {
                     exclusion_end: None,
                     choice: self.choose(body, pending.row.first_seen)?,
                     duid_endpoint: None,
+                    reply: None,
                 },
                 hash: *pending.hash,
                 last_seen: pending.row.last_seen,

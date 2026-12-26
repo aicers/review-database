@@ -586,6 +586,7 @@ fn store_devices(f: &Fixture) {
                 lease_end: None,
                 dhcpv6_client: None,
                 tentative: false,
+                device_by_ndp: false,
                 endpoint: None,
                 shared_mac: false,
             },
