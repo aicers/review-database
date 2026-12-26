@@ -12,7 +12,7 @@ use review_protocol::types::{
     DeviationHistory, DeviceHistory, EndpointRole, EventCategory, HostStateChange,
     HostStateChangeDetail, PortScanDetail, PrimarySubject, RawEventBody, RawEventKind, RelatedIp,
     SlotDeviation, Target, ThreatRole, TimeOfWeekDeviationDetail, TimeSeriesFirstSeenDetail,
-    TimeWindow, WindowClusterShiftDetail,
+    TimeWindow, WindowClusterShiftDetail, encode_network_series,
     raw_event::{
         self, AuditRecord, CaptureOrigin, CollectionMode, EndpointHeader, EventData,
         HostStateValue, LogField, LogValue, NetStateSource, OsFamily,
@@ -1291,6 +1291,7 @@ pub(crate) fn device_history_events(history: Option<&DeviceHistory>) -> [Detecti
         truncated: 3,
         pcap_truncated: Some(250),
         device_history: None,
+        range_changed: None,
     };
     let first_seen = TimeSeriesFirstSeenDetail {
         time_series_id,
@@ -1320,6 +1321,105 @@ pub(crate) fn device_history_events(history: Option<&DeviceHistory>) -> [Detecti
         set_device_history(&mut event, history.cloned());
         event
     })
+}
+
+/// Returns a `TimeOfWeekDeviation` event about a host, judged by device, with
+/// `range_changed` in its detail. No field of the detail but that one is empty
+/// or zero, and no two are equal.
+pub(crate) fn host_time_of_week_event(range_changed: Option<Timestamp>) -> DetectionEvent {
+    time_of_week_event(
+        PrimarySubject::Host {
+            ip: ip("192.0.2.9"),
+            role: ThreatRole::Actor,
+        },
+        vec![related("198.51.100.7", EndpointRole::Destination)],
+        host_time_of_week_detail(range_changed),
+    )
+}
+
+/// Returns a `TimeOfWeekDeviation` event about a customer network, as an engine
+/// sends it, with `range_changed` in its detail.
+pub(crate) fn network_time_of_week_event(range_changed: Option<Timestamp>) -> DetectionEvent {
+    let name = "본사 1층/A";
+    time_of_week_event(
+        PrimarySubject::Network {
+            customer: STAMP_CUSTOMER,
+            name: name.to_string(),
+            role: ThreatRole::Actor,
+        },
+        Vec::new(),
+        TimeOfWeekDeviationDetail {
+            time_series_id: format!("7/{}", encode_network_series(name)),
+            basis: DeviationBasis::DayTotal,
+            history: DeviationHistory::WeekdayOrWeekend,
+            pcap_truncated: None,
+            device_history: None,
+            ..host_time_of_week_detail(range_changed)
+        },
+    )
+}
+
+/// Returns a `TimeOfWeekDeviation` event about `primary` with `detail`.
+fn time_of_week_event(
+    primary: PrimarySubject,
+    related_ips: Vec<RelatedIp>,
+    detail: TimeOfWeekDeviationDetail,
+) -> DetectionEvent {
+    DetectionEvent {
+        sensor: None,
+        detection_model: DetectionModel::TimeOfWeekDeviation,
+        category: Some(EventCategory::Exfiltration),
+        detail: Detail::TimeOfWeekDeviation(detail),
+        ..subject_event(primary, related_ips)
+    }
+}
+
+/// Returns the detail of [`host_time_of_week_event`].
+fn host_time_of_week_detail(range_changed: Option<Timestamp>) -> TimeOfWeekDeviationDetail {
+    let at = |seconds| {
+        time()
+            .checked_add(jiff::SignedDuration::from_secs(seconds))
+            .expect("in range")
+    };
+    TimeOfWeekDeviationDetail {
+        time_series_id: "7/192.0.2.9".to_string(),
+        window_start: at(-86_400),
+        basis: DeviationBasis::Slot,
+        history: DeviationHistory::SameWeekday,
+        history_windows: 5,
+        value: 101.5,
+        usual_max: 102.5,
+        usual_mean: 103.5,
+        usual_std_dev: 104.5,
+        slots: vec![DeviatingSlot {
+            slot_start: at(-3_600),
+            value: 105.5,
+            usual_max: 106.5,
+            score: 107.5,
+        }],
+        slot_count: 108,
+        day_total: Some(DayTotal {
+            value: 109.5,
+            usual_max: 110.5,
+            usual_mean: 111.5,
+            score: Some(112.5),
+        }),
+        co_deviating_hosts: 113,
+        truncated: 114,
+        pcap_truncated: Some(115),
+        device_history: Some(DeviceHistory {
+            other_ips: vec![ip("192.0.2.10"), ip("2001:db8::10")],
+            other_ip_count: 116,
+            shared_adapter: true,
+        }),
+        range_changed,
+    }
+}
+
+/// The time the ranges of the network changed in the events above, some days
+/// before their window: 2025-12-20T08:09:10.123456789Z.
+pub(crate) fn range_changed() -> Timestamp {
+    at(1_766_218_150_123_456_789)
 }
 
 /// Returns `event` as a stored record with unresolved country codes.

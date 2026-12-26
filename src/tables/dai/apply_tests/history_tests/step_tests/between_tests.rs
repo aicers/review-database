@@ -142,6 +142,8 @@ fn batch_of(f: &Fixture, slot: i64) -> DaiObservationBatch {
         reextract_mark: None,
         lost_before: None,
         counted_from: slot,
+        left_out: 0,
+        left_out_one_device: 0,
     }
 }
 

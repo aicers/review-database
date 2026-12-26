@@ -292,6 +292,9 @@ pub(super) const CSV_COLUMN_EXTRAS: &str = "csv column extras";
 /// it was called `customer deletion jobs`.
 pub(super) const CUSTOMER_DELETION_JOBS: &str = "customer data deletion jobs";
 pub(super) const CUSTOMER_NETWORKS: &str = "customer networks";
+/// The times at which the counted addresses of each network of a customer
+/// changed, by customer ID and network name.
+pub(super) const CUSTOMER_NETWORK_CHANGES: &str = "customer network changes";
 // The configuration tables of device identification (DAI), one column family
 // each; see `dai`.
 /// The DAI settings of each customer.
@@ -705,7 +708,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 205] = [
+pub(crate) const MAP_NAMES: [&str; 206] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -722,6 +725,7 @@ pub(crate) const MAP_NAMES: [&str; 205] = [
     CSV_COLUMN_EXTRAS,
     CUSTOMER_DELETION_JOBS,
     CUSTOMER_NETWORKS,
+    CUSTOMER_NETWORK_CHANGES,
     DETECTOR_ID_MARKS,
     ENGINE_INSTANCES,
     INSTANCE_ALLOCATIONS,

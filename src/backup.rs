@@ -650,8 +650,10 @@ mod tests {
     use crate::{
         Agent, AgentKind, AgentStatus, ChannelFields, ChannelMember, ChannelSegment,
         CustomerDataDeletionJob, CustomerDataDeletionService, CustomerDataDeletionServiceResult,
-        CustomerDataDeletionStatus, DEFAULT_STATES, DetectionEventStamp, Lifecycle, ModelInstance,
-        Node, NodeProfile, PacketHold, SensorCustomerParts, Store,
+        CustomerDataDeletionStatus, DEFAULT_STATES, DetectionEventStamp, HostNetworkGroup,
+        Lifecycle, ModelInstance, Node, NodeProfile, OwnedNetwork, OwnedNetworkSet, PacketHold,
+        SensorCustomerParts, Store,
+        event::NetworkType,
         migration::DATABASE_FORMAT_VERSION,
         tables::{
             CONFIG_REVISIONS, DAI_ACCOUNT_ALIASES, DAI_ACCOUNT_BARE_NAMES, DAI_ACCOUNT_EVIDENCE,
@@ -1353,7 +1355,7 @@ mod tests {
     /// The column families every backup of an older format lacks, quoted and
     /// in the order the refusal lists them.
     const MISSING_FROM_OLDER: &str = "\"channels\", \"config revision history\", \"config revisions\", \
-                                      \"customer data deletion jobs\", \
+                                      \"customer data deletion jobs\", \"customer network changes\", \
                                       \"dai account aliases\", \
                                       \"dai account bare names\", \"dai account bindings\", \"dai account changes\", \"dai account devices\", \"dai account evidence\", \
                                       \"dai account names\", \"dai account sessions\", \"dai account sids\", \"dai accounts\", \
@@ -1605,6 +1607,10 @@ mod tests {
     /// backup of the `0.103.0` release and earlier lacks.
     const SENSOR_CUSTOMER_FAMILY: &str = "sensor_customers";
 
+    /// The family of the times at which the networks of each customer changed,
+    /// which every backup of the `0.106.0` release and earlier lacks.
+    const NETWORK_CHANGE_FAMILY: &str = "customer network changes";
+
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
         names.extend(ARP_FAMILIES.map(|name| format!("\"{name}\"")));
@@ -1640,6 +1646,7 @@ mod tests {
         names.push(format!("\"{SENSOR_GAP_FAMILY}\""));
         names.push(format!("\"{SENSOR_DEPARTURE_FAMILY}\""));
         names.push(format!("\"{KIND_RECEIPT_FAMILY}\""));
+        names.push(format!("\"{NETWORK_CHANGE_FAMILY}\""));
         names.extend(COUNT_FAMILIES.map(|name| format!("\"{name}\"")));
         names.push(format!("\"{JOB_FAMILY}\""));
         // As the names sort, not the quoted ones: one can start another.
@@ -2217,6 +2224,7 @@ mod tests {
             SITE_FAMILIES[1],
             SENSOR_CUSTOMER_FAMILY,
             JOB_FAMILY,
+            NETWORK_CHANGE_FAMILY,
         ] {
             let data_dir = tempfile::tempdir().unwrap();
             let backup_dir = tempfile::tempdir().unwrap();
@@ -2265,7 +2273,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 205);
+        assert_eq!(MAP_NAMES.len(), 206);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2297,6 +2305,7 @@ mod tests {
                     || NDP_FAMILIES.contains(name)
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
+                    || *name == NETWORK_CHANGE_FAMILY
                 {
                     return false;
                 }
@@ -2362,6 +2371,7 @@ mod tests {
         missing.push(SENSOR_GAP_FAMILY);
         missing.push(KIND_RECEIPT_FAMILY);
         missing.push(SENSOR_DEPARTURE_FAMILY);
+        missing.push(NETWORK_CHANGE_FAMILY);
         missing.push(ENGINE_EXCLUSION_REPORTS);
         missing.sort_unstable();
         let missing = missing
@@ -2416,7 +2426,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // Every family group, one after the other.
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 205);
+        assert_eq!(MAP_NAMES.len(), 206);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2448,6 +2458,7 @@ mod tests {
                     || NDP_FAMILIES.contains(name)
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
+                    || *name == NETWORK_CHANGE_FAMILY
                 {
                     return false;
                 }
@@ -2511,6 +2522,7 @@ mod tests {
         missing.push(SENSOR_GAP_FAMILY);
         missing.push(KIND_RECEIPT_FAMILY);
         missing.push(SENSOR_DEPARTURE_FAMILY);
+        missing.push(NETWORK_CHANGE_FAMILY);
         missing.extend(COUNT_FAMILIES);
         missing.sort_unstable();
         let missing = missing
@@ -2561,7 +2573,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 205);
+        assert_eq!(MAP_NAMES.len(), 206);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2588,6 +2600,7 @@ mod tests {
                     || NDP_FAMILIES.contains(name)
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
+                    || *name == NETWORK_CHANGE_FAMILY
                 {
                     return false;
                 }
@@ -2656,7 +2669,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 205);
+        assert_eq!(MAP_NAMES.len(), 206);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2683,6 +2696,7 @@ mod tests {
                     || NDP_FAMILIES.contains(name)
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
+                    || *name == NETWORK_CHANGE_FAMILY
                 {
                     return false;
                 }
@@ -2776,6 +2790,7 @@ mod tests {
                     || NDP_FAMILIES.contains(name)
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
+                    || *name == NETWORK_CHANGE_FAMILY
                 {
                     return false;
                 }
@@ -2799,7 +2814,7 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [{UNEXPECTED_FAMILIES}], missing column families [\"channels\", \"customer data deletion jobs\", \"dai account aliases\", \
+             families [{UNEXPECTED_FAMILIES}], missing column families [\"channels\", \"customer data deletion jobs\", \"customer network changes\", \"dai account aliases\", \
              \"dai account bare names\", \"dai account bindings\", \
              \"dai account changes\", \"dai account devices\", \"dai account evidence\", \"dai account names\", \"dai account sessions\", \"dai account sids\", \"dai accounts\", \
              \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
@@ -2857,6 +2872,7 @@ mod tests {
                     || NDP_FAMILIES.contains(name)
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
+                    || *name == NETWORK_CHANGE_FAMILY
                 {
                     return false;
                 }
@@ -2884,7 +2900,7 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [{UNEXPECTED_FAMILIES}], missing column families [\"channels\", \"customer data deletion jobs\", \"dai account aliases\", \
+             families [{UNEXPECTED_FAMILIES}], missing column families [\"channels\", \"customer data deletion jobs\", \"customer network changes\", \"dai account aliases\", \
              \"dai account bindings\", \"dai account changes\", \"dai account devices\", \"dai account sessions\", \"dai account sids\", \"dai change feed\", \"dai change feed heads\", \
              \"dai check account matches\", \"dai check matches\", \"dai check settings\", \"dai check state\", \
              \"dai coverage daily\", \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \
@@ -4070,6 +4086,113 @@ mod tests {
         assert_eq!(deletion_job(&store), Some(job));
         assert_eq!(live_event_count(&store), 1);
         assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    /// Returns the networks of customers 1 and 2, and the latest time at which
+    /// each of their networks `office` and `lab` changed.
+    #[allow(clippy::type_complexity)] // One tuple, compared as a whole.
+    fn customer_networks(
+        store: &Arc<RwLock<Store>>,
+    ) -> (Vec<Option<OwnedNetworkSet>>, Vec<Option<jiff::Timestamp>>) {
+        let store = store.read().unwrap();
+        let table = store.customer_networks_map();
+        let all = jiff::Timestamp::MIN..jiff::Timestamp::MAX;
+        let changes = [(1, "office"), (1, "lab"), (2, "office"), (2, "lab")]
+            .map(|(customer, name)| table.last_change(customer, name, all.clone()).unwrap());
+        let networks = [1, 2].map(|customer| table.get(customer).unwrap());
+        (networks.into(), changes.into())
+    }
+
+    /// Stores `office`, and `lab` if `lab` is given, as the networks of
+    /// `customer`.
+    fn put_networks(store: &Arc<RwLock<Store>>, customer: u32, office: &str, lab: Option<&str>) {
+        let networks = [("office", Some(office)), ("lab", lab)]
+            .into_iter()
+            .filter_map(|(name, cidr)| {
+                Some(OwnedNetwork {
+                    name: name.to_string(),
+                    network_type: NetworkType::Intranet,
+                    group: HostNetworkGroup::new(vec![], vec![cidr?.parse().unwrap()], vec![]),
+                })
+            })
+            .collect();
+        let store = store.read().unwrap();
+        store
+            .customer_networks_map()
+            .replace(customer, 1, networks)
+            .unwrap();
+    }
+
+    /// A backup without the family of the network changes is refused by id and as
+    /// the latest, naming it, and the times of the running database stay.
+    #[test]
+    fn online_restore_refuses_a_backup_before_the_network_changes() {
+        let _permit = acquire_db_permit();
+        let families: Vec<_> = MAP_NAMES
+            .into_iter()
+            .filter(|name| *name != NETWORK_CHANGE_FAMILY)
+            .collect();
+        assert_eq!(families.len(), MAP_NAMES.len() - 1);
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        put_event(&store);
+        put_networks(&store, 1, "10.0.0.0/8", None);
+        put_networks(&store, 1, "10.0.0.0/9", None);
+        let stored = customer_networks(&store);
+        assert!(stored.1[0].is_some());
+        add_backup_with_families(backup.path(), &families);
+        let before = RestoreState::read(&store, data.path(), backup.path());
+
+        let expected = format!(
+            "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
+             column families [], missing column families [\"customer network changes\"]; \
+             nothing was restored"
+        );
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let error = store
+            .write()
+            .unwrap()
+            .restore_from_latest_backup()
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(customer_networks(&store), stored);
+        assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    /// A backup holds the times at which networks changed, and restoring it
+    /// brings back what was recorded or deleted since.
+    #[test]
+    fn restoring_a_backup_brings_back_the_network_changes() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        for customer in [1, 2] {
+            put_networks(&store, customer, "10.0.0.0/8", Some("192.168.0.0/24"));
+            put_networks(&store, customer, "10.0.0.0/9", Some("192.168.0.0/24"));
+        }
+        let backed_up = customer_networks(&store);
+        let recorded: Vec<_> = backed_up.1.iter().map(Option::is_some).collect();
+        assert_eq!(recorded, [true, false, true, false]);
+        create(&store, true, 3).unwrap();
+        put_networks(&store, 1, "10.0.0.0/10", None);
+        {
+            let store = store.read().unwrap();
+            let table = store.customer_networks_map();
+            assert!(table.remove(2).unwrap());
+            table.forget_changes(2).unwrap();
+        }
+        let changed = customer_networks(&store);
+        let recorded: Vec<_> = changed.1.iter().map(Option::is_some).collect();
+        assert_eq!(recorded, [true, true, false, false]);
+        assert_ne!(changed.1[0], backed_up.1[0]);
+
+        restore(&store, Some(1)).unwrap();
+
+        assert_eq!(customer_networks(&store), backed_up);
     }
 
     /// A backup that has every family of the current format and the family of

@@ -3,11 +3,16 @@
 //! Each row holds the networks one customer owns, as an operator defined them
 //! outside this database, keyed by the customer ID alone. The table keeps no other
 //! customer data: the ID is only a key.
+//!
+//! The writes of the table also record when the addresses of a network change,
+//! in the `customer network changes` table; see [`change`].
+
+mod change;
 
 use std::{
     collections::{BTreeMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    ops::RangeInclusive,
+    ops::{Range, RangeInclusive},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -15,7 +20,9 @@ use ipnet::IpNet;
 use jiff::Timestamp;
 use rocksdb::{IteratorMode, OptimisticTransactionDB, Transaction};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
+use self::change::ChangeTable;
 use crate::{EXCLUSIVE, HostNetworkGroup, Map, event::NetworkType};
 
 /// The networks a customer owns, as last replaced.
@@ -56,39 +63,12 @@ impl OwnedNetworkSet {
     /// its `Intranet` and `Gateway` groups.
     #[must_use]
     pub fn internal_group(&self) -> HostNetworkGroup {
-        let mut sweeps = ByFamily::<Vec<(Span, bool)>>::default();
-        let mut candidates = Vec::new();
-        for network in &self.networks {
-            let internal = is_internal_type(network.network_type);
-            let group = &network.group;
-            let entries = group
-                .hosts()
-                .iter()
-                .map(|host| (Span::host(*host), Entry::Host(*host)))
-                .chain(group.networks().iter().map(|net| {
-                    (
-                        Span::of_range(net.network(), net.broadcast()),
-                        Entry::Network(net),
-                    )
-                }))
-                .chain(group.ip_ranges().iter().map(|range| {
-                    (
-                        Span::of_range(*range.start(), *range.end()),
-                        Entry::Range(range),
-                    )
-                }));
-            for (span, entry) in entries {
-                let Some(span) = span else { continue };
-                sweeps.get_mut(span.family).push((span, internal));
-                if internal {
-                    candidates.push((span, entry));
-                }
-            }
-        }
-        let decisions = ByFamily {
-            v4: decide(&sweeps.v4),
-            v6: decide(&sweeps.v6),
-        };
+        let decisions = decide_all(&self.networks);
+        let candidates = self
+            .networks
+            .iter()
+            .filter(|network| is_internal_type(network.network_type))
+            .flat_map(|network| entries(&network.group));
 
         let mut hosts = Vec::new();
         let mut networks = Vec::new();
@@ -255,6 +235,47 @@ enum Entry<'a> {
     Range(&'a RangeInclusive<IpAddr>),
 }
 
+/// Returns the entries of `group` that cover an address, each with the
+/// addresses it covers.
+fn entries(group: &HostNetworkGroup) -> impl Iterator<Item = (Span, Entry<'_>)> {
+    let hosts = group
+        .hosts()
+        .iter()
+        .map(|host| (Span::host(*host), Entry::Host(*host)));
+    let networks = group.networks().iter().map(|net| {
+        (
+            Span::of_range(net.network(), net.broadcast()),
+            Entry::Network(net),
+        )
+    });
+    let ranges = group.ip_ranges().iter().map(|range| {
+        (
+            Span::of_range(*range.start(), *range.end()),
+            Entry::Range(range),
+        )
+    });
+    hosts
+        .chain(networks)
+        .chain(ranges)
+        .filter_map(|(span, entry)| Some((span?, entry)))
+}
+
+/// Decides every address that `networks` cover, by the rule of
+/// [`OwnedNetworkSet::internal_group`].
+fn decide_all(networks: &[OwnedNetwork]) -> ByFamily<Decision> {
+    let mut sweeps = ByFamily::<Vec<(Span, bool)>>::default();
+    for network in networks {
+        let internal = is_internal_type(network.network_type);
+        for (span, _) in entries(&network.group) {
+            sweeps.get_mut(span.family).push((span, internal));
+        }
+    }
+    ByFamily {
+        v4: decide(&sweeps.v4),
+        v6: decide(&sweeps.v6),
+    }
+}
+
 /// The covered addresses of one family, split by the decision: each list is
 /// sorted, and its runs neither overlap nor touch.
 #[derive(Default)]
@@ -364,6 +385,36 @@ fn intersect(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
     result
 }
 
+/// Returns the addresses in `a` but not in `b`, two lists of runs that are
+/// sorted and neither overlap nor touch, as runs of the same kind.
+fn subtract(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
+    let mut result = Vec::new();
+    let mut b = b.iter().peekable();
+    for &(start, end) in a {
+        // The first address not decided yet, unless `b` covers the rest.
+        let mut from = Some(start);
+        while let Some(rest) = from
+            && let Some(&&(b_start, b_end)) = b.peek()
+            && b_start <= end
+        {
+            if rest < b_start {
+                result.push((rest, b_start - 1));
+            }
+            if b_end >= end {
+                // It may cover the start of the next run too, so it stays.
+                from = None;
+            } else {
+                from = Some(rest.max(b_end + 1));
+                b.next();
+            }
+        }
+        if let Some(rest) = from {
+            result.push((rest, end));
+        }
+    }
+    result
+}
+
 /// A network a customer owns.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OwnedNetwork {
@@ -389,17 +440,57 @@ pub enum ReplaceOutcome {
 ///
 /// A row is keyed by the customer ID in big-endian byte order, so the table
 /// iterates in ascending customer ID order.
+///
+/// # Changes of the networks
+///
+/// [`replace`](Self::replace) and [`remove`](Self::remove) also record when the
+/// *counted addresses* of each network change, in the transaction of the write.
+/// The networks and the times are stored together or not at all.
+/// [`last_change`](Self::last_change) reads the times.
+///
+/// **Counted addresses.** Those of an `Intranet` or `Gateway` network are the
+/// addresses in its ranges that are internal to the customer, by the rule of
+/// [`OwnedNetworkSet::internal_group`]. An `Extranet` network and a name that is
+/// not in the set have none. So adding a narrower `Extranet` network inside an
+/// `Intranet` network changes the `Intranet` network too, while the same
+/// addresses written in another form, for example two halves instead of one
+/// CIDR block, change nothing.
+///
+/// **What is a change.** The time of the write is recorded for a name
+///
+/// * whose counted addresses differ after the write, or are gone, if it had any
+///   before it. Removing the row takes all addresses from every network;
+/// * that had none before the write and has some after it, but only if a time is
+///   kept for the name. Otherwise it is a first registration, which is not a
+///   change.
+///
+/// Networks are told apart by name alone, so a rename is the removal of one name
+/// and the registration of another.
+///
+/// **How long times are kept.** Every write of the customer's networks first
+/// drops the times that are older than 100 days, for every name of the customer,
+/// also for those it does not touch. A name without a time left counts as one
+/// that never changed. Without a write, older times stay.
+///
+/// **Deleting a customer's data** takes two calls, in this order:
+/// [`remove`](Self::remove), which itself records changes, and then
+/// [`forget_changes`](Self::forget_changes).
 #[derive(Clone)]
 pub struct OwnedNetworkTable<'d> {
     map: Map<'d>,
+    changes: ChangeTable<'d>,
 }
 
 impl<'d> OwnedNetworkTable<'d> {
-    /// Opens the `customer networks` table in the database.
+    /// Opens the `customer networks` table and that of the changes of the
+    /// networks in the database.
     ///
-    /// Returns `None` if the table does not exist.
+    /// Returns `None` if one of the tables does not exist.
     pub(super) fn open(db: &'d OptimisticTransactionDB) -> Option<Self> {
-        Map::open(db, super::CUSTOMER_NETWORKS).map(|map| Self { map })
+        Some(Self {
+            map: Map::open(db, super::CUSTOMER_NETWORKS)?,
+            changes: ChangeTable::open(db)?,
+        })
     }
 
     /// Returns the networks owned by the customer `customer_id`, or `None` if
@@ -455,16 +546,32 @@ impl<'d> OwnedNetworkTable<'d> {
     /// transaction, retried on a conflicting write, so of two concurrent
     /// replacements the higher revision is the one that ends up stored.
     ///
+    /// The transaction also records the time for each network the write
+    /// changes, and drops the customer's times that are older than 100 days, as
+    /// the [type](Self) describes. A replacement that is stale or fails changes
+    /// no time.
+    ///
     /// # Errors
     ///
     /// Returns an error if two networks in `networks` share a name, compared
-    /// exactly, in which case nothing is written; if the stored row cannot be
-    /// decoded; or if the database operation fails.
+    /// exactly; if the stored row or a stored time of the customer cannot be
+    /// decoded; or if the database operation fails. Nothing is written then.
     pub fn replace(
         &self,
         customer_id: u32,
         revision: u64,
         networks: Vec<OwnedNetwork>,
+    ) -> Result<ReplaceOutcome> {
+        self.replace_with_clock(customer_id, revision, networks, Timestamp::now)
+    }
+
+    /// Replaces networks as [`Self::replace`] does, at the time `now` returns.
+    fn replace_with_clock(
+        &self,
+        customer_id: u32,
+        revision: u64,
+        networks: Vec<OwnedNetwork>,
+        now: impl Fn() -> Timestamp,
     ) -> Result<ReplaceOutcome> {
         let mut names = HashSet::with_capacity(networks.len());
         if let Some(duplicate) = networks
@@ -477,15 +584,14 @@ impl<'d> OwnedNetworkTable<'d> {
             );
         }
 
-        let set = OwnedNetworkSet {
+        let mut set = OwnedNetworkSet {
             revision,
             networks,
-            updated_at: Timestamp::now(),
+            updated_at: Timestamp::default(),
         };
-        let value = super::serialize(&set).context("failed to serialize customer networks")?;
         crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
-            let outcome = self.replace_in(&txn, customer_id, revision, &value)?;
+            let outcome = self.replace_in(&txn, customer_id, &mut set, &now)?;
             if let ReplaceOutcome::Stale { .. } = outcome {
                 return Ok(outcome);
             }
@@ -496,56 +602,143 @@ impl<'d> OwnedNetworkTable<'d> {
     }
 
     /// Reads the row of `customer_id` for update within `txn` and, unless its
-    /// revision is higher than `revision`, writes `value` over it.
+    /// revision is higher than that of `set`, writes `set` over it, updated at
+    /// the time `now` returns, and records the changes.
     fn replace_in(
         &self,
         txn: &Transaction<'_, OptimisticTransactionDB>,
         customer_id: u32,
-        revision: u64,
-        value: &[u8],
+        set: &mut OwnedNetworkSet,
+        now: impl Fn() -> Timestamp,
     ) -> Result<ReplaceOutcome> {
-        let key = customer_id.to_be_bytes();
-        let previous = txn
-            .get_for_update_cf(self.map.cf, key, EXCLUSIVE)
-            .with_context(|| format!("failed to read networks of customer {customer_id}"))?
-            .map(|stored| decode(customer_id, &stored))
-            .transpose()?;
+        let previous = self.get_in_transaction(txn, customer_id)?;
         if let Some(stored) = &previous
-            && revision < stored.revision
+            && set.revision < stored.revision
         {
             return Ok(ReplaceOutcome::Stale {
                 stored: stored.revision,
             });
         }
-        txn.put_cf(self.map.cf, key, value)
+        // Taken after the read, which conflicts with any later write, so that
+        // the times follow the order in which the sets were stored.
+        set.updated_at = now();
+        let value = super::serialize(set).context("failed to serialize customer networks")?;
+        txn.put_cf(self.map.cf, customer_id.to_be_bytes(), value)
             .with_context(|| format!("failed to write networks of customer {customer_id}"))?;
+        let before = previous.as_ref().map_or(&[][..], |set| &set.networks);
+        self.changes
+            .record(txn, customer_id, before, &set.networks, set.updated_at)?;
         Ok(ReplaceOutcome::Written { previous })
     }
 
     /// Removes the networks owned by the customer `customer_id`.
     ///
-    /// Returns whether a row existed. Removing a missing row is not an error.
+    /// Returns whether a row existed. Removing a missing row is not an error,
+    /// and changes nothing.
+    ///
+    /// The transaction also records the time for each network that had counted
+    /// addresses, and drops the customer's times that are older than 100 days,
+    /// as the [type](Self) describes. So to delete a customer's data, call
+    /// [`forget_changes`](Self::forget_changes) after this. A row that cannot be
+    /// decoded is removed too, but which networks it held is not known, so no
+    /// time is recorded for it.
     ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns an error if a stored time of the customer cannot be decoded or
+    /// the database operation fails. Nothing is removed then.
     pub fn remove(&self, customer_id: u32) -> Result<bool> {
+        self.remove_with_clock(customer_id, Timestamp::now)
+    }
+
+    /// Removes networks as [`Self::remove`] does, at the time `now` returns.
+    fn remove_with_clock(&self, customer_id: u32, now: impl Fn() -> Timestamp) -> Result<bool> {
         let key = customer_id.to_be_bytes();
         crate::util::retry_on_contention(|| {
             let txn = self.map.db.transaction();
-            let existed = txn
+            let Some(stored) = txn
                 .get_for_update_cf(self.map.cf, key, EXCLUSIVE)
                 .with_context(|| format!("failed to read networks of customer {customer_id}"))?
-                .is_some();
-            if !existed {
+            else {
                 return Ok(false);
-            }
+            };
+            // Nothing but this call can clear a row that cannot be decoded.
+            let before = decode(customer_id, &stored).map_or_else(
+                |error| {
+                    warn!("removing networks without recording their changes: {error:#}");
+                    Vec::new()
+                },
+                |set| set.networks,
+            );
             txn.delete_cf(self.map.cf, key)
                 .with_context(|| format!("failed to remove networks of customer {customer_id}"))?;
+            self.changes
+                .record(&txn, customer_id, &before, &[], now())?;
             txn.commit()
                 .with_context(|| format!("failed to remove networks of customer {customer_id}"))?;
             Ok(true)
         })
+    }
+
+    /// Returns the latest time in `range` at which the counted addresses of the
+    /// network `name` of the customer `customer_id` changed, or `None` if no such
+    /// time is kept.
+    ///
+    /// The start of `range` is included and its end excluded. The
+    /// [type](Self) says what counts as a change. Times older than 100 days are
+    /// dropped by the next write of the customer's networks, so a range that
+    /// starts earlier than that can miss changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails or the stored times cannot
+    /// be decoded.
+    pub fn last_change(
+        &self,
+        customer_id: u32,
+        name: &str,
+        range: Range<Timestamp>,
+    ) -> Result<Option<Timestamp>> {
+        self.changes.last(customer_id, name, &range)
+    }
+
+    /// Deletes every time recorded for the networks of the customer
+    /// `customer_id`, and nothing of any other customer.
+    ///
+    /// It is for deleting a customer's data. Call it **after**
+    /// [`remove`](Self::remove), which itself records changes: called before it,
+    /// the times `remove` records stay. It succeeds when there is nothing to
+    /// delete, so an interrupted deletion can run again. It does not touch the
+    /// networks of the customer; if it still has some, their next change is
+    /// recorded as before.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails. Nothing is deleted
+    /// then.
+    pub fn forget_changes(&self, customer_id: u32) -> Result<()> {
+        crate::util::retry_on_contention(|| {
+            let txn = self.map.db.transaction();
+            self.forget_changes_in(&txn, customer_id)?;
+            txn.commit().with_context(|| {
+                format!("failed to delete network changes of customer {customer_id}")
+            })
+        })
+    }
+
+    /// Deletes every time recorded for the networks of the customer
+    /// `customer_id` within `txn`, which then conflicts with a concurrent write
+    /// of the networks.
+    fn forget_changes_in(
+        &self,
+        txn: &Transaction<'_, OptimisticTransactionDB>,
+        customer_id: u32,
+    ) -> Result<()> {
+        // A concurrent write of the networks can add a time the scan does not
+        // see. It then conflicts on this row.
+        txn.get_for_update_cf(self.map.cf, customer_id.to_be_bytes(), EXCLUSIVE)
+            .with_context(|| format!("failed to read networks of customer {customer_id}"))?;
+        self.changes.remove_all(txn, customer_id)
     }
 
     /// Returns an iterator over every row, in ascending customer ID order.
@@ -581,7 +774,7 @@ mod tests {
     use crate::Store;
     use crate::test::{DbGuard, acquire_db_permit};
 
-    fn setup_store() -> (DbGuard<'static>, Arc<Store>) {
+    pub(super) fn setup_store() -> (DbGuard<'static>, Arc<Store>) {
         let permit = acquire_db_permit();
         let db_dir = tempfile::tempdir().unwrap();
         let backup_dir = tempfile::tempdir().unwrap();
@@ -589,7 +782,7 @@ mod tests {
         (permit, store)
     }
 
-    fn network(name: &str, network_type: NetworkType, cidr: &str) -> OwnedNetwork {
+    pub(super) fn network(name: &str, network_type: NetworkType, cidr: &str) -> OwnedNetwork {
         OwnedNetwork {
             name: name.to_string(),
             network_type,
@@ -820,14 +1013,14 @@ mod tests {
         let (_permit, store) = setup_store();
         let table = store.customer_networks_map();
 
-        let value = super::super::serialize(&OwnedNetworkSet {
-            revision: 1,
-            networks: Vec::new(),
-            updated_at: jiff::Timestamp::now(),
-        })
-        .unwrap();
+        let mut set = set_of(Vec::new());
         let txn = table.map.db.transaction();
-        assert_eq!(table.replace_in(&txn, 1, 1, &value).unwrap(), written(None));
+        assert_eq!(
+            table
+                .replace_in(&txn, 1, &mut set, jiff::Timestamp::now)
+                .unwrap(),
+            written(None)
+        );
 
         table.replace(1, 2, Vec::new()).unwrap();
         let conflict = txn.commit().unwrap_err();
@@ -900,7 +1093,7 @@ mod tests {
         );
     }
 
-    fn set_of(networks: Vec<OwnedNetwork>) -> OwnedNetworkSet {
+    pub(super) fn set_of(networks: Vec<OwnedNetwork>) -> OwnedNetworkSet {
         OwnedNetworkSet {
             revision: 1,
             networks,
@@ -908,15 +1101,19 @@ mod tests {
         }
     }
 
-    fn ip(addr: &str) -> IpAddr {
+    pub(super) fn ip(addr: &str) -> IpAddr {
         addr.parse().unwrap()
     }
 
-    fn range(start: &str, end: &str) -> RangeInclusive<IpAddr> {
+    pub(super) fn range(start: &str, end: &str) -> RangeInclusive<IpAddr> {
         ip(start)..=ip(end)
     }
 
-    fn owned(name: &str, network_type: NetworkType, group: HostNetworkGroup) -> OwnedNetwork {
+    pub(super) fn owned(
+        name: &str,
+        network_type: NetworkType,
+        group: HostNetworkGroup,
+    ) -> OwnedNetwork {
         OwnedNetwork {
             name: name.to_string(),
             network_type,
@@ -924,7 +1121,7 @@ mod tests {
         }
     }
 
-    fn range_network(
+    pub(super) fn range_network(
         name: &str,
         network_type: NetworkType,
         start: &str,
@@ -1337,7 +1534,7 @@ mod tests {
     }
 
     /// Returns the `IPv4` entries of `group` as `(first, last)` numbers.
-    fn v4_entries(group: &HostNetworkGroup) -> Vec<(u32, u32)> {
+    pub(super) fn v4_entries(group: &HostNetworkGroup) -> Vec<(u32, u32)> {
         let span = |start: IpAddr, end: IpAddr| match (start, end) {
             (IpAddr::V4(start), IpAddr::V4(end)) => (u32::from(start), u32::from(end)),
             _ => unreachable!("only IPv4 entries are generated"),
@@ -1362,7 +1559,7 @@ mod tests {
     }
 
     /// Decides `addr` by the rule, address by address.
-    fn decided_internal(set: &OwnedNetworkSet, addr: u32) -> bool {
+    pub(super) fn decided_internal(set: &OwnedNetworkSet, addr: u32) -> bool {
         let narrowest: Vec<(u32, bool)> = set
             .networks
             .iter()
@@ -1386,7 +1583,7 @@ mod tests {
 
     /// Returns a random set of up to five networks, each with up to three
     /// entries in the 64 addresses from `base`.
-    fn random_set(base: u32, next: &mut impl FnMut(u32) -> u32) -> OwnedNetworkSet {
+    pub(super) fn random_set(base: u32, next: &mut impl FnMut(u32) -> u32) -> OwnedNetworkSet {
         let addr = |offset: u32| IpAddr::V4(Ipv4Addr::from(base + offset));
         let mut networks = Vec::new();
         for n in 0..=next(4) {

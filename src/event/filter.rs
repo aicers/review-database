@@ -783,8 +783,9 @@ mod tests {
     use std::{collections::HashMap, net::IpAddr};
 
     use review_protocol::types::{
-        Detail, DetectionModel, DeviceHistory, EndpointRole::Destination, EndpointRole::Source,
-        EventCategory as Protocol, PrimarySubject, RawEventKind, ThreatRole, WindowOutlierDetail,
+        Detail, DetectionEvent, DetectionModel, DeviceHistory, EndpointRole::Destination,
+        EndpointRole::Source, EventCategory as Protocol, PrimarySubject, RawEventKind, ThreatRole,
+        WindowOutlierDetail,
     };
 
     use super::{EventFilter, FlowKind, InternalNetworks, LearningMethod, TimeSeriesPolicySensors};
@@ -795,7 +796,8 @@ mod tests {
             NetworkType, StoredDetectionEvent, TrafficDirection,
             fixture::{
                 SENSOR, STAMP_CUSTOMER, conn_event, device_history, device_history_events,
-                endpoint_event, host, ip, network_connect_body, raw_event_event, related,
+                endpoint_event, host, host_time_of_week_event, ip, network_connect_body,
+                network_time_of_week_event, range_changed, raw_event_event, related,
                 stamp_of_customer, stored, stored_with, subject_event, time,
             },
         },
@@ -866,6 +868,204 @@ mod tests {
         for record in [conn(), host_subject(), sensor_subject(), sysmon()] {
             assert_eq!(record.matches(&empty()).unwrap(), (true, None));
             assert!(!empty().has_country());
+        }
+    }
+
+    /// Two detections that differ only in `range_changed` give the same results
+    /// for every condition of a filter, met and not, in every count and for every
+    /// triage policy.
+    #[test]
+    #[allow(clippy::too_many_lines)] // Every condition and every count, one after the other.
+    fn range_changed_has_no_effect_on_filters_counts_and_policies() {
+        let policy = |id, detection_model, score| TriagePolicyInput {
+            id,
+            name: String::new(),
+            creation_time: time(),
+            packet_attr: Vec::new(),
+            score: vec![ScoreCondition {
+                threat_category: Some(EventCategory::Exfiltration),
+                detection_model,
+                score,
+                weight: Some(2.0),
+            }],
+            response: vec![Response {
+                minimum_score: 1.0,
+                kind: ResponseKind::Manual,
+            }],
+        };
+        let policies = vec![
+            policy(1, DetectionModel::TimeOfWeekDeviation, 3.0),
+            policy(2, DetectionModel::TimeOfWeekDeviation, 3.5),
+            policy(3, DetectionModel::PortScan, 0.0),
+        ];
+        let address = |text| Some(ip(text));
+        let internal = |net| {
+            InternalNetworks::PerCustomer(HashMap::from([(STAMP_CUSTOMER, vec![group(&[net])])]))
+        };
+        // Each condition twice: with values of the detections, and with others.
+        let filters: Vec<EventFilter> = [true, false]
+            .into_iter()
+            .flat_map(|met| {
+                let net = if met { "192.0.2.0/24" } else { "10.0.0.0/8" };
+                [
+                    empty(),
+                    EventFilter {
+                        endpoints: Some(vec![endpoint(None, net)]),
+                        ..empty()
+                    },
+                    EventFilter {
+                        directions: Some((vec![FlowKind::Internal], internal(net))),
+                        ..empty()
+                    },
+                    EventFilter {
+                        originator: address(if met { "192.0.2.9" } else { "10.0.0.1" }),
+                        ..empty()
+                    },
+                    EventFilter {
+                        responder: address(if met { "198.51.100.7" } else { "10.0.0.1" }),
+                        ..empty()
+                    },
+                    EventFilter {
+                        countries: Some(vec![if met { *b"KR" } else { *b"FR" }]),
+                        ..empty()
+                    },
+                    EventFilter {
+                        categories: Some(vec![met.then_some(EventCategory::Exfiltration)]),
+                        ..empty()
+                    },
+                    EventFilter {
+                        detection_models: Some(vec![if met {
+                            DetectionModel::TimeOfWeekDeviation
+                        } else {
+                            DetectionModel::PortScan
+                        }]),
+                        ..empty()
+                    },
+                    EventFilter {
+                        raw_event_kinds: Some(vec![if met {
+                            RawEventKind::Conn
+                        } else {
+                            RawEventKind::Dns
+                        }]),
+                        ..empty()
+                    },
+                    EventFilter {
+                        learning_methods: Some(vec![if met {
+                            LearningMethod::SemiSupervised
+                        } else {
+                            LearningMethod::Unsupervised
+                        }]),
+                        ..empty()
+                    },
+                    EventFilter {
+                        customers: Some(vec![if met { STAMP_CUSTOMER } else { 9 }]),
+                        ..empty()
+                    },
+                    // The detections have no header sensor, so their time series
+                    // decides.
+                    sensors(&[if met { "s1" } else { "s3" }]),
+                    EventFilter {
+                        score_min: Some(if met { 3.0 } else { 3.1 }),
+                        ..empty()
+                    },
+                    EventFilter {
+                        score_max: Some(if met { 3.0 } else { 2.9 }),
+                        ..empty()
+                    },
+                    EventFilter {
+                        triage_policies: Some(if met {
+                            policies.clone()
+                        } else {
+                            policies[1..].to_vec()
+                        }),
+                        ..empty()
+                    },
+                    // A detection without a raw event has none of these.
+                    EventFilter {
+                        resp_ports: Some(vec![0..=1023, 1024..=u16::MAX]),
+                        ..empty()
+                    },
+                    EventFilter {
+                        protocols: Some(vec![6]),
+                        ..empty()
+                    },
+                    EventFilter {
+                        vlans: Some(vec![42]),
+                        ..empty()
+                    },
+                    EventFilter {
+                        channels: Some(Vec::new()),
+                        ..empty()
+                    },
+                ]
+            })
+            .collect();
+        let networks = [Network::new(
+            "office".to_string(),
+            String::new(),
+            group(&["192.0.2.0/24"]),
+        )];
+        let results = |record: &StoredDetectionEvent, filter: &EventFilter| {
+            let mut countries = HashMap::new();
+            let mut categories = HashMap::new();
+            let mut models = HashMap::new();
+            let mut addresses = HashMap::new();
+            let mut pairs = HashMap::new();
+            let mut pairs_and_models = HashMap::new();
+            let mut originators = HashMap::new();
+            let mut responders = HashMap::new();
+            let mut of_networks = HashMap::new();
+            record.count_country(&mut countries, filter).unwrap();
+            record.count_category(&mut categories, filter).unwrap();
+            record.count_detection_model(&mut models, filter).unwrap();
+            record.count_ip_address(&mut addresses, filter).unwrap();
+            record.count_ip_address_pair(&mut pairs, filter).unwrap();
+            record
+                .count_ip_address_pair_and_detection_model(&mut pairs_and_models, filter)
+                .unwrap();
+            record
+                .count_originator_ip_address(&mut originators, filter)
+                .unwrap();
+            record
+                .count_responder_ip_address(&mut responders, filter)
+                .unwrap();
+            record
+                .count_network(&mut of_networks, &networks, filter)
+                .unwrap();
+            (
+                record.matches(filter).unwrap(),
+                (countries, categories, models),
+                (addresses, pairs, pairs_and_models),
+                (originators, responders, of_networks),
+            )
+        };
+        let events: [fn(Option<jiff::Timestamp>) -> DetectionEvent; 2] =
+            [host_time_of_week_event, network_time_of_week_event];
+        for (event, met_by) in events.into_iter().zip([15, 10]) {
+            let codes = [("192.0.2.9", *b"KR"), ("198.51.100.7", *b"US")];
+            let without = stored_with(event(None), &codes);
+            let with = stored_with(event(Some(range_changed())), &codes);
+            assert_ne!(without, with);
+            for (index, filter) in filters.iter().enumerate() {
+                assert_eq!(
+                    results(&without, filter),
+                    results(&with, filter),
+                    "filter {index}"
+                );
+            }
+            let scores = without.score_against_policies(&policies);
+            assert_eq!(scores.len(), 1);
+            assert_eq!(with.score_against_policies(&policies), scores);
+            // Otherwise the filters above would tell nothing apart.
+            let (met, unmet) = filters.split_at(filters.len() / 2);
+            let selected = |filters: &[EventFilter]| {
+                filters
+                    .iter()
+                    .filter(|filter| selects(&with, filter))
+                    .count()
+            };
+            assert_eq!(selected(met), met_by);
+            assert_eq!(selected(unmet), 1, "only the empty filter");
         }
     }
 
