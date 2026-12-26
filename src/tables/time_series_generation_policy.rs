@@ -81,7 +81,7 @@ use std::{
     net::IpAddr,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use review_protocol::types::{
     CounterpartScope, EndpointRole, GroupByUnit, Measure, RawEventKind, TimeSeriesTypeRef,
@@ -1161,14 +1161,14 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
 fn policies_from(
     rows: impl Iterator<Item = Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>>,
 ) -> Result<Vec<TimeSeriesGenerationPolicy>> {
-    rows.filter_map(|entry| match entry {
-        Ok((key, _)) if key.is_empty() => None,
-        Ok((_, value)) => Some(super::deserialize(&value)),
-        Err(e) => Some(Err(anyhow!(
-            "cannot read time series generation policies: {e}"
-        ))),
-    })
-    .collect()
+    let mut policies = Vec::new();
+    for row in rows {
+        let (key, value) = row.context("cannot read time series generation policies")?;
+        if !key.is_empty() {
+            policies.push(super::deserialize(&value)?);
+        }
+    }
+    Ok(policies)
 }
 
 /// Returns the [`TimeSeriesGenerationPolicyError`] for a refusal of `name` by
@@ -1618,7 +1618,7 @@ impl IndexedMapUpdate for Update {
 mod test {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use anyhow::Result;
+    use anyhow::{Result, anyhow};
     use review_protocol::types::{ConnField, DetectionModel, ThreatRole};
     use rocksdb::Direction;
 

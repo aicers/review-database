@@ -515,6 +515,39 @@ fn a_name_that_nodes_of_two_customers_give_is_in_no_map() {
     }
 }
 
+#[test]
+fn a_name_whose_stored_history_is_empty_has_no_entry() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.create("Seoul", &[A], at(1, 0)).unwrap();
+    move_node(&f, "a", OTHER_CUSTOMER);
+    remove_node(&f, "a");
+    assert_eq!(listed(&f.map_from(CUSTOMER, at(0, 0))), [B, C]);
+    // No write stores a history without an entry, so it is written as is.
+    let histories = Map::open(f.db(), super::super::super::SENSOR_CUSTOMERS).unwrap();
+    let empty = crate::tables::serialize(&Vec::<(i64, Option<u32>)>::new()).unwrap();
+    histories.put(A.as_bytes(), &empty).unwrap();
+    assert_eq!(listed(&f.map_from(CUSTOMER, at(0, 0))), [A, B, C]);
+}
+
+#[test]
+fn a_row_that_cannot_be_decoded_fails_the_map() {
+    use super::super::super::{SENSOR_CUSTOMERS, TIME_SERIES_GENERATION_POLICY};
+
+    // Without the row, the map could list a sensor of another customer or lack
+    // a policy, so no answer leaves it out.
+    for (table, key) in [
+        (SENSOR_CUSTOMERS, A.as_bytes()),
+        (TIME_SERIES_GENERATION_POLICY, b"broken"),
+    ] {
+        let f = setup();
+        f.store.ensure_default_site(CUSTOMER).unwrap();
+        f.store.dai_site_map(CUSTOMER, at(0, 0)).unwrap();
+        Map::open(f.db(), table).unwrap().put(key, &[0xff]).unwrap();
+        assert!(f.store.dai_site_map(CUSTOMER, at(0, 0)).is_err(), "{table}");
+    }
+}
+
 // ---- Policies ----
 
 #[test]
