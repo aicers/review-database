@@ -649,8 +649,9 @@ mod tests {
     use crate::test::acquire_db_permit;
     use crate::{
         Agent, AgentKind, AgentStatus, ChannelFields, ChannelMember, ChannelSegment,
-        DEFAULT_STATES, DetectionEventStamp, Lifecycle, ModelInstance, Node, NodeProfile,
-        PacketHold, SensorCustomerParts, Store,
+        CustomerDataDeletionJob, CustomerDataDeletionService, CustomerDataDeletionServiceResult,
+        CustomerDataDeletionStatus, DEFAULT_STATES, DetectionEventStamp, Lifecycle, ModelInstance,
+        Node, NodeProfile, PacketHold, SensorCustomerParts, Store,
         migration::DATABASE_FORMAT_VERSION,
         tables::{
             CONFIG_REVISIONS, DAI_ACCOUNT_ALIASES, DAI_ACCOUNT_BARE_NAMES, DAI_ACCOUNT_EVIDENCE,
@@ -1352,6 +1353,7 @@ mod tests {
     /// The column families every backup of an older format lacks, quoted and
     /// in the order the refusal lists them.
     const MISSING_FROM_OLDER: &str = "\"channels\", \"config revision history\", \"config revisions\", \
+                                      \"customer data deletion jobs\", \
                                       \"dai account aliases\", \
                                       \"dai account bare names\", \"dai account bindings\", \"dai account changes\", \"dai account devices\", \"dai account evidence\", \
                                       \"dai account names\", \"dai account sessions\", \"dai account sids\", \"dai accounts\", \
@@ -1549,10 +1551,17 @@ mod tests {
     /// The family of the removed triage responses, which every backup of the
     /// `0.104.0` release and earlier has.
     const RETIRED_RESPONSE_FAMILY: &str = "triage response";
-    /// [`RETIRED_SITE_FAMILIES`], [`RETIRED_COUNT_FAMILIES`] and
-    /// [`RETIRED_RESPONSE_FAMILY`], quoted and in the order a refusal lists
-    /// them.
-    const UNEXPECTED_FAMILIES: &str = "\"dai sensor sites\", \"dai sites\", \
+    /// The family of the customer data deletion jobs, which every backup of the
+    /// `0.104.0` release and earlier lacks.
+    const JOB_FAMILY: &str = "customer data deletion jobs";
+    /// The family that held them until then, without the periods of the sensors.
+    /// Its rows cannot be read any more.
+    const RETIRED_JOB_FAMILY: &str = "customer deletion jobs";
+    /// [`RETIRED_JOB_FAMILY`], [`RETIRED_SITE_FAMILIES`],
+    /// [`RETIRED_COUNT_FAMILIES`] and [`RETIRED_RESPONSE_FAMILY`], quoted and in
+    /// the order a refusal lists them.
+    const UNEXPECTED_FAMILIES: &str = "\"customer deletion jobs\", \
+                                       \"dai sensor sites\", \"dai sites\", \
                                        \"engine exclusion counts\", \
                                        \"signature truncation daily\", \
                                        \"triage response\"";
@@ -1563,6 +1572,7 @@ mod tests {
             .into_iter()
             .zip(RETIRED_SITE_FAMILIES)
             .chain(COUNT_FAMILIES.into_iter().zip(RETIRED_COUNT_FAMILIES))
+            .chain([(JOB_FAMILY, RETIRED_JOB_FAMILY)])
             .find_map(|(current, retired)| (current == name).then_some(retired))
             .unwrap_or(name)
     }
@@ -1602,6 +1612,7 @@ mod tests {
         names.extend(SITE_FAMILIES.map(|name| format!("\"{name}\"")));
         names.push(format!("\"{SENSOR_CUSTOMER_FAMILY}\""));
         names.extend(COUNT_FAMILIES.map(|name| format!("\"{name}\"")));
+        names.push(format!("\"{JOB_FAMILY}\""));
         // As the names sort, not the quoted ones: one can start another.
         names.sort_unstable_by(|a, b| a.trim_matches('"').cmp(b.trim_matches('"')));
         names.join(", ")
@@ -1674,6 +1685,21 @@ mod tests {
             .map(|name| {
                 if COUNT_FAMILIES.contains(&name) {
                     name_until_0_103_0(name)
+                } else {
+                    name
+                }
+            })
+            .collect()
+    }
+
+    /// The current column families with [`JOB_FAMILY`] replaced by
+    /// [`RETIRED_JOB_FAMILY`].
+    fn families_with_the_retired_job_family() -> Vec<&'static str> {
+        MAP_NAMES
+            .into_iter()
+            .map(|name| {
+                if name == JOB_FAMILY {
+                    RETIRED_JOB_FAMILY
                 } else {
                     name
                 }
@@ -1794,7 +1820,7 @@ mod tests {
             err.to_string(),
             format!(
                 "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
-                 column families [\"format 0.61\", \"format 0.62\", \"hosts\", \
+                 column families [\"{RETIRED_JOB_FAMILY}\", \"format 0.61\", \"format 0.62\", \"hosts\", \
                  \"{RETIRED_POLICY_AREA}\", \"{RETIRED_RESPONSE_FAMILY}\"], \
                  missing column families [{MISSING_FROM_OLDER}]; nothing was restored"
             )
@@ -1829,7 +1855,7 @@ mod tests {
             err.to_string(),
             format!(
                 "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
-                 column families [\"format 0.61\", \"format 0.62\", \"hosts\", \
+                 column families [\"{RETIRED_JOB_FAMILY}\", \"format 0.61\", \"format 0.62\", \"hosts\", \
                  \"{RETIRED_POLICY_AREA}\", \"{RETIRED_RESPONSE_FAMILY}\"], \
                  missing column families [{MISSING_FROM_OLDER}]; nothing was restored"
             )
@@ -1868,11 +1894,17 @@ mod tests {
         let retired =
             format!("\"hosts\", \"{RETIRED_POLICY_AREA}\", \"{RETIRED_RESPONSE_FAMILY}\"");
         for (families, unexpected) in [
-            (families_v0_60(), retired.clone()),
-            (families_v0_61(), format!("\"format 0.61\", {retired}")),
+            (
+                families_v0_60(),
+                format!("\"{RETIRED_JOB_FAMILY}\", {retired}"),
+            ),
+            (
+                families_v0_61(),
+                format!("\"{RETIRED_JOB_FAMILY}\", \"format 0.61\", {retired}"),
+            ),
             (
                 families_v0_62(),
-                format!("\"format 0.61\", \"format 0.62\", {retired}"),
+                format!("\"{RETIRED_JOB_FAMILY}\", \"format 0.61\", \"format 0.62\", {retired}"),
             ),
         ] {
             let data_dir = tempfile::tempdir().unwrap();
@@ -2007,10 +2039,10 @@ mod tests {
     }
 
     /// A store marked with the current format that still has
-    /// [`RETIRED_POLICY_AREA`], [`RETIRED_SITE_FAMILIES`] or
-    /// [`RETIRED_COUNT_FAMILIES`], or that has [`RETIRED_RESPONSE_FAMILY`]
-    /// besides the current ones, is not in the current format, and fails to
-    /// open; nothing migrates it.
+    /// [`RETIRED_POLICY_AREA`], [`RETIRED_SITE_FAMILIES`],
+    /// [`RETIRED_COUNT_FAMILIES`] or [`RETIRED_JOB_FAMILY`], or that has
+    /// [`RETIRED_RESPONSE_FAMILY`] besides the current ones, is not in the
+    /// current format, and fails to open; nothing migrates it.
     #[test]
     fn a_current_format_store_with_a_retired_family_fails_to_open() {
         let _permit = acquire_db_permit();
@@ -2024,6 +2056,7 @@ mod tests {
                 families_with_the_retired_count_families(),
                 RETIRED_COUNT_FAMILIES[0],
             ),
+            (families_with_the_retired_job_family(), RETIRED_JOB_FAMILY),
             (
                 MAP_NAMES
                     .into_iter()
@@ -2153,6 +2186,7 @@ mod tests {
             SITE_FAMILIES[0],
             SITE_FAMILIES[1],
             SENSOR_CUSTOMER_FAMILY,
+            JOB_FAMILY,
         ] {
             let data_dir = tempfile::tempdir().unwrap();
             let backup_dir = tempfile::tempdir().unwrap();
@@ -2291,6 +2325,7 @@ mod tests {
         missing.extend(NDP_FAMILIES);
         missing.extend(SITE_FAMILIES);
         missing.push(SENSOR_CUSTOMER_FAMILY);
+        missing.push(JOB_FAMILY);
         missing.push(ENGINE_EXCLUSION_REPORTS);
         missing.sort_unstable();
         let missing = missing
@@ -2312,7 +2347,7 @@ mod tests {
 
         let expected = format!(
             "backup 2 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [\"dai sensor sites\", \"dai sites\", \"engine exclusion counts\", \
+             families [\"{RETIRED_JOB_FAMILY}\", \"dai sensor sites\", \"dai sites\", \"engine exclusion counts\", \
              \"{RETIRED_RESPONSE_FAMILY}\"], missing column families [{missing}]; nothing was restored"
         );
         let err = store
@@ -2431,6 +2466,7 @@ mod tests {
         missing.extend(NDP_FAMILIES);
         missing.extend(SITE_FAMILIES);
         missing.push(SENSOR_CUSTOMER_FAMILY);
+        missing.push(JOB_FAMILY);
         missing.extend(COUNT_FAMILIES);
         missing.sort_unstable();
         let missing = missing
@@ -2713,7 +2749,7 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [{UNEXPECTED_FAMILIES}], missing column families [\"channels\", \"dai account aliases\", \
+             families [{UNEXPECTED_FAMILIES}], missing column families [\"channels\", \"customer data deletion jobs\", \"dai account aliases\", \
              \"dai account bare names\", \"dai account bindings\", \
              \"dai account changes\", \"dai account devices\", \"dai account evidence\", \"dai account names\", \"dai account sessions\", \"dai account sids\", \"dai accounts\", \
              \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
@@ -2796,7 +2832,7 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [{UNEXPECTED_FAMILIES}], missing column families [\"channels\", \"dai account aliases\", \
+             families [{UNEXPECTED_FAMILIES}], missing column families [\"channels\", \"customer data deletion jobs\", \"dai account aliases\", \
              \"dai account bindings\", \"dai account changes\", \"dai account devices\", \"dai account sessions\", \"dai account sids\", \"dai change feed\", \"dai change feed heads\", \
              \"dai check account matches\", \"dai check matches\", \"dai check settings\", \"dai check state\", \
              \"dai coverage daily\", \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \
@@ -3432,7 +3468,7 @@ mod tests {
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
              families [{UNEXPECTED_FAMILIES}], missing column families \
-             [\"dai customer sites\", \"dai sensor site history\", \
+             [\"{JOB_FAMILY}\", \"dai customer sites\", \"dai sensor site history\", \
              \"engine exclusion reports\", \"signature truncation sums\"]; nothing was restored"
         );
         let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -3794,6 +3830,96 @@ mod tests {
         restore(&store, Some(1)).unwrap();
 
         assert_eq!(sensor_customers(&store), backed_up);
+    }
+
+    /// Creates the data deletion job of customer 1 and returns it.
+    fn create_deletion_job(store: &Arc<RwLock<Store>>) -> CustomerDataDeletionJob {
+        let result = CustomerDataDeletionServiceResult {
+            service: CustomerDataDeletionService::Review,
+            host_fqdns: vec!["a".to_string()],
+            status: CustomerDataDeletionStatus::InProgress,
+            requested_at: 1,
+            completed_at: None,
+            error: None,
+        };
+        store
+            .read()
+            .unwrap()
+            .create_customer_data_deletion_job(&CustomerDataDeletionJob::new(1, vec![result]))
+            .unwrap()
+    }
+
+    fn deletion_job(store: &Arc<RwLock<Store>>) -> Option<CustomerDataDeletionJob> {
+        let store = store.read().unwrap();
+        store.customer_data_deletion_map().get(1).unwrap()
+    }
+
+    /// A backup holds the periods of the sensors in a data deletion job, and
+    /// restoring it brings them back, also after the customer was removed from
+    /// the history of the sensors.
+    #[test]
+    fn restoring_a_backup_brings_back_the_sensor_periods_of_a_deletion_job() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        let id = put_sensor_nodes(&store);
+        move_sensor_node(&store, id);
+        let job = create_deletion_job(&store);
+        let periods: Vec<_> = job
+            .sensor_periods
+            .iter()
+            .map(|of| (of.sensor.as_str(), of.periods.len()))
+            .collect();
+        assert_eq!(periods, [("piglet.a", 1), ("piglet.b", 1)]);
+        assert!(job.sensor_periods[0].periods[0].end.is_some());
+        create(&store, true, 3).unwrap();
+        {
+            let store = store.read().unwrap();
+            store.sensor_customers_map().forget_customer(1).unwrap();
+            store
+                .customer_data_deletion_map()
+                .put(&CustomerDataDeletionJob::new(1, Vec::new()))
+                .unwrap();
+        }
+        assert_ne!(deletion_job(&store).as_ref(), Some(&job));
+
+        restore(&store, Some(1)).unwrap();
+
+        assert_eq!(deletion_job(&store), Some(job));
+    }
+
+    /// A backup with the data deletion jobs in the earlier form, without the
+    /// periods of the sensors, is refused by id and as the latest, and the job of
+    /// the running database stays.
+    #[test]
+    fn online_restore_refuses_a_backup_with_the_retired_job_family() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        put_event(&store);
+        put_sensor_nodes(&store);
+        let job = create_deletion_job(&store);
+        add_backup_with_families(backup.path(), &families_with_the_retired_job_family());
+        let before = RestoreState::read(&store, data.path(), backup.path());
+
+        let expected = format!(
+            "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
+             families [\"{RETIRED_JOB_FAMILY}\"], missing column families [\"{JOB_FAMILY}\"]; \
+             nothing was restored"
+        );
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let error = store
+            .write()
+            .unwrap()
+            .restore_from_latest_backup()
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(deletion_job(&store), Some(job));
+        assert_eq!(live_event_count(&store), 1);
+        assert_still_open(&store, data.path(), backup.path(), &before);
     }
 
     /// A backup that has every family of the current format and the family of

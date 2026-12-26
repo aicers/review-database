@@ -3400,7 +3400,9 @@ impl Store {
     /// of the names it owns, each name's resolver point after its pending
     /// observations; the range days of the names it owns, except the late
     /// subnets reported for another customer, and the late subnets reported
-    /// for this customer of every other sensor; the observations, summaries and
+    /// for this customer of every other sensor; the sends of other sensors that
+    /// were not finished and began while the customer had the sensor, with all
+    /// their parts, as told below; the observations, summaries and
     /// pending observations that name this customer of every other sensor, as
     /// one that has moved to another customer, whose earliest pending slots and
     /// resolver point, if it has one, it determines anew in the same
@@ -3473,6 +3475,20 @@ impl Store {
     /// no customer, stay. An interrupted call repeated with the same names
     /// removes the rest, and a repeated call after success changes nothing.
     /// Until then, retention finds every observation an interrupted call left.
+    ///
+    /// **Sends of other sensors.** A sensor can have belonged to the customer and
+    /// belong to another one now, and a send names no customer. So this goes by the
+    /// customer's data deletion job, whose
+    /// [`sensor_periods`](crate::CustomerDataDeletionJob::sensor_periods) tell when
+    /// the customer had which sensor. Of each sensor in it that is not one of the
+    /// names above, every send is deleted that is unfinished and whose first part
+    /// arrived in one of the periods. A send that began at another time stays with
+    /// its parts, and can be finished. If the customer still has the sensor by its
+    /// last period, and no node gives it to another customer, all its sends are
+    /// deleted, like those of the names above. Without a job, only the sends of the
+    /// names above are deleted. Once the job is finished, a period without an end is
+    /// not used, since the sensor may have been given to another customer since.
+    ///
     /// The customer's time series generation policies are left to
     /// [`IndexedTable::remove_customer_policies`](crate::IndexedTable::remove_customer_policies).
     ///

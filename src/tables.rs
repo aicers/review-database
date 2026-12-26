@@ -204,7 +204,8 @@ pub use self::port_allocation::{
 pub use self::previous_training::PreviousTrainingResults;
 pub use self::retention_config::{RetentionConfig, RetentionConfigUpdate};
 pub use self::sensor_customer::{
-    CustomerSensor, CustomerSensorPart, SensorCustomerParts, SensorCustomerTable,
+    CustomerDeletionInProgress, CustomerSensor, CustomerSensorPart, CustomerSensorPeriods,
+    SensorCustomerParts, SensorCustomerTable,
 };
 pub(crate) use self::senta_endpoint::shell_close_statement::key as shell_close_statement_key;
 pub use self::senta_endpoint::trust::{
@@ -284,7 +285,9 @@ pub(super) const CONFIG_REVISIONS: &str = "config revisions";
 pub(super) const CONFIG_REVISION_HISTORY: &str = "config revision history";
 pub(super) const CORE_COMPONENTS: &str = "core components";
 pub(super) const CSV_COLUMN_EXTRAS: &str = "csv column extras";
-pub(super) const CUSTOMER_DELETION_JOBS: &str = "customer deletion jobs";
+/// The data deletion job of each customer. Until the sensor periods were added,
+/// it was called `customer deletion jobs`.
+pub(super) const CUSTOMER_DELETION_JOBS: &str = "customer data deletion jobs";
 pub(super) const CUSTOMER_NETWORKS: &str = "customer networks";
 // The configuration tables of device identification (DAI), one column family
 // each; see `dai`.

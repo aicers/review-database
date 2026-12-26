@@ -5,6 +5,8 @@ use rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
 
 use super::super::apply::{set_apply_scanned_hook, set_before_apply_commit_hook};
 use super::super::device::resolver_point_key;
+use super::super::observation::SendRow;
+use super::super::retention::set_sensor_rows_scanned_hook;
 use super::*;
 
 /// The time [`C`] moves at in most tests, in the middle of a slot.
@@ -988,4 +990,387 @@ fn a_store_and_a_cursor_read_racing_a_move_follow_it() {
     let entries = f.cursors(&[C], at(30)).entries;
     assert!(!entries.is_empty() && entries.iter().all(|entry| entry.cursor == BORDER));
     assert_eq!(f.sensor_state(C).first_cursor_time, Some(MOVE));
+}
+
+// ---- The sends of a deleted customer ----
+
+fn deletion_result(
+    status: crate::CustomerDataDeletionStatus,
+) -> crate::CustomerDataDeletionServiceResult {
+    crate::CustomerDataDeletionServiceResult {
+        service: crate::CustomerDataDeletionService::Review,
+        host_fqdns: vec!["review.example".to_string()],
+        status,
+        requested_at: 1,
+        completed_at: None,
+        error: None,
+    }
+}
+
+impl Fixture {
+    fn create_job(&self, customer: u32) {
+        let result = deletion_result(crate::CustomerDataDeletionStatus::InProgress);
+        self.store
+            .create_customer_data_deletion_job(&crate::CustomerDataDeletionJob::new(
+                customer,
+                vec![result],
+            ))
+            .unwrap();
+    }
+
+    fn finish_job(&self, customer: u32) {
+        let result = deletion_result(crate::CustomerDataDeletionStatus::Succeeded);
+        self.store
+            .customer_data_deletion_map()
+            .update_service(customer, &result)
+            .unwrap();
+    }
+
+    /// Returns part `part` of the send `send_id` of three parts of `sensor`,
+    /// counted under the state the sensor has now.
+    fn part_of(&self, sensor: &str, slot: i64, send_id: u64, part: u32) -> DaiObservationBatch {
+        let name = format!("p{part}");
+        let observations = vec![dns(&name, slot, slot, 1)];
+        let mut batch = self.batch(sensor, Kind::DnsName, slot, observations);
+        batch.send_id = send_id;
+        batch.part = part;
+        batch.part_count = 3;
+        batch
+    }
+
+    /// Begins the send `send_id` of [`C`] at `time` with two of its three parts.
+    fn begin(&self, slot: i64, send_id: u64, time: i64) {
+        for (part, time) in [(0, time), (2, time + DAY / 2)] {
+            let outcome = self.store(&self.part_of(C, slot, send_id, part), time);
+            assert!(
+                matches!(outcome, DaiStoreOutcome::Staged { .. }),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// Stores the last part of a send that [`begin`](Self::begin) began.
+    fn finish(&self, slot: i64, send_id: u64) {
+        let before = self.observations().len();
+        self.stored(&self.part_of(C, slot, send_id, 1), slot + 6 * MINUTE);
+        assert_eq!(self.observations().len(), before + 3);
+    }
+
+    /// Returns the ID of each send of [`C`] with the indices of its stored parts.
+    fn sends(&self) -> Vec<(u64, Vec<u32>)> {
+        let prefix = sensor_key(C);
+        let parts = self.rows(super::super::super::DAI_SEND_PARTS);
+        let mut left = parts.len();
+        let mut sends: Vec<(u64, Vec<u32>)> = self
+            .rows(super::super::super::DAI_SLOT_SENDS)
+            .into_iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(key, _)| {
+                let id = u64::from_be_bytes(*key.last_chunk().unwrap());
+                let parts: Vec<u32> = parts
+                    .iter()
+                    .filter(|(part, _)| part.starts_with(&key))
+                    .map(|(part, _)| u32::from_be_bytes(*part.last_chunk().unwrap()))
+                    .collect();
+                left -= parts.len();
+                (id, parts)
+            })
+            .collect();
+        assert_eq!(left, 0, "a part without its send");
+        sends.sort_unstable();
+        sends
+    }
+
+    fn delete_dai(&self, customer: u32) {
+        self.store.delete_dai_customer(customer, &[]).unwrap();
+    }
+}
+
+/// A store in which `first` has [`C`], both customers have device identification
+/// on, and [`C`] was collected up to [`NOON`].
+fn setup_for(first: u32) -> Fixture {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    if first != CUSTOMER {
+        // Before anything was collected.
+        f.move_c(first, at(-60));
+    }
+    f.cursors(&[C], at(0));
+    f
+}
+
+/// The two parts [`Fixture::begin`] stores.
+fn begun(ids: &[u64]) -> Vec<(u64, Vec<u32>)> {
+    ids.iter().map(|id| (*id, vec![0, 2])).collect()
+}
+
+#[test]
+fn deleting_an_earlier_customer_removes_its_unfinished_sends_only() {
+    for (first, second) in [(CUSTOMER, OTHER), (OTHER, CUSTOMER)] {
+        for via in [Via::Update, Via::RemoveAndPut] {
+            let f = setup_for(first);
+            f.begin(at(0), 1, at(6));
+            // Just before the move, and at the moment of it and just after it by
+            // the clock, although for a slot from before it.
+            f.begin(at(5), 2, MOVE - 1);
+            f.begin(at(10), 3, MOVE);
+            f.begin(at(15), 4, MOVE + 1);
+            // One that is finished.
+            let mut finished = f.batch(C, Kind::DnsName, at(20), Vec::new());
+            finished.send_id = 5;
+            f.stored(&finished, at(26));
+            give_c_to(f.db(), via, second, MOVE);
+            f.cursors(&[C], at(32));
+            f.begin(BORDER, 6, at(41));
+
+            let mut expected = begun(&[1, 2, 3, 4, 6]);
+            expected.insert(4, (5, Vec::new()));
+            assert_eq!(f.sends(), expected);
+            f.create_job(first);
+            f.delete_dai(first);
+            expected.drain(..2);
+            assert_eq!(f.sends(), expected, "{first} {via:?}");
+
+            // Made again, it changes nothing.
+            let rows = f.dump();
+            f.delete_dai(first);
+            assert_eq!(f.dump(), rows);
+            f.finish(BORDER, 6);
+        }
+    }
+}
+
+#[test]
+fn deleting_the_customer_a_sensor_has_now_removes_all_its_sends() {
+    let f = setup_for(CUSTOMER);
+    f.begin(at(0), 1, at(6));
+    f.move_c(OTHER, MOVE);
+    f.cursors(&[C], at(32));
+    f.begin(BORDER, 2, at(41));
+    f.create_job(OTHER);
+    f.delete_dai(OTHER);
+    assert_eq!(f.sends(), []);
+}
+
+#[test]
+fn a_sensor_that_came_back_has_the_sends_of_both_its_periods_removed() {
+    // The slots begin after each move, 10 minutes apart.
+    let moves = [(at(11), OTHER), (at(21), CUSTOMER), (at(31), OTHER)];
+    let sends = [(at(0), 1), (at(15), 2), (at(25), 3), (at(35), 4)];
+    let collect = |moves: &[(i64, u32)]| {
+        let f = setup_for(CUSTOMER);
+        let (slot, id) = sends[0];
+        f.begin(slot, id, slot + 6 * MINUTE);
+        for (&(time, customer), &(slot, id)) in moves.iter().zip(&sends[1..]) {
+            f.move_c(customer, time);
+            f.cursors(&[C], time);
+            f.begin(slot, id, slot + 5 * MINUTE);
+        }
+        f
+    };
+
+    // CUSTOMER had it twice, and OTHER has it now.
+    let f = collect(&moves);
+    f.create_job(CUSTOMER);
+    f.delete_dai(CUSTOMER);
+    assert_eq!(f.sends(), begun(&[2, 4]));
+    f.finish(at(35), 4);
+    drop(f);
+
+    // It is back at CUSTOMER, and OTHER is deleted.
+    let f = collect(&moves[..2]);
+    f.create_job(OTHER);
+    f.delete_dai(OTHER);
+    assert_eq!(f.sends(), begun(&[1, 3]));
+    f.finish(at(25), 3);
+    drop(f);
+
+    // It is back at CUSTOMER, which is deleted: no other customer has it.
+    let f = collect(&moves[..2]);
+    f.create_job(CUSTOMER);
+    f.delete_dai(CUSTOMER);
+    assert_eq!(f.sends(), []);
+}
+
+#[test]
+fn a_sensor_no_node_gives_any_more_loses_the_sends_of_the_customer() {
+    let remove_c = |f: &Fixture| {
+        let id = node_named(f.db(), "c").id;
+        node_table(f.db(), at(50)).remove(id).unwrap();
+    };
+
+    // It was the customer's last. Neither the caller nor a site names it.
+    let f = setup_for(CUSTOMER);
+    f.begin(at(0), 1, at(6));
+    f.stored(&f.batch(C, Kind::DnsName, at(5), Vec::new()), at(11));
+    remove_c(&f);
+    f.create_job(CUSTOMER);
+    f.delete_dai(CUSTOMER);
+    assert_eq!(f.sends(), []);
+    drop(f);
+
+    // It was another's last, which can add its node again and go on.
+    let f = setup_for(CUSTOMER);
+    f.begin(at(0), 1, at(6));
+    f.move_c(OTHER, MOVE);
+    f.cursors(&[C], at(32));
+    f.begin(BORDER, 2, at(41));
+    let node = node_named(f.db(), "c");
+    remove_c(&f);
+    f.create_job(CUSTOMER);
+    f.delete_dai(CUSTOMER);
+    assert_eq!(f.sends(), begun(&[2]));
+    node_table(f.db(), at(51)).put(&node).unwrap();
+    f.finish(BORDER, 2);
+}
+
+#[test]
+fn without_a_job_the_sends_of_a_moved_sensor_stay() {
+    let f = setup_for(CUSTOMER);
+    f.begin(at(0), 1, at(6));
+    f.move_c(OTHER, MOVE);
+    f.cursors(&[C], at(32));
+    f.begin(BORDER, 2, at(41));
+    f.delete_dai(CUSTOMER);
+    assert_eq!(f.sends(), begun(&[1, 2]));
+}
+
+#[test]
+fn an_open_period_of_a_finished_job_removes_no_send_of_a_later_customer() {
+    let f = setup_for(CUSTOMER);
+    f.create_job(CUSTOMER);
+    f.delete_dai(CUSTOMER);
+    f.finish_job(CUSTOMER);
+    f.move_c(OTHER, MOVE);
+    f.cursors(&[C], at(32));
+    f.begin(BORDER, 1, at(41));
+    f.delete_dai(CUSTOMER);
+    assert_eq!(f.sends(), begun(&[1]));
+    // Nor if no node gives the sensor by then.
+    let id = node_named(f.db(), "c").id;
+    node_table(f.db(), at(50)).remove(id).unwrap();
+    f.delete_dai(CUSTOMER);
+    assert_eq!(f.sends(), begun(&[1]));
+}
+
+#[test]
+fn a_deletion_checks_each_send_again_and_can_be_interrupted() {
+    let f = setup_for(CUSTOMER);
+    for id in 1..=3 {
+        f.begin(at(0), id, at(6));
+    }
+    f.move_c(OTHER, MOVE);
+    f.cursors(&[C], at(32));
+    f.begin(BORDER, 4, at(41));
+    f.create_job(CUSTOMER);
+
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        set_sensor_rows_scanned_hook(Box::new(|_| panic!("deletion interrupted")));
+        f.delete_dai(CUSTOMER);
+    }));
+    assert!(interrupted.is_err());
+    assert_eq!(f.sends(), begun(&[1, 2, 3, 4]));
+
+    // Between the scan and the transactions, send 1 is finished, 2 begins anew
+    // in the time of OTHER, and 3 goes.
+    set_sensor_rows_scanned_hook(Box::new(|db| {
+        let dai = Dai::open(db).unwrap();
+        for (key, value) in dai
+            .scan_rows(&dai.slot_sends, &sensor_key(C), |_, _| Ok(true))
+            .unwrap()
+        {
+            let mut row: SendRow = super::super::super::deserialize(&value).unwrap();
+            match u64::from_be_bytes(*key.last_chunk().unwrap()) {
+                1 => row.finished = true,
+                2 => row.created = MOVE,
+                3 => {
+                    dai.write(|txn| dai.discard_send(txn, &key, &row)).unwrap();
+                    continue;
+                }
+                _ => continue,
+            }
+            dai.write(|txn| Dai::put_row(txn, &dai.slot_sends, &key, &row))
+                .unwrap();
+        }
+    }));
+    f.delete_dai(CUSTOMER);
+    assert_eq!(f.sends(), begun(&[1, 2, 4]));
+}
+
+#[test]
+fn a_deletion_interrupted_halfway_and_made_again_leaves_the_same_rows() {
+    let prepared = || {
+        let f = setup_for(CUSTOMER);
+        for id in 1..=3 {
+            f.begin(at(0), id, at(6));
+        }
+        f.move_c(OTHER, MOVE);
+        f.cursors(&[C], at(32));
+        f.begin(BORDER, 4, at(41));
+        f.create_job(CUSTOMER);
+        f
+    };
+    // Each store draws values of its own, so not every row is the same in two.
+    let left = |f: &Fixture| {
+        let counts: Vec<usize> = f.dump().iter().map(Vec::len).collect();
+        let parts = f.rows(super::super::super::DAI_SEND_PARTS);
+        (counts, f.sends(), parts)
+    };
+    let f = prepared();
+    f.delete_dai(CUSTOMER);
+    let uninterrupted = left(&f);
+    drop(f);
+
+    // It stops after one of the sends was deleted.
+    let f = prepared();
+    set_sensor_rows_scanned_hook(Box::new(|db| {
+        let dai = Dai::open(db).unwrap();
+        let sends = dai
+            .scan_rows(&dai.slot_sends, &sensor_key(C), |_, _| Ok(true))
+            .unwrap();
+        let (key, value) = sends.first().unwrap();
+        let row: SendRow = super::super::super::deserialize(value).unwrap();
+        dai.write(|txn| dai.discard_send(txn, key, &row)).unwrap();
+        panic!("deletion interrupted");
+    }));
+    let interrupted =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.delete_dai(CUSTOMER)));
+    assert!(interrupted.is_err());
+    assert_eq!(f.sends(), begun(&[2, 3, 4]));
+
+    f.delete_dai(CUSTOMER);
+    assert_eq!(f.sends(), begun(&[4]));
+    assert_eq!(left(&f), uninterrupted);
+    f.finish(BORDER, 4);
+}
+
+#[test]
+fn a_deletion_made_again_after_the_history_was_cleared_removes_no_send_of_another() {
+    let f = setup_for(CUSTOMER);
+    f.begin(at(0), 1, at(6));
+    f.create_job(CUSTOMER);
+    f.delete_dai(CUSTOMER);
+    f.store
+        .sensor_customers_map()
+        .forget_customer(CUSTOMER)
+        .unwrap();
+
+    // The sensor cannot get to another customer while the job is unfinished, so
+    // the open period of the job covers no send of one.
+    let old = node_named(f.db(), "c");
+    let mut new = old.clone();
+    new.profile.as_mut().unwrap().customer_id = OTHER;
+    let move_at =
+        |time| node_table(f.db(), time).update(old.id, &old.clone().into(), &new.clone().into());
+    let error = move_at(MOVE).unwrap_err();
+    assert!(error.is::<crate::CustomerDeletionInProgress>(), "{error:#}");
+    f.delete_dai(CUSTOMER);
+    f.finish_job(CUSTOMER);
+
+    move_at(MOVE).unwrap();
+    f.cursors(&[C], at(32));
+    f.begin(BORDER, 2, at(41));
+    f.delete_dai(CUSTOMER);
+    assert_eq!(f.sends(), begun(&[2]));
+    f.finish(BORDER, 2);
 }

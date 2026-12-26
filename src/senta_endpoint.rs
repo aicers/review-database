@@ -59,6 +59,14 @@
 //!   that read makes the job creation conflict and run again, and one that
 //!   commits after the job is refused. A re-approval writes only an endpoint
 //!   row that already exists, so the job lists that endpoint either way.
+//! - [`Store::create_customer_data_deletion_job`] also reads the job row for
+//!   update before it reads the sensors of the customer. A write of a node that
+//!   gives a sensor name to the customer, or ends its last period under one,
+//!   reads the job row for update and, while there is none, deletes the missing
+//!   row, which counts as a write of it. So one that commits after that read
+//!   makes the job creation conflict and run again, one that commits before it
+//!   is in what the creation reads, and one that commits after the job is
+//!   refused; see [`SensorCustomerTable`](crate::SensorCustomerTable).
 //! - [`Store::rotate_senta_endpoint_recovery_key`] reads the install row for
 //!   update before it scans the customer table, and
 //!   [`Store::register_senta_endpoint_customer`], the only writer of a new
@@ -88,8 +96,9 @@ use crate::{
 pub(crate) enum HookPoint {
     /// Before the commit of the named method, after its reads and writes.
     BeforeCommit(Method),
-    /// In [`Store::create_customer_data_deletion_job`], after it read the
-    /// customer row and before it scans the endpoint table.
+    /// In [`Store::create_customer_data_deletion_job`], after it read the job
+    /// row and the customer row, and before it scans the endpoint table and the
+    /// sensors.
     DeletionJobBeforeScan,
 }
 
@@ -899,12 +908,23 @@ impl Store {
     /// Creates the data deletion job of a customer for the first time, and
     /// returns the stored job.
     ///
-    /// The job is stored as given, except for its `endpoint_ids`, which are
-    /// replaced by the IDs of every endpoint row of the customer, sorted and
-    /// without duplicates. The customer's endpoint-customer row is read for
-    /// update before the endpoint table is scanned, so that an enrollment
-    /// approved concurrently either is in the list or is refused; a customer
-    /// with no endpoint-customer row gets an empty list.
+    /// The job is stored as given, except for its `endpoint_ids` and its
+    /// `sensor_periods`.
+    ///
+    /// The `endpoint_ids` are replaced by the IDs of every endpoint row of the
+    /// customer, sorted and without duplicates. The customer's endpoint-customer
+    /// row is read for update before the endpoint table is scanned, so that an
+    /// enrollment approved concurrently either is in the list or is refused; a
+    /// customer with no endpoint-customer row gets an empty list.
+    ///
+    /// The `sensor_periods` are replaced by the sensors the customer has or had,
+    /// with the periods in which they belonged to it, as
+    /// [`Store::sensors_of_customer`] tells them, except that the first period of
+    /// a sensor has no start if the customer had the sensor first. The job row is
+    /// read for update before that, so that a concurrent write of a node that
+    /// gives a sensor to the customer, or takes one from it, either is in the
+    /// list or is refused, as
+    /// [`SensorCustomerTable`](crate::SensorCustomerTable) describes.
     ///
     /// The job row this method writes is the conflict boundary with
     /// [`Store::put_endpoint_detection_event`] and
@@ -938,6 +958,7 @@ impl Store {
         let jobs = self.customer_data_deletion_map();
         let customers = self.senta_endpoint_customer_map();
         let endpoints = self.senta_endpoint_map();
+        let sensors = self.sensor_customers_map();
         self.write_senta_endpoint(Method::CreateDeletionJob, |txn| {
             if let Some(state) = self.deletion_job_state(txn, customer_id)? {
                 return Err(SentaEndpointError::DeletionJobExists { customer_id, state });
@@ -956,8 +977,10 @@ impl Store {
             };
             endpoint_ids.sort_unstable();
             endpoint_ids.dedup();
+            let sensor_periods = sensors.periods_of_customer(customer_id)?;
             let stored = CustomerDataDeletionJob {
                 endpoint_ids,
+                sensor_periods,
                 ..job.clone()
             };
             jobs.put_with_transaction(&stored, txn)?;

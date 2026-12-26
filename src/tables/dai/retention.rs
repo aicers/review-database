@@ -62,7 +62,7 @@ use super::{
     },
     sensor_key,
 };
-use crate::Map;
+use crate::{CustomerDataDeletionJob, CustomerSensorPart, Map, Table};
 
 /// The age after which a pending observation is deleted unapplied, and a
 /// re-extract mark removed: 30 days.
@@ -777,8 +777,10 @@ impl Dai<'_> {
 
     /// Deletes the sensor-keyed observation rows of `names`, the names the
     /// deletion owns, with their resolver points after their pending rows, then
-    /// their range days, and then the late subnets, observations, summaries and
-    /// pending observations of the customer that are left, of whatever sensor.
+    /// their range days, then the sends of the sensors in the customer's deletion
+    /// job that began while the customer had them, and then the late subnets,
+    /// observations, summaries and pending observations of the customer that are
+    /// left, of whatever sensor.
     pub(super) fn delete_observation_rows(
         &self,
         customer_id: u32,
@@ -801,6 +803,7 @@ impl Dai<'_> {
             self.delete_resolver_point(name)?;
         }
         self.delete_range_days(customer_id, names)?;
+        self.delete_sends_of_job(customer_id, names)?;
         self.delete_observations_naming(customer_id)
     }
 
@@ -825,6 +828,79 @@ impl Dai<'_> {
                 #[cfg(test)]
                 super::run_prefix_hook(self.db, &self.cursors, super::PrefixStep::Listed);
                 Self::delete_row(txn, &self.cursors, &pair)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the sends of the sensors in the deletion job of the customer that
+    /// are not among `names`, whose sends are all deleted already. Without a job
+    /// it deletes none.
+    ///
+    /// A sensor the customer still has by its last period, and that no node gives
+    /// to another customer, loses all its sends. Of any other, which can have
+    /// sends of another customer, only the unfinished ones that began in a period
+    /// of the customer are deleted, each with its parts.
+    ///
+    /// The periods of an unfinished job are right. Once it is finished, the sensor
+    /// can have been given to another customer, so a period without an end tells
+    /// nothing any more. One with an end stays right.
+    fn delete_sends_of_job(&self, customer_id: u32, names: &BTreeSet<String>) -> Result<()> {
+        let Some(job) = Table::<CustomerDataDeletionJob>::open(self.db)
+            .context("the customer deletion job table does not exist")?
+            .get(customer_id)?
+        else {
+            return Ok(());
+        };
+        let unfinished = job.is_unfinished();
+        let of_others: BTreeSet<String> = self
+            .read(|txn| self.nodes()?.sensor_names_in_transaction(txn))?
+            .into_iter()
+            .filter(|(customer, _)| *customer != customer_id)
+            .map(|(_, name)| name)
+            .collect();
+        for of_sensor in job.sensor_periods {
+            let name = of_sensor.sensor;
+            if names.contains(&name) {
+                continue;
+            }
+            let mut periods = of_sensor.periods;
+            periods.retain(|period| unfinished || period.end.is_some());
+            let still_has = periods.last().is_some_and(|period| period.end.is_none());
+            if still_has && !of_others.contains(&name) {
+                let prefix = sensor_key(&name);
+                self.delete_prefix(&self.slot_sends, &prefix)?;
+                self.delete_prefix(&self.send_parts, &prefix)?;
+            } else {
+                self.delete_unfinished_sends(&name, &periods)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes the unfinished sends of `sensor` that began in one of `periods`,
+    /// with their parts. Each is read for update and checked again in the
+    /// transaction that deletes it, so a part stored meanwhile goes too, and a
+    /// send finished meanwhile stays.
+    fn delete_unfinished_sends(&self, sensor: &str, periods: &[CustomerSensorPart]) -> Result<()> {
+        let selected = |row: &SendRow| {
+            !row.finished && periods.iter().any(|period| period.contains(row.created))
+        };
+        let rows = self.scan_rows(&self.slot_sends, &sensor_key(sensor), |_, value| {
+            Ok(selected(&super::super::deserialize(value)?))
+        })?;
+        #[cfg(test)]
+        run_sensor_rows_scanned_hook(self.db);
+        for chunk in rows.chunks(ROWS_PER_TRANSACTION) {
+            self.write(|txn| {
+                for (key, _) in chunk {
+                    if let Some(row) = Self::get_row::<SendRow>(txn, &self.slot_sends, key)?
+                        && selected(&row)
+                    {
+                        self.discard_send(txn, key, &row)?;
+                    }
+                }
+                Ok(())
             })?;
         }
         Ok(())
@@ -928,14 +1004,14 @@ thread_local! {
     pub(super) static OBSERVATIONS_VISITED: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
     /// A hook the tests run once, in the thread that set it, in the next
-    /// expiry of a table keyed by sensor in that thread, right after its scan
-    /// and before the transactions that delete rows.
+    /// expiry of a table keyed by sensor or deletion of unfinished sends in that
+    /// thread, right after its scan and before the transactions that delete rows.
     static SENSOR_ROWS_SCANNED: std::cell::RefCell<Option<super::TestHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Sets the hook the next expiry of a table keyed by sensor in this thread
-/// runs after its scan.
+/// Sets the hook the next expiry of a table keyed by sensor, or deletion of
+/// unfinished sends, in this thread runs after its scan.
 #[cfg(test)]
 pub(super) fn set_sensor_rows_scanned_hook(hook: super::TestHook) {
     SENSOR_ROWS_SCANNED.with(|cell| *cell.borrow_mut() = Some(hook));

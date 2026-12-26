@@ -5,15 +5,18 @@ use rocksdb::OptimisticTransactionDB;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::sensor_customer::CustomerSensorPeriods;
 use crate::{EXCLUSIVE, Map, Table, UniqueKey, tables::Value as ValueTrait, types::FromKeyValue};
 
 /// The stored value of a customer deletion job: its service results, its
-/// periodic time series IDs, its abandoned hosts and its endpoint IDs.
+/// periodic time series IDs, its abandoned hosts, its endpoint IDs and its
+/// sensor periods.
 pub(crate) type StoredCustomerDataDeletionJob = (
     Vec<CustomerDataDeletionServiceResult>,
     Vec<String>,
     Vec<String>,
     Vec<Uuid>,
+    Vec<CustomerSensorPeriods>,
 );
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +39,22 @@ pub struct CustomerDataDeletionJob {
     /// [`Table::give_up`] refuse to change it, and [`Table::add_service`] and
     /// [`Table::update_service`] keep it as stored.
     pub endpoint_ids: Vec<Uuid>,
+    /// The sensors the customer has or had, sorted by name and without duplicates, each with the
+    /// periods in which it belonged to the customer. A sensor can belong to several customers one
+    /// after the other, so what a deletion removes of a sensor goes by these times.
+    ///
+    /// Like `endpoint_ids`, the list is fixed when the job is first created by
+    /// [`Store::create_customer_data_deletion_job`](crate::Store::create_customer_data_deletion_job),
+    /// which reads it from the history of the sensor names
+    /// ([`SensorCustomerTable`](crate::SensorCustomerTable)); [`Table::update`] and
+    /// [`Table::give_up`] refuse to change it, and [`Table::add_service`] and
+    /// [`Table::update_service`] keep it as stored. So it still tells the periods after the
+    /// customer was removed from that history, and every retry reads the same ones.
+    ///
+    /// While the job is unfinished, a write of a node that would make the list wrong is refused
+    /// with [`CustomerDeletionInProgress`](crate::CustomerDeletionInProgress). Once the job is
+    /// finished, such writes are accepted, so a period without an end may have ended since.
+    pub sensor_periods: Vec<CustomerSensorPeriods>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,7 +93,7 @@ pub enum CustomerDataDeletionStatus {
 
 impl CustomerDataDeletionJob {
     /// Creates a job with the given service results, no periodic time series IDs, no abandoned
-    /// hosts and no endpoint IDs.
+    /// hosts, no endpoint IDs and no sensor periods.
     #[must_use]
     pub fn new(customer_id: u32, service_results: Vec<CustomerDataDeletionServiceResult>) -> Self {
         Self {
@@ -83,6 +102,7 @@ impl CustomerDataDeletionJob {
             periodic_time_series_ids: Vec::new(),
             abandoned_hosts: Vec::new(),
             endpoint_ids: Vec::new(),
+            sensor_periods: Vec::new(),
         }
     }
 
@@ -136,6 +156,7 @@ impl CustomerDataDeletionJob {
             &self.periodic_time_series_ids,
             &self.abandoned_hosts,
             &self.endpoint_ids,
+            &self.sensor_periods,
         ))
     }
 }
@@ -201,14 +222,20 @@ impl FromKeyValue for CustomerDataDeletionJob {
             key.try_into()
                 .context("customer deletion job key must be four bytes")?,
         );
-        let (service_results, periodic_time_series_ids, abandoned_hosts, endpoint_ids): StoredCustomerDataDeletionJob =
-            super::deserialize(value)?;
+        let (
+            service_results,
+            periodic_time_series_ids,
+            abandoned_hosts,
+            endpoint_ids,
+            sensor_periods,
+        ): StoredCustomerDataDeletionJob = super::deserialize(value)?;
         Ok(Self {
             customer_id,
             service_results,
             periodic_time_series_ids,
             abandoned_hosts,
             endpoint_ids,
+            sensor_periods,
         })
     }
 }
@@ -255,25 +282,49 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
             .transpose()
     }
 
-    /// Replaces a deletion job if its stored value has not changed.
+    /// Returns whether the given customer has an unfinished deletion job, and makes `txn` and the
+    /// creation of a job of the customer conflict, whichever of them commits first.
     ///
-    /// The service results, the periodic time series IDs, the abandoned hosts and the endpoint
-    /// IDs are compared and written together. The endpoint IDs are fixed when the job is first
-    /// created, so `new` must carry those of `old`.
+    /// The job is read for update, so a job created after this read makes `txn` conflict. That
+    /// alone would let `txn` commit unnoticed between the reads of the creation and its commit. So
+    /// if there is no job, its missing row is deleted: that stores nothing, but it counts as a
+    /// write of the row, which the creation reads for update before anything else.
     ///
     /// # Errors
     ///
-    /// Returns an error if the customer IDs differ, the endpoint IDs of `new` differ from those of
-    /// `old`, a new service result is invalid, the new abandoned hosts are not sorted, have
-    /// duplicates or name a host outside the `Review` result, the job does not exist, the stored
-    /// value does not match `old`, or a database operation fails.
+    /// Returns an error if the stored value is invalid or the database operation fails.
+    pub(super) fn is_unfinished_against_creation(
+        &self,
+        txn: &rocksdb::Transaction<'_, OptimisticTransactionDB>,
+        customer_id: u32,
+    ) -> Result<bool> {
+        if let Some(job) = self.get_for_update(txn, customer_id)? {
+            return Ok(job.is_unfinished());
+        }
+        txn.delete_cf(self.map.cf, customer_id.to_be_bytes())
+            .context("cannot reserve customer deletion job")?;
+        Ok(false)
+    }
+
+    /// Replaces a deletion job if its stored value has not changed.
+    ///
+    /// The service results, the periodic time series IDs, the abandoned hosts, the endpoint
+    /// IDs and the sensor periods are compared and written together. The endpoint IDs and the
+    /// sensor periods are fixed when the job is first created, so `new` must carry those of `old`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the customer IDs differ, the endpoint IDs or the sensor periods of `new`
+    /// differ from those of `old`, a new service result is invalid, the new abandoned hosts are not
+    /// sorted, have duplicates or name a host outside the `Review` result, the job does not exist,
+    /// the stored value does not match `old`, or a database operation fails.
     pub fn update(
         &self,
         old: &CustomerDataDeletionJob,
         new: &CustomerDataDeletionJob,
     ) -> Result<()> {
         check_same_customer(old, new)?;
-        check_same_endpoints(old, new)?;
+        check_same_fixed_lists(old, new)?;
         new.validate()?;
 
         let key = old.unique_key();
@@ -284,23 +335,24 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
     ///
     /// `new` is written whole: its service results, which carry the retry's status reset, its
     /// periodic time series IDs, which may have been read again, and its abandoned hosts, which
-    /// must keep every host of `old` and may add more. Its endpoint IDs must be those of `old`.
+    /// must keep every host of `old` and may add more. Its endpoint IDs and its sensor periods must
+    /// be those of `old`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the customer IDs differ, the endpoint IDs of `new` differ from those of
-    /// `old`, a new service result is invalid, the new abandoned hosts are not sorted, have
-    /// duplicates, name a host outside the `Review` result or leave out one of `old`'s, the service
-    /// results of `new` differ from those of `old` in length or in the service or host FQDNs at any
-    /// position, the job does not exist, the stored value does not match `old`, or a database
-    /// operation fails.
+    /// Returns an error if the customer IDs differ, the endpoint IDs or the sensor periods of `new`
+    /// differ from those of `old`, a new service result is invalid, the new abandoned hosts are not
+    /// sorted, have duplicates, name a host outside the `Review` result or leave out one of
+    /// `old`'s, the service results of `new` differ from those of `old` in length or in the service
+    /// or host FQDNs at any position, the job does not exist, the stored value does not match
+    /// `old`, or a database operation fails.
     pub fn give_up(
         &self,
         old: &CustomerDataDeletionJob,
         new: &CustomerDataDeletionJob,
     ) -> Result<()> {
         check_same_customer(old, new)?;
-        check_same_endpoints(old, new)?;
+        check_same_fixed_lists(old, new)?;
         new.validate()?;
         let same_results = old.service_results.len() == new.service_results.len()
             && old
@@ -325,7 +377,8 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
 
     /// Adds a service result to an existing customer deletion job.
     ///
-    /// The job's periodic time series IDs, abandoned hosts and endpoint IDs are left unchanged.
+    /// The job's periodic time series IDs, abandoned hosts, endpoint IDs and sensor periods are
+    /// left unchanged.
     ///
     /// # Errors
     ///
@@ -347,8 +400,13 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
             else {
                 bail!("customer deletion job does not exist");
             };
-            let (mut service_results, periodic_time_series_ids, abandoned_hosts, endpoint_ids): StoredCustomerDataDeletionJob =
-                super::deserialize(value.as_ref())?;
+            let (
+                mut service_results,
+                periodic_time_series_ids,
+                abandoned_hosts,
+                endpoint_ids,
+                sensor_periods,
+            ): StoredCustomerDataDeletionJob = super::deserialize(value.as_ref())?;
             if service_results
                 .iter()
                 .any(|existing| result.matches(existing))
@@ -362,6 +420,7 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
                 &periodic_time_series_ids,
                 &abandoned_hosts,
                 &endpoint_ids,
+                &sensor_periods,
             ))?;
             txn.put_cf(self.map.cf, key, value)
                 .context("failed to write customer deletion job")?;
@@ -373,7 +432,8 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
 
     /// Updates a service result in an existing customer deletion job.
     ///
-    /// The job's periodic time series IDs, abandoned hosts and endpoint IDs are left unchanged.
+    /// The job's periodic time series IDs, abandoned hosts, endpoint IDs and sensor periods are
+    /// left unchanged.
     ///
     /// # Errors
     ///
@@ -395,8 +455,13 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
             else {
                 bail!("customer deletion job does not exist");
             };
-            let (mut service_results, periodic_time_series_ids, abandoned_hosts, endpoint_ids): StoredCustomerDataDeletionJob =
-                super::deserialize(value.as_ref())?;
+            let (
+                mut service_results,
+                periodic_time_series_ids,
+                abandoned_hosts,
+                endpoint_ids,
+                sensor_periods,
+            ): StoredCustomerDataDeletionJob = super::deserialize(value.as_ref())?;
             let Some(existing) = service_results
                 .iter_mut()
                 .find(|existing| result.matches(existing))
@@ -413,6 +478,7 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
                 &periodic_time_series_ids,
                 &abandoned_hosts,
                 &endpoint_ids,
+                &sensor_periods,
             ))?;
             txn.put_cf(self.map.cf, key, value)
                 .context("failed to write customer deletion job")?;
@@ -423,15 +489,22 @@ impl<'d> Table<'d, CustomerDataDeletionJob> {
     }
 }
 
-/// Refuses a `new` job whose endpoint IDs differ from those of `old`, which are fixed when the
-/// job is first created.
-fn check_same_endpoints(
+/// Refuses a `new` job whose endpoint IDs or sensor periods differ from those of `old`, which are
+/// fixed when the job is first created.
+fn check_same_fixed_lists(
     old: &CustomerDataDeletionJob,
     new: &CustomerDataDeletionJob,
 ) -> Result<()> {
     if old.endpoint_ids != new.endpoint_ids {
         bail!(
             "endpoint IDs of the customer deletion job of customer {} are fixed when it is \
+             created and cannot change",
+            old.customer_id
+        );
+    }
+    if old.sensor_periods != new.sensor_periods {
+        bail!(
+            "sensor periods of the customer deletion job of customer {} are fixed when it is \
              created and cannot change",
             old.customer_id
         );
@@ -457,6 +530,7 @@ mod tests {
     use rocksdb::Direction;
 
     use super::*;
+    use crate::CustomerSensorPart;
     use crate::test::{DbGuard, acquire_db_permit};
     use crate::{Iterable, Store};
 
@@ -544,6 +618,7 @@ mod tests {
                 Vec::<String>::new(),
                 Vec::<String>::new(),
                 Vec::<Uuid>::new(),
+                Vec::<CustomerSensorPeriods>::new(),
             ))
             .unwrap()
         );
@@ -1397,6 +1472,28 @@ mod tests {
             periodic_time_series_ids: vec!["3".to_owned(), "10".to_owned()],
             abandoned_hosts: vec!["a.example".to_owned()],
             endpoint_ids: vec![Uuid::from_u128(1), Uuid::from_u128(0x0102)],
+            sensor_periods: vec![
+                CustomerSensorPeriods {
+                    sensor: "piglet.a.example".to_owned(),
+                    periods: vec![
+                        CustomerSensorPart {
+                            start: None,
+                            end: Some(10),
+                        },
+                        CustomerSensorPart {
+                            start: Some(20),
+                            end: None,
+                        },
+                    ],
+                },
+                CustomerSensorPeriods {
+                    sensor: "piglet.b.example".to_owned(),
+                    periods: vec![CustomerSensorPart {
+                        start: Some(-5),
+                        end: Some(i64::MAX),
+                    }],
+                },
+            ],
         }
     }
 
@@ -1417,6 +1514,7 @@ mod tests {
                 &job.periodic_time_series_ids,
                 &job.abandoned_hosts,
                 &job.endpoint_ids,
+                &job.sensor_periods,
             ))
             .unwrap()
         );
@@ -1683,7 +1781,7 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_ids_round_trip_and_survive_service_writes() {
+    fn fixed_lists_round_trip_and_survive_service_writes() {
         let (_permit, _db_dir, _backup_dir, store) = setup_store();
         let table = store.customer_data_deletion_map();
         let job = job_with_data_store(29);
@@ -1710,11 +1808,12 @@ mod tests {
         table.update_service(job.customer_id, &finished).unwrap();
         let stored = table.get(job.customer_id).unwrap().unwrap();
         assert_eq!(stored.endpoint_ids, job.endpoint_ids);
+        assert_eq!(stored.sensor_periods, job.sensor_periods);
         assert_eq!(stored.service_results.last(), Some(&finished));
     }
 
     #[test]
-    fn update_and_give_up_refuse_a_change_of_endpoint_ids() {
+    fn update_and_give_up_refuse_a_change_of_the_fixed_lists() {
         let (_permit, _db_dir, _backup_dir, store) = setup_store();
         let table = store.customer_data_deletion_map();
         let old = job_with_data_store(30);
@@ -1726,7 +1825,30 @@ mod tests {
         removed.endpoint_ids.pop();
         let mut cleared = old.clone();
         cleared.endpoint_ids.clear();
-        for (case, mut new) in [("added", added), ("removed", removed), ("cleared", cleared)] {
+        let edited = |edit: fn(&mut Vec<CustomerSensorPeriods>)| {
+            let mut new = old.clone();
+            edit(&mut new.sensor_periods);
+            new
+        };
+        for (case, mut new) in [
+            ("added", added),
+            ("removed", removed),
+            ("cleared", cleared),
+            ("sensor removed", edited(|sensors| sensors.truncate(1))),
+            ("sensors cleared", edited(Vec::clear)),
+            (
+                "sensor renamed",
+                edited(|sensors| sensors[0].sensor.push('x')),
+            ),
+            (
+                "period removed",
+                edited(|sensors| sensors[0].periods.truncate(1)),
+            ),
+            (
+                "period ended",
+                edited(|sensors| sensors[0].periods[1].end = Some(30)),
+            ),
+        ] {
             assert!(table.update(&old, &new).is_err(), "{case} must be refused");
             new.abandoned_hosts = vec!["a.example".to_owned(), "b.example".to_owned()];
             assert!(table.give_up(&old, &new).is_err(), "{case} must be refused");

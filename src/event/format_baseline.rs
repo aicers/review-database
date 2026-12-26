@@ -23,7 +23,7 @@
 //! The tests compare against the committed files and never regenerate them;
 //! the generator stays only to document how they were made.
 //!
-//! The database has three empty column families that were renamed or removed
+//! The database has four empty column families that were renamed or removed
 //! since, [`RETIRED_FAMILIES`]. No store with them opens, so the tests drop
 //! them from their copy first. The stored events stay as they were generated.
 //!
@@ -90,7 +90,8 @@ const EARLIER_FIXTURES: [(&str, &[u8]); 3] = [
 ];
 
 /// The column families of the baseline database that no store has any more.
-const RETIRED_FAMILIES: [&str; 3] = [
+const RETIRED_FAMILIES: [&str; 4] = [
+    "customer deletion jobs",
     "engine exclusion counts",
     "signature truncation daily",
     "triage response",

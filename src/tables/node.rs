@@ -793,6 +793,11 @@ impl<'d> Table<'d> {
     /// Returns an error, and stores nothing, if an engine agent's `config`
     /// fails completion; the error carries the
     /// [`DetectionModelsSectionError`](crate::DetectionModelsSectionError).
+    ///
+    /// Returns a [`CustomerDeletionInProgress`](crate::CustomerDeletionInProgress)
+    /// inside the error, and stores nothing, if the node gives a sensor name to a
+    /// customer whose data is being deleted, or takes one from such a customer, as
+    /// [`SensorCustomerTable`] describes.
     pub fn put(&self, entry: &Node) -> Result<u32> {
         // Use optimistic transactions to atomically check hostname uniqueness and perform all writes
         // This ensures no race condition can occur between the check and insert
@@ -935,7 +940,8 @@ impl<'d> Table<'d> {
     /// configuration revision history of its agents stays, readable by the
     /// id, and their keys have no current revision afterwards. The history of
     /// the customer of the node's sensor name stays too: see
-    /// [`SensorCustomerTable`].
+    /// [`SensorCustomerTable`]. A removal is never refused because the data of a
+    /// customer is being deleted.
     ///
     /// # Errors
     ///
@@ -1030,6 +1036,11 @@ impl<'d> Table<'d> {
     /// Returns an [`EngineDocumentError::RequiresEngineDocuments`] inside the
     /// error, and changes nothing, if the update changes an Unsupervised
     /// Engine agent's `config`, `draft` or `kind`.
+    ///
+    /// Returns a [`CustomerDeletionInProgress`](crate::CustomerDeletionInProgress)
+    /// inside the error, and changes nothing, if the update gives a sensor name to
+    /// a customer whose data is being deleted, or takes one from such a customer,
+    /// as [`SensorCustomerTable`] describes.
     pub fn update(&mut self, id: u32, old: &Update, new: &Update) -> Result<Node> {
         refuse_engine_document_changes(old, new)?;
         self.update_in_transaction(id, old, new, &[])

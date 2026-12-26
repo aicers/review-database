@@ -163,6 +163,7 @@ impl Fixture {
                 Vec::<String>::new(),
                 Vec::<String>::new(),
                 Vec::<Uuid>::new(),
+                Vec::<crate::CustomerSensorPeriods>::new(),
             ),
         );
     }
