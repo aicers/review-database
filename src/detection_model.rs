@@ -4442,8 +4442,10 @@ rdp_brute_force.enabled = false
     /// The time-series detection models are listed by the time-series types
     /// only and read exactly their raw event kinds, and every model a
     /// time-series type lists is one of them. Every one of them but
-    /// `WindowClusterNovelty`, which reports a cluster, is about a host whose
-    /// role a time-series type gives, and no other model is.
+    /// `WindowClusterNovelty`, which reports a cluster, has `Host` as its
+    /// primary subject property, with the role given by the time-series type;
+    /// no other model does. `TimeOfWeekDeviation` detections on a type grouped
+    /// by customer network are about a network instead.
     #[test]
     fn time_series_detection_models_agree_with_the_time_series_catalog() {
         let time_series_models = [

@@ -4791,8 +4791,9 @@ mod test {
         let f = setup();
         let rdp = shipped_policy(&f, "rdp", "server_daily_rdp");
         let bytes = shipped_policy(&f, "bytes", "host_daily_sent_bytes");
+        let network = shipped_policy(&f, "network", "network_daily_activity_destination");
         let custom = f.insert("custom");
-        let applied = sources(&[rdp, bytes, custom, 999]);
+        let applied = sources(&[rdp, bytes, network, custom, 999]);
         let draft = format!("{}[detection_models.port_scan]\n", sources(&[rdp]));
         set_hog(&f, f.node, Some(&applied), Some(&draft));
 
@@ -4821,7 +4822,7 @@ mod test {
         let parsed: toml::Table = expected.parse().unwrap();
         let policies = parsed["time_series_policies"].as_table().unwrap();
         let keys: Vec<_> = policies.keys().cloned().collect();
-        let mut wanted = vec![rdp.to_string(), bytes.to_string()];
+        let mut wanted = vec![rdp.to_string(), bytes.to_string(), network.to_string()];
         wanted.sort_unstable();
         assert_eq!(keys, wanted);
         let entry = &policies[&rdp.to_string()];
@@ -4836,6 +4837,21 @@ mod test {
             policies[&bytes.to_string()]["measure"].as_str(),
             Some("sum_orig_bytes")
         );
+        for (id, unit) in [(rdp, "ip"), (bytes, "ip"), (network, "owned_network")] {
+            let entry = &policies[&id.to_string()];
+            assert_eq!(entry["group_by_unit"].as_str(), Some(unit));
+            assert_eq!(entry["customer"].as_integer(), Some(i64::from(CUSTOMER)));
+        }
+        let entry = &policies[&network.to_string()];
+        assert_eq!(
+            entry["type"].as_str(),
+            Some("network_daily_activity_destination")
+        );
+        assert_eq!(entry["threat_role"].as_str(), Some("target"));
+        assert_eq!(
+            entry["models"].as_array().unwrap(),
+            &vec![toml::Value::from("time_of_week_deviation")]
+        );
 
         // Writing the completed document again changes nothing.
         set_hog(&f, f.node, Some(&expected), Some(&draft));
@@ -4843,10 +4859,10 @@ mod test {
         assert_eq!(f.store.recomplete_applied_documents().unwrap(), Vec::new());
 
         // Recompletion follows a change of a policy's value.
-        let old = f.policy(bytes);
+        let old = f.policy(network);
         let mut new: TimeSeriesGenerationPolicyUpdate = old.clone().into();
         new.utc_offset = 3_600;
-        f.table().update(bytes, &old.into(), &new).unwrap();
+        f.table().update(network, &old.into(), &new).unwrap();
         let recompleted = crate::complete_engine_document(
             AgentKind::SemiSupervised,
             &expected,
