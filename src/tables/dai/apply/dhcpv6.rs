@@ -2,7 +2,8 @@
 //!
 //! A DUID is no identifier of a device. Whose a Reply for an address is `apply::lease`
 //! decides when it is first applied, which stores that with the evidence, and
-//! everything that uses the evidence goes by it. A Reply without a device binds
+//! everything that asks whose the lease is goes by it. An O31 that ends a lease late has
+//! some of its Replies decided anew. A Reply without a device binds
 //! nothing, but one of another client still ends what the lease before had. Prefixes
 //! are stored nowhere, and go by the MAC in the DUID only.
 
@@ -125,6 +126,7 @@ impl Env<'_> {
                     .is_some_and(|latest| pending.order < latest)
                 {
                     self.recompute_address(address, site, *ip, *time, None)?;
+                    self.revise(address, edits, (site, *ip), pending.order)?;
                 } else {
                     self.bind_dhcpv6(&mut address.bindings, site, &indexed.row, false)?;
                     address.lock.raise(pending.order);

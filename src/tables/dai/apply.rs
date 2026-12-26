@@ -1469,8 +1469,9 @@ impl<'e> Env<'e> {
     /// given, is at or before it: then the evidence decides it again
     /// ([`ArpSwitch::Sighted`]), and what it decides is recorded. Whether an O37
     /// switches the binding of a lease that neighbor discovery gave its device is
-    /// decided again only in the `window`, if one is given, and from `chosen_from` on
-    /// (see [`LeaseWindow`]). The return value tells whether that changed an evidence
+    /// decided again only in the `window`, if one is given, and from `chosen_from` on. The
+    /// window can have the evidence decide the other O37s in it again too (see
+    /// [`LeaseWindow`]). The return value tells whether that changed an evidence
     /// row, and which O37s switched a binding that the Replies after them may not follow
     /// yet. `noted` gets the evidence of the leases as it was before, unless it has it.
     ///
@@ -1502,10 +1503,10 @@ impl<'e> Env<'e> {
         let shared_from = facts.shared_from;
         let window = window
             .or_else(|| chosen_from.map(LeaseWindow::chosen_from))
-            .filter(|_| facts.has_replies);
+            .filter(|_| facts.has_replies());
         // The first time and the end of each lease.
         let mut spans: Vec<(i64, i64)> = Vec::new();
-        if facts.has_replies {
+        if facts.has_replies() {
             events.sort_unstable_by_key(|(order, ..)| *order);
             noted.get_or_init(|| sighting::lease_evidence(&events));
             let leases = leases_of(&events);
@@ -1751,6 +1752,14 @@ impl<'e> Env<'e> {
                                 (&sightings, lease_start(order.time)),
                             )
                         });
+                    let sighted = sighted.or_else(|| {
+                        let decide = window.is_some_and(|window| window.has_rows_decide(order));
+                        (decide && pair.is_o37()).then_some(ArpSwitch::Sighted {
+                            sightings: &sightings,
+                            order,
+                            slot: row.slot_start,
+                        })
+                    });
                     let switch = match anew {
                         Some(switched) => ArpSwitch::Recorded(switched),
                         None => sighted.unwrap_or(ArpSwitch::Recorded(recorded)),
@@ -2045,8 +2054,9 @@ struct EvidenceFacts {
     /// The time of the earliest evidence with a MAC that was shared then, whether
     /// or not it is binding evidence.
     shared_from: Option<i64>,
-    /// Whether there is a Reply for the address, so that it has leases.
-    has_replies: bool,
+    /// The time of the first Reply for the address, if there is one, so that it has
+    /// leases.
+    replies_from: Option<i64>,
 }
 
 impl EvidenceFacts {
@@ -2056,7 +2066,15 @@ impl EvidenceFacts {
             let from = self.shared_from.get_or_insert(row.time());
             *from = row.time().min(*from);
         }
-        self.has_replies |= row.reply.is_some();
+        if row.reply.is_some() {
+            let from = self.replies_from.get_or_insert(row.time());
+            *from = row.time().min(*from);
+        }
+    }
+
+    /// Returns whether there is a Reply for the address.
+    fn has_replies(&self) -> bool {
+        self.replies_from.is_some()
     }
 }
 

@@ -1687,10 +1687,14 @@
 //! closes that one and opens its own, which is tentative only if the O37 is `Tentative`
 //! and the closed one was.
 //!
+//! At an address with a `DHCPv6` Reply at or before the O37, the stored rows decide whether
+//! a `Claimed` switches a binding, as where endpoints report the address, and not the
+//! switch candidate.
+//!
 //! The first application of an O37 records in its evidence row whether it was excluded
 //! or capped, whether it switched a binding, and whether an earlier `Confirmed` let it
 //! open one. A recomputation acts by that record, but for what the stored rows decide
-//! (see "Addresses endpoints report" above).
+//! (see "Addresses endpoints report" above and "`DHCPv6` leases" below).
 //!
 //! ## MACs with many addresses
 //!
@@ -1782,9 +1786,14 @@
 //! empty. For step 1 it has the result for the MAC in the DUID, for step 2 the endpoint,
 //! and for step 3 the MAC, the result for that and the slot and first seen time of the
 //! O37 that decided. It also records the inactivity time of a binding the Reply opens, by
-//! the settings of then. Whatever uses the Reply goes by these alone. A recomputation
-//! decides nothing again: an empty Reply stays empty in it, also if a device got the MAC
-//! in the DUID since, and the Reply keeps its step if it is applied again.
+//! the settings of then. Whatever asks whose the lease is goes by these alone. A
+//! recomputation decides nothing again: an empty Reply stays empty in it, also if a device
+//! got the MAC in the DUID since, and the Reply keeps its step if it is applied again.
+//!
+//! Three uses of a Reply go by the MAC in its DUID, whatever its step: the confirmation of
+//! endpoint reports, the check whether an endpoint's MAC was just seen at an address, and
+//! the sightings for automatic merges. They ask whether a MAC was seen, not whose the lease
+//! is.
 //!
 //! ## Taking a decision over
 //!
@@ -1812,20 +1821,45 @@
 //! detachment of the endpoint, is never taken over: the steps decide, but only 1 and 2 if a
 //! later Reply is decided.
 //!
-//! None of this changes a stored Reply. One of another client that arrives late and splits
-//! a lease leaves the decisions of the later Replies too.
+//! None of this changes a stored Reply. Only a lease that turns out to end earlier does, see
+//! "An end that arrives late" below.
 //!
 //! ## Replies and O37s in any order
 //!
 //! A Reply that the steps decide by step 3 is treated as if the O37s stored before had
 //! come after it: the first that qualifies decides, and later ones can only switch the
-//! device. At any other Reply stored O37s neither decide nor switch.
+//! device. At any other Reply stored O37s do not decide.
+//!
+//! If no Reply is stored after the one that is applied, all is as if the O37s after it came
+//! only now: they switch the device it has, also if it took that over, and one that decides
+//! it decides the empty Replies right before it too. If one is stored, stored O37s switch
+//! nothing unless step 3 decides the Reply.
 //!
 //! An O37 that is applied where Replies are empty can decide them by step 3, also in a
 //! lease that has ended. It decides a whole run of empty Replies with no decided one
 //! between them, by the O37s between the decided Replies next to it, and every run that it
 //! can. If its MAC was excluded after it, only Replies from before that are filled. Once a
 //! device is decided an O37 changes it only by a switch.
+//!
+//! ## An end that arrives late
+//!
+//! An O31 that is applied late can end a lease, or move its end to an earlier time: a
+//! Release, a Decline or a Reply with a zero lifetime of the same client, a Reply of another
+//! client, or one of the same client that shortens the inactivity time. O37s from after the
+//! new end may have been used for the lease by then. So the Replies before the new end whose
+//! recorded O37 was first seen at or after it are decided anew, whether that O37 decided
+//! them, they took the decision over or the lease was switched to its device. They count as
+//! empty, and the O37s seen during the lease as it is now fill them by the rules above. If
+//! none does, they stay empty. Replies decided by step 1 or 2 do not change.
+//!
+//! The bindings are derived again from the first Reply that changed. If there is no Reply
+//! after the new end but the one that was applied, the stored rows also decide again what
+//! the O37s from then on switch, and which `Confirmed` opens a binding, as they may have met
+//! the binding of the lease before.
+//!
+//! The Replies after the new end keep their decisions, and so do the O37s after it if there
+//! are such Replies: a late Reply of another client that splits a lease changes nothing in
+//! the part after it.
 //!
 //! ## The binding
 //!
@@ -4609,7 +4643,8 @@ impl Store {
     ///   overlap, else the one neighbor discovery (O37) shows during the lease, which
     ///   can also be applied later. None of these creates a device or identifier. What
     ///   decided is stored with the Reply when it is first applied, and later Replies
-    ///   of the lease take it over. "`DHCPv6` leases" in the module documentation of
+    ///   of the lease take it over. If the lease turns out to have ended before the O37
+    ///   that decided, it is decided anew. "`DHCPv6` leases" in the module documentation of
     ///   `dai` has the rules. One without a device by its MAC that is applied 15 minutes
     ///   or more after its time leaves a sign for the processing of endpoints, see
     ///   "DUIDs of endpoints" there.
