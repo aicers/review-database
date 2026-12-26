@@ -882,6 +882,28 @@ fn an_exclusion_takes_back_what_the_o37s_before_it_showed() {
 }
 
 #[test]
+fn an_exclusion_takes_back_what_a_lease_without_evidence_showed() {
+    let w = two_adapters();
+    let dai = w.dai();
+    for (key, _) in w.rows_of(DAI_EVIDENCE, CUSTOMER) {
+        if decode_evidence_key(&key).unwrap().ip == ip(V) {
+            dai.delete_prefix(&dai.evidence, &key).unwrap();
+        }
+    }
+    let shown = || {
+        let rows = w.rows_of(DAI_DUID_SIGHTINGS, CUSTOMER);
+        let macs = rows
+            .iter()
+            .map(|(key, _)| decode_sighting_key(key).unwrap().1.0.mac.unwrap()[5]);
+        macs.collect::<Vec<u8>>()
+    };
+    assert_eq!(shown().len(), 2);
+    exclusion_tests::exclude(&w, 5, 60);
+    assert_eq!(shown(), [6]);
+    assert_eq!(w.raised(65), []);
+}
+
+#[test]
 fn an_exclusion_applied_late_leaves_what_was_seen_after_it() {
     // At minute 60, applied once the MAC was seen a day later too.
     let later = 60 + 25 * 60;
@@ -1041,6 +1063,27 @@ fn a_late_release_changes_only_a_lease_that_goes_on() {
     place.does(&[release, WithMac(2, 2, 10)]);
     assert_eq!(place.raised(60), []);
     place.rows(60);
+}
+
+#[test]
+fn a_switch_that_a_late_release_leaves_keeps_the_earlier_device_out() {
+    let w = office();
+    let place = Place::new(&w, 0);
+    place.does(&[
+        Gives(1, 0),
+        Sees(3, Claimed, 1),
+        Sees(4, Claimed, 10),
+        Sees(4, Claimed, 20),
+    ]);
+    let switched = vec![(4, None, "shown", Some(4), false, 0, vec![20])];
+    assert_eq!(place.stored(), switched);
+    // The evidence within the lease tells of the first device only now.
+    place.does(&[Step::End(End::Release, 1, 6)]);
+    assert_eq!(place.stored(), switched);
+    // Also if the lease is written again.
+    place.does(&[Gives(1, 3)]);
+    assert_eq!(place.stored(), switched);
+    assert_eq!(place.raised(60), []);
 }
 
 #[test]
