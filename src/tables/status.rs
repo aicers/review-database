@@ -94,7 +94,10 @@ impl<'d> IndexedTable<'d, Status> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the table already has a status with the same name.
+    /// Returns [`EntryError::Empty`](crate::EntryError::Empty) inside the
+    /// error if the description is empty, and
+    /// [`EntryError::Taken`](crate::EntryError::Taken) if a status has it.
+    /// Returns an error if the database operation fails.
     pub fn insert(&self, description: &str) -> Result<u32> {
         let entry = Status {
             id: u32::MAX,
@@ -107,7 +110,11 @@ impl<'d> IndexedTable<'d, Status> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the `id` is invalid or the database operation fails.
+    /// Returns an [`EntryError`](crate::EntryError) inside the error, and
+    /// changes nothing, checked in this order: `Empty` if the new description
+    /// is empty; `NotFound` if no status has the ID; `Changed` if the stored
+    /// status is not `old`; `Taken` if another status has the new description.
+    /// Returns an error if the database operation fails.
     pub fn update(&mut self, id: u32, old: &str, new: &str) -> Result<()> {
         let new = Status {
             id: u32::MAX,

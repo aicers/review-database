@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{UniqueKey, tables::Value};
+use crate::{UniqueKey, tables::Value, types::FromKeyValue};
 
 #[derive(Deserialize, Serialize, Debug, Default, PartialEq)]
 pub struct Scores {
@@ -17,6 +17,16 @@ impl Scores {
     #[must_use]
     pub fn into_inner(self) -> crate::types::ModelScores {
         self.inner
+    }
+}
+
+impl FromKeyValue for Scores {
+    fn from_key_value(key: &[u8], value: &[u8]) -> anyhow::Result<Self> {
+        use bincode::Options;
+        Ok(Self {
+            model: bincode::DefaultOptions::new().deserialize(key)?,
+            inner: bincode::DefaultOptions::new().deserialize(value)?,
+        })
     }
 }
 

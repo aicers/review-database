@@ -6,7 +6,7 @@ use rocksdb::OptimisticTransactionDB;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Indexable, IndexedMap, IndexedMapUpdate, IndexedTable, collections::Indexed,
+    EntryError, Indexable, IndexedMap, IndexedMapUpdate, IndexedTable, collections::Indexed,
     types::FromKeyValue,
 };
 
@@ -100,8 +100,9 @@ impl<'d> IndexedTable<'d, CsvColumnExtra> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the table already has an entry with
-    /// the same `model_id`.
+    /// Returns [`EntryError::Taken`] inside the error if the table already has
+    /// an entry with the same `model_id`. Returns an error if the database
+    /// operation fails.
     pub fn insert(
         &self,
         model_id: u32,
@@ -149,19 +150,23 @@ impl<'d> IndexedTable<'d, CsvColumnExtra> {
         column_1: Option<&[bool]>,
         column_n: Option<&[bool]>,
     ) -> Result<()> {
-        let old: CsvColumnExtra = self
-            .indexed_map
-            .get_by_id(id)
-            .map(|r| r.ok_or(anyhow::anyhow!("csv column extra {id} unavailable")))??;
-        let new = CsvColumnExtra {
-            id,
-            model_id: old.model_id,
-            column_alias: column_alias.map(ToOwned::to_owned),
-            column_display: column_display.map(ToOwned::to_owned),
-            column_top_n: column_top_n.map(ToOwned::to_owned),
-            column_1: column_1.map(ToOwned::to_owned),
-            column_n: column_n.map(ToOwned::to_owned),
-        };
-        self.indexed_map.update(id, &old, &new)
+        EntryError::retry_stale(|| {
+            let old: CsvColumnExtra = self
+                .indexed_map
+                .get_by_id(id)
+                .map(|r| r.ok_or(anyhow::anyhow!("csv column extra {id} unavailable")))??;
+            #[cfg(test)]
+            super::run_hook(super::HookPoint::EntryRead, self.indexed_map.db());
+            let new = CsvColumnExtra {
+                id,
+                model_id: old.model_id,
+                column_alias: column_alias.map(ToOwned::to_owned),
+                column_display: column_display.map(ToOwned::to_owned),
+                column_top_n: column_top_n.map(ToOwned::to_owned),
+                column_1: column_1.map(ToOwned::to_owned),
+                column_n: column_n.map(ToOwned::to_owned),
+            };
+            self.indexed_map.update(id, &old, &new)
+        })
     }
 }

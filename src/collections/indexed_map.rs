@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 
-use super::Indexed;
+use super::{EntryError, Indexed};
 
 /// A map where each key has an associated numerical ID.
 ///
@@ -38,10 +38,11 @@ impl<'a> IndexedMap<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the key is empty or cannot be read.
+    /// Returns [`EntryError::Empty`] inside the error if the key is empty.
+    /// Returns an error if the entry cannot be read.
     pub fn get_by_key(&self, key: &[u8]) -> Result<Option<impl AsRef<[u8]>>> {
         if key.is_empty() {
-            bail!("key shouldn't be empty");
+            bail!(EntryError::Empty);
         }
         self.db.get_cf(self.cf, key).context("cannot read entry")
     }

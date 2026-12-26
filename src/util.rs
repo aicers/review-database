@@ -36,6 +36,12 @@ pub(crate) fn is_contention<E: ContentionError>(error: &E) -> bool {
     error.is_contention()
 }
 
+/// Returns an error that [`is_contention`] recognizes, for a transaction that
+/// finds, before its commit would, that somebody else changed what it read.
+pub(crate) fn conflict(what: &'static str) -> anyhow::Error {
+    anyhow::anyhow!("Resource busy: {what}")
+}
+
 /// Repeats the entire operation after a transient transaction conflict.
 pub(crate) fn retry_on_contention<T, E: ContentionError>(
     mut operation: impl FnMut() -> Result<T, E>,

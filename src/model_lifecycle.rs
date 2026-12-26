@@ -68,7 +68,7 @@ use rocksdb::{
 use tracing::warn;
 
 use crate::{
-    BatchInfo, CsvColumnExtraConfig as CsvColumnExtra, EXCLUSIVE, IndexedMap, Iterable,
+    BatchInfo, CsvColumnExtraConfig as CsvColumnExtra, EXCLUSIVE, EntryError, IndexedMap, Iterable,
     ModelIndicator, ModelOwner, PreviousTraining, PreviousTrainingResults, ReplacedModel, Scores,
     Store, TrainedWith, UniqueKey, UpdateClusterRequest, classifier_fs, collections::Indexed,
     model::ClusteringMethod, tables, types::FromKeyValue,
@@ -911,7 +911,8 @@ fn take_csv_column_extra(
         return Ok(None);
     };
     let extra = CsvColumnExtra::from_key_value(&key, &value)?;
-    map.remove_with_transaction::<CsvColumnExtra>(extra.id, txn)?;
+    map.remove_with_transaction::<CsvColumnExtra>(extra.id, txn)
+        .map_err(EntryError::untyped)?;
     Ok(Some(extra))
 }
 
@@ -956,7 +957,8 @@ fn move_current_rows_to_previous(
         take_csv_column_extra(&IndexedMap::new(db, tables::CSV_COLUMN_EXTRAS)?, txn, id)?
     {
         IndexedMap::new(db, tables::PREVIOUS_CSV_COLUMN_EXTRAS)?
-            .insert_with_transaction(extra, txn)?;
+            .insert_with_transaction(extra, txn)
+            .map_err(EntryError::untyped)?;
     }
     Ok(())
 }

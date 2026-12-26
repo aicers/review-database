@@ -2,14 +2,14 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
 use jiff::Timestamp;
 use rocksdb::{Direction, OptimisticTransactionDB};
 use serde::{Deserialize, Serialize};
 
 use super::Value;
-use crate::{Iterable, Map, Table, UniqueKey, types::FromKeyValue};
+use crate::{EXCLUSIVE, EntryError, Iterable, Map, Table, UniqueKey, types::FromKeyValue};
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct TrafficFilter {
@@ -225,8 +225,8 @@ impl<'d> Table<'d, TrafficFilter> {
     /// # Errors
     ///
     /// * Returns an error if it fails to open database
-    /// * Returns an error if `host_fqdn` is not exist in database
-    /// * Returns an error if network of `host_fqdn` is not exist in the rules
+    /// * Returns [`EntryError::NotFound`] inside the error if `host_fqdn` does
+    ///   not exist in database, or its rules do not have `network`
     /// * Returns an error if it fails to write updated rules in database
     pub fn update(
         &self,
@@ -236,19 +236,30 @@ impl<'d> Table<'d, TrafficFilter> {
         udp_ports: Option<Vec<u16>>,
         description: Option<String>,
     ) -> Result<usize> {
-        let Some(mut entry) = self.get(host_fqdn)? else {
-            bail!("Host not found");
-        };
-        if let Some(ports) = entry.rules.get_mut(&network) {
-            ports.update(tcp_ports, udp_ports);
-            if let Some(description) = description {
-                entry.description = Some(description);
+        let key = host_fqdn.as_bytes();
+        crate::util::retry_on_contention(move || {
+            let txn = self.map.db.transaction();
+            let Some(value) = txn
+                .get_for_update_cf(self.map.cf, key, EXCLUSIVE)
+                .context("cannot read traffic filter")?
+            else {
+                return Err(EntryError::NotFound.reading("Host not found"));
+            };
+            let mut entry = TrafficFilter::from_key_value(key, &value)?;
+            let Some(ports) = entry.rules.get_mut(&network) else {
+                return Err(EntryError::NotFound.reading("Rule not found"));
+            };
+            ports.update(tcp_ports.clone(), udp_ports.clone());
+            if let Some(description) = &description {
+                entry.description = Some(description.clone());
             }
             entry.last_modification_time = Timestamp::now();
-        } else {
-            bail!("Rule not found");
-        }
-        self.put(&entry).map(|()| entry.len())
+            self.put_with_transaction(&entry, &txn)?;
+            #[cfg(test)]
+            super::run_hook(super::HookPoint::EntryCommit, self.map.db);
+            txn.commit().context("failed to update traffic filter")?;
+            Ok(entry.len())
+        })
     }
 
     /// Removes the given networks from the host's rules. Networks that are not
@@ -311,10 +322,10 @@ mod test {
     use rocksdb::Direction;
 
     use super::{ProtocolPorts, TrafficFilter};
-    use crate::tables::Value;
+    use crate::tables::{HookPoint, Value, set_hook};
     use crate::test::{DbGuard, acquire_db_permit};
     use crate::types::FromKeyValue;
-    use crate::{Iterable, Store};
+    use crate::{EntryError, Iterable, Store, Table};
 
     const FIXTURE_TIMESTAMP: &str = "2000-02-29T12:34:56.123456789Z";
     const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
@@ -477,5 +488,75 @@ mod test {
 
     fn create_entry(name: &str, network: &str, tcp_ports: Option<Vec<u16>>) -> TrafficFilter {
         TrafficFilter::new(name, network.parse().unwrap(), tcp_ports, None, None)
+    }
+
+    #[test]
+    fn update_refuses_a_missing_host_or_rule() {
+        let (_permit, store) = setup_store();
+        let table = store.traffic_filter_map();
+        let network: IpNet = "172.30.0.0/16".parse().unwrap();
+        let other: IpNet = "10.0.0.0/8".parse().unwrap();
+        let assert_refused = |host: &str, network, text: &str| {
+            let error = table
+                .update(host, network, Some(vec![1]), None, None)
+                .unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&EntryError::NotFound));
+            assert_eq!(error.to_string(), text);
+            assert!(!format!("{error:?}").contains(host));
+            assert!(!format!("{error:?}").contains(&network.to_string()));
+        };
+
+        table
+            .insert(&create_entry("host1", "172.30.0.0/16", Some(vec![80])))
+            .unwrap();
+        assert_refused("host2", network, "Host not found");
+        assert_refused("host1", other, "Rule not found");
+        let error = table
+            .insert(&create_entry("host1", "10.0.0.0/8", None))
+            .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&EntryError::Taken));
+
+        // A host or rule removed while the update runs is not stored again.
+        set_hook(HookPoint::EntryCommit, move |db| {
+            let table = Table::<TrafficFilter>::open(db).unwrap();
+            table.add_rules("host1", other, None, None, None).unwrap();
+            table.remove_rules("host1", &[network]).unwrap();
+        });
+        assert_refused("host1", network, "Rule not found");
+        set_hook(HookPoint::EntryCommit, |db| {
+            let table = Table::<TrafficFilter>::open(db).unwrap();
+            table.remove("host1").unwrap();
+        });
+        assert_refused("host1", other, "Host not found");
+        assert!(table.get("host1").unwrap().is_none());
+
+        // A stored row that does not decode is damage.
+        table.map.put(b"host1", &[0xff]).unwrap();
+        let error = table
+            .update("host1", network, None, None, None)
+            .unwrap_err();
+        assert!(!error.is::<EntryError>());
+    }
+
+    #[test]
+    fn of_two_concurrent_updates_both_are_stored() {
+        let (_permit, store) = setup_store();
+        let table = store.traffic_filter_map();
+        let network: IpNet = "172.30.0.0/16".parse().unwrap();
+        table
+            .insert(&create_entry("host1", "172.30.0.0/16", Some(vec![80])))
+            .unwrap();
+        set_hook(HookPoint::EntryCommit, move |db| {
+            Table::<TrafficFilter>::open(db)
+                .unwrap()
+                .update("host1", network, None, None, Some("note".to_string()))
+                .unwrap();
+        });
+        table
+            .update("host1", network, Some(vec![443]), None, None)
+            .unwrap();
+        let stored = table.get("host1").unwrap().unwrap();
+        assert_eq!(stored.description.as_deref(), Some("note"));
+        assert_eq!(stored.rules[&network].tcp_ports, Some(vec![443]));
     }
 }

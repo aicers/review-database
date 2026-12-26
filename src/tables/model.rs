@@ -9,8 +9,8 @@ use super::UniqueKey;
 #[cfg(test)]
 use crate::IndexedMapUpdate;
 use crate::{
-    ClusteringModelTypeRef, DetectionModelState, EXCLUSIVE, Indexable, IndexedMap, IndexedTable,
-    Iterable, TrainingRead, collections::Indexed, types::FromKeyValue,
+    ClusteringModelTypeRef, DetectionModelState, EXCLUSIVE, EntryError, Indexable, IndexedMap,
+    IndexedTable, Iterable, TrainingRead, collections::Indexed, types::FromKeyValue,
 };
 
 /// The record of a model: what the model is, who owns it, and which training
@@ -145,7 +145,11 @@ impl<'d> IndexedTable<'d, Model> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the `id` is invalid or the database operation fails.
+    /// Returns an [`EntryError`](crate::EntryError) inside the error, and
+    /// changes nothing, checked in this order: `Empty` if the new name is
+    /// empty; `NotFound` if no model has the ID; `Changed` if the stored model
+    /// is not `old`; `Taken` if another model has the new name. Returns an
+    /// error if the database operation fails.
     #[cfg(test)]
     pub(crate) fn update(&mut self, id: u32, old: &Update, new: &Update) -> Result<()> {
         self.indexed_map.update(id, old, new)
@@ -155,7 +159,10 @@ impl<'d> IndexedTable<'d, Model> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the model already exists or if a database operation fails.
+    /// Returns [`EntryError::Empty`](crate::EntryError::Empty) inside the
+    /// error if the name is empty, and
+    /// [`EntryError::Taken`](crate::EntryError::Taken) if a model has it.
+    /// Returns an error if the database operation fails.
     #[cfg(test)]
     pub(crate) fn add_model(&self, model: Model) -> Result<u32> {
         self.indexed_map.insert(model)
@@ -165,7 +172,10 @@ impl<'d> IndexedTable<'d, Model> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the model already exists or if a database operation fails.
+    /// Returns [`EntryError::Empty`](crate::EntryError::Empty) inside the
+    /// error if the name is empty, and
+    /// [`EntryError::Taken`](crate::EntryError::Taken) if a model has it.
+    /// Returns an error if the database operation fails.
     pub(crate) fn add_model_with_transaction(
         &self,
         model: Model,
@@ -186,7 +196,8 @@ impl<'d> IndexedTable<'d, Model> {
         Ok(model.id)
     }
 
-    /// Removes the model with the given id within a transaction.
+    /// Removes the model with the given id, read from its record, within a
+    /// transaction.
     ///
     /// # Errors
     ///
@@ -199,6 +210,7 @@ impl<'d> IndexedTable<'d, Model> {
         self.indexed_map
             .remove_with_transaction::<Model>(id, txn)
             .map(|_| ())
+            .map_err(EntryError::untyped)
     }
 
     /// Returns the number of models.
@@ -223,7 +235,9 @@ impl<'d> IndexedTable<'d, Model> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the model does not exist or if a database operation fails.
+    /// Returns [`EntryError::Empty`] inside the error if the name is empty.
+    /// Returns an error if the model does not exist or if a database operation
+    /// fails.
     pub fn load_model_by_name(&self, name: &str) -> Result<Model> {
         self.indexed_map
             .get_by_key(name.as_bytes())?

@@ -57,7 +57,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use rocksdb::Direction;
 use serde::{Deserialize, Serialize};
 
@@ -262,7 +262,7 @@ use crate::{
     Indexable, IndexedMapUpdate,
     batch_info::BatchInfo,
     category::Category,
-    collections::{Indexed, IndexedRefusal, IndexedSet},
+    collections::{EntryError, Indexed, IndexedSet},
     migration::DATABASE_FORMAT_VERSION,
     scores::Scores,
     types::{FromKeyValue, Qualifier, Status},
@@ -1620,9 +1620,9 @@ mod iteration {
 /// `senta_endpoint::trust`. As with [`iteration`], the trait is
 /// not exported, so nothing outside the crate can add a type to the list.
 mod plain_writes {
-    use crate::tables;
+    use crate::{tables, types::FromKeyValue};
 
-    pub trait Eligible {}
+    pub trait Eligible: FromKeyValue {}
 
     impl Eligible for crate::BatchInfo {}
     impl Eligible for tables::Cluster {}
@@ -1822,6 +1822,26 @@ impl<'d, R> Table<'d, R> {
     }
 }
 
+impl<R: FromKeyValue> Table<'_, R> {
+    /// Replaces the row `old`, a key and a value, by `new`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`EntryError`] inside the error as [`Map::update`] does. Returns an error if the
+    /// stored row is not `old` and cannot be decoded, or if the database operation fails.
+    fn replace_row(&self, old: (&[u8], &[u8]), new: (&[u8], &[u8])) -> Result<()> {
+        self.map
+            .update_checked(old, new, |stored| Self::check_row(old.0, stored))
+    }
+
+    /// Checks that the stored row decodes.
+    fn check_row(key: &[u8], value: &[u8]) -> Result<()> {
+        R::from_key_value(key, value)
+            .map(drop)
+            .context("invalid entry in database")
+    }
+}
+
 impl<R: UniqueKey + Value + plain_writes::Eligible> Table<'_, R> {
     /// Stores a record into the database.
     ///
@@ -1851,8 +1871,8 @@ impl<R: UniqueKey + Value + plain_writes::Eligible> Table<'_, R> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the record with the same key exists, or the database
-    /// operation fails.
+    /// Returns [`EntryError::Taken`] inside the error if a record with the
+    /// same key exists. Returns an error if the database operation fails.
     pub fn insert(&self, record: &R) -> Result<()> {
         self.map
             .insert(record.unique_key().as_ref(), record.value().as_ref())
@@ -1862,8 +1882,8 @@ impl<R: UniqueKey + Value + plain_writes::Eligible> Table<'_, R> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the record with the same key exists, or the database
-    /// operation fails.
+    /// Returns [`EntryError::Taken`] inside the error if a record with the
+    /// same key exists. Returns an error if the database operation fails.
     pub fn insert_with_transaction(
         &self,
         record: &R,
@@ -1877,8 +1897,12 @@ impl<R: UniqueKey + Value + plain_writes::Eligible> Table<'_, R> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the old value does not match the value in the database, the old key does
-    /// not exist, or the database operation fails.
+    /// Returns an [`EntryError`] inside the error, and stages nothing, checked in this order:
+    /// `NotFound` if the old key does not exist; `Changed` if the old value does not match the
+    /// value in the database; `Taken` if the new key is not the old one and a record has it.
+    /// Returns an error if somebody else changed the old record while the new key was read, which
+    /// calls for a new transaction as a conflict at the commit does, or if the database operation
+    /// fails.
     pub fn update_with_transaction(
         &self,
         old: &R,
@@ -1888,10 +1912,12 @@ impl<R: UniqueKey + Value + plain_writes::Eligible> Table<'_, R> {
     where
         R: Value,
     {
+        let key = old.unique_key();
         self.map.update_with_transaction(
-            (old.unique_key().as_ref(), old.value().as_ref()),
+            (key.as_ref(), old.value().as_ref()),
             (new.unique_key().as_ref(), new.value().as_ref()),
             txn,
+            |stored| Self::check_row(key.as_ref(), stored),
         )
     }
 
@@ -1993,7 +2019,9 @@ impl<'d, R> IndexedTable<'d, R> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns [`EntryError::Empty`] inside the error if the key of the record
+    /// is empty, and [`EntryError::Taken`] if a record has it. Returns an
+    /// error if the database operation fails.
     pub fn put(&self, entry: R) -> Result<u32>
     where
         R: Indexable + indexed_writes::Inserting,
@@ -2005,7 +2033,9 @@ impl<'d, R> IndexedTable<'d, R> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns [`EntryError::Empty`] inside the error if the key of the record
+    /// is empty, and [`EntryError::Taken`] if a record has it. Returns an
+    /// error if the database operation fails.
     pub fn put_with_transaction(
         &self,
         entry: R,
@@ -2025,7 +2055,8 @@ impl<'d, R> IndexedTable<'d, R> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns [`EntryError::NotFound`] inside the error if no record has the
+    /// ID. Returns an error if the database operation fails.
     pub fn remove(&self, id: u32) -> Result<Vec<u8>>
     where
         R: Indexable + indexed_writes::Recycling,
@@ -2039,7 +2070,8 @@ impl<'d, R> IndexedTable<'d, R> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns [`EntryError::NotFound`] inside the error if no record has the
+    /// ID. Returns an error if the database operation fails.
     pub fn remove_with_transaction(
         &self,
         id: u32,
@@ -2087,7 +2119,8 @@ impl<'d, R> IndexedTable<'d, R> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns [`EntryError::NotFound`] inside the error if no record has the
+    /// ID. Returns an error if the database operation fails.
     pub fn deactivate(&self, id: u32) -> Result<Vec<u8>>
     where
         R: indexed_writes::Deactivating,
@@ -2099,7 +2132,13 @@ impl<'d, R> IndexedTable<'d, R> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database operation fails.
+    /// Returns an [`EntryError`] inside the error, and stages nothing, checked
+    /// in this order: `Empty` if the new key is empty; `NotFound` if no record
+    /// has the ID; `Changed` if the stored record is not `old`; `Taken` if
+    /// another record has the new key. Returns an error if somebody else
+    /// changed the record while it was read, which calls for a new
+    /// transaction as a conflict at the commit does, or if the database
+    /// operation fails.
     pub fn update_with_transaction<O, V>(
         &self,
         id: u32,

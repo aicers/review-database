@@ -107,11 +107,15 @@ impl<'d> Table<'d, Template> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the serialization fails or the database operation fails.
+    /// Returns an [`EntryError`](crate::EntryError) inside the error, and
+    /// changes nothing, checked in this order: `NotFound` if `old` is not
+    /// stored; `Changed` if the stored template is not `old`; `Taken` if the key
+    /// of `new` is not that of `old` and a template has it. Returns an error if
+    /// the serialization or the database operation fails.
     pub fn update(&self, old: Template, new: Template) -> Result<()> {
         let (ok, ov) = old.into_key_value()?;
         let (nk, nv) = new.into_key_value()?;
-        self.map.update((&ok, &ov), (&nk, &nv))
+        self.replace_row((&ok, &ov), (&nk, &nv))
     }
 }
 

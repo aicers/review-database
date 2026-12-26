@@ -127,7 +127,10 @@ impl<'d> IndexedTable<'d, Network> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the table already has a category with the same name.
+    /// Returns [`EntryError::Empty`](crate::EntryError::Empty) inside the
+    /// error if the name is empty, and
+    /// [`EntryError::Taken`](crate::EntryError::Taken) if a network has it.
+    /// Returns an error if the database operation fails.
     pub fn insert(&self, entry: Network) -> Result<u32> {
         self.indexed_map.insert(entry)
     }
@@ -136,7 +139,11 @@ impl<'d> IndexedTable<'d, Network> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the `id` is invalid or the database operation fails.
+    /// Returns an [`EntryError`](crate::EntryError) inside the error, and
+    /// changes nothing, checked in this order: `Empty` if the new name is
+    /// empty; `NotFound` if no network has the ID; `Changed` if the stored
+    /// network is not `old`; `Taken` if another network has the new name.
+    /// Returns an error if the database operation fails.
     pub fn update(&mut self, id: u32, old: &Update, new: &Update) -> Result<()> {
         self.indexed_map.update(id, old, new)
     }
