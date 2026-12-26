@@ -5,6 +5,23 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.106.0](https://github.com/aicers/review-database/compare/0.105.0...0.106.0) - 2026-12-26
+
+### Added
+
+- tell which device used which IP when, for the IPs of one window of a time series policy ([#1526](https://github.com/aicers/review-database/pull/1526))
+- [**breaking**] read a sensor's DAI state only for the customer it belongs to, and keep the earlier customer's evidence gaps after a move ([#1523](https://github.com/aicers/review-database/pull/1523))
+- list in a customer's site map the times in which a sensor was not that customer's ([#1530](https://github.com/aicers/review-database/pull/1530))
+- return a typed error when a table refuses a taken, empty, changed or missing entry ([#1522](https://github.com/aicers/review-database/pull/1522))
+- [**breaking**] find the device of a DHCPv6 lease through neighbor discovery in DAI ([#1516](https://github.com/aicers/review-database/pull/1516))
+- read the sites of a customer's sensors and policies over the last 30 days as one site map ([#1511](https://github.com/aicers/review-database/pull/1511))
+- [**breaking**] suggest unregistered IPv6 ranges from router advertisements in DAI ([#1514](https://github.com/aicers/review-database/pull/1514))
+
+### Fixed
+
+- stop reporting an agent as changed when nobody else wrote it ([#1532](https://github.com/aicers/review-database/pull/1532))
+- list the IP addresses of a column whose most frequent value is none ([#1525](https://github.com/aicers/review-database/pull/1525))
+
 ## [0.105.0](https://github.com/aicers/review-database/compare/0.104.0...0.105.0) - 2026-12-26
 
 ### Added
