@@ -81,7 +81,7 @@ use std::{
     net::IpAddr,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use review_protocol::types::{
     CounterpartScope, EndpointRole, GroupByUnit, Measure, RawEventKind, TimeSeriesTypeRef,
@@ -92,7 +92,8 @@ use thiserror::Error;
 
 use super::{
     Dai, EngineInstanceRow, EngineInstances, IndexedRefusal, Model, ModelInstance, ModelMethod,
-    OwnedNetworkTable, TrainingDefinition, TrainingDefinitions, UniqueKey, engine_instance_key,
+    OwnedNetworkTable, TrainingDefinition, TrainingDefinitions, UniqueKey, dai::Snapshot,
+    engine_instance_key,
 };
 use crate::{
     Agent, AgentConfig, AgentKind, EXCLUSIVE, Indexable, IndexedMap, IndexedMapUpdate,
@@ -1054,16 +1055,11 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// at all, is not looked at.
     pub(crate) fn policy_sensors(&self) -> Result<HashMap<u32, Vec<String>>> {
         let snapshot = self.indexed_map.db().snapshot();
-        let mut sensors = HashMap::new();
-        for entry in snapshot.iterator_cf(self.indexed_map.cf(), IteratorMode::Start) {
-            let (key, value) = entry.context("cannot read time series generation policies")?;
-            if key.is_empty() {
-                continue;
-            }
-            let policy: TimeSeriesGenerationPolicy = super::deserialize(&value)?;
-            sensors.insert(policy.id, policy.sensors);
-        }
-        Ok(sensors)
+        Ok(self
+            .scan_in_snapshot(&snapshot)?
+            .into_iter()
+            .map(|policy| (policy.id, policy.sensors))
+            .collect())
     }
 
     /// Returns the policy `id`, read for update within `txn`, refusing an ID
@@ -1089,15 +1085,15 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// The scan is not tracked by `txn`: a policy written after it does not
     /// conflict with the transaction.
     pub(super) fn scan(&self, txn: &Txn<'_>) -> Result<Vec<TimeSeriesGenerationPolicy>> {
-        txn.iterator_cf(self.indexed_map.cf(), IteratorMode::Start)
-            .filter_map(|entry| match entry {
-                Ok((key, _)) if key.is_empty() => None,
-                Ok((_, value)) => Some(super::deserialize(&value)),
-                Err(e) => Some(Err(anyhow!(
-                    "cannot read time series generation policies: {e}"
-                ))),
-            })
-            .collect()
+        policies_from(txn.iterator_cf(self.indexed_map.cf(), IteratorMode::Start))
+    }
+
+    /// Returns every policy as `snapshot` holds it, ordered by name.
+    pub(super) fn scan_in_snapshot(
+        &self,
+        snapshot: &Snapshot<'_>,
+    ) -> Result<Vec<TimeSeriesGenerationPolicy>> {
+        policies_from(snapshot.iterator_cf(self.indexed_map.cf(), IteratorMode::Start))
     }
 
     /// Opens the DAI configuration tables of the policy's database.
@@ -1159,6 +1155,20 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
         txn.get_cf(self.indexed_map.cf(), [])
             .context("cannot read the time series generation policy index")
     }
+}
+
+/// Returns the policies of `rows`, the rows of the table, in their order.
+fn policies_from(
+    rows: impl Iterator<Item = Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>>,
+) -> Result<Vec<TimeSeriesGenerationPolicy>> {
+    let mut policies = Vec::new();
+    for row in rows {
+        let (key, value) = row.context("cannot read time series generation policies")?;
+        if !key.is_empty() {
+            policies.push(super::deserialize(&value)?);
+        }
+    }
+    Ok(policies)
 }
 
 /// Returns the [`TimeSeriesGenerationPolicyError`] for a refusal of `name` by
@@ -1608,7 +1618,7 @@ impl IndexedMapUpdate for Update {
 mod test {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use anyhow::Result;
+    use anyhow::{Result, anyhow};
     use review_protocol::types::{ConnField, DetectionModel, ThreatRole};
     use rocksdb::Direction;
 

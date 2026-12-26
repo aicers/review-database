@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use rocksdb::{Direction, IteratorMode, OptimisticTransactionDB, Transaction};
 use serde::{Deserialize, Serialize};
 
-use super::{CustomerDataDeletionJob, NodeTable};
+use super::{CustomerDataDeletionJob, NodeTable, dai::Snapshot};
 use crate::{EXCLUSIVE, Iterable, Map, Table};
 
 /// The time of an entry that holds from the beginning of time.
@@ -166,6 +166,10 @@ pub(super) struct SensorHost {
 /// Device identification starts the state of a sensor anew when a name with an
 /// entry gets one for another customer; see `sensor_move` in `dai`. It reads
 /// nothing else of the history.
+///
+/// [`Store::dai_site_map`](crate::Store::dai_site_map) goes by the latest entry
+/// of a name that no node gives, to list the sensor for no other customer than
+/// the one that had it last.
 ///
 /// # History
 ///
@@ -427,6 +431,23 @@ impl<'d> SensorCustomerTable<'d> {
                 })
             })
             .collect())
+    }
+
+    /// Returns the customer of the latest entry of each sensor name that has
+    /// one, as `snapshot` holds them; `None` for a name whose latest entry has
+    /// no customer.
+    pub(super) fn latest_customers(
+        &self,
+        snapshot: &Snapshot<'_>,
+    ) -> Result<BTreeMap<String, Option<u32>>> {
+        let mut customers = BTreeMap::new();
+        for item in snapshot.iterator_cf(self.map.cf, IteratorMode::Start) {
+            let (key, row) = item.context("failed to read the customers of the sensors")?;
+            if let Some(latest) = decode(&key, &row)?.last() {
+                customers.insert(name_of(&key)?.to_string(), latest.customer_id);
+            }
+        }
+        Ok(customers)
     }
 
     /// Forgets the customer `customer_id`, for the deletion of its data.
@@ -826,8 +847,7 @@ fn sensors_from(
         if history.is_empty() {
             continue;
         }
-        let name = std::str::from_utf8(&key)
-            .with_context(|| format!("invalid sensor name {}", key.escape_ascii()))?;
+        let name = name_of(&key)?;
         let current = own.remove(name).is_some();
         let parts = parts_of(&history, customer_id);
         if current || !parts.is_empty() {
@@ -894,6 +914,11 @@ fn take_over(old: &[Entry], new: &[Entry]) -> Vec<Entry> {
 /// unregistered.
 fn entry_at(history: &[Entry], time: i64) -> Option<&Entry> {
     history.iter().rev().find(|entry| entry.time <= time)
+}
+
+/// Returns the sensor name that `key` holds.
+fn name_of(key: &[u8]) -> Result<&str> {
+    std::str::from_utf8(key).with_context(|| format!("invalid sensor name {}", key.escape_ascii()))
 }
 
 /// Decodes the stored history of `name`.

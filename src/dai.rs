@@ -48,6 +48,9 @@
 //!   [`Store::dai_sensor_site`] reads the site of a sensor from it, and
 //!   [`Store::dai_channel_site`] that of a channel. Stored observations and
 //!   detections are not assigned again.
+//! - **Site map.** [`Store::dai_site_map`] reads the histories of the last 30
+//!   days of all sensors and policies of a customer at once, for those that
+//!   decide the site of a record elsewhere.
 //! - **Sites in use.** They are the sites of the customer's sensors and the site
 //!   of every listed channel. A customer is *multi-site* if there are two or
 //!   more. [`Store::dai_sites_in_use`] reads them.
@@ -2584,7 +2587,7 @@ use std::net::IpAddr;
 use anyhow::Result;
 use review_protocol::types::{
     DaiCursors, DaiHostConfirmation, DaiHostObservationBatch, DaiHostSnapshot, DaiHostStatus,
-    DaiHostTable, DaiHostTableId, DaiObservationBatch,
+    DaiHostTable, DaiHostTableId, DaiObservationBatch, SiteMap,
 };
 use uuid::Uuid;
 
@@ -3099,6 +3102,86 @@ impl Store {
     ) -> Result<Option<String>> {
         self.dai()
             .channel_site(customer_id, sensor, input_port, channel_vlan, time)
+    }
+
+    /// Returns the customer's site map at the time `now`: the site of each of
+    /// its sensors, of their listed channels and of its time series generation
+    /// policies over time.
+    ///
+    /// It is for those that decide the site of a record at the record's own time
+    /// without this store, with [`SiteMap::site_of`]. For a sensor in the map,
+    /// that is what [`dai_channel_site`](Self::dai_channel_site) returns, for
+    /// every time from the cutoff on.
+    ///
+    /// # Range
+    ///
+    /// The *cutoff* is 30 days before `now`, for every sensor and policy alike.
+    /// The rows of each are:
+    ///
+    /// 1. The *base row*, whose `from` is [`i64::MIN`], with the value in effect
+    ///    at the cutoff: that of the last history row effective at or before it.
+    ///    For a sensor without such a row it is the default site and no channel.
+    ///    A record older than the cutoff gets this value too, which can differ
+    ///    from the one of its time.
+    /// 2. Every history row effective after the cutoff, scheduled ones included.
+    ///
+    /// Only the history rows that name the customer count, so a sensor that came
+    /// from another customer shows nothing of that customer's sites. A row can
+    /// name a site that has been removed since.
+    ///
+    /// # Sensors
+    ///
+    /// The map lists each sensor that belongs to the customer now, and each that
+    /// a site of the customer lists, that a channel of one of them names or that
+    /// has a history row of the customer, **unless it belongs to another customer
+    /// or to nobody now**:
+    ///
+    /// - A sensor belongs to the customer whose node gives its name, by the
+    ///   applied profile. If nodes of several customers give it, it is not clear
+    ///   whose it is, and no map lists it.
+    /// - If no node gives the name, the sensor belongs to the customer of the
+    ///   latest entry of the name in the history that
+    ///   [`SensorCustomerTable`](crate::SensorCustomerTable) keeps. So a sensor
+    ///   whose node was removed stays in the map, also if it was never assigned
+    ///   to a site. If the latest entry has no customer, the sensor belongs to
+    ///   nobody.
+    /// - A name that neither a node nor an entry gives to anyone is listed.
+    ///
+    /// A reader of the map can therefore drop the records of every sensor that is
+    /// not in it, which [`SiteMap::site_of`] does not tell: it gives them the
+    /// default site.
+    ///
+    /// # Policies
+    ///
+    /// The map lists each time series generation policy of the customer, drafts
+    /// included.
+    ///
+    /// # Closed periods
+    ///
+    /// [`SiteMap::closed_periods`] is not filled yet and always empty. So an
+    /// empty list does not mean that no sensor has moved from another customer,
+    /// and [`SiteMap::is_closed`] returns `false` for every record.
+    ///
+    /// # Order
+    ///
+    /// Sensors are sorted by name, policies by id, rows by `from`, and channels
+    /// by input port and then channel VLAN tag, `None` first. So two maps of the
+    /// same content are equal.
+    ///
+    /// A customer without a stored site, or an unknown one, gets an empty map:
+    /// no default site, no sensors and no policies. The default site is not
+    /// created.
+    ///
+    /// The answer is the same with device identification on and off. Everything
+    /// is read from one database snapshot. Nothing is written, and no concurrent
+    /// write fails or is retried because of the call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails or a stored record
+    /// cannot be decoded.
+    pub fn dai_site_map(&self, customer_id: u32, now: i64) -> Result<SiteMap> {
+        self.dai().site_map(customer_id, now)
     }
 
     /// Returns whether the customer is multi-site and, if it is not, the token

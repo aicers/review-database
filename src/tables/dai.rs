@@ -419,6 +419,7 @@ mod self_report;
 mod sensor_move;
 mod shared_candidate;
 mod shared_ip;
+mod site_map;
 mod software_products;
 mod unknown_fingerprints;
 pub use unknown_fingerprints::{

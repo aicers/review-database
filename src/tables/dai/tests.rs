@@ -16,6 +16,7 @@ use crate::{
 
 mod channel_tests;
 mod policy_site_tests;
+mod site_map_tests;
 
 const NS: i64 = 1_000_000_000;
 /// "12:00", a 5-minute boundary: 1,700,000,100 is a multiple of 300.
