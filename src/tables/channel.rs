@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow};
-use rocksdb::{OptimisticTransactionDB, Transaction};
+use rocksdb::{IteratorMode, OptimisticTransactionDB, Transaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -145,10 +145,12 @@ pub enum ChannelError {
 
 /// The `channels` table, holding the [`Channel`]s of each customer.
 ///
-/// Every method works on the channels of the one customer it is given, and
-/// neither returns nor changes those of another. The rules for names and
-/// members apply within a customer: two customers can each have a channel of
-/// the same name and the same members.
+/// Every method but [`ChannelTable::iter`] works on the channels of the one
+/// customer it is given, and neither returns nor changes those of another.
+/// `iter` reads the channels of all customers, so a caller limited to some
+/// customers must not pass its result on. The rules for names and members apply
+/// within a customer: two customers can each have a channel of the same name and
+/// the same members.
 ///
 /// # Members
 ///
@@ -225,6 +227,45 @@ impl<'d> ChannelTable<'d> {
             .list(customer_id)?
             .into_iter()
             .find(|channel| channel.id == id))
+    }
+
+    /// Returns an iterator over the channels of all customers: each customer ID
+    /// with the channels [`ChannelTable::list`] returns for it, in ascending
+    /// order of the customer IDs.
+    ///
+    /// It goes over all customers, whoever asks. A caller limited to some
+    /// customers must not pass its result on, and should use
+    /// [`ChannelTable::list`] for each of them instead.
+    ///
+    /// A customer without channels is left out, whether or not a row is stored
+    /// for it. The iterator shows the table as it was when this method was
+    /// called; later writes do not appear in it.
+    ///
+    /// # Errors
+    ///
+    /// A row whose key is not a customer ID, or whose channels cannot be
+    /// decoded, yields an error in its place, and the rows after it still
+    /// follow. The error names the customer, or gives the key if that is not a
+    /// customer ID.
+    ///
+    /// If the database itself fails to read on, the iterator yields that error
+    /// and ends, so the rows after it are missing.
+    pub fn iter(&self) -> impl Iterator<Item = Result<(u32, Vec<Channel>)>> + '_ {
+        self.map
+            .db
+            .iterator_cf(self.map.cf, IteratorMode::Start)
+            .map(|entry| {
+                let (key, row) = entry.context("failed to read channels")?;
+                let key = <[u8; 4]>::try_from(key.as_ref()).map_err(|_| {
+                    anyhow!(
+                        "invalid channels key {}",
+                        data_encoding::HEXLOWER.encode(&key)
+                    )
+                })?;
+                let customer_id = u32::from_be_bytes(key);
+                Ok((customer_id, decode(customer_id, &row)?))
+            })
+            .filter(|row| !matches!(row, Ok((_, channels)) if channels.is_empty()))
     }
 
     /// Adds a channel to the customer `customer_id` and returns its ID.
@@ -498,7 +539,7 @@ mod tests {
         let rows = table
             .map
             .db
-            .iterator_cf(table.map.cf, rocksdb::IteratorMode::Start)
+            .iterator_cf(table.map.cf, IteratorMode::Start)
             .map(|entry| {
                 let (key, value) = entry.unwrap();
                 [key.to_vec(), value.to_vec()]
@@ -1030,6 +1071,119 @@ mod tests {
         assert!(table.add(1, &fields("line", &[])).is_err());
         table.remove_all(1).unwrap();
         table.add(1, &fields("line", &[])).unwrap();
+    }
+
+    /// Returns what `iter` returns, none of it an error.
+    fn all(table: &ChannelTable) -> Vec<(u32, Vec<Channel>)> {
+        table.iter().collect::<Result<_>>().unwrap()
+    }
+
+    #[test]
+    fn iter_returns_the_channels_of_all_customers_in_order() {
+        let test = setup_store();
+        let table = test.store.channels_map();
+        assert_eq!(all(&table), Vec::new());
+
+        // Added in no order of the customer IDs, and in turns, so that neither
+        // the order of the writes nor that of the channel IDs is the expected
+        // one.
+        let mut expected: Vec<_> = [0, 1, 2, 256, u32::MAX].map(|id| (id, Vec::new())).into();
+        for name in ["b", "a"] {
+            for customer_id in [256, u32::MAX, 1, 0, 2] {
+                let line = fields(name, &[member(name, PORT, Some(10))]);
+                let id = table.add(customer_id, &line).unwrap();
+                let (_, channels) = expected
+                    .iter_mut()
+                    .find(|(other, _)| *other == customer_id)
+                    .unwrap();
+                channels.push(channel(id, &line));
+            }
+        }
+
+        let rows = all(&table);
+        assert_eq!(rows, expected);
+        for (customer_id, channels) in rows {
+            assert!(channels.is_sorted_by(|a, b| a.id < b.id));
+            assert_eq!(channels, table.list(customer_id).unwrap());
+        }
+    }
+
+    #[test]
+    fn iter_leaves_out_a_customer_without_channels() {
+        let test = setup_store();
+        let table = test.store.channels_map();
+        let line = fields("line", &[]);
+        let kept = table.add(2, &line).unwrap();
+        let expected = vec![(2, vec![channel(kept, &line)])];
+
+        table.add(1, &line).unwrap();
+        table.remove_all(1).unwrap();
+        assert_eq!(all(&table), expected);
+
+        let id = table.add(1, &line).unwrap();
+        table.remove(1, id).unwrap();
+        assert_eq!(all(&table), expected);
+
+        // A row without channels, which no method leaves behind.
+        let row = super::super::serialize(&Vec::<Channel>::new()).unwrap();
+        table.map.put(&1u32.to_be_bytes(), &row).unwrap();
+        assert_eq!(table.list(1).unwrap(), Vec::new());
+        assert_eq!(all(&table), expected);
+
+        table.remove_all(2).unwrap();
+        assert_eq!(all(&table), Vec::new());
+    }
+
+    #[test]
+    fn iter_follows_a_channel_added_changed_and_removed() {
+        let test = setup_store();
+        let table = test.store.channels_map();
+        let line = fields("line", &[member("s", PORT, None)]);
+        let first = channel(table.add(1, &line).unwrap(), &line);
+        assert_eq!(all(&table), [(1, vec![first.clone()])]);
+
+        let second = channel(table.add(2, &line).unwrap(), &line);
+        assert_eq!(
+            all(&table),
+            [(1, vec![first.clone()]), (2, vec![second.clone()])]
+        );
+
+        let renamed = fields("renamed", &[]);
+        table.update(2, &second, &renamed).unwrap();
+        assert_eq!(
+            all(&table),
+            [
+                (1, vec![first.clone()]),
+                (2, vec![channel(second.id, &renamed)])
+            ]
+        );
+
+        // An iterator created before a write does not show it.
+        let before = table.iter();
+        table.remove(2, second.id).unwrap();
+        assert_eq!(before.count(), 2);
+        assert_eq!(all(&table), [(1, vec![first])]);
+    }
+
+    #[test]
+    fn iter_gives_an_error_in_place_of_a_bad_row() {
+        let test = setup_store();
+        let table = test.store.channels_map();
+        let line = fields("line", &[]);
+        let first = channel(table.add(1, &line).unwrap(), &line);
+        let last = channel(table.add(300, &line).unwrap(), &line);
+        table.map.put(&256u32.to_be_bytes(), &[0xff; 3]).unwrap();
+        // Sorts between the keys of customers 256 and 300.
+        table.map.put(&[0, 0, 1, 1, 7], &[]).unwrap();
+
+        let mut rows = table.iter();
+        assert_eq!(rows.next().unwrap().unwrap(), (1, vec![first]));
+        let error = rows.next().unwrap().unwrap_err();
+        assert!(error.to_string().contains("customer 256"), "{error}");
+        let error = rows.next().unwrap().unwrap_err();
+        assert!(error.to_string().contains("0000010107"), "{error}");
+        assert_eq!(rows.next().unwrap().unwrap(), (300, vec![last]));
+        assert!(rows.next().is_none());
     }
 
     /// A write whose read is overtaken by another committed write, or by the
