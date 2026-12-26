@@ -434,6 +434,10 @@ impl<'d> Table<'d, ColumnStats> {
     }
 
     /// Gets top N IP addresses of a cluster.
+    ///
+    /// Only the values that are IP addresses count, whatever the most frequent
+    /// value of their column is. A column without one is left out.
+    ///
     /// `cluster_ids`: retrieved by `load_cluster_ids(model_id)` and
     ///     limited by `cluster_id: &str`.
     ///
@@ -469,13 +473,12 @@ impl<'d> Table<'d, ColumnStats> {
                 if column_stats.model_id != model_id {
                     continue;
                 }
-                match column_stats.n_largest_count.mode().as_ref() {
-                    Some(Element::IpAddr(_)) => {}
-                    // Only process IP addresses.
-                    _ => continue,
+                let mut addresses = ip_addresses(&column_stats).peekable();
+                if addresses.peek().is_none() {
+                    continue;
                 }
                 let entry: &mut _ = top_n.entry(column_stats.column_index).or_default();
-                for ec in column_stats.n_largest_count.top_n() {
+                for ec in addresses {
                     let count = i64::try_from(ec.count)
                         .context("converting stored column-statistics count to i64")?;
                     let sum = entry.entry(ec.value.to_string()).or_insert(0);
@@ -509,6 +512,11 @@ impl<'d> Table<'d, ColumnStats> {
     }
 
     /// Gets top N IP addresses of a model.
+    ///
+    /// Only the values that are IP addresses count, whatever the most frequent
+    /// value of their column is, and `portion_of_top_n` is a portion of them. A
+    /// column without one is left out.
+    ///
     /// `cluster_ids`: retrieved by `load_cluster_ids_with_size_limit(model_id, portion_of_cluster)`.
     ///
     /// # Panics
@@ -552,10 +560,8 @@ impl<'d> Table<'d, ColumnStats> {
                 if column_stats.model_id != model_id {
                     continue;
                 }
-                if !matches!(
-                    column_stats.n_largest_count.mode().as_ref(),
-                    Some(Element::IpAddr(_))
-                ) {
+                let mut addresses = ip_addresses(&column_stats).peekable();
+                if addresses.peek().is_none() {
                     continue;
                 }
                 let entry = total_of_top_n
@@ -563,7 +569,7 @@ impl<'d> Table<'d, ColumnStats> {
                     .or_default()
                     .entry(column_stats.column_index)
                     .or_default();
-                for result in column_stats.n_largest_count.top_n().iter().map(|ec| {
+                for result in addresses.map(|ec| {
                     ec.count
                         .to_i64()
                         .map(|c| (ec.value.to_string(), c))
@@ -673,6 +679,11 @@ impl<'d> Table<'d, ColumnStats> {
         Ok((model_id_i32, rounds))
     }
 
+    /// Returns the type of each column of a model.
+    ///
+    /// A column with an IP address among its stored values is one of IP
+    /// addresses. Any other has the type of its most frequent value.
+    ///
     /// # Errors
     ///
     /// Returns an error if a stored column type is unsupported, or if
@@ -727,9 +738,24 @@ fn get_selected_column_index(columns: &[bool]) -> Vec<u32> {
         .collect()
 }
 
+/// The values of `column_stats` that are IP addresses, with their counts.
+fn ip_addresses(column_stats: &ColumnStats) -> impl Iterator<Item = &structured::ElementCount> {
+    column_stats
+        .n_largest_count
+        .top_n()
+        .iter()
+        .filter(|ec| matches!(ec.value, Element::IpAddr(_)))
+}
+
 fn get_column_type(column_stats: &ColumnStats) -> Option<i32> {
     // Determine the column type based on the mode of n_largest_count.
     // This is a simplified mapping; adjust as necessary for your application.
+    //
+    // A column of IP addresses can also hold the text of cells that are none,
+    // and such a text can be its mode.
+    if ip_addresses(column_stats).next().is_some() {
+        return Some(5);
+    }
     match &column_stats.n_largest_count.mode() {
         Some(Element::Int(_)) => Some(1),
         Some(Element::Enum(_)) => Some(2),
@@ -1836,6 +1862,160 @@ mod tests {
 
         let counts: Vec<_> = column_result.counts.iter().map(|e| e.count).collect();
         assert_eq!(counts, vec![30, 20]);
+    }
+
+    /// Statistics of `counts`, from the most to the least frequent value.
+    fn statistics(counts: &[(Element, usize)]) -> structured::ColumnStatistics {
+        let elements = counts
+            .iter()
+            .map(|(value, count)| ElementCount {
+                value: value.clone(),
+                count: *count,
+            })
+            .collect();
+        let mode = counts.first().map(|(value, _)| value.clone());
+        structured::ColumnStatistics {
+            description: Description::default(),
+            n_largest_count: NLargestCount::new(counts.len(), elements, mode),
+        }
+    }
+
+    fn address(text: &str) -> Element {
+        Element::IpAddr(text.parse().unwrap())
+    }
+
+    /// The columns of a list with their values and counts.
+    fn listed(columns: Vec<TopElementCountsByColumn>) -> Vec<(usize, Vec<(String, i64)>)> {
+        columns
+            .into_iter()
+            .map(|column| {
+                let counts = column.counts.into_iter().map(|ec| (ec.value, ec.count));
+                (column.column_index, counts.collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ip_addresses_are_listed_whatever_the_mode_of_their_column() {
+        let (_permit, store) = setup_store();
+        let table = store.column_stats_map();
+        let dash = || Element::Text("-".into());
+        let columns = vec![
+            statistics(&[
+                (dash(), 10),
+                (address("192.0.2.1"), 3),
+                (address("2001:db8::1"), 1),
+            ]),
+            statistics(&[(address("192.0.2.1"), 3), (dash(), 1)]),
+            statistics(&[(Element::Binary(vec![0xff]), 5), (address("192.0.2.2"), 2)]),
+            statistics(&[(dash(), 2), (Element::Text("192.0.2.1".into()), 1)]),
+            statistics(&[(Element::Int(1), 2)]),
+            statistics(&[(Element::Binary(vec![192, 0, 2, 1]), 2)]),
+            statistics(&[]),
+            statistics(&[(address("192.0.2.1"), 2), (address("192.0.2.2"), 1)]),
+        ];
+        let time = from_nanos(0).unwrap();
+        table
+            .insert_column_statistics(vec![(1, columns)], 1, time)
+            .unwrap();
+
+        let expected = [
+            (0, vec![("192.0.2.1", 3), ("2001:db8::1", 1)]),
+            (1, vec![("192.0.2.1", 3)]),
+            (2, vec![("192.0.2.2", 2)]),
+            (7, vec![("192.0.2.1", 2), ("192.0.2.2", 1)]),
+        ]
+        .map(|(index, counts)| {
+            let counts = counts.into_iter().map(|(value, n)| (value.to_string(), n));
+            (index, counts.collect::<Vec<_>>())
+        });
+        let of_cluster = table.get_top_ip_addresses_of_cluster(1, &[1], 5).unwrap();
+        assert_eq!(listed(of_cluster), expected);
+        for time in [None, Some(time)] {
+            let of_model = table
+                .get_top_ip_addresses_of_model(1, &[1], 5, time, None)
+                .unwrap();
+            assert_eq!(listed(of_model), expected);
+        }
+
+        // The other lists still show every value.
+        let all = table
+            .get_top_columns_of_model(1, vec![1], &[true], 5, None, None)
+            .unwrap();
+        assert_eq!(listed(all)[0].1[0], ("-".to_string(), 10));
+    }
+
+    #[test]
+    fn a_portion_of_the_ip_addresses_ignores_the_other_values() {
+        let (_permit, store) = setup_store();
+        let table = store.column_stats_map();
+        let column = statistics(&[
+            (Element::Text("-".into()), 90),
+            (address("192.0.2.1"), 9),
+            (address("192.0.2.2"), 1),
+        ]);
+        table
+            .insert_column_statistics(vec![(1, vec![column])], 1, from_nanos(0).unwrap())
+            .unwrap();
+        for (portion, expected) in [(0.5, 1), (0.95, 2)] {
+            let list = table
+                .get_top_ip_addresses_of_model(1, &[1], 5, None, Some(portion))
+                .unwrap();
+            assert_eq!(list[0].counts.len(), expected, "{portion}");
+        }
+    }
+
+    #[test]
+    fn counts_of_an_ip_address_are_summed_over_rounds_of_any_mode() {
+        let (_permit, store) = setup_store();
+        let table = store.column_stats_map();
+        let dash = || Element::Text("-".into());
+        for (round, column) in [
+            statistics(&[(dash(), 10), (address("192.0.2.1"), 3)]),
+            statistics(&[(address("192.0.2.1"), 4), (dash(), 1)]),
+            statistics(&[(dash(), 7)]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let time = from_nanos(i64::try_from(round).unwrap()).unwrap();
+            table
+                .insert_column_statistics(vec![(1, vec![column])], 1, time)
+                .unwrap();
+        }
+        let expected = [(0, vec![("192.0.2.1".to_string(), 7)])];
+        let of_cluster = table.get_top_ip_addresses_of_cluster(1, &[1], 5).unwrap();
+        assert_eq!(listed(of_cluster), expected);
+        let of_model = table
+            .get_top_ip_addresses_of_model(1, &[1], 5, None, None)
+            .unwrap();
+        assert_eq!(listed(of_model), expected);
+    }
+
+    #[test]
+    fn a_column_with_an_ip_address_is_one_of_ip_addresses() {
+        let (_permit, store) = setup_store();
+        let table = store.column_stats_map();
+        let dash = || Element::Text("-".into());
+        let columns = vec![
+            statistics(&[(dash(), 10), (address("192.0.2.1"), 3)]),
+            statistics(&[(address("192.0.2.1"), 3), (dash(), 1)]),
+            statistics(&[(dash(), 2)]),
+            statistics(&[(Element::Int(1), 2)]),
+        ];
+        table
+            .insert_column_statistics(vec![(1, columns)], 1, from_nanos(0).unwrap())
+            .unwrap();
+        let expected = [(0, 5), (1, 5), (2, 4), (3, 1)].map(|column| {
+            let column = crate::StructuredColumnType::try_from(column).unwrap();
+            (column.column_index, column.data_type)
+        });
+        let types = table.get_column_types_of_model(1).unwrap();
+        let types: Vec<_> = types
+            .into_iter()
+            .map(|column| (column.column_index, column.data_type))
+            .collect();
+        assert_eq!(types, expected);
     }
 
     #[test]
