@@ -2,7 +2,7 @@
 //! as far as they are needed, and which device has which time of it.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     net::IpAddr,
 };
 
@@ -12,7 +12,9 @@ use uuid::Uuid;
 
 use super::super::{
     Dai, DaiRead, Snapshot,
-    device::{BindingRow, FixedIpRow, address_key, binding_key, decode_binding_key},
+    device::{
+        BindingRow, DeviceRow, FixedIpRow, address_key, binding_key, decode_binding_key, device_key,
+    },
     shared_ip::SharedIpRow,
 };
 use super::rules::{Claim, Days, Range, clip, without};
@@ -43,7 +45,17 @@ pub(super) struct Reads<'a> {
     pub(super) end_site: String,
     /// The current device of each device id read so far.
     current: BTreeMap<Uuid, Uuid>,
+    /// The stored row of each of them, and of each device of the answer, if it
+    /// has one. It is decoded only if it is needed.
+    devices: BTreeMap<Uuid, Option<Vec<u8>>>,
+    /// The last bindings before the days of the call that [`Self::may_reach`] has
+    /// read, by the address and the index of the period, until the line of the
+    /// address takes them.
+    probed: BTreeMap<(IpAddr, usize), LastBinding>,
 }
+
+/// The last binding of an address at a site before some time, with its start.
+type LastBinding = Option<(i64, BindingRow)>;
 
 /// What an operator declared of an address at a site.
 struct Declared {
@@ -127,6 +139,8 @@ impl<'a> Reads<'a> {
             range,
             end_site,
             current: BTreeMap::new(),
+            devices: BTreeMap::new(),
+            probed: BTreeMap::new(),
         }
     }
 
@@ -135,11 +149,37 @@ impl<'a> Reads<'a> {
         if let Some(current) = self.current.get(&device) {
             return Ok(*current);
         }
-        let current = self
-            .dai
-            .current_or_same(self.snapshot, self.customer, device)?;
+        let current = if self.device_row(device)?.is_some() {
+            device
+        } else {
+            self.dai
+                .alias_in(self.snapshot, self.customer, device)?
+                .unwrap_or(device)
+        };
         self.current.insert(device, current);
         Ok(current)
+    }
+
+    /// Returns the row of `device` as it is stored, if it has one. It is read once.
+    fn device_row(&mut self, device: Uuid) -> Result<Option<&[u8]>> {
+        let row = match self.devices.entry(device) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let key = device_key(self.customer, device);
+                let row = self.snapshot.value(&self.dai.devices, &key);
+                entry.insert(row.context("cannot read DAI devices")?)
+            }
+        };
+        Ok(row.as_deref())
+    }
+
+    /// Returns the addresses fixed to `device`, each with its site.
+    pub(super) fn fixed_ips(&mut self, device: Uuid) -> Result<BTreeSet<(String, IpAddr)>> {
+        let Some(row) = self.device_row(device)? else {
+            return Ok(BTreeSet::new());
+        };
+        let row: DeviceRow = super::super::super::deserialize(row)?;
+        Ok(row.fixed_ips)
     }
 
     /// Reads what was declared of `ip` at `site`.
@@ -182,6 +222,46 @@ impl<'a> Reads<'a> {
         .next()
         .map(|(key, value)| decode_binding(&key, &value))
         .transpose()
+    }
+
+    /// Returns the last binding of `ip` in the period `at` that starts before the days
+    /// of the call.
+    fn last_before_days(&self, at: usize, ip: IpAddr) -> Result<LastBinding> {
+        let period = self.periods.get(at).context("there is no such period")?;
+        self.last_before(&period.site, ip, period.to.min(self.range.0))
+    }
+
+    /// Returns whether the last binding of `ip` before the days of the call in one of
+    /// the periods is of `device` and lasts into those days. Without one, only an
+    /// address fixed to `device` can have a claim of it that does.
+    ///
+    /// The bindings read for that are kept for the line of `ip`.
+    pub(super) fn may_reach(&mut self, ip: IpAddr, device: Uuid) -> Result<bool> {
+        let from = self.range.0;
+        let begun: Vec<i64> = self
+            .periods
+            .iter()
+            .map(|period| period.from)
+            .take_while(|begun| *begun < from)
+            .collect();
+        for (at, begun) in begun.into_iter().enumerate() {
+            if !self.probed.contains_key(&(ip, at)) {
+                let last = self.last_before_days(at, ip)?;
+                self.probed.insert((ip, at), last);
+            }
+            let last = self.probed.get(&(ip, at)).and_then(Option::as_ref);
+            let Some((start, end, of)) =
+                last.map(|(start, row)| (*start, row.effective_end(), row.device))
+            else {
+                continue;
+            };
+            if self.days.last(start.max(begun), end) >= self.days.of(from)
+                && self.current(of)? == device
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Returns the bindings of (`site`, `ip`) that start in `starts`, in order.
@@ -294,16 +374,19 @@ impl Line {
                 .filter(|period| period.from < from)
                 .map(|_| from),
         });
-        let earlier: Vec<Period> = reads
+        let earlier: Vec<(usize, Period)> = reads
             .periods
             .iter()
-            .filter(|period| period.from < from)
-            .rev()
             .cloned()
+            .enumerate()
+            .filter(|(_, period)| period.from < from)
+            .rev()
             .collect();
-        for period in earlier {
-            let before = period.to.min(from);
-            let last = reads.last_before(&period.site, self.ip, before)?;
+        for (at, period) in earlier {
+            let last = match reads.probed.remove(&(self.ip, at)) {
+                Some(last) => last,
+                None => reads.last_before_days(at, self.ip)?,
+            };
             if let Some((start, row)) = last
                 && let Some(claim) = self.cut(reads, &period, start, &row)?
             {

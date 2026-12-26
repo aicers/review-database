@@ -868,10 +868,20 @@ impl Dai<'_> {
         {
             return Ok(Some(device));
         }
-        Ok(
-            Self::value_in::<AliasRow>(snapshot, &self.aliases, &alias_key(customer, device))?
-                .map(|alias| alias.current),
-        )
+        self.alias_in(snapshot, customer, device)
+    }
+
+    /// Returns the current device of the alias `device`, or `None` if it is
+    /// not one.
+    pub(super) fn alias_in(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        device: Uuid,
+    ) -> Result<Option<Uuid>> {
+        let key = alias_key(customer, device);
+        let alias = Self::value_in::<AliasRow>(snapshot, &self.aliases, &key)?;
+        Ok(alias.map(|alias| alias.current))
     }
 
     /// Returns `device`, a device id a stored row holds, as the current

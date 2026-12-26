@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::{
     Dai,
-    device::{DeviceRow, decode_device_binding_key, device_key, device_prefix},
+    device::{decode_device_binding_key, device_prefix},
     resolve::after_compared_time,
 };
 use crate::PolicySite;
@@ -258,6 +258,12 @@ impl Call<'_> {
         }
     }
 
+    /// Returns whether [`Line::reaches`] can hold for `device` and the line of
+    /// `ip`. Most addresses a device had long ago need not be begun then.
+    fn may_reach(&mut self, ip: IpAddr, device: Uuid) -> Result<bool> {
+        Ok(self.lines.contains_key(&ip) || self.reads.may_reach(ip, device)?)
+    }
+
     /// Returns the line of `ip`, reading what was not read of it before.
     fn read(&mut self, ip: IpAddr) -> Result<&mut Line> {
         self.begin(ip)?;
@@ -308,14 +314,14 @@ impl Call<'_> {
         }
         for (ip, is_later) in had {
             // Without such a claim, only the last one before the days counts.
-            if is_later || self.begin(ip)?.reaches(from, device, days) {
+            if is_later
+                || self.may_reach(ip, device)? && self.begin(ip)?.reaches(from, device, days)
+            {
                 ips.insert(ip);
             }
         }
+        let fixed_ips = self.reads.fixed_ips(device)?;
         let reads = &self.reads;
-        let key = device_key(customer, device);
-        let fixed_ips = Dai::value_in::<DeviceRow>(snapshot, &reads.dai.devices, &key)?
-            .map_or_else(BTreeSet::new, |row| row.fixed_ips);
         let mut fixed_ipv6 = Vec::new();
         for (site, ip) in fixed_ips {
             if ip.is_ipv6() && site == reads.end_site {

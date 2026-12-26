@@ -158,8 +158,18 @@ fn a_row_with_an_old_device_id_is_that_of_the_current_device() {
     let key = alias_key(CUSTOMER, dev(7));
     w.put(crate::tables::DAI_DEVICE_ALIASES, &key, &alias);
     w.bind(X, &[seen(7, -40, -30), seen(1, 3, 4)]);
+    // The last binding of Y before the range, which lasts into it, has the old id.
+    w.bind(
+        Y,
+        &[
+            seen(1, FROM - 200, FROM - 190),
+            seen(7, FROM - 100, FROM + 5).inactive_after(1),
+        ],
+    );
     let answer = w.ask(&[X]);
-    assert_eq!(used(&answer, 1, X), [(FROM, 24)]);
+    assert_eq!(used(&answer, 1, Y), [(FROM, FROM + 24)]);
+    // Y was given up before X started, so its day is not inherited with X.
+    assert_eq!(used(&answer, 1, X), [(FROM + 24, 24)]);
     assert_eq!(answer.devices.len(), 1);
 }
 
