@@ -459,6 +459,10 @@ pub struct DetectionModelProperties {
     /// The kinds of the raw events the model can report.
     pub raw_event_kinds: &'static [RawEventKind],
     /// What the model's detection events are about.
+    ///
+    /// `TimeOfWeekDeviation` keeps `Host` here because this table has one
+    /// value per model. On a type grouped by customer network, its detections
+    /// are about a network, with the threat role of the time-series type.
     pub primary_subject: PrimarySubjectKind,
     /// What the score measures, in one line. A higher score always means more
     /// suspicious.
@@ -1583,6 +1587,7 @@ impl std::error::Error for CellError {}
 /// this order, the policy's `type` and `version`, its `raw_event_kind`,
 /// `measure` (`count`, `sum_duration`, `sum_orig_bytes`, `sum_resp_bytes`,
 /// `sum_orig_pkts` or `sum_resp_pkts`) and `group_by` as snake-case names,
+/// its `group_by_unit` (`ip` or `owned_network`) and integer `customer` id,
 /// its `slot_size` and `window_size` in seconds, its `counterpart_scope`,
 /// the catalog type's `threat_role`, the policy's `utc_offset` in seconds,
 /// its `sensors` in the policy's order, and in `models` the section names of
@@ -4437,8 +4442,10 @@ rdp_brute_force.enabled = false
     /// The time-series detection models are listed by the time-series types
     /// only and read exactly their raw event kinds, and every model a
     /// time-series type lists is one of them. Every one of them but
-    /// `WindowClusterNovelty`, which reports a cluster, is about a host whose
-    /// role a time-series type gives, and no other model is.
+    /// `WindowClusterNovelty`, which reports a cluster, has `Host` as its
+    /// primary subject property, with the role given by the time-series type;
+    /// no other model does. `TimeOfWeekDeviation` detections on a type grouped
+    /// by customer network are about a network instead.
     #[test]
     fn time_series_detection_models_agree_with_the_time_series_catalog() {
         let time_series_models = [
@@ -5185,6 +5192,7 @@ rdp_brute_force.enabled = false
     /// The `time_series_policies` entry of policy 42, without its header.
     const ENTRY_42: &str = "type = \"server_daily_rdp\"\nversion = 1\nraw_event_kind = \
                             \"rdp\"\nmeasure = \"count\"\ngroup_by = \"destination\"\n\
+                            group_by_unit = \"ip\"\ncustomer = 1\n\
                             slot_size = 300\nwindow_size = 86400\ncounterpart_scope = \
                             \"any\"\nthreat_role = \"target\"\nutc_offset = 32400\nsensors \
                             = [\"s1\"]\nmodels = [\"time_of_week_deviation\", \
@@ -5193,6 +5201,7 @@ rdp_brute_force.enabled = false
     /// The `time_series_policies` entry of policy 43, without its header.
     const ENTRY_43: &str = "type = \"host_daily_sent_bytes\"\nversion = 1\nraw_event_kind = \
                             \"conn\"\nmeasure = \"sum_orig_bytes\"\ngroup_by = \"source\"\n\
+                            group_by_unit = \"ip\"\ncustomer = 1\n\
                             slot_size = 300\nwindow_size = 86400\ncounterpart_scope = \
                             \"any\"\nthreat_role = \"actor\"\nutc_offset = 0\nsensors = \
                             [\"s2\", \"s3\"]\nmodels = [\"time_of_week_deviation\"]\n";
@@ -5526,6 +5535,87 @@ rdp_brute_force.enabled = false
                 .collect();
             assert_eq!(models, expected, "{}", t.id);
             assert!(!models.is_empty(), "{}", t.id);
+        }
+    }
+
+    #[test]
+    fn policy_entries_use_each_policys_unit_customer_and_threat_role() {
+        use review_protocol::types::{GroupByUnit, ThreatRole};
+
+        for t in crate::time_series_types() {
+            let mut network = typed_policy(43, t.id, &["network-sensor"], 3600);
+            network.customer_id = u32::MAX;
+            let lookup = |id| match id {
+                42 => policies(id),
+                43 => Some(network.clone()),
+                _ => None,
+            };
+            let output = hog("time_series_sources = ['42', '43']\n", &lookup).unwrap();
+            let parsed: toml::Table = output.parse().unwrap();
+            let entries = parsed["time_series_policies"].as_table().unwrap();
+            assert_eq!(entries["42"]["group_by_unit"].as_str(), Some("ip"));
+            assert_eq!(entries["42"]["customer"].as_integer(), Some(1));
+            let entry = &entries["43"];
+            let unit = match t.group_by_unit {
+                GroupByUnit::Ip => "ip",
+                GroupByUnit::OwnedNetwork => "owned_network",
+            };
+            let role = match t.threat_role {
+                ThreatRole::Actor => "actor",
+                ThreatRole::Target => "target",
+            };
+            assert_eq!(entry["group_by_unit"].as_str(), Some(unit), "{}", t.id);
+            assert_eq!(
+                entry["customer"].as_integer(),
+                Some(i64::from(u32::MAX)),
+                "{}",
+                t.id
+            );
+            assert_eq!(entry["threat_role"].as_str(), Some(role), "{}", t.id);
+            if t.group_by_unit == GroupByUnit::OwnedNetwork {
+                assert_eq!(
+                    entry["models"],
+                    toml::Value::Array(vec!["time_of_week_deviation".into()]),
+                    "{}",
+                    t.id
+                );
+            }
+            assert_eq!(hog(&output, &lookup).unwrap(), output);
+        }
+    }
+
+    #[test]
+    fn missing_or_wrong_unit_and_customer_are_repaired_without_other_edits() {
+        let outside = format!(
+            "# keep root formatting\ndata_store_port=1234 # keep comment\n\
+             time_series_sources = ['42']\n\n{}\n[unrelated]\nvalue = 'keep me' # tail\n",
+            all_sections()
+        );
+        for (field, replacement) in [
+            ("group_by_unit = \"ip\"\n", ""),
+            ("customer = 1\n", ""),
+            ("group_by_unit = \"ip\"\ncustomer = 1\n", ""),
+            (
+                "group_by_unit = \"ip\"",
+                "group_by_unit = \"owned_network\"",
+            ),
+            ("group_by_unit = \"ip\"", "group_by_unit = \"unknown\""),
+            ("group_by_unit = \"ip\"", "group_by_unit = 1"),
+            ("customer = 1", "customer = 2"),
+            ("customer = 1", "customer = \"1\""),
+        ] {
+            let stale = format!(
+                "{outside}\n{}",
+                entry("42", &ENTRY_42.replace(field, replacement))
+            );
+            let repaired = hog(&stale, &policies).unwrap();
+            assert_ne!(repaired, stale, "{field} => {replacement}");
+            assert!(repaired.starts_with(&outside), "{field} => {replacement}");
+            assert!(
+                repaired.ends_with(&entry("42", ENTRY_42)),
+                "{field} => {replacement}"
+            );
+            assert_eq!(hog(&repaired, &policies).unwrap(), repaired);
         }
     }
 

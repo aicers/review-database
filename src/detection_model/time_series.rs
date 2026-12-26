@@ -4,7 +4,9 @@
 //! the engine reads, filled from the policies and the time-series type
 //! catalog.
 
-use review_protocol::types::{ConnField, CounterpartScope, EndpointRole, Measure, ThreatRole};
+use review_protocol::types::{
+    ConnField, CounterpartScope, EndpointRole, GroupByUnit, Measure, ThreatRole,
+};
 use toml_edit::{Array, Document, Item, Table, Value};
 
 use super::unsupervised::{Completion, Edits, key_repr};
@@ -64,7 +66,7 @@ impl Field {
 
 /// The fields of a `time_series_policies` entry, in the order they are
 /// written.
-type Entry = [(&'static str, Field); 12];
+type Entry = [(&'static str, Field); 14];
 
 /// Returns the `time_series_policies` entry of `policy`, or `None` if it has
 /// no time-series type, the catalog has no type of its id, or it holds a
@@ -95,6 +97,14 @@ fn policy_entry(policy: &TimeSeriesGenerationPolicy) -> Option<Entry> {
         ("raw_event_kind", string(raw_event_kind)),
         ("measure", string(measure_name(policy.measure))),
         ("group_by", string(group_by)),
+        (
+            "group_by_unit",
+            string(match policy.group_by_unit {
+                GroupByUnit::Ip => "ip",
+                GroupByUnit::OwnedNetwork => "owned_network",
+            }),
+        ),
+        ("customer", Field::Integer(i64::from(policy.customer_id))),
         (
             "slot_size",
             Field::Integer(i64::from(slot_seconds(policy.slot_size))),

@@ -520,6 +520,67 @@ fn deleting_the_policies_of_a_customer_deletes_their_histories() {
     assert_eq!(f.policies(), [kept]);
 }
 
+#[test]
+fn network_policies_use_the_site_rules_and_follow_site_changes() {
+    for t in time_series_types()
+        .iter()
+        .filter(|t| t.group_by_unit == GroupByUnit::OwnedNetwork)
+    {
+        let f = setup();
+        let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+        let seoul = f
+            .create_with("Seoul", &[B], &[channel(A, P0, None)], at(0, 0))
+            .unwrap();
+        let new = |name: &str, site: Option<&str>| NewTimeSeriesGenerationPolicy {
+            raw_event_kind: t.raw_event_kind,
+            measure: t.measure,
+            group_by: Some(t.group_by),
+            group_by_unit: t.group_by_unit,
+            counterpart_scope: t.counterpart_scope,
+            slot_size: t.slot_size,
+            window_size: t.window_size,
+            time_series_type: Some(TimeSeriesTypeRef {
+                id: t.id.to_string(),
+                version: t.version,
+            }),
+            site: site.map(str::to_string),
+            ..typed_policy(&f, name, &[A])
+        };
+        // A has both a channel in Seoul and records in the default site.
+        let expected = TimeSeriesGenerationPolicyError::SiteRequired {
+            customer_id: CUSTOMER,
+            sites: groups(&[(&default, &[A]), (&seoul, &[A])]),
+        };
+        assert_eq!(
+            policy_error(&f.insert_policy(new("missing", None)).unwrap_err()),
+            &expected
+        );
+        let id = f.insert_policy(new("given", Some(&default))).unwrap();
+        assert_eq!(f.policy(id).site_history, rows(&[(i64::MIN, &default)]));
+        assert_eq!(
+            policy_error(&f.change(id, |u| u.sensors = names(&[A, B])).unwrap_err()),
+            &TimeSeriesGenerationPolicyError::SiteRequired {
+                customer_id: CUSTOMER,
+                sites: groups(&[(&default, &[A]), (&seoul, &[A, B])]),
+            }
+        );
+        f.change(id, |u| u.site = Some(seoul.clone())).unwrap();
+        assert_eq!(f.policy(id).site_history, rows(&[(i64::MIN, &seoul)]));
+        // Bring all of A's records into Seoul, then move them together.
+        let sensors = names(&[A, B]);
+        let check = f.site_written(&seoul, &sensors_only(&sensors), at(1, 0));
+        assert_eq!(check.count_changing, [(id, "given".to_string())]);
+        f.store.time_series_generation_policy_map().fix(id).unwrap();
+        let sensors = names(&[B]);
+        let check = f.site_written(&seoul, &both(&sensors, &[]), at(2, 0));
+        assert_eq!(check.following, [following(id, "given", stored(&default))]);
+        assert_eq!(
+            f.policy(id).site_history,
+            rows(&[(i64::MIN, &seoul), (at(5, 0), &default)])
+        );
+    }
+}
+
 // ---- Site writes ----
 
 #[test]
