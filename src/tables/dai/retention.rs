@@ -783,8 +783,8 @@ impl Dai<'_> {
     /// deletion owns, with their resolver points after their pending rows, then
     /// their range days, then the sends of the sensors in the customer's deletion
     /// job that began while the customer had them, and then the late subnets,
-    /// observations, summaries and pending observations of the customer that are
-    /// left, of whatever sensor.
+    /// observations, summaries, pending observations and receipts of the customer
+    /// that are left, of whatever sensor.
     pub(super) fn delete_observation_rows(
         &self,
         customer_id: u32,
@@ -793,7 +793,7 @@ impl Dai<'_> {
         let maps = [
             &self.slot_sends,
             &self.send_parts,
-            &self.sensor_kind_state,
+            &self.sensor_kind_receipts,
             &self.summaries,
         ];
         for name in names {
@@ -807,7 +807,8 @@ impl Dai<'_> {
         }
         self.delete_range_days(customer_id, names)?;
         self.delete_sends_of_job(customer_id, names)?;
-        self.delete_observations_naming(customer_id)
+        self.delete_observations_naming(customer_id)?;
+        self.delete_receipts_naming(customer_id)
     }
 
     /// Deletes the per-slot observations of `sensor`, and then its cursor rows,

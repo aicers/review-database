@@ -19,6 +19,22 @@
 //! Shared and account-only IPs are not expected to resolve to a device, so
 //! the coverage leaves them out.
 //!
+//! # The visibility of an `IPv6` network
+//!
+//! Sensors see neither the `DHCPv6` leases nor the neighbor discovery of a
+//! network behind a router, so its addresses stay unresolved, however many there
+//! are. The *visibility* of a /64 of a site ([`DaiIpv6Visibility`]) tells
+//! whether sensors see such evidence there. It is decided from the groups of
+//! the active IPs of the /64 each time it is needed, and stored nowhere, by one
+//! rule for all that use it, that of [`NetworkVisibility::of`].
+//!
+//! Only the `IPv6` addresses of a visible /64 are resolved or unresolved. Those
+//! of any other, resolved or not, count in
+//! [`ipv6_not_visible`](DaiCoverageCounts::ipv6_not_visible) instead, which the
+//! coverage leaves out too, and
+//! [`Store::dai_ipv6_networks`](crate::Store::dai_ipv6_networks) lists their
+//! networks. Shared and account-only IPs keep their groups everywhere.
+//!
 //! # Concurrency
 //!
 //! An evaluation increments the customer's `dai site policy guard` row like
@@ -32,7 +48,7 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap},
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
 };
 
 use anyhow::{Context, Result, bail};
@@ -58,6 +74,9 @@ use super::{
 /// [`Store::dai_coverage_subnets`](crate::Store::dai_coverage_subnets) call
 /// returns.
 pub const DAI_COVERAGE_MAX_SUBNETS: usize = 256;
+/// The most networks one
+/// [`Store::dai_ipv6_networks`](crate::Store::dai_ipv6_networks) call returns.
+pub const DAI_IPV6_NETWORKS_MAX: usize = 256;
 /// The highest threshold, in percent.
 pub(super) const MAX_PERCENT: u8 = 100;
 /// The default threshold, in percent.
@@ -76,6 +95,8 @@ const RECOVERY_MARGIN: u8 = 5;
 const V4_SUBNET_LEN: u8 = 24;
 /// The prefix length of an `IPv6` subnet.
 const V6_SUBNET_LEN: u8 = 64;
+/// The bytes of an `IPv6` address that follow its /64 network.
+const V6_HOST_BYTES: usize = 8;
 
 /// The number of active IPs in each group; every active IP is in one.
 ///
@@ -106,19 +127,26 @@ pub struct DaiCoverageCounts {
     /// Resolved by a device binding neighbor discovery (`IPv6`) opened.
     // Added after release 0.104.0.
     pub ndp: u64,
+    /// `IPv6` addresses in a /64 that is not
+    /// [`Visible`](DaiIpv6Visibility::Visible), resolved or not, but neither
+    /// shared nor account only; left out of the coverage. The fields for the
+    /// resolved and the unresolved IPs have none of them.
+    // Added after release 0.105.0.
+    pub ipv6_not_visible: u64,
 }
 
 impl DaiCoverageCounts {
-    /// Decodes a stored value, also one of release 0.104.0 or earlier, which has
-    /// no count of the IPs resolved by neighbor discovery, and one of release
-    /// 0.99.1 or earlier, which has none of those resolved by reports either:
-    /// there were none.
+    /// Decodes a stored value, also one of release 0.105.0 or earlier, which has
+    /// no count of the `IPv6` addresses in networks that are not visible, one of
+    /// release 0.104.0 or earlier, which has none of the IPs resolved by neighbor
+    /// discovery either, and one of release 0.99.1 or earlier, which has none of
+    /// those resolved by reports either. What is missing is 0.
     ///
     /// An older form ends where a newer one has its next field, and a count of 0
     /// is one zero byte.
     fn decode(value: &[u8]) -> Result<Self> {
         super::super::deserialize(value).or_else(|error| {
-            [&[0][..], &[0, 0]]
+            [&[0][..], &[0, 0], &[0, 0, 0]]
                 .into_iter()
                 .find_map(|missing| super::super::deserialize(&[value, missing].concat()).ok())
                 .ok_or(error)
@@ -139,7 +167,8 @@ impl DaiCoverageCounts {
     }
 
     /// Returns the number of IPs the coverage is a share of: the resolved
-    /// and the unresolved ones, without the shared and account-only ones.
+    /// and the unresolved ones, without the shared and account-only ones and
+    /// the `IPv6` addresses in networks that are not visible.
     #[must_use]
     pub fn base(&self) -> u64 {
         self.resolved() + self.unresolved
@@ -169,6 +198,102 @@ impl DaiCoverageCounts {
             Group::Unresolved => &mut self.unresolved,
         };
         *count += 1;
+    }
+
+    /// Adds every count of `other`.
+    fn add_all(&mut self, other: &Self) {
+        let Self {
+            dhcp,
+            dhcpv6,
+            arp,
+            radius,
+            fixed,
+            shared,
+            account_only,
+            unresolved,
+            endpoint_report,
+            ndp,
+            ipv6_not_visible,
+        } = other;
+        self.dhcp += dhcp;
+        self.dhcpv6 += dhcpv6;
+        self.arp += arp;
+        self.radius += radius;
+        self.fixed += fixed;
+        self.shared += shared;
+        self.account_only += account_only;
+        self.unresolved += unresolved;
+        self.endpoint_report += endpoint_report;
+        self.ndp += ndp;
+        self.ipv6_not_visible += ipv6_not_visible;
+    }
+}
+
+/// Whether sensors see which devices have the addresses of an `IPv6` /64
+/// network of a site, by the network's active IPs: those last seen in the 24
+/// hours up to the time of the read.
+///
+/// Those that are neither declared shared, nor account only, nor resolved by a
+/// report of an endpoint or only by a fixed IP decide it, by how many of them
+/// are *bound*: had, when they were last seen, a device binding that `DHCPv6` or
+/// neighbor discovery opened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DaiIpv6Visibility {
+    /// At least one is bound, and at least half are.
+    Visible,
+    /// At least one is bound, but less than half are.
+    Partial,
+    /// None is bound, also if there is none to decide it.
+    None,
+}
+
+/// An `IPv6` network of a site with active IPs that is not visible, as
+/// [`Store::dai_ipv6_networks`](crate::Store::dai_ipv6_networks) returns it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaiIpv6Network {
+    /// The site token.
+    pub site: String,
+    /// The /64 network.
+    pub network: IpNet,
+    /// [`Partial`](DaiIpv6Visibility::Partial) or
+    /// [`None`](DaiIpv6Visibility::None).
+    pub visibility: DaiIpv6Visibility,
+    /// The active IPs that decide the visibility: those neither declared
+    /// shared, nor account only, nor resolved by a report of an endpoint or
+    /// only by a fixed IP.
+    pub active_count: u64,
+    /// Those of them bound by `DHCPv6` or neighbor discovery when they were
+    /// last seen.
+    pub bound_count: u64,
+}
+
+/// The visibility of an `IPv6` /64 with the counts that decide it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NetworkVisibility {
+    visibility: DaiIpv6Visibility,
+    active_count: u64,
+    bound_count: u64,
+}
+
+impl NetworkVisibility {
+    /// Returns the visibility of the /64 whose active IPs are `groups`, each in
+    /// the group it has by itself.
+    fn of(groups: &DaiCoverageCounts) -> Self {
+        let bound_count = groups.dhcpv6 + groups.ndp;
+        let active_count =
+            bound_count + groups.dhcp + groups.arp + groups.radius + groups.unresolved;
+        let visibility = if bound_count == 0 {
+            DaiIpv6Visibility::None
+        } else if bound_count >= active_count - bound_count {
+            DaiIpv6Visibility::Visible
+        } else {
+            DaiIpv6Visibility::Partial
+        };
+        Self {
+            visibility,
+            active_count,
+            bound_count,
+        }
     }
 }
 
@@ -213,7 +338,9 @@ pub struct DaiCoverageDay {
 pub struct DaiSubnetCoverage {
     /// A /24 `IPv4` or /64 `IPv6` network.
     pub network: IpNet,
-    /// The counts of the site's active IPs in the network.
+    /// The counts of the site's active IPs in the network. An `IPv6` network
+    /// is visible, so none is in
+    /// [`ipv6_not_visible`](DaiCoverageCounts::ipv6_not_visible).
     pub counts: DaiCoverageCounts,
 }
 
@@ -324,8 +451,8 @@ fn binding_group(binding: &BindingRow) -> Result<Group> {
     })
 }
 
-/// Returns the subnet the coverage of `ip` counts in.
-fn subnet_of(ip: IpAddr) -> Result<IpNet> {
+/// Returns the subnet the coverage of `ip` counts in: its /24 or /64.
+pub(super) fn subnet_of(ip: IpAddr) -> Result<IpNet> {
     let len = match ip {
         IpAddr::V4(_) => V4_SUBNET_LEN,
         IpAddr::V6(_) => V6_SUBNET_LEN,
@@ -335,28 +462,58 @@ fn subnet_of(ip: IpAddr) -> Result<IpNet> {
         .trunc())
 }
 
+/// Returns whether the coverage leaves `network` out: whether it is an `IPv6`
+/// network that is not visible, where `groups` are its active IPs, each in the
+/// group it has by itself.
+fn is_not_visible(network: &IpNet, groups: &DaiCoverageCounts) -> bool {
+    matches!(network, IpNet::V6(_))
+        && NetworkVisibility::of(groups).visibility != DaiIpv6Visibility::Visible
+}
+
 impl Dai<'_> {
-    /// Calls `count` with each active IP of the customer's `site` at `now`
-    /// and its group, as `snapshot` holds them, in address order.
-    fn active_ip_groups(
+    /// Returns the subnets of the active IPs at `now` whose address keys start
+    /// with `prefix`, that of a site or of a network in it, as `snapshot` holds
+    /// them. Each has the counts of its IPs in the group each has by itself,
+    /// whatever the visibility of the network.
+    fn subnet_groups(
         &self,
         snapshot: &Snapshot<'_>,
-        customer: u32,
-        site: &str,
+        prefix: &[u8],
         now: i64,
-        mut count: impl FnMut(IpAddr, Group) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<BTreeMap<IpNet, DaiCoverageCounts>> {
         let active = now.saturating_sub(ACTIVE_AGE)..=now;
-        for (key, value) in Self::scan(&self.ip_activity, snapshot, &site_key(customer, site))? {
+        let mut subnets: BTreeMap<IpNet, DaiCoverageCounts> = BTreeMap::new();
+        for (key, value) in Self::scan(&self.ip_activity, snapshot, prefix)? {
             let activity: ActivityRow = super::super::deserialize(&value)?;
             if !active.contains(&activity.last_seen) {
                 continue;
             }
-            let (_, _, ip) = decode_address_key(&key)?;
-            let group = self.ip_group(snapshot, customer, site, ip, activity.last_seen, now)?;
-            count(ip, group)?;
+            let (customer, site, ip) = decode_address_key(&key)?;
+            let group = self.ip_group(snapshot, customer, &site, ip, activity.last_seen, now)?;
+            subnets.entry(subnet_of(ip)?).or_default().add(group);
         }
-        Ok(())
+        Ok(subnets)
+    }
+
+    /// Returns the visibility at `now` of the `IPv6` /64 of `ip` at the
+    /// customer's `site` as `snapshot` holds it, or `None` if the network has no
+    /// active IP.
+    pub(super) fn ipv6_visibility(
+        &self,
+        snapshot: &Snapshot<'_>,
+        customer: u32,
+        site: &str,
+        ip: Ipv6Addr,
+        now: i64,
+    ) -> Result<Option<DaiIpv6Visibility>> {
+        // An address key ends with the address.
+        let mut prefix = address_key(customer, site, ip.into());
+        prefix.truncate(prefix.len().saturating_sub(V6_HOST_BYTES));
+        Ok(self
+            .subnet_groups(snapshot, &prefix, now)?
+            .values()
+            .next()
+            .map(|groups| NetworkVisibility::of(groups).visibility))
     }
 
     /// Returns the group of the active IP `ip` last seen at `last_seen`.
@@ -409,10 +566,15 @@ impl Dai<'_> {
         now: i64,
     ) -> Result<DaiCoverageCounts> {
         let mut counts = DaiCoverageCounts::default();
-        self.active_ip_groups(snapshot, customer, site, now, |_, group| {
-            counts.add(group);
-            Ok(())
-        })?;
+        for (network, groups) in self.subnet_groups(snapshot, &site_key(customer, site), now)? {
+            if is_not_visible(&network, &groups) {
+                counts.shared += groups.shared;
+                counts.account_only += groups.account_only;
+                counts.ipv6_not_visible += groups.base();
+            } else {
+                counts.add_all(&groups);
+            }
+        }
         Ok(counts)
     }
 
@@ -566,7 +728,8 @@ impl Dai<'_> {
     /// `now`, as
     /// [`Store::dai_coverage_subnets`](crate::Store::dai_coverage_subnets)
     /// describes. The subnets without a coverage percentage are included,
-    /// after all the others, so the limit cuts them first.
+    /// after all the others, so the limit cuts them first. The `IPv6` ones that
+    /// are not visible are not.
     pub(crate) fn coverage_subnets(
         &self,
         customer: u32,
@@ -574,20 +737,13 @@ impl Dai<'_> {
         now: i64,
     ) -> Result<Vec<DaiSubnetCoverage>> {
         let snapshot = self.db.snapshot();
-        if snapshot
-            .value(&self.sites, &site_key(customer, site))
-            .context("cannot read DAI site")?
-            .is_none()
-        {
+        if !self.is_stored_site(&snapshot, customer, site)? {
             return Ok(Vec::new());
         }
-        let mut subnets: BTreeMap<IpNet, DaiCoverageCounts> = BTreeMap::new();
-        self.active_ip_groups(&snapshot, customer, site, now, |ip, group| {
-            subnets.entry(subnet_of(ip)?).or_default().add(group);
-            Ok(())
-        })?;
-        let mut subnets: Vec<DaiSubnetCoverage> = subnets
+        let mut subnets: Vec<DaiSubnetCoverage> = self
+            .subnet_groups(&snapshot, &site_key(customer, site), now)?
             .into_iter()
+            .filter(|(network, groups)| !is_not_visible(network, groups))
             .map(|(network, counts)| DaiSubnetCoverage { network, counts })
             .collect();
         subnets.sort_unstable_by_key(|subnet| {
@@ -602,6 +758,49 @@ impl Dai<'_> {
         });
         subnets.truncate(DAI_COVERAGE_MAX_SUBNETS);
         Ok(subnets)
+    }
+
+    /// Returns the `IPv6` networks of the customer's `site` with active IPs at
+    /// `now` that are not visible, as
+    /// [`Store::dai_ipv6_networks`](crate::Store::dai_ipv6_networks) describes.
+    pub(crate) fn ipv6_networks(
+        &self,
+        customer: u32,
+        site: &str,
+        now: i64,
+    ) -> Result<Vec<DaiIpv6Network>> {
+        let snapshot = self.db.snapshot();
+        if !self.is_stored_site(&snapshot, customer, site)? {
+            return Ok(Vec::new());
+        }
+        let mut networks: Vec<(IpNet, NetworkVisibility)> = self
+            .subnet_groups(&snapshot, &site_key(customer, site), now)?
+            .into_iter()
+            .filter(|(network, groups)| is_not_visible(network, groups))
+            .map(|(network, groups)| (network, NetworkVisibility::of(&groups)))
+            .collect();
+        networks.sort_unstable_by_key(|(network, found)| {
+            (Reverse(found.active_count - found.bound_count), *network)
+        });
+        networks.truncate(DAI_IPV6_NETWORKS_MAX);
+        Ok(networks
+            .into_iter()
+            .map(|(network, found)| DaiIpv6Network {
+                site: site.to_string(),
+                network,
+                visibility: found.visibility,
+                active_count: found.active_count,
+                bound_count: found.bound_count,
+            })
+            .collect())
+    }
+
+    /// Returns whether the customer has the site `site` as `snapshot` holds it.
+    fn is_stored_site(&self, snapshot: &Snapshot<'_>, customer: u32, site: &str) -> Result<bool> {
+        Ok(snapshot
+            .value(&self.sites, &site_key(customer, site))
+            .context("cannot read DAI site")?
+            .is_some())
     }
 
     /// Deletes the daily counts dated 30 days or more before the UTC date of

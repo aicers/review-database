@@ -88,11 +88,7 @@ fn stop_a(f: &Fixture) {
     set_gap(f, A, Kind::DhcpLease, m(19), m(21));
     collecting(f, B, NOW);
     for (sensor, time) in [(A, m(3)), (B, m(2))] {
-        f.put(
-            super::super::super::super::DAI_SENSOR_KIND_STATE,
-            &pair_key(sensor, Kind::DhcpLease),
-            &time,
-        );
+        set_receipt(f, sensor, Kind::DhcpLease, CUSTOMER, time);
     }
 }
 
@@ -107,6 +103,9 @@ fn check_a_change_to_storage_and_back(f: &Fixture, site: &str) {
         let site = status.sites.iter().find(|s| s.site == site).unwrap();
         site.receipts[0].sensor.clone()
     };
+
+    let received = f.store.dai_sensor_kind_receipts(CUSTOMER).unwrap();
+    assert_eq!(received.len(), 2);
 
     let before = Answers::read(f, site);
     assert_eq!(before.resolved.kind, DaiSubjectKind::EvidenceGap);
@@ -125,6 +124,11 @@ fn check_a_change_to_storage_and_back(f: &Fixture, site: &str) {
 
     set_agents(f, "a", &[STORAGE]);
     let storage = Answers::read(f, site);
+    // It is still a sensor the nodes give the customer.
+    assert_eq!(
+        f.store.dai_sensor_kind_receipts(CUSTOMER).unwrap(),
+        received
+    );
     assert_eq!(storage.resolved.kind, DaiSubjectKind::Ip);
     assert_none(&storage.gap_sensors());
     assert_eq!(storage.targets, [ip("10.0.0.1")]);

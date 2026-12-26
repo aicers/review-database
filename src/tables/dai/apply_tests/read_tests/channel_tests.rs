@@ -103,11 +103,7 @@ fn the_collection_status_lists_a_sensor_at_the_sites_of_its_channels() {
     set_cursor(&f, B, Kind::DhcpLease, m(30), true);
     set_last_record(&f, B, m(30));
     let time = m(3);
-    f.put(
-        super::super::super::super::DAI_SENSOR_KIND_STATE,
-        &pair_key(A, Kind::DhcpLease),
-        &time,
-    );
+    set_receipt(&f, A, Kind::DhcpLease, CUSTOMER, time);
     let at_site = |now, token: &str| {
         let status = f.store.dai_collection_status(CUSTOMER, now).unwrap();
         // Each sensor has one entry, with its own site.
@@ -277,11 +273,7 @@ fn the_collection_status_keeps_a_sensor_until_its_last_channel_leaves() {
     set_cursor(&f, A, Kind::Kerberos, m(30), false);
     set_last_record(&f, A, m(30));
     set_gap(&f, A, Kind::DhcpLease, m(20), m(21));
-    f.put(
-        super::super::super::super::DAI_SENSOR_KIND_STATE,
-        &pair_key(A, Kind::DhcpLease),
-        &m(3),
-    );
+    set_receipt(&f, A, Kind::DhcpLease, CUSTOMER, m(3));
     take_out(&f, &east);
     for (now, is_known) in [(m(33), true), (m(35) - 1, true), (m(35), false)] {
         let status = f.store.dai_collection_status(CUSTOMER, now).unwrap();

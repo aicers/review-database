@@ -32,6 +32,7 @@ use super::{
     hash::{IDENTIFIER_HASH_LEN, identifier_hash},
     host_range::HostRangeEvidence,
     kind_number,
+    kind_receipt::KindReceiptRow,
 };
 use crate::{EXCLUSIVE, OwnedNetworkTable};
 
@@ -1118,9 +1119,11 @@ impl Dai<'_> {
         };
         state.last_store_time = Some(now);
         if stored > 0 {
-            let key = pair_key(sensor, kind);
-            Self::get_row::<i64>(txn, &self.sensor_kind_state, &key)?;
-            Self::put_row(txn, &self.sensor_kind_state, &key, &now)?;
+            let row = KindReceiptRow {
+                customer_id: customer,
+                time: now,
+            };
+            self.put_kind_receipt(txn, sensor, kind, row)?;
         }
         Ok(marks)
     }

@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Dai, FIVE_MINUTES, KINDS, SensorState, Txn,
-    cursor::{CursorRow, DAY, pair_key, slot_floor},
+    cursor::{CursorRow, DAY, slot_floor},
 };
 
 /// The last move of a sensor name to another customer.
@@ -85,8 +85,9 @@ impl Dai<'_> {
     /// It stores the move, increments the configuration epoch, sets every existing
     /// cursor row to the border as one that is created there, sets the first
     /// cursor time, if there is one, to `time`, and clears the last record and
-    /// store times and the last removal. It reads no observation, and leaves the gaps, each of which
-    /// names its customer.
+    /// store times of the sensor and the last removal. It reads no observation,
+    /// and leaves the gaps and the receipts of its kinds, each of which names its
+    /// customer.
     ///
     /// A store of a part that finishes a send writes the sensor state, and a
     /// creation of a cursor row reads the missing row for update, so either
@@ -110,7 +111,6 @@ impl Dai<'_> {
             if self.cursor_in(txn, sensor, kind)?.is_some() {
                 self.put_cursor(txn, sensor, kind, &CursorRow::at(moved.border)?)?;
             }
-            Self::delete_row(txn, &self.sensor_kind_state, &pair_key(sensor, kind))?;
         }
         Ok(())
     }

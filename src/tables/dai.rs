@@ -42,8 +42,9 @@
 //! - `dai sensor departures`: since when a customer had a sensor that it lost, and
 //!   the last record time of the sensor then and whether it was recent, keyed by
 //!   (customer, sensor, time of the loss);
-//! - `dai sensor kind state`: when each (sensor, kind) last stored an
-//!   observation;
+//! - `dai sensor kind receipts`: when each (sensor, kind) last stored an
+//!   observation, and the customer it was stored for, for which alone the row
+//!   counts; see `kind_receipt`;
 //! - `dai counters`: per customer, counter kind and date, and for the counts of
 //!   account creations also per responding server or endpoint, and for those of
 //!   `dai host ranges` per evidence;
@@ -122,7 +123,8 @@
 //! - `dai change feed heads`: the last sequence number of each customer.
 //!
 //! Two more hold the coverage of each site, the share of its active IP
-//! addresses that resolve to a device; see `coverage`:
+//! addresses that resolve to a device, without the `IPv6` ones in networks
+//! where no evidence is visible; see `coverage`:
 //!
 //! - `dai coverage daily`: the number of active IPs in each group, keyed by
 //!   (customer, UTC date, site);
@@ -353,8 +355,8 @@
 //! customer's deletion removes never cross; see `coverage`.
 //!
 //! The reads that answer operators and lookups (`resolve`, `device_read`,
-//! `status` and `occupancy`, on the state `view` loads, `host_read`, `name_read`
-//! and `coverage`) read
+//! `status` and `occupancy`, on the state `view` loads, `host_read`, `name_read`,
+//! `kind_receipt` and `coverage`) read
 //! through one database [`Snapshot`] each instead of a transaction, so each
 //! answers from one consistent state. Active query operations instead use optimistic transaction
 //! snapshots. Their site writes also take the customer policy guard and a global
@@ -408,6 +410,7 @@ mod host_mac;
 mod host_range;
 mod host_read;
 mod host_state;
+mod kind_receipt;
 mod lease;
 mod logon_session;
 mod logon_session_read;
@@ -490,8 +493,8 @@ pub use self::context::{
     DaiValueChange,
 };
 pub use self::coverage::{
-    DAI_COVERAGE_MAX_SUBNETS, DaiCoverage, DaiCoverageCounts, DaiCoverageDay, DaiSiteCoverage,
-    DaiSubnetCoverage,
+    DAI_COVERAGE_MAX_SUBNETS, DAI_IPV6_NETWORKS_MAX, DaiCoverage, DaiCoverageCounts,
+    DaiCoverageDay, DaiIpv6Network, DaiIpv6Visibility, DaiSiteCoverage, DaiSubnetCoverage,
 };
 pub(crate) use self::cursor::{is_marked_restored, mark_restored};
 pub use self::device_read::{
@@ -500,9 +503,9 @@ pub use self::device_read::{
     DaiDeviceBinding, DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceDetail, DaiDeviceFilter,
     DaiDeviceIdentifier, DaiDeviceListRow, DaiDeviceName, DaiDevicesByIdError,
     DaiEarlierIdentifier, DaiEarlierOwner, DaiFieldChange, DaiIpDeviceFilter, DaiIpDeviceRow,
-    DaiNameSource, DaiOrigin, DaiPage, DaiPageDirection, DaiPageRequest, DaiSearchMatch,
-    DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget, DaiService, DaiSoftware,
-    DaiSoftwareProduct, DaiSoftwareProductVersion, DaiTimeRange,
+    DaiIpFamily, DaiIpOnlyNetwork, DaiNameSource, DaiOrigin, DaiPage, DaiPageDirection,
+    DaiPageRequest, DaiSearchMatch, DaiSearchMatchKind, DaiSearchResult, DaiSearchTarget,
+    DaiService, DaiSoftware, DaiSoftwareProduct, DaiSoftwareProductVersion, DaiTimeRange,
 };
 pub use self::domain_controller::{DaiDomainController, DaiStatedDomain};
 pub use self::duplicate_candidate::{
@@ -526,6 +529,7 @@ pub use self::host_read::{
     DaiHostSoftware, DaiHostTableRows, DaiHostTableSource,
 };
 pub use self::host_state::{DaiHostSnapshotOutcome, DaiHostState};
+pub use self::kind_receipt::DaiSensorKindReceipt;
 pub use self::logon_session::DaiLogonEndReason;
 pub use self::logon_session_read::{
     DAI_LOGON_SESSION_MAX_ROWS, DaiDeviceLogon, DaiDeviceLogonKey, DaiLogonSession,
@@ -700,7 +704,7 @@ pub struct DaiSettings {
     pub kerberos_preauth_realms: Vec<String>,
     /// The threshold of the coverage alert: the whole percent of a site's
     /// active IPs resolving to a device below which the alert opens, 50 by
-    /// default. 0 turns the alert off. See
+    /// default. 0 turns the alert off. For the IPs left out of the share, see
     /// [`Store::evaluate_dai_coverage`](crate::Store::evaluate_dai_coverage).
     pub coverage_alert_percent: u8,
     /// The *history period*: the days the history of the customer's devices
@@ -1772,7 +1776,7 @@ pub(crate) struct Dai<'d> {
     send_parts: Map<'d>,
     sensor_gaps: Map<'d>,
     sensor_departures: Map<'d>,
-    sensor_kind_state: Map<'d>,
+    sensor_kind_receipts: Map<'d>,
     counters: Map<'d>,
     earliest_pending: Map<'d>,
     observations: Map<'d>,
@@ -1896,7 +1900,7 @@ impl<'d> Dai<'d> {
             send_parts: Map::open(db, super::DAI_SEND_PARTS)?,
             sensor_gaps: Map::open(db, super::DAI_SENSOR_GAPS)?,
             sensor_departures: Map::open(db, super::DAI_SENSOR_DEPARTURES)?,
-            sensor_kind_state: Map::open(db, super::DAI_SENSOR_KIND_STATE)?,
+            sensor_kind_receipts: Map::open(db, super::DAI_SENSOR_KIND_RECEIPTS)?,
             counters: Map::open(db, super::DAI_COUNTERS)?,
             earliest_pending: Map::open(db, super::DAI_EARLIEST_PENDING)?,
             observations: Map::open(db, super::DAI_OBSERVATIONS)?,

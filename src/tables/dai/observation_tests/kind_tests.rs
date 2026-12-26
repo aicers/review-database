@@ -580,11 +580,7 @@ fn a_part_of_a_disabled_kind_is_dropped_and_counted() {
     assert_eq!(f.earliest(A, Kind::ArpPair), None);
     let row = f.row(A, Kind::ArpPair).unwrap();
     assert!(row.first_send_finished);
-    let dai = f.dai();
-    let state: Option<i64> = dai
-        .read(|txn| Dai::get_row(txn, &dai.sensor_kind_state, &pair_key(A, Kind::ArpPair)))
-        .unwrap();
-    assert_eq!(state, None);
+    assert_eq!(f.receipt(A, Kind::ArpPair), None);
 
     // A disabled kind with no cursor row is resynced, as any other.
     let batch = f.batch(
