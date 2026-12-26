@@ -679,7 +679,7 @@ static TIME_OF_WEEK_DEVIATION: LazyLock<DetectionModelProperties> =
         raw_event_kinds: TIME_OF_WEEK_DEVIATION_KINDS.as_slice(),
         primary_subject: PrimarySubjectKind::Host(RoleSource::TimeSeriesType),
         score_meaning: "\u{2212}log10 of the negative binomial tail probability of the value \
-                        under the host's usual values, at most 300.",
+                        under the subject's usual values, at most 300.",
         requires_device_account_identification: false,
         operator_values: WINDOW_OUTLIER_VALUES,
     });
@@ -3846,7 +3846,7 @@ rdp_brute_force.enabled = false
                 ALL_KINDS,
                 HOST,
                 "\u{2212}log10 of the negative binomial tail probability of the value under the \
-                 host's usual values, at most 300.",
+                 subject's usual values, at most 300.",
             ),
             (
                 DetectionModel::TimeSeriesFirstSeen,

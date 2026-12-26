@@ -2237,8 +2237,8 @@
 //!
 //! # Which device used an IP when
 //!
-//! An engine judges a window of a time series by comparing it with earlier windows of
-//! the same IP. When a device gets another IP, its history is lost or is another
+//! An engine judges a window of a time series split by IP by comparing it with earlier
+//! windows of the same IP. When a device gets another IP, its history is lost or is another
 //! device's. [`Store::dai_device_occupancies`] therefore tells, for the IPs of one window
 //! of a time series generation policy, which device used which IP when. An *occupancy*
 //! is a time range in which one device used one IP. All ranges exclude their end.
