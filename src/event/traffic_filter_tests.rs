@@ -31,7 +31,7 @@ const FIRST_PROTO: u8 = 100;
 fn empty() -> EventFilter {
     EventFilter::new(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None, None,
+        None, None, None, None,
     )
 }
 
@@ -603,6 +603,7 @@ fn all_four(
         Some(vec![protocol]),
         Some(vec![vlan]),
         Some(vec![member(SENSOR, PORT, Some(channel_vlan))]),
+        None,
     )
 }
 

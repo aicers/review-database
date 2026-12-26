@@ -9,8 +9,9 @@ use std::{
 };
 
 use anyhow::Result;
-use review_protocol::types::{DetectionModel, EndpointRole, RawEventKind};
+use review_protocol::types::{Detail, DetectionModel, EndpointRole, RawEventKind};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::{FlowKind, StoredDetectionEvent, TrafficDirection, TriageScore};
 use crate::{
@@ -149,6 +150,11 @@ impl TimeSeriesPolicySensors {
 /// `sensors` is a choice of sensors only and says nothing about whose an event
 /// is.
 ///
+/// `scenarios` selects an event by its detection scenario: one of
+/// [`DetectionModel::ScenarioMatch`] or [`DetectionModel::PolicyScenarioMatch`]
+/// whose detail has a listed `scenario_id`. An event of any other model never
+/// matches it, and an empty list selects no event.
+///
 /// `learning_methods` reads the learning method of the event's detection
 /// model from [`properties`]. `score_min` and `score_max` are inclusive
 /// bounds on the event's `score`, compared exactly.
@@ -222,6 +228,7 @@ pub struct EventFilter {
     pub(super) protocols: Option<Vec<u8>>,
     pub(super) vlans: Option<Vec<u16>>,
     pub(super) channels: Option<Vec<ChannelMember>>,
+    pub(super) scenarios: Option<Vec<Uuid>>,
 }
 
 impl EventFilter {
@@ -247,6 +254,7 @@ impl EventFilter {
         protocols: Option<Vec<u8>>,
         vlans: Option<Vec<u16>>,
         channels: Option<Vec<ChannelMember>>,
+        scenarios: Option<Vec<Uuid>>,
     ) -> Self {
         Self {
             endpoints,
@@ -267,6 +275,7 @@ impl EventFilter {
             protocols,
             vlans,
             channels,
+            scenarios,
         }
     }
 
@@ -420,6 +429,17 @@ impl StoredDetectionEvent {
             && !customers.contains(&self.stamp.customer_id)
         {
             return false;
+        }
+
+        if let Some(scenarios) = &filter.scenarios {
+            let (Detail::ScenarioMatch(detail) | Detail::PolicyScenarioMatch(detail)) =
+                &event.detail
+            else {
+                return false;
+            };
+            if !scenarios.contains(&detail.scenario_id) {
+                return false;
+            }
         }
 
         if let Some((sensors, policies)) = &filter.sensors {
@@ -784,9 +804,10 @@ mod tests {
 
     use review_protocol::types::{
         Detail, DetectionEvent, DetectionModel, DeviceHistory, EndpointRole::Destination,
-        EndpointRole::Source, EventCategory as Protocol, PrimarySubject, RawEventKind, ThreatRole,
-        WindowOutlierDetail,
+        EndpointRole::Source, EventCategory as Protocol, PrimarySubject, RawEventKind,
+        ScenarioGroupBy, ScenarioMethod, Target, ThreatRole, WindowOutlierDetail,
     };
+    use uuid::Uuid;
 
     use super::{EventFilter, FlowKind, InternalNetworks, LearningMethod, TimeSeriesPolicySensors};
     use crate::{
@@ -798,7 +819,8 @@ mod tests {
                 SENSOR, STAMP_CUSTOMER, conn_event, device_history, device_history_events,
                 endpoint_event, host, host_time_of_week_event, ip, network_connect_body,
                 network_time_of_week_event, range_changed, raw_event_event, related,
-                stamp_of_customer, stored, stored_with, subject_event, time,
+                scenario_detail, scenario_event, setup_store, stamp_of_customer, stored,
+                stored_with, subject_event, time,
             },
         },
         types::Endpoint,
@@ -807,7 +829,7 @@ mod tests {
     fn empty() -> EventFilter {
         EventFilter::new(
             None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-            None, None, None, None,
+            None, None, None, None, None,
         )
     }
 
@@ -1472,6 +1494,232 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(models, HashMap::from([(DetectionModel::NonBrowser, 1)]));
+    }
+
+    fn threat(id: u128) -> StoredDetectionEvent {
+        stored(scenario_event(Detail::ScenarioMatch(scenario_detail(
+            id,
+            ScenarioMethod::EventCount,
+            ScenarioGroupBy::Pair,
+        ))))
+    }
+
+    fn policy_scenario(id: u128) -> StoredDetectionEvent {
+        stored(scenario_event(Detail::PolicyScenarioMatch(
+            scenario_detail(id, ScenarioMethod::ValueSum, ScenarioGroupBy::Destination),
+        )))
+    }
+
+    fn scenarios(ids: &[u128]) -> EventFilter {
+        EventFilter {
+            scenarios: Some(ids.iter().copied().map(Uuid::from_u128).collect()),
+            ..empty()
+        }
+    }
+
+    #[test]
+    fn scenarios_select_exactly_the_detections_of_the_listed_scenarios() {
+        // Two scenarios of one model, and one of the other.
+        let records = [threat(1), threat(2), policy_scenario(3)];
+        for (ids, selected) in [
+            (&[1][..], [true, false, false]),
+            (&[2], [false, true, false]),
+            (&[3], [false, false, true]),
+            (&[3, 1], [true, false, true]),
+            (&[9], [false, false, false]),
+            (&[9, 2], [false, true, false]),
+            (&[], [false, false, false]),
+        ] {
+            let filter = scenarios(ids);
+            assert_eq!(
+                records.each_ref().map(|record| selects(record, &filter)),
+                selected,
+                "{ids:?}"
+            );
+        }
+        for record in &records {
+            assert!(selects(record, &empty()));
+        }
+        // No event of another model has a scenario.
+        for record in events_about_every_target() {
+            assert!(!selects(&record, &scenarios(&[0, 1, 2, 3])));
+            assert!(!selects(&record, &scenarios(&[])));
+        }
+    }
+
+    #[test]
+    fn scenarios_apply_beside_the_other_conditions() {
+        let record = of_customer(7, threat(1));
+        let filters = |customer: u32, model, sensor: &str, addr: &str, category| {
+            [
+                customers(&[customer]),
+                EventFilter {
+                    detection_models: Some(vec![model]),
+                    ..empty()
+                },
+                sensors(&[sensor]),
+                EventFilter {
+                    originator: Some(ip(addr)),
+                    ..empty()
+                },
+                EventFilter {
+                    categories: Some(vec![category]),
+                    ..empty()
+                },
+            ]
+        };
+        let met = || {
+            filters(
+                7,
+                DetectionModel::ScenarioMatch,
+                SENSOR,
+                "10.0.0.1",
+                Some(EventCategory::Exfiltration),
+            )
+        };
+        let unmet = filters(
+            8,
+            DetectionModel::PolicyScenarioMatch,
+            "other",
+            "10.0.0.2",
+            None,
+        );
+        let with = |id, filter: EventFilter| EventFilter {
+            scenarios: scenarios(&[id]).scenarios,
+            ..filter
+        };
+        for filter in met() {
+            assert!(selects(&record, &with(1, filter)));
+        }
+        for filter in met() {
+            assert!(!selects(&record, &with(2, filter)));
+        }
+        for filter in unmet {
+            assert!(!selects(&record, &with(1, filter)));
+        }
+    }
+
+    /// The page read by arrival, a time range of the events and every count
+    /// take the filter as [`StoredDetectionEvent::matches`] does.
+    #[test]
+    fn reads_and_counts_take_scenarios() {
+        let (_permit, store) = setup_store();
+        let db = store.events();
+        let mut events: Vec<_> = [threat(1), threat(2), policy_scenario(3), conn(), threat(1)]
+            .map(|record| record.event)
+            .into();
+        for (event, minutes) in events.iter_mut().zip(0..) {
+            let shifted = time() + jiff::SignedDuration::from_mins(minutes);
+            event.time = shifted;
+            if let Target::RawEvent { time, .. } = &mut event.target {
+                *time = shifted;
+            }
+        }
+        for (event, customer) in events.iter().zip([7, 7, 7, 7, 8]) {
+            db.put(event, &stamp_of_customer(customer)).unwrap();
+        }
+
+        let read = |filter: &EventFilter| -> Vec<_> {
+            let page = db
+                .read_by_arrival(filter, None, usize::MAX, usize::MAX)
+                .unwrap();
+            page.events.into_iter().map(|(_, r)| r.event).collect()
+        };
+        let of =
+            |indexes: &[usize]| -> Vec<_> { indexes.iter().map(|i| events[*i].clone()).collect() };
+        assert_eq!(read(&scenarios(&[1])), of(&[0, 4]));
+        assert_eq!(read(&scenarios(&[1, 3])), of(&[0, 2, 4]));
+        assert_eq!(read(&scenarios(&[9])), of(&[]));
+        assert_eq!(read(&scenarios(&[])), of(&[]));
+        assert_eq!(read(&empty()), events);
+        let of_seven = EventFilter {
+            customers: Some(vec![7]),
+            ..scenarios(&[1])
+        };
+        assert_eq!(read(&of_seven), of(&[0]));
+
+        let range = |from: i64, to: i64, filter: &EventFilter| {
+            let (from, to) = (
+                time() + jiff::SignedDuration::from_mins(from),
+                time() + jiff::SignedDuration::from_mins(to),
+            );
+            db.iter_forward()
+                .map(|item| item.unwrap().1)
+                .filter(|record| (from..to).contains(&record.event.time))
+                .filter(|record| selects(record, filter))
+                .count()
+        };
+        assert_eq!(range(0, 4, &scenarios(&[1])), 1);
+        assert_eq!(range(0, 5, &scenarios(&[1])), 2);
+        assert_eq!(range(1, 4, &scenarios(&[1])), 0);
+
+        let filter = scenarios(&[2, 3]);
+        let networks = [network(5, &["10.0.0.0/8"])];
+        let mut models = HashMap::new();
+        let mut categories = HashMap::new();
+        let mut addresses = HashMap::new();
+        let mut countries = HashMap::new();
+        let mut in_networks = HashMap::new();
+        for item in db.iter_forward() {
+            let (_, record) = item.unwrap();
+            record.count_detection_model(&mut models, &filter).unwrap();
+            record.count_category(&mut categories, &filter).unwrap();
+            record.count_ip_address(&mut addresses, &filter).unwrap();
+            record.count_country(&mut countries, &filter).unwrap();
+            record
+                .count_network(&mut in_networks, &networks, &filter)
+                .unwrap();
+        }
+        assert_eq!(
+            models,
+            HashMap::from([
+                (DetectionModel::ScenarioMatch, 1),
+                (DetectionModel::PolicyScenarioMatch, 1),
+            ])
+        );
+        assert_eq!(
+            categories,
+            HashMap::from([(Some(EventCategory::Exfiltration), 1), (None, 1)])
+        );
+        assert_eq!(
+            addresses,
+            HashMap::from([(ip("10.0.0.1"), 2), (ip("198.51.100.7"), 2)])
+        );
+        assert_eq!(countries, HashMap::from([("XX".to_string(), 2)]));
+        assert_eq!(in_networks, HashMap::from([(5, 2)]));
+    }
+
+    /// The scenario models are treated as any other detection about a host,
+    /// `PolicyScenarioMatch` too, whose `used_in_triage` is `false`.
+    #[test]
+    fn triage_policies_score_the_scenario_models() {
+        for (record, model, category) in [
+            (
+                threat(1),
+                DetectionModel::ScenarioMatch,
+                Some(EventCategory::Exfiltration),
+            ),
+            (
+                policy_scenario(1),
+                DetectionModel::PolicyScenarioMatch,
+                None,
+            ),
+        ] {
+            let condition = ScoreCondition {
+                threat_category: category,
+                detection_model: model,
+                score: 2.0,
+                weight: Some(3.0),
+            };
+            let filter = EventFilter {
+                triage_policies: Some(vec![policy(1, &[1.0], vec![condition])]),
+                ..scenarios(&[1])
+            };
+            let (matched, scores) = record.matches(&filter).unwrap();
+            assert!(matched, "{model:?}");
+            let scores = scores.unwrap();
+            assert!((scores[0].score - 3.0).abs() < f64::EPSILON, "{model:?}");
+        }
     }
 
     #[test]

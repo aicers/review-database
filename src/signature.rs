@@ -92,6 +92,13 @@ impl<'d> Txn<'d> {
         read
     }
 
+    /// Returns the transaction itself, whose own reads do not see the
+    /// snapshot. A key read for update through it still conflicts with a
+    /// change since the snapshot.
+    pub(crate) fn raw(&self) -> &Transaction<'d, OptimisticTransactionDB> {
+        &self.0
+    }
+
     pub(crate) fn get_for_update_cf(
         &self,
         cf: &ColumnFamily,

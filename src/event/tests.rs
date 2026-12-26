@@ -6,9 +6,9 @@ use review_protocol::types::{
     ArpDhcpLease, ArpDhcpMismatchDetail, DayTotal, Detail, DetectionEvent, DetectionModel,
     DetectionOrigin, DeviatingSlot, DeviationBasis, DeviationHistory, DeviceHistory,
     LabelDbMatchDetail, PrimarySubject, RawEventBody, RawEventKind, RogueDhcpServerDetail,
-    SlotDeviation, Target, ThreatRole, TimeOfWeekDeviationDetail, TimeSeriesFirstSeenDetail,
-    UnusualDestinationPatternDetail, WindowClusterNoveltyDetail, WindowClusterShiftDetail,
-    WindowOutlierDetail, raw_event,
+    ScenarioGroupBy, ScenarioMethod, SlotDeviation, Target, ThreatRole, TimeOfWeekDeviationDetail,
+    TimeSeriesFirstSeenDetail, UnusualDestinationPatternDetail, WindowClusterNoveltyDetail,
+    WindowClusterShiftDetail, WindowOutlierDetail, raw_event,
 };
 
 use super::{
@@ -18,8 +18,9 @@ use super::{
         FakeCountryLookup, SENSOR, STAMP_CUSTOMER, arp_body, at, conn_body, conn_event,
         device_history, device_history_events, dns_body, endpoint, host, host_time_of_week_event,
         http_body, ip, netflow5_body, netflow9_body, network_connect_body,
-        network_time_of_week_event, range_changed, raw_event_event, related, set_device_history,
-        setup_store, setup_store_with_lookup, stamp, stamp_of_customer, subject_event, time,
+        network_time_of_week_event, range_changed, raw_event_event, related, scenario_detail,
+        scenario_event, set_device_history, setup_store, setup_store_with_lookup, stamp,
+        stamp_of_customer, subject_event, time,
     },
     network_fixture::{NUMBER_FIELDS, body_of, network_bodies, origin_mut},
 };
@@ -228,7 +229,7 @@ fn assert_holds(store: &Store, events: &[DetectionEvent]) {
     assert_eq!(by_key, events);
     let all = EventFilter::new(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None, None,
+        None, None, None, None,
     );
     let by_arrival: Vec<_> = db
         .read_by_arrival(&all, None, usize::MAX, usize::MAX)
@@ -452,7 +453,7 @@ fn the_site_of_an_event_reads_back_as_received() {
     let events = site_events();
     let filter = EventFilter::new(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None, None,
+        None, None, None, None,
     );
     let store = Store::new(data.path(), backup.path(), None).unwrap();
     let mut keys: Vec<_> = events
@@ -479,6 +480,71 @@ fn the_site_of_an_event_reads_back_as_received() {
     check(&store);
     drop(store);
     check(&Store::new(data.path(), backup.path(), None).unwrap());
+}
+
+/// A detection of each scenario model for each method and grouping.
+fn scenario_events() -> Vec<DetectionEvent> {
+    let methods = [
+        ScenarioMethod::EventCount,
+        ScenarioMethod::ValueCount,
+        ScenarioMethod::ValueSum,
+    ];
+    let groupings = [
+        ScenarioGroupBy::Source,
+        ScenarioGroupBy::Destination,
+        ScenarioGroupBy::Pair,
+    ];
+    [
+        Detail::ScenarioMatch as fn(_) -> _,
+        Detail::PolicyScenarioMatch as fn(_) -> _,
+    ]
+    .into_iter()
+    .flat_map(|model| methods.map(|method| (model, method)))
+    .flat_map(|(model, method)| {
+        groupings.map(|group_by| scenario_event(model(scenario_detail(9, method, group_by))))
+    })
+    .zip(0..)
+    .map(|(mut event, seconds)| {
+        event.time = event
+            .time
+            .checked_add(jiff::SignedDuration::from_secs(seconds))
+            .unwrap();
+        event
+    })
+    .collect()
+}
+
+/// Detections of scenarios are returned as received, also after the store is
+/// reopened and after a backup is restored.
+#[test]
+fn scenario_detections_survive_a_reopen_and_a_restore() {
+    let _permit = acquire_db_permit();
+    let (data, backup) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let open = || Store::new(data.path(), backup.path(), None).unwrap();
+    let events = scenario_events();
+    assert_eq!(events.len(), 18);
+    {
+        let store = open();
+        for event in &events {
+            store.events().put(event, &stamp()).unwrap();
+        }
+        assert_holds(&store, &events);
+        assert_eq!(
+            store
+                .events()
+                .put_unless_stored(&events[0], &stamp())
+                .unwrap(),
+            PutOutcome::AlreadyStored
+        );
+    }
+
+    let mut store = open();
+    assert_holds(&store, &events);
+    store.backup(true, 1).unwrap();
+    store.events().remove_before(Timestamp::MAX).unwrap();
+    assert_holds(&store, &[]);
+    store.restore_from_backup(1).unwrap();
+    assert_holds(&store, &events);
 }
 
 /// Events that differ only in the site are different events.
@@ -1570,8 +1636,8 @@ fn iterator_skips_unknown_detection_models() {
     let valid = db.put(&event_at_nanos(2_000_000_000), &stamp()).unwrap();
     let value = db.inner.get(valid.to_be_bytes()).unwrap().unwrap();
 
-    // Model 45 is the first number review-protocol has not assigned.
-    for model in [45_i128, 9999, i128::from(u32::MAX)] {
+    // Model 47 is the first number review-protocol has not assigned.
+    for model in [47_i128, 9999, i128::from(u32::MAX)] {
         let key = (1_000_000_000_i128 << 64) | (model << 32);
         db.put_raw(&key.to_be_bytes(), &value);
     }
@@ -1924,7 +1990,7 @@ fn assert_customers(store: &Store, expected: &[(i128, u32)]) {
     assert_eq!(by_raw_event, expected);
     let all = EventFilter::new(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None, None, None,
+        None, None, None, None,
     );
     let by_arrival: Vec<_> = db
         .read_by_arrival(&all, None, usize::MAX, usize::MAX)

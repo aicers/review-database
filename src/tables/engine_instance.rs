@@ -351,7 +351,8 @@ pub(crate) fn lookup_key(agent_key: &str, hostname: &str) -> String {
     format!("{agent_key}.{hostname}")
 }
 
-fn instance_of(key: &[u8]) -> Result<ModelInstance> {
+/// Returns the instance whose row, or whose agent row, is at `key`.
+pub(crate) fn instance_of(key: &[u8]) -> Result<ModelInstance> {
     let (node_id, agent_key) = key
         .split_at_checked(size_of::<u32>())
         .ok_or_else(|| anyhow!("engine instance key is too short"))?;

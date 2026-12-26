@@ -31,7 +31,7 @@ const DETECTION_MODELS: &str = "detection_models";
 const ENABLED: &str = "enabled";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 45] = [
+const ALL_MODELS: [DetectionModel; 47] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -77,6 +77,8 @@ const ALL_MODELS: [DetectionModel; 45] = [
     DetectionModel::WindowClusterShift,
     DetectionModel::TimeOfWeekDeviation,
     DetectionModel::TimeSeriesFirstSeen,
+    DetectionModel::ScenarioMatch,
+    DetectionModel::PolicyScenarioMatch,
 ];
 
 /// Every event category, in number order.
@@ -223,6 +225,25 @@ const THREAT_FEED_KINDS: &[RawEventKind] = &[
     RawEventKind::FileCreateStreamHash,
     RawEventKind::FileDelete,
     RawEventKind::FileDeleteDetected,
+];
+
+/// What the score of a detection scenario measures.
+const SCENARIO_SCORE_MEANING: &str = "The observed value divided by the threshold";
+
+/// The raw event kinds a detection scenario can watch.
+const SCENARIO_KINDS: &[RawEventKind] = &[
+    RawEventKind::Conn,
+    RawEventKind::Dns,
+    RawEventKind::Http,
+    RawEventKind::Tls,
+    RawEventKind::Ssh,
+    RawEventKind::Smb,
+    RawEventKind::Rdp,
+    RawEventKind::Ldap,
+    RawEventKind::Kerberos,
+    RawEventKind::Ntlm,
+    RawEventKind::DceRpc,
+    RawEventKind::Ftp,
 ];
 
 /// The detection technique a model belongs to.
@@ -465,7 +486,15 @@ pub struct DetectionModelProperties {
     pub score_meaning: &'static str,
     /// Whether the model needs device and account identification.
     pub requires_device_account_identification: bool,
-    /// The values an operator may set, in the order completion adds them.
+    /// Whether triage considers the model's detections. It only describes the
+    /// model: nothing in this crate behaves differently because of it.
+    pub used_in_triage: bool,
+    /// Whether each detection scenario counts as a model of its own wherever
+    /// detection models are counted or compared. It only describes the model:
+    /// nothing in this crate behaves differently because of it.
+    pub counted_per_scenario: bool,
+    /// The values an operator may set, in the order completion adds them. A
+    /// model without any has no section in an engine configuration document.
     pub operator_values: &'static [OperatorValueSpec],
 }
 
@@ -486,6 +515,8 @@ const fn semi_supervised(
         primary_subject,
         score_meaning,
         requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: ENABLED_ONLY,
     }
 }
@@ -591,6 +622,8 @@ static LABEL_DB_MATCH: LazyLock<DetectionModelProperties> =
                         of rule tokens matched for token rules, 1.0 for exact, URL, IP and \
                         regex rules).",
         requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: LABEL_DB_MATCH_VALUES,
     });
 
@@ -606,6 +639,8 @@ static FAR_OUTLIER: LazyLock<DetectionModelProperties> =
                         joint-distance approaches: distance to the nearest cluster divided by \
                         the type's eps (0 or more).",
         requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: ENABLED_ONLY,
     });
 
@@ -619,6 +654,8 @@ static WINDOW_OUTLIER: LazyLock<DetectionModelProperties> =
         score_meaning: "Euclidean distance from the window, after the type's input transform, \
                         to the nearest cluster centroid",
         requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: WINDOW_OUTLIER_VALUES,
     });
 
@@ -652,6 +689,8 @@ static WINDOW_CLUSTER_NOVELTY: LazyLock<DetectionModelProperties> =
         score_meaning: "Distance from the new cluster's centroid to the nearest pre-existing \
                         cluster centroid, divided by the type's eps.",
         requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: WINDOW_OUTLIER_VALUES,
     });
 
@@ -664,6 +703,8 @@ static WINDOW_CLUSTER_SHIFT: LazyLock<DetectionModelProperties> =
         primary_subject: PrimarySubjectKind::Host(RoleSource::TimeSeriesType),
         score_meaning: "Distance from the window to the centroid of the host's usual cluster.",
         requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: WINDOW_OUTLIER_VALUES,
     });
 
@@ -677,6 +718,8 @@ static TIME_OF_WEEK_DEVIATION: LazyLock<DetectionModelProperties> =
         score_meaning: "\u{2212}log10 of the negative binomial tail probability of the value \
                         under the host's usual values, at most 300.",
         requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: WINDOW_OUTLIER_VALUES,
     });
 
@@ -689,6 +732,8 @@ static TIME_SERIES_FIRST_SEEN: LazyLock<DetectionModelProperties> =
         primary_subject: PrimarySubjectKind::Host(RoleSource::TimeSeriesType),
         score_meaning: "Days without activity before the window.",
         requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: WINDOW_OUTLIER_VALUES,
     });
 
@@ -722,6 +767,8 @@ static REPEATED_OUTLIER: LazyLock<DetectionModelProperties> =
         score_meaning: "Number of analysis rounds the token pattern has appeared in as an \
                         outlier.",
         requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: ENABLED_ONLY,
     });
 
@@ -735,6 +782,8 @@ static SOURCE_CONCENTRATED_OUTLIER: LazyLock<DetectionModelProperties> =
         score_meaning: "\u{2212}log10 of the binomial tail probability of this many outliers \
                         from the source at the round's outlier rate.",
         requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: ENABLED_ONLY,
     });
 
@@ -748,6 +797,8 @@ static CLUSTER_NOVELTY: LazyLock<DetectionModelProperties> =
         score_meaning: "exp(\u{2212}age/\u{3c4}) of a cluster created after training, \
                         \u{3c4} = 7 days.",
         requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: ENABLED_ONLY,
     });
 
@@ -761,6 +812,8 @@ static CLUSTER_INFLOW_SURGE: LazyLock<DetectionModelProperties> =
         score_meaning: "\u{2212}log10 of the negative binomial tail probability of this inflow \
                         under the forgetting Gamma\u{2013}Poisson rate.",
         requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: ENABLED_ONLY,
     });
 
@@ -1247,6 +1300,39 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                 )
             }
         }
+        // The scenario list alone turns scenarios on and off, so neither
+        // scenario model has an operator value.
+        DetectionModel::ScenarioMatch => {
+            const {
+                &DetectionModelProperties {
+                    counted_per_scenario: true,
+                    operator_values: &[],
+                    ..semi_supervised(
+                        BehaviorThreshold,
+                        &ALL_CATEGORIES,
+                        SCENARIO_KINDS,
+                        Host(PerEvent),
+                        SCENARIO_SCORE_MEANING,
+                    )
+                }
+            }
+        }
+        DetectionModel::PolicyScenarioMatch => {
+            const {
+                &DetectionModelProperties {
+                    used_in_triage: false,
+                    counted_per_scenario: true,
+                    operator_values: &[],
+                    ..semi_supervised(
+                        PolicyViolation,
+                        &[],
+                        SCENARIO_KINDS,
+                        Host(PerEvent),
+                        SCENARIO_SCORE_MEANING,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1299,6 +1385,8 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::WindowClusterShift => "window_cluster_shift",
         DetectionModel::TimeOfWeekDeviation => "time_of_week_deviation",
         DetectionModel::TimeSeriesFirstSeen => "time_series_first_seen",
+        DetectionModel::ScenarioMatch => "scenario_match",
+        DetectionModel::PolicyScenarioMatch => "policy_scenario_match",
     }
 }
 
@@ -1328,6 +1416,12 @@ pub enum DetectionModelsSectionError {
         model_engine: LearningMethod,
         document_engine: LearningMethod,
     },
+    /// An entry under `detection_models` names a model of the document's
+    /// engine that has no section, because it has no operator value.
+    #[error(
+        "`detection_models.{section}` names a model that has no settings in an engine document"
+    )]
+    ModelWithoutSection { section: String },
     /// A key in a model's section is not one of that model's operator values.
     #[error("`detection_models.{section}` has no operator value `{key}`")]
     UnknownKey { section: String, key: String },
@@ -1436,6 +1530,7 @@ impl DetectorError {
             E::SectionNotATable { section }
             | E::UnknownModel { section }
             | E::ModelOfAnotherEngine { section, .. }
+            | E::ModelWithoutSection { section }
             | E::DisallowedModel { section } => format!("{container}.{}", key(section)),
             E::UnknownKey { section, key: name }
             | E::TypeMismatch {
@@ -1567,6 +1662,13 @@ impl std::error::Error for CellError {}
 /// an inline table, missing sections are appended inside it instead, since
 /// TOML cannot extend an inline table with a header.
 ///
+/// The models of detection scenarios, [`DetectionModel::ScenarioMatch`] and
+/// [`DetectionModel::PolicyScenarioMatch`], are the exception: only a
+/// customer's scenario list turns scenarios on and off, so completion never
+/// adds a section for them, and a Semi-supervised Engine document that has
+/// one, even an empty one, is refused in both modes. In an Unsupervised
+/// Engine document they are models of another engine like any other.
+///
 /// A Semi-supervised Engine document also gets, in both modes, two keys of
 /// its root table that select the time series generation policies the
 /// engine reads. `time_series_sources` is the operator's list of policy ids,
@@ -1648,6 +1750,9 @@ impl std::error::Error for CellError {}
 /// For [`AgentKind::SemiSupervised`], returns an error if the document is not
 /// valid TOML; if `detection_models` is not a table; or if an entry under it
 /// is not a table, names no detection model or a model of another engine,
+/// is a section of [`DetectionModel::ScenarioMatch`] or
+/// [`DetectionModel::PolicyScenarioMatch`]
+/// ([`DetectionModelsSectionError::ModelWithoutSection`]),
 /// has a key that is not one of the model's operator values, or has a value
 /// whose type or range does not match its specification. A table-list value
 /// is also rejected if an entry is not a table, or if an entry has a cell its
@@ -1813,6 +1918,7 @@ fn complete<'p>(
         .copied()
         .filter(|m| {
             properties(*m).learning_method == engine
+                && has_section(properties(*m))
                 && !container.is_some_and(|c| c.contains_key(section_name(*m)))
         })
         .collect();
@@ -1878,6 +1984,12 @@ fn complete<'p>(
     Ok(completed)
 }
 
+/// Returns whether a model with `properties` has a section in the document of
+/// its engine: only one that an operator can set a value of.
+fn has_section(properties: &DetectionModelProperties) -> bool {
+    !properties.operator_values.is_empty()
+}
+
 /// Checks every section under `detection_models`, and returns those that
 /// lack an operator value.
 fn check_sections<'a, 'p>(
@@ -1904,6 +2016,11 @@ fn check_sections<'a, 'p>(
                 section: name.to_owned(),
                 model_engine: props.learning_method,
                 document_engine: engine,
+            });
+        }
+        if !has_section(props) {
+            return Err(DetectionModelsSectionError::ModelWithoutSection {
+                section: name.to_owned(),
             });
         }
         for (key, child) in node.entries() {
@@ -2414,11 +2531,19 @@ mod tests {
         panic!("the policy lookup was called for {id}")
     }
 
-    /// Returns every model the Semi-supervised Engine runs, in number order.
+    /// The models of detection scenarios, which have no section.
+    const SCENARIO_MODELS: [DetectionModel; 2] = [
+        DetectionModel::ScenarioMatch,
+        DetectionModel::PolicyScenarioMatch,
+    ];
+
+    /// Returns every model with a section in the document of the
+    /// Semi-supervised Engine, in number order.
     fn semi_models() -> impl Iterator<Item = DetectionModel> {
-        ALL_MODELS
-            .into_iter()
-            .filter(|m| properties(*m).learning_method == LearningMethod::SemiSupervised)
+        ALL_MODELS.into_iter().filter(|m| {
+            properties(*m).learning_method == LearningMethod::SemiSupervised
+                && !SCENARIO_MODELS.contains(m)
+        })
     }
 
     /// Returns the default of a Semi-supervised Engine model's `enabled`.
@@ -2710,6 +2835,8 @@ mod tests {
                 primary_subject: subject,
                 score_meaning: meaning,
                 requires_device_account_identification: false,
+                used_in_triage: true,
+                counted_per_scenario: false,
                 operator_values: ENABLED_TRUE,
             };
             assert_eq!(properties(model), &expected, "{model:?}");
@@ -3343,6 +3470,8 @@ rdp_brute_force.enabled = false
         primary_subject: PrimarySubjectKind::Cluster,
         score_meaning: "Synthetic.",
         requires_device_account_identification: true,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: SYNTHETIC_VALUES,
     };
 
@@ -3354,6 +3483,8 @@ rdp_brute_force.enabled = false
         primary_subject: PrimarySubjectKind::Network(RoleSource::TimeSeriesType),
         score_meaning: "Synthetic.",
         requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
         operator_values: ENABLED_TRUE,
     };
 
@@ -3566,6 +3697,8 @@ rdp_brute_force.enabled = false
                             (share of rule tokens matched for token rules, 1.0 for exact, URL, \
                             IP and regex rules).",
             requires_device_account_identification: false,
+            used_in_triage: true,
+            counted_per_scenario: false,
             operator_values: &[
                 OperatorValueSpec {
                     name: "enabled",
@@ -3688,6 +3821,8 @@ rdp_brute_force.enabled = false
                             and joint-distance approaches: distance to the nearest cluster \
                             divided by the type's eps (0 or more).",
             requires_device_account_identification: false,
+            used_in_triage: true,
+            counted_per_scenario: false,
             operator_values: ENABLED_TRUE,
         };
         assert_eq!(properties(DetectionModel::FarOutlier), &expected);
@@ -3744,6 +3879,8 @@ rdp_brute_force.enabled = false
                 primary_subject,
                 score_meaning,
                 requires_device_account_identification: false,
+                used_in_triage: true,
+                counted_per_scenario: false,
                 operator_values: ENABLED_TRUE,
             };
             assert_eq!(properties(model), &expected, "{model:?}");
@@ -3780,6 +3917,8 @@ rdp_brute_force.enabled = false
             score_meaning: "Euclidean distance from the window, after the type's input \
                             transform, to the nearest cluster centroid",
             requires_device_account_identification: false,
+            used_in_triage: true,
+            counted_per_scenario: false,
             operator_values: &[
                 OperatorValueSpec {
                     name: "enabled",
@@ -3854,7 +3993,7 @@ rdp_brute_force.enabled = false
             ),
         ];
         assert_eq!(
-            ALL_MODELS.get(41..),
+            ALL_MODELS.get(41..45),
             Some(&rows.map(|(model, ..)| model)[..])
         );
         for (number, (model, section, family, learning_method, kinds, subject, meaning)) in
@@ -3870,6 +4009,8 @@ rdp_brute_force.enabled = false
                 primary_subject: subject,
                 score_meaning: meaning,
                 requires_device_account_identification: false,
+                used_in_triage: true,
+                counted_per_scenario: false,
                 operator_values: &[
                     OperatorValueSpec {
                         name: "enabled",
@@ -4041,6 +4182,8 @@ rdp_brute_force.enabled = false
                     primary_subject: subject,
                     score_meaning: score,
                     requires_device_account_identification: false,
+                    used_in_triage: true,
+                    counted_per_scenario: false,
                     operator_values: ENABLED_TRUE,
                 }
             );
@@ -4145,6 +4288,8 @@ rdp_brute_force.enabled = false
                 primary_subject: PrimarySubjectKind::RawEvent,
                 score_meaning: "Severity of the matched rule",
                 requires_device_account_identification: false,
+                used_in_triage: true,
+                counted_per_scenario: false,
                 operator_values: if enabled { ENABLED_TRUE } else { ENABLED_FALSE },
             };
             assert_eq!(properties(model), &expected, "{model:?}");
@@ -4213,6 +4358,8 @@ rdp_brute_force.enabled = false
                     primary_subject: PrimarySubjectKind::RawEvent,
                     score_meaning: meaning,
                     requires_device_account_identification: false,
+                    used_in_triage: true,
+                    counted_per_scenario: false,
                     operator_values: ENABLED_TRUE,
                 }
             );
@@ -4292,6 +4439,8 @@ rdp_brute_force.enabled = false
                 primary_subject: subject,
                 score_meaning: meaning,
                 requires_device_account_identification: false,
+                used_in_triage: true,
+                counted_per_scenario: false,
                 operator_values: ENABLED_TRUE,
             };
             assert_eq!(properties(model), &expected, "{model:?}");
@@ -4568,6 +4717,128 @@ rdp_brute_force.enabled = false
         assert!(!output.contains("far_outlier"));
         let output = semi("detection_models = {}").unwrap();
         assert!(!output.contains("label_db_match") && !output.contains("far_outlier"));
+    }
+
+    #[test]
+    fn scenario_model_rows() {
+        let threat = DetectionModelProperties {
+            family: DetectionFamily::BehaviorThreshold,
+            categories: &[
+                C::Reconnaissance,
+                C::InitialAccess,
+                C::Execution,
+                C::CredentialAccess,
+                C::Discovery,
+                C::LateralMovement,
+                C::CommandAndControl,
+                C::Exfiltration,
+                C::Impact,
+                C::Collection,
+                C::DefenseEvasion,
+                C::Persistence,
+                C::PrivilegeEscalation,
+                C::ResourceDevelopment,
+            ],
+            learning_method: LearningMethod::SemiSupervised,
+            raw_event_kinds: &[
+                R::Conn,
+                R::Dns,
+                R::Http,
+                R::Tls,
+                R::Ssh,
+                R::Smb,
+                R::Rdp,
+                R::Ldap,
+                R::Kerberos,
+                R::Ntlm,
+                R::DceRpc,
+                R::Ftp,
+            ],
+            primary_subject: PrimarySubjectKind::Host(RoleSource::PerEvent),
+            score_meaning: "The observed value divided by the threshold",
+            requires_device_account_identification: false,
+            used_in_triage: true,
+            counted_per_scenario: true,
+            operator_values: &[],
+        };
+        assert_eq!(properties(DetectionModel::ScenarioMatch), &threat);
+        assert_eq!(
+            properties(DetectionModel::PolicyScenarioMatch),
+            &DetectionModelProperties {
+                family: DetectionFamily::PolicyViolation,
+                categories: &[],
+                used_in_triage: false,
+                ..threat
+            }
+        );
+        assert_eq!(
+            SCENARIO_MODELS.map(section_name),
+            ["scenario_match", "policy_scenario_match"]
+        );
+    }
+
+    #[test]
+    fn only_scenario_models_are_left_out_of_triage_or_counted_per_scenario() {
+        for model in ALL_MODELS {
+            let row = properties(model);
+            assert_eq!(
+                row.used_in_triage,
+                model != DetectionModel::PolicyScenarioMatch,
+                "{model:?}"
+            );
+            assert_eq!(
+                row.counted_per_scenario,
+                SCENARIO_MODELS.contains(&model),
+                "{model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn semi_supervised_completion_leaves_out_the_scenario_models() {
+        for document in [
+            "",
+            "detection_models = {}",
+            "[detection_models.port_scan]\nenabled = false\n",
+        ] {
+            let output = semi(document).unwrap();
+            assert!(!output.contains("scenario_match"), "{output}");
+            assert_eq!(semi(&output).unwrap(), output);
+        }
+    }
+
+    /// [`semi`] completes in both modes.
+    #[test]
+    fn semi_supervised_document_with_a_section_of_a_scenario_model_is_rejected() {
+        let complete = all_sections();
+        for section in SCENARIO_MODELS.map(section_name) {
+            for document in [
+                format!("[detection_models.{section}]\n"),
+                format!("[detection_models.{section}]\nenabled = true\n"),
+                format!("[detection_models]\n{section} = {{}}\n"),
+                format!("[detection_models]\n{section} = {{ enabled = false }}\n"),
+                format!("[detection_models]\n{section}.enabled = true\n"),
+                format!("detection_models.{section}.enabled = true\n"),
+                format!("detection_models = {{ {section} = {{}} }}\n"),
+                format!("{complete}\n[detection_models.{section}]\n"),
+            ] {
+                let error = semi(&document).unwrap_err();
+                assert_eq!(
+                    error,
+                    DetectionModelsSectionError::ModelWithoutSection {
+                        section: section.to_owned(),
+                    },
+                    "{document}"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "`detection_models.{section}` names a model that has no settings in an \
+                         engine document"
+                    )
+                );
+            }
+        }
     }
 
     #[test]

@@ -1436,6 +1436,36 @@ mod tests {
         );
     }
 
+    /// The scenario models, which have no section in any document, are models
+    /// of another engine here, as `port_scan` is.
+    #[test]
+    fn scenario_models_are_models_of_another_engine() {
+        for section in ["port_scan", "scenario_match", "policy_scenario_match"] {
+            for body in ["", "enabled = true\n"] {
+                let document = format!(
+                    "{}{}\n[detectors.detection_models.{section}]\n{body}",
+                    detector(WEB),
+                    sections()
+                );
+                assert_eq!(
+                    apply(&document),
+                    Err(at(
+                        0,
+                        DetectionModelsSectionError::ModelOfAnotherEngine {
+                            section: section.to_owned(),
+                            model_engine: LearningMethod::SemiSupervised,
+                            document_engine: LearningMethod::Unsupervised,
+                        },
+                        None
+                    ))
+                );
+                let completed = recomplete(&document).unwrap();
+                assert!(!completed.contains(section), "{completed}");
+                assert!(completed.contains("far_outlier"), "{completed}");
+            }
+        }
+    }
+
     #[test]
     fn recomplete_removes_what_the_type_does_not_allow_and_fills_the_rest() {
         // Every form of a section to remove, with an emptied table removed.

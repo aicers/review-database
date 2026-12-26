@@ -282,6 +282,7 @@ pub struct Table<'d> {
     engine_instances: EngineInstances<'d>,
     engine_exclusion_reports: EngineExclusionReports<'d>,
     signature_statuses: Map<'d>,
+    scenario_statuses: Map<'d>,
     detector_id_marks: DetectorIdMarks<'d>,
     model: IndexedTable<'d, Model>,
     model_indicator: Map<'d>,
@@ -321,6 +322,7 @@ impl<'d> Table<'d> {
         let engine_instances = EngineInstances::open(db)?;
         let engine_exclusion_reports = EngineExclusionReports::open(db)?;
         let signature_statuses = Map::open(db, super::SIGNATURE_STATUS)?;
+        let scenario_statuses = Map::open(db, super::SCENARIO_STATUS)?;
         let detector_id_marks = DetectorIdMarks::open(db)?;
         let model = IndexedTable::<Model>::open(db)?;
         let model_indicator = Map::open(db, super::MODEL_INDICATORS)?;
@@ -335,6 +337,7 @@ impl<'d> Table<'d> {
             engine_instances,
             engine_exclusion_reports,
             signature_statuses,
+            scenario_statuses,
             detector_id_marks,
             model,
             model_indicator,
@@ -469,10 +472,10 @@ impl<'d> Table<'d> {
     /// instance; its models and training definitions are left with no
     /// instance; its `engine instances` row, with its references, detector
     /// statuses and stopped state, is deleted, as are its `engine exclusion
-    /// reports` and `signature status` rows; and every time series generation
-    /// policy assigned to it is left unassigned, its `data_store` unchanged,
-    /// since a later agent of a reused node id and the same key would
-    /// otherwise inherit the assignment.
+    /// reports`, `signature status` and `scenario status` rows; and every time
+    /// series generation policy assigned to it is left unassigned, its
+    /// `data_store` unchanged, since a later agent of a reused node id and the
+    /// same key would otherwise inherit the assignment.
     ///
     /// Every writer that removes an agent calls this for each agent key it
     /// removes, whatever the agent's kind: the agent row may already be
@@ -502,6 +505,7 @@ impl<'d> Table<'d> {
         let key = engine_instance::key(node_id, agent_key);
         self.engine_exclusion_reports.delete(txn, &key)?;
         self.signature_statuses.delete_with_transaction(&key, txn)?;
+        self.scenario_statuses.delete_with_transaction(&key, txn)?;
         self.time_series_generation_policies
             .unassign_in_transaction(txn, &instance)
     }
@@ -704,6 +708,28 @@ impl<'d> Table<'d> {
             .node
             .get_by_id_in_transaction(id, txn)?
             .and_then(|node| node.profile))
+    }
+
+    /// Returns the ids of the nodes whose applied profile is of customer
+    /// `customer_id`, as `snapshot` holds them.
+    pub(crate) fn ids_of_customer_in_snapshot(
+        &self,
+        snapshot: &rocksdb::SnapshotWithThreadMode<impl rocksdb::DBAccess>,
+        customer_id: u32,
+    ) -> Result<HashSet<u32>> {
+        let mut ids = HashSet::new();
+        for entry in snapshot.iterator_cf(self.node.raw().cf(), rocksdb::IteratorMode::Start) {
+            let (key, value) = entry.context("cannot read nodes")?;
+            // The index is kept under the empty key.
+            if key.is_empty() {
+                continue;
+            }
+            let node: Inner = super::deserialize(&value).context("cannot decode node")?;
+            if node.profile.is_some_and(|p| p.customer_id == customer_id) {
+                ids.insert(node.id);
+            }
+        }
+        Ok(ids)
     }
 
     #[allow(unused)]
