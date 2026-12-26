@@ -1,6 +1,7 @@
 //! The collection status of device identification: what each site and
 //! sensor has received, what the evidence gap leaves out, the catch-up
-//! gaps, the daily counters and the number of candidate ranges.
+//! gaps, the slots of which observations were left out, the daily counters and
+//! the number of candidate ranges.
 
 use std::net::IpAddr;
 
@@ -8,7 +9,7 @@ use anyhow::Result;
 use review_protocol::types::DaiObservationKind;
 
 use super::{
-    Dai, DaiSiteActiveQuery, Snapshot, customer_key,
+    Dai, DaiCutSlots, DaiSiteActiveQuery, Snapshot, customer_key,
     observation::{CounterSubject, DaiCounterKind, decode_counter_key},
     view::gap_kinds,
 };
@@ -116,6 +117,18 @@ pub struct DaiCollectionStatus {
     /// those of sensors the customer lost, up to the time it lost them, ordered
     /// by sensor, kind number and start.
     pub catchup_gaps: Vec<DaiCatchupGap>,
+    /// The slots started within the last 30 days of which observations were left out
+    /// because of a limit, of any kind. Those of one sensor and kind that follow each
+    /// other without a break are one entry if they agree in whether
+    /// [`left_out`](DaiCutSlots::left_out) is above 0. The entry with the newest end
+    /// comes first, and those with the same end are ordered by sensor and kind number.
+    /// There are at most [`DAI_CUT_SLOTS_MAX_ENTRIES`](crate::DAI_CUT_SLOTS_MAX_ENTRIES).
+    ///
+    /// They are those stored for the customer, also of a sensor that it lost or that
+    /// none of its sites lists. Those of its storage sensors are left out.
+    pub cut_slots: Vec<DaiCutSlots>,
+    /// Whether there are more entries than `cut_slots` has.
+    pub has_more_cut_slots: bool,
     /// The slots skipped by the catch-up limit, per date, in date order.
     pub skipped_by_catchup: Vec<DaiDailyCount>,
     /// The relay DHCP observations whose site could not be determined, per
@@ -252,10 +265,14 @@ impl Dai<'_> {
             })
             .collect();
 
+        let (cut_slots, has_more_cut_slots) = self.recent_cut_slots(&snapshot, &view, now)?;
+
         let mut status = DaiCollectionStatus {
             sites,
             sensors,
             catchup_gaps,
+            cut_slots,
+            has_more_cut_slots,
             ..DaiCollectionStatus::default()
         };
         self.add_counters(&snapshot, customer, &mut status)?;

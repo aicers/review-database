@@ -4,7 +4,10 @@
 use super::*;
 use crate::{
     DaiCoverageCounts, DaiResolveOptions,
-    tables::{DAI_CONFLICTS, DAI_COVERAGE_DAILY, DAI_IP_ACTIVITY},
+    tables::{
+        DAI_CONFLICTS, DAI_COVERAGE_DAILY, DAI_IP_ACTIVITY,
+        dai::apply_tests::read_tests::cut_slot_tests::set_cut,
+    },
 };
 
 /// Returns the answer for [`X`] at `when` as of minute `now`.
@@ -175,6 +178,24 @@ fn confirmed_reports_make_an_arp_binding_certain() {
     dai.delete_prefix(&dai.host_evidence, &customer_key(CUSTOMER))
         .unwrap();
     assert!(!is_high(&w, 150, 315));
+}
+
+/// Reports make no answer certain in a slot of which observations were left out.
+#[test]
+fn an_answer_from_reports_is_uncertain_in_a_cut_slot() {
+    let (w, device) = serving(300);
+    for sensor in [A, B] {
+        collecting(&w, sensor, m(301));
+    }
+    set_cut(&w, (A, Kind::DhcpLease), m(150), 1);
+    for (time, certainty) in [
+        (149, DaiCertainty::High),
+        (150, DaiCertainty::Low),
+        (154, DaiCertainty::Low),
+        (155, DaiCertainty::High),
+    ] {
+        assert_names(&w, (time, 301), device, certainty);
+    }
 }
 
 /// Asserts that the answer at minute `time` as of minute `now` names `device`,

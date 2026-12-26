@@ -77,7 +77,7 @@ fn a_skipped_range_is_a_gap_at_the_sites_of_the_channels() {
                     assert_eq!(sensor, A);
                     (start, end)
                 }
-                cause @ DaiGapCause::AfterComparedTime { .. } => panic!("{cause:?}"),
+                cause => panic!("{cause:?}"),
             })
             .collect()
     };
@@ -184,6 +184,7 @@ fn gaps_at(f: &Fixture, site: &str, time: i64, now: i64) -> (Option<String>, Vec
                 assert_eq!(sensor, A);
                 skipped.push((start, end));
             }
+            cause @ DaiGapCause::ObservationsLeftOut { .. } => panic!("{cause:?}"),
         }
     }
     (compared, skipped)

@@ -211,7 +211,7 @@ pub struct DaiDecidingBinding {
     pub evidence: Vec<DaiEvidenceRef>,
 }
 
-/// A cause of an evidence gap.
+/// A cause of an evidence gap, or of the low certainty of a device.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DaiGapCause {
     /// The time (a window's end) is after the site's compared time, which
@@ -230,6 +230,24 @@ pub enum DaiGapCause {
         start: i64,
         end: i64,
     },
+    /// The time (a part of the window) lies in slots of the sensor's pair of the
+    /// kind of which observations were left out because of a limit over many
+    /// devices or a whole slot, `[start, end)`: those that follow each other
+    /// without a break.
+    ///
+    /// It alone makes an evidence gap only of an answer that is the IP address. A
+    /// device stays the answer, with low certainty, and an ambiguous answer stays as
+    /// it is.
+    ObservationsLeftOut {
+        sensor: String,
+        kind: DaiObservationKind,
+        /// The start of the first slot that the time or window overlaps.
+        start: i64,
+        /// The end of the last one, excluded.
+        end: i64,
+        /// How many observations were left out of these slots.
+        left_out: u64,
+    },
 }
 
 /// The explanation of a resolve answer.
@@ -240,6 +258,10 @@ pub struct DaiExplanation {
     /// The bindings that decided the answer, in start order.
     pub bindings: Vec<DaiDecidingBinding>,
     /// The causes of an evidence gap; empty if there is none.
+    ///
+    /// [`DaiGapCause::ObservationsLeftOut`] can be there although the answer is a
+    /// device, whose certainty it makes low, or ambiguous. Any other cause is there
+    /// only if the answer is an evidence gap.
     pub gap_causes: Vec<DaiGapCause>,
 }
 
@@ -248,10 +270,12 @@ pub struct DaiExplanation {
 pub enum DaiCertainty {
     /// Continuous, unexpired lease or open RADIUS evidence, or continuous
     /// confirmed reports of an endpoint of the device while nothing shows another
-    /// device, without conflicts, dismissed ones aside, and without a binding
-    /// started by evidence of which it could not be told which device it is of. A
-    /// `DHCPv6` lease whose device neighbor discovery showed is no such lease, and one
-    /// whose address neighbor discovery showed another device to claim is not either.
+    /// device, without conflicts, dismissed ones aside, without a slot of which
+    /// observations were left out ([`DaiGapCause::ObservationsLeftOut`]), and without
+    /// a binding started by evidence of which it could not be told which device it is
+    /// of. A `DHCPv6` lease whose device neighbor discovery showed is no such lease,
+    /// and one whose address neighbor discovery showed another device to claim is not
+    /// either.
     High,
     /// All other device answers, including device evidence gaps.
     Low,
@@ -396,6 +420,8 @@ struct ResolveContext<'a> {
     collections: BTreeMap<String, SensorCollection>,
     /// The customer's gaps of the gap kinds.
     gaps: Vec<Gap>,
+    /// The sensors with cut slots of the gap kinds, each with the kind.
+    cut_pairs: Vec<(String, DaiObservationKind)>,
     options: DaiResolveOptions,
     check_settings: CheckSettingsRow,
     accounts: AccountReads<'a>,
@@ -434,6 +460,8 @@ impl Dai<'_> {
             .into_iter()
             .filter(|gap| gap_kinds.contains(&gap.kind))
             .collect();
+        let mut cut_pairs = self.customer_cut_pairs(&snapshot, &view)?;
+        cut_pairs.retain(|(_, kind)| gap_kinds.contains(kind));
         let check_settings = self.check_settings_in(&snapshot, customer)?;
         let context = ResolveContext {
             snapshot: &snapshot,
@@ -441,6 +469,7 @@ impl Dai<'_> {
             endpoint_sites,
             collections,
             gaps,
+            cut_pairs,
             options,
             check_settings,
             accounts: AccountReads::new(&snapshot, customer),
@@ -629,10 +658,24 @@ impl Dai<'_> {
         } else {
             None
         };
-        let gap_causes = gap_causes(context, &site, from, to);
-        if !gap_causes.is_empty() {
+        let mut gap_causes = gap_causes(context, &site, from, to);
+        let left_out =
+            self.slots_left_out_at(snapshot, view, &context.cut_pairs, &site, (from, to))?;
+        let is_cut = !left_out.is_empty();
+        if !gap_causes.is_empty() || (is_cut && kind == DaiSubjectKind::Ip) {
             kind = DaiSubjectKind::EvidenceGap;
         }
+        gap_causes.extend(
+            left_out
+                .into_iter()
+                .map(|slots| DaiGapCause::ObservationsLeftOut {
+                    sensor: slots.sensor,
+                    kind: slots.kind,
+                    start: slots.start,
+                    end: slots.end,
+                    left_out: slots.left_out,
+                }),
+        );
 
         let explanation = if context.options.with_explanation {
             // A time lists the evidence up to it, a window the evidence in
@@ -660,8 +703,11 @@ impl Dai<'_> {
             None
         };
 
-        let mut disputed = false;
-        if let Some(device) = devices.first()
+        // What was left out may have shown another device, so nothing makes the answer
+        // certain.
+        let mut disputed = is_cut;
+        if !disputed
+            && let Some(device) = devices.first()
             && let Some(row) = Self::value_in::<DeviceRow>(
                 snapshot,
                 &self.devices,
@@ -1004,6 +1050,9 @@ fn ip_answer(
 /// Computes device certainty centrally. `static_ip` tells whether the reports of
 /// the device's endpoints make the answer certain, whatever started its bindings.
 ///
+/// `disputed` tells whether the answer is uncertain anyway: because of a conflict over
+/// an identifier of the device, or as observations were left out of a slot asked about.
+///
 /// Neither makes an answer certain that rests on a binding started by evidence
 /// with a MAC endpoints of several devices had, if whose it was is not decided.
 fn certainty(
@@ -1058,7 +1107,7 @@ fn site_name(view: &CustomerView, site: &str) -> Option<String> {
 }
 
 /// Returns the causes of an evidence gap of an item at `site` over
-/// `[from, to]` (a time `t` is `[t, t]`).
+/// `[from, to]` (a time `t` is `[t, t]`), whatever it would answer without them.
 fn gap_causes(context: &ResolveContext<'_>, site: &str, from: i64, to: i64) -> Vec<DaiGapCause> {
     let view = &context.view;
     let mut causes = Vec::new();

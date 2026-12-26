@@ -25,10 +25,11 @@
 //!   first cursor time, last move to another customer, last removal of its node)
 //!   of each sensor, keyed by sensor name; see `sensor_move` and `lost_sensor`.
 //!
-//! Thirteen more hold the observations agents send and the agents' read
+//! Fifteen more hold the observations agents send and the agents' read
 //! positions; see `cursor` (the restore generation and the cursors),
 //! `observation` (storing a send), `lost_sensor` (what a customer keeps of a
-//! sensor it lost) and `retention` (which is applied in steps):
+//! sensor it lost), `cut_slot` (what agents left out) and `retention` (which is applied
+//! in steps):
 //!
 //! - `dai meta`: the restore generation, under a fixed key;
 //! - `dai cursors`: the cursor, read floor, confirmed slots, re-extract
@@ -42,6 +43,11 @@
 //! - `dai sensor departures`: since when a customer had a sensor that it lost, and
 //!   the last record time of the sensor then and whether it was recent, keyed by
 //!   (customer, sensor, time of the loss);
+//! - `dai cut slots`: the slots of each customer of which an agent left observations
+//!   out because of a limit, with how many and the start of what was counted, keyed by
+//!   (customer, sensor, kind, slot start);
+//! - `dai cut slot notices`: when the change feed last got a change about the cut
+//!   slots of a customer's (sensor, kind), keyed by (customer, sensor, kind);
 //! - `dai sensor kind receipts`: when each (sensor, kind) last stored an
 //!   observation, and the customer it was stored for, for which alone the row
 //!   counts; see `kind_receipt`;
@@ -115,8 +121,9 @@
 //! Two more hold what changed across a customer, for a reader that follows
 //! it: new devices, changes of their type, OS family and roles, new services
 //! and SSH server software versions, the first use of a device by an account,
-//! the coverage alerts of its sites and the devices and members of privileged
-//! groups that came to match a check; see `change_feed`:
+//! the coverage alerts of its sites, the devices and members of privileged
+//! groups that came to match a check and the observations agents left out; see
+//! `change_feed`:
 //!
 //! - `dai change feed`: each change with the times it was recorded and
 //!   observed, keyed by (customer, sequence number);
@@ -391,6 +398,7 @@ mod conflict;
 mod context;
 mod coverage;
 mod cursor;
+mod cut_slot;
 mod device;
 mod device_read;
 mod device_retention;
@@ -497,6 +505,7 @@ pub use self::coverage::{
     DaiCoverageDay, DaiIpv6Network, DaiIpv6Visibility, DaiSiteCoverage, DaiSubnetCoverage,
 };
 pub(crate) use self::cursor::{is_marked_restored, mark_restored};
+pub use self::cut_slot::{DAI_CUT_SLOTS_MAX_ENTRIES, DaiCutSlots};
 pub use self::device_read::{
     DAI_DEVICES_BY_ID_MAX_IDS, DAI_SEARCH_MAX_MATCHES, DaiActivity, DaiAliasReason, DaiBindingSpan,
     DaiChangeKind, DaiChangeOp, DaiChangeReason, DaiChangeSource, DaiCurrentIp, DaiDeviceAlias,
@@ -1744,7 +1753,10 @@ impl<D: rocksdb::DBAccess> DaiRead for Snapshot<'_, D> {
         opts: rocksdb::ReadOptions,
         mode: IteratorMode,
     ) -> Box<dyn Iterator<Item = Result<RawRow, rocksdb::Error>> + 's> {
-        Box::new(self.iterator_cf_opt(map.cf, opts, mode))
+        let rows = self.iterator_cf_opt(map.cf, opts, mode);
+        #[cfg(test)]
+        let rows = rows.inspect(|_| snapshot_reads::note_row());
+        Box::new(rows)
     }
 
     fn value(&self, map: &Map<'_>, key: &[u8]) -> Result<Option<Vec<u8>>, rocksdb::Error> {
@@ -1754,11 +1766,14 @@ impl<D: rocksdb::DBAccess> DaiRead for Snapshot<'_, D> {
     }
 }
 
-/// The rows a thread reads by their keys from a [`Snapshot`], for tests of how
-/// often one is read.
+/// The rows a thread reads from a [`Snapshot`], by their keys and by iterators, for
+/// tests of how often one is read and of how many are.
 #[cfg(test)]
 pub(crate) mod snapshot_reads {
-    use std::{cell::RefCell, ptr};
+    use std::{
+        cell::{Cell, RefCell},
+        ptr,
+    };
 
     use rocksdb::ColumnFamily;
 
@@ -1768,6 +1783,19 @@ pub(crate) mod snapshot_reads {
     thread_local! {
         /// The reads of the thread, while they are noted.
         static NOTED: RefCell<Option<Vec<Read>>> = const { RefCell::new(None) };
+        /// How many rows the iterators of the thread have returned.
+        static ITERATED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note_row() {
+        ITERATED.set(ITERATED.get() + 1);
+    }
+
+    /// Returns what `read` returns, with how many rows its iterators returned.
+    pub(crate) fn iterated<T>(read: impl FnOnce() -> T) -> (T, usize) {
+        let before = ITERATED.get();
+        let result = read();
+        (result, ITERATED.get() - before)
     }
 
     pub(super) fn note(cf: &ColumnFamily, key: &[u8]) {
@@ -1816,6 +1844,8 @@ pub(crate) struct Dai<'d> {
     send_parts: Map<'d>,
     sensor_gaps: Map<'d>,
     sensor_departures: Map<'d>,
+    cut_slots: Map<'d>,
+    cut_slot_notices: Map<'d>,
     sensor_kind_receipts: Map<'d>,
     counters: Map<'d>,
     earliest_pending: Map<'d>,
@@ -1940,6 +1970,8 @@ impl<'d> Dai<'d> {
             send_parts: Map::open(db, super::DAI_SEND_PARTS)?,
             sensor_gaps: Map::open(db, super::DAI_SENSOR_GAPS)?,
             sensor_departures: Map::open(db, super::DAI_SENSOR_DEPARTURES)?,
+            cut_slots: Map::open(db, super::DAI_CUT_SLOTS)?,
+            cut_slot_notices: Map::open(db, super::DAI_CUT_SLOT_NOTICES)?,
             sensor_kind_receipts: Map::open(db, super::DAI_SENSOR_KIND_RECEIPTS)?,
             counters: Map::open(db, super::DAI_COUNTERS)?,
             earliest_pending: Map::open(db, super::DAI_EARLIEST_PENDING)?,
@@ -3183,8 +3215,10 @@ impl<'d> Dai<'d> {
         self.delete_customer_endpoint_rows(customer_id)?;
         // Nor does the store of a detection event add a port once they are gone.
         self.delete_prefix(&self.host_port_alerts, &customer_key(customer_id))?;
-        // Nor does a store or the move of a sensor add a gap then.
+        // Nor does a store or the move of a sensor add a gap then, nor a store a cut
+        // slot.
         self.delete_sensor_gap_rows(customer_id)?;
+        self.delete_cut_slot_rows(customer_id)?;
         // An evaluation of the checks stops once the DAI settings are gone,
         // so none adds a row after this.
         self.delete_customer_checks(customer_id)
@@ -3245,9 +3279,10 @@ impl<'d> Dai<'d> {
     /// increments the guard this reads for update, so one that commits during
     /// this transaction makes it conflict, and one that would commit after it
     /// finds the guard changed and then no settings. An evaluation of the
-    /// checks does not take the guard: one that commits during this transaction can
-    /// leave a change, which the next step of the deletion removes with the rest of
-    /// the device tables, and one that would commit after it finds no settings.
+    /// checks does not take the guard, and a store of observations only reads it: one
+    /// that commits during this transaction can leave a change, which the next step of
+    /// the deletion removes with the rest of the device tables, and one that would
+    /// commit after it finds no settings.
     fn delete_customer_rows(&self, customer_id: u32) -> Result<()> {
         self.write(|txn| {
             let key = customer_key(customer_id);

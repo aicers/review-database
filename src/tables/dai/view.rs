@@ -188,6 +188,8 @@ pub(super) struct CustomerView {
     /// the active query targets and the collection status, which read this.
     /// `multi_site`, `single_site` and `histories` count them.
     sensors: BTreeMap<String, Known>,
+    /// The customer's storage sensors.
+    storage: BTreeSet<String>,
     /// Whose each sensor is now.
     owners: SensorOwners,
     /// The times in which the customer had a sensor it lost, in the order of
@@ -298,6 +300,19 @@ impl CustomerView {
             .is_some_and(|known| known.contains(time))
     }
 
+    /// Returns whether `time` is one in which the customer had `sensor` and that is
+    /// over: `sensor` is not the customer's now, or was another's since.
+    fn is_past(&self, sensor: &str, time: i64) -> bool {
+        !self.owners.belongs_to(sensor, self.customer) || time < self.owners.since(sensor)
+    }
+
+    /// Returns whether a row of the customer about `sensor` at `time` is left out
+    /// because `sensor` is a storage sensor: one it is now, and has been the
+    /// customer's since that time.
+    pub(super) fn is_storage_at(&self, sensor: &str, time: i64) -> bool {
+        self.storage.contains(sensor) && !self.is_past(sensor, time)
+    }
+
     /// Returns whether a sensor assigned as `row` says, or to the default site
     /// if there is none, belongs to `site`: its own site is `site`, or a
     /// channel of it is in `site`.
@@ -364,7 +379,7 @@ impl CustomerView {
 
     /// Returns whether `sensor` was assigned to `site`, by its own site or by a
     /// channel, at some time of `[from, to)`, whether or not it was the customer's.
-    fn assigned_to_during(&self, sensor: &str, site: &str, from: i64, to: i64) -> bool {
+    pub(super) fn assigned_to_during(&self, sensor: &str, site: &str, from: i64, to: i64) -> bool {
         if from >= to {
             return false;
         }
@@ -615,6 +630,7 @@ impl Dai<'_> {
             multi_site,
             single_site,
             sensors,
+            storage: names.storage,
             owners,
             departures,
             internal,
@@ -835,8 +851,7 @@ impl Dai<'_> {
         let mut gaps = Vec::new();
         for (key, value) in Self::scan(&self.sensor_gaps, snapshot, &customer_key(view.customer))? {
             let (sensor, kind, start) = decode_gap_key(&key)?;
-            let is_past = !view.owners.belongs_to(&sensor, view.customer)
-                || start < view.owners.since(&sensor);
+            let is_past = view.is_past(&sensor, start);
             if is_past || view.has_sensor(&sensor) {
                 let row: GapRow = super::super::deserialize(&value)?;
                 gaps.push(Gap {
@@ -1113,6 +1128,7 @@ mod tests {
             multi_site: true,
             single_site: None,
             sensors: known(i64::MIN, None),
+            storage: BTreeSet::new(),
             owners: SensorOwners::default(),
             departures: Vec::new(),
             internal: Vec::new(),

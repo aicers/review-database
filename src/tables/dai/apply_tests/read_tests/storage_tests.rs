@@ -67,7 +67,8 @@ impl Answers {
             .iter()
             .map(|cause| match cause {
                 DaiGapCause::AfterComparedTime { sensor, .. }
-                | DaiGapCause::SkippedByCatchup { sensor, .. } => sensor.as_str(),
+                | DaiGapCause::SkippedByCatchup { sensor, .. }
+                | DaiGapCause::ObservationsLeftOut { sensor, .. } => sensor.as_str(),
             })
             .collect()
     }

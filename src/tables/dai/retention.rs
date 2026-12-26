@@ -307,6 +307,7 @@ impl Dai<'_> {
             }
             Place::Gaps => {
                 self.expire_sensor_gaps(starts)?;
+                self.expire_cut_slots(now, starts)?;
                 Place::HostRows
             }
             Place::HostRows => {

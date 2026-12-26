@@ -81,7 +81,7 @@ fn compared_cause(f: &Fixture, item: DaiResolveItem) -> Option<(String, DaiCompa
             value,
             time,
         } => Some((sensor, value, time)),
-        DaiGapCause::SkippedByCatchup { .. } => None,
+        DaiGapCause::SkippedByCatchup { .. } | DaiGapCause::ObservationsLeftOut { .. } => None,
     })
 }
 
@@ -3164,6 +3164,7 @@ fn certainty_reads_actual_evidence_conflicts_and_fixed_ips() {
 
 mod channel_tests;
 mod conflict_tests;
+mod cut_slot_tests;
 mod disabled_tests;
 mod endpoint_tests;
 mod enrichment_tests;

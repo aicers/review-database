@@ -94,18 +94,18 @@ pub use self::dai::{
     DAI_ACCOUNT_CHANGE_MAX_ROWS, DAI_ACCOUNT_HISTORY_MAX_ROWS, DAI_ACCOUNT_LOGON_DAYS,
     DAI_ACCOUNT_LOGON_MAX_ROWS, DAI_ACCOUNT_SEARCH_MIN_CHARS, DAI_ACCOUNTS_BY_ID_MAX_IDS,
     DAI_APPLY_DEFAULT_MAX_COUNT, DAI_CHANGE_FEED_MAX_EXAMINED, DAI_CHANGE_FEED_MAX_LIMIT,
-    DAI_CONTEXT_EDIT_MAX_DEVICES, DAI_COVERAGE_MAX_SUBNETS, DAI_DEVICE_MAX_TAGS,
-    DAI_DEVICES_BY_ID_MAX_IDS, DAI_ENDPOINT_MISSING_MAX_DAYS, DAI_ENDPOINT_MISSING_MIN_DAYS,
-    DAI_EXPLANATION_EVIDENCE_ROWS, DAI_HOST_APPLY_DEFAULT_MAX_COUNT, DAI_HOST_READ_MAX_LIMIT,
-    DAI_IMPORT_MAX_ROWS, DAI_IPV6_NETWORKS_MAX, DAI_LOGON_SESSION_MAX_ROWS,
-    DAI_MERGE_DEFAULT_MAX_COUNT, DAI_NAMES_BY_ID_MAX_IDS, DAI_NETWORK_SITES_MAX_ROWS,
-    DAI_OWNER_MAX_CHARS, DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS, DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS,
-    DAI_PROCESS_MAX_ENDPOINTS, DAI_RESOLVE_MAX_ITEMS, DAI_SEARCH_MAX_ACCOUNTS,
-    DAI_SEARCH_MAX_MATCHES, DAI_SELF_REPORT_MAX_DEVICES, DAI_SERVER_RANGES_MAX,
-    DAI_STATE_CHANGE_MAX_DEVICES, DAI_TAG_MAX_CHARS, DAI_UNKNOWN_SITE_MAX_NETWORKS,
-    DaiAccountBinding, DaiAccountChange, DaiAccountChangeKey, DaiAccountChangeKind,
-    DaiAccountChangeOrigin, DaiAccountDetail, DaiAccountDeviceSession, DaiAccountError,
-    DaiAccountEvidenceSource, DaiAccountFilter, DaiAccountGroup, DaiAccountKind,
+    DAI_CONTEXT_EDIT_MAX_DEVICES, DAI_COVERAGE_MAX_SUBNETS, DAI_CUT_SLOTS_MAX_ENTRIES,
+    DAI_DEVICE_MAX_TAGS, DAI_DEVICES_BY_ID_MAX_IDS, DAI_ENDPOINT_MISSING_MAX_DAYS,
+    DAI_ENDPOINT_MISSING_MIN_DAYS, DAI_EXPLANATION_EVIDENCE_ROWS, DAI_HOST_APPLY_DEFAULT_MAX_COUNT,
+    DAI_HOST_READ_MAX_LIMIT, DAI_IMPORT_MAX_ROWS, DAI_IPV6_NETWORKS_MAX,
+    DAI_LOGON_SESSION_MAX_ROWS, DAI_MERGE_DEFAULT_MAX_COUNT, DAI_NAMES_BY_ID_MAX_IDS,
+    DAI_NETWORK_SITES_MAX_ROWS, DAI_OWNER_MAX_CHARS, DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS,
+    DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS, DAI_PROCESS_MAX_ENDPOINTS, DAI_RESOLVE_MAX_ITEMS,
+    DAI_SEARCH_MAX_ACCOUNTS, DAI_SEARCH_MAX_MATCHES, DAI_SELF_REPORT_MAX_DEVICES,
+    DAI_SERVER_RANGES_MAX, DAI_STATE_CHANGE_MAX_DEVICES, DAI_TAG_MAX_CHARS,
+    DAI_UNKNOWN_SITE_MAX_NETWORKS, DaiAccountBinding, DaiAccountChange, DaiAccountChangeKey,
+    DaiAccountChangeKind, DaiAccountChangeOrigin, DaiAccountDetail, DaiAccountDeviceSession,
+    DaiAccountError, DaiAccountEvidenceSource, DaiAccountFilter, DaiAccountGroup, DaiAccountKind,
     DaiAccountKindSource, DaiAccountListRow, DaiAccountMatch, DaiAccountMatchKey,
     DaiAccountPrivilege, DaiAccountsByIdError, DaiActiveAnswer, DaiActiveQueryEnabledSite,
     DaiActiveQueryError, DaiActiveQueryKind, DaiActiveQueryKindCounts, DaiActiveQueryMdns,
@@ -118,19 +118,20 @@ pub use self::dai::{
     DaiCollectionStatus, DaiComparedValue, DaiConfigError, DaiConflict, DaiConflictKey,
     DaiConflictState, DaiCoverage, DaiCoverageCounts, DaiCoverageDay,
     DaiCriticalWithoutOwnerSettings, DaiCriticality, DaiCurrentIp, DaiCursorLag, DaiCustomerChecks,
-    DaiDailyCount, DaiDecidingBinding, DaiDeviceAlias, DaiDeviceBinding, DaiDeviceChange,
-    DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit, DaiDeviceDetail, DaiDeviceEndpoint,
-    DaiDeviceError, DaiDeviceFilter, DaiDeviceHost, DaiDeviceIdentifier, DaiDeviceListRow,
-    DaiDeviceLogon, DaiDeviceLogonKey, DaiDeviceName, DaiDeviceOccupancyError, DaiDeviceTag,
-    DaiDevicesByIdError, DaiDhcpFingerprint, DaiDomainController, DaiDuplicateCandidate,
-    DaiDuplicateCandidateError, DaiDuplicateCandidatePageKey, DaiDuplicateCandidateState,
-    DaiDuplicateDevice, DaiDuplicateEvidence, DaiEarlierIdentifier, DaiEarlierOwner,
-    DaiEndpointAddress, DaiEndpointDailyCount, DaiEndpointHardware, DaiEndpointMissingSettings,
-    DaiEndpointReport, DaiEndpointReportTimes, DaiEndpointResolveAnswer, DaiEndpointResolveItem,
-    DaiEolOsSettings, DaiEvidenceRef, DaiEvidenceSource, DaiExplanation, DaiFeedAccount,
-    DaiFeedChange, DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder,
-    DaiFeedPage, DaiFeedRequest, DaiFieldChange, DaiFingerprintExport, DaiFingerprintExportRow,
-    DaiFingerprintKind, DaiFingerprintLabel, DaiFingerprintLabelError, DaiFingerprintLabelFields,
+    DaiCutSlots, DaiDailyCount, DaiDecidingBinding, DaiDeviceAlias, DaiDeviceBinding,
+    DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit, DaiDeviceDetail,
+    DaiDeviceEndpoint, DaiDeviceError, DaiDeviceFilter, DaiDeviceHost, DaiDeviceIdentifier,
+    DaiDeviceListRow, DaiDeviceLogon, DaiDeviceLogonKey, DaiDeviceName, DaiDeviceOccupancyError,
+    DaiDeviceTag, DaiDevicesByIdError, DaiDhcpFingerprint, DaiDomainController,
+    DaiDuplicateCandidate, DaiDuplicateCandidateError, DaiDuplicateCandidatePageKey,
+    DaiDuplicateCandidateState, DaiDuplicateDevice, DaiDuplicateEvidence, DaiEarlierIdentifier,
+    DaiEarlierOwner, DaiEndpointAddress, DaiEndpointDailyCount, DaiEndpointHardware,
+    DaiEndpointMissingSettings, DaiEndpointReport, DaiEndpointReportTimes,
+    DaiEndpointResolveAnswer, DaiEndpointResolveItem, DaiEolOsSettings, DaiEvidenceRef,
+    DaiEvidenceSource, DaiExplanation, DaiFeedAccount, DaiFeedChange, DaiFeedChangeKind,
+    DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage, DaiFeedRequest,
+    DaiFieldChange, DaiFingerprintExport, DaiFingerprintExportRow, DaiFingerprintKind,
+    DaiFingerprintLabel, DaiFingerprintLabelError, DaiFingerprintLabelFields,
     DaiFingerprintPageKey, DaiFollowedSite, DaiFollowingPolicy, DaiGapCause, DaiGradeFloor,
     DaiHostAdministrator, DaiHostAdministrators, DaiHostBacklog, DaiHostCollectionStatus,
     DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause, DaiHostPage, DaiHostPort,
@@ -342,6 +343,12 @@ pub(super) const DAI_SENSOR_GAPS: &str = "dai sensor gaps";
 /// The times in which each customer had a sensor it lost, with the last record
 /// time of the sensor then.
 pub(super) const DAI_SENSOR_DEPARTURES: &str = "dai sensor departures";
+/// The slots of each customer of which an agent left observations out, with how
+/// many.
+pub(super) const DAI_CUT_SLOTS: &str = "dai cut slots";
+/// When the change feed of each customer last got a change about the cut slots of a
+/// sensor and observation kind.
+pub(super) const DAI_CUT_SLOT_NOTICES: &str = "dai cut slot notices";
 /// When each sensor and observation kind last stored an observation, and for
 /// which customer.
 pub(super) const DAI_SENSOR_KIND_RECEIPTS: &str = "dai sensor kind receipts";
@@ -720,7 +727,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 209] = [
+pub(crate) const MAP_NAMES: [&str; 211] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -814,6 +821,8 @@ pub(crate) const MAP_NAMES: [&str; 209] = [
     DAI_SEND_PARTS,
     DAI_SENSOR_GAPS,
     DAI_SENSOR_DEPARTURES,
+    DAI_CUT_SLOTS,
+    DAI_CUT_SLOT_NOTICES,
     DAI_SENSOR_KIND_RECEIPTS,
     DAI_COUNTERS,
     DAI_EARLIEST_PENDING,

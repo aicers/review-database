@@ -178,6 +178,66 @@
 //! node table names the sensor for exactly one customer; a name it gives
 //! for no customer, or for two or more, is not a *customer sensor*.
 //!
+//! ## Observations left out
+//!
+//! An agent limits how many observations it holds. When it reaches a limit it sends
+//! the slot without some of them, and says in each part of the send how many it left
+//! out:
+//!
+//! - [`left_out`](review_protocol::types::DaiObservationBatch::left_out): because of
+//!   a limit over many devices or the whole slot. It isn't known which devices they
+//!   were about, so what is known of any device in that time can be incomplete.
+//! -
+//! [`left_out_one_device`](review_protocol::types::DaiObservationBatch::left_out_one_device):
+//!   only because one device had too many. Those of all others are complete as far as
+//!   this number goes.
+//!
+//! Both are 0 as a rule. They count how often an observation was left out, so only
+//! whether one is 0 is exact. Such a send completes the slot as any other: the cursor
+//! moves on, what was sent is used, and the slot is only marked, as a *cut slot*.
+//!
+//! - **What is stored.** `dai cut slots` has a row for each cut slot of a customer,
+//!   sensor and kind, with the two numbers and the `counted_from` of the send they
+//!   are from. The customer is the one the send was finished for. The transaction
+//!   that finishes the send writes the row. There is none for a kind the customer has
+//!   off.
+//! - **Several sends of a slot.** A later send adds its observations to what the
+//!   earlier ones stored. So the numbers with the earlier `counted_from` are kept, and
+//!   of two sends with the same one those with the smaller `left_out`, or if that is
+//!   equal, with the smaller `left_out_one_device`. The numbers of one send always stay
+//!   together. A send with both numbers 0 deletes the row if its `counted_from` is not
+//!   later than the one in it, and leaves no trace otherwise: if one that left
+//!   something out comes after it, the row is written.
+//! - **Answers.** Only a row with a `left_out` above 0 of a gap kind (see
+//!   [`Store::dai_resolve`]) changes an answer, one whose time or window overlaps the
+//!   slot, at a site the sensor belonged to then. A device stays the answer, with low
+//!   certainty. An ambiguous answer stays as it is. An answer that is only the IP
+//!   address becomes an evidence gap with the same subject. The explanation has the
+//!   cause [`DaiGapCause::ObservationsLeftOut`] in each case. No other read of devices
+//!   depends on cut slots, [`Store::dai_device_occupancies`] and
+//!   [`Store::dai_resolve_endpoints`] included.
+//! - **Collection status.** [`DaiCollectionStatus::cut_slots`] lists those of the last
+//!   30 days, of all kinds and with either number.
+//! - **Change feed.** When the `left_out` of a slot goes from 0, or from no row, to
+//!   above 0, the change
+//!   [`ObservationsLeftOut`](crate::DaiFeedChange::ObservationsLeftOut) is written in
+//!   the same transaction, unless the customer got one for the same sensor and kind
+//!   less than 24 hours from `now`. `dai cut slot notices` keeps when that was.
+//! - **Whose they are.** The customer in the key alone decides it, also for a sensor
+//!   that moved to another customer or that no site lists. Those of a sensor are left
+//!   out, as its catch-up gaps are, as long as it is a storage sensor of the customer.
+//! - **Retention.** A cut slot is deleted once it ended before the customer's history
+//!   period, and the time of a change once it is older than 24 hours.
+//!   [`Store::delete_dai_customer`] deletes both of the customer.
+//!
+//! An online restore refuses an older backup, which lacks the two tables. The sends
+//! that releases up to 0.107.0 stored in `dai slot sends` have no such numbers. They are
+//! not converted, and reading one is an error or gives wrong values, so that
+//! [`Store::store_dai_observations`] fails for another part of it and the step of
+//! [`Store::apply_dai_retention_step`] that comes to the sends can fail each time.
+//! Deleting the rows of the `dai slot sends` and `dai send parts` tables once, when
+//! updating, resolves this. A send that was not finished is then sent again.
+//!
 //! ## Moving a sensor to another customer
 //!
 //! A sensor name *moves* when a write of a node gives it to another customer than
@@ -213,6 +273,8 @@
 //!   those before it. A late subnet names the customer it was reported for, and
 //!   widens only the ranges of that one, also after another node takes over the
 //!   name.
+//! - **Cut slots** name the customer they were stored for, which goes on reading them.
+//!   The new customer reads only its own.
 //! - **Pending observations and summaries** name the customer they belong to. A
 //!   pending one of another customer than the sensor has now is deleted unapplied,
 //!   and a summary of another customer is replaced, never merged with.
@@ -1593,8 +1655,8 @@
 //! Confirmed reports make an answer of [`Store::dai_resolve`] certain, whatever
 //! kind of evidence started its bindings, if all of these hold:
 //!
-//! - bindings of one device cover the whole time or window, and neither a conflict
-//!   nor an evidence gap makes the answer uncertain;
+//! - bindings of one device cover the whole time or window, and neither a conflict,
+//!   an evidence gap nor a slot with observations left out makes the answer uncertain;
 //! - confirmed rows of that device's endpoints cover the address from 1 hour
 //!   before the start to 1 hour after the end, without a gap of more than 1 hour.
 //!   Only if the time 1 hour after the end is later than "now", it is enough that
@@ -2359,8 +2421,8 @@
 //!   the next two changes.
 //! - **`bound`** is, inside the window, whether the subject [`Store::dai_resolve`] gives
 //!   for the IP and time is the device, asked in the policy's site at the end of the
-//!   window. An evidence gap does not matter if its subject is the device. Outside the
-//!   window it is false.
+//!   window. An evidence gap does not matter if its subject is the device, nor do
+//!   observations left out. Outside the window it is false.
 //! - **`shared_adapter`** is that of the binding that gave the time; see "MACs several
 //!   devices share". The time between two bindings goes with the binding whose device gets
 //!   it, by rule 5 with the earlier one. The time of a fixed device without a binding has
@@ -2575,8 +2637,8 @@
 //!   has 180 days, and turning device identification off changes nothing.
 //! - Observation summaries are kept by sensor, and follow the sensor's current
 //!   customer. Those of a sensor without one, or whose name two customers have,
-//!   are kept for 180 days. A catch-up gap follows the customer it belongs to, also
-//!   if the sensor is another customer's now.
+//!   are kept for 180 days. A catch-up gap and a slot with observations left out
+//!   follow the customer they belong to, also if the sensor is another customer's now.
 //! - A [`DaiRetentionRun`] reads the periods once, in its first step, and keeps
 //!   them for all others; a save during the run, also between two steps, counts
 //!   from the next run. Only if a backup is restored during the run does it start
@@ -2602,7 +2664,7 @@
 //! therefore never finds a smaller one appear later, and a store restored
 //! from a backup continues above the numbers it gave before.
 //!
-//! The changes of [`DaiFeedChange`](crate::DaiFeedChange) are of twelve kinds. Nine are
+//! The changes of [`DaiFeedChange`](crate::DaiFeedChange) are of thirteen kinds. Nine are
 //! written by [`Store::apply_dai_slot`]: a new device, a change of a device's
 //! type, OS family or roles, a new service, a new version of SSH server
 //! software, the first use of a device by an account, one kind for
@@ -2610,18 +2672,20 @@
 //! [`Store::apply_dai_host_observations`] writes too, and `ConflictOpened`, a
 //! conflict created or joined by another device.
 //! [`Store::process_dai_endpoints`] writes `ConflictOpened` and the changes of
-//! the type, the OS family and the roles too. Two, `CoverageLow` and
-//! `CoverageRecovered`, are written by [`Store::evaluate_dai_coverage`], and
+//! the type, the OS family and the roles too. One, `ObservationsLeftOut`, is written
+//! by [`Store::store_dai_observations`]; see "Observations left out". Two,
+//! `CoverageLow` and `CoverageRecovered`, are written by
+//! [`Store::evaluate_dai_coverage`], and
 //! the last one, `CheckMatched`, by [`Store::evaluate_dai_checks`]. The
-//! functions say when. A change of that kind is about a device, or, as
+//! functions say when. A change of the last kind is about a device, or, as
 //! `AccountCheckMatched`, about an account: a member that was added to a privileged
 //! group. The latter names no device, holds the SID of the group and no other, and
 //! says so if the account of the member is not known. A change made by an operator, an import, a merge, a
 //! split, retention, the recompute after a pack change or that of expired
 //! self-reports is not in the feed, although a check a device matches because of
 //! one is. Nothing is in it of the customer's first 7 days after device
-//! identification was last turned on, except `ConflictOpened`, which is written
-//! then too. The feed starts
+//! identification was last turned on, except `ConflictOpened` and
+//! `ObservationsLeftOut`, which are written then too. The feed starts
 //! empty and is not filled from the change histories. It keeps a change for
 //! the customer's history period after it was recorded, and the last number
 //! for as long as the customer exists. Only the first use of a device by a logon
@@ -3211,7 +3275,8 @@ impl Store {
     /// Turning `device_account_identification` on starts a learning period
     /// of 7 days, in which observations write nothing to the customer's
     /// change feed except `ConflictOpened` (see
-    /// [`apply_dai_slot`](Self::apply_dai_slot)), nor do new matches of the
+    /// [`apply_dai_slot`](Self::apply_dai_slot)) and `ObservationsLeftOut` (see
+    /// [`store_dai_observations`](Self::store_dai_observations)), nor do new matches of the
     /// checks (see [`evaluate_dai_checks`](Self::evaluate_dai_checks)), and no
     /// coverage alert moves. Turning an observation kind on starts none.
     ///
@@ -4100,10 +4165,11 @@ impl Store {
     /// [`put_endpoint_detection_event`](Self::put_endpoint_detection_event) records no
     /// more once the settings are gone, its catch-up gaps of every sensor, also one
     /// that belongs to another customer now, with the times in which it had the
-    /// sensors it lost, and the matches, of devices and of members of
-    /// privileged groups, and states of its checks. The approval of an endpoint
-    /// stores its VDI state whatever the settings, so the customer's deletion
-    /// job, which refuses approvals, is to be created before this is called.
+    /// sensors it lost, its slots with observations left out, likewise of every
+    /// sensor, with the times of the changes about them, and the matches, of devices
+    /// and of members of privileged groups, and states of its checks. The approval of
+    /// an endpoint stores its VDI state whatever the settings, so the customer's
+    /// deletion job, which refuses approvals, is to be created before this is called.
     /// An evaluation racing the transaction that deletes the settings
     /// conflicts with it, and then finds device identification off. A split
     /// ([`split_dai_device`](Self::split_dai_device)) or a merge
@@ -4241,14 +4307,15 @@ impl Store {
     /// 5. If the send has earlier parts whose part count, check values or
     ///    send metadata differ from this part's, the send and its staged
     ///    parts are deleted, and the outcome is [`DaiStoreOutcome::Resync`].
+    ///    The numbers of observations left out are among the metadata.
     /// 6. Until the last missing part arrives, the part is staged and the
     ///    outcome is [`DaiStoreOutcome::Staged`].
     /// 7. The last missing part finishes the send: its observations are
     ///    filtered and stored, the catch-up skip, the re-extract mark, the
     ///    cursor (with the record that a send of the batch kind has finished
-    ///    since the cursor row was created), the catch-up gaps, the
-    ///    late-slot marks and the sensor's state are updated, and the
-    ///    outcome is [`DaiStoreOutcome::Stored`]
+    ///    since the cursor row was created), the catch-up gaps, the record of
+    ///    what the agent left out of the slot, the late-slot marks and the sensor's
+    ///    state are updated, and the outcome is [`DaiStoreOutcome::Stored`]
     ///    with the marks assigned to the late slots. An observation of a slot
     ///    that started more than 7 days before `now` widens the summary
     ///    instead of a per-slot row, first folding into it the slot's
@@ -4266,6 +4333,12 @@ impl Store {
     /// activity recorded, at the site its channel had at the slot start, or that
     /// of the sensor if it names none or one that no site listed then; see
     /// "Channels of observations" in the module documentation of `dai`.
+    ///
+    /// A send with a number of observations left out above 0 is stored as any other,
+    /// and what it left out is recorded with the slot, unless the customer has the kind
+    /// off. If `left_out` is above 0, the customer's change feed can get an
+    /// [`ObservationsLeftOut`](crate::DaiFeedChange::ObservationsLeftOut) in the same
+    /// transaction. See "Observations left out" in the module documentation of `dai`.
     ///
     /// Finishing a send filters out, one at a time, each observation whose
     /// body variant is not of the batch kind; whose first or last seen time,
@@ -4350,7 +4423,8 @@ impl Store {
     /// The *history period* of a customer is its
     /// [`DaiSettings::history_retention_days`], 180 days without stored
     /// settings, whether device identification is on or off. A row belongs to
-    /// the customer in its key, as a catch-up gap does, whoever has the sensor now.
+    /// the customer in its key, as a catch-up gap and a slot with observations left out
+    /// do, whoever has the sensor now.
     /// A summary has only a sensor in its
     /// key and belongs to the sensor's current customer; if the sensor has none,
     /// or two customers have its name, the period is 180 days.
@@ -4370,9 +4444,10 @@ impl Store {
     /// sends created more than one day ago, finished or not, with their
     /// staged parts; removes the re-extract marks whose slot started more
     /// than 30 days ago; and deletes the summaries and address activity last
-    /// seen, and the catch-up gaps that ended and the times in which a customer
-    /// had a sensor it lost that ended, longer ago than the history
-    /// period, and the counters (the per-server and per-endpoint refused
+    /// seen, and the catch-up gaps, the slots with observations left out and the times
+    /// in which a customer had a sensor it lost that ended, longer ago than the history
+    /// period, the times of the last changes about observations left out that are older
+    /// than 24 hours, and the counters (the per-server and per-endpoint refused
     /// account creations, the logons not counted for want of a device and the
     /// numbers of the ranges of `dai host ranges` included), range blocks, range
     /// subnets and range days
@@ -5916,7 +5991,9 @@ impl Store {
     /// reproduces the same expiry.
     ///
     /// **Evidence gap.** An item is a [`DaiSubjectKind::EvidenceGap`], with
-    /// the subject id the evidence so far gives, when either holds:
+    /// the subject id the evidence so far gives, when either of these holds, or, if it
+    /// would be answered with the IP address, when observations were left out (see
+    /// below):
     ///
     /// - `t` (a window's `to`) is after its site's compared time at that
     ///   time. The *gap kinds* are O1, O4 and O5, and each of O20, O27 and
@@ -5958,8 +6035,27 @@ impl Store {
     /// it. See "Whose the state and the gaps of a sensor are" in the module
     /// documentation of `dai`.
     ///
-    /// Storage sensors are left out of both: neither their values nor their
-    /// catch-up gaps make an evidence gap, even if a site lists them. They
+    /// **Observations left out.** The agent can have left observations out of a slot
+    /// because of a limit over many devices or the whole slot
+    /// ([`left_out`](review_protocol::types::DaiObservationBatch::left_out) above 0). If
+    /// `t` (a part of the window) lies in such a slot of the customer, of a pair of a gap
+    /// kind of a sensor that belonged at that time to the item's site, by its own site or
+    /// by a channel, then
+    ///
+    /// - a device stays the answer, but with low certainty whatever would make it high;
+    /// - an ambiguous answer stays as it is;
+    /// - an answer that is only the IP address, one declared shared included, becomes an
+    ///   evidence gap with the same subject;
+    /// - an evidence gap by one of the two rules above stays one.
+    ///
+    /// The slots are the customer's by the customer they were stored for alone, whoever
+    /// has the sensor now. Slots with observations left out only because one device had
+    /// too many change no answer. See "Observations left out" in the module
+    /// documentation of `dai`.
+    ///
+    /// Storage sensors are left out of all three: neither their values, their
+    /// catch-up gaps nor the observations left out of their slots change an answer,
+    /// even if a site lists them. They
     /// still decide the site of an item that names them. A sensor name is one
     /// if every sensor agent that gives the customer this name has the role
     /// [`SensorRole::Storage`](crate::SensorRole::Storage), read by
@@ -5971,7 +6067,11 @@ impl Store {
     /// seen within it and at or before `t` (within the window), newest
     /// first, as kind, last seen time and sensor only ("ARP exclusion end"
     /// rows record a close, not evidence, and are not listed, and nor are the
-    /// reports of endpoints); and each cause of an evidence gap. IP and evidence gap explanations also
+    /// reports of endpoints); and each cause of an evidence gap. The slots with
+    /// observations left out are among the causes whatever the answer is, so also of a
+    /// device or an ambiguous answer. Those of one sensor and kind that follow each
+    /// other without a break are one cause, from the first to the last one that the time
+    /// or window overlaps, with their numbers added. IP and evidence gap explanations also
     /// carry active query values valid at `t` (a window's `to`), in kind
     /// order. These values are display-only and do not affect the subject
     /// or evidence sources. No observation body is part of an answer. Account names appear only
@@ -5979,7 +6079,8 @@ impl Store {
     ///
     /// Certainty is always computed. A device has high certainty only if its
     /// bindings cover the whole time or window, without an open or
-    /// acknowledged conflict on any held identifier, none of them was started by
+    /// acknowledged conflict on any held identifier or observations left out as above,
+    /// none of them was started by
     /// evidence whose MAC several devices shared without telling which was using it
     /// (see "MACs several devices share" in the module documentation of `dai`), and
     /// either
@@ -6308,8 +6409,9 @@ impl Store {
 
     /// Returns one page of the customer's change feed: the changes
     /// observations made across its devices and to which devices its accounts
-    /// use, the coverage alerts of its sites and the devices and members of privileged
-    /// groups that came to match a check, by sequence number.
+    /// use, the coverage alerts of its sites, the devices and members of privileged
+    /// groups that came to match a check and the observations agents left out, by
+    /// sequence number.
     ///
     /// The page has up to `request.limit` changes in `request.order`, of the
     /// kinds and recorded times asked for. It starts after `request.from`,
@@ -7198,7 +7300,12 @@ impl Store {
     /// can be in the lists of several sites. Per sensor of the customer it
     /// lists its own current site, not those of its channels, last received
     /// record time, and the cursor and lag (`now` minus the cursor) of each
-    /// kind the customer has on; the customer's catch-up gaps still stored; the daily
+    /// kind the customer has on; the customer's catch-up gaps still stored; the slots
+    /// started within the last 30 days of which observations were left out, of any
+    /// kind and because of any limit, newest first and joined where they follow each
+    /// other, at most
+    /// [`DAI_CUT_SLOTS_MAX_ENTRIES`](crate::DAI_CUT_SLOTS_MAX_ENTRIES) entries, with
+    /// whether there are more; the daily
     /// counts of slots skipped by the catch-up limit, relay DHCP whose site
     /// could not be determined, observations filtered at receipt, observations
     /// not applied and devices O20 (ARP) and O37 (neighbor discovery) did not
@@ -7218,12 +7325,13 @@ impl Store {
     /// meanwhile. For the earlier customer it is no sensor any more, whether or not a
     /// site still lists it or a channel of it: nothing here shows it but the catch-up
     /// gaps, which are the customer's own up to the move, with what the sensor had not
-    /// delivered by then. Its state holds back no waiting target.
+    /// delivered by then, and the slots with observations left out that were stored for
+    /// the customer. Its state holds back no waiting target.
     ///
     /// Storage sensors, as [`dai_resolve`](Self::dai_resolve) tells them, are
-    /// left out of the sensors, the catch-up gaps and each site's receipts,
-    /// quiet sensors and unsent pairs, even if a site lists them, and the
-    /// waiting targets are chosen without them. The daily counts and the
+    /// left out of the sensors, the catch-up gaps, the slots with observations left out
+    /// and each site's receipts, quiet sensors and unsent pairs, even if a site lists
+    /// them, and the waiting targets are chosen without them. The daily counts and the
     /// candidate ranges still include what such a sensor added.
     ///
     /// # Errors
