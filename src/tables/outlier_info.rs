@@ -2,7 +2,7 @@
 
 use std::mem::size_of;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use rocksdb::{Direction, OptimisticTransactionDB};
 use serde::{Deserialize, Serialize};
 
@@ -172,25 +172,29 @@ impl<'d> Table<'d, OutlierInfo> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the `key` is invalid or the database operation fails.
+    /// Returns [`EntryError::NotFound`] inside the error if no entry has the
+    /// `key`. Returns an error if the database operation fails.
     pub fn update_is_saved(&self, key: &Key) -> Result<bool> {
         let key = key.to_bytes();
+        // `retry_stale` repeats what ends in `NotFound`, so a missing entry
+        // leaves it as a value.
         EntryError::retry_stale(|| {
             let Some(old_value) = self.map.get(&key)? else {
-                bail!("key doesn't exist");
+                return Ok(None);
             };
             #[cfg(test)]
             super::run_hook(super::HookPoint::EntryRead, self.map.db);
             let mut value: Value = super::deserialize(old_value.as_ref())?;
             if value.is_saved {
-                return Ok(false);
+                return Ok(Some(false));
             }
             value.is_saved = true;
             let new_value = super::serialize(&value)?;
             self.map
                 .update((&key, old_value.as_ref()), (&key, &new_value))?;
-            Ok(true)
-        })
+            Ok(Some(true))
+        })?
+        .ok_or_else(|| EntryError::NotFound.reading("key doesn't exist"))
     }
 
     #[allow(unused)]
@@ -285,7 +289,14 @@ mod tests {
         }
         let new = create_entry(345, 0, 0, 0, "some sensor", 0., false);
         let new_key = super::Key::from_be_bytes(&new.unique_key()).unwrap();
-        assert!(table.update_is_saved(&new_key).is_err());
+        let error = table.update_is_saved(&new_key).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&crate::EntryError::NotFound));
+        assert_eq!(error.to_string(), "key doesn't exist");
+        assert_eq!(
+            table.iter(Direction::Forward, None).count(),
+            entries.len(),
+            "a refused update stores nothing"
+        );
 
         for entry in &entries {
             let updated_key = super::Key::from_be_bytes(&entry.unique_key()).unwrap();

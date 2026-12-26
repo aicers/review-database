@@ -204,6 +204,19 @@ pub struct HostAddressConflict {
     pub current: Option<IpAddr>,
 }
 
+/// A refusal of a node because another one has a hostname of its profile or
+/// draft profile, in either of its own.
+///
+/// It holds what the caller sent and nothing of the other node, which may
+/// belong to a customer the caller must not see. A name that another node has
+/// is an [`EntryError::Taken`] instead.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("Hostname '{hostname}' is already in use by another node")]
+pub struct HostnameInUse {
+    /// The hostname the caller gave to the node.
+    pub hostname: String,
+}
+
 #[derive(Debug)]
 pub struct Update {
     pub name: Option<String>,
@@ -852,7 +865,10 @@ impl<'d> Table<'d> {
     /// Returns [`EntryError::Empty`] inside the error if the name is empty, and
     /// [`EntryError::Taken`] if a node has it.
     ///
-    /// Returns an error if the database operation fails or if the hostname is already in use.
+    /// Returns a [`HostnameInUse`] inside the error if another node has the
+    /// hostname of the profile or of the draft profile.
+    ///
+    /// Returns an error if the database operation fails.
     ///
     /// Returns an error, and stores nothing, if an engine agent's `config`
     /// fails completion; the error carries the
@@ -872,19 +888,17 @@ impl<'d> Table<'d> {
             if let Some(profile) = &entry.profile
                 && self.is_hostname_in_use_transaction(&txn, &profile.hostname)?
             {
-                bail!(
-                    "Hostname '{}' is already in use by another node",
-                    profile.hostname
-                );
+                bail!(HostnameInUse {
+                    hostname: profile.hostname.clone(),
+                });
             }
 
             if let Some(profile_draft) = &entry.profile_draft
                 && self.is_hostname_in_use_transaction(&txn, &profile_draft.hostname)?
             {
-                bail!(
-                    "Hostname '{}' is already in use by another node",
-                    profile_draft.hostname
-                );
+                bail!(HostnameInUse {
+                    hostname: profile_draft.hostname.clone(),
+                });
             }
 
             // Create the inner node entry
@@ -1098,8 +1112,11 @@ impl<'d> Table<'d> {
     /// node is checked before its agents, and these before its external
     /// services.
     ///
+    /// Returns a [`HostnameInUse`] inside the error, and changes nothing, if
+    /// another node has the hostname of the new profile or draft profile.
+    ///
     /// Returns an error, and changes nothing, if the database operation
-    /// fails, or if the hostname is already in use.
+    /// fails.
     ///
     /// Returns an error, and changes nothing, if an engine agent's added or
     /// changed `config` fails completion; the error carries the
@@ -1411,10 +1428,9 @@ impl<'d> Table<'d> {
             if let Some(new_profile) = &new.profile
                 && self.is_hostname_in_use_except_transaction(&txn, &new_profile.hostname, id)?
             {
-                bail!(
-                    "Hostname '{}' is already in use by another node",
-                    new_profile.hostname
-                );
+                bail!(HostnameInUse {
+                    hostname: new_profile.hostname.clone(),
+                });
             }
 
             if let Some(new_profile_draft) = &new.profile_draft
@@ -1424,10 +1440,9 @@ impl<'d> Table<'d> {
                     id,
                 )?
             {
-                bail!(
-                    "Hostname '{}' is already in use by another node",
-                    new_profile_draft.hostname
-                );
+                bail!(HostnameInUse {
+                    hostname: new_profile_draft.hostname.clone(),
+                });
             }
 
             // Read the existing inner record under this transaction so the returned
@@ -4192,6 +4207,56 @@ mod test {
     fn assert_refusal(error: &anyhow::Error, variant: EntryError, text: &str) {
         assert_eq!(error.downcast_ref(), Some(&variant), "{error:?}");
         assert_eq!(error.to_string(), text);
+    }
+
+    #[test]
+    fn a_hostname_in_use_has_a_type() {
+        let (_permit, store) = setup_store();
+        let mut table = store.node_map();
+        let profile = |hostname: &str| {
+            Some(Profile {
+                customer_id: 1,
+                description: String::new(),
+                hostname: hostname.to_string(),
+            })
+        };
+        let node =
+            |name: &str, applied, draft| create_node(0, name, None, applied, draft, vec![], vec![]);
+        table.put(&node("a", profile("applied"), None)).unwrap();
+        table.put(&node("b", None, profile("draft"))).unwrap();
+        let id = table.put(&node("c", profile("own"), None)).unwrap();
+        let stored = stored_node(&table, id);
+        let old: Update = stored.clone().into();
+
+        for hostname in ["applied", "draft"] {
+            for (applied, draft) in [
+                (profile(hostname), None),
+                (profile("free"), profile(hostname)),
+            ] {
+                let put = table
+                    .put(&node("d", applied.clone(), draft.clone()))
+                    .unwrap_err();
+                let mut new: Update = stored.clone().into();
+                (new.profile, new.profile_draft) = (applied, draft);
+                let update = table.update(id, &old, &new).unwrap_err();
+                for error in [put, update] {
+                    assert_eq!(
+                        error.downcast_ref(),
+                        Some(&HostnameInUse {
+                            hostname: hostname.to_string()
+                        }),
+                        "{error:?}"
+                    );
+                    assert!(!error.is::<EntryError>(), "{error:?}");
+                    assert_eq!(
+                        error.to_string(),
+                        format!("Hostname '{hostname}' is already in use by another node")
+                    );
+                }
+            }
+        }
+        assert_eq!(table.count().unwrap(), 3);
+        assert_eq!(stored_node(&table, id), stored);
     }
 
     #[test]

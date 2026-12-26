@@ -69,12 +69,14 @@ impl<'d> Table<'d, TrustedUserAgent> {
     /// # Errors
     ///
     /// Returns [`EntryError::Taken`] inside the error if the new user agent is
-    /// not `old` and is stored already. Returns an error if `old` is not
-    /// stored. Returns an error if the database operation fails.
+    /// not `old` and is stored already, and [`EntryError::NotFound`] if `old` is
+    /// not stored. Returns an error if the database operation fails.
     pub fn update(&self, old: &str, new: &TrustedUserAgent) -> Result<()> {
-        EntryError::retry_stale(|| {
+        // `retry_stale` repeats what ends in `NotFound`, so a missing entry
+        // leaves it as a value.
+        let found = EntryError::retry_stale(|| {
             let Some(value) = self.map.get(old.as_bytes())? else {
-                return Err(anyhow::anyhow!("{old} doesn't exist in database"));
+                return Ok(false);
             };
             #[cfg(test)]
             super::run_hook(super::HookPoint::EntryRead, self.map.db);
@@ -82,8 +84,14 @@ impl<'d> Table<'d, TrustedUserAgent> {
             self.map.update(
                 (old.as_bytes(), value.as_ref()),
                 (new.unique_key(), &new.value()),
-            )
-        })
+            )?;
+            Ok(true)
+        })?;
+        if !found {
+            return Err(anyhow::Error::new(EntryError::NotFound)
+                .context(format!("{old} doesn't exist in database")));
+        }
+        Ok(())
     }
 }
 
@@ -110,7 +118,12 @@ mod test {
 
         let c = create_entry("c");
         assert!(table.update("b", &a).is_err());
-        assert!(table.update("d", &a).is_err());
+        for missing in [&a, &c] {
+            let error = table.update("d", missing).unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&crate::EntryError::NotFound));
+            assert_eq!(error.to_string(), "d doesn't exist in database");
+            assert_eq!(table.iter(Direction::Forward, None).count(), 2);
+        }
         assert!(table.update("b", &c).is_ok());
 
         assert_eq!(table.iter(Direction::Forward, None).count(), 2);

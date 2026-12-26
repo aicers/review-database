@@ -140,7 +140,8 @@ impl<'d> IndexedTable<'d, CsvColumnExtra> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the connection to the database fails.
+    /// Returns [`EntryError::NotFound`] inside the error if no entry has the
+    /// `id`. Returns an error if the connection to the database fails.
     pub fn update(
         &self,
         id: u32,
@@ -150,11 +151,12 @@ impl<'d> IndexedTable<'d, CsvColumnExtra> {
         column_1: Option<&[bool]>,
         column_n: Option<&[bool]>,
     ) -> Result<()> {
-        EntryError::retry_stale(|| {
-            let old: CsvColumnExtra = self
-                .indexed_map
-                .get_by_id(id)
-                .map(|r| r.ok_or(anyhow::anyhow!("csv column extra {id} unavailable")))??;
+        // `retry_stale` repeats what ends in `NotFound`, so a missing entry
+        // leaves it as a value.
+        let found = EntryError::retry_stale(|| {
+            let Some(old) = self.indexed_map.get_by_id::<CsvColumnExtra>(id)? else {
+                return Ok(false);
+            };
             #[cfg(test)]
             super::run_hook(super::HookPoint::EntryRead, self.indexed_map.db());
             let new = CsvColumnExtra {
@@ -166,7 +168,13 @@ impl<'d> IndexedTable<'d, CsvColumnExtra> {
                 column_1: column_1.map(ToOwned::to_owned),
                 column_n: column_n.map(ToOwned::to_owned),
             };
-            self.indexed_map.update(id, &old, &new)
-        })
+            self.indexed_map.update(id, &old, &new)?;
+            Ok(true)
+        })?;
+        if !found {
+            return Err(anyhow::Error::new(EntryError::NotFound)
+                .context(format!("csv column extra {id} unavailable")));
+        }
+        Ok(())
     }
 }
