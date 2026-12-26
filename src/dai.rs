@@ -2002,11 +2002,18 @@
 //!
 //! # Unregistered ranges
 //!
-//! Per sensor and per UTC date, an agent also sends the counts of the
-//! private and CGNAT addresses it saw outside the customer's registered
-//! networks, as a *range day* collected under a lease, and reports the late
-//! records that mark a stored day for recollection. The store folds the
-//! counts into candidate unregistered ranges, which an operator
+//! Per sensor and per UTC date, an agent also sends counts of two evidences,
+//! each as a *range day* of its own collected under a lease, and reports the late
+//! records that mark a stored day for recollection:
+//!
+//! - **`Sensor`:** the private and CGNAT addresses the sensor saw outside the
+//!   customer's registered networks, in blocks of an `IPv4` /24 or `IPv6` /64, with
+//!   the DHCP subnets it saw.
+//! - **`RouterAdvertisement`:** the `IPv6` prefixes of 48 to 64 bits that routers
+//!   advertised on the links the sensor sees, public ones included, with the number
+//!   of routers.
+//!
+//! The store folds the counts into candidate unregistered ranges, which an operator
 //! registers or ignores. These methods, from
 //! [`Store::begin_dai_range_day`] to [`Store::dai_ignored_ranges`], apply to
 //! customers with device identification off as well.
@@ -2019,16 +2026,25 @@
 //! in which range. They are counted when they arrive, and what was counted before a
 //! change of the registered networks or of the network-to-site table stays as it is.
 //!
-//! - **Threshold.** A range is a candidate if one evidence by itself, `Sensor` or one
-//!   of these three, has it on at least 3 of the last 14 complete dates.
+//! - **Threshold.** A range is a candidate if one evidence by itself, `Sensor`,
+//!   `RouterAdvertisement` or one of these three, has it on at least 3 of the last 14
+//!   complete dates.
 //! - **Public ranges.** A range outside the private and CGNAT prefixes can be one by
-//!   `DcLog` or `HostState`, never by sensors or logons.
-//! - **Sites.** An endpoint has no site, so that of an address is the one site in use,
-//!   else that of the network-to-site table, else unknown, which
+//!   `RouterAdvertisement`, `DcLog` or `HostState`, never by the addresses sensors saw
+//!   or by logons.
+//! - **Widening.** A DHCP subnet widens the blocks of `Sensor` within it. An
+//!   advertised prefix is a range as it is, and widens nothing.
+//! - **Routers.** [`DaiRangeCandidate::router_count`](crate::DaiRangeCandidate::router_count)
+//!   is the largest number of routers one sensor saw advertise the range on one date.
+//!   They are not among the addresses seen.
+//! - **Sites.** A range day counts at the sites of its sensor. An endpoint has no
+//!   site, so that of an address is the one site in use, else that of the
+//!   network-to-site table, else unknown, which
 //!   [`DaiRangeCandidate::site_unknown`](crate::DaiRangeCandidate::site_unknown)
 //!   tells. After an operator completes the table it can stay true until the earlier
 //!   dates have left the window.
-//! - **While device identification is off,** only the counts of the sensors are used.
+//! - **While device identification is off,** only the counts of the sensors, those of
+//!   router advertisements included, are used.
 //!
 //! An online restore refuses an older backup lacking the table, without a
 //! format-version change or migration.
@@ -6390,7 +6406,7 @@ impl Store {
     /// refused by the per-server daily cap, per date and responding server, in
     /// date and then server IP order (see
     /// [`apply_dai_slot`](Self::apply_dai_slot)); and the number of candidate
-    /// ranges, those from host evidence included, as
+    /// ranges, those from router advertisements and host evidence included, as
     /// [`dai_range_candidates`](Self::dai_range_candidates) computes them.
     ///
     /// A sensor that has moved to another customer has no last received record

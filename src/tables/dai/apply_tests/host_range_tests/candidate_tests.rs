@@ -1,5 +1,5 @@
 //! Tests of the candidate ranges that come of the addresses endpoints report,
-//! alone and together with the blocks of the sensors.
+//! alone and together with the blocks and the advertised prefixes of the sensors.
 
 use review_protocol::types::DaiRangeEvidence;
 
@@ -17,13 +17,15 @@ const RANGE: &str = "10.1.0.0/24";
 
 // ---- Helpers ----
 
-/// Returns the values of a candidate, in the order of the evidences.
+/// Returns the values of a candidate without router advertisements, in the order
+/// of the evidences.
 fn values(sensor: u64, dc_log: u64, logon: u64, host_state: u64) -> BTreeMap<Candidate, u64> {
     BTreeMap::from([
         (Candidate::Sensor, sensor),
         (Candidate::DcLog, dc_log),
         (Candidate::Logon, logon),
         (Candidate::HostState, host_state),
+        (Candidate::RouterAdvertisement, 0),
     ])
 }
 
@@ -82,13 +84,30 @@ impl Fixture {
 
     /// Stores a block that `sensor` saw `addrs` addresses of on each of `days`.
     fn put_blocks(&self, sensor: &str, block: &str, days: &[i32], addrs: u32) {
+        self.put_day_blocks(DaiRangeEvidence::Sensor, sensor, block, days, addrs);
+    }
+
+    /// Stores a prefix that `sensor` saw `routers` routers advertise on each of
+    /// `days`.
+    fn put_adverts(&self, sensor: &str, prefix: &str, days: &[i32], routers: u32) {
+        let evidence = DaiRangeEvidence::RouterAdvertisement;
+        self.put_day_blocks(evidence, sensor, prefix, days, routers);
+    }
+
+    fn put_day_blocks(
+        &self,
+        evidence: DaiRangeEvidence,
+        sensor: &str,
+        block: &str,
+        days: &[i32],
+        distinct_addrs: u32,
+    ) {
         for day in days {
             let date = date_of(NOON).unwrap() + day;
-            let evidence = DaiRangeEvidence::Sensor;
             let key = block_key(CUSTOMER, sensor, date, evidence, net(block));
             let row = BlockRow {
                 version: 1,
-                distinct_addrs: addrs,
+                distinct_addrs,
                 conns: 1,
                 saturated: false,
             };
@@ -123,6 +142,7 @@ fn each_evidence_alone_makes_a_candidate_on_3_dates() {
             range: net(RANGE),
             seen_addrs: 1,
             seen_addrs_at_least: false,
+            router_count: 0,
             values,
             first_date: date_of(d(1)).unwrap(),
             last_date: date_of(d(5)).unwrap(),
@@ -345,6 +365,58 @@ fn a_candidate_has_the_sites_stored_and_whether_one_was_unknown() {
     );
 }
 
+// ---- Router advertisements ----
+
+#[test]
+fn dates_of_router_advertisements_and_hosts_do_not_add_up() {
+    let f = fixture();
+    let prefix = "fd00:1::/64";
+    f.put_adverts(A, prefix, &[1, 2], 1);
+    for evidence in HOSTS {
+        f.put_range(evidence, prefix, &[3, 4]);
+        assert_eq!(f.candidates(), [], "{evidence:?}");
+    }
+    f.put_blocks(A, prefix, &[5], 1);
+    assert_eq!(f.candidates(), []);
+    // With one that has 3, all of them show, the router count of too few dates
+    // included.
+    f.put_range(Evidence::Logon, prefix, &[9]);
+    let [found] = f.candidates().try_into().unwrap();
+    let mut expected = values(1, 2, 3, 2);
+    expected.insert(Candidate::RouterAdvertisement, 2);
+    assert_eq!((found.values, found.router_count), (expected, 1));
+    let dates = [found.first_date, found.last_date].map(|date| date - date_of(NOON).unwrap());
+    assert_eq!(dates, [1, 9]);
+}
+
+#[test]
+fn a_range_of_every_evidence_counts_addresses_and_routers_apart() {
+    let f = fixture();
+    let [private, public] = ["fd00:1::/64", "2001:db8::/64"];
+    for range in [private, public] {
+        f.put_adverts(A, range, &[1, 2], 300);
+        f.put_adverts(B, range, &[2], 400);
+        f.put_blocks(A, range, &[3, 4, 5], 20);
+        f.put_ranges(Evidence::DcLog, range, &[1, 2, 3], |row| {
+            row.addrs = addrs_of(range, 7);
+            row.addrs_left_out = true;
+        });
+    }
+    let [public, private] = f.candidates().try_into().unwrap();
+    let with_routers = |mut values: BTreeMap<Candidate, u64>| {
+        values.insert(Candidate::RouterAdvertisement, 3);
+        values
+    };
+    assert_eq!(private.values, with_routers(values(3, 3, 0, 0)));
+    assert_eq!((private.seen_addrs, private.router_count), (20, 400));
+    assert!(!private.seen_addrs_at_least);
+    // What the sensor saw of the public one is left out, the routers are not.
+    assert_eq!(public.values, with_routers(values(0, 3, 0, 0)));
+    assert_eq!((public.seen_addrs, public.router_count), (7, 400));
+    assert!(public.seen_addrs_at_least);
+    assert_eq!(public.last_date, date_of(d(3)).unwrap());
+}
+
 // ---- Device identification off ----
 
 #[test]
@@ -353,16 +425,18 @@ fn while_identification_is_off_only_sensors_count() {
     let days = [1, 2, 3];
     f.put_blocks(A, RANGE, &days, 1);
     f.put_blocks(A, "10.2.0.0/24", &[1, 2], 1);
+    f.put_adverts(A, "2001:db8::/64", &days, 2);
     let alone = f.candidates();
-    assert_eq!(alone.len(), 1);
+    assert_eq!(f.found_ranges(), [RANGE, "2001:db8::/64"]);
     for evidence in HOSTS {
         for range in [RANGE, "10.2.0.0/24", "10.3.0.0/24"] {
             f.put_ranges(evidence, range, &days, |row| row.site_unknown = true);
         }
     }
-    assert_eq!(f.found_ranges(), [RANGE, "10.2.0.0/24", "10.3.0.0/24"]);
+    let all = [RANGE, "10.2.0.0/24", "10.3.0.0/24", "2001:db8::/64"];
+    assert_eq!(f.found_ranges(), all);
     f.update_settings(|update| update.device_account_identification = false);
     assert_eq!(f.candidates(), alone);
     f.update_settings(|update| update.device_account_identification = true);
-    assert_eq!(f.candidates().len(), 3);
+    assert_eq!(f.found_ranges(), all);
 }

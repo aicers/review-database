@@ -1,4 +1,5 @@
-//! Tests of the DAI unregistered range tables.
+//! Tests of the DAI unregistered range tables. Those of the evidence
+//! `RouterAdvertisement` are in `router_tests`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,6 +27,8 @@ use crate::{
     DaiStoreOutcome, HostNetworkGroup, Node, NodeProfile, OwnedNetwork, OwnedNetworkTable, Store,
     dai_network_digest, event::NetworkType,
 };
+
+mod router_tests;
 
 const NS: i64 = 1_000_000_000;
 const MINUTE: i64 = 60 * NS;
@@ -312,15 +315,13 @@ impl Fixture {
     }
 
     fn day_row(&self, sensor: &str, date: i32) -> Option<DayRow> {
+        self.day_row_of(Evidence::Sensor, sensor, date)
+    }
+
+    fn day_row_of(&self, evidence: Evidence, sensor: &str, date: i32) -> Option<DayRow> {
         let dai = self.dai();
-        dai.read(|txn| {
-            Dai::get_row(
-                txn,
-                &dai.range_days,
-                &day_key(sensor, date, Evidence::Sensor),
-            )
-        })
-        .unwrap()
+        dai.read(|txn| Dai::get_row(txn, &dai.range_days, &day_key(sensor, date, evidence)))
+            .unwrap()
     }
 
     /// Writes the row of (`sensor`, `date`, `Sensor`).
@@ -338,12 +339,21 @@ impl Fixture {
     }
 
     fn blocks(&self, customer: u32, sensor: &str, date: i32) -> Vec<(IpNet, BlockRow)> {
+        self.blocks_of(Evidence::Sensor, customer, sensor, date)
+    }
+
+    fn blocks_of(
+        &self,
+        evidence: Evidence,
+        customer: u32,
+        sensor: &str,
+        date: i32,
+    ) -> Vec<(IpNet, BlockRow)> {
         self.rows(super::super::DAI_RANGE_BLOCKS)
             .into_iter()
             .filter_map(|(key, value)| {
-                let (c, s, d, evidence, block) = decode_block_key(&key).unwrap();
-                assert_eq!(evidence, Evidence::Sensor);
-                (c == customer && s == sensor && d == date)
+                let (c, s, d, e, block) = decode_block_key(&key).unwrap();
+                (c == customer && s == sensor && d == date && e == evidence)
                     .then(|| (block, super::super::deserialize(&value).unwrap()))
             })
             .collect()
@@ -508,6 +518,16 @@ fn range_keys_read_back_and_select_by_prefix() {
     assert!(day.starts_with(&sensor_key("s")));
     assert!(day.starts_with(&KeyWriter::default().str("s").date(-7).finish()));
     assert_eq!(day.last(), Some(&1), "Sensor is evidence 1");
+    let routers = day_key("s", -7, Evidence::RouterAdvertisement);
+    assert_eq!(
+        decode_day_key(&routers).unwrap(),
+        ("s".to_string(), -7, Evidence::RouterAdvertisement)
+    );
+    assert_eq!(
+        routers.last(),
+        Some(&2),
+        "RouterAdvertisement is evidence 2"
+    );
     let ignore = ignore_key(3, net("fd00::/48"));
     assert!(ignore.starts_with(&customer_key(3)));
 
@@ -515,7 +535,9 @@ fn range_keys_read_back_and_select_by_prefix() {
     let mut bad = KeyWriter::default().ip(addr("10.0.0.0")).finish();
     bad.push(33);
     assert!(KeyReader::new(&bad).ip_net().is_err());
-    assert!(KeyReader::new(&[2]).range_evidence().is_err());
+    for number in [0, 3] {
+        assert!(KeyReader::new(&[number]).range_evidence().is_err());
+    }
 }
 
 // ---- Lease and version ----
@@ -666,38 +688,6 @@ fn a_date_more_than_a_day_ahead_is_refused() {
     assert_eq!(f.late(A, &[(TODAY + 1, 0)], &[]).len(), 1);
 }
 
-#[test]
-fn a_request_with_router_advertisement_evidence_is_refused_and_writes_nothing() {
-    let f = setup();
-    let date = TODAY - 1;
-    let (version, token) = f.grant(A, date, NOW);
-    let before = f.dump();
-    let mut unit = unit(A, date);
-    unit.evidence = Evidence::RouterAdvertisement;
-    let blocks = vec![block("fd12:3456:789a::/64", 1, 1, false)];
-    let mut day = f.day(A, date, version, token, blocks, &[]);
-    day.unit = unit.clone();
-    let mut late = late_report(f.generation(), A, &[(date, 0), (date, 1)], &[]);
-    late.late_days[1].evidence = Evidence::RouterAdvertisement;
-    for error in [
-        f.store
-            .begin_dai_range_day(&unit, f.generation(), NOW)
-            .unwrap_err(),
-        f.store.renew_dai_range_day(&unit, token, NOW).unwrap_err(),
-        f.store.send_dai_range_day(&day, NOW).unwrap_err(),
-        f.store.report_dai_range_late(&late, NOW).unwrap_err(),
-    ] {
-        let expected = DaiRangeError::UnsupportedEvidence {
-            evidence: Evidence::RouterAdvertisement,
-        };
-        assert_eq!(range_error(&error), &expected);
-    }
-    assert_eq!(f.dump(), before);
-    // None is asked for either.
-    let asked = f.range_days(&[A], NOW);
-    assert!(asked.iter().all(|day| day.evidence == Evidence::Sensor));
-}
-
 // ---- Storing a day ----
 
 #[test]
@@ -735,6 +725,13 @@ fn each_invalid_field_is_refused_with_its_own_variant() {
             vec![block("fd00::/48", 1, 1, false)],
             DaiRangeError::InvalidBlock {
                 block: net("fd00::/48"),
+            },
+        ),
+        (
+            version,
+            vec![block("fd00::/60", 1, 1, false)],
+            DaiRangeError::InvalidBlock {
+                block: net("fd00::/60"),
             },
         ),
         (
@@ -1345,7 +1342,7 @@ fn a_late_subnet_reported_before_the_replace_survives_it() {
     let listed: Vec<_> = f
         .range_days(&[A], NOW)
         .into_iter()
-        .filter(|day| day.date == date)
+        .filter(|day| day.date == date && day.evidence == Evidence::Sensor)
         .collect();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].mark, Some(late.mark));
@@ -1371,9 +1368,15 @@ fn a_late_subnet_reported_before_the_replace_survives_it() {
 
 // ---- The recollection list ----
 
+/// Returns the dates `days` lists of the units of `sensor` with the evidence
+/// `Sensor`.
 fn listed_dates(days: &[DaiRangeDayState], sensor: &str) -> Vec<i32> {
+    listed_dates_of(Evidence::Sensor, days, sensor)
+}
+
+fn listed_dates_of(evidence: Evidence, days: &[DaiRangeDayState], sensor: &str) -> Vec<i32> {
     days.iter()
-        .filter(|day| day.sensor == sensor)
+        .filter(|day| day.sensor == sensor && day.evidence == evidence)
         .map(|day| day.date)
         .collect()
 }
@@ -1413,7 +1416,7 @@ fn range_days_list_the_days_to_collect() {
     assert_eq!(listed_dates(&days, D), Vec::<i32>::new());
     let state = |date| {
         days.iter()
-            .find(|day| day.sensor == A && day.date == date)
+            .find(|day| day.sensor == A && day.date == date && day.evidence == Evidence::Sensor)
             .map(|day| (day.evidence, day.mark, day.stored_version))
             .unwrap()
     };
@@ -1424,8 +1427,11 @@ fn range_days_list_the_days_to_collect() {
     assert_eq!(state(TODAY - 4), (Evidence::Sensor, None, None));
     assert_eq!(state(TODAY - 6), (Evidence::Sensor, None, None));
     assert_eq!(state(TODAY - 1), (Evidence::Sensor, None, None));
-    // Ordered by sensor name, then date.
-    let order: Vec<(&str, i32)> = days.iter().map(|d| (d.sensor.as_str(), d.date)).collect();
+    // Ordered by sensor name, then date, then evidence.
+    let order: Vec<(&str, i32, Evidence)> = days
+        .iter()
+        .map(|d| (d.sensor.as_str(), d.date, d.evidence))
+        .collect();
     let mut sorted = order.clone();
     sorted.sort_unstable();
     assert_eq!(order, sorted);
@@ -1441,7 +1447,8 @@ fn range_days_list_the_days_to_collect() {
     drop(f);
     let f = setup();
     assert_eq!(f.range_days(&[A], NOW), Vec::new());
-    assert_eq!(f.range_days(&[A], NOW + 3 * DAY).len(), 2);
+    let days = f.range_days(&[A], NOW + 3 * DAY);
+    assert_eq!(listed_dates(&days, A).len(), 2);
 }
 
 // ---- After a restore ----
@@ -1595,8 +1602,7 @@ fn assert_range_restored(store: &Store, tokens: &Tokens) {
         let ready = (i64::from(date) + 1) * DAY + 65 * MINUTE <= now;
         let expect = ready && (!stored || marked_from(sensor).is_some_and(|from| offset <= from));
         assert_eq!(
-            days.iter()
-                .any(|day| day.sensor == sensor && day.date == date),
+            listed_dates(&days, sensor).contains(&date),
             expect,
             "{sensor} {offset}"
         );
@@ -1723,6 +1729,7 @@ fn sensor_values(count: u64) -> BTreeMap<DaiRangeCandidateEvidence, u64> {
         (DaiRangeCandidateEvidence::DcLog, 0),
         (DaiRangeCandidateEvidence::Logon, 0),
         (DaiRangeCandidateEvidence::HostState, 0),
+        (DaiRangeCandidateEvidence::RouterAdvertisement, 0),
     ])
 }
 
@@ -2102,6 +2109,7 @@ fn a_saturated_block_counts_65536_addresses() {
             range: net("100.64.0.0/24"),
             seen_addrs: 65_536,
             seen_addrs_at_least: true,
+            router_count: 0,
             values: sensor_values(3),
             first_date: TODAY - 3,
             last_date: TODAY - 1,

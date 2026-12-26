@@ -1387,8 +1387,8 @@ impl Store {
     /// counter, replacing any earlier mark: R is the latest of the sensor's
     /// cursors as restored, and L the longest of 24 hours, the longest
     /// arrival delay any of its cursor rows recorded in the last 30 days and
-    /// the longest late delay reported for its range days dated in the last
-    /// 30 days.
+    /// the longest late delay reported for its range days of the same evidence
+    /// dated in the last 30 days.
     ///
     /// The same happens through [`backup::restore`], and, at the next open
     /// of the store, after [`backup::restore_states_offline`] or after a

@@ -52,12 +52,12 @@
 //! - `dai ip activity`: when each address of each customer's site was
 //!   active.
 //!
-//! Four more hold the per-day address counts agents send to propose
-//! unregistered internal ranges, and the ranges an operator ignores; see
-//! `range`:
+//! Four more hold the per-day counts of addresses and of advertised `IPv6`
+//! prefixes that agents send to propose unregistered ranges, and the ranges an
+//! operator ignores; see `range`:
 //!
-//! - `dai range blocks`: the counts of each address block, keyed by
-//!   (customer, sensor, date, evidence, block);
+//! - `dai range blocks`: the counts of each address block or advertised
+//!   prefix, keyed by (customer, sensor, date, evidence, block);
 //! - `dai range subnets`: the DHCP subnets seen, keyed by (customer, sensor,
 //!   date, subnet);
 //! - `dai range days`: the lease, version, recollect mark, late subnets, by the

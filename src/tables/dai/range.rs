@@ -1,15 +1,24 @@
 //! The unregistered range tables of device identification.
 //!
-//! Per sensor and per UTC date, an agent counts the private and CGNAT
-//! source addresses it saw outside the customer's registered networks, per
-//! /24 (`IPv6` /64) block, with the DHCP subnets seen that day, and sends them
-//! as one *range day*. A **unit** is (sensor, date, evidence). It is
-//! collected under a **lease**: a begin grants a new **version** with a
-//! random **lease token**, and only a complete result of the newest granted
-//! version replaces the unit's stored counts. Late records reported after a
-//! unit was stored give it a **recollect mark**, drawn from the sensor's
-//! mark counter that the slot marks use too, and the unit is listed for
-//! recollection until a result carrying the mark is stored.
+//! Per sensor and per UTC date, an agent sends counts as one *range day* of
+//! each evidence:
+//!
+//! - `Sensor`: the private and CGNAT source addresses the sensor saw outside
+//!   the customer's registered networks, per /24 (`IPv6` /64) block, with the
+//!   DHCP subnets seen that day.
+//! - `RouterAdvertisement`: the `IPv6` prefixes of 48 to 64 bits that routers
+//!   advertised, public ones included, each a block with the number of distinct
+//!   routers in place of the addresses.
+//!
+//! A **unit** is (sensor, date, evidence). It is collected under a **lease**: a
+//! begin grants a new **version** with a random **lease token**, and only a
+//! complete result of the newest granted version replaces the unit's stored
+//! counts. Late records reported after a unit was stored give it a **recollect
+//! mark**, drawn from the sensor's mark counter that the slot marks use too, and
+//! the unit is listed for recollection until a result carrying the mark is
+//! stored. The units of the two evidences of a date share nothing but that
+//! counter. The stored subnets of a date, whose keys name no evidence, are those
+//! of `Sensor`.
 //!
 //! After a sensor moved to another customer, the day of the move and those
 //! before it are collected for nobody; see `sensor_move`.
@@ -18,19 +27,19 @@
 //! at the time of the send, and a late subnet under that at the time of the
 //! report. So whose they are never depends on what becomes of the sensor's name
 //! later. The candidate read folds the blocks of the last
-//! 14 complete dates into ranges, widening each block to the widest DHCP
-//! subnet seen around it, and adds the ranges of the addresses that endpoints
-//! reported on these dates (see `host_range`). It lists those that one evidence
-//! alone has on at least 3 dates and that are not registered and not ignored.
-//! Sensors count only for private ranges.
-//!
-//! The one evidence of range days is `Sensor`. Agents can send
-//! `RouterAdvertisement` too, but it has no meaning here yet: every request with it
-//! is refused and writes nothing ([`check_evidence`]).
+//! 14 complete dates into ranges, widening each block of `Sensor` to the widest
+//! DHCP subnet seen around it and taking each advertised prefix as it is, and
+//! adds the ranges of the addresses that endpoints reported on these dates (see
+//! `host_range`). It lists those that one evidence alone has on at least 3 dates
+//! and that are not registered and not ignored. The addresses sensors saw count
+//! only for private ranges: the source of a connection does not tell the
+//! customer's own range from that of an outside peer. An advertised prefix
+//! belongs to the link it was seen on, so it counts for public ranges too.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ops::RangeInclusive,
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -70,15 +79,20 @@ const SATURATED_ADDRS: u64 = 65_536;
 const V4_BLOCK_LEN: u8 = 24;
 /// The prefix length of an `IPv6` block.
 const V6_BLOCK_LEN: u8 = 64;
+/// The prefix lengths of an advertised prefix.
+const ADVERTISED_LENS: RangeInclusive<u8> = 48..=64;
 /// The number of days after today a range day may be dated.
 const MAX_DAYS_AHEAD: i64 = 1;
-/// The range evidence variants the store keeps, in the order of their numbers.
-/// `RouterAdvertisement` is not one: see [`check_evidence`].
-const EVIDENCES: [DaiRangeEvidence; 1] = [DaiRangeEvidence::Sensor];
+/// Every range evidence, in the order of their numbers.
+const EVIDENCES: [DaiRangeEvidence; 2] = [
+    DaiRangeEvidence::Sensor,
+    DaiRangeEvidence::RouterAdvertisement,
+];
 /// The CGNAT prefix, `100.64.0.0/10`.
 const CGNAT: IpNet = IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 0)), 10);
 /// The private prefixes: a range outside them is a candidate only by the
-/// evidence of a domain controller or of a server's own addresses.
+/// evidence of a router advertisement, of a domain controller or of a server's
+/// own addresses.
 const PRIVATE: [IpNet; 5] = [
     IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
     IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
@@ -87,26 +101,15 @@ const PRIVATE: [IpNet; 5] = [
     IpNet::new_assert(IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
 ];
 
-/// Checks that the store keeps range days of `evidence`.
-fn check_evidence(evidence: DaiRangeEvidence) -> Result<(), DaiRangeError> {
-    if EVIDENCES.contains(&evidence) {
-        Ok(())
-    } else {
-        Err(DaiRangeError::UnsupportedEvidence { evidence })
-    }
-}
-
 /// Returns the number of a range evidence, the byte its keys hold.
 pub(in crate::tables) fn evidence_number(evidence: DaiRangeEvidence) -> u8 {
     match evidence {
         DaiRangeEvidence::Sensor => 1,
-        // In no stored key: see `check_evidence`.
         DaiRangeEvidence::RouterAdvertisement => 2,
     }
 }
 
-/// Returns the range evidence of number `number`, or `None` if no evidence
-/// the store keeps has it.
+/// Returns the range evidence of number `number`, or `None` if none has it.
 pub(in crate::tables) fn evidence_from_number(number: u8) -> Option<DaiRangeEvidence> {
     EVIDENCES
         .into_iter()
@@ -128,8 +131,13 @@ pub enum DaiRangeError {
     /// The version of a send is above the unit's last granted version.
     #[error("range version {version} is above the last granted version {last_granted}")]
     UngrantedVersion { version: u64, last_granted: u64 },
-    /// A block is not an `IPv4` /24 or `IPv6` /64 network address.
-    #[error("range block {block} is not an IPv4 /24 or IPv6 /64 network address")]
+    /// A block is not a network address of a kind its evidence takes: an `IPv4`
+    /// /24 or `IPv6` /64 for `Sensor`, an `IPv6` prefix of 48 to 64 bits for
+    /// `RouterAdvertisement`.
+    #[error(
+        "range block {block} is not a network address its evidence takes: an IPv4 /24 or IPv6 /64 \
+         seen by a sensor, or an IPv6 /48 to /64 advertised by a router"
+    )]
     InvalidBlock { block: IpNet },
     /// A send lists a block twice.
     #[error("range block {block} is listed twice")]
@@ -137,15 +145,12 @@ pub enum DaiRangeError {
     /// The restore generation of a late report is not the current one.
     #[error("the restore generation {restore_generation} is not the current one")]
     StaleRestoreGeneration { restore_generation: u64 },
-    /// The store keeps no range days of the evidence.
-    #[error("range days of the evidence {evidence:?} are not collected")]
-    UnsupportedEvidence { evidence: DaiRangeEvidence },
 }
 
 /// What shows that a customer uses a range, in [`DaiRangeCandidate::values`].
 ///
-/// All but `Sensor` are *host evidence*, from the records and tables endpoints
-/// report.
+/// `Sensor` and `RouterAdvertisement` come from the range days of the sensors. The
+/// others are *host evidence*, from the records and tables endpoints report.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DaiRangeCandidateEvidence {
     /// A sensor saw addresses of the range.
@@ -157,20 +162,27 @@ pub enum DaiRangeCandidateEvidence {
     Logon,
     /// A server has an address of the range.
     HostState,
+    /// A router advertised the range, an `IPv6` prefix, on a link a sensor sees.
+    RouterAdvertisement,
 }
 
 impl DaiRangeCandidateEvidence {
     /// Every evidence, in the order the values are listed.
-    const ALL: [Self; 4] = [Self::Sensor, Self::DcLog, Self::Logon, Self::HostState];
+    const ALL: [Self; 5] = [
+        Self::Sensor,
+        Self::DcLog,
+        Self::Logon,
+        Self::HostState,
+        Self::RouterAdvertisement,
+    ];
 }
 
 impl DaiRangeCandidateEvidence {
-    /// Returns what a range day of `evidence` shows, or `None` if it makes no
-    /// candidate.
-    fn of(evidence: DaiRangeEvidence) -> Option<Self> {
+    /// Returns what a range day of `evidence` shows.
+    fn of(evidence: DaiRangeEvidence) -> Self {
         match evidence {
-            DaiRangeEvidence::Sensor => Some(Self::Sensor),
-            DaiRangeEvidence::RouterAdvertisement => None,
+            DaiRangeEvidence::Sensor => Self::Sensor,
+            DaiRangeEvidence::RouterAdvertisement => Self::RouterAdvertisement,
         }
     }
 }
@@ -183,19 +195,25 @@ impl DaiRangeCandidateEvidence {
 /// rules.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiRangeCandidate {
-    /// The range, a network address. It can be public, but then only host
-    /// evidence of the kinds `DcLog` and `HostState` shows it.
+    /// The range, a network address. It can be public, but then only
+    /// `RouterAdvertisement` and host evidence of the kinds `DcLog` and
+    /// `HostState` show it.
     pub range: IpNet,
     /// The largest number of distinct addresses that one sensor saw, or that one
-    /// host evidence has, in the range on one date of the window.
+    /// host evidence has, in the range on one date of the window. Router
+    /// advertisements do not count: with no other evidence it is 0.
     pub seen_addrs: u64,
     /// Whether `seen_addrs` is a lower bound: a (sensor, date) value equal
     /// to it includes a saturated block, or a host evidence with that number on a
     /// date had more than the 256 addresses kept.
     pub seen_addrs_at_least: bool,
+    /// The largest number of distinct routers, by MAC address, that one sensor
+    /// saw advertise the range on one date of the window; 0 without
+    /// `RouterAdvertisement`.
+    pub router_count: u64,
     /// How much of each evidence there is in the window; every variant is
-    /// listed. For `Sensor` it is the number of (sensor, date) values of the
-    /// range, and for each host evidence the number of dates.
+    /// listed. For `Sensor` and `RouterAdvertisement` it is the number of (sensor,
+    /// date) values of the range, and for each host evidence the number of dates.
     pub values: BTreeMap<DaiRangeCandidateEvidence, u64>,
     /// The first date of the window with any evidence.
     pub first_date: i32,
@@ -295,7 +313,7 @@ impl DayRow {
     }
 }
 
-/// The rows of a sensor's units: each key with its date and row.
+/// The rows of a sensor's units of one evidence: each key with its date and row.
 type UnitRows = Vec<(Box<[u8]>, i32, DayRow)>;
 
 /// The values of a range, per (sensor, date, evidence).
@@ -311,6 +329,7 @@ struct IgnoreRow {
 /// The value of one (sensor, date, evidence) for a range.
 #[derive(Clone, Copy, Debug, Default)]
 struct Value {
+    /// The distinct addresses, or for `RouterAdvertisement` the distinct routers.
     addrs: u64,
     conns: u64,
     saturated: bool,
@@ -433,13 +452,18 @@ fn check_date(date: i32, now: i64) -> Result<()> {
     Ok(())
 }
 
-/// Returns whether `block` is an `IPv4` /24 or `IPv6` /64 network address.
-fn is_block(block: &IpNet) -> bool {
-    let len = match block {
-        IpNet::V4(_) => V4_BLOCK_LEN,
-        IpNet::V6(_) => V6_BLOCK_LEN,
+/// Returns whether `block` is a network address a range day of `evidence` can
+/// have: an `IPv4` /24 or `IPv6` /64 for `Sensor`, an `IPv6` prefix of
+/// [`ADVERTISED_LENS`] for `RouterAdvertisement`.
+fn is_block(block: &IpNet, evidence: DaiRangeEvidence) -> bool {
+    let len = block.prefix_len();
+    let has_length = match (evidence, block) {
+        (DaiRangeEvidence::Sensor, IpNet::V4(_)) => len == V4_BLOCK_LEN,
+        (DaiRangeEvidence::Sensor, IpNet::V6(_)) => len == V6_BLOCK_LEN,
+        (DaiRangeEvidence::RouterAdvertisement, IpNet::V4(_)) => false,
+        (DaiRangeEvidence::RouterAdvertisement, IpNet::V6(_)) => ADVERTISED_LENS.contains(&len),
     };
-    block.prefix_len() == len && block.addr() == block.network()
+    has_length && block.addr() == block.network()
 }
 
 /// Checks the version and the blocks of a send against `row`, the unit's
@@ -456,7 +480,7 @@ fn check_day(day: &DaiRangeDay, row: &DayRow) -> Result<(), DaiRangeError> {
     }
     let mut seen = BTreeSet::new();
     for DaiRangeBlock { block, .. } in &day.blocks {
-        if !is_block(block) {
+        if !is_block(block, day.unit.evidence) {
             return Err(DaiRangeError::InvalidBlock { block: *block });
         }
         if !seen.insert(*block) {
@@ -541,7 +565,6 @@ impl Dai<'_> {
         restore_generation: u64,
         now: i64,
     ) -> Result<Option<DaiRangeGrant>> {
-        check_evidence(unit.evidence)?;
         self.write_if(|txn| {
             if self
                 .customer_sensors_in(txn)?
@@ -595,7 +618,6 @@ impl Dai<'_> {
         lease_token: u64,
         now: i64,
     ) -> Result<Option<i64>> {
-        check_evidence(unit.evidence)?;
         let key = day_key(&unit.sensor, unit.date, unit.evidence);
         self.write_if(|txn| {
             let Some(mut row) = Self::get_row::<DayRow>(txn, &self.range_days, &key)? else {
@@ -614,7 +636,6 @@ impl Dai<'_> {
     /// Stores the counts of a range day, as [`Store::send_dai_range_day`]
     /// describes.
     pub(super) fn send_range_day(&self, day: &DaiRangeDay) -> Result<DaiStoreOutcome> {
-        check_evidence(day.unit.evidence)?;
         self.write_if(|txn| self.send_attempt(txn, day))
     }
 
@@ -678,10 +699,12 @@ impl Dai<'_> {
             // write leaves; the result changes nothing.
             return stored;
         }
-        for subnet in &day.subnets {
-            let key = subnet_key(customer, &unit.sensor, unit.date, normalize_subnet(*subnet));
-            txn.put_cf(self.range_subnets.cf, key, [])
-                .context("cannot write DAI range subnets")?;
+        if unit.evidence == DaiRangeEvidence::Sensor {
+            for subnet in &day.subnets {
+                let key = subnet_key(customer, &unit.sensor, unit.date, normalize_subnet(*subnet));
+                txn.put_cf(self.range_subnets.cf, key, [])
+                    .context("cannot write DAI range subnets")?;
+            }
         }
 
         // 7. The recollect mark.
@@ -702,18 +725,20 @@ impl Dai<'_> {
         ))
     }
 
-    /// Replaces, within `txn`, the unit's blocks and the sensor's subnets of
-    /// the date under `customer` with the blocks of `day`, of its version;
-    /// the caller adds the subnets.
+    /// Replaces, within `txn`, the unit's blocks under `customer` with the
+    /// blocks of `day`, of its version, and for `Sensor`, whose the subnets are,
+    /// deletes the sensor's subnets of the date; the caller adds the new ones.
     fn replace_counts(&self, txn: &Txn<'_>, customer: u32, day: &DaiRangeDay) -> Result<()> {
         let unit = &day.unit;
         let prefix = unit_blocks_prefix(customer, &unit.sensor, unit.date, unit.evidence);
         for (block, _) in Self::scan(&self.range_blocks, txn, &prefix)? {
             Self::delete_row(txn, &self.range_blocks, &block)?;
         }
-        let prefix = date_subnets_prefix(customer, &unit.sensor, unit.date);
-        for (subnet, _) in Self::scan(&self.range_subnets, txn, &prefix)? {
-            Self::delete_row(txn, &self.range_subnets, &subnet)?;
+        if unit.evidence == DaiRangeEvidence::Sensor {
+            let prefix = date_subnets_prefix(customer, &unit.sensor, unit.date);
+            for (subnet, _) in Self::scan(&self.range_subnets, txn, &prefix)? {
+                Self::delete_row(txn, &self.range_subnets, &subnet)?;
+            }
         }
         for block in &day.blocks {
             let key = block_key(
@@ -762,9 +787,6 @@ impl Dai<'_> {
         late: &DaiRangeLate,
         now: i64,
     ) -> Result<Vec<DaiRangeMark>> {
-        for day in &late.late_days {
-            check_evidence(day.evidence)?;
-        }
         self.write_if(|txn| {
             // Read for update before the customer, so that a move of the sensor
             // that commits after the customer is read conflicts.
@@ -895,8 +917,8 @@ impl Dai<'_> {
     /// describes: gives every unit a new lease token whose lease ends at
     /// `now`, and marks for recollection, for each sensor of `restored`, the
     /// stored units dated on or after the date of its latest restored cursor
-    /// less its lookback window, but none of a day up to that of the sensor's
-    /// last move to another customer.
+    /// less the lookback window of the unit's evidence, but none of a day up to
+    /// that of the sensor's last move to another customer.
     pub(super) fn restore_range_days(
         &self,
         txn: &Txn<'_>,
@@ -916,18 +938,23 @@ impl Dai<'_> {
             entry.1 = entry.1.max(delay);
         }
 
-        let mut units: BTreeMap<String, UnitRows> = BTreeMap::new();
+        // Each evidence on its own: the delay reported for one says nothing of
+        // the records the other was counted from.
+        let mut units: BTreeMap<(String, DaiRangeEvidence), UnitRows> = BTreeMap::new();
         for (key, _) in Self::scan(&self.range_days, txn, &[])? {
-            let (sensor, date, _) = decode_day_key(&key)?;
+            let (sensor, date, evidence) = decode_day_key(&key)?;
             let Some(mut row) = Self::get_row::<DayRow>(txn, &self.range_days, &key)? else {
                 continue;
             };
             row.lease_token = Some(new_token(row.lease_token));
             row.lease_end = Some(now);
-            units.entry(sensor).or_default().push((key, date, row));
+            units
+                .entry((sensor, evidence))
+                .or_default()
+                .push((key, date, row));
         }
 
-        for (sensor, rows) in &mut units {
+        for ((sensor, _), rows) in &mut units {
             let Some(&(latest, delay)) = cursors.get(sensor.as_str()) else {
                 continue;
             };
@@ -1040,7 +1067,8 @@ impl Dai<'_> {
         let in_window = |date: i32| (window_start..=reference).contains(&i64::from(date));
         let prefix = customer_key(customer_id);
 
-        // The blocks of the window.
+        // The blocks of the window, and the sensors with blocks that a subnet
+        // can widen.
         let mut blocks = Vec::new();
         let mut sensors = BTreeSet::new();
         for (key, value) in Self::scan(&self.range_blocks, txn, &prefix)? {
@@ -1049,7 +1077,9 @@ impl Dai<'_> {
                 continue;
             }
             let row: BlockRow = super::super::deserialize(&value)?;
-            sensors.insert(sensor.clone());
+            if evidence == DaiRangeEvidence::Sensor {
+                sensors.insert(sensor.clone());
+            }
             blocks.push((sensor, date, evidence, block, row));
         }
 
@@ -1085,17 +1115,21 @@ impl Dai<'_> {
         let mut ranges: BTreeMap<IpNet, Values> = BTreeMap::new();
         for (sensor, date, evidence, block, row) in blocks {
             let earliest = i64::from(date) - i64::from(WINDOW_DAYS) + 1;
-            let range = subnets
-                .get(&sensor)
-                .into_iter()
-                .flatten()
-                .filter(|(subnet_date, subnet)| {
-                    (earliest..=i64::from(date)).contains(&i64::from(*subnet_date))
-                        && subnet.contains(&block)
-                })
-                .map(|(_, subnet)| *subnet)
-                .min_by_key(IpNet::prefix_len)
-                .unwrap_or(block);
+            let range = match evidence {
+                DaiRangeEvidence::Sensor => subnets
+                    .get(&sensor)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(subnet_date, subnet)| {
+                        (earliest..=i64::from(date)).contains(&i64::from(*subnet_date))
+                            && subnet.contains(&block)
+                    })
+                    .map(|(_, subnet)| *subnet)
+                    .min_by_key(IpNet::prefix_len)
+                    .unwrap_or(block),
+                // The advertised prefix is that of the link already.
+                DaiRangeEvidence::RouterAdvertisement => block,
+            };
             let value = ranges
                 .entry(range)
                 .or_default()
@@ -1145,11 +1179,12 @@ impl Dai<'_> {
             if ignored.contains(&range) || is_registered(&range) {
                 continue;
             }
-            // What sensors see outside the private prefixes does not count.
-            let values = ranges
-                .remove(&range)
-                .filter(|_| is_private(&range))
-                .unwrap_or_default();
+            let mut values = ranges.remove(&range).unwrap_or_default();
+            // The addresses sensors see outside the private prefixes do not
+            // count. The prefixes routers advertise there do.
+            if !is_private(&range) {
+                values.retain(|(_, _, evidence), _| *evidence != DaiRangeEvidence::Sensor);
+            }
             let host = hosts.remove(&range).unwrap_or_default();
 
             let mut counts: BTreeMap<DaiRangeCandidateEvidence, u64> =
@@ -1162,9 +1197,7 @@ impl Dai<'_> {
             }
             let mut dates = host.dates;
             for (_, date, evidence) in values.keys() {
-                let Some(evidence) = DaiRangeCandidateEvidence::of(*evidence) else {
-                    continue;
-                };
+                let evidence = DaiRangeCandidateEvidence::of(*evidence);
                 *counts.entry(evidence).or_default() += 1;
                 dates.entry(evidence).or_default().insert(*date);
             }
@@ -1178,14 +1211,22 @@ impl Dai<'_> {
                 continue;
             };
 
-            let seen_addrs = values
-                .values()
+            let values_of = |wanted: DaiRangeEvidence| {
+                values
+                    .iter()
+                    .filter(move |((_, _, evidence), _)| *evidence == wanted)
+                    .map(|(_, value)| value)
+            };
+            let seen_addrs = values_of(DaiRangeEvidence::Sensor)
                 .map(|v| v.addrs)
                 .fold(host.seen_addrs, u64::max);
             let seen_addrs_at_least = (host.seen_addrs == seen_addrs && host.seen_addrs_at_least)
-                || values
-                    .values()
+                || values_of(DaiRangeEvidence::Sensor)
                     .any(|v| v.addrs == seen_addrs && v.saturated);
+            let router_count = values_of(DaiRangeEvidence::RouterAdvertisement)
+                .map(|v| v.addrs)
+                .max()
+                .unwrap_or(0);
             let mut sites = host.sites;
             if let Some(default) = &default_site {
                 let sensor_dates: BTreeSet<(&str, i32)> = values
@@ -1221,6 +1262,7 @@ impl Dai<'_> {
                 range,
                 seen_addrs,
                 seen_addrs_at_least,
+                router_count,
                 values: counts,
                 first_date,
                 last_date,
@@ -1308,12 +1350,13 @@ impl Store {
     /// other than the unit's current one replaces it, the lease ends 10
     /// minutes after `now`, and the answer is [`DaiRangeGrant::Granted`].
     ///
+    /// The units of the two evidences, `Sensor` and `RouterAdvertisement`, of a
+    /// sensor and date have their own versions, leases and marks.
+    ///
     /// # Errors
     ///
-    /// Returns, inside the error and writing nothing,
-    /// [`DaiRangeError::UnsupportedEvidence`], whatever the sensor, if the
-    /// evidence is `RouterAdvertisement`, and [`DaiRangeError::FutureDate`] if
-    /// the date is more than one day after today. Returns an error if the
+    /// Returns [`DaiRangeError::FutureDate`] inside the error, writing nothing,
+    /// if the date is more than one day after today. Returns an error if the
     /// database operation fails.
     pub fn begin_dai_range_day(
         &self,
@@ -1336,9 +1379,7 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`DaiRangeError::UnsupportedEvidence`] inside the error, writing
-    /// nothing, if the evidence is `RouterAdvertisement`. Returns an error if the
-    /// database operation fails.
+    /// Returns an error if the database operation fails.
     pub fn renew_dai_range_day(
         &self,
         unit: &DaiRangeUnit,
@@ -1371,14 +1412,25 @@ impl Store {
     ///    move to another customer or one before it: such a day is not the
     ///    customer's.
     /// 5. If the version is above the stored version, or none is stored, the
-    ///    unit's blocks and the sensor's subnets of the date under the
-    ///    sensor's customer are replaced by the new ones, and the stored
-    ///    version is set. The unit's late subnets stay.
+    ///    unit's blocks and, for `Sensor`, the sensor's subnets of the date
+    ///    under the sensor's customer are replaced by the new ones, and the
+    ///    stored version is set. The unit's late subnets stay.
     /// 6. If the version is the stored version, the blocks are merged: per
     ///    block the larger distinct address and connection counts are kept
-    ///    and `saturated` is the logical OR; the subnets are added.
+    ///    and `saturated` is the logical OR; for `Sensor`, the subnets are added.
     /// 7. In cases 5 and 6, a `mark` equal to the unit's recollect mark
     ///    clears it.
+    ///
+    /// What a block can be depends on the evidence of the unit:
+    ///
+    /// | Evidence | Block, a network address | `distinct_addrs` |
+    /// | --- | --- | --- |
+    /// | `Sensor` | an `IPv4` /24 or `IPv6` /64 | the distinct addresses seen in it |
+    /// | `RouterAdvertisement` | an `IPv6` prefix of 48 to 64 bits, public or not | the distinct routers that advertised it |
+    ///
+    /// Nothing else is checked of a block's address. The stored subnets of a date
+    /// belong to `Sensor`: a send with `RouterAdvertisement` neither deletes nor
+    /// adds any, and any it lists are ignored.
     ///
     /// A subnet is stored as its network address, an `IPv4` subnet longer
     /// than /24 as its /24 and an `IPv6` subnet longer than /64 as its /64.
@@ -1391,12 +1443,11 @@ impl Store {
     /// # Errors
     ///
     /// Returns, inside the error and writing nothing, a [`DaiRangeError`]:
-    /// `UnsupportedEvidence`, before any of the checks above, if the evidence is
-    /// `RouterAdvertisement`, `ZeroVersion` if `version` is 0, `UngrantedVersion`
-    /// if it is above the unit's last granted version, `InvalidBlock` if a block is
-    /// not an `IPv4` /24 or `IPv6` /64 network address, and `DuplicateBlock` if a
-    /// block is listed twice. Returns an error if the customer's networks
-    /// cannot be encoded or if the database operation fails.
+    /// `ZeroVersion` if `version` is 0, `UngrantedVersion` if it is above the
+    /// unit's last granted version, `InvalidBlock` if a block is not one the
+    /// evidence of the unit can have, and `DuplicateBlock` if a block is listed
+    /// twice. Returns an error if the customer's networks cannot be encoded or if
+    /// the database operation fails.
     pub fn send_dai_range_day(&self, day: &DaiRangeDay, now: i64) -> Result<DaiStoreOutcome> {
         // Taken, as by every other range day method, for the time of the
         // request, which no check of a send depends on.
@@ -1428,8 +1479,6 @@ impl Store {
     /// # Errors
     ///
     /// Returns, inside the error and writing nothing,
-    /// [`DaiRangeError::UnsupportedEvidence`], whatever the sensor, if a late day
-    /// is of the evidence `RouterAdvertisement`,
     /// [`DaiRangeError::StaleRestoreGeneration`] if the restore generation
     /// is not the current one, and [`DaiRangeError::FutureDate`] if a date
     /// is more than one day after the date of `now`. Returns an error if the
@@ -1447,7 +1496,7 @@ impl Store {
     /// length.
     ///
     /// The window is the 14 dates ending with the last date that has ended,
-    /// the date before the date of `now`. Four evidences
+    /// the date before the date of `now`. Five evidences
     /// ([`DaiRangeCandidateEvidence`]) show that a range is used. A range is a
     /// candidate if at least one of them **by itself** has it on at least 3
     /// dates of the window, unless the customer ignores it or a network or an IP
@@ -1460,19 +1509,36 @@ impl Store {
     ///
     /// # Sensors
     ///
-    /// A block of sensor S on date D,
-    /// stored under the customer, belongs to the widest subnet containing it
-    /// among S's subnets under the customer and S's late subnets dated D − 13
-    /// through D that lie in a private prefix, or to the block itself. A late
-    /// subnet counts only for the customer the sensor had when it was reported,
-    /// also after the sensor moved or another node took over its name. The
-    /// value of a range for (sensor, date) sums those of the sensor's blocks
-    /// of the date: their distinct addresses (65,536 for a saturated block)
-    /// and connections, saturating, and whether one is saturated. Only ranges
-    /// within the *private prefixes* `10.0.0.0/8`, `172.16.0.0/12`,
-    /// `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7` count. The sites
-    /// of a sensor on a date are its own and those of its listed channels, at
-    /// the start of the date and from each change of them within the date.
+    /// The addresses sensors saw are the evidence `Sensor`. Such a block of
+    /// sensor S on date D, stored under the customer, belongs to the widest subnet
+    /// containing it among S's subnets under the customer and S's late subnets
+    /// dated D − 13 through D that lie in a private prefix, or to the block
+    /// itself. A late subnet counts only for the customer the sensor had when it
+    /// was reported, also after the sensor moved or another node took over its
+    /// name. The value of a range for (sensor, date) sums those of the
+    /// sensor's blocks of the date: their distinct addresses (65,536 for a
+    /// saturated block) and connections, saturating, and whether one is
+    /// saturated. Only ranges within the *private prefixes* `10.0.0.0/8`,
+    /// `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7` count,
+    /// because the source of a connection does not tell the customer's own range
+    /// from that of an outside peer. The sites of a sensor on a date are its own
+    /// and those of its listed channels, at the start of the date and from each
+    /// change of them within the date.
+    ///
+    /// # Router advertisements
+    ///
+    /// A router advertisement names the prefixes of the link it is sent on. The
+    /// `IPv6` prefixes of 48 to 64 bits that sensors saw advertised are the
+    /// evidence `RouterAdvertisement`:
+    ///
+    /// - **Public ranges.** It counts inside and outside the private prefixes.
+    /// - **Range.** The range is the advertised prefix. No subnet widens it, and it
+    ///   widens nothing.
+    /// - **Fields.** [`DaiRangeCandidate::router_count`] is the largest number of
+    ///   distinct routers that one sensor saw advertise the range on one date.
+    ///   `seen_addrs` and `seen_addrs_at_least` ignore the evidence. The sites are
+    ///   those of the sensors, as above.
+    /// - **Device identification off.** It is used then too, as `Sensor` is.
     ///
     /// # Host evidence
     ///
@@ -1488,10 +1554,10 @@ impl Store {
     /// | `Logon` | the remote IP of a Windows or Linux logon: a remote session or an SSH one that starts, or any logon over the network | do not count |
     /// | `HostState` | those in the interface table of a server, of the interface types `ethernet` and `wifi`, and of `virtual` on the default route | count |
     ///
-    /// So a range outside the private prefixes can be a candidate, by `DcLog` or
-    /// `HostState` alone. Each administrator who logs on from the internet would
-    /// suggest the range of a provider, which is why public addresses of logons
-    /// do not count.
+    /// So a range outside the private prefixes can be a candidate, by
+    /// `RouterAdvertisement`, `DcLog` or `HostState` alone. Each administrator who
+    /// logs on from the internet would suggest the range of a provider, which is
+    /// why public addresses of logons do not count.
     ///
     /// - **Server.** It is a Windows endpoint whose os table has the `domain_role`
     ///   `server`, `member_server` or `domain_controller`, or a Linux endpoint
