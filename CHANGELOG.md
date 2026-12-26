@@ -5,6 +5,35 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.105.0](https://github.com/aicers/review-database/compare/0.104.0...0.105.0) - 2026-12-26
+
+### Added
+
+- [**breaking**] store the device history of time-series detections ([#1518](https://github.com/aicers/review-database/pull/1518))
+- [**breaking**] keep with a customer's data deletion job which sensors the customer had, and when ([#1517](https://github.com/aicers/review-database/pull/1517))
+- [**breaking**] apply DAI retention in short steps so that other callers can use the store in between ([#1510](https://github.com/aicers/review-database/pull/1510))
+- [**breaking**] remove triage responses and event tags ([#1507](https://github.com/aicers/review-database/pull/1507))
+- [**breaking**] store the part number and omitted-entry counts of network events and test them in triage policies ([#1503](https://github.com/aicers/review-database/pull/1503))
+- [**breaking**] bind IPv6 addresses to devices from neighbor discovery observations in DAI ([#1495](https://github.com/aicers/review-database/pull/1495))
+- read the customers that the tables name from one snapshot ([#1506](https://github.com/aicers/review-database/pull/1506))
+- [**breaking**] resolve internal addresses to their site with device identification off, and by capture channel ([#1486](https://github.com/aicers/review-database/pull/1486))
+- [**breaking**] keep engines' truncation sums and exclusion reports per customer, and remove those of one customer ([#1483](https://github.com/aicers/review-database/pull/1483))
+- [**breaking**] start device identification of a sensor anew when it moves to another customer ([#1497](https://github.com/aicers/review-database/pull/1497))
+- list every sensor a customer has or had, with the times it had it ([#1498](https://github.com/aicers/review-database/pull/1498))
+- [**breaking**] end a DAI device's DHCP server flag, and the role that rests on it, with the customer's history ([#1493](https://github.com/aicers/review-database/pull/1493))
+- [**breaking**] accept min_cluster_size in custom multidimension definitions ([#1457](https://github.com/aicers/review-database/pull/1457))
+
+### Fixed
+
+- refuse to take up a finished customer deletion again ([#1521](https://github.com/aicers/review-database/pull/1521))
+- [**breaking**] keep a customer's late DHCP subnets when another node takes over the sensor's hostname ([#1509](https://github.com/aicers/review-database/pull/1509))
+- close a sensor's old name when its hostname and customer change together ([#1496](https://github.com/aicers/review-database/pull/1496))
+
+### Other
+
+- *(deps)* [**breaking**] move review-protocol to 0.54.0 and attrievent to 0.26.0 for the packet storage messages ([#1490](https://github.com/aicers/review-database/pull/1490))
+- *(dai)* race the assignment of a policy against a site write ([#1494](https://github.com/aicers/review-database/pull/1494))
+
 ## [0.104.0](https://github.com/aicers/review-database/compare/0.103.0...0.104.0) - 2026-12-25
 
 ### Added
