@@ -1239,6 +1239,48 @@ fn parts_that_touch_are_joined() {
     assert_eq!(f.parts(A, "h"), [(100, 300), (400, i64::MAX)]);
 }
 
+#[test]
+fn closed_periods_are_all_time_but_that_of_the_customer() {
+    const MIN: i64 = i64::MIN;
+    const MAX: i64 = i64::MAX;
+    let closed = |history: &[(i64, Option<u32>)], customer_id| -> Vec<(i64, i64)> {
+        let entries = history
+            .iter()
+            .map(|&(time, customer_id)| Entry { time, customer_id })
+            .collect();
+        SensorHistory(entries)
+            .closed_periods(customer_id)
+            .into_iter()
+            .map(|period| (period.start, period.end))
+            .collect()
+    };
+
+    // Entries of others and of nobody that follow one another are one period,
+    // and so are two entries of the customer.
+    let history = [
+        (100, Some(A)),
+        (200, Some(A)),
+        (300, Some(B)),
+        (400, None),
+        (500, Some(C)),
+        (600, Some(A)),
+    ];
+    assert_eq!(closed(&history, A), [(300, 600)]);
+    assert_eq!(closed(&history, B), [(MIN, 300), (400, MAX)]);
+    assert_eq!(closed(&history, C), [(MIN, 500), (600, MAX)]);
+    assert_eq!(closed(&history, 99), [(MIN, MAX)]);
+
+    // The time before an entry without a customer is closed for everyone.
+    let history = [(100, None), (200, Some(B))];
+    assert_eq!(closed(&history, B), [(MIN, 200)]);
+    assert_eq!(closed(&history[..1], A), [(MIN, MAX)]);
+
+    // Entries at either end of time leave no empty period.
+    let history = [(MIN, Some(A)), (100, Some(B)), (MAX, Some(A))];
+    assert_eq!(closed(&history, A), [(100, MAX)]);
+    assert_eq!(closed(&history, B), [(MIN, 100)]);
+}
+
 /// How a test moves a sensor to another customer. Together they use each of the
 /// four writes of nodes.
 #[derive(Clone, Copy, Debug)]

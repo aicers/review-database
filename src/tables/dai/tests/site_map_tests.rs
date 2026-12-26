@@ -11,9 +11,9 @@ use super::{
 };
 
 /// The time between the cutoff of a map and the time it is read at.
-const RANGE: i64 = 30 * 24 * 60 * 60 * NS;
+pub(super) const RANGE: i64 = 30 * 24 * 60 * 60 * NS;
 /// A third customer.
-const THIRD_CUSTOMER: u32 = 4;
+pub(super) const THIRD_CUSTOMER: u32 = 4;
 
 /// A row of a sensor: its time, its site and its channels, each an input port, a
 /// tag and a site.
@@ -58,14 +58,14 @@ fn policy_rows(map: &SiteMap, id: u32) -> Vec<(i64, &str)> {
         .collect()
 }
 
-fn listed(map: &SiteMap) -> Vec<&str> {
+pub(super) fn listed(map: &SiteMap) -> Vec<&str> {
     map.sensors
         .iter()
         .map(|entry| entry.sensor.as_str())
         .collect()
 }
 
-fn remove_node(f: &Fixture, name: &str) {
+pub(super) fn remove_node(f: &Fixture, name: &str) {
     let nodes = f.store.node_map();
     let id = nodes
         .iter(rocksdb::Direction::Forward, None)
@@ -86,14 +86,21 @@ fn add_node(f: &Fixture, node_name: &str, name: &str, customer: u32) {
 impl Fixture {
     /// Reads the map whose cutoff is `cutoff`, after checking that a second read
     /// is equal, that nothing is written, and what holds for every map.
-    fn map_from(&self, customer: u32, cutoff: i64) -> SiteMap {
+    pub(super) fn map_from(&self, customer: u32, cutoff: i64) -> SiteMap {
         let before = self.dump();
+        let written = self.db().latest_sequence_number();
         let map = self.store.dai_site_map(customer, cutoff + RANGE).unwrap();
         assert_eq!(
             self.store.dai_site_map(customer, cutoff + RANGE).unwrap(),
             map
         );
         assert_eq!(self.dump(), before);
+        // The closed periods are the same whenever they are read.
+        for now in [i64::MIN, i64::MAX] {
+            let other = self.store.dai_site_map(customer, now).unwrap();
+            assert_eq!(other.closed_periods, map.closed_periods);
+        }
+        assert_eq!(self.db().latest_sequence_number(), written);
 
         let times = |from: &mut dyn Iterator<Item = i64>| {
             let from: Vec<i64> = from.collect();
@@ -114,7 +121,12 @@ impl Fixture {
         }
         assert!(map.sensors.is_sorted_by(|a, b| a.sensor < b.sensor));
         assert!(map.policies.is_sorted_by(|a, b| a.id < b.id));
-        assert_eq!(map.closed_periods, []);
+        // Of one sensor, no two periods overlap or touch.
+        assert!(
+            map.closed_periods
+                .is_sorted_by(|a, b| (&a.sensor, a.end) < (&b.sensor, b.start))
+        );
+        assert!(map.closed_periods.iter().all(|of| of.start < of.end));
         map
     }
 
@@ -644,6 +656,7 @@ fn a_map_is_of_one_moment_and_disturbs_no_write() {
         remove_node(&f, "c");
         let before = f.map_from(CUSTOMER, at(0, 0));
         assert_eq!(listed(&before), [A, B, C]);
+        assert_eq!(before.closed_periods, []);
 
         let count = Cell::new(0);
         let clock = SequenceClock::new(&[at(1, 0)]);
@@ -666,6 +679,12 @@ fn a_map_is_of_one_moment_and_disturbs_no_write() {
 
         let after = f.map_from(CUSTOMER, at(0, 0));
         assert_eq!(listed(&after), [A]);
+        let lost: Vec<&str> = after
+            .closed_periods
+            .iter()
+            .map(|period| period.sensor.as_str())
+            .collect();
+        assert_eq!(lost, [B, C]);
         assert_eq!(rows_of(&after, A).last(), Some(&row(at(5, 0), &seoul, &[])));
         assert_eq!(
             policy_rows(&after, id).last(),

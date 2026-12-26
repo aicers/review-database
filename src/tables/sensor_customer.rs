@@ -131,6 +131,49 @@ pub struct CustomerDeletionInProgress {
     pub sensor: String,
 }
 
+/// The history of a sensor name, as
+/// [`histories`](SensorCustomerTable::histories) reads it. It has at least one
+/// entry, in order of time.
+pub(super) struct SensorHistory(Vec<Entry>);
+
+impl SensorHistory {
+    /// Returns the customer of the latest entry, or `None` if that has none.
+    pub(super) fn latest_customer(&self) -> Option<u32> {
+        self.0.last().and_then(|entry| entry.customer_id)
+    }
+
+    /// Returns whether an entry is that of `customer_id`.
+    pub(super) fn names(&self, customer_id: u32) -> bool {
+        self.0
+            .iter()
+            .any(|entry| entry.customer_id == Some(customer_id))
+    }
+
+    /// Returns the periods in which the name was not that of `customer_id`, in
+    /// order of time, each with its start included and its end excluded. None is
+    /// empty, and no two of them touch.
+    ///
+    /// Unlike in [`SensorCustomerTable::parts`], the time before the first entry
+    /// counts as that of the customer of this entry, and is closed for everyone
+    /// if it has none.
+    pub(super) fn closed_periods(&self, customer_id: u32) -> Vec<Range<i64>> {
+        let changes = || self.0.iter().skip(1).map(|entry| entry.time);
+        let starts = iter::once(i64::MIN).chain(changes());
+        let ends = changes().chain(iter::once(i64::MAX));
+        let mut periods: Vec<Range<i64>> = Vec::new();
+        for (entry, (start, end)) in self.0.iter().zip(starts.zip(ends)) {
+            if entry.customer_id == Some(customer_id) || start >= end {
+                continue;
+            }
+            match periods.last_mut() {
+                Some(last) if last.end == start => last.end = end,
+                _ => periods.push(start..end),
+            }
+        }
+        periods
+    }
+}
+
 /// What the applied profile and the agents of a node say about a sensor name,
 /// before or after a write of the node.
 pub(super) struct SensorHost {
@@ -151,8 +194,9 @@ pub(super) struct SensorHost {
 /// its node moves to another customer. This history tells to which customer the
 /// sensor belonged at the time of a packet, so that a caller can keep the
 /// packets of one customer from another. In the same way it tells whose the
-/// traffic records of a sensor are, which stay in the Data Store after a move.
-/// It limits nothing by itself.
+/// traffic records of a sensor are, which stay in the Data Store after a move,
+/// and the site map of a customer lists by it the times whose records are not to
+/// be counted for the customer. It limits nothing by itself.
 ///
 /// **For packets, the caller checks whose the sensor is now.** No method checks
 /// who asks or whether the sensor still belongs to the customer: one that no
@@ -167,9 +211,13 @@ pub(super) struct SensorHost {
 /// entry gets one for another customer; see `sensor_move` in `dai`. It reads
 /// nothing else of the history.
 ///
-/// [`Store::dai_site_map`](crate::Store::dai_site_map) goes by the latest entry
-/// of a name that no node gives, to list the sensor for no other customer than
-/// the one that had it last.
+/// [`Store::dai_site_map`](crate::Store::dai_site_map) uses the history twice. It
+/// goes by the latest entry of a name that no node gives, to list the sensor for
+/// no other customer than the one that had it last. And it fills
+/// [`SiteMap::closed_periods`](review_protocol::types::SiteMap::closed_periods),
+/// the times in which a sensor was not that of the customer, from all entries of
+/// a name. There, the time before the name was registered is that of its first
+/// customer, while for packets this time belongs to nobody.
 ///
 /// # History
 ///
@@ -183,7 +231,8 @@ pub(super) struct SensorHost {
 /// same name. Time can belong to nobody in two ways:
 ///
 /// * **Unregistered** is the time before the first entry of the name. This
-///   server did not know the sensor yet.
+///   server did not know the sensor yet. Only the site map and the periods of a
+///   deletion job give this time to the customer of the first entry.
 /// * **Closed** is the time of an entry without a customer. It was that of a
 ///   customer who must not be named any more, it is not clear whose it was, or
 ///   the name was given up in a write that also changed the customer, by rule 4.
@@ -294,7 +343,12 @@ pub(super) struct SensorHost {
 ///   concerns a sensor that ran before it was registered, a node that was
 ///   removed and added under another hostname, also for the same customer, a
 ///   new installation of this server without a restored backup, and a node that
-///   was added after the backup that was restored.
+///   was added after the backup that was restored. The site map gives this time
+///   to the first customer instead.
+/// * If this server is installed anew without its backup after a sensor moved,
+///   the history starts with the later customer. That customer then counts as the
+///   first, and the site map does not close the earlier customer's time for it.
+///   So a new installation has to restore the backup.
 /// * What a sensor stored before it was registered here is not known to this
 ///   history. If a box that holds packets of somebody else from that time is
 ///   renamed to a name with earlier entries, those packets count as that name's:
@@ -433,21 +487,21 @@ impl<'d> SensorCustomerTable<'d> {
             .collect())
     }
 
-    /// Returns the customer of the latest entry of each sensor name that has
-    /// one, as `snapshot` holds them; `None` for a name whose latest entry has
-    /// no customer.
-    pub(super) fn latest_customers(
+    /// Returns the history of each sensor name that has an entry, as `snapshot`
+    /// holds them.
+    pub(super) fn histories(
         &self,
         snapshot: &Snapshot<'_>,
-    ) -> Result<BTreeMap<String, Option<u32>>> {
-        let mut customers = BTreeMap::new();
+    ) -> Result<BTreeMap<String, SensorHistory>> {
+        let mut histories = BTreeMap::new();
         for item in snapshot.iterator_cf(self.map.cf, IteratorMode::Start) {
             let (key, row) = item.context("failed to read the customers of the sensors")?;
-            if let Some(latest) = decode(&key, &row)?.last() {
-                customers.insert(name_of(&key)?.to_string(), latest.customer_id);
+            let history = decode(&key, &row)?;
+            if !history.is_empty() {
+                histories.insert(name_of(&key)?.to_string(), SensorHistory(history));
             }
         }
-        Ok(customers)
+        Ok(histories)
     }
 
     /// Forgets the customer `customer_id`, for the deletion of its data.
