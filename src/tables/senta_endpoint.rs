@@ -338,14 +338,25 @@ impl KeyWriter {
         }
     }
 
+    /// Writes a MAC as its 6 bytes.
+    pub(super) fn mac(mut self, mac: [u8; 6]) -> Self {
+        self.0.extend_from_slice(&mac);
+        self
+    }
+
     /// Writes a DAI identifier hash as its 16 bytes.
     pub(super) fn hash(mut self, hash: &[u8; 16]) -> Self {
         self.0.extend_from_slice(hash);
         self
     }
 
-    pub(super) fn str(mut self, value: &str) -> Self {
-        for &byte in value.as_bytes() {
+    pub(super) fn str(self, value: &str) -> Self {
+        self.bytes(value.as_bytes())
+    }
+
+    /// Writes any number of bytes as [`str`](Self::str) writes those of a string.
+    pub(super) fn bytes(mut self, value: &[u8]) -> Self {
+        for &byte in value {
             if byte == 0 {
                 self.0.extend_from_slice(&[0, ESCAPED_ZERO]);
             } else {
@@ -468,8 +479,8 @@ impl<'a> KeyReader<'a> {
         }))
     }
 
-    /// Reads a byte that tells whether a value follows.
-    fn flag(&mut self) -> Result<bool> {
+    /// Reads a byte that tells whether something holds, or a value follows.
+    pub(super) fn flag(&mut self) -> Result<bool> {
         match self.byte()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -482,7 +493,17 @@ impl<'a> KeyReader<'a> {
         self.take()
     }
 
+    /// Reads a MAC written by [`KeyWriter::mac`].
+    pub(super) fn mac(&mut self) -> Result<[u8; 6]> {
+        self.take()
+    }
+
     pub(super) fn str(&mut self) -> Result<String> {
+        String::from_utf8(self.bytes()?).context("a string in the key is not UTF-8")
+    }
+
+    /// Reads bytes written by [`KeyWriter::bytes`].
+    pub(super) fn bytes(&mut self) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         loop {
             match self.byte()? {
@@ -494,7 +515,7 @@ impl<'a> KeyReader<'a> {
                 byte => bytes.push(byte),
             }
         }
-        String::from_utf8(bytes).context("a string in the key is not UTF-8")
+        Ok(bytes)
     }
 
     pub(super) fn ip(&mut self) -> Result<IpAddr> {

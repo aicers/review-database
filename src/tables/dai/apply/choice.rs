@@ -150,6 +150,7 @@ impl Env<'_> {
     /// derived again from that evidence on. Returns whether one did.
     fn choose_again(&self, targets: &Targets) -> Result<bool> {
         let mut changed: BTreeMap<(String, IpAddr), i64> = BTreeMap::new();
+        let mut addresses = Addresses::default();
         for site in self.dai.sites_in(self.txn, self.customer)? {
             for (&ip, macs) in targets {
                 for (hash, last_seen, row) in self.results_to_change(&site.token, ip, macs)? {
@@ -165,7 +166,10 @@ impl Env<'_> {
                             crate::tables::dai::observation::body_kind(&row.body),
                             &hash,
                         );
+                        let address = self.address(&mut addresses, &site.token, ip)?;
+                        self.note_leases(address, &site.token, ip)?;
                         Dai::put_row(self.txn, &self.dai.evidence, &key, &row)?;
+                        address.wrote(&row);
                         vec![ip]
                     };
                     for ip in addresses {
@@ -180,7 +184,6 @@ impl Env<'_> {
         if changed.is_empty() {
             return Ok(false);
         }
-        let mut addresses = Addresses::default();
         for ((site, ip), from) in changed {
             let address = self.address(&mut addresses, &site, ip)?;
             address.written = true;

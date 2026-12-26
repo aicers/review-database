@@ -169,7 +169,7 @@ impl LeaseReply<'_> {
 /// The run of the Replies of one client at an address.
 #[derive(Clone, Debug)]
 pub(crate) struct Lease<'e> {
-    client: Client<'e>,
+    pub(crate) client: Client<'e>,
     /// Its Replies in order, at least one.
     pub(crate) replies: Vec<LeaseReply<'e>>,
     /// The time of its first Reply.

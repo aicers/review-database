@@ -294,6 +294,11 @@
 //! - `dai late dhcpv6 replies`: a sign that a Reply no MAC gave a device was applied
 //!   late, with when the latest one was, keyed by (customer, IP).
 //!
+//! One more, `dai duid sightings`, holds which devices the leases of a DUID were given
+//! to and which others were seen at their addresses, from which a run raises the
+//! duplicate candidates of that evidence, keyed by (customer, DUID, device, reason, MAC,
+//! lease); see `duid_sighting`.
+//!
 //! The MACs and the addresses endpoints reported also tell which of several
 //! devices was using a MAC they share when a sensor saw it; see `mac_choice`. The
 //! rows of the evidence, of the bindings and of RADIUS hold what was decided.
@@ -389,6 +394,7 @@ mod device_read;
 mod device_retention;
 mod domain_controller;
 mod duid_link;
+mod duid_sighting;
 mod duplicate_candidate;
 mod endpoint;
 mod endpoint_binding;
@@ -1861,6 +1867,7 @@ pub(crate) struct Dai<'d> {
     domains: Map<'d>,
     host_ranges: Map<'d>,
     duid_devices: Map<'d>,
+    duid_sightings: Map<'d>,
     late_dhcpv6_replies: Map<'d>,
 }
 
@@ -1980,6 +1987,7 @@ impl<'d> Dai<'d> {
             domains: Map::open(db, super::DAI_DOMAINS)?,
             host_ranges: Map::open(db, super::DAI_HOST_RANGES)?,
             duid_devices: Map::open(db, super::DAI_DUID_DEVICES)?,
+            duid_sightings: Map::open(db, super::DAI_DUID_SIGHTINGS)?,
             late_dhcpv6_replies: Map::open(db, super::DAI_LATE_DHCPV6_REPLIES)?,
         })
     }

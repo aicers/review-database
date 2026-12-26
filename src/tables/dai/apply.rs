@@ -17,10 +17,11 @@ mod lease;
 mod logon;
 mod radius;
 mod report;
+mod sighting;
 mod ticket;
 
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     net::IpAddr,
 };
@@ -37,6 +38,7 @@ pub(super) mod ndp;
 use self::{
     arp::{ArpSwitch, LeaseSwitch, LiveStep, Pair, Says},
     lease::{LeaseSpan, LeaseWindow, NewSwitch, leases_of, step_of},
+    sighting::{LeasedAddress, LeasedBefore},
 };
 pub(super) use self::{
     choice::ChoiceSeen,
@@ -188,6 +190,12 @@ struct Address {
     facts: OnceCell<EvidenceFacts>,
     /// Its leases, once read, until an O31 row is written.
     leases: OnceCell<Vec<LeaseSpan>>,
+    /// The evidence its leases showed devices by before the application changed any, once
+    /// noted (see `sighting`).
+    leased: LeasedBefore,
+    /// The evidence rows of its leases that were applied or decided, each with the number
+    /// of the observation that did that last.
+    recorded: BTreeMap<OrderKey, u64>,
     /// The time from which on whether an O20 or O37 switches a binding is
     /// decided anew, because an endpoint was chosen again for evidence then.
     chosen_from: Option<i64>,
@@ -252,6 +260,10 @@ struct Env<'e> {
     assignment: Option<SensorSite>,
     now: i64,
     classifier: Classifier,
+    /// How many observations were applied.
+    applied: Cell<u64>,
+    /// The sites and MACs O37s had excluded.
+    excluded: RefCell<BTreeSet<(String, [u8; 6])>>,
 }
 
 /// One pending row being applied.
@@ -325,6 +337,8 @@ impl<'e> Env<'e> {
             assignment,
             now,
             classifier: Classifier::new(now),
+            applied: Cell::new(0),
+            excluded: RefCell::default(),
         })
     }
 
@@ -347,6 +361,8 @@ impl<'e> Env<'e> {
             assignment: None,
             now,
             classifier: Classifier::new(now),
+            applied: Cell::new(0),
+            excluded: RefCell::default(),
         })
     }
 
@@ -438,6 +454,8 @@ impl<'e> Env<'e> {
                     confirmed_from: None,
                     facts: OnceCell::new(),
                     leases: OnceCell::new(),
+                    leased: LeasedBefore::new(),
+                    recorded: BTreeMap::new(),
                     chosen_from: None,
                 },
             );
@@ -449,8 +467,9 @@ impl<'e> Env<'e> {
     }
 
     /// Writes the bindings and IP states of every address the application
-    /// changed.
+    /// changed, and what the leases there show.
     fn flush(&self, addresses: Addresses) -> Result<()> {
+        let mut leased = Vec::new();
         for ((site, ip), mut address) in addresses.0 {
             if self
                 .stored_evidence(&site, ip)?
@@ -471,8 +490,9 @@ impl<'e> Env<'e> {
             if changed || address.written || address.lock.current != address.lock.stored {
                 self.dai.write_ip_state(self.txn, &address.lock)?;
             }
+            leased.extend(LeasedAddress::of(site, ip, address));
         }
-        Ok(())
+        self.record_sightings(&leased)
     }
 
     /// Applies one pending row, and appends what it changed to the
@@ -508,6 +528,7 @@ impl<'e> Env<'e> {
                 );
             }
         };
+        self.applied.set(self.applied.get().saturating_add(1));
         let mut edits = DeviceEdits::default();
         // The changes other than those of the devices edited.
         let mut found = Vec::new();
@@ -923,6 +944,13 @@ impl<'e> Env<'e> {
         existing: Option<Found>,
     ) -> Result<Indexed> {
         let row = pending.row;
+        let tells_of_lease = matches!(
+            pending.kind,
+            DaiObservationKind::Dhcpv6Lease | DaiObservationKind::NeighborDiscovery
+        );
+        if tells_of_lease {
+            self.note_leases(address, site, ip)?;
+        }
         let (merged, last_seen) = if let Some(found) = &existing {
             let stored = &found.row;
             Dai::delete_row(self.txn, &self.dai.evidence, &found.key)?;
@@ -981,6 +1009,12 @@ impl<'e> Env<'e> {
         );
         Dai::put_row(self.txn, &self.dai.evidence, &key, &merged)?;
         address.wrote(&merged);
+        let is_as_before = existing.as_ref().is_some_and(|found| {
+            (found.last_seen, found.row.first_seen) == (last_seen, merged.first_seen)
+        });
+        if tells_of_lease && !is_as_before {
+            self.note_recorded(address, merged.order(pending.hash));
+        }
         self.confirm_reports(address, site, ip, &merged, last_seen)?;
         Ok(Indexed {
             stored: existing.map(|found| (found.last_seen, found.row)),
@@ -1438,7 +1472,7 @@ impl<'e> Env<'e> {
     /// decided again only in the `window`, if one is given, and from `chosen_from` on
     /// (see [`LeaseWindow`]). The return value tells whether that changed an evidence
     /// row, and which O37s switched a binding that the Replies after them may not follow
-    /// yet.
+    /// yet. `noted` gets the evidence of the leases as it was before, unless it has it.
     ///
     /// A binding a detachment ended keeps that end: if the replay has one of the
     /// same device and identifier open at that time, that ends it too, before
@@ -1451,7 +1485,7 @@ impl<'e> Env<'e> {
     #[allow(clippy::too_many_lines)] // Replay each binding evidence kind in one ordered pass.
     fn recompute(
         &self,
-        bindings: &mut Bindings,
+        (bindings, noted): (&mut Bindings, &LeasedBefore),
         site: &str,
         ip: IpAddr,
         time: i64,
@@ -1473,6 +1507,7 @@ impl<'e> Env<'e> {
         let mut spans: Vec<(i64, i64)> = Vec::new();
         if facts.has_replies {
             events.sort_unstable_by_key(|(order, ..)| *order);
+            noted.get_or_init(|| sighting::lease_evidence(&events));
             let leases = leases_of(&events);
             spans.extend(leases.iter().map(|lease| (lease.start, lease.end)));
         }
@@ -1830,7 +1865,8 @@ impl<'e> Env<'e> {
         let from = address.confirmed_from.take();
         let time = from.map_or(time, |from| from.min(time));
         let anew = (address.chosen_from, window);
-        let done = self.recompute(&mut address.bindings, site, ip, time, anew, live)?;
+        let state = (&mut address.bindings, &address.leased);
+        let done = self.recompute(state, site, ip, time, anew, live)?;
         address.written |= done.rewritten;
         Ok(done.switches)
     }
@@ -2101,7 +2137,8 @@ impl Dai<'_> {
     ) -> Result<bool> {
         let (site, ip) = address;
         let env = Env::for_replay(self, txn, customer, now)?;
-        let done = env.recompute(bindings, site, ip, time, (None, None), None)?;
+        let state = (bindings, &LeasedBefore::new());
+        let done = env.recompute(state, site, ip, time, (None, None), None)?;
         Ok(done.rewritten)
     }
 

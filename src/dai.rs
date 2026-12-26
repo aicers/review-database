@@ -2008,8 +2008,9 @@
 //! no longer have. If an enrolled endpoint reports the address of such a lease soon after
 //! the lease was given, the DUID is its own, and later leases of the DUID are bound to
 //! the device of the endpoint. The DUID is no identifier of a device all the same: it
-//! is not among those of the device, makes no conflict and no duplicate candidate, and
-//! is shown nowhere.
+//! is not among those of the device, makes no conflict and is shown nowhere. Two devices
+//! that its leases show can become a duplicate candidate, see "Leases of one DUID" below,
+//! but are never merged because of it without an operator.
 //!
 //! A *Reply* here is an O31 Reply for an address, not a prefix, with a positive valid
 //! lifetime. It is *without a device by MAC* if its DUID holds no MAC, or if no device
@@ -2784,6 +2785,79 @@
 //! history or increments a version. Customer deletion removes them, and
 //! backups and online restores preserve them; an online restore refuses an
 //! older backup lacking their column family.
+//!
+//! ## Leases of one DUID
+//!
+//! A `DHCPv6` client often keeps its client id (DUID) across its adapters, so that a
+//! DUID whose leases show two devices may tell of one machine. A run raises such pairs
+//! with the evidence
+//! [`SameDhcpv6Lease`](crate::DaiDuplicateEvidence::SameDhcpv6Lease). A *lease*, its
+//! Replies and the steps that decide its device are those of "`DHCPv6` leases" above, and
+//! an O37 is one of "Neighbor discovery". A DUID pairs two devices if one of these holds
+//! in the 30 days before the run:
+//!
+//! 1. *Disagreement*: during one lease of the DUID, while step 1 or 2 had decided it for
+//!    one of them, the other one was seen at its address by O37s with the claim `Claimed`
+//!    in two different 5-minute slots, by one MAC of it or several.
+//! 2. *Two devices by neighbor discovery*: step 3 decided two different leases of the
+//!    DUID, one for each. A slot each is enough, and the claim of the O37 that decided
+//!    does not matter.
+//!
+//! A lease that was switched from one device to another makes no pair by itself, as a
+//! forged O37 may have decided it first. After the switch it counts for the new device
+//! only, from the O37 that completed the switch on. What other leases showed of the
+//! earlier device stays.
+//!
+//! These are left out, in this order:
+//!
+//! 1. O37s whose MAC was excluded for its many `IPv6` addresses at the site of the lease
+//!    when they were first seen or later, and the decisions of step 3 that rest on them.
+//!    O37s seen once the exclusion is over count again.
+//! 2. A DUID that is connected to four or more devices in the 30 days pairs none, as
+//!    machines installed from one image share a DUID. A device is connected if a Reply
+//!    was decided for it by any step, or if it is the other device of a disagreement; one
+//!    seen in a single slot is not yet, as anyone on the link can forge an O37.
+//! 3. Evidence with a MAC several devices shared makes no pair, whether or not an
+//!    endpoint was chosen for it, and neither does a disagreement with a lease that such a
+//!    MAC in the DUID gave its device. Both still connect a device. This goes by the
+//!    result stored with the evidence, chosen again or not (see "MACs several devices
+//!    share").
+//! 4. If two or more DUIDs still pair a device, all its pairs by this evidence are
+//!    dropped, also if the DUIDs pair it with the same device or the pair was dismissed:
+//!    it may be a docking station, through which different laptops could be merged.
+//!
+//! An empty DUID tells no client from another and pairs nothing.
+//!
+//! `dai duid sightings`, by (customer, DUID, device, reason, MAC, lease), records what
+//! this needs whenever a Reply or an O37 is applied, an endpoint is chosen again or a MAC
+//! is excluded, so that a run reads neither evidence nor bindings. The reason is that step
+//! 1 or 2 decided the lease for the device, that step 3 did, or that the device was seen
+//! while the lease was another one's, which the key then names too. It also tells whether
+//! the MAC was shared. A row holds the last two different slots. A lease that late evidence
+//! changes, as by an earlier first Reply, a split or a join, is written again from the
+//! evidence stored for its address. The order in which evidence is applied therefore does
+//! not matter beyond what it does for the device of a lease, but for two things: if only
+//! the end of a lease moves to an earlier time and no later lease results, as by a late
+//! Release after the last Reply, what was recorded stays, until an endpoint is chosen again
+//! for an O37 it rests on; and what the size limits deleted may be missing.
+//!
+//! A DUID keeps at most 16 devices, and at most 8 leases for each device, reason, device
+//! of the lease, MAC and whether that was shared. Beyond that the devices and leases with
+//! nothing but a single slot of a disagreement go first, then those last seen longest ago,
+//! but never what was just recorded. This can cost the following:
+//!
+//! - A pair can be missed if the rows that were kept go or shrink later, by a switch, an
+//!   exclusion or a merge, or if a disagreement was deleted before its second slot came.
+//! - A pair too many can arise only if a device was deleted that would have counted
+//!   towards the four.
+//!
+//! A merge has the rows name the survivor, joins those that become one, and deletes the
+//! disagreements of devices that became one. A split or a detachment moves no row, so it
+//! raises no pair by itself. [`Store::apply_dai_retention_step`] deletes rows whose last
+//! slot is more than 30 days old, and a customer deletion all of the customer. Backups and
+//! online restores preserve them; an online restore refuses an older backup lacking the
+//! column family, without a format-version change or migration. It starts empty: evidence
+//! stored before is read only to write a lease again.
 //!
 //! # Unknown fingerprints and labels
 //!
@@ -3914,7 +3988,8 @@ impl Store {
     /// held parts of host snapshots, and its endpoints' reports, address
     /// periods, rows and hardware index, the MACs they reported, the queued
     /// pairs and those never to be merged without an operator, the `DHCPv6` client
-    /// ids (DUIDs) linked to them and the signs of late Replies, with any
+    /// ids (DUIDs) linked to them, what the leases of each DUID showed and the signs of
+    /// late Replies, with any
     /// duplicate candidate that the processing of endpoints made meanwhile,
     /// which no observation, snapshot or report adds to once the settings and
     /// sites are gone, nor a split or a merge once the devices are; and last
@@ -4219,7 +4294,9 @@ impl Store {
     /// last time is longer ago than the history period. It also deletes the
     /// `DHCPv6` client ids (DUIDs) linked to an endpoint whose time of last use is
     /// longer ago than the history period, whether or not they overlap, and the signs
-    /// of late `DHCPv6` Replies 30 days after they were written. The other rows of an
+    /// of late `DHCPv6` Replies 30 days after they were written. What the leases of a
+    /// DUID showed of a device is deleted 30 days after the last slot in which they did,
+    /// when it can support no duplicate candidate any more. The other rows of an
     /// endpoint stay as long as the endpoint, also with device identification off.
     ///
     /// Active query answers last seen and IP states last queried longer ago
@@ -5136,7 +5213,8 @@ impl Store {
     /// the later dismissal of two dismissed ones and the earlier raised of two
     /// open ones. A merge and a run of
     /// [`find_dai_duplicate_candidates`](Self::find_dai_duplicate_candidates)
-    /// have the result of a serial order. Likewise the pairs queued to be merged
+    /// have the result of a serial order. What the `DHCPv6` leases of a DUID showed of an
+    /// absorbed device counts for the survivor. Likewise the pairs queued to be merged
     /// without an operator, and those never to be, name the survivor instead of an
     /// absorbed device, and a pair that becomes one device is deleted.
     ///
@@ -6487,6 +6565,16 @@ impl Store {
     /// share no name as above. One that meets all conditions there by now is no
     /// candidate any more: the run first queues each such pair for
     /// [`merge_dai_queued_devices`](Self::merge_dai_queued_devices).
+    ///
+    /// Two devices, neither ignored or hidden, are a candidate with the evidence
+    /// [`SameDhcpv6Lease`](crate::DaiDuplicateEvidence::SameDhcpv6Lease) if the `DHCPv6`
+    /// leases of one client id (DUID) showed both in the 30 days before `now`, whatever
+    /// their names and OS families are. "Leases of one DUID" in the module documentation
+    /// of `dai` has the rules, and what is left out so that neither machines installed
+    /// from one image nor those that use one docking station are paired. The run finds
+    /// these pairs itself, by what was recorded when evidence was applied. This evidence
+    /// never queues a pair to be merged. A pair that has it no longer loses it, and is
+    /// deleted if it has no other.
     ///
     /// A new pair is stored as open, first raised at `now`. An open pair that
     /// still is a candidate keeps that time and gets the current evidence, and

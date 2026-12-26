@@ -218,13 +218,13 @@ pub(super) fn step_of(row: &EvidenceRow, mac: [u8; 6]) -> NdpStep {
 }
 
 /// Returns the content of `row` if it is an O37 that was decided as evidence.
-fn sighted(row: &EvidenceRow) -> Option<Pair> {
+pub(super) fn sighted(row: &EvidenceRow) -> Option<Pair> {
     let decided = row.arp.and_then(ArpDecision::by_sighting).is_some();
     Pair::of(&row.body).filter(|pair| decided && row.exclusion_end.is_none() && pair.is_o37())
 }
 
 /// Returns whether `row` is an O37 that switched a binding.
-fn has_switched(row: &EvidenceRow) -> bool {
+pub(super) fn has_switched(row: &EvidenceRow) -> bool {
     sighted(row).is_some_and(|pair| pair.says == Says::Claimed)
         && row.arp == Some(ArpDecision::Evidence { switched: true })
 }
@@ -954,6 +954,7 @@ impl Env<'_> {
             let key = evidence_key(self.customer, site, ip, *last, kind, &order.hash);
             Dai::put_row(self.txn, &self.dai.evidence, &key, &row)?;
             address.wrote(&row);
+            self.note_recorded(address, *order);
             let mac = decision_mac(decision, &row);
             if end.is_none_or(|end| order.time < end)
                 && let Some(claim) = self.claim_by(decision, mac.as_deref(), order.time)?

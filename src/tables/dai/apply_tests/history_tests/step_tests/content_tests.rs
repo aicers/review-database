@@ -328,6 +328,22 @@ fn further_rows(n: u8, past: i64) -> Vec<Stored> {
             serialize(&(aged(30 * DAY), 1_u64)).unwrap(),
         ),
         (
+            tables::DAI_DUID_SIGHTINGS,
+            // A device a lease was decided for by a link.
+            key()
+                .bytes(&[n])
+                .uuid(id(1))
+                .byte(0)
+                .byte(0)
+                .byte(0)
+                .str("site")
+                .ip(addr)
+                .u32(1)
+                .i64(0)
+                .finish(),
+            serialize(&(aged(30 * DAY), None::<i64>)).unwrap(),
+        ),
+        (
             tables::DAI_PRIVILEGED_MEMBERS,
             key().str("DOMAIN").str("GROUP").str(&name).finish(),
             serialize(&member(Some(Removal {

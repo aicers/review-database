@@ -4,13 +4,13 @@
 //! A device that changes its network card, or uses a wired and a wireless
 //! one, becomes two devices. `dai duplicate candidates` holds the pairs that
 //! may be such a device, keyed by (customer, smaller device id, larger device
-//! id). A run ([`Dai::find_duplicate_candidates`]) finds them by their names.
-//! The processing of an endpoint raises those the endpoint tells are one
-//! machine, but which do not meet the conditions of a merge without an operator
-//! (see `auto_merge`). Any candidate is merged by an operator only, as cloned
-//! images and common names would otherwise make one device of many. A run first
-//! queues the pairs of endpoints that meet all conditions by then, each in its
-//! own transaction, which are candidates no more.
+//! id). A run ([`Dai::find_duplicate_candidates`]) finds them by their names, and by
+//! the `DHCPv6` leases of one DUID (see `duid_sighting`). The processing of an
+//! endpoint raises those the endpoint tells are one machine, but which do not meet
+//! the conditions of a merge without an operator (see `auto_merge`). Any candidate
+//! is merged by an operator only, as cloned images and common names would otherwise
+//! make one device of many. A run first queues the pairs of endpoints that meet all
+//! conditions by then, each in its own transaction, which are candidates no more.
 //!
 //! # Concurrency
 //!
@@ -34,7 +34,7 @@
 //! come after the run, and so might the processing of an endpoint that raises a
 //! pair after the run read them.
 //!
-//! No device name or identifier value is stored here or part of an error.
+//! No device name, identifier value or DUID is stored here or part of an error.
 
 use std::{
     cmp::Reverse,
@@ -94,8 +94,12 @@ pub enum DaiDuplicateEvidence {
     SameFingerprint,
     /// An endpoint on one of them reported a MAC address the other one holds,
     /// but the two may not be merged without an operator.
-    // Last: the rows are stored by position.
     SameEndpoint,
+    /// The `DHCPv6` leases of one client id (DUID) showed both in the last 30 days: one
+    /// was seen using the address of a lease of the other, or neighbor discovery
+    /// decided different leases for each.
+    // Last: the rows are stored by position.
+    SameDhcpv6Lease,
 }
 
 /// A page key of the duplicate candidates: the time first raised, latest
@@ -311,6 +315,12 @@ struct Scanned {
     last_seen: Option<i64>,
     /// Whether it can be in a pair: it is neither ignored nor hidden.
     eligible: bool,
+}
+
+/// Returns whether both devices of `pair` are among `devices` and can be in a pair.
+fn are_eligible(pair: DevicePair, devices: &HashMap<Uuid, Scanned>) -> bool {
+    let mut both = pair.devices().into_iter();
+    both.all(|device| devices.get(&device).is_some_and(|scanned| scanned.eligible))
 }
 
 /// The rows a run changes, and the state they were computed from.
@@ -567,6 +577,7 @@ impl Dai<'_> {
     }
 
     /// Returns what a run at `now` changes in the pairs `snapshot` holds.
+    #[allow(clippy::too_many_lines)] // Each kind of evidence, in turn.
     fn duplicate_changes(
         &self,
         snapshot: &Snapshot<'_>,
@@ -610,6 +621,12 @@ impl Dai<'_> {
                 .entry(pair)
                 .or_default()
                 .insert(DaiDuplicateEvidence::SameEndpoint);
+        }
+        for pair in self.pairs_by_lease(snapshot, customer, now)? {
+            if are_eligible(pair, &devices) && !dismissed.contains_key(&pair) {
+                let evidence = found.entry(pair).or_default();
+                evidence.insert(DaiDuplicateEvidence::SameDhcpv6Lease);
+            }
         }
         let mut candidates = Vec::with_capacity(found.len());
         for (pair, evidence) in found {
@@ -689,11 +706,7 @@ impl Dai<'_> {
     ) -> Result<Vec<DevicePair>> {
         let mut lasting = Vec::new();
         for (&pair, row) in open {
-            let eligible = pair
-                .devices()
-                .iter()
-                .all(|device| devices.get(device).is_some_and(|scanned| scanned.eligible));
-            if eligible
+            if are_eligible(pair, devices)
                 && row.is_open_by_endpoint()
                 && self.is_still_same_endpoint(snapshot, customer, pair, now)?
             {
