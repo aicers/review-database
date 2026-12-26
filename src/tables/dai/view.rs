@@ -19,16 +19,18 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use super::{
-    Assignment, CustomerSensors, Dai, DaiRead, DaiSettings, DaiSite, DaiSitesInUse, KINDS,
-    KeyReader, KeyWriter, Map, RawRow, SensorSite, SensorState, Snapshot,
+    Assignment, Dai, DaiRead, DaiSettings, DaiSite, DaiSitesInUse, KINDS, KeyReader, KeyWriter,
+    Map, RawRow, SensorSite, SensorState, Snapshot,
     cursor::{CursorRow, DAY, pair_key},
     customer_key, decode_sensor_site_key,
     device::{AliasRow, BindingRow, address_key, alias_key, decode_binding_key, device_key},
     host::{after_prefix, within},
-    observation::decode_gap_key,
+    lost_sensor::Departure,
+    observation::{GapRow, decode_gap_key},
     sensor_key,
+    sensor_owner::SensorOwners,
 };
-use crate::{ChannelMember, HostNetworkGroup, OwnedNetworkTable};
+use crate::{ChannelMember, HostNetworkGroup, OwnedNetworkTable, tables::node::SensorNames};
 
 /// The observation kinds whose collection always decides an evidence gap:
 /// O1, O4 and O5.
@@ -108,13 +110,36 @@ pub(super) struct SensorCollection {
     pub(super) compared: Option<(i64, DaiComparedValue)>,
 }
 
-/// A catch-up gap: a range a (sensor, kind) skipped by the catch-up limit.
+/// A gap of a customer: a range a (sensor, kind) skipped by the catch-up limit, or
+/// had not delivered when the customer lost the sensor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Gap {
     pub(super) sensor: String,
     pub(super) kind: DaiObservationKind,
     pub(super) start: i64,
     pub(super) end: i64,
+    /// The sites it counts at, or `None` for every site of the sensor then.
+    sites: Option<BTreeSet<String>>,
+    /// Whether it is of a time in which the customer had the sensor and that is
+    /// over. It counts then wherever the sensor is now.
+    pub(super) is_past: bool,
+}
+
+/// When a sensor that belongs to a customer now counts as its sensor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Known {
+    /// Since when it is the customer's; `i64::MIN` if it was never another's.
+    since: i64,
+    /// The time its last channel left its site, for a sensor known only by the
+    /// history of its channels, since no site lists one any more.
+    until: Option<i64>,
+}
+
+impl Known {
+    /// Returns whether the sensor counts at `time`.
+    fn contains(self, time: i64) -> bool {
+        self.since <= time && self.until.is_none_or(|until| time < until)
+    }
 }
 
 /// How a site's compared time at a time was chosen.
@@ -139,20 +164,28 @@ pub(super) struct CustomerView {
     pub(super) multi_site: bool,
     /// The one site in use of a customer that is not multi-site.
     pub(super) single_site: Option<String>,
-    /// The customer's sensors: the customer sensors of the customer (a name
-    /// the node table gives for this customer only), every sensor its sites
-    /// list, every sensor a channel of its sites names, and those of
-    /// `known_until`.
+    /// The sensors that belong to the customer now and that it has a reason to
+    /// name, each with the time it counts for: every customer sensor of the
+    /// customer (a name the node table gives for this customer only), every sensor
+    /// its sites list, every sensor a channel of its sites names, and every sensor
+    /// one named before.
+    ///
+    /// A sensor that belongs to another customer now, as `owners` tells, is none
+    /// of them, whatever the sites and channels name. Of the time before a sensor
+    /// was lost only the stored gaps and the `departures` count.
     ///
     /// The customer's storage sensors are left out, even if a site lists them:
     /// they send no traffic records, so they take no part in the evidence gap,
     /// the active query targets and the collection status, which read this.
     /// `multi_site`, `single_site` and `histories` count them.
-    pub(super) sensors: BTreeSet<String>,
-    /// The sensors known only by the history of their channels, since no site
-    /// lists one any more, each with the time its last channel left its site.
-    /// They count as sensors of the customer before that time only.
-    known_until: BTreeMap<String, i64>,
+    sensors: BTreeMap<String, Known>,
+    /// The customer's storage sensors.
+    pub(super) storage: BTreeSet<String>,
+    /// Whose each sensor is now.
+    owners: SensorOwners,
+    /// The times in which the customer had a sensor it lost, in the order of
+    /// their end.
+    pub(super) departures: Vec<Departure>,
     /// The groups of the customer's internal networks.
     pub(super) internal: Vec<HostNetworkGroup>,
     /// The customer's `dai sensor site history` rows of each sensor that has
@@ -233,12 +266,23 @@ impl CustomerView {
         Some(sites)
     }
 
-    /// Returns whether `sensor`, one of `sensors`, counts as a sensor of the
-    /// customer at `time`.
+    /// Returns the customer's sensors, whatever time they count for, in name
+    /// order. A storage sensor is none of them.
+    pub(super) fn sensors(&self) -> impl Iterator<Item = &str> {
+        self.sensors.keys().map(String::as_str)
+    }
+
+    /// Returns the time from which `sensor` counts no more because its last
+    /// channel left its site, if that is all the customer knew it by.
+    pub(super) fn known_until(&self, sensor: &str) -> Option<i64> {
+        self.sensors.get(sensor)?.until
+    }
+
+    /// Returns whether `sensor` counts as a sensor of the customer at `time`.
     pub(super) fn is_known_at(&self, sensor: &str, time: i64) -> bool {
-        self.known_until
+        self.sensors
             .get(sensor)
-            .is_none_or(|until| time < *until)
+            .is_some_and(|known| known.contains(time))
     }
 
     /// Returns whether a sensor assigned as `row` says, or to the default site
@@ -251,13 +295,63 @@ impl CustomerView {
         }
     }
 
-    /// Returns whether `sensor`, one of `sensors`, belonged to `site`, by its
-    /// own site or by a channel, at some time of `[from, to)`.
+    /// Returns whether `sensor` belonged to `site`, by its own site or by a
+    /// channel, at some time of `[from, to)` it counts for.
     pub(super) fn in_site_during(&self, sensor: &str, site: &str, from: i64, to: i64) -> bool {
-        let to = self
-            .known_until
-            .get(sensor)
-            .map_or(to, |until| to.min(*until));
+        self.sensors.get(sensor).is_some_and(|known| {
+            let to = known.until.map_or(to, |until| to.min(until));
+            self.assigned_to_during(sensor, site, from.max(known.since), to)
+        })
+    }
+
+    /// Returns whether `gap` counts at `site` at some time of `[from, to)`: whether
+    /// its sensor belonged to the site then, and it doesn't name other sites only.
+    pub(super) fn gap_in_site_during(&self, gap: &Gap, site: &str, from: i64, to: i64) -> bool {
+        if gap
+            .sites
+            .as_ref()
+            .is_some_and(|sites| !sites.contains(site))
+        {
+            return false;
+        }
+        if gap.is_past {
+            self.assigned_to_during(&gap.sensor, site, from, to)
+        } else {
+            self.in_site_during(&gap.sensor, site, from, to)
+        }
+    }
+
+    /// Returns the times of `(from, to)` at which the sensors of a site can change:
+    /// each start of an assignment, and each start and end of the time a sensor
+    /// counts for.
+    pub(super) fn changes_between(&self, from: i64, to: i64) -> BTreeSet<i64> {
+        let assignments = self.histories.values().flatten().map(|(time, _)| *time);
+        let sensors = self
+            .sensors
+            .values()
+            .flat_map(|known| [Some(known.since), known.until])
+            .flatten();
+        let departures = self
+            .departures
+            .iter()
+            .flat_map(|departure| [departure.since, departure.until]);
+        assignments
+            .chain(sensors)
+            .chain(departures)
+            .filter(|time| from < *time && *time < to)
+            .collect()
+    }
+
+    /// Returns whether `departure` is of a sensor that the customer had at `time`
+    /// and that belonged to `site` then.
+    pub(super) fn had_in_site(&self, departure: &Departure, site: &str, time: i64) -> bool {
+        (departure.since..departure.until).contains(&time)
+            && self.belongs(self.row_at(&departure.sensor, time), site)
+    }
+
+    /// Returns whether `sensor` was assigned to `site`, by its own site or by a
+    /// channel, at some time of `[from, to)`, whether or not it was the customer's.
+    fn assigned_to_during(&self, sensor: &str, site: &str, from: i64, to: i64) -> bool {
         if from >= to {
             return false;
         }
@@ -274,9 +368,10 @@ impl CustomerView {
     /// Returns the endpoint id `name`, an entry of a resolve item's sensors,
     /// is, or `None` if it does not have the form of a UUID or names a sensor
     /// of the customer: one it has now, or one with site history. A storage
-    /// sensor is no exception: the name of a node's sensor is never a UUID.
+    /// sensor is no exception, nor is one that is another customer's now: the
+    /// name of a node's sensor is never a UUID.
     pub(super) fn endpoint_named(&self, name: &str) -> Option<Uuid> {
-        let sensor = self.sensors.contains(name) || self.histories.contains_key(name);
+        let sensor = self.sensors.contains_key(name) || self.histories.contains_key(name);
         (!sensor).then(|| Uuid::parse_str(name).ok()).flatten()
     }
 
@@ -291,10 +386,10 @@ impl CustomerView {
     pub(super) fn sensors_in(&self, site: &str, time: i64) -> impl Iterator<Item = &str> {
         self.sensors
             .iter()
-            .map(String::as_str)
-            .filter(move |sensor| {
-                self.is_known_at(sensor, time) && self.belongs(self.row_at(sensor, time), site)
+            .filter(move |(sensor, known)| {
+                known.contains(time) && self.belongs(self.row_at(sensor, time), site)
             })
+            .map(|(sensor, _)| sensor.as_str())
     }
 
     /// Chooses the compared time of `site` at the time `time` among
@@ -304,7 +399,9 @@ impl CustomerView {
     /// received record time is within [`QUIET_AFTER`] before `now`, and not
     /// after `now`, count, and the earliest of their compared times is the
     /// site's; if none does, the one with the latest last received record time
-    /// decides.
+    /// decides. If a sensor the customer had at `site` at `time`, and lost since,
+    /// had a later one at its end, that one decides, and what it had not delivered
+    /// is in its gaps, so the site has no compared time then.
     pub(super) fn select(
         &self,
         collections: &BTreeMap<String, SensorCollection>,
@@ -353,6 +450,17 @@ impl CustomerView {
             let Some(index) = decider else {
                 return SiteSelection::default();
             };
+            let last = quiet
+                .get(index)
+                .and_then(|(_, collection)| collection.last_record_time);
+            if self.departures.iter().any(|departure| {
+                Some(departure.last_record_time) > last && self.had_in_site(departure, site, time)
+            }) {
+                return SiteSelection {
+                    compared: None,
+                    quiet: quiet.into_iter().map(|(s, _)| s.to_string()).collect(),
+                };
+            }
             let decider = quiet.remove(index);
             return SiteSelection {
                 compared: compared_of(decider),
@@ -422,6 +530,20 @@ impl Dai<'_> {
         snapshot: &Snapshot<'_, impl rocksdb::DBAccess>,
         customer: u32,
     ) -> Result<CustomerView> {
+        let names = self
+            .nodes()?
+            .sensor_names_with_storage_in_snapshot(snapshot, customer)?;
+        self.customer_view_with(snapshot, customer, names)
+    }
+
+    /// Returns the customer's configuration and sensors as `snapshot` holds
+    /// them, where the nodes give the sensor names `names`.
+    pub(super) fn customer_view_with(
+        &self,
+        snapshot: &Snapshot<'_, impl rocksdb::DBAccess>,
+        customer: u32,
+        names: SensorNames,
+    ) -> Result<CustomerView> {
         let settings: DaiSettings =
             Self::value_in(snapshot, &self.settings, &customer_key(customer))?.unwrap_or_default();
         let sites = self.sites_in(snapshot, customer)?;
@@ -429,28 +551,36 @@ impl Dai<'_> {
             .iter()
             .find(|site| site.is_default)
             .map(|site| site.token.clone());
-        let names = self
-            .nodes()?
-            .sensor_names_with_storage_in_snapshot(snapshot, customer)?;
         let (multi_site, single_site) =
             sites_in_use(&sites, &counted_sensors(&names.all, &sites, customer));
-        let mut sensors: BTreeSet<String> = CustomerSensors::new(names.all)
-            .iter()
-            .filter(|(_, owner)| *owner == customer)
-            .map(|(name, _)| name.to_string())
-            .chain(sites.iter().flat_map(|site| {
-                let of_channels = site.channels.iter().map(|channel| &channel.sensor);
-                site.sensors.iter().chain(of_channels).cloned()
-            }))
-            .collect();
+        let owners = self.sensor_owners_in(snapshot, names.all)?;
         let histories = self.sensor_histories(snapshot, customer)?;
-        let known_until: BTreeMap<String, i64> = histories
-            .iter()
-            .filter(|(sensor, _)| !sensors.contains(*sensor))
-            .filter_map(|(sensor, rows)| Some((sensor.clone(), last_channel_end(rows)?)))
-            .collect();
-        sensors.extend(known_until.keys().cloned());
-        sensors.retain(|sensor| !names.storage.contains(sensor));
+        let listed = sites.iter().flat_map(|site| {
+            let of_channels = site.channels.iter().map(|channel| &channel.sensor);
+            site.sensors.iter().chain(of_channels).map(String::as_str)
+        });
+        let mut sensors: BTreeMap<String, Known> = BTreeMap::new();
+        for sensor in owners
+            .given_to(customer)
+            .chain(listed.filter(|sensor| owners.belongs_to(sensor, customer)))
+        {
+            let since = owners.since(sensor);
+            sensors.insert(sensor.to_string(), Known { since, until: None });
+        }
+        for (sensor, rows) in &histories {
+            if !sensors.contains_key(sensor)
+                && owners.belongs_to(sensor, customer)
+                && let Some(end) = last_channel_end(rows)
+            {
+                let known = Known {
+                    since: owners.since(sensor),
+                    until: Some(end),
+                };
+                sensors.insert(sensor.clone(), known);
+            }
+        }
+        sensors.retain(|sensor, _| !names.storage.contains(sensor));
+        let departures = self.departures_in(snapshot, customer)?;
         let internal = OwnedNetworkTable::open(self.db)
             .context("customer network table must be present")?
             .get_with(snapshot, customer)?
@@ -463,7 +593,9 @@ impl Dai<'_> {
             multi_site,
             single_site,
             sensors,
-            known_until,
+            storage: names.storage,
+            owners,
+            departures,
             internal,
             histories,
         })
@@ -522,11 +654,10 @@ impl Dai<'_> {
         view: &CustomerView,
     ) -> Result<BTreeMap<String, SensorCollection>> {
         let gap_kinds = gap_kinds(&view.settings);
-        view.sensors
-            .iter()
+        view.sensors()
             .map(|sensor| {
                 Ok((
-                    sensor.clone(),
+                    sensor.to_string(),
                     self.collection(snapshot, sensor, &view.settings, &gap_kinds)?,
                 ))
             })
@@ -534,7 +665,7 @@ impl Dai<'_> {
     }
 
     /// Returns the collection state of `sensor`, of a customer with
-    /// `settings` whose gap kinds are `gap_kinds`, as `snapshot` holds it.
+    /// `settings` whose gap kinds are `gap_kinds`, as `reader` sees it.
     ///
     /// Its compared time is the earliest of: the cursors of its pairs of the
     /// gap kinds, its last received record time, its resolver point and the
@@ -554,15 +685,15 @@ impl Dai<'_> {
     /// border of the sensor's last move to another customer counts as the
     /// border: it tells no time of that customer, and one of the sensor's
     /// customer now can be hidden behind it.
-    fn collection(
+    pub(super) fn collection(
         &self,
-        snapshot: &Snapshot<'_, impl rocksdb::DBAccess>,
+        reader: &impl DaiRead,
         sensor: &str,
         settings: &DaiSettings,
         gap_kinds: &[DaiObservationKind],
     ) -> Result<SensorCollection> {
         let state: SensorState =
-            Self::value_in(snapshot, &self.sensor_state, &sensor_key(sensor))?.unwrap_or_default();
+            Self::value_in(reader, &self.sensor_state, &sensor_key(sensor))?.unwrap_or_default();
         let mut collection = SensorCollection {
             last_record_time: state.last_record_time,
             ..SensorCollection::default()
@@ -575,8 +706,7 @@ impl Dai<'_> {
         for kind in KINDS {
             let key = pair_key(sensor, kind);
             let enabled = settings.is_kind_enabled(kind);
-            if let Some(slot_start) = Self::value_in::<i64>(snapshot, &self.earliest_pending, &key)?
-            {
+            if let Some(slot_start) = Self::value_in::<i64>(reader, &self.earliest_pending, &key)? {
                 let slot_start = state.not_before_border(slot_start);
                 earliest_pending.insert(super::kind_number(kind), (kind, slot_start));
                 let earliest = if enabled && kind != DaiObservationKind::NeighborDiscovery {
@@ -589,7 +719,7 @@ impl Dai<'_> {
             if !enabled {
                 continue;
             }
-            let Some(row) = Self::value_in::<CursorRow>(snapshot, &self.cursors, &key)? else {
+            let Some(row) = Self::value_in::<CursorRow>(reader, &self.cursors, &key)? else {
                 continue;
             };
             collection.cursors.push((kind, row.cursor));
@@ -605,7 +735,7 @@ impl Dai<'_> {
             return Ok(collection);
         }
         let stored_point = Self::value_in::<Option<i64>>(
-            snapshot,
+            reader,
             &self.resolver_points,
             &super::device::resolver_point_key(sensor),
         )?
@@ -649,22 +779,31 @@ impl Dai<'_> {
         Ok(collection)
     }
 
-    /// Returns the catch-up gaps of the customer's sensors as `snapshot`
-    /// holds them, ordered by sensor, kind and start.
+    /// Returns the customer's gaps as `snapshot` holds them, ordered by sensor,
+    /// kind and start.
+    ///
+    /// Each is of the customer it was written for. A gap of a time that is over,
+    /// before the customer lost the sensor, always counts. One of a sensor that is
+    /// the customer's now counts only if the sensor does.
     pub(super) fn customer_gaps(
         &self,
         snapshot: &Snapshot<'_>,
         view: &CustomerView,
     ) -> Result<Vec<Gap>> {
         let mut gaps = Vec::new();
-        for sensor in &view.sensors {
-            for (key, value) in Self::scan(&self.catchup_gaps, snapshot, &sensor_key(sensor))? {
-                let (sensor, kind, start) = decode_gap_key(&key)?;
+        for (key, value) in Self::scan(&self.sensor_gaps, snapshot, &customer_key(view.customer))? {
+            let (sensor, kind, start) = decode_gap_key(&key)?;
+            let is_past = !view.owners.belongs_to(&sensor, view.customer)
+                || start < view.owners.since(&sensor);
+            if is_past || view.sensors.contains_key(&sensor) {
+                let row: GapRow = super::super::deserialize(&value)?;
                 gaps.push(Gap {
                     sensor,
                     kind,
                     start,
-                    end: super::super::deserialize(&value)?,
+                    end: row.end,
+                    sites: row.sites,
+                    is_past,
                 });
             }
         }
@@ -902,6 +1041,12 @@ mod tests {
         }
     }
 
+    /// A sensor that was never another customer's and that a site or a node names.
+    const ALWAYS: Known = Known {
+        since: i64::MIN,
+        until: None,
+    };
+
     #[test]
     fn site_history_reads_like_the_sensor_site_lookup() {
         let mut view = CustomerView {
@@ -911,9 +1056,11 @@ mod tests {
             default_site: Some("default".to_string()),
             multi_site: true,
             single_site: None,
-            sensors: BTreeSet::from(["s".to_string()]),
+            sensors: BTreeMap::from([("s".to_string(), ALWAYS)]),
+            storage: BTreeSet::new(),
+            owners: SensorOwners::default(),
+            departures: Vec::new(),
             internal: Vec::new(),
-            known_until: BTreeMap::new(),
             histories: BTreeMap::from([(
                 "s".to_string(),
                 vec![(10, row("east", &[])), (20, row("west", &["north"]))],
@@ -970,7 +1117,8 @@ mod tests {
         );
         // A sensor whose last channel left its site counts before that time
         // only, at its own site too.
-        view.known_until = BTreeMap::from([("s".to_string(), 30)]);
+        let known = |since, until| BTreeMap::from([("s".to_string(), Known { since, until })]);
+        view.sensors = known(i64::MIN, Some(30));
         for site in ["north", "west"] {
             assert_eq!(view.sensors_in(site, 29).collect::<Vec<_>>(), ["s"]);
             assert_eq!(view.sensors_in(site, 30).count(), 0);
@@ -978,6 +1126,31 @@ mod tests {
             assert!(!view.in_site_during("s", site, 30, 40));
         }
         assert!(view.in_site_during("s", "default", 0, 5));
+        // One that came from another customer counts since it came.
+        view.sensors = known(22, None);
+        for site in ["north", "west"] {
+            assert_eq!(view.sensors_in(site, 21).count(), 0);
+            assert_eq!(view.sensors_in(site, 22).collect::<Vec<_>>(), ["s"]);
+            assert!(!view.in_site_during("s", site, 20, 22));
+            assert!(view.in_site_during("s", site, 20, 23));
+        }
+        assert!(!view.in_site_during("s", "east", 0, 40));
+        // A gap of a time that is over counts by the sites alone.
+        let mut gap = Gap {
+            sensor: "s".to_string(),
+            kind: DaiObservationKind::DhcpLease,
+            start: 0,
+            end: 20,
+            sites: None,
+            is_past: true,
+        };
+        assert!(view.gap_in_site_during(&gap, "east", 0, 20));
+        gap.sites = Some(BTreeSet::from(["west".to_string()]));
+        assert!(!view.gap_in_site_during(&gap, "east", 0, 20));
+        assert!(view.gap_in_site_during(&gap, "west", 20, 21));
+        gap.sites = None;
+        gap.is_past = false;
+        assert!(!view.gap_in_site_during(&gap, "east", 0, 20));
     }
 
     #[test]

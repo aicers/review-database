@@ -70,10 +70,13 @@
 //!   evidence gaps of [`Store::dai_resolve`], the sites of
 //!   [`Store::dai_collection_status`], the targets of
 //!   [`Store::dai_active_query_targets`] and the sites of
-//!   [`Store::dai_range_candidates`]. A sensor that is no longer the customer's
-//!   counts in the same way, at its own site too, while a site lists a channel
-//!   of it. Once none does, it counts for the times before the removal of its
-//!   last channel took effect, and for no later time.
+//!   [`Store::dai_range_candidates`]. A sensor that no node gives any more counts
+//!   in the same way while a site lists it or a channel of it. If it is known by
+//!   its channels only, and none is listed any more, it counts for the times
+//!   before the removal of its last channel took effect, and for no later time.
+//! - **Whose a sensor is.** A sensor counts as a customer's only in the time in
+//!   which it belonged to it, whatever the sites and channels of the customer still
+//!   name; see "Moving a sensor to another customer" below.
 //! - **Storage sensors.** A storage sensor stores packets and sends no traffic
 //!   records, so it takes no part in the evidence gaps of
 //!   [`Store::dai_resolve`], the targets of [`Store::dai_active_query_targets`]
@@ -191,8 +194,7 @@
 //!   the sensor, of whatever kind, is set to the border as if created there; the
 //!   first cursor time, if there is one, becomes the time of the move, so that the
 //!   range days to collect begin with the day after it; the configuration epoch is
-//!   incremented; and the last record time, the last store times and the catch-up
-//!   gaps are cleared.
+//!   incremented; and the last record time and the last store times are cleared.
 //! - **Slots.** A part of a slot from before the border is answered with a resync,
 //!   and nothing of it is stored. No cursor row is ever created at or moved to a
 //!   time before the border.
@@ -206,9 +208,52 @@
 //!
 //! What the earlier customer has learned stays: its devices, their history, its
 //! counts per day and its coverage. Slots and days from before the move that were
-//! not read by then are collected for nobody. The state that is cleared is cleared
-//! for the earlier customer too: while a site of it still lists a channel of the
-//! sensor, its evidence gaps and collection status go by the state since the move.
+//! not read by then are collected for nobody.
+//!
+//! ### Whose the state and the gaps of a sensor are
+//!
+//! **Now**, a sensor belongs to the customer whose node gives its name by the
+//! applied profile. If no node gives it, it belongs to the customer of the latest
+//! entry of its name in the history, and to nobody if that entry has no customer. A
+//! name with neither belongs to a customer that names it. **At an earlier time** the
+//! history decides, and the time before the sensor was registered counts for the
+//! customer that had it first.
+//!
+//! - **State.** What is kept by the name of the sensor alone, its cursors, its last
+//!   record time and its pending observations, counts for the customer it belongs to
+//!   now, from the time on since which it does. For another customer it decides
+//!   nothing, neither in [`Store::dai_resolve`] nor in
+//!   [`Store::dai_active_query_targets`], and [`Store::dai_collection_status`]
+//!   doesn't list the sensor, although a site or a channel of that customer still
+//!   names it. An item that names the sensor is resolved at the same site as before.
+//! - **Gaps.** Each stored gap has the customer it was written for, which alone reads
+//!   it, also of a sensor it lost. Collecting for one customer changes no gap of
+//!   another.
+//! - **What was not delivered.** A customer loses a sensor when its name moves, and
+//!   when the history closes the name: because one write gave its node another hostname
+//!   and another customer, or because a node without a sensor agent that was another
+//!   customer's got its hostname. In the transaction of that write, what the sensor
+//!   had not delivered becomes a gap of the customer that loses it: one for each gap
+//!   kind (see [`Store::dai_resolve`]) whose first send has finished, from right after the
+//!   sensor's compared time to the time of the loss, and from no earlier time than the
+//!   customer has the sensor. It is joined with the gaps it touches, and those end at
+//!   the time of the loss too. They are reported like those skipped by a catch-up, in
+//!   [`DaiCollectionStatus::catchup_gaps`] and as
+//!   [`DaiGapCause::SkippedByCatchup`], but no slot of them is counted in
+//!   [`DaiCollectionStatus::skipped_by_catchup`]. There is none if the customer has
+//!   device identification off, and none for a storage sensor, whose earlier gaps,
+//!   left out of every read, are deleted. Of a sensor without a record in the 24 hours
+//!   before, only what it decided becomes one: nothing at a site while another sensor
+//!   of the customer there has a more recent record.
+//! - **Other sensors at the site.** The last record time of the sensor at the loss is
+//!   kept with the gaps. For a time in which the customer had the sensor, a quiet
+//!   sensor of the same site with an earlier one goes on deciding nothing.
+//! - **A sensor that returned** is the customer's again from then on. For the time in
+//!   between it decides nothing, and for the time before, only the gaps do.
+//! - **A removal alone** is no loss. While no node gives the sensor, its state and its
+//!   gaps are read as long as a site lists it. They are not read if none does, as for a
+//!   sensor of the default site. If it then moves, the gaps are read again, and what
+//!   was not delivered until the move becomes one.
 //!
 //! # Host evidence
 //!
@@ -2372,9 +2417,10 @@
 //!
 //! - A row follows the customer in its key. A customer without stored settings
 //!   has 180 days, and turning device identification off changes nothing.
-//! - Observation summaries and catch-up gaps are kept by sensor, and follow the
-//!   sensor's current customer. Those of a sensor without one, or whose name
-//!   two customers have, are kept for 180 days.
+//! - Observation summaries are kept by sensor, and follow the sensor's current
+//!   customer. Those of a sensor without one, or whose name two customers have,
+//!   are kept for 180 days. A catch-up gap follows the customer it belongs to, also
+//!   if the sensor is another customer's now.
 //! - A [`DaiRetentionRun`] reads the periods once, in its first step, and keeps
 //!   them for all others; a save during the run, also between two steps, counts
 //!   from the next run. Only if a backup is restored during the run does it start
@@ -3693,12 +3739,16 @@ impl Store {
     /// and the customer's sensors per the node table. A name of `sensors` with
     /// no row is not an error; pass the names of the customer's sensors whose
     /// agents a customer data deletion has already removed from the node table.
-    /// The names it *owns* are those, except a name the node table shows, as
-    /// the method starts, as a sensor of another customer.
+    /// The names it *owns* are those, except a name that is another customer's as
+    /// the method starts: one that the node table shows as a sensor of another
+    /// customer or, if no node gives it, whose latest entry in
+    /// [`sensor_customers_map`](Self::sensor_customers_map) is another customer's.
+    /// That a site of the customer still lists such a sensor makes no difference:
+    /// its state stays, and only the customer's own rows of it go.
     ///
     /// It deletes, in this order and in separate transactions: the
     /// observations, the cursors, each together with the observations of its
-    /// kind stored meanwhile, the sends, staged parts, catch-up gaps, sensor
+    /// kind stored meanwhile, the sends, staged parts, sensor
     /// kind states, summaries, pending observations and earliest pending slots
     /// of the names it owns, each name's resolver point after its pending
     /// observations; the range days of the names it owns, except the late
@@ -3762,7 +3812,9 @@ impl Store {
     /// sites are gone, nor a split or a merge once the devices are; and last
     /// the newly opened ports its detections recorded, which
     /// [`put_endpoint_detection_event`](Self::put_endpoint_detection_event) records no
-    /// more once the settings are gone, and the matches, of devices and of members of
+    /// more once the settings are gone, its catch-up gaps of every sensor, also one
+    /// that belongs to another customer now, with the times in which it had the
+    /// sensors it lost, and the matches, of devices and of members of
     /// privileged groups, and states of its checks. The approval of an endpoint
     /// stores its VDI state whatever the settings, so the customer's deletion
     /// job, which refuses approvals, is to be created before this is called.
@@ -4012,7 +4064,8 @@ impl Store {
     /// The *history period* of a customer is its
     /// [`DaiSettings::history_retention_days`], 180 days without stored
     /// settings, whether device identification is on or off. A row belongs to
-    /// the customer in its key. A summary or catch-up gap has only a sensor in its
+    /// the customer in its key, as a catch-up gap does, whoever has the sensor now.
+    /// A summary has only a sensor in its
     /// key and belongs to the sensor's current customer; if the sensor has none,
     /// or two customers have its name, the period is 180 days.
     ///
@@ -4031,7 +4084,8 @@ impl Store {
     /// sends created more than one day ago, finished or not, with their
     /// staged parts; removes the re-extract marks whose slot started more
     /// than 30 days ago; and deletes the summaries and address activity last
-    /// seen, and the catch-up gaps that ended, longer ago than the history
+    /// seen, and the catch-up gaps that ended and the times in which a customer
+    /// had a sensor it lost that ended, longer ago than the history
     /// period, and the counters (the per-server and per-endpoint refused
     /// account creations, the logons not counted for want of a device and the
     /// numbers of the ranges of `dai host ranges` included), range blocks, range
@@ -5597,11 +5651,20 @@ impl Store {
     ///   and whose last received record time is within
     ///   24 hours before `now` (and not after it), or, if none is, that of
     ///   the one with the
-    ///   latest last received record time.
-    /// - `t` (a part of the window) lies in a catch-up gap of a pair of a gap
-    ///   kind of one of the customer's sensors that belonged at that time to
+    ///   latest last received record time. A site has none if that one is a sensor
+    ///   the customer had at `u` and has lost since, by its last record time then.
+    /// - `t` (a part of the window) lies in a catch-up gap of the customer, of a
+    ///   pair of a gap kind of a sensor that belonged at that time to
     ///   the item's site, by its own site or by a channel, even if a binding
-    ///   was opened there later.
+    ///   was opened there later. A gap is what the catch-up limit skipped, and what
+    ///   a sensor had not delivered when the customer lost it.
+    ///
+    /// The values of a sensor count only for the customer it belongs to now, and
+    /// only at a time `u` since when it does, whatever the sites list. A customer that
+    /// lost a sensor keeps its gaps, and they alone count, so an answer for a time
+    /// before the loss is an evidence gap right after it if it was one right before
+    /// it. See "Whose the state and the gaps of a sensor are" in the module
+    /// documentation of `dai`.
     ///
     /// Storage sensors are left out of both: neither their values nor their
     /// catch-up gaps make an evidence gap, even if a site lists them. They
@@ -6704,7 +6767,7 @@ impl Store {
     /// can be in the lists of several sites. Per sensor of the customer it
     /// lists its own current site, not those of its channels, last received
     /// record time, and the cursor and lag (`now` minus the cursor) of each
-    /// kind the customer has on; the catch-up gaps still stored; the daily
+    /// kind the customer has on; the customer's catch-up gaps still stored; the daily
     /// counts of slots skipped by the catch-up limit, relay DHCP whose site
     /// could not be determined, observations filtered at receipt, observations
     /// not applied and devices O20 (ARP) and O37 (neighbor discovery) did not
@@ -6717,7 +6780,11 @@ impl Store {
     /// [`dai_range_candidates`](Self::dai_range_candidates) computes them.
     ///
     /// A sensor that has moved to another customer has no last received record
-    /// time, no receipt and no catch-up gap from before the move, as a new one.
+    /// time, no receipt and no catch-up gap from before the move for that customer, as
+    /// a new one. For the earlier customer it is no sensor any more, whether or not a
+    /// site still lists it or a channel of it: nothing here shows it but the catch-up
+    /// gaps, which are the customer's own up to the move, with what the sensor had not
+    /// delivered by then. Its state holds back no waiting target.
     ///
     /// Storage sensors, as [`dai_resolve`](Self::dai_resolve) tells them, are
     /// left out of the sensors, the catch-up gaps and each site's receipts,

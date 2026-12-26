@@ -130,7 +130,7 @@ pub(crate) struct SensorNames {
 /// node.
 fn visit_sensor_agents(
     nodes: impl Iterator<Item = Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>>,
-    get_agent: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, rocksdb::Error>,
+    get_agent: impl Fn(&[u8]) -> Result<Option<Agent>>,
     mut visit: impl FnMut(u32, &str, &Agent) -> ControlFlow<()>,
 ) -> Result<()> {
     for item in nodes {
@@ -147,11 +147,7 @@ fn visit_sensor_agents(
         };
         for agent_key in &inner.agents {
             let key = engine_instance::key(inner.id, agent_key);
-            let agent = get_agent(&key)
-                .context("cannot read agent")?
-                .map(|value| Agent::from_key_value(&key, &value))
-                .transpose()?;
-            if let Some(agent) = agent.filter(|agent| agent.kind == AgentKind::Sensor)
+            if let Some(agent) = get_agent(&key)?.filter(|agent| agent.kind == AgentKind::Sensor)
                 && visit(profile.customer_id, &name, &agent).is_break()
             {
                 break;
@@ -159,6 +155,13 @@ fn visit_sensor_agents(
         }
     }
     Ok(())
+}
+
+/// Decodes the agent row `row` stored under `key`, if there is one.
+fn decode_agent(key: &[u8], row: Result<Option<Vec<u8>>, rocksdb::Error>) -> Result<Option<Agent>> {
+    row.context("cannot read agent")?
+        .map(|value| Agent::from_key_value(key, &value))
+        .transpose()
 }
 
 /// Returns every sensor name the node rows `nodes` give, each with the
@@ -171,6 +174,7 @@ fn sensor_names_from(
     get_agent: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, rocksdb::Error>,
 ) -> Result<BTreeSet<(u32, String)>> {
     let mut names = BTreeSet::new();
+    let get_agent = |key: &[u8]| decode_agent(key, get_agent(key));
     visit_sensor_agents(nodes, get_agent, |customer, name, _| {
         names.insert((customer, name.to_string()));
         ControlFlow::Break(())
@@ -398,21 +402,30 @@ impl<'d> Table<'d> {
 
     /// Records, within `txn`, a write of a node that gave the sensor name
     /// `before` and gives `after`, in the history of [`SensorCustomerTable`]. If
-    /// that moves the name to another customer, the device identification of the
-    /// sensor starts anew.
+    /// a customer loses a name by it, what its device identification had not
+    /// received from the sensor becomes evidence gaps of that customer, and if the
+    /// name moves to another customer, the device identification of the sensor
+    /// starts anew.
     fn record_sensor_host(
         &self,
         txn: &rocksdb::Transaction<OptimisticTransactionDB>,
         before: Option<&SensorHost>,
         after: Option<&SensorHost>,
     ) -> Result<()> {
-        let moved = self
+        let changes = self
             .sensor_customers
             .record(txn, before, after, || self.now())?;
-        if let Some((after, time)) = after.zip(moved) {
-            Dai::open(self.node.raw().db())
-                .context("the device identification tables must exist")?
-                .start_sensor_anew(txn, &after.name, time)?;
+        if changes.lost.is_empty() && changes.moved.is_none() {
+            return Ok(());
+        }
+        let dai = Dai::open(self.node.raw().db())
+            .context("the device identification tables must exist")?;
+        // What the customer lacks is read from the state that starts anew.
+        for lost in &changes.lost {
+            dai.keep_gaps_of_lost_sensor(txn, lost)?;
+        }
+        if let Some((after, time)) = after.zip(changes.moved) {
+            dai.start_sensor_anew(txn, &after.name, time)?;
         }
         Ok(())
     }
@@ -596,11 +609,40 @@ impl<'d> Table<'d> {
         snapshot: &rocksdb::SnapshotWithThreadMode<impl rocksdb::DBAccess>,
         customer_id: u32,
     ) -> Result<SensorNames> {
+        self.sensor_names_with_storage_from(snapshot, customer_id, |key| {
+            decode_agent(key, snapshot.get_cf(self.agent.raw().cf, key))
+        })
+    }
+
+    /// Returns the sensor names as
+    /// [`sensor_names_with_storage_in_snapshot`](Self::sensor_names_with_storage_in_snapshot)
+    /// does, for a write of a node: an agent row that cannot be decoded is not
+    /// taken for a sensor agent, as in [`sensor_host`](Self::sensor_host), so that
+    /// the agent of one node never keeps another from being written.
+    pub(crate) fn readable_sensor_names_with_storage_in_snapshot(
+        &self,
+        snapshot: &rocksdb::SnapshotWithThreadMode<impl rocksdb::DBAccess>,
+        customer_id: u32,
+    ) -> Result<SensorNames> {
+        self.sensor_names_with_storage_from(snapshot, customer_id, |key| {
+            Ok(snapshot
+                .get_cf(self.agent.raw().cf, key)
+                .context("cannot read agent")?
+                .and_then(|value| Agent::from_key_value(key, &value).ok()))
+        })
+    }
+
+    fn sensor_names_with_storage_from(
+        &self,
+        snapshot: &rocksdb::SnapshotWithThreadMode<impl rocksdb::DBAccess>,
+        customer_id: u32,
+        get_agent: impl Fn(&[u8]) -> Result<Option<Agent>>,
+    ) -> Result<SensorNames> {
         let mut names = SensorNames::default();
         let mut others = BTreeSet::new();
         visit_sensor_agents(
             snapshot.iterator_cf(self.node.raw().cf(), rocksdb::IteratorMode::Start),
-            |key| snapshot.get_cf(self.agent.raw().cf, key),
+            get_agent,
             |customer, name, agent| {
                 names.all.insert((customer, name.to_string()));
                 if customer != customer_id {

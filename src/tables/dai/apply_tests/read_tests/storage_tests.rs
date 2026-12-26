@@ -5,12 +5,12 @@ use super::channel_tests::{channel, move_a_away, outcome, query};
 use super::*;
 use crate::{DaiCollectionStatus, NodeUpdate, SensorRole, sensor_role};
 
-const INTEGRATED: &str = r#"role = "integrated""#;
-const STORAGE: &str = r#"role = "storage""#;
+pub(super) const INTEGRATED: &str = r#"role = "integrated""#;
+pub(super) const STORAGE: &str = r#"role = "storage""#;
 
 /// Gives the node named `name` one sensor agent for each of `configs`, its
 /// applied configuration.
-fn set_agents(f: &Fixture, name: &str, configs: &[&str]) {
+pub(super) fn set_agents(f: &Fixture, name: &str, configs: &[&str]) {
     let mut nodes = f.store.node_map();
     let old = nodes
         .iter(rocksdb::Direction::Forward, None)
@@ -265,6 +265,47 @@ fn a_customer_with_only_storage_sensors_keeps_its_site_in_use() {
     assert_eq!(answers.sites_in_use.single_site, Some(default));
 }
 
+/// A storage sensor that no site lists is the only one of the default site, which
+/// stays in use, so the subjects of the customer keep their site.
+#[test]
+fn a_site_with_only_an_unlisted_storage_sensor_stays_in_use() {
+    let f = setup();
+    let default = f.store.ensure_default_site(CUSTOMER).unwrap();
+    let sensors = [B.to_string()];
+    let east = f
+        .dai()
+        .create_site(CUSTOMER, "east", &sensors, &[], &m(2))
+        .unwrap();
+    // Leaves the default site to A.
+    remove_node(&f, "s1");
+    query(&f, &east);
+    stop_a(&f);
+    let subjects =
+        || [&default, &east].map(|site| answer(&f, at(Some(site), "10.0.0.1", m(20))).subject);
+    let expected = [&default, &east].map(|site| format!("ip:{site}/10.0.0.1"));
+    for role in [INTEGRATED, STORAGE] {
+        set_agents(&f, "a", &[role]);
+        let answers = Answers::read(&f, &default);
+        assert!(answers.sites_in_use.multi_site, "{role}");
+        assert!(answers.resolved.multi_site, "{role}");
+        assert_eq!(answers.status_names(A), role == INTEGRATED);
+        assert_eq!(subjects(), expected, "{role}");
+    }
+    // Without it there is one site in use.
+    remove_node(&f, "a");
+    assert!(!Answers::read(&f, &default).sites_in_use.multi_site);
+}
+
+fn remove_node(f: &Fixture, name: &str) {
+    let nodes = f.store.node_map();
+    let node = nodes
+        .iter(rocksdb::Direction::Forward, None)
+        .map(Result::unwrap)
+        .find(|node| node.name == name)
+        .unwrap();
+    nodes.remove(node.id).unwrap();
+}
+
 #[test]
 fn a_name_is_a_storage_sensor_only_if_every_agent_giving_it_is() {
     let f = setup();
@@ -336,10 +377,10 @@ fn add_integrated_node_with_the_name_of_a(f: &Fixture, customer: u32) {
     }
 }
 
-/// A sensor that a site still lists after its node went to another customer is
-/// no storage sensor of the first one, whatever its role is there.
+/// A sensor that a site still lists after its node went to another customer
+/// leaves the first one its gaps, whatever its role is there.
 #[test]
-fn a_listed_name_no_node_gives_the_customer_is_no_storage_sensor() {
+fn the_role_a_lost_sensor_has_for_another_customer_changes_nothing() {
     let f = setup();
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
     f.dai()
@@ -347,8 +388,10 @@ fn a_listed_name_no_node_gives_the_customer_is_no_storage_sensor() {
         .unwrap();
     stop_a(&f);
     move_a_away(&f);
+    let integrated = Answers::read(&f, &default);
+    assert_ne!(integrated.status.catchup_gaps.len(), 0);
     set_agents(&f, "a", &[STORAGE]);
-    assert!(Answers::read(&f, &default).status_names(A));
+    assert_eq!(Answers::read(&f, &default), integrated);
 }
 
 #[test]

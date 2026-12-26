@@ -25,9 +25,10 @@
 //!   first cursor time, last move to another customer) of each sensor, keyed
 //!   by sensor name; see `sensor_move`.
 //!
-//! Twelve more hold the observations agents send and the agents' read
+//! Thirteen more hold the observations agents send and the agents' read
 //! positions; see `cursor` (the restore generation and the cursors),
-//! `observation` (storing a send) and `retention` (which is applied in steps):
+//! `observation` (storing a send), `lost_sensor` (what a customer keeps of a
+//! sensor it lost) and `retention` (which is applied in steps):
 //!
 //! - `dai meta`: the restore generation, under a fixed key;
 //! - `dai cursors`: the cursor, read floor, confirmed slots, re-extract
@@ -35,8 +36,12 @@
 //!   it has finished since the row was created;
 //! - `dai slot sends` and `dai send parts`: each send of a slot and its
 //!   staged parts, keyed by (sensor, kind, slot start, send id[, part]);
-//! - `dai catchup gaps`: the ranges each (sensor, kind) skipped by the
-//!   catch-up limit, keyed by their start;
+//! - `dai sensor gaps`: the ranges of each customer that a (sensor, kind) skipped
+//!   by the catch-up limit, or had not delivered when the customer lost the
+//!   sensor, keyed by (customer, sensor, kind, start);
+//! - `dai sensor departures`: since when a customer had a sensor that it lost, and
+//!   the last record time of the sensor then, keyed by (customer, sensor, time of
+//!   the loss);
 //! - `dai sensor kind state`: when each (sensor, kind) last stored an
 //!   observation;
 //! - `dai counters`: per customer, counter kind and date, and for the counts of
@@ -400,6 +405,7 @@ mod host_state;
 mod lease;
 mod logon_session;
 mod logon_session_read;
+mod lost_sensor;
 mod mac_choice;
 mod name_read;
 mod netbios;
@@ -418,6 +424,7 @@ mod resolve;
 mod retention;
 mod self_report;
 mod sensor_move;
+mod sensor_owner;
 mod shared_candidate;
 mod shared_ip;
 mod site_map;
@@ -1751,7 +1758,8 @@ pub(crate) struct Dai<'d> {
     cursors: Map<'d>,
     slot_sends: Map<'d>,
     send_parts: Map<'d>,
-    catchup_gaps: Map<'d>,
+    sensor_gaps: Map<'d>,
+    sensor_departures: Map<'d>,
     sensor_kind_state: Map<'d>,
     counters: Map<'d>,
     earliest_pending: Map<'d>,
@@ -1873,7 +1881,8 @@ impl<'d> Dai<'d> {
             cursors: Map::open(db, super::DAI_CURSORS)?,
             slot_sends: Map::open(db, super::DAI_SLOT_SENDS)?,
             send_parts: Map::open(db, super::DAI_SEND_PARTS)?,
-            catchup_gaps: Map::open(db, super::DAI_CATCHUP_GAPS)?,
+            sensor_gaps: Map::open(db, super::DAI_SENSOR_GAPS)?,
+            sensor_departures: Map::open(db, super::DAI_SENSOR_DEPARTURES)?,
             sensor_kind_state: Map::open(db, super::DAI_SENSOR_KIND_STATE)?,
             counters: Map::open(db, super::DAI_COUNTERS)?,
             earliest_pending: Map::open(db, super::DAI_EARLIEST_PENDING)?,
@@ -3116,6 +3125,8 @@ impl<'d> Dai<'d> {
         self.delete_customer_endpoint_rows(customer_id)?;
         // Nor does the store of a detection event add a port once they are gone.
         self.delete_prefix(&self.host_port_alerts, &customer_key(customer_id))?;
+        // Nor does a store or the move of a sensor add a gap then.
+        self.delete_sensor_gap_rows(customer_id)?;
         // An evaluation of the checks stops once the DAI settings are gone,
         // so none adds a row after this.
         self.delete_customer_checks(customer_id)
@@ -3123,26 +3134,28 @@ impl<'d> Dai<'d> {
 
     /// Returns the sensor names a deletion of the customer owns: `sensors`, the
     /// names the customer's sites list, those the channels of its sites name and
-    /// the customer's sensors per the node table, less the names the node table
-    /// shows as a sensor of another customer.
+    /// the customer's sensors per the node table, less the names that are another
+    /// customer's now: by the node table or, if no node gives the name, by the
+    /// latest entry of its history.
     fn deletion_names(&self, customer_id: u32, sensors: &[String]) -> Result<BTreeSet<String>> {
-        self.read(|txn| {
-            let mut names: BTreeSet<String> = sensors.iter().cloned().collect();
-            for site in self.sites_in(txn, customer_id)? {
-                names.extend(site.sensors);
-                names.extend(site.channels.into_iter().map(|channel| channel.sensor));
+        let snapshot = self.db.snapshot();
+        let mut names: BTreeSet<String> = sensors.iter().cloned().collect();
+        for site in self.sites_in(&snapshot, customer_id)? {
+            names.extend(site.sensors);
+            names.extend(site.channels.into_iter().map(|channel| channel.sensor));
+        }
+        let given = self.nodes()?.sensor_names_in_snapshot(&snapshot)?;
+        let mut of_others = BTreeSet::new();
+        for (customer, name) in &given {
+            if *customer == customer_id {
+                names.insert(name.clone());
+            } else {
+                of_others.insert(name.clone());
             }
-            let mut of_others = BTreeSet::new();
-            for (customer, name) in self.nodes()?.sensor_names_in_transaction(txn)? {
-                if customer == customer_id {
-                    names.insert(name);
-                } else {
-                    of_others.insert(name);
-                }
-            }
-            names.retain(|name| !of_others.contains(name));
-            Ok(names)
-        })
+        }
+        let owners = self.sensor_owners_in(&snapshot, given)?;
+        names.retain(|name| !of_others.contains(name) && !owners.is_of_another(name, customer_id));
+        Ok(names)
     }
 
     /// Deletes, in one transaction, every `dai sensor site history` row of the

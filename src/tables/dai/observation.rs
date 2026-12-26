@@ -286,6 +286,24 @@ impl SeenRow {
     }
 }
 
+/// The stored value of a `dai sensor gaps` row.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct GapRow {
+    /// The end of the gap, excluded.
+    pub(super) end: i64,
+    /// The sites it counts at, or `None` if it counts at every site the sensor
+    /// belonged to then. Only one written when a customer loses a quiet sensor
+    /// names any; see `lost_sensor`.
+    pub(super) sites: Option<BTreeSet<String>>,
+}
+
+impl GapRow {
+    /// Returns a gap up to `end` at every site of the sensor.
+    pub(super) fn everywhere(end: i64) -> Self {
+        Self { end, sites: None }
+    }
+}
+
 /// The stored value of a `dai ip activity` row.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct ActivityRow {
@@ -311,17 +329,26 @@ pub(super) fn part_key(send: &[u8], part: u32) -> Vec<u8> {
     key
 }
 
-fn gap_key(sensor: &str, kind: DaiObservationKind, start: i64) -> Vec<u8> {
+/// Returns the key of the `dai sensor gaps` row of the customer's gap of
+/// (`sensor`, `kind`) that starts at `start`.
+pub(super) fn gap_key(
+    customer_id: u32,
+    sensor: &str,
+    kind: DaiObservationKind,
+    start: i64,
+) -> Vec<u8> {
     KeyWriter::default()
+        .u32(customer_id)
         .str(sensor)
         .dai_kind(kind)
         .i64(start)
         .finish()
 }
 
-/// Decodes the key of a `dai catchup gaps` row.
+/// Decodes the key of a `dai sensor gaps` row into its sensor, kind and start.
 pub(super) fn decode_gap_key(key: &[u8]) -> Result<(String, DaiObservationKind, i64)> {
     let mut reader = KeyReader::new(key);
+    reader.u32()?;
     let sensor = reader.str()?;
     let kind = reader.dai_kind()?;
     let start = reader.i64()?;
@@ -733,7 +760,7 @@ pub(super) fn merge_body(
 
 /// Subtracts `[cut_start, cut_end)` from each of the ordered, disjoint
 /// `ranges`, keeping them ordered.
-fn subtract(ranges: &[(i64, i64)], cut_start: i64, cut_end: i64) -> Vec<(i64, i64)> {
+pub(super) fn subtract(ranges: &[(i64, i64)], cut_start: i64, cut_end: i64) -> Vec<(i64, i64)> {
     let mut rest = Vec::with_capacity(ranges.len() + 1);
     for &(start, end) in ranges {
         if cut_end <= start || end <= cut_start {
@@ -1051,7 +1078,7 @@ impl Dai<'_> {
         row.first_send_finished = true;
 
         // Shrink gaps.
-        self.shrink_gaps(txn, sensor, kind, batch.counted_from, slot.end)?;
+        self.shrink_gaps(txn, customer, sensor, kind, batch.counted_from, slot.end)?;
 
         // Marks.
         let today = date_of(now)?;
@@ -1285,21 +1312,47 @@ impl Dai<'_> {
             .expect("the counter is readable")
     }
 
-    /// Returns the catch-up gaps of (`sensor`, `kind`) as `txn` sees them,
+    /// Returns the customer's gaps of (`sensor`, `kind`) as `txn` sees them,
     /// in start order.
     pub(super) fn gaps_in(
         &self,
         txn: &Txn<'_>,
+        customer: u32,
         sensor: &str,
         kind: DaiObservationKind,
     ) -> Result<Vec<(i64, i64)>> {
-        Self::scan(&self.catchup_gaps, txn, &pair_key(sensor, kind))?
+        let prefix = [customer_key(customer), pair_key(sensor, kind)].concat();
+        Self::scan(&self.sensor_gaps, txn, &prefix)?
             .into_iter()
             .map(|(key, value)| {
                 let (_, _, start) = decode_gap_key(&key)?;
-                Ok((start, super::super::deserialize(&value)?))
+                Ok((start, super::super::deserialize::<GapRow>(&value)?.end))
             })
             .collect()
+    }
+
+    /// Reads for update, within `txn`, those of the customer's gaps `scanned` of
+    /// (`sensor`, `kind`) that are still stored.
+    ///
+    /// The scan that finds gaps is not tracked, so only the starts it finds are
+    /// used: a commit conflicts if another transaction changes or deletes a gap
+    /// after this read of it.
+    pub(super) fn gaps_for_update(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        sensor: &str,
+        kind: DaiObservationKind,
+        scanned: &[(i64, i64)],
+    ) -> Result<Vec<(i64, i64)>> {
+        let mut gaps = Vec::with_capacity(scanned.len());
+        for (start, _) in scanned {
+            let key = gap_key(customer, sensor, kind, *start);
+            if let Some(row) = Self::get_row::<GapRow>(txn, &self.sensor_gaps, &key)? {
+                gaps.push((*start, row.end));
+            }
+        }
+        Ok(gaps)
     }
 
     /// Skips, within `txn`, everything of (`sensor`, `kind`) before
@@ -1318,19 +1371,10 @@ impl Dai<'_> {
         now: i64,
     ) -> Result<()> {
         let lost_slot = slot_floor(lost_before)?;
-        // The scan is not tracked, so only the starts it finds are used: each
-        // gap is reread for update, and a commit conflicts if another
-        // transaction changes or deletes it after that read.
-        let scanned = self.gaps_in(txn, sensor, kind)?;
+        let scanned = self.gaps_in(txn, customer, sensor, kind)?;
         #[cfg(test)]
         super::run_gaps_scanned_hook(self.db);
-        let mut existing = Vec::with_capacity(scanned.len());
-        for (start, _) in scanned {
-            let key = gap_key(sensor, kind, start);
-            if let Some(end) = Self::get_row::<i64>(txn, &self.catchup_gaps, &key)? {
-                existing.push((start, end));
-            }
-        }
+        let existing = self.gaps_for_update(txn, customer, sensor, kind, &scanned)?;
         let mut gaps = vec![(row.cursor, lost_before)];
         for (end, counted_from) in &row.confirmed {
             gaps = subtract(&gaps, *counted_from, *end);
@@ -1351,9 +1395,9 @@ impl Dai<'_> {
                 Some(last) if first <= last.1 => last.1 = last.1.max(past),
                 _ => slots.push((first, past)),
             }
-            let key = gap_key(sensor, kind, *start);
-            Self::get_row::<i64>(txn, &self.catchup_gaps, &key)?;
-            Self::put_row(txn, &self.catchup_gaps, &key, end)?;
+            let key = gap_key(customer, sensor, kind, *start);
+            Self::get_row::<GapRow>(txn, &self.sensor_gaps, &key)?;
+            Self::put_row(txn, &self.sensor_gaps, &key, &GapRow::everywhere(*end))?;
         }
         for (start, end) in &existing {
             let (first, past) = slot_span(*start, *end)?;
@@ -1380,32 +1424,37 @@ impl Dai<'_> {
         Ok(())
     }
 
-    /// Removes `[from, to)` from the catch-up gaps of (`sensor`, `kind`)
-    /// within `txn`, shortening or splitting them.
+    /// Removes `[from, to)` from the customer's gaps of (`sensor`, `kind`)
+    /// within `txn`, shortening or splitting them. Those of other customers stay.
     fn shrink_gaps(
         &self,
         txn: &Txn<'_>,
+        customer: u32,
         sensor: &str,
         kind: DaiObservationKind,
         from: i64,
         to: i64,
     ) -> Result<()> {
-        for (start, _) in self.gaps_in(txn, sensor, kind)? {
-            let key = gap_key(sensor, kind, start);
-            let Some(end) = Self::get_row::<i64>(txn, &self.catchup_gaps, &key)? else {
+        for (start, _) in self.gaps_in(txn, customer, sensor, kind)? {
+            let key = gap_key(customer, sensor, kind, start);
+            let Some(row) = Self::get_row::<GapRow>(txn, &self.sensor_gaps, &key)? else {
                 continue;
             };
-            if end <= from || to <= start {
+            if row.end <= from || to <= start {
                 continue;
             }
-            Self::delete_row(txn, &self.catchup_gaps, &key)?;
+            Self::delete_row(txn, &self.sensor_gaps, &key)?;
             if start < from {
-                Self::put_row(txn, &self.catchup_gaps, &key, &from)?;
+                let before = GapRow {
+                    end: from,
+                    sites: row.sites.clone(),
+                };
+                Self::put_row(txn, &self.sensor_gaps, &key, &before)?;
             }
-            if to < end {
-                let rest = gap_key(sensor, kind, to);
-                Self::get_row::<i64>(txn, &self.catchup_gaps, &rest)?;
-                Self::put_row(txn, &self.catchup_gaps, &rest, &end)?;
+            if to < row.end {
+                let rest = gap_key(customer, sensor, kind, to);
+                Self::get_row::<GapRow>(txn, &self.sensor_gaps, &rest)?;
+                Self::put_row(txn, &self.sensor_gaps, &rest, &row)?;
             }
         }
         Ok(())

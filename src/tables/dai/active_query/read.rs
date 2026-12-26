@@ -1,6 +1,6 @@
 //! Snapshot reads of display-only active query answers and query state.
 
-use std::net::IpAddr;
+use std::{collections::BTreeMap, net::IpAddr};
 
 use anyhow::{Context, Result};
 
@@ -9,7 +9,11 @@ use super::{
     Dai, DaiActiveQueryKind, DaiActiveQueryResult, DaiActiveQuerySettings, DaiActiveQuerySite,
     DaiActiveQueryValue, DaiRead, KeyReader, contains, customer_key, date_of, queryable, site_key,
 };
-use crate::tables::dai::{Snapshot, device::address_key, view::CustomerView};
+use crate::tables::dai::{
+    Snapshot,
+    device::address_key,
+    view::{CustomerView, SensorCollection},
+};
 
 const WAITING_IP_LIMIT: usize = 10_000;
 
@@ -260,10 +264,12 @@ impl Dai<'_> {
     pub(in crate::tables::dai) fn site_active_query_in(
         &self,
         snapshot: &Snapshot<'_>,
-        customer: u32,
+        view: &CustomerView,
+        collections: &BTreeMap<String, SensorCollection>,
         site: &str,
         now: i64,
     ) -> Result<DaiSiteActiveQuery> {
+        let customer = view.customer;
         let prefix = site_key(customer, site);
         let config: Option<DaiActiveQuerySite> =
             Self::value_in(snapshot, &self.active_query_sites, &prefix)?;
@@ -319,7 +325,8 @@ impl Dai<'_> {
             }
         }
         let waiting = if state == DaiActiveQuerySiteState::On {
-            self.active_query_targets_in(snapshot, customer, site, now, WAITING_IP_LIMIT + 1)?
+            let max = WAITING_IP_LIMIT + 1;
+            self.active_query_targets_in(snapshot, view, collections, site, now, max)?
                 .len()
         } else {
             0

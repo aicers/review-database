@@ -222,7 +222,8 @@ pub enum DaiGapCause {
         time: i64,
     },
     /// The time (a part of the window) lies in a range the sensor's pair of
-    /// the kind skipped by the catch-up limit, `[start, end)`.
+    /// the kind skipped by the catch-up limit, or had not delivered when the
+    /// customer lost the sensor, `[start, end)`.
     SkippedByCatchup {
         sensor: String,
         kind: DaiObservationKind,
@@ -393,7 +394,7 @@ struct ResolveContext<'a> {
     view: CustomerView,
     endpoint_sites: EndpointSites,
     collections: BTreeMap<String, SensorCollection>,
-    /// The catch-up gaps of the customer's sensors' pairs of the gap kinds.
+    /// The customer's gaps of the gap kinds.
     gaps: Vec<Gap>,
     options: DaiResolveOptions,
     check_settings: CheckSettingsRow,
@@ -1075,7 +1076,7 @@ fn gap_causes(context: &ResolveContext<'_>, site: &str, from: i64, to: i64) -> V
     for gap in &context.gaps {
         let lo = gap.start.max(from);
         let hi = gap.end.min(past_to);
-        if view.in_site_during(&gap.sensor, site, lo, hi) {
+        if view.gap_in_site_during(gap, site, lo, hi) {
             causes.push(DaiGapCause::SkippedByCatchup {
                 sensor: gap.sensor.clone(),
                 kind: gap.kind,

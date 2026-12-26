@@ -1,6 +1,7 @@
 //! Tests of the criticality and the checks of a device in resolve answers.
 
 use super::super::super::super::device::alias_key;
+use super::super::super::super::observation::{GapRow, gap_key};
 use super::*;
 use crate::{
     DaiDeviceListRow, DaiResolveAnswer, DaiResolveOptions, DaiSharedIpEntry, DaiSubjectKind,
@@ -31,15 +32,11 @@ const WHENS: [(DaiResolveWhen, DaiSubjectKind); 3] = [
 fn resolvable() -> (Fixture, String) {
     let f = checked();
     let site = f.first_site();
-    let key = KeyWriter::default()
-        .str(A)
-        .dai_kind(Kind::DhcpLease)
-        .i64(GAP)
-        .finish();
+    let key = gap_key(CUSTOMER, A, Kind::DhcpLease, GAP);
     f.put(
-        super::super::super::super::super::DAI_CATCHUP_GAPS,
+        super::super::super::super::super::DAI_SENSOR_GAPS,
         &key,
-        &NOW,
+        &GapRow::everywhere(NOW),
     );
     (f, site)
 }

@@ -73,7 +73,8 @@ pub struct DaiSensorCollection {
     pub cursors: Vec<DaiCursorLag>,
 }
 
-/// A range a (sensor, kind) skipped by the catch-up limit, `[start, end)`.
+/// A range a (sensor, kind) skipped by the catch-up limit, or had not delivered
+/// when the customer lost the sensor, `[start, end)`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiCatchupGap {
     pub sensor: String,
@@ -104,13 +105,15 @@ pub struct DaiServerDailyCount {
 pub struct DaiCollectionStatus {
     /// Each stored site, in token order.
     pub sites: Vec<DaiSiteCollection>,
-    /// Each sensor of the customer, in name order. One that is no longer the
-    /// customer's is among them while a site lists a channel of it, and then
-    /// until the removal of the last one takes effect. The customer's storage
-    /// sensors are left out.
+    /// Each sensor of the customer, in name order. One that no node gives any
+    /// more is among them while a site lists it or a channel of it, and then
+    /// until the removal of the last channel takes effect. One that belongs to
+    /// another customer now is not, whatever the sites list. The customer's
+    /// storage sensors are left out.
     pub sensors: Vec<DaiSensorCollection>,
-    /// The catch-up gaps of `sensors` still stored, ordered by sensor, kind
-    /// number and start.
+    /// The catch-up gaps of the customer still stored, those of `sensors` and
+    /// those of sensors the customer lost, up to the time it lost them, ordered
+    /// by sensor, kind number and start.
     pub catchup_gaps: Vec<DaiCatchupGap>,
     /// The slots skipped by the catch-up limit, per date, in date order.
     pub skipped_by_catchup: Vec<DaiDailyCount>,
@@ -208,7 +211,13 @@ impl Dai<'_> {
                 .flat_map(|(sensor, kinds)| kinds.iter().map(|kind| (sensor.to_string(), *kind)))
                 .collect();
             sites.push(DaiSiteCollection {
-                active_query: self.site_active_query_in(&snapshot, customer, &site.token, now)?,
+                active_query: self.site_active_query_in(
+                    &snapshot,
+                    &view,
+                    &collections,
+                    &site.token,
+                    now,
+                )?,
                 site: site.token.clone(),
                 receipts,
                 quiet_sensors: view.select(&collections, &site.token, now, now).quiet,
@@ -238,7 +247,7 @@ impl Dai<'_> {
         let catchup_gaps = self
             .customer_gaps(&snapshot, &view)?
             .into_iter()
-            .filter(|gap| view.is_known_at(&gap.sensor, now))
+            .filter(|gap| gap.is_past || view.is_known_at(&gap.sensor, now))
             .map(|gap| DaiCatchupGap {
                 sensor: gap.sensor,
                 kind: gap.kind,

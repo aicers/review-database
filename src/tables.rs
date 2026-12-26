@@ -325,8 +325,12 @@ pub(super) const DAI_CURSORS: &str = "dai cursors";
 pub(super) const DAI_SLOT_SENDS: &str = "dai slot sends";
 /// The staged parts of each send.
 pub(super) const DAI_SEND_PARTS: &str = "dai send parts";
-/// The ranges a sensor skipped by the catch-up limit.
-pub(super) const DAI_CATCHUP_GAPS: &str = "dai catchup gaps";
+/// The ranges of each customer that a sensor skipped by the catch-up limit, or
+/// had not delivered when the customer lost it.
+pub(super) const DAI_SENSOR_GAPS: &str = "dai sensor gaps";
+/// The times in which each customer had a sensor it lost, with the last record
+/// time of the sensor then.
+pub(super) const DAI_SENSOR_DEPARTURES: &str = "dai sensor departures";
 /// When each sensor and observation kind last stored an observation.
 pub(super) const DAI_SENSOR_KIND_STATE: &str = "dai sensor kind state";
 /// The DAI counters of each customer, per counter kind and date.
@@ -694,7 +698,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 203] = [
+pub(crate) const MAP_NAMES: [&str; 204] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -785,7 +789,8 @@ pub(crate) const MAP_NAMES: [&str; 203] = [
     DAI_CURSORS,
     DAI_SLOT_SENDS,
     DAI_SEND_PARTS,
-    DAI_CATCHUP_GAPS,
+    DAI_SENSOR_GAPS,
+    DAI_SENSOR_DEPARTURES,
     DAI_SENSOR_KIND_STATE,
     DAI_COUNTERS,
     DAI_EARLIEST_PENDING,

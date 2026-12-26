@@ -3,6 +3,7 @@
 
 use DaiResolveWhen::{At, Window};
 
+use super::super::super::observation::{GapRow, gap_key};
 use super::{
     super::super::{
         account::{AccountEvidenceSource, account_evidence_key, account_key},
@@ -17,8 +18,8 @@ use crate::{
     DaiOperatorPrivilege, DaiResolveAnswer, DaiResolveItem, DaiResolveOptions, DaiResolveWhen,
     DaiResolvedAccount, DaiSharedIpEntry, DaiSubjectKind,
     tables::{
-        DAI_ACCOUNT_ALIASES, DAI_ACCOUNT_BINDINGS, DAI_ACCOUNT_EVIDENCE, DAI_CATCHUP_GAPS,
-        DAI_DEVICE_ACCOUNTS, DAI_FIXED_IPS,
+        DAI_ACCOUNT_ALIASES, DAI_ACCOUNT_BINDINGS, DAI_ACCOUNT_EVIDENCE, DAI_DEVICE_ACCOUNTS,
+        DAI_FIXED_IPS, DAI_SENSOR_GAPS,
     },
 };
 
@@ -606,12 +607,8 @@ fn only_a_device_subject_has_accounts_of_sessions() {
         &device,
     );
     assert_eq!(names(&accounts(fixed, when)), ["ALICE"]);
-    let gap = KeyWriter::default()
-        .str(A)
-        .dai_kind(Kind::DhcpLease)
-        .i64(NOON + HOUR)
-        .finish();
-    f.put(DAI_CATCHUP_GAPS, &gap, &(NOON + 2 * HOUR));
+    let gap = gap_key(CUSTOMER, A, Kind::DhcpLease, NOON + HOUR);
+    f.put(DAI_SENSOR_GAPS, &gap, &GapRow::everywhere(NOON + 2 * HOUR));
     let answer = f.address_answer(ADDR, when);
     assert_eq!(answer.kind, DaiSubjectKind::EvidenceGap);
     assert_eq!(names(&answer.accounts.unwrap()), ["ALICE"]);

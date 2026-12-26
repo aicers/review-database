@@ -6,7 +6,7 @@ use ipnet::IpNet;
 
 use super::super::cursor::CursorRow;
 use super::super::device::{FixedIpRow, alias_key};
-use super::super::observation::ActivityRow;
+use super::super::observation::{ActivityRow, GapRow, gap_key};
 use super::ndp_tests::ndp;
 use super::*;
 use crate::{
@@ -173,13 +173,14 @@ fn set_resolver_point(f: &Fixture, sensor: &str, point: Option<i64>) {
     );
 }
 
+/// Stores a gap of [`CUSTOMER`].
 fn set_gap(f: &Fixture, sensor: &str, kind: Kind, start: i64, end: i64) {
-    let key = KeyWriter::default()
-        .str(sensor)
-        .dai_kind(kind)
-        .i64(start)
-        .finish();
-    f.put(super::super::super::DAI_CATCHUP_GAPS, &key, &end);
+    let key = gap_key(CUSTOMER, sensor, kind, start);
+    f.put(
+        super::super::super::DAI_SENSOR_GAPS,
+        &key,
+        &GapRow::everywhere(end),
+    );
 }
 
 fn set_activity(f: &Fixture, site: &str, addr: &str, first: i64, last: i64) {
@@ -1048,7 +1049,9 @@ fn skipped(late_first: bool) -> Fixture {
     if !late_first {
         send(&f, A, Kind::DhcpLease, m(10), m(12), None, m(40));
     }
-    let gaps = f.dai().read(|txn| f.dai().gaps_in(txn, A, Kind::DhcpLease));
+    let gaps = f
+        .dai()
+        .read(|txn| f.dai().gaps_in(txn, CUSTOMER, A, Kind::DhcpLease));
     assert_eq!(gaps.unwrap(), [(m(0), m(12)), (m(15), m(30))]);
     f
 }
@@ -2009,7 +2012,12 @@ fn the_collection_status_reports_sites_sensors_gaps_and_counters() {
     receipt(C, Kind::Ntlm, m(13));
     set_gap(&f, C, Kind::DnsName, m(2), m(3));
     set_gap(&f, A, Kind::DhcpLease, m(1), m(4));
-    set_gap(&f, D, Kind::DhcpLease, m(1), m(4));
+    // One of the sensor of another customer, which is that one's.
+    f.put(
+        super::super::super::DAI_SENSOR_GAPS,
+        &gap_key(OTHER, D, Kind::DhcpLease, m(1)),
+        &GapRow::everywhere(m(4)),
+    );
     let dai = f.dai();
     let today = date_of(NOW).unwrap();
     for (customer, kind, time, count) in [
@@ -3151,6 +3159,7 @@ mod conflict_tests;
 mod disabled_tests;
 mod endpoint_tests;
 mod enrichment_tests;
+mod lost_sensor_tests;
 mod storage_tests;
 
 /// Each number of a kind of host evidence, stored as the evidence kind of a

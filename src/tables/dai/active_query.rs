@@ -1,6 +1,6 @@
 //! Active query configuration, target selection and display-only answer storage.
 
-use std::{cmp::Reverse, net::IpAddr};
+use std::{cmp::Reverse, collections::BTreeMap, net::IpAddr};
 
 use anyhow::{Context, Result};
 use ipnet::IpNet;
@@ -16,7 +16,7 @@ use super::{
     observation::ActivityRow,
     retention::HistoryStarts,
     site_key,
-    view::in_effect_at,
+    view::{CustomerView, SensorCollection, in_effect_at},
 };
 use crate::{CustomerDataDeletionJob, OwnedNetworkTable, types::FromKeyValue};
 
@@ -619,21 +619,28 @@ impl Dai<'_> {
         max: usize,
     ) -> Result<Vec<IpAddr>> {
         self.active_query_transaction(|txn| {
-            self.active_query_targets_in(&txn.snapshot(), customer, token, now, max)
+            let snapshot = txn.snapshot();
+            if max == 0 || !self.active_query_enabled(&snapshot, customer)? {
+                return Ok(Vec::new());
+            }
+            let view = self.customer_view(&snapshot, customer)?;
+            let collections = self.collections(&snapshot, &view)?;
+            self.active_query_targets_in(&snapshot, &view, &collections, token, now, max)
         })
     }
 
-    pub(super) fn active_query_targets_in(
+    /// Returns the targets at the site `token` of the customer of `view`, who has
+    /// active queries on, where `collections` are the states of its sensors.
+    fn active_query_targets_in(
         &self,
         snapshot: &super::Snapshot<'_, impl rocksdb::DBAccess>,
-        customer: u32,
+        view: &CustomerView,
+        collections: &BTreeMap<String, SensorCollection>,
         token: &str,
         now: i64,
         max: usize,
     ) -> Result<Vec<IpAddr>> {
-        if max == 0 || !self.active_query_enabled(snapshot, customer)? {
-            return Ok(Vec::new());
-        }
+        let customer = view.customer;
         let Some(site) = Self::value_in::<DaiActiveQuerySite>(
             snapshot,
             &self.active_query_sites,
@@ -651,14 +658,12 @@ impl Dai<'_> {
             &customer_key(customer),
         )?
         .unwrap_or_default();
-        let view = self.customer_view(snapshot, customer)?;
-        let collections = self.collections(snapshot, &view)?;
         let mut targets = Vec::new();
         for (key, value) in Self::scan(&self.ip_activity, snapshot, &site_key(customer, token))? {
             let (_, _, ip) = decode_address_key(&key)?;
             let activity: ActivityRow = super::super::deserialize(&value)?;
             if !(now.saturating_sub(ACTIVE_QUERY_IP_DEVICE_AGE)..=now).contains(&activity.last_seen)
-                || !self.active_query_target_in(snapshot, &view, &site, &active, ip)?
+                || !self.active_query_target_in(snapshot, view, &site, &active, ip)?
             {
                 continue;
             }
@@ -675,7 +680,7 @@ impl Dai<'_> {
                 .first_seen
                 .saturating_add(ACTIVE_QUERY_RESOLUTION_DELAY);
             if view
-                .select(&collections, token, time, now)
+                .select(collections, token, time, now)
                 .compared
                 .is_some_and(|c| c.time < time)
             {
