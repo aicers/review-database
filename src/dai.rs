@@ -1665,7 +1665,8 @@
 //!
 //! - the inactivity time passing without a Reply. That is the one of its binding, by
 //!   default twice the valid lifetime, or, while it has none, the one a binding would
-//!   have;
+//!   have. A lease that goes on with the binding of the one before it, see "The binding"
+//!   below, has that of its own first Reply;
 //! - a Release, a Decline or a Reply with a zero lifetime of the same client;
 //! - a Reply of another client. One with a zero lifetime does nothing.
 //!
@@ -1756,8 +1757,9 @@
 //!
 //! It is an O31 binding, and follows the lease from its start, also if an O37 decided that
 //! later. Where the decision changes during the lease, a new binding starts with the first
-//! Reply that has the new one. A Reply of another client closes it, also if that is empty.
-//! An O37 binding stays open at an empty Reply.
+//! Reply that has the new one. A Reply of another client closes it, also if that is empty,
+//! unless both are of one device by step 1 or 2: that extends it, and keeps its inactivity
+//! time, although another lease starts. An O37 binding stays open at an empty Reply.
 //!
 //! One by step 3 is *found by neighbor discovery*
 //! ([`DaiDeviceBinding::device_by_ndp`](crate::DaiDeviceBinding::device_by_ndp),

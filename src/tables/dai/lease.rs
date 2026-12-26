@@ -216,7 +216,9 @@ fn goes_on(last: LeaseStep, next: LeaseStep) -> bool {
 /// A lease starts with a Reply of a client that has none, and ends at the first of
 ///
 /// - the inactivity time without a Reply, that of the binding of the lease or, while
-///   it has none, of the one it would have;
+///   it has none, of the one it would have. If the binding of the lease before goes on
+///   in it, being of the same device by step 1 or 2, it is that of its own first Reply:
+///   the rows do not tell the device;
 /// - a Release, a Decline or a Reply with a zero lifetime of the same client;
 /// - a Reply of another client. One with a zero lifetime does nothing.
 ///
