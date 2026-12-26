@@ -5,6 +5,8 @@ use super::channel_tests::{channel, outcome, query};
 use super::*;
 use crate::{DaiCollectionStatus, NodeUpdate};
 
+mod settings_tests;
+
 /// The time the sensors are given away at in most tests, in the middle of a slot.
 const LOSS: i64 = NOON + 62 * MINUTE;
 /// The border of a move at [`LOSS`].
