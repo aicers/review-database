@@ -1763,10 +1763,10 @@
 //! ([`DaiDeviceBinding::device_by_ndp`](crate::DaiDeviceBinding::device_by_ndp),
 //! [`DaiDecidingBinding::device_by_ndp`](crate::DaiDecidingBinding::device_by_ndp)), and has
 //! the MAC of the O37 as its evidence identifier. As O37 is not authenticated, its device is
-//! weaker knowledge than the lease itself. Only a Reply by step 3 with the same MAC extends
-//! it. Any other one with a device closes it and opens its own binding, also for the same
-//! device, so that the certainty of the time before stays; and a Reply by step 3 does so
-//! with any other binding. Of such a binding:
+//! weaker knowledge than the lease itself. Only a Reply of the same client by step 3 with the
+//! same MAC extends it. Any other one with a device closes it and opens its own binding, also
+//! for the same device, so that the certainty of the time before stays; and a Reply by step 3
+//! does so with any other binding. Of such a binding:
 //!
 //! - It is of low certainty, unless confirmed reports of endpoints make an answer certain.
 //! - A verified O4 neither attaches its machine account to it nor extends it. It does not

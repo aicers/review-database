@@ -43,8 +43,8 @@
 //! *by neighbor discovery* ([`BindingRow::device_by_ndp`]), with the MAC that showed
 //! it as its evidence identifier. It is an O31 binding, which O37s of another device
 //! switch all the same, and which ends where its MAC is excluded. Only another such
-//! O31 of the same device and MAC extends it; any other of the device replaces it, so
-//! that the certainty of the time before stays.
+//! O31 of the same device, MAC and client extends it; any other of the device replaces
+//! it, so that the certainty of the time before stays and each lease has its own.
 
 use std::{collections::BTreeMap, net::IpAddr};
 
@@ -173,14 +173,23 @@ impl Claim<'_> {
         }
     }
 
-    /// Returns whether an O31 of the claim extends the open O31 binding `row`: it is
-    /// one of the device, and both are by neighbor discovery through one MAC, or
-    /// neither is.
-    fn renews(&self, row: &BindingRow) -> bool {
+    /// Returns whether an O31 of the claim and of the client `client` extends the open
+    /// O31 binding `row`: it is one of the device, and both are by neighbor discovery
+    /// through one MAC and of one client, or neither is by neighbor discovery.
+    fn renews(&self, row: &BindingRow, client: (&[u8], u32)) -> bool {
         self.matches(row)
             && row.device_by_ndp == self.by_ndp
-            && (!self.by_ndp || row.evidence_identifier == self.id.identifier())
+            && (!self.by_ndp
+                || row.evidence_identifier == self.id.identifier() && is_of_client(row, client))
     }
+}
+
+/// Returns whether the latest O31 Reply of the binding `row` is of the client `client`,
+/// a DUID and an IAID.
+fn is_of_client(row: &BindingRow, client: (&[u8], u32)) -> bool {
+    row.dhcpv6_client
+        .as_ref()
+        .is_some_and(|(duid, iaid)| (duid.as_slice(), *iaid) == client)
 }
 
 /// A binding a rule starts.
@@ -574,9 +583,9 @@ impl Bindings {
     /// Applies a positive O31 Reply, replacing any binding except the
     /// same device's O31 binding, and that too if it is marked where the Reply is
     /// not or the reverse, or if one of the two is by neighbor discovery and the other
-    /// is not, or both are and by another MAC. The latest Reply supplies the close
-    /// key. A binding by neighbor discovery ends at `until`, if given, when the MAC
-    /// was excluded; that is after `time`.
+    /// is not, or both are and by another MAC or of another client. The latest Reply
+    /// supplies the close key. A binding by neighbor discovery ends at `until`, if given,
+    /// when the MAC was excluded; that is after `time`.
     pub(crate) fn reply_v6(
         &mut self,
         time: i64,
@@ -593,7 +602,7 @@ impl Bindings {
             if self
                 .0
                 .get(&start)
-                .is_some_and(|row| new.claim.renews(row) && row.evidence_kind == kind)
+                .is_some_and(|row| new.claim.renews(row, client) && row.evidence_kind == kind)
             {
                 self.extend(start, time);
                 if let Some(row) = self.0.get_mut(&start) {
@@ -633,10 +642,7 @@ impl Bindings {
         if let Some(start) = self.open_at(time)
             && self.0.get(&start).is_some_and(|row| {
                 row.evidence_kind == kind_number(DaiObservationKind::Dhcpv6Lease)
-                    && row
-                        .dhcpv6_client
-                        .as_ref()
-                        .is_none_or(|(duid, iaid)| (duid.as_slice(), *iaid) != client)
+                    && !is_of_client(row, client)
             })
         {
             self.close(start, time);
@@ -1003,6 +1009,11 @@ mod tests {
         assert_eq!(rows(&set), expected);
         set.empty_reply_v6(65, (&[1], 2));
         assert_eq!(rows(&set).last(), Some(&(50, 65, true)));
+        // One of another client by the same MAC starts its own.
+        let mut other = Bindings::default();
+        other.reply_v6(10, &lease(by_ndp(MAC_A)), client, None, 100);
+        other.reply_v6(20, &lease(by_ndp(MAC_A)), (&[1], 2), None, 100);
+        assert_eq!(rows(&other), [(10, 20, true), (20, 120, true)]);
         // An ACK of the device replaces it.
         set.reply_v6(80, &lease(by_ndp(MAC_A)), client, None, 100);
         set.empty_reply_v6(85, client);

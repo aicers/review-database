@@ -401,6 +401,28 @@ fn an_empty_reply_of_another_client_ends_the_binding_of_the_lease_before() {
     assert_eq!(w.held(V)[1].1, 40 + LASTS);
 }
 
+#[test]
+fn a_lease_of_another_client_by_the_same_mac_has_its_own_binding() {
+    // The same device gets the address again with another DUID, and shows itself before,
+    // at or after the Reply, which is applied before that, after it or first of all.
+    for (first, last) in [(27, 31), (30, 30), (31, 31)] {
+        for order in [[0, 1, 2, 3], [0, 1, 3, 2], [3, 2, 1, 0]] {
+            let w = office();
+            for step in order {
+                match step {
+                    0 => w.happens(Reply(1, 0)),
+                    1 => w.seen(5, Claimed, 1),
+                    2 => w.observed(A, &ndp(5, V, Claimed), m(first), m(last)),
+                    _ => w.happens(Reply(2, 30)),
+                }
+            }
+            let expected = [shown(0, 30, 5), shown(30, 30 + LASTS, 5)];
+            assert_eq!(w.bound(), expected, "{first} {last} {order:?}");
+            w.stays();
+        }
+    }
+}
+
 // ---- The first in order, and once per lease ----
 
 #[test]
