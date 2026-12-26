@@ -397,6 +397,7 @@ mod host_mac;
 mod host_range;
 mod host_read;
 mod host_state;
+mod lease;
 mod logon_session;
 mod logon_session_read;
 mod mac_choice;

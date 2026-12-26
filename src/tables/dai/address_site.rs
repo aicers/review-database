@@ -197,11 +197,12 @@ pub(super) fn evidence_mac(body: &DaiObservationBody) -> Option<String> {
 ///
 /// A binding outlives its device's stay by the inactivity time, which is why
 /// a lease that has ended, or that the server gave without a time, tells
-/// nothing.
+/// nothing. Nor does one of O31 whose device neighbor discovery showed: that is
+/// no more than an O37 tells.
 fn tells_site(start: i64, binding: &BindingRow, macs: &BTreeSet<String>, time: i64) -> bool {
     let counts = match kind_from_number(binding.evidence_kind) {
         Some(DaiObservationKind::DhcpLease | DaiObservationKind::Dhcpv6Lease) => {
-            binding.lease_end.is_some_and(|end| time <= end)
+            !binding.device_by_ndp && binding.lease_end.is_some_and(|end| time <= end)
         }
         Some(DaiObservationKind::RadiusSession) => true,
         _ => false,
@@ -289,7 +290,8 @@ impl Dai<'_> {
     /// 2. the one site in use;
     /// 3. the site of the bindings of `ip` in effect at `time` that one of
     ///    `macs` started, if all of them are at one site. Only O1 and O31
-    ///    bindings up to their lease end and O27 bindings count;
+    ///    bindings up to their lease end and O27 bindings count, and none whose
+    ///    device neighbor discovery showed;
     /// 4. the site the network-to-site table gives for `endpoint`.
     ///
     /// Evidence and bindings count at the customer's stored sites only. `macs`

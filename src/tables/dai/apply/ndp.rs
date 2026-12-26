@@ -25,7 +25,9 @@
 //!   of that MAC and VLAN gave, whatever its claim, with its latest last seen time;
 //! - `dai ndp exclusions`, keyed by (customer, site, MAC, slot start): the first seen
 //!   times of the O37s of the slot that reached the limit. An "ARP exclusion end" row
-//!   tells of an exclusion only at an address where it closed a binding.
+//!   tells of an exclusion only at an address where it closed an O37 binding. What an
+//!   O37 showed of a `DHCPv6` lease (see `lease`) ends by these times instead, whether
+//!   or not a binding was open then.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -68,12 +70,23 @@ fn exclusion_key((customer, site, mac): (u32, &str, &str), slot_start: i64) -> V
         .finish()
 }
 
+/// Returns the key every `dai ndp exclusions` key of (customer, site, MAC) `at` starts
+/// with, at which no row is ever stored. Reading it for update makes a transaction
+/// conflict with one that excludes the MAC.
+fn exclusions_guard((customer, site, mac): (u32, &str, &str)) -> Vec<u8> {
+    KeyWriter::default()
+        .u32(customer)
+        .str(site)
+        .str(mac)
+        .finish()
+}
+
 /// Returns whether a `Confirmed` O37 of `claim` with the order key `order`, from the
 /// slot starting at `slot`, opens a binding where none is open, given `sightings`, the
 /// O20 and O37 rows of the address in order: whether another `Confirmed` of the same
 /// MAC and device that is not a router's, from a different slot, was first seen within
 /// the hour before it.
-fn confirmed_twice(
+pub(super) fn confirmed_twice(
     sightings: &[ArpSighting],
     (order, slot): (OrderKey, i64),
     claim: &Claim<'_>,
@@ -127,8 +140,12 @@ pub(super) fn bind_confirmed(
             bindings.open_ndp(first, last, claim, inactivity(), false);
             return bound;
         }
-        ArpTarget::OwnReport(_) | ArpTarget::Strong { same: true } => return bound,
-        ArpTarget::Other(_) | ArpTarget::Strong { same: false } => return ArpBound::default(),
+        ArpTarget::OwnReport(_)
+        | ArpTarget::Strong { same: true }
+        | ArpTarget::Lease { same: true, .. } => return bound,
+        ArpTarget::Other(_)
+        | ArpTarget::Strong { same: false }
+        | ArpTarget::Lease { same: false, .. } => return ArpBound::default(),
         ArpTarget::Tentative(start) => bindings.close(start, first),
         ArpTarget::None => {}
     }
@@ -180,9 +197,17 @@ pub(super) fn bind_tentative(
             bindings.open_ndp(first, last, claim, inactivity(), tentative);
         }
         ArpTarget::OwnReport(_) | ArpTarget::Strong { same: true } => {}
-        ArpTarget::Other(_) | ArpTarget::Tentative(_) | ArpTarget::Strong { same: false } => {
-            return ArpBound::default();
+        // It is not seen using the address, and does not keep another from taking it.
+        ArpTarget::Lease { same: true, .. } => {
+            return ArpBound {
+                touch: true,
+                ..ArpBound::default()
+            };
         }
+        ArpTarget::Other(_)
+        | ArpTarget::Tentative(_)
+        | ArpTarget::Strong { same: false }
+        | ArpTarget::Lease { same: false, .. } => return ArpBound::default(),
     }
     ArpBound {
         touch: true,
@@ -248,6 +273,8 @@ impl Dai<'_> {
         slot_start: i64,
         time: i64,
     ) -> Result<()> {
+        // See `ndp_exclusion_after`.
+        Self::delete_row(txn, &self.ndp_exclusions, &exclusions_guard(at))?;
         let key = exclusion_key(at, slot_start);
         let stored: Option<NdpExclusion> = Self::get_row(txn, &self.ndp_exclusions, &key)?;
         let row = stored.map_or(
@@ -263,39 +290,65 @@ impl Dai<'_> {
         Self::put_row(txn, &self.ndp_exclusions, &key, &row)
     }
 
-    /// Returns whether the count of its `IPv6` addresses had the MAC of (customer,
-    /// site, MAC) `at` excluded at a time from `from` to `to`, both included, as
-    /// `reader` sees it.
+    /// Returns the first time at `from` or later at which the count of its `IPv6`
+    /// addresses had the MAC of (customer, site, MAC) `at` excluded, on whatever VLAN,
+    /// as `reader` sees it.
     ///
     /// It goes by the times at which the count reached the limit, not by whether the
     /// MAC was above it: one that stays there is not excluded anew. Of the times of one
-    /// slot only the earliest and the latest are known, and one between them counts.
-    // The rows are of use only to later work, such as closing the binding of a
-    // `DHCPv6` lease whose device O37 found; until then the tests alone read them.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no rule reads the rows yet"))]
-    pub(in crate::tables::dai) fn was_ndp_excluded(
+    /// slot only the earliest and the latest are known, and every one between them
+    /// counts.
+    ///
+    /// The scan is not tracked: a transaction that decides by the result asks
+    /// [`ndp_exclusion_after`](Self::ndp_exclusion_after) instead.
+    pub(in crate::tables::dai) fn ndp_exclusion_from(
         &self,
         reader: &(impl DaiRead + ?Sized),
         at: (u32, &str, &str),
-        (from, to): (i64, i64),
-    ) -> Result<bool> {
-        if to < from {
-            return Ok(false);
-        }
+        from: i64,
+    ) -> Result<Option<i64>> {
         let low = exclusion_key(at, slot_floor(from)?);
-        let high = exclusion_key(at, to.saturating_add(1));
+        let high = exclusion_key(at, i64::MAX);
         let found = Self::range_where(
             reader,
             &self.ndp_exclusions,
             (&low, &high),
             false,
             1,
-            |_, value| {
-                let row: NdpExclusion = crate::tables::deserialize(value)?;
-                Ok(row.earliest <= to && from <= row.latest)
-            },
+            |_, value| Ok(from <= crate::tables::deserialize::<NdpExclusion>(value)?.latest),
         )?;
-        Ok(!found.is_empty())
+        let Some((_, value)) = found.first() else {
+            return Ok(None);
+        };
+        let row: NdpExclusion = crate::tables::deserialize(value)?;
+        Ok(Some(row.earliest.max(from)))
+    }
+
+    /// Returns whether the MAC of (customer, site, MAC) `at` was excluded at a time from
+    /// `from` to `to`, both included, by the times
+    /// [`ndp_exclusion_from`](Self::ndp_exclusion_from) goes by, as `reader` sees them.
+    pub(in crate::tables::dai) fn was_ndp_excluded(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        at: (u32, &str, &str),
+        (from, to): (i64, i64),
+    ) -> Result<bool> {
+        let first = self.ndp_exclusion_from(reader, at, from)?;
+        Ok(first.is_some_and(|first| first <= to))
+    }
+
+    /// Does as [`ndp_exclusion_from`](Self::ndp_exclusion_from) within `txn`, and has
+    /// that conflict with every transaction that excludes the MAC meanwhile, whether
+    /// or not that finds a binding to close.
+    pub(in crate::tables::dai) fn ndp_exclusion_after(
+        &self,
+        txn: &Txn<'_>,
+        at: (u32, &str, &str),
+        from: i64,
+    ) -> Result<Option<i64>> {
+        // Never stored: whoever excludes the MAC deletes it, which conflicts.
+        Self::get_row::<NdpExclusion>(txn, &self.ndp_exclusions, &exclusions_guard(at))?;
+        self.ndp_exclusion_from(txn, at, from)
     }
 
     /// Deletes every `dai ndp exclusions` row whose latest time is before its

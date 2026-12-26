@@ -1121,6 +1121,7 @@ fn binding_of(device: Uuid, evidence: Identifier, end: Option<i64>) -> BindingRo
         end_estimated: false,
         exclusion_close: false,
         tentative: false,
+        device_by_ndp: false,
         lease_end: None,
         dhcpv6_client: None,
         endpoint: None,

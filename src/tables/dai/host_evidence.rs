@@ -53,8 +53,10 @@ use super::{
     hash::{dc_machine_hash, endpoint_hash},
     host::within,
     host_mac::REPORTED_AGE,
+    lease::Decision,
     mac_choice::MacChoice,
     observation::IdHash,
+    observed::mac_text,
     retention::HistoryStarts,
 };
 
@@ -638,8 +640,10 @@ impl Dai<'_> {
     /// confirmed ones reach from 1 hour before to 1 hour after without a gap of
     /// more than 1 hour, and nothing shows another device there meanwhile: no
     /// confirmed report, and no evidence of a sensor that is of another one or that
-    /// carries a shared MAC without telling whose it is. An O31 with a stored
-    /// endpoint its DUID was linked to is of the device of that.
+    /// carries a shared MAC without telling whose it is. An O31 Reply whose device was
+    /// decided by the endpoint its DUID was linked to, or by neighbor discovery, is of
+    /// that one, whatever MAC its DUID holds. It is of none if an exclusion ended the
+    /// decision before it.
     ///
     /// Unconfirmed reports of other devices show nothing: a PC at home can have
     /// the address of a server.
@@ -691,12 +695,25 @@ impl Dai<'_> {
                 if row.exclusion_end.is_some() || row.first_seen > end {
                     return Ok(false);
                 }
+                let decision = row.decision();
                 // Of the device of the endpoint stored with it, whatever MAC it
                 // carries, if any.
-                if let Some(endpoint) = row.duid_endpoint {
+                if let Some(Decision::Endpoint(endpoint)) = decision {
                     let held = holder(&Identifier::endpoint(endpoint))?;
                     let of = held.and_then(|held| held.owner_at(row.time()));
                     return Ok(of != Some(device));
+                }
+                // Of the device of the O37 that decided it, and of none once its MAC was
+                // excluded, whatever MAC its DUID holds.
+                if let Some(Decision::Ndp(step)) = decision {
+                    let mac = mac_text(step.mac);
+                    let (at, time) = ((customer, site, mac.as_str()), row.time());
+                    if self.was_ndp_excluded(snapshot, at, (step.seen, time))? {
+                        return Ok(false);
+                    }
+                    let by = (Some(step.choice), mac.as_str());
+                    let of = self.evidence_device_in(snapshot, customer, by, (time, time))?;
+                    return Ok(step.choice == MacChoice::Undecided || of != Some(device));
                 }
                 let Some(mac) = evidence_mac(&row.body) else {
                     return Ok(false);

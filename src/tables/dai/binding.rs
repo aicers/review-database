@@ -38,6 +38,13 @@
 //! An O31 that goes to the device of the endpoint its DUID was linked to (see
 //! `duid_link`) does what one with a MAC of that device does. A binding it starts
 //! has the endpoint as its evidence identifier and is never marked.
+//!
+//! An O31 whose device neighbor discovery showed (see `apply::lease`) starts a binding
+//! *by neighbor discovery* ([`BindingRow::device_by_ndp`]), with the MAC that showed
+//! it as its evidence identifier. It is an O31 binding, which O37s of another device
+//! switch all the same, and which ends where its MAC is excluded. Only another such
+//! O31 of the same device and MAC extends it; any other of the device replaces it, so
+//! that the certainty of the time before stays.
 
 use std::{collections::BTreeMap, net::IpAddr};
 
@@ -86,6 +93,9 @@ pub(crate) enum ArpTarget {
     Other(i64),
     /// Another device's tentative O37 binding, starting at this time, is open.
     Tentative(i64),
+    /// An O31 binding by neighbor discovery, starting at `start`, is open; `same`
+    /// tells whether it is the device's. An O20 meets it as a strong one.
+    Lease { start: i64, same: bool },
 }
 
 /// The bindings of one address, keyed by start, and its declared shared
@@ -125,6 +135,9 @@ pub(crate) struct Claim<'a> {
     pub(crate) endpoint: Option<Uuid>,
     /// Whether the MAC was shared and no endpoint could be chosen.
     pub(crate) shared_mac: bool,
+    /// Whether it is that of an O31 whose device neighbor discovery showed, by the MAC
+    /// `id` holds.
+    pub(crate) by_ndp: bool,
 }
 
 impl Claim<'_> {
@@ -156,7 +169,17 @@ impl Claim<'_> {
             lease_end: None,
             dhcpv6_client: None,
             tentative: false,
+            device_by_ndp: self.by_ndp,
         }
+    }
+
+    /// Returns whether an O31 of the claim extends the open O31 binding `row`: it is
+    /// one of the device, and both are by neighbor discovery through one MAC, or
+    /// neither is.
+    fn renews(&self, row: &BindingRow) -> bool {
+        self.matches(row)
+            && row.device_by_ndp == self.by_ndp
+            && (!self.by_ndp || row.evidence_identifier == self.id.identifier())
     }
 }
 
@@ -276,6 +299,9 @@ impl Bindings {
             return ArpTarget::None;
         };
         let same = row.device == claim.device;
+        if row.device_by_ndp {
+            return ArpTarget::Lease { start, same };
+        }
         let report = is_self_report(row);
         match (report || is_weak(row), same) {
             (true, true) if report => ArpTarget::OwnReport(start),
@@ -383,6 +409,7 @@ impl Bindings {
                     lease_end: None,
                     dhcpv6_client: None,
                     tentative: false,
+                    device_by_ndp: false,
                 },
             );
             self.enforce_shared();
@@ -500,8 +527,9 @@ impl Bindings {
 
     /// Applies an ACK with a valid MAC at `time` that binds the device of
     /// `new.claim`: extends the device's open binding, or closes another device's
-    /// open binding, the device's own O20, O27, O37 or self-report binding or one that
-    /// is marked where the ACK is not or the reverse, and starts a new one, or
+    /// open binding, the device's own O20, O27, O37 or self-report binding, its O31
+    /// binding by neighbor discovery or one that is marked where the ACK is not or the
+    /// reverse, and starts a new one, or
     /// starts a new one. `inactivity` gives a new binding's
     /// inactivity time.
     pub(crate) fn ack(
@@ -519,6 +547,7 @@ impl Bindings {
                     && !is_weak(row)
                     && row.evidence_kind != kind_number(DaiObservationKind::RadiusSession)
                     && !is_self_report(row)
+                    && !row.device_by_ndp
             }) {
                 self.extend(start, time);
                 if let Some(row) = self.0.get_mut(&start) {
@@ -544,13 +573,17 @@ impl Bindings {
 
     /// Applies a positive O31 Reply, replacing any binding except the
     /// same device's O31 binding, and that too if it is marked where the Reply is
-    /// not or the reverse. The latest Reply supplies the close key.
+    /// not or the reverse, or if one of the two is by neighbor discovery and the other
+    /// is not, or both are and by another MAC. The latest Reply supplies the close
+    /// key. A binding by neighbor discovery ends at `until`, if given, when the MAC
+    /// was excluded; that is after `time`.
     pub(crate) fn reply_v6(
         &mut self,
         time: i64,
         new: &NewBinding<'_>,
         client: (&[u8], u32),
-        inactivity: impl FnOnce() -> i64,
+        until: Option<i64>,
+        inactivity: i64,
     ) {
         let kind = kind_number(DaiObservationKind::Dhcpv6Lease);
         if self.suppressed(time) {
@@ -560,13 +593,19 @@ impl Bindings {
             if self
                 .0
                 .get(&start)
-                .is_some_and(|row| new.claim.matches(row) && row.evidence_kind == kind)
+                .is_some_and(|row| new.claim.renews(row) && row.evidence_kind == kind)
             {
                 self.extend(start, time);
                 if let Some(row) = self.0.get_mut(&start) {
                     row.lease_end = new.lease_end;
                     row.dhcpv6_client = Some((client.0.to_vec(), client.1));
+                    if row.device_by_ndp {
+                        row.end = until;
+                        row.end_estimated = until.is_some();
+                        row.exclusion_close = until.is_some();
+                    }
                 }
+                self.enforce_shared();
                 return;
             }
             self.close(start, time);
@@ -574,14 +613,34 @@ impl Bindings {
         self.0.insert(
             time,
             BindingRow {
+                end: until,
+                end_estimated: until.is_some(),
+                exclusion_close: until.is_some(),
                 lease_end: new.lease_end,
                 dhcpv6_client: Some((client.0.to_vec(), client.1)),
                 ..new
                     .claim
-                    .binding(DaiObservationKind::Dhcpv6Lease, time, inactivity())
+                    .binding(DaiObservationKind::Dhcpv6Lease, time, inactivity)
             },
         );
         self.enforce_shared();
+    }
+
+    /// Applies a positive O31 Reply that binds nothing: it closes an O31 binding whose
+    /// latest Reply is of another client, as the server gave the address away, and
+    /// leaves any other binding alone.
+    pub(crate) fn empty_reply_v6(&mut self, time: i64, client: (&[u8], u32)) {
+        if let Some(start) = self.open_at(time)
+            && self.0.get(&start).is_some_and(|row| {
+                row.evidence_kind == kind_number(DaiObservationKind::Dhcpv6Lease)
+                    && row
+                        .dhcpv6_client
+                        .as_ref()
+                        .is_none_or(|(duid, iaid)| (duid.as_slice(), *iaid) != client)
+            })
+        {
+            self.close(start, time);
+        }
     }
 
     /// Closes only an O31 binding whose latest Reply has this DUID and IAID.
@@ -682,6 +741,7 @@ mod tests {
             id: ClaimId::Mac(mac),
             endpoint: None,
             shared_mac: false,
+            by_ndp: false,
         }
     }
 
@@ -873,7 +933,7 @@ mod tests {
                 (50, decided),
             ] {
                 if v6 {
-                    set.reply_v6(time, &ack(claim), client, || 100);
+                    set.reply_v6(time, &ack(claim), client, None, 100);
                 } else {
                     set.ack(time, &ack(claim), || 100);
                 }
@@ -902,6 +962,52 @@ mod tests {
         assert_eq!(set.arp_target(20, &marked), ArpTarget::Own(10));
         assert_eq!(set.arp_target(20, &decided), ArpTarget::OwnReplaced(10));
         assert_eq!(set.arp_target(20, &claim(2, MAC_A)), ArpTarget::Other(10));
+    }
+
+    #[test]
+    fn only_a_lease_by_the_same_mac_extends_one_by_neighbor_discovery() {
+        let by_ndp = |mac| Claim {
+            by_ndp: true,
+            ..claim(1, mac)
+        };
+        let lease = |claim| NewBinding {
+            claim,
+            ..new(1, "")
+        };
+        let client = (&[1_u8][..], 1);
+        let mut set = Bindings::default();
+        for (time, claim, until) in [
+            (10, by_ndp(MAC_A), None),
+            (20, by_ndp(MAC_A), None),
+            (30, by_ndp(MAC_B), None),
+            (40, claim(1, MAC_B), None),
+            (50, by_ndp(MAC_B), Some(70)),
+            (60, by_ndp(MAC_B), Some(70)),
+        ] {
+            set.reply_v6(time, &lease(claim), client, until, 100);
+        }
+        let rows = |set: &Bindings| -> Vec<_> {
+            let rows = set.0.iter();
+            rows.map(|(start, row)| (*start, row.effective_end(), row.device_by_ndp))
+                .collect()
+        };
+        let mut expected = vec![(10, 30, true), (30, 40, true), (40, 50, false)];
+        expected.push((50, 70, true));
+        assert_eq!(rows(&set), expected);
+        for (n, same) in [(1, true), (2, false)] {
+            let target = ArpTarget::Lease { start: 50, same };
+            assert_eq!(set.arp_target(65, &claim(n, MAC_A)), target);
+        }
+        // An empty Reply of the client leaves it, and one of another closes it.
+        set.empty_reply_v6(65, client);
+        assert_eq!(rows(&set), expected);
+        set.empty_reply_v6(65, (&[1], 2));
+        assert_eq!(rows(&set).last(), Some(&(50, 65, true)));
+        // An ACK of the device replaces it.
+        set.reply_v6(80, &lease(by_ndp(MAC_A)), client, None, 100);
+        set.empty_reply_v6(85, client);
+        set.ack(90, &new(1, MAC_A), || 100);
+        assert_eq!(rows(&set)[4..], [(80, 90, true), (90, 190, false)]);
     }
 
     #[test]

@@ -5,14 +5,15 @@
 //! address of such a lease soon after the lease was given, the DUID is its own: the
 //! endpoint *supports* it. `dai duid devices` remembers that ([`DuidRow`]), and later
 //! Replies with the DUID that a MAC gives no device go to the device of the endpoint
-//! (see `apply::dhcpv6`, which uses the link and stores the endpoint with the
+//! (see `apply::lease`, which uses the link and stores the endpoint with the
 //! evidence). Machines installed from one image can have one DUID, so one that two
 //! endpoints supported *overlaps*, and is not used for as long as its row exists.
 //!
 //! A *Reply* is an O31 Reply for an address with a positive valid lifetime. It is
 //! *without a device by MAC* if its DUID holds no MAC, or if no device held that at
 //! its time and no endpoint was chosen for it, and always if it has a stored
-//! endpoint ([`Dai::has_device_by_mac`]).
+//! endpoint ([`Dai::has_device_by_mac`]). That neighbor discovery showed its device
+//! makes no difference: an endpoint installed later can link its DUID all the same.
 //!
 //! # Linking
 //!
@@ -174,7 +175,7 @@ pub(super) struct Reply<'b> {
     pub(super) time: i64,
     ip: IpAddr,
     pub(super) duid: &'b [u8],
-    mac: Option<[u8; 6]>,
+    pub(super) mac: Option<[u8; 6]>,
 }
 
 impl<'b> Reply<'b> {
@@ -413,8 +414,23 @@ impl Dai<'_> {
         Ok(row.filter(|row| !row.overlaps).map(|row| row.endpoint))
     }
 
+    /// Returns whether `duid` overlaps or is linked to another endpoint than `endpoint`
+    /// now, reading its row for update within `txn`. One without a row is neither.
+    pub(super) fn is_linked_otherwise(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        duid: &[u8],
+        endpoint: Uuid,
+    ) -> Result<bool> {
+        let row: Option<DuidRow> =
+            Self::get_row(txn, &self.duid_devices, &duid_key(customer, duid))?;
+        Ok(row.is_some_and(|row| row.overlaps || row.endpoint != endpoint))
+    }
+
     /// Records within `txn` that `reply` goes to the device of the endpoint its DUID
-    /// is linked to, if that moves the time of last use by a day.
+    /// is linked to, also if it takes that over from another Reply of its lease, if
+    /// that moves the time of last use by a day.
     pub(super) fn use_link(&self, txn: &Txn<'_>, customer: u32, reply: &Reply<'_>) -> Result<()> {
         let key = duid_key(customer, reply.duid);
         if let Some(stored) = Self::get_row::<DuidRow>(txn, &self.duid_devices, &key)? {

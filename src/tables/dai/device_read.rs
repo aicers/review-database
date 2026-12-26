@@ -521,7 +521,7 @@ pub struct DaiDeviceBinding {
     /// device need not hold it; see "MACs several devices share" in the module
     /// documentation of `dai`. It is the `EndpointId` of an endpoint for a `DHCPv6`
     /// lease whose client id (DUID) was linked to that; see "DUIDs of endpoints"
-    /// there.
+    /// there. It is the MAC that showed the device if `device_by_ndp`.
     pub evidence_identifier: DaiIdentifier,
     /// Whether that observation carried a MAC that endpoints of several devices
     /// had, and whose it was is not decided: the binding is of the device that
@@ -529,6 +529,11 @@ pub struct DaiDeviceBinding {
     /// one of the endpoints was chosen, although the MAC is shared, and stays `true`
     /// while reports of the device's own endpoint extend the binding.
     pub shared_adapter: bool,
+    /// Whether the binding is of a `DHCPv6` lease whose device neighbor discovery
+    /// showed, as the client id (DUID) did not tell it: `evidence_kind` is
+    /// `Dhcpv6Lease`, but the device is no more certain than by neighbor discovery.
+    /// See "`DHCPv6` leases" in the module documentation of `dai`.
+    pub device_by_ndp: bool,
 }
 
 /// A service of a device.
@@ -1292,6 +1297,7 @@ impl Dai<'_> {
                     evidence_kind: kind_from_number(binding.evidence_kind),
                     evidence_identifier: DaiIdentifier::from(&binding.evidence_identifier),
                     shared_adapter: binding.shared_mac,
+                    device_by_ndp: binding.device_by_ndp,
                 }
             })
             .collect();

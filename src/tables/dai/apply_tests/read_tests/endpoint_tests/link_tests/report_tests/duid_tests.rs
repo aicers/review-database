@@ -17,6 +17,8 @@ use crate::{
     tables::{DAI_DEVICE_ATTRIBUTES, DAI_DUID_DEVICES, DAI_LATE_DHCPV6_REPLIES},
 };
 
+mod lease_tests;
+
 /// The address most tests are about, and others of its network.
 const V: &str = "fd00:0:0:1::50";
 const V2: &str = "fd00:0:0:1::51";

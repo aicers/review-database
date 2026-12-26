@@ -7,19 +7,21 @@ use std::{
 };
 
 use anyhow::Result;
-use review_protocol::types::DaiObservationKind;
+use review_protocol::types::{DaiNeighborClaim, DaiObservationBody, DaiObservationKind};
 use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
     Dai, DaiActiveAnswer, DaiCriticality, DaiDeviceCheck, DaiLocalAccount, DaiNetworkSites,
-    Snapshot,
+    FIVE_MINUTES, Snapshot,
     check::CheckSettingsRow,
     conflict::ConflictRow,
     device::{
-        BindingRow, DeviceRow, address_key, decode_evidence_key, device_key, evidence_key_prefix,
+        ArpDecision, BindingRow, DeviceRow, address_key, decode_evidence_key, device_key,
+        evidence_key_prefix,
     },
     kind_from_number,
+    observed::mac_text,
     view::{
         CustomerView, DaiComparedValue, Gap, SensorCollection, gap_kinds, in_effect_at,
         reported_end,
@@ -40,6 +42,9 @@ pub(super) use enrichment::set_index_read_hook;
 pub const DAI_RESOLVE_MAX_ITEMS: usize = 1_000;
 /// The most evidence rows an explanation lists per binding.
 pub const DAI_EXPLANATION_EVIDENCE_ROWS: usize = 10;
+/// How long before a time a device was seen at most to disagree with a `DHCPv6` lease
+/// then: 1 hour.
+const DISAGREEING_AGE: i64 = 12 * FIVE_MINUTES;
 
 /// When a resolve item asks about: a time or a closed window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -195,6 +200,11 @@ pub struct DaiDecidingBinding {
     /// one that held the MAC then, and another may have used the address. See "MACs
     /// several devices share" in the module documentation of `dai`.
     pub shared_adapter: bool,
+    /// Whether the binding is of a `DHCPv6` lease whose device neighbor discovery
+    /// showed: `evidence_kind` is `Dhcpv6Lease`, but an answer that rests on it is of
+    /// low certainty unless confirmed reports of endpoints make it high. See "`DHCPv6`
+    /// leases" in the module documentation of `dai`.
+    pub device_by_ndp: bool,
     /// Up to [`DAI_EXPLANATION_EVIDENCE_ROWS`] evidence rows at the address
     /// last seen within the binding and at or before the time (within the
     /// window), newest first.
@@ -238,7 +248,9 @@ pub enum DaiCertainty {
     /// Continuous, unexpired lease or open RADIUS evidence, or continuous
     /// confirmed reports of an endpoint of the device while nothing shows another
     /// device, without conflicts, dismissed ones aside, and without a binding
-    /// started by evidence of which it could not be told which device it is of.
+    /// started by evidence of which it could not be told which device it is of. A
+    /// `DHCPv6` lease whose device neighbor discovery showed is no such lease, and one
+    /// whose address neighbor discovery showed another device to claim is not either.
     High,
     /// All other device answers, including device evidence gaps.
     Low,
@@ -680,8 +692,20 @@ impl Dai<'_> {
             )
         };
         let mut certainty = certainty_with(false);
-        // The reports are read only if they can make a difference.
-        if certainty == Some(DaiCertainty::Low)
+        // Neighbor discovery and the reports are read only if they can make a
+        // difference.
+        if let Some(device) = device
+            && certainty_with(true) == Some(DaiCertainty::High)
+            && self.is_claimed_by_another(
+                snapshot,
+                (customer, &site, item.ip),
+                device,
+                &deciding,
+                (from, to),
+            )?
+        {
+            certainty = Some(DaiCertainty::Low);
+        } else if certainty == Some(DaiCertainty::Low)
             && certainty_with(true) == Some(DaiCertainty::High)
             && let Some(device) = device
         {
@@ -710,6 +734,95 @@ impl Dai<'_> {
             devices: devices.into_iter().collect(),
             evidence_sources: sources,
             explanation,
+        }))
+    }
+
+    /// Returns whether neighbor discovery showed another device than `device`, the
+    /// current one of all of `bindings`, to use the (customer, site, IP) `address` at a
+    /// time from `from` to `to` at which one of the bindings of a `DHCPv6` lease was in
+    /// effect whose device the client id told.
+    ///
+    /// It did at a time if one other device was seen with `Claimed` in two different
+    /// slots within the hour up to it. O37s that were excluded or capped do not count.
+    fn is_claimed_by_another(
+        &self,
+        snapshot: &Snapshot<'_>,
+        (customer, site, ip): (u32, &str, IpAddr),
+        device: Uuid,
+        bindings: &[(i64, BindingRow)],
+        (from, to): (i64, i64),
+    ) -> Result<bool> {
+        let leased: Vec<(i64, i64)> = bindings
+            .iter()
+            .filter(|(_, row)| {
+                kind_from_number(row.evidence_kind) == Some(DaiObservationKind::Dhcpv6Lease)
+                    && !row.device_by_ndp
+            })
+            .map(|(start, row)| {
+                let last = row.effective_end().saturating_sub(1);
+                (from.max(*start), to.min(last))
+            })
+            .collect();
+        let (Some(first), Some(last)) = (
+            leased.iter().map(|(first, _)| *first).min(),
+            leased.iter().map(|(_, last)| *last).max(),
+        ) else {
+            return Ok(false);
+        };
+        // An observation is first and last seen in one slot.
+        let low = evidence_key_prefix(customer, site, ip, first.saturating_sub(DISAGREEING_AGE));
+        let high = evidence_key_prefix(customer, site, ip, last.saturating_add(FIVE_MINUTES));
+        let claimed = Self::range_where(
+            snapshot,
+            &self.evidence,
+            (&low, &high),
+            false,
+            usize::MAX,
+            |key, value| {
+                Ok(
+                    decode_evidence_key(key)?.kind == DaiObservationKind::NeighborDiscovery
+                        && claimed_mac(&super::super::deserialize(value)?).is_some(),
+                )
+            },
+        )?;
+        // The first and last time each device was seen in each slot.
+        let mut seen: BTreeMap<Uuid, BTreeMap<i64, (i64, i64)>> = BTreeMap::new();
+        for (key, value) in claimed {
+            let row: super::device::EvidenceRow = super::super::deserialize(&value)?;
+            let Some(mac) = claimed_mac(&row) else {
+                continue;
+            };
+            let time = row.first_seen;
+            let of =
+                self.evidence_device_in(snapshot, customer, (row.choice, &mac), (time, time))?;
+            let Some(of) = of else {
+                continue;
+            };
+            let of = self.current_or_same(snapshot, customer, of)?;
+            if of == device {
+                continue;
+            }
+            let last = decode_evidence_key(&key)?.last_seen;
+            seen.entry(of)
+                .or_default()
+                .entry(row.slot_start)
+                .and_modify(|(first, until)| {
+                    *first = time.min(*first);
+                    *until = last.max(*until);
+                })
+                .or_insert((time, last));
+        }
+        // Two neighboring slots reach as far as any two around them.
+        Ok(seen.values().any(|slots| {
+            slots
+                .values()
+                .zip(slots.values().skip(1))
+                .any(|((_, earlier), (later, _))| {
+                    let until = earlier.saturating_add(DISAGREEING_AGE);
+                    leased
+                        .iter()
+                        .any(|(first, last)| *later.max(first) <= until.min(*last))
+                })
         }))
     }
 
@@ -766,8 +879,24 @@ impl Dai<'_> {
             end_estimated,
             evidence_kind: kind_from_number(row.evidence_kind),
             shared_adapter: row.shared_mac,
+            device_by_ndp: row.device_by_ndp,
             evidence,
         })
+    }
+}
+
+/// Returns the MAC of `row` if it is a `Claimed` O37 that was decided as evidence.
+fn claimed_mac(row: &super::device::EvidenceRow) -> Option<String> {
+    match &row.body {
+        DaiObservationBody::NeighborDiscovery {
+            mac,
+            claim: DaiNeighborClaim::Claimed,
+            ..
+        } if row.exclusion_end.is_none() => {
+            row.arp.and_then(ArpDecision::by_sighting)?;
+            Some(mac_text(*mac))
+        }
+        _ => None,
     }
 }
 
@@ -902,7 +1031,7 @@ fn certainty(
         let last = to.min(row.effective_end().saturating_sub(1));
         let supported = match kind_from_number(row.evidence_kind) {
             Some(DaiObservationKind::DhcpLease | DaiObservationKind::Dhcpv6Lease) => {
-                row.lease_end.is_some_and(|end| last < end)
+                !row.device_by_ndp && row.lease_end.is_some_and(|end| last < end)
             }
             Some(DaiObservationKind::RadiusSession) => true,
             _ => false,
@@ -1016,6 +1145,7 @@ mod certainty_tests {
             end_estimated: false,
             exclusion_close: false,
             tentative: false,
+            device_by_ndp: false,
             lease_end: Some(50),
             dhcpv6_client: None,
             endpoint: None,

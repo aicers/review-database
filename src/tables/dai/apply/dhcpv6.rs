@@ -1,124 +1,93 @@
-//! `DHCPv6` links to existing MAC owners, or to the endpoint using a shared MAC.
+//! O31 (`DHCPv6`) address and prefix records: what each does to the bindings.
 //!
-//! A DUID is no identifier of a device. Where its MAC gives a Reply for an address
-//! no device, the Reply goes to the device of the endpoint the DUID was linked to,
-//! if there is one (see `duid_link`). The endpoint is stored with the evidence when
-//! it is first applied ([`Env::linked_endpoint`]), and goes before the MAC and its
-//! result in everything that uses the evidence. A Reply stored without one keeps
-//! following its MAC. Prefixes go by the MAC only.
+//! A DUID is no identifier of a device. Whose a Reply for an address is `apply::lease`
+//! decides when it is first applied, which stores that with the evidence, and
+//! everything that uses the evidence goes by it. A Reply without a device binds
+//! nothing, but one of another client still ends what the lease before had. Prefixes
+//! are stored nowhere, and go by the MAC in the DUID only.
 
 use anyhow::Result;
 use review_protocol::types::DaiDhcpv6Msg;
-use uuid::Uuid;
 
-use super::{Addresses, Bindings, DaiObservationBody, DeviceEdits, Env, NewBinding, Pending};
+use super::{
+    Addresses, Bindings, DaiObservationBody, DeviceEdits, Env, NewBinding, Pending,
+    lease::decision_mac,
+};
 use crate::tables::dai::{
-    binding::{Claim, ClaimId},
-    device::{EvidenceRow, Identifier},
-    duid_link::Reply,
-    mac_choice::MacChoice,
+    binding::Claim,
+    device::EvidenceRow,
+    lease::{Decision, LeaseRecord},
     observed::{AttributeRow, ObservedRow, mac_text},
 };
 
 impl Env<'_> {
-    /// Returns the endpoint to store with an observation of `body`, applied for the
-    /// first time, whose result is `choice`: that its DUID is linked to, if it is a
-    /// Reply without a device by its MAC and the endpoint was on a device at its
-    /// time.
-    ///
-    /// It moves the time of last use of the link, and signs a late Reply without a
-    /// device by its MAC for the processing of endpoints. The caller has read the IP
-    /// state of the address for update and writes it.
-    pub(super) fn linked_endpoint(
+    /// Returns whom the Reply `row` at `site` binds its address to, and when an
+    /// exclusion ends that, if one does; `None` if it binds nothing. `mac` is what
+    /// [`decision_mac`] returns for its decision.
+    fn reply_claim<'m>(
         &self,
-        body: &DaiObservationBody,
-        choice: Option<MacChoice>,
-    ) -> Result<Option<Uuid>> {
-        let Some(reply) = Reply::of(body) else {
-            return Ok(None);
-        };
-        let (dai, txn, customer) = (self.dai, self.txn, self.customer);
-        if dai.has_device_by_mac(txn, customer, &reply, choice)? {
-            return Ok(None);
-        }
-        dai.sign_late_reply(txn, customer, &reply, self.now)?;
-        let Some(endpoint) = dai.linked_endpoint_in(txn, customer, reply.duid)? else {
-            return Ok(None);
-        };
-        if self
-            .owner_of(&Identifier::endpoint(endpoint), reply.time)?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        dai.use_link(txn, customer, &reply)?;
-        Ok(Some(endpoint))
-    }
-
-    /// Returns whom an O31 at `time` whose DUID holds `mac` binds its address to, or
-    /// attaches its prefix to: the device of `linked`, the endpoint stored with it,
-    /// if there is one, else that of the MAC by the result `choice`. A prefix has
-    /// neither.
-    fn dhcpv6_claim<'m>(
-        &self,
-        linked: Option<Uuid>,
-        choice: Option<MacChoice>,
+        site: &str,
+        row: &EvidenceRow,
         mac: Option<&'m str>,
-        time: i64,
-    ) -> Result<Option<Claim<'m>>> {
-        if let Some(endpoint) = linked {
-            let device = self.owner_of(&Identifier::endpoint(endpoint), time)?;
-            return Ok(device.map(|device| Claim {
-                device,
-                id: ClaimId::Endpoint(endpoint),
-                endpoint: None,
-                shared_mac: false,
-            }));
+    ) -> Result<Option<(Claim<'m>, Option<i64>)>> {
+        let Some(decision) = row.decision() else {
+            return Ok(None);
+        };
+        let time = row.time();
+        let until = match &decision {
+            Decision::Ndp(step) => self.holds_until(site, step)?,
+            _ => None,
+        };
+        if until.is_some_and(|until| until <= time) {
+            return Ok(None);
         }
-        mac.map_or(Ok(None), |mac| self.claim(choice, mac, time))
+        let claim = self.claim_by(decision, mac, time)?;
+        Ok(claim.map(|claim| (claim, until)))
     }
 
-    /// Applies `row`, the evidence row of an O31, to `bindings`; `kept` gives the
-    /// inactivity time of the binding of a device it had started before, if any.
+    /// Applies `row`, the evidence row of an O31 at `site`, to `bindings`; `inactivity`
+    /// is the inactivity time of the binding of its lease at a Reply. `None` has the
+    /// Reply bind nothing, as an empty one.
     pub(super) fn bind_dhcpv6(
         &self,
         bindings: &mut Bindings,
+        site: &str,
         row: &EvidenceRow,
-        kept: impl FnOnce(Uuid) -> Option<i64>,
+        inactivity: Option<i64>,
     ) -> Result<()> {
         let DaiObservationBody::Dhcpv6Lease {
             time,
-            msg,
-            duid,
-            iaid,
-            duid_mac,
             valid_lifetime,
-            prefix_len: None,
             ..
         } = &row.body
         else {
             return Ok(());
         };
-        if *msg == DaiDhcpv6Msg::Reply && *valid_lifetime > 0 {
-            let mac = duid_mac.map(mac_text);
-            if let Some(claim) =
-                self.dhcpv6_claim(row.duid_endpoint, row.choice, mac.as_deref(), *time)?
-            {
-                bindings.reply_v6(
-                    *time,
-                    &NewBinding {
-                        claim,
-                        server_id: None,
-                        lease_end: Some(time.saturating_add(
-                            i64::from(*valid_lifetime).saturating_mul(1_000_000_000),
-                        )),
-                    },
-                    (duid, *iaid),
-                    || kept(claim.device).unwrap_or_else(|| self.inactivity(Some(*valid_lifetime))),
-                );
+        match LeaseRecord::of(&row.body) {
+            None => {}
+            Some((LeaseRecord::Ended, (duid, iaid))) => bindings.release_v6(*time, duid, iaid),
+            Some((LeaseRecord::Given, client)) => {
+                let mac = row
+                    .decision()
+                    .and_then(|decision| decision_mac(decision, row));
+                let claim = self.reply_claim(site, row, mac.as_deref())?;
+                match claim.zip(inactivity) {
+                    Some(((claim, until), inactivity)) => bindings.reply_v6(
+                        *time,
+                        &NewBinding {
+                            claim,
+                            server_id: None,
+                            lease_end: Some(time.saturating_add(
+                                i64::from(*valid_lifetime).saturating_mul(1_000_000_000),
+                            )),
+                        },
+                        client,
+                        until,
+                        inactivity,
+                    ),
+                    None => bindings.empty_reply_v6(*time, client),
+                }
             }
-        } else {
-            bindings.release_v6(*time, duid, *iaid);
         }
         Ok(())
     }
@@ -137,39 +106,41 @@ impl Env<'_> {
             ip,
             prefix_len,
             duid_mac,
-            valid_lifetime,
             ..
         } = body
         else {
             return Ok(());
         };
-        // Whose it is by what is stored with it. A prefix is stored nowhere.
-        let (mut linked, mut choice) = (None, None);
-        if prefix_len.is_none() {
+        let device = if prefix_len.is_none() {
             let address = self.address(addresses, site, *ip)?;
-            let indexed = self.index_evidence(address, site, *ip, pending, false)?;
-            let existed = indexed.stored.is_some();
-            (linked, choice) = (indexed.row.duid_endpoint, indexed.row.choice);
-            if address
-                .lock
-                .current
-                .is_some_and(|latest| pending.order < latest)
-            {
-                if !existed {
+            let mut indexed = self.index_evidence(address, site, *ip, pending, false)?;
+            // One applied again keeps its decision, and the bindings reflect it.
+            if indexed.stored.is_none() {
+                if indexed.row.reply.is_some() {
+                    let at = (site, *ip);
+                    self.decide_reply(address, edits, at, pending, &mut indexed)?;
+                } else if address
+                    .lock
+                    .current
+                    .is_some_and(|latest| pending.order < latest)
+                {
                     self.recompute_address(address, site, *ip, *time, None)?;
+                } else {
+                    self.bind_dhcpv6(&mut address.bindings, site, &indexed.row, None)?;
+                    address.lock.raise(pending.order);
                 }
-            } else {
-                self.bind_dhcpv6(&mut address.bindings, &indexed.row, |_| None)?;
-                address.lock.raise(pending.order);
             }
-        }
-        let mac = duid_mac.map(mac_text);
-        if *msg == DaiDhcpv6Msg::Reply
-            && (prefix_len.is_some() || *valid_lifetime > 0)
-            && let Some(claim) = self.dhcpv6_claim(linked, choice, mac.as_deref(), *time)?
-        {
-            let device = claim.device;
-            if prefix_len.is_some() {
+            let row = &indexed.row;
+            let mac = row
+                .decision()
+                .and_then(|decision| decision_mac(decision, row));
+            let claim = self.reply_claim(site, row, mac.as_deref())?;
+            claim.map(|(claim, _)| claim.device)
+        } else if *msg == DaiDhcpv6Msg::Reply {
+            // A prefix is stored nowhere, and has no result.
+            let mac = duid_mac.map(mac_text);
+            let device = mac.map_or(Ok(None), |mac| self.mac_owner(&mac, *time))?;
+            if let Some(device) = device {
                 self.dai.write_attribute(
                     self.txn,
                     self.customer,
@@ -185,6 +156,11 @@ impl Env<'_> {
                     },
                 )?;
             }
+            device
+        } else {
+            None
+        };
+        if let Some(device) = device {
             self.touch(edits, device, *time, *time)?;
         }
         Ok(())
