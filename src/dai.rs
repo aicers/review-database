@@ -187,10 +187,10 @@
 //! - [`left_out`](review_protocol::types::DaiObservationBatch::left_out): because of
 //!   a limit over many devices or the whole slot. It isn't known which devices they
 //!   were about, so what is known of any device in that time can be incomplete.
-//! -
-//! [`left_out_one_device`](review_protocol::types::DaiObservationBatch::left_out_one_device):
-//!   only because one device had too many. Those of all others are complete as far as
-//!   this number goes.
+//! - [`left_out_one_device`][one-device]: only because one device had too many. Those of
+//!   all others are complete as far as this number goes.
+//!
+//! [one-device]: review_protocol::types::DaiObservationBatch::left_out_one_device
 //!
 //! Both are 0 as a rule. They count how often an observation was left out, so only
 //! whether one is 0 is exact. Such a send completes the slot as any other: the cursor
@@ -212,9 +212,9 @@
 //!   [`Store::dai_resolve`]) changes an answer, one whose time or window overlaps the
 //!   slot, at a site the sensor belonged to then. A device stays the answer, with low
 //!   certainty. An ambiguous answer stays as it is. An answer that is only the IP
-//!   address becomes an evidence gap with the same subject. The explanation has the
-//!   cause [`DaiGapCause::ObservationsLeftOut`] in each case. No other read of devices
-//!   depends on cut slots, [`Store::dai_device_occupancies`] and
+//!   address becomes an evidence gap with the same subject. The explanation has the cause
+//!   [`ObservationsLeftOut`](crate::DaiGapCause::ObservationsLeftOut) in each case. No
+//!   other read of devices depends on cut slots, [`Store::dai_device_occupancies`] and
 //!   [`Store::dai_resolve_endpoints`] included.
 //! - **Collection status.** [`DaiCollectionStatus::cut_slots`] lists those of the last
 //!   30 days, of all kinds and with either number.
