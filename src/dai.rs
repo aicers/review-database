@@ -1852,14 +1852,19 @@
 //! empty, and the O37s seen during the lease as it is now fill them by the rules above. If
 //! none does, they stay empty. Replies decided by step 1 or 2 do not change.
 //!
-//! The bindings are derived again from the first Reply that changed. If there is no Reply
-//! after the new end but the one that was applied, the stored rows also decide again what
-//! the O37s from then on switch, and which `Confirmed` opens a binding, as they may have met
-//! the binding of the lease before.
+//! If such a Reply was found, the bindings are derived again from the first one on, and the
+//! stored rows decide again what the O37s from it up to the new end switch, and which
+//! `Confirmed` opens a binding. If no Reply is stored at or after the new end but the one
+//! that was applied, they decide that again for the O37s from the new end on too, as those
+//! may have met the binding of the lease before. This does not need a Reply that was found.
 //!
-//! The Replies after the new end keep their decisions, and so do the O37s after it if there
-//! are such Replies: a late Reply of another client that splits a lease changes nothing in
-//! the part after it.
+//! A late Reply of another client can split a lease. The part after it is then a lease of its
+//! own, with an end by the inactivity time that its own Replies recorded. If that end is no
+//! earlier than before, these Replies keep their decisions, and the O37s after them what they
+//! recorded. If it is earlier, all of the above holds for that part and its end as well. For
+//! example, a client got an address for a day at 10:00 and for ten minutes at 10:30, and an
+//! O37 of 11:00 decided both. If another client got the address at 10:20, neither is decided
+//! by that O37 any longer.
 //!
 //! ## The binding
 //!
