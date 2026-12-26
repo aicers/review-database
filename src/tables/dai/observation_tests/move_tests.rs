@@ -1343,3 +1343,34 @@ fn a_deletion_interrupted_halfway_and_made_again_leaves_the_same_rows() {
     assert_eq!(left(&f), uninterrupted);
     f.finish(BORDER, 4);
 }
+
+#[test]
+fn a_deletion_made_again_after_the_history_was_cleared_removes_no_send_of_another() {
+    let f = setup_for(CUSTOMER);
+    f.begin(at(0), 1, at(6));
+    f.create_job(CUSTOMER);
+    f.delete_dai(CUSTOMER);
+    f.store
+        .sensor_customers_map()
+        .forget_customer(CUSTOMER)
+        .unwrap();
+
+    // The sensor cannot get to another customer while the job is unfinished, so
+    // the open period of the job covers no send of one.
+    let old = node_named(f.db(), "c");
+    let mut new = old.clone();
+    new.profile.as_mut().unwrap().customer_id = OTHER;
+    let move_at =
+        |time| node_table(f.db(), time).update(old.id, &old.clone().into(), &new.clone().into());
+    let error = move_at(MOVE).unwrap_err();
+    assert!(error.is::<crate::CustomerDeletionInProgress>(), "{error:#}");
+    f.delete_dai(CUSTOMER);
+    f.finish_job(CUSTOMER);
+
+    move_at(MOVE).unwrap();
+    f.cursors(&[C], at(32));
+    f.begin(BORDER, 2, at(41));
+    f.delete_dai(CUSTOMER);
+    assert_eq!(f.sends(), begun(&[2]));
+    f.finish(BORDER, 2);
+}

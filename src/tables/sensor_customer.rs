@@ -11,11 +11,11 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rocksdb::{IteratorMode, OptimisticTransactionDB, Transaction};
+use rocksdb::{Direction, IteratorMode, OptimisticTransactionDB, Transaction};
 use serde::{Deserialize, Serialize};
 
 use super::{CustomerDataDeletionJob, NodeTable};
-use crate::{EXCLUSIVE, Map, Table};
+use crate::{EXCLUSIVE, Iterable, Map, Table};
 
 /// The time of an entry that holds from the beginning of time.
 const BEGINNING: i64 = i64::MIN;
@@ -260,7 +260,9 @@ pub(super) struct SensorHost {
 ///   entry is the customer's already, if the node did not give it before, and a
 ///   new name that takes over time of the customer by rule 1, also if the node
 ///   is that of another customer by now;
-/// * ends the last period of the customer under a name, by rule 1, 3 or 4.
+/// * ends the last period of the customer under a name, by rule 1, 3 or 4. That
+///   includes a name the job says the customer still has, after
+///   [`forget_customer`](Self::forget_customer) closed its time in the history.
 ///
 /// Every other write is accepted, such as a move of a sensor from one of the
 /// other customers to another under the same name. So is every removal of a
@@ -620,6 +622,9 @@ impl<'d> SensorCustomerTable<'d> {
         for (customer_id, sensor) in concerned {
             self.check_deletion_job(txn, customer_id, sensor)?;
         }
+        if registers {
+            self.check_forgotten(&after.name, &stored)?;
+        }
 
         let mut moved = None;
         if registers || closes.is_some() {
@@ -656,9 +661,10 @@ impl<'d> SensorCustomerTable<'d> {
     /// takes it from the customer if the customer has an unfinished deletion
     /// job. Otherwise `txn` conflicts with a concurrent creation of that job.
     fn check_deletion_job(&self, txn: &Txn<'_>, customer_id: u32, sensor: &str) -> Result<()> {
-        let jobs = Table::<CustomerDataDeletionJob>::open(self.map.db)
-            .context("the customer deletion job table does not exist")?;
-        if jobs.is_unfinished_against_creation(txn, customer_id)? {
+        if self
+            .deletion_jobs()?
+            .is_unfinished_against_creation(txn, customer_id)?
+        {
             return Err(CustomerDeletionInProgress {
                 customer_id,
                 sensor: sensor.to_string(),
@@ -666,6 +672,41 @@ impl<'d> SensorCustomerTable<'d> {
             .into());
         }
         Ok(())
+    }
+
+    /// Refuses a write that gives `sensor`, with the history `stored`, to a
+    /// customer if its latest entry is closed and an unfinished deletion job says
+    /// that its customer still has the sensor. The history does not name that
+    /// customer any more once [`Self::forget_customer`] took it out.
+    ///
+    /// The caller has read `stored` for update. The job is older than the closed
+    /// entry, so it is among the stored ones.
+    fn check_forgotten(&self, sensor: &str, stored: &[Entry]) -> Result<()> {
+        if stored
+            .last()
+            .is_none_or(|entry| entry.customer_id.is_some())
+        {
+            return Ok(());
+        }
+        for job in self.deletion_jobs()?.iter(Direction::Forward, None) {
+            let job = job?;
+            let has_sensor = job.sensor_periods.iter().any(|of| {
+                of.sensor == sensor && of.periods.last().is_some_and(|last| last.end.is_none())
+            });
+            if has_sensor && job.is_unfinished() {
+                return Err(CustomerDeletionInProgress {
+                    customer_id: job.customer_id,
+                    sensor: sensor.to_string(),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn deletion_jobs(&self) -> Result<Table<'d, CustomerDataDeletionJob>> {
+        Table::<CustomerDataDeletionJob>::open(self.map.db)
+            .context("the customer deletion job table does not exist")
     }
 
     /// Returns the entries of `name`, in order of time, read for update within

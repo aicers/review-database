@@ -12,7 +12,6 @@ use std::{
 use super::*;
 use crate::{
     CustomerDataDeletionService, CustomerDataDeletionServiceResult, CustomerDataDeletionStatus,
-    Iterable,
     senta_endpoint::{HookPoint, Method},
 };
 
@@ -502,4 +501,47 @@ fn a_write_of_a_node_stores_no_job_and_changes_none() {
     let finished = f.stored_job(A);
     f.move_to(300, id, A);
     assert_eq!(f.stored_job(A), finished);
+}
+
+#[test]
+fn a_forgotten_sensor_is_not_given_away_until_the_deletion_is_finished() {
+    for how in MOVES {
+        let f = Fixture::new();
+        let id = f.put(100, &node(A, "h"));
+        let gone = f.put_before_the_table(&node(A, "gone"));
+        f.remove(150, gone);
+        let past = f.put(100, &node(A, "past"));
+        f.move_to(150, past, C);
+        let job = f.job(A);
+        f.table().forget_customer(A).unwrap();
+
+        // The history does not name A any more, but the job still says that A
+        // has the sensor, and a retry of the deletion goes by that.
+        let (old, new) = f.edited(id, |node| profile(node).customer_id = B);
+        let result = match how {
+            Move::Update => f.nodes(200).update(id, &old, &new).map(|_| ()),
+            Move::EngineDocuments => f
+                .nodes(200)
+                .update_with_engine_documents(id, &old, &new, &[])
+                .map(|_| ()),
+            Move::RemoveAndPut => {
+                f.remove(200, id);
+                f.try_put(200, &node(B, "h")).map(|_| ())
+            }
+        };
+        assert_refused(result, A, "h");
+        assert_refused(f.try_put(200, &node(B, "gone")), A, "gone");
+        // A sensor A had only before goes on.
+        f.move_by(how, 200, past, B);
+        assert_eq!(f.stored_job(A), job);
+
+        f.finish_job(A);
+        f.put(300, &node(B, "gone"));
+        if matches!(how, Move::RemoveAndPut) {
+            f.put(300, &node(B, "h"));
+        } else {
+            f.move_to(300, id, B);
+        }
+        assert_eq!(f.history("h"), [(100, None), (300, Some(B))]);
+    }
 }
