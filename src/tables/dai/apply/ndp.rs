@@ -351,6 +351,22 @@ impl Dai<'_> {
         self.ndp_exclusion_from(txn, at, from)
     }
 
+    /// Returns the last time at which the MAC of (customer, site, MAC) `at` was excluded,
+    /// by the times [`ndp_exclusion_from`](Self::ndp_exclusion_from) goes by, and has
+    /// `txn` conflict as [`ndp_exclusion_after`](Self::ndp_exclusion_after) does.
+    pub(in crate::tables::dai) fn last_ndp_exclusion(
+        &self,
+        txn: &Txn<'_>,
+        at: (u32, &str, &str),
+    ) -> Result<Option<i64>> {
+        Self::get_row::<NdpExclusion>(txn, &self.ndp_exclusions, &exclusions_guard(at))?;
+        let range = (&*exclusion_key(at, i64::MIN), &*exclusion_key(at, i64::MAX));
+        let last = Self::range_where(txn, &self.ndp_exclusions, range, true, 1, |_, _| Ok(true))?;
+        last.first()
+            .map(|(_, value)| Ok(crate::tables::deserialize::<NdpExclusion>(value)?.latest))
+            .transpose()
+    }
+
     /// Deletes every `dai ndp exclusions` row whose latest time is before its
     /// customer's history.
     pub(in crate::tables::dai) fn expire_ndp_exclusions(

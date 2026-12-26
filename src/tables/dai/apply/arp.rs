@@ -597,6 +597,8 @@ impl Env<'_> {
                 let at = (self.customer, site, mac);
                 self.dai
                     .record_ndp_exclusion(self.txn, at, pending.slot_start, first)?;
+                let excluded = (site.to_owned(), pair.mac);
+                self.excluded.borrow_mut().insert(excluded);
             }
             self.exclude(addresses, site, mac, pending, &indexed.key)?;
         }
@@ -853,6 +855,10 @@ impl Env<'_> {
         let hash = exclusion_end_hash(crossing.hash)?;
         for ip in ips {
             let address = self.address(addresses, site, ip)?;
+            if crossing.kind == DaiObservationKind::NeighborDiscovery {
+                // What they show can change although their evidence does not.
+                self.note_leases(address, site, ip)?;
+            }
             // The leases whose device an O37 of the MAC showed end their bindings by the
             // stored exclusion, also one that started only later.
             if crossing.kind == DaiObservationKind::NeighborDiscovery

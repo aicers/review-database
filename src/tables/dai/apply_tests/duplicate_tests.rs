@@ -600,6 +600,59 @@ fn the_most_recently_seen_thousand_pairs_stay_open() {
 }
 
 #[test]
+fn the_limit_covers_the_pairs_of_leases_too() {
+    let f = setup();
+    f.store.ensure_default_site(CUSTOMER).unwrap();
+    // Their MACs are others than those of the leases.
+    let pairs = |last_seen: i64| {
+        for n in 1_001..=2_000 {
+            let name = format!("pc{n}");
+            for device in [2 * n, 2 * n + 1] {
+                let names = [(NameSource::Dhcp, name.as_str())];
+                f.device_of(CUSTOMER, device, &names, Some(last_seen));
+            }
+        }
+    };
+    pairs(m(10));
+    // Two leases of one DUID, each by another MAC.
+    for (time, n) in [(0, 201), (20, 202)] {
+        let mut reply = super::kind_tests::dhcpv6(m(time), "fd00::1", None);
+        if let DaiObservationBody::Dhcpv6Lease {
+            msg,
+            duid_mac,
+            iaid,
+            valid_lifetime,
+            ..
+        } = &mut reply
+        {
+            *msg = review_protocol::types::DaiDhcpv6Msg::Reply;
+            *duid_mac = None;
+            *iaid = u32::from(n);
+            *valid_lifetime = 3_600;
+        }
+        f.observed(A, &reply, m(time), m(time));
+        let claimed = review_protocol::types::DaiNeighborClaim::Claimed;
+        let seen = super::ndp_tests::ndp(n, "fd00::1", claimed);
+        f.observed(A, &seen, m(time + 1), m(time + 1));
+    }
+    let by_lease = || {
+        let evidence = BTreeSet::from([Evidence::SameDhcpv6Lease]);
+        let found = f.read(NOW);
+        let count = found
+            .iter()
+            .filter(|pair| pair.evidence == evidence)
+            .count();
+        (count, found.len())
+    };
+    // It was seen later than all others, and then earlier.
+    f.run(NOW);
+    assert_eq!(by_lease(), (1, 1_000));
+    pairs(m(30));
+    f.run(NOW);
+    assert_eq!(by_lease(), (0, 1_000));
+}
+
+#[test]
 fn an_interrupted_run_is_done_by_the_next() {
     let f = setup();
     for n in 1..=3 {

@@ -12,6 +12,7 @@ use crate::tables::DAI_ARP_CREATIONS;
 
 mod certainty_tests;
 mod exclusion_tests;
+mod sighting_tests;
 mod step_tests;
 
 /// The minutes after the last Reply of [`given`] at which its lease ends.

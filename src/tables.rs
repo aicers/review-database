@@ -540,6 +540,9 @@ pub(super) const DAI_HOST_RANGES: &str = "dai host ranges";
 /// The endpoint each `DHCPv6` client id (DUID) was linked to, keyed by customer
 /// and DUID; see `dai::duid_link`.
 pub(super) const DAI_DUID_DEVICES: &str = "dai duid devices";
+/// The devices the leases of each `DHCPv6` client id (DUID) were given to or used by,
+/// keyed by customer, DUID, device, reason, MAC and lease; see `dai::duid_sighting`.
+pub(super) const DAI_DUID_SIGHTINGS: &str = "dai duid sightings";
 /// A sign that a `DHCPv6` Reply without a device arrived late, keyed by customer
 /// and address; see `dai::duid_link`.
 pub(super) const DAI_LATE_DHCPV6_REPLIES: &str = "dai late dhcpv6 replies";
@@ -700,7 +703,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 204] = [
+pub(crate) const MAP_NAMES: [&str; 205] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -904,6 +907,7 @@ pub(crate) const MAP_NAMES: [&str; 204] = [
     DAI_PRIVILEGED_MEMBERS,
     DAI_PRIVILEGED_BASELINES,
     DAI_DUID_DEVICES,
+    DAI_DUID_SIGHTINGS,
     DAI_LATE_DHCPV6_REPLIES,
 ];
 
