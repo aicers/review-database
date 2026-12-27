@@ -7,7 +7,7 @@ fn refusal(result: Result<DaiCheckSettings>) -> DaiCheckError {
 }
 
 /// Returns the baseline number of each check, in order.
-fn baselines(f: &Fixture) -> [u64; 5] {
+fn baselines(f: &Fixture) -> [u64; 6] {
     let dai = f.dai();
     let row = dai
         .read(|txn| dai.check_settings_in(txn, CUSTOMER))
@@ -23,12 +23,15 @@ fn a_customer_without_settings_has_the_defaults() {
     let checks = &read.settings.checks;
     assert_eq!(*checks, DaiChecks::default());
     let on = Check::ALL.map(|check| checks.is_enabled(check));
-    assert_eq!(on, [true, false, true, false, true]);
+    assert_eq!(on, [true, false, true, false, true, true]);
     assert_eq!(checks.eol_os.grade_floor, DaiGradeFloor::Medium);
     assert_eq!(checks.endpoint_missing.days, 7);
     assert_eq!(checks.endpoint_missing.grade_floor, DaiGradeFloor::Medium);
     assert_eq!(checks.mobile_in_server_range.ranges, []);
     assert_eq!(checks.privileged_group_added.days, 7);
+    assert_eq!(checks.device_silent.hours, 24);
+    assert!(!checks.device_silent.include_servers);
+    assert_eq!(checks.device_silent.grade_floor, DaiGradeFloor::Medium);
     assert_eq!(
         checks.mobile_in_server_range.grade_floor,
         DaiGradeFloor::Medium
@@ -46,10 +49,11 @@ fn a_customer_without_settings_has_the_defaults() {
             (Check::CriticalWithoutOwner, true, true),
             (Check::MobileInServerRange, false, true),
             (Check::PrivilegedGroupAdded, true, false),
+            (Check::DeviceSilent, true, true),
         ]
     );
     assert!(read.statuses.iter().all(|s| s.last_evaluation.is_none()));
-    assert_eq!(baselines(&f), [0; 5]);
+    assert_eq!(baselines(&f), [0; 6]);
 }
 
 #[test]
@@ -60,22 +64,22 @@ fn a_save_raises_the_baseline_of_the_checks_it_changes() {
     let save = |edit: &dyn Fn(&mut DaiChecks)| configure(&f.store, edit).unwrap().revision;
     // A save without a difference raises the revision only.
     assert_eq!(save(&|_| {}), 1);
-    assert_eq!(baselines(&f), [0; 5]);
+    assert_eq!(baselines(&f), [0; 6]);
     assert_eq!(save(&|c| c.eol_os.grade_floor = DaiGradeFloor::High), 2);
-    assert_eq!(baselines(&f), [1, 0, 0, 0, 0]);
+    assert_eq!(baselines(&f), [1, 0, 0, 0, 0, 0]);
     // The thresholds of a check that is off count too.
     save(&|c| c.endpoint_missing.days = 8);
-    assert_eq!(baselines(&f), [1, 1, 0, 0, 0]);
+    assert_eq!(baselines(&f), [1, 1, 0, 0, 0, 0]);
     save(&|c| {
         c.endpoint_missing.enabled = true;
         c.critical_without_owner.enabled = false;
     });
-    assert_eq!(baselines(&f), [1, 2, 1, 0, 0]);
+    assert_eq!(baselines(&f), [1, 2, 1, 0, 0, 0]);
     let networks = ["10.0.0.0/24", "2001:db8::/64"];
     save(&|c| {
         c.mobile_in_server_range.ranges = networks.map(|n| range(&site, n)).to_vec();
     });
-    assert_eq!(baselines(&f), [1, 2, 1, 1, 0]);
+    assert_eq!(baselines(&f), [1, 2, 1, 1, 0, 0]);
     // Another order, repeated ranges and host bits are no difference.
     let stored = configure(&f.store, |c| {
         c.mobile_in_server_range.ranges = ["2001:db8::1/64", "10.0.0.7/24", "10.0.0.0/24"]
@@ -83,16 +87,20 @@ fn a_save_raises_the_baseline_of_the_checks_it_changes() {
             .to_vec();
     })
     .unwrap();
-    assert_eq!(baselines(&f), [1, 2, 1, 1, 0]);
+    assert_eq!(baselines(&f), [1, 2, 1, 1, 0, 0]);
     assert_eq!(
         stored.checks.mobile_in_server_range.ranges,
         networks.map(|n| range(&site, n))
     );
     assert_eq!(f.store.dai_checks(CUSTOMER, NOW).unwrap().settings, stored);
     save(&|c| c.mobile_in_server_range.ranges.truncate(1));
-    assert_eq!(baselines(&f), [1, 2, 1, 2, 0]);
+    assert_eq!(baselines(&f), [1, 2, 1, 2, 0, 0]);
     save(&|c| c.privileged_group_added.days = 8);
-    assert_eq!(baselines(&f), [1, 2, 1, 2, 1]);
+    assert_eq!(baselines(&f), [1, 2, 1, 2, 1, 0]);
+    save(&|c| c.device_silent.hours = 25);
+    save(&|c| c.device_silent.include_servers = true);
+    save(&|c| c.device_silent.grade_floor = DaiGradeFloor::High);
+    assert_eq!(baselines(&f), [1, 2, 1, 2, 1, 3]);
     assert_eq!(f.rows_of(SETTINGS, OTHER), []);
 }
 
@@ -122,6 +130,12 @@ fn each_refusal_is_its_own_error_and_changes_nothing() {
                 check: Check::PrivilegedGroupAdded,
                 days
             }
+        );
+    }
+    for hours in [0, 721, u32::MAX] {
+        assert_eq!(
+            refusal(configure(&f.store, |c| c.device_silent.hours = hours)),
+            DaiCheckError::HoursOutOfRange { hours }
         );
     }
     let ranges = |site: &str, count: u32| -> Vec<DaiServerRange> {
@@ -154,6 +168,9 @@ fn each_refusal_is_its_own_error_and_changes_nothing() {
     // The limits themselves, and 100 ranges given twice.
     for days in [1, 30] {
         configure(&f.store, |c| c.endpoint_missing.days = days).unwrap();
+    }
+    for hours in [1, 720] {
+        configure(&f.store, |c| c.device_silent.hours = hours).unwrap();
     }
     let stored = configure(&f.store, |c| {
         let mut twice = ranges(&site, 100);

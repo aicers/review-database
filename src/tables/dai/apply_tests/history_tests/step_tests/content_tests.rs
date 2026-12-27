@@ -19,6 +19,7 @@ use super::super::super::super::{
     logon_session::{SessionRow, session_key},
     observation::decode_observation_key,
     privileged_member::{MemberRow, Removal, Teller},
+    watched_time::record_gap_key,
 };
 use super::*;
 
@@ -284,6 +285,11 @@ fn further_rows(n: u8, past: i64) -> Vec<Stored> {
             serialize(&(history - HOUR, history)).unwrap(),
         ),
         // The other periods.
+        (
+            tables::DAI_RECORD_GAPS,
+            record_gap_key(&format!("sensor{n}"), 0),
+            serialize(&aged(365 * DAY)).unwrap(),
+        ),
         (
             tables::DAI_NDP_MACS,
             arp_mac_key(CUSTOMER, "site", &mac, None),

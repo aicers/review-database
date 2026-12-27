@@ -1,5 +1,7 @@
 //! What each check matches: judging one device by one check.
 
+mod silent;
+
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -11,6 +13,7 @@ use jiff::tz::Offset;
 use review_protocol::types::{DaiHostTable, DaiHostTableId, DaiSide, DaiSoftwareSource};
 use uuid::Uuid;
 
+pub(super) use self::silent::SensorPlaces;
 use super::{
     super::{
         Dai, DaiDeviceCheck, DaiNetworkSites, DaiRead,
@@ -26,6 +29,7 @@ use super::{
         endpoint::{ReportRow, endpoint_key},
         observation::ActivityRow,
         observed::{AttributeRow, ObservedRow, fingerprint_prefix},
+        watched_time::WatchedTime,
     },
     DaiCheckReason, DaiGradeFloor, DaiNotJudgedReason, MatchRow, Run,
 };
@@ -88,6 +92,9 @@ pub(super) struct Judge<'r, 'd, R: ?Sized> {
     network_sites: OnceCell<DaiNetworkSites>,
     /// The sites `dai host evidence` has rows at.
     evidence_sites: OnceCell<Vec<String>>,
+    /// What each sensor looked up so far has watched, `None` for one without a watched
+    /// end.
+    watched: RefCell<HashMap<String, Option<WatchedTime>>>,
 }
 
 /// When the inputs of a device that bear on an `eol_os` match were last
@@ -142,6 +149,7 @@ impl<'r, 'd, R: DaiRead + ?Sized> Judge<'r, 'd, R> {
             endpoint_devices: RefCell::new(HashMap::new()),
             network_sites: OnceCell::new(),
             evidence_sites: OnceCell::new(),
+            watched: RefCell::new(HashMap::new()),
         }
     }
 
@@ -172,6 +180,7 @@ impl<'r, 'd, R: DaiRead + ?Sized> Judge<'r, 'd, R> {
             DaiDeviceCheck::MobileInServerRange => self.mobile_in_server_range(subject, stored),
             // No device matches it; see `account_match`.
             DaiDeviceCheck::PrivilegedGroupAdded => Ok(Outcome::NoMatch),
+            DaiDeviceCheck::DeviceSilent => self.device_silent(subject, stored),
         }
     }
 
