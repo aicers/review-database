@@ -965,7 +965,7 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                     &[CredentialAccess],
                     &[RawEventKind::Ftp],
                     Host(Fixed(Actor)),
-                    "0.3, 0.5 or 0.7 as the count of distinct user names tried reaches the \
+                    "0.3, 0.5 or 0.7 as the count of logins the server refused reaches the \
                  threshold, 1.5 times it, or twice it.",
                 )
             }
@@ -1257,8 +1257,9 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                     &[CredentialAccess],
                     &[RawEventKind::WindowsEventLog],
                     Host(Fixed(Actor)),
-                    "0.3, 0.5 or 0.7 as the distinct services one account requested RC4-encrypted service \
-                     tickets for from one client address reach the threshold, 1.5 times it, or twice it.",
+                    "0.3, 0.5 or 0.7 as the distinct services one account requested service tickets for \
+                     from one client address reach the threshold, 1.5 times it, or twice it. \
+                     RC4-encrypted tickets have a lower threshold of their own, and the higher score counts.",
                 )
             }
         }
@@ -2738,7 +2739,7 @@ mod tests {
                 &[C::CredentialAccess],
                 &[R::Ftp],
                 Host(Fixed(ThreatRole::Actor)),
-                "0.3, 0.5 or 0.7 as the count of distinct user names tried reaches the \
+                "0.3, 0.5 or 0.7 as the count of logins the server refused reaches the \
                  threshold, 1.5 times it, or twice it.",
             ),
             (
@@ -4154,8 +4155,9 @@ rdp_brute_force.enabled = false
                 &[C::CredentialAccess],
                 &[R::WindowsEventLog],
                 PrimarySubjectKind::Host(RoleSource::Fixed(ThreatRole::Actor)),
-                "0.3, 0.5 or 0.7 as the distinct services one account requested RC4-encrypted service \
-                 tickets for from one client address reach the threshold, 1.5 times it, or twice it.",
+                "0.3, 0.5 or 0.7 as the distinct services one account requested service tickets for \
+                 from one client address reach the threshold, 1.5 times it, or twice it. \
+                 RC4-encrypted tickets have a lower threshold of their own, and the higher score counts.",
             ),
             (
                 DetectionModel::HostStateChange,

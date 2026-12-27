@@ -5,10 +5,10 @@ use review_protocol::types::EndpointRole::{Destination, Source};
 use review_protocol::types::{
     ArpDhcpLease, ArpDhcpMismatchDetail, DayTotal, Detail, DetectionEvent, DetectionModel,
     DetectionOrigin, DeviatingSlot, DeviationBasis, DeviationHistory, DeviceHistory,
-    LabelDbMatchDetail, PrimarySubject, RawEventBody, RawEventKind, RogueDhcpServerDetail,
-    ScenarioGroupBy, ScenarioMethod, SlotDeviation, Target, ThreatRole, TimeOfWeekDeviationDetail,
-    TimeSeriesFirstSeenDetail, UnusualDestinationPatternDetail, WindowClusterNoveltyDetail,
-    WindowClusterShiftDetail, WindowOutlierDetail, raw_event,
+    FtpBruteForceDetail, LabelDbMatchDetail, PrimarySubject, RawEventBody, RawEventKind,
+    RogueDhcpServerDetail, ScenarioGroupBy, ScenarioMethod, SlotDeviation, Target, ThreatRole,
+    TimeOfWeekDeviationDetail, TimeSeriesFirstSeenDetail, UnusualDestinationPatternDetail,
+    WindowClusterNoveltyDetail, WindowClusterShiftDetail, WindowOutlierDetail, raw_event,
 };
 
 use super::{
@@ -283,6 +283,41 @@ fn assert_survive_a_reopen_and_a_restore(events: &[DetectionEvent]) {
     assert_holds(&store, &[]);
     store.restore_from_backup(1).unwrap();
     assert_holds(&store, events);
+}
+
+/// Refused logins are stored as received, independently of the listed users,
+/// also after reopening the store and restoring a backup.
+#[test]
+fn ftp_refused_logins_survive_a_reopen_and_a_restore() {
+    let mut events = Vec::new();
+    for refused_logins in [0, 1, 300, u64::MAX] {
+        for user_list in [Vec::new(), vec!["user-a".to_string(), "user-b".to_string()]] {
+            let mut event = subject_event(
+                host("192.0.2.1"),
+                vec![related("198.51.100.7", Destination)],
+            );
+            event.detection_model = DetectionModel::FtpBruteForce;
+            event.raw_event_kind = RawEventKind::Ftp;
+            event.category = Some(review_protocol::types::EventCategory::CredentialAccess);
+            event.score = 0.7;
+            event.detail = Detail::FtpBruteForce(FtpBruteForceDetail {
+                resp_port: 21,
+                proto: 6,
+                user_list,
+                is_internal: false,
+                refused_logins,
+            });
+            assert_eq!(event.validate(), Ok(()));
+            events.push(event);
+        }
+    }
+    for (event, offset) in events.iter_mut().zip(0..) {
+        event.time = event
+            .time
+            .checked_add(jiff::SignedDuration::from_secs(offset))
+            .unwrap();
+    }
+    assert_survive_a_reopen_and_a_restore(&events);
 }
 
 /// Returns bodies of the six kinds with a part number or counts of omitted
