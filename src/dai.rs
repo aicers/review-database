@@ -5502,7 +5502,8 @@ impl Store {
     ///
     /// The matches the absorbed devices have of the checks move to the
     /// survivor. If several of the merged devices match one check, the match
-    /// with the earliest first time stays. Nothing is written to the change
+    /// with the earliest first time stays; one of `DeviceSilent` gets the latest
+    /// time any of them was last heard. Nothing is written to the change
     /// feed; the next evaluation judges the survivor as it is then.
     ///
     /// Shared addresses owned by absorbed devices name the survivor in the same

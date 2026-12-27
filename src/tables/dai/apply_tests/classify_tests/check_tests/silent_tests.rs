@@ -1025,32 +1025,60 @@ fn a_match_ends_when_the_device_is_heard_and_begins_anew() {
     assert_eq!(f.silences_reported(), [device, device]);
 }
 
-#[test]
-fn a_merge_keeps_the_match_with_the_earliest_first_time() {
-    let f = watching();
+/// Returns two critical devices of `f` that fell silent one after the other and matched
+/// so, 25 and 24 hours ago, each last heard 24 hours before.
+///
+/// Their addresses are fixed: a merge decides bindings anew from the evidence, and keeps
+/// fixed addresses.
+fn two_silent(f: &Fixture) -> Vec<Uuid> {
     let site = f.first_site();
     let devices = f.add_critical([1, 2]);
     for (n, device) in (1..).zip(&devices) {
-        f.bind_on(*device, &site, &addr_of(n), ago(100), None);
+        let address = (site.clone(), ip(&addr_of(n)));
+        let key = address_key(CUSTOMER, &address.0, address.1);
+        f.put(DAI_FIXED_IPS, &key, device);
+        f.alter(*device, |row| {
+            row.fixed_ips.insert(address);
+        });
         f.hear(A, &site, &addr_of(n), ago(50 - i64::from(n)));
     }
-    f.watch(A, ago(24));
-    f.evaluate_checks(ago(24));
-    f.watch(A, NOW);
-    assert_eq!(f.silent_counts(NOW), (2, vec![]));
-    f.store
-        .merge_dai_devices(
-            CUSTOMER,
-            devices[1],
-            &devices[..1],
-            &DaiDeviceContextEdit::default(),
-        )
-        .unwrap();
-    assert_eq!(f.matching(SILENT), [devices[1]]);
-    // The survivor was heard at the addresses of both.
-    f.evaluate_checks(NOW + 1);
-    assert_eq!(f.silence(devices[1]).unwrap().1, ago(48));
-    assert_eq!(f.silences_reported().len(), 2);
+    for now in [ago(25), ago(24)] {
+        f.watch(A, now);
+        f.evaluate_checks(now);
+    }
+    assert_eq!(f.silence(devices[0]), Some((ago(25), ago(49))));
+    assert_eq!(f.silence(devices[1]), Some((ago(24), ago(48))));
+    devices
+}
+
+#[test]
+fn a_merged_match_has_the_earliest_first_time_and_the_latest_last_heard() {
+    // The survivor matched first, or the absorbed one did; and the sensor still watches,
+    // or it is lost, so that the device can't be judged.
+    for (survivor, is_lost) in [(0, false), (1, false), (0, true), (1, true)] {
+        let f = watching();
+        let devices = two_silent(&f);
+        if is_lost {
+            f.give_a_to(OTHER, ago(23));
+        } else {
+            f.watch(A, NOW);
+        }
+        f.store
+            .merge_dai_devices(
+                CUSTOMER,
+                devices[survivor],
+                &[devices[1 - survivor]],
+                &DaiDeviceContextEdit::default(),
+            )
+            .unwrap();
+        assert_eq!(f.matching(SILENT), [devices[survivor]]);
+        let silence = Some((ago(25), ago(48)));
+        assert_eq!(f.silence(devices[survivor]), silence);
+        // It was heard at the addresses of both, and not since it matched.
+        assert_eq!(f.silent_counts(NOW), (1, vec![]), "{survivor} {is_lost}");
+        assert_eq!(f.silence(devices[survivor]), silence);
+        assert_eq!(f.silences_reported().len(), 2);
+    }
 }
 
 #[test]

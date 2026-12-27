@@ -570,6 +570,32 @@ pub(super) struct MatchRow {
     pub(super) reason: DaiCheckReason,
 }
 
+impl MatchRow {
+    /// Returns the match of a device that two devices with these matches of one check
+    /// were merged into: the one with the earliest first time, `self` if they are equal.
+    ///
+    /// The device was heard whenever one of the two was, so a match of `device_silent`
+    /// gets the later of their times. With the earlier one, the device would look heard
+    /// since it matched, and lose the match if it can't be judged.
+    fn merged(self, other: Self) -> Self {
+        let (mut first, second) = if other.first_matched_at < self.first_matched_at {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        if let (
+            DaiCheckReason::DeviceSilent { last_heard },
+            DaiCheckReason::DeviceSilent {
+                last_heard: of_second,
+            },
+        ) = (&mut first.reason, &second.reason)
+        {
+            *last_heard = (*last_heard).max(*of_second);
+        }
+        first
+    }
+}
+
 /// The stored value of a `dai check state` row.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct StateRow {
@@ -1229,7 +1255,8 @@ impl Dai<'_> {
 
     /// Moves, within `txn`, the matches of the devices `absorbed` to
     /// `survivor`. If several devices have a match of one check, the one with
-    /// the earliest first time stays, the survivor's if they are equal.
+    /// the earliest first time stays, the survivor's if they are equal; see
+    /// [`MatchRow::merged`].
     pub(super) fn merge_check_matches(
         &self,
         txn: &Txn<'_>,
@@ -1240,7 +1267,7 @@ impl Dai<'_> {
         for check in DaiDeviceCheck::OF_DEVICES {
             let target = match_key(customer, check, survivor);
             let kept: Option<MatchRow> = Self::get_row(txn, &self.check_matches, &target)?;
-            let mut earliest = kept.clone();
+            let mut merged = kept.clone();
             for &device in absorbed {
                 // Read for update also where there is none, so that the merge
                 // conflicts with an evaluation adding one.
@@ -1249,14 +1276,12 @@ impl Dai<'_> {
                     continue;
                 };
                 Self::delete_row(txn, &self.check_matches, &key)?;
-                if earliest
-                    .as_ref()
-                    .is_none_or(|earliest| row.first_matched_at < earliest.first_matched_at)
-                {
-                    earliest = Some(row);
-                }
+                merged = Some(match merged {
+                    Some(earlier) => earlier.merged(row),
+                    None => row,
+                });
             }
-            if let Some(row) = earliest.filter(|row| kept.as_ref() != Some(row)) {
+            if let Some(row) = merged.filter(|row| kept.as_ref() != Some(row)) {
                 Self::put_row(txn, &self.check_matches, &target, &row)?;
             }
         }
