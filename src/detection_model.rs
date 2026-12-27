@@ -31,7 +31,7 @@ const DETECTION_MODELS: &str = "detection_models";
 const ENABLED: &str = "enabled";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 48] = [
+const ALL_MODELS: [DetectionModel; 56] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -80,6 +80,14 @@ const ALL_MODELS: [DetectionModel; 48] = [
     DetectionModel::ScenarioMatch,
     DetectionModel::PolicyScenarioMatch,
     DetectionModel::EmergingPattern,
+    DetectionModel::PeriodicConnections,
+    DetectionModel::LargeOutboundTransfer,
+    DetectionModel::NewDestinationUpload,
+    DetectionModel::RemoteExecutionFirstSeen,
+    DetectionModel::RemoteAdminFirstSeen,
+    DetectionModel::RemoteAdminFanOut,
+    DetectionModel::ListedAddressLogon,
+    DetectionModel::RoastedAccountLogon,
 ];
 
 /// Every event category, in number order.
@@ -1328,6 +1336,75 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                 )
             }
         }
+        DetectionModel::PeriodicConnections => {
+            const {
+                &semi_supervised(
+                    BehaviorThreshold,
+                    &[CommandAndControl],
+                    &[RawEventKind::Conn],
+                    Host(Fixed(Actor)),
+                    "From 0 to 1; higher is more suspicious.",
+                )
+            }
+        }
+        DetectionModel::LargeOutboundTransfer | DetectionModel::NewDestinationUpload => {
+            const {
+                &semi_supervised(
+                    BehaviorThreshold,
+                    &[Exfiltration],
+                    &[RawEventKind::Conn],
+                    Host(Fixed(Actor)),
+                    "From 0 to 1; higher is more suspicious.",
+                )
+            }
+        }
+        DetectionModel::RemoteExecutionFirstSeen => {
+            const {
+                &semi_supervised(
+                    BaselineDeviation,
+                    &[LateralMovement],
+                    &[RawEventKind::DceRpc],
+                    Host(Fixed(Actor)),
+                    "From 0 to 1; higher is more suspicious.",
+                )
+            }
+        }
+        DetectionModel::RemoteAdminFirstSeen | DetectionModel::RemoteAdminFanOut => {
+            const {
+                &semi_supervised(
+                    BaselineDeviation,
+                    &[LateralMovement],
+                    &[RawEventKind::Http, RawEventKind::Conn, RawEventKind::DceRpc],
+                    Host(Fixed(Actor)),
+                    "From 0 to 1; higher is more suspicious.",
+                )
+            }
+        }
+        DetectionModel::ListedAddressLogon => {
+            const {
+                &semi_supervised(
+                    KnownThreat,
+                    &[InitialAccess],
+                    &[RawEventKind::WindowsEventLog, RawEventKind::Journald],
+                    Endpoint(Fixed(Target)),
+                    "The score of the matched indicator, or of its list if the indicator has \
+                        none of its own; the highest one if several source addresses matched.",
+                )
+            }
+        }
+        DetectionModel::RoastedAccountLogon => {
+            const {
+                &semi_supervised(
+                    BaselineDeviation,
+                    &[LateralMovement],
+                    &[RawEventKind::WindowsEventLog],
+                    Host(Fixed(Actor)),
+                    "One of two fixed values: the higher one if the source address had requested \
+                        a service ticket for the account before, the lower one if the address is \
+                        only new for the account.",
+                )
+            }
+        }
         // The scenario list alone turns scenarios on and off, so neither
         // scenario model has an operator value.
         DetectionModel::ScenarioMatch => {
@@ -1408,6 +1485,14 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::ClusterNovelty => "cluster_novelty",
         DetectionModel::ClusterInflowSurge => "cluster_inflow_surge",
         DetectionModel::EmergingPattern => "emerging_pattern",
+        DetectionModel::PeriodicConnections => "periodic_connections",
+        DetectionModel::LargeOutboundTransfer => "large_outbound_transfer",
+        DetectionModel::NewDestinationUpload => "new_destination_upload",
+        DetectionModel::RemoteExecutionFirstSeen => "remote_execution_first_seen",
+        DetectionModel::RemoteAdminFirstSeen => "remote_admin_first_seen",
+        DetectionModel::RemoteAdminFanOut => "remote_admin_fan_out",
+        DetectionModel::ListedAddressLogon => "listed_address_logon",
+        DetectionModel::RoastedAccountLogon => "roasted_account_logon",
         DetectionModel::EndpointVerdict => "endpoint_verdict",
         DetectionModel::CustomerFirstSeenBinary => "customer_first_seen_binary",
         DetectionModel::WindowClusterNovelty => "window_cluster_novelty",
@@ -2627,10 +2712,166 @@ mod tests {
     );
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn connection_and_logon_model_properties() {
+        use DetectionFamily::{BaselineDeviation, BehaviorThreshold, KnownThreat};
+        use PrimarySubjectKind::{Endpoint, Host};
+        use RoleSource::Fixed;
+
+        let rows: &[Row] = &[
+            (
+                DetectionModel::PeriodicConnections,
+                "periodic_connections",
+                BehaviorThreshold,
+                &[C::CommandAndControl],
+                &[R::Conn],
+                Host(Fixed(ThreatRole::Actor)),
+                "From 0 to 1; higher is more suspicious.",
+            ),
+            (
+                DetectionModel::LargeOutboundTransfer,
+                "large_outbound_transfer",
+                BehaviorThreshold,
+                &[C::Exfiltration],
+                &[R::Conn],
+                Host(Fixed(ThreatRole::Actor)),
+                "From 0 to 1; higher is more suspicious.",
+            ),
+            (
+                DetectionModel::NewDestinationUpload,
+                "new_destination_upload",
+                BehaviorThreshold,
+                &[C::Exfiltration],
+                &[R::Conn],
+                Host(Fixed(ThreatRole::Actor)),
+                "From 0 to 1; higher is more suspicious.",
+            ),
+            (
+                DetectionModel::RemoteExecutionFirstSeen,
+                "remote_execution_first_seen",
+                BaselineDeviation,
+                &[C::LateralMovement],
+                &[R::DceRpc],
+                Host(Fixed(ThreatRole::Actor)),
+                "From 0 to 1; higher is more suspicious.",
+            ),
+            (
+                DetectionModel::RemoteAdminFirstSeen,
+                "remote_admin_first_seen",
+                BaselineDeviation,
+                &[C::LateralMovement],
+                &[R::Http, R::Conn, R::DceRpc],
+                Host(Fixed(ThreatRole::Actor)),
+                "From 0 to 1; higher is more suspicious.",
+            ),
+            (
+                DetectionModel::RemoteAdminFanOut,
+                "remote_admin_fan_out",
+                BaselineDeviation,
+                &[C::LateralMovement],
+                &[R::Http, R::Conn, R::DceRpc],
+                Host(Fixed(ThreatRole::Actor)),
+                "From 0 to 1; higher is more suspicious.",
+            ),
+            (
+                DetectionModel::ListedAddressLogon,
+                "listed_address_logon",
+                KnownThreat,
+                &[C::InitialAccess],
+                &[R::WindowsEventLog, R::Journald],
+                Endpoint(Fixed(ThreatRole::Target)),
+                "The score of the matched indicator, or of its list if the indicator has none of \
+                    its own; the highest one if several source addresses matched.",
+            ),
+            (
+                DetectionModel::RoastedAccountLogon,
+                "roasted_account_logon",
+                BaselineDeviation,
+                &[C::LateralMovement],
+                &[R::WindowsEventLog],
+                Host(Fixed(ThreatRole::Actor)),
+                "One of two fixed values: the higher one if the source address had requested a \
+                    service ticket for the account before, the lower one if the address is only new \
+                    for the account.",
+            ),
+        ];
+        assert_eq!(ALL_MODELS.len(), 56);
+        for (number, model) in (0_u32..).zip(ALL_MODELS) {
+            assert_eq!(u32::from(model), number);
+        }
+        for &(
+            model,
+            section,
+            family,
+            categories,
+            raw_event_kinds,
+            primary_subject,
+            score_meaning,
+        ) in rows
+        {
+            assert_eq!(section_name(model), section);
+            assert_eq!(
+                properties(model),
+                &DetectionModelProperties {
+                    family,
+                    categories,
+                    raw_event_kinds,
+                    primary_subject,
+                    score_meaning,
+                    learning_method: LearningMethod::SemiSupervised,
+                    requires_device_account_identification: false,
+                    used_in_triage: true,
+                    counted_per_scenario: false,
+                    operator_values: ENABLED_TRUE,
+                },
+                "{model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn connection_and_logon_sections_are_completed_and_validated() {
+        let sections = [
+            "periodic_connections",
+            "large_outbound_transfer",
+            "new_destination_upload",
+            "remote_execution_first_seen",
+            "remote_admin_first_seen",
+            "remote_admin_fan_out",
+            "listed_address_logon",
+            "roasted_account_logon",
+        ];
+        for document in [
+            String::new(),
+            "[detection_models.periodic_connections]\nenabled = false\n".to_owned(),
+            "[detection_models.remote_admin_fan_out]\n[detection_models.listed_address_logon]\nenabled = false\n".to_owned(),
+        ] {
+            let output = semi(&document).unwrap();
+            assert_complete(&output);
+            let parsed: toml::Table = output.parse().unwrap();
+            for section in sections {
+                let expected = !document.contains(&format!("[detection_models.{section}]\nenabled = false"));
+                assert_eq!(parsed["detection_models"][section]["enabled"].as_bool(), Some(expected));
+                assert_eq!(parsed["detection_models"][section].as_table().unwrap().len(), 1);
+            }
+        }
+        for section in sections {
+            let document = format!("[detection_models.{section}]\nextra = 1\n");
+            assert_eq!(
+                semi(&document),
+                Err(DetectionModelsSectionError::UnknownKey {
+                    section: section.to_owned(),
+                    key: "extra".to_owned(),
+                })
+            );
+        }
+    }
+
+    #[test]
     fn emerging_pattern_properties() {
         let model = DetectionModel::EmergingPattern;
         assert_eq!(section_name(model), "emerging_pattern");
-        assert_eq!(ALL_MODELS.last(), Some(&model));
+        assert_eq!(ALL_MODELS.get(47), Some(&model));
         assert_eq!(
             properties(model),
             &DetectionModelProperties {
@@ -2666,7 +2907,8 @@ mod tests {
             [
                 DetectionModel::HostLogonBruteForce,
                 DetectionModel::HostStateChange,
-                DetectionModel::EndpointTelemetryGap
+                DetectionModel::EndpointTelemetryGap,
+                DetectionModel::ListedAddressLogon
             ]
         );
     }
@@ -4098,7 +4340,7 @@ rdp_brute_force.enabled = false
     fn semi_supervised_completion_adds_the_time_series_models() {
         let output = semi("").unwrap();
         assert!(
-            output.ends_with(
+            output.contains(
                 "[detection_models.customer_first_seen_binary]\nenabled = true\n\n\
                  [detection_models.time_of_week_deviation]\nenabled = true\npcap_sessions = 100\n\n\
                  [detection_models.time_series_first_seen]\nenabled = true\npcap_sessions = 100\n"
@@ -4762,7 +5004,7 @@ rdp_brute_force.enabled = false
                 DetectionModel::EmergingPattern,
             ]
         );
-        assert_eq!(semi_models().count(), 36);
+        assert_eq!(semi_models().count(), 44);
     }
 
     #[test]
@@ -4772,7 +5014,7 @@ rdp_brute_force.enabled = false
             .lines()
             .filter(|line| line.starts_with('['))
             .collect();
-        assert_eq!(headers.len(), 36);
+        assert_eq!(headers.len(), 44);
         assert!(!output.contains("label_db_match"));
         assert!(!output.contains("far_outlier"));
         let output = semi("detection_models = {}").unwrap();
@@ -5807,6 +6049,22 @@ rdp_brute_force.enabled = false
         assert_eq!(
             E::TimeSeriesSourceNotAString { index: 2 }.to_string(),
             "`time_series_sources[2]` is not a string"
+        );
+    }
+
+    #[test]
+    fn external_sent_bytes_policy_completes_with_its_measure_and_only_model() {
+        let policy = typed_policy(42, "host_daily_external_sent_bytes", &["s1"], 0);
+        let output = hog("time_series_sources = [\"42\"]\n", &|_| {
+            Some(policy.clone())
+        })
+        .unwrap();
+        let parsed: toml::Table = output.parse().unwrap();
+        let entry = &parsed["time_series_policies"]["42"];
+        assert_eq!(entry["measure"].as_str(), Some("sum_orig_bytes"));
+        assert_eq!(
+            entry["models"].as_array().unwrap(),
+            &[toml::Value::String("time_of_week_deviation".to_owned())]
         );
     }
 

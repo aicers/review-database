@@ -3129,7 +3129,7 @@ mod test {
     #[test]
     fn a_policy_of_each_shipped_type_passes_every_save_check() {
         let f = setup();
-        assert_eq!(time_series_types().len(), 22);
+        assert_eq!(time_series_types().len(), 23);
         for t in time_series_types() {
             let policy = NewTimeSeriesGenerationPolicy {
                 name: t.id.to_string(),

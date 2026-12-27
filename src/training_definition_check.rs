@@ -2528,6 +2528,7 @@ mod tests {
             "host_daily_rdp",
             "host_daily_external_inbound",
             "server_daily_external_rdp",
+            "host_daily_external_sent_bytes",
             "network_daily_activity_source",
             "network_daily_activity_destination",
             "network_daily_sent_bytes",
