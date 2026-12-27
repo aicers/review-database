@@ -18,6 +18,8 @@ mod detection_scenario;
 mod engine_instance;
 mod external_service;
 mod instance_allocation;
+#[cfg(test)]
+mod journal_tests;
 mod key_segment;
 mod label_db;
 mod lifecycle;
@@ -1015,6 +1017,34 @@ impl Drop for OpenStateDb {
     }
 }
 
+/// The most that the journals (WAL) of the database take together, in bytes,
+/// before RocksDB writes out the tables that hold the oldest of them.
+///
+/// RocksDB deletes a journal once every table with a change in it has been
+/// written to a table file, which by itself happens only when the table has
+/// collected 64 MB. Most tables never do, so without a limit of its own the
+/// database keeps its journals until RocksDB's default is reached, which grows
+/// with the number of tables and is about 116 GB for those of [`MAP_NAMES`].
+/// Every backup made without writing the tables out copies the journals, and
+/// every start reads them.
+///
+/// The value costs small table files: when it is reached, the tables that hold
+/// the oldest journal are written out, however little they have collected.
+/// RocksDB merges such files once a table has four of them. With 512 MB this
+/// happens every other day if 100 sensors report their metrics once a minute,
+/// and a start still has little to read.
+const MAX_TOTAL_WAL_SIZE: u64 = 512 * 1024 * 1024;
+
+/// Returns the limit for the journals, [`MAX_TOTAL_WAL_SIZE`] unless a test of
+/// this thread has lowered it.
+fn max_total_wal_size() -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = journal_tests::lowered_limit() {
+        return limit;
+    }
+    MAX_TOTAL_WAL_SIZE
+}
+
 #[allow(clippy::module_name_repetitions)]
 pub(crate) struct StateDb {
     inner: Option<rocksdb::OptimisticTransactionDB>,
@@ -1455,7 +1485,8 @@ impl StateDb {
             .or_else(|_| self.reboot())
     }
 
-    /// Restores the latest backup over the database and reopens it.
+    /// Restores the latest backup over the database and reopens it. Changes made
+    /// after the backup are gone, as with [`Self::restore_from_backup`].
     ///
     /// The reopened database gets a new DAI restore generation and every DAI
     /// cursor moved back by its lookback window (see
@@ -1490,12 +1521,9 @@ impl StateDb {
             .ok_or(RestoreRefusal::NoBackup)?;
         check_backup_format(&engine, &self.backup, latest)?;
 
-        let mut opts = rocksdb::backup::RestoreOptions::default();
-        opts.set_keep_log_files(true);
-
         self.close();
 
-        engine.restore_from_backup(&self.db, &self.db, &opts, latest)?;
+        restore_rocksdb_backup(&mut engine, &self.db, latest)?;
 
         self.finish_restore()
     }
@@ -1574,12 +1602,7 @@ impl StateDb {
     }
 
     fn reboot(&mut self) -> Result<()> {
-        let mut opts = rocksdb::Options::default();
-        opts.create_if_missing(true);
-        opts.create_missing_column_families(true);
-        let db = rocksdb::OptimisticTransactionDB::open_cf(&opts, &self.db, MAP_NAMES)?;
-
-        self.inner = Some(db);
+        self.inner = Some(Self::open_db(&self.db)?);
         self.reopens += 1;
         // The reopened database may be a restored one, so the last arrival
         // time is read from its `meta` again.
@@ -1591,6 +1614,7 @@ impl StateDb {
         let mut opts = rocksdb::Options::default();
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
+        opts.set_max_total_wal_size(max_total_wal_size());
 
         Ok(rocksdb::OptimisticTransactionDB::open_cf(
             &opts, path, MAP_NAMES,

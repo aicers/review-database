@@ -53,9 +53,15 @@ impl From<BackupEngineInfo> for BackupInfo {
 
 /// Creates a new database backup, keeping the specified number of backups.
 ///
+/// With `flush`, the tables are first written out from memory, so the backup
+/// holds next to nothing of the journals (WAL), and the database can delete its
+/// own. Without, the backup holds a copy of all journals there are. Either way
+/// it holds every change made before the call.
+///
 /// # Errors
 ///
-/// Returns an error if backup fails.
+/// Returns an error if backup fails, also if the tables cannot be written out.
+/// Then no backup is added, and none is removed.
 ///
 /// # Panics
 ///
@@ -95,7 +101,8 @@ pub fn list(store: &Arc<RwLock<Store>>) -> Result<Vec<BackupInfo>> {
 
 /// Restores the database from a backup with the specified ID.
 ///
-/// With `None`, the latest backup is restored.
+/// With `None`, the latest backup is restored. Changes made after the backup are
+/// gone.
 ///
 /// # Errors
 ///
