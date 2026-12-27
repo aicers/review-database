@@ -25,6 +25,8 @@ mod format_baseline;
 #[cfg(test)]
 mod key_baseline;
 #[cfg(test)]
+mod macos_tests;
+#[cfg(test)]
 mod network_attr_tests;
 #[cfg(test)]
 mod network_fixture;

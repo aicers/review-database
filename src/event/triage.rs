@@ -12,10 +12,11 @@ use attrievent::attribute::{
     DhcpAttr, DnsAttr, DnsQueryAttr, DriverLoadAttr, EndpointVerdictAttr,
     EndpointVerdictRecordAttr, EtwAttr, FileCreateAttr, FileCreateStreamHashAttr,
     FileCreateTimeAttr, FileDeleteAttr, FileDeleteDetectedAttr, FtpAttr, HttpAttr, IcmpAttr,
-    ImageLoadAttr, JournaldAttr, KerberosAttr, LdapAttr, MalformedDnsAttr, MqttAttr, Netflow5Attr,
-    Netflow9Attr, NetworkConnectAttr, NfsAttr, NtlmAttr, PipeEventAttr, ProcessAccessAttr,
-    ProcessCreateAttr, ProcessTamperAttr, ProcessTerminateAttr, RadiusAttr, RawAccessReadAttr,
-    RawEventAttrKind, RdpAttr, RegistryKeyRenameAttr, RegistryObjectAddDelAttr,
+    ImageLoadAttr, JournaldAttr, KerberosAttr, LdapAttr, MacosEventAttr, MacosFileAttr,
+    MacosNetworkAttr, MacosProcessExecAttr, MacosProcessExitAttr, MalformedDnsAttr, MqttAttr,
+    Netflow5Attr, Netflow9Attr, NetworkConnectAttr, NfsAttr, NtlmAttr, PipeEventAttr,
+    ProcessAccessAttr, ProcessCreateAttr, ProcessTamperAttr, ProcessTerminateAttr, RadiusAttr,
+    RawAccessReadAttr, RawEventAttrKind, RdpAttr, RegistryKeyRenameAttr, RegistryObjectAddDelAttr,
     RegistryValueSetAttr, SmbAttr, SmtpAttr, SshAttr, SysmonConfigChangeAttr, SysmonErrorAttr,
     SysmonServiceStateChangeAttr, TlsAttr, WindowsEventLogAttr,
 };
@@ -190,7 +191,8 @@ fn widened<T: Copy + Into<u64>>(values: &[T]) -> Cow<'static, [u64]> {
 pub(super) enum ListElement<'a> {
     /// An element of `WindowsEventLog.event_data`.
     EventData(&'a EventData),
-    /// An element of `Journald.fields`, `Etw.properties`, or an [`AuditRecord`] field.
+    /// An element of `Journald.fields`, `Etw.properties` or `MacosEvent.fields`,
+    /// or an [`AuditRecord`] field.
     LogField(&'a LogField),
     /// An element of `Auditd.records`.
     AuditRecord(&'a AuditRecord),
@@ -254,10 +256,10 @@ fn list_strings<'a, T>(
     ))
 }
 
-/// Returns the 16 bytes of an SMB identifier in their order, as 32 lowercase
-/// hexadecimal digits without separators.
-fn smb_id_text<'a>(id: &[u8; 16]) -> AttrValue<'a> {
-    AttrValue::VecString(Cow::Owned(vec![data_encoding::HEXLOWER.encode(id)]))
+/// Returns `bytes` in their order as one string of lowercase hexadecimal
+/// digits without separators, empty when there is no byte.
+fn hex_text<'a>(bytes: &[u8]) -> AttrValue<'a> {
+    AttrValue::VecString(Cow::Owned(vec![data_encoding::HEXLOWER.encode(bytes)]))
 }
 
 /// Expands to a `match` over a network attribute enum, with the arms for the
@@ -705,9 +707,7 @@ fn amsi_attr<'a>(b: &'a raw_event::Amsi, attr: &AmsiAttr) -> Option<AttrValue<'a
         AmsiAttr::UserSid => AttrValue::String(b.user_sid.as_deref()?),
         AmsiAttr::ContentState => AttrValue::String(&b.content_state),
         AmsiAttr::ContentText => AttrValue::String(b.content_text.as_deref()?),
-        AmsiAttr::ContentBytes => AttrValue::VecString(Cow::Owned(vec![
-            data_encoding::HEXLOWER.encode(b.content_bytes.as_deref()?),
-        ])),
+        AmsiAttr::ContentBytes => hex_text(b.content_bytes.as_deref()?),
         AmsiAttr::OriginalSize => AttrValue::UInt(b.original_size),
         AmsiAttr::Truncated => AttrValue::Bool(b.truncated),
         AmsiAttr::ContentSha256 => AttrValue::String(&b.content_sha256),
@@ -717,14 +717,139 @@ fn amsi_attr<'a>(b: &'a raw_event::Amsi, attr: &AmsiAttr) -> Option<AttrValue<'a
     })
 }
 
+fn macos_process_exec_attr<'a>(
+    b: &'a raw_event::MacosProcessExec,
+    attr: &MacosProcessExecAttr,
+) -> Option<AttrValue<'a>> {
+    Some(match attr {
+        MacosProcessExecAttr::Action => AttrValue::String(&b.action),
+        MacosProcessExecAttr::ProcessId => AttrValue::UInt(b.process_id?.into()),
+        MacosProcessExecAttr::Image => AttrValue::String(b.image.as_deref()?),
+        MacosProcessExecAttr::SigningId => AttrValue::String(b.signing_id.as_deref()?),
+        MacosProcessExecAttr::TeamId => AttrValue::String(b.team_id.as_deref()?),
+        MacosProcessExecAttr::PlatformBinary => AttrValue::Bool(b.platform_binary?),
+        MacosProcessExecAttr::UserId => AttrValue::UInt(b.user_id?.into()),
+        MacosProcessExecAttr::User => AttrValue::String(b.user.as_deref()?),
+        MacosProcessExecAttr::CommandLine => AttrValue::String(b.command_line.as_deref()?),
+        MacosProcessExecAttr::Args => AttrValue::VecString(Cow::Borrowed(&b.args)),
+        MacosProcessExecAttr::ArgsTruncated => AttrValue::Bool(b.args_truncated?),
+        MacosProcessExecAttr::CurrentDirectory => {
+            AttrValue::String(b.current_directory.as_deref()?)
+        }
+        MacosProcessExecAttr::ScriptPath => AttrValue::String(b.script_path.as_deref()?),
+        MacosProcessExecAttr::Tty => AttrValue::String(b.tty.as_deref()?),
+        MacosProcessExecAttr::Cdhash => AttrValue::String(b.cdhash.as_deref()?),
+        MacosProcessExecAttr::Sha256 => AttrValue::String(b.sha256.as_deref()?),
+        MacosProcessExecAttr::Quarantined => AttrValue::Bool(b.quarantined?),
+        MacosProcessExecAttr::PreviousProcessKey => hex_text(b.previous_process_key.as_deref()?),
+        MacosProcessExecAttr::ParentProcessKey => hex_text(b.parent_process_key.as_deref()?),
+        MacosProcessExecAttr::ParentProcessId => AttrValue::UInt(b.parent_process_id?.into()),
+        MacosProcessExecAttr::ParentImage => AttrValue::String(b.parent_image.as_deref()?),
+        MacosProcessExecAttr::ParentCommandLine => {
+            AttrValue::String(b.parent_command_line.as_deref()?)
+        }
+        MacosProcessExecAttr::ResponsibleProcessKey => {
+            hex_text(b.responsible_process_key.as_deref()?)
+        }
+        MacosProcessExecAttr::ResponsibleImage => {
+            AttrValue::String(b.responsible_image.as_deref()?)
+        }
+    })
+}
+
+fn macos_process_exit_attr<'a>(
+    b: &'a raw_event::MacosProcessExit,
+    attr: &MacosProcessExitAttr,
+) -> Option<AttrValue<'a>> {
+    Some(match attr {
+        MacosProcessExitAttr::Action => AttrValue::String(&b.action),
+        MacosProcessExitAttr::ProcessId => AttrValue::UInt(b.process_id?.into()),
+        MacosProcessExitAttr::Image => AttrValue::String(b.image.as_deref()?),
+        MacosProcessExitAttr::SigningId => AttrValue::String(b.signing_id.as_deref()?),
+        MacosProcessExitAttr::TeamId => AttrValue::String(b.team_id.as_deref()?),
+        MacosProcessExitAttr::PlatformBinary => AttrValue::Bool(b.platform_binary?),
+        MacosProcessExitAttr::UserId => AttrValue::UInt(b.user_id?.into()),
+        MacosProcessExitAttr::User => AttrValue::String(b.user.as_deref()?),
+        MacosProcessExitAttr::ExitCode => AttrValue::SInt(b.exit_code?.into()),
+        MacosProcessExitAttr::Signal => AttrValue::SInt(b.signal?.into()),
+    })
+}
+
+fn macos_file_attr<'a>(b: &'a raw_event::MacosFile, attr: &MacosFileAttr) -> Option<AttrValue<'a>> {
+    Some(match attr {
+        MacosFileAttr::Action => AttrValue::String(&b.action),
+        MacosFileAttr::ProcessId => AttrValue::UInt(b.process_id?.into()),
+        MacosFileAttr::Image => AttrValue::String(b.image.as_deref()?),
+        MacosFileAttr::SigningId => AttrValue::String(b.signing_id.as_deref()?),
+        MacosFileAttr::TeamId => AttrValue::String(b.team_id.as_deref()?),
+        MacosFileAttr::PlatformBinary => AttrValue::Bool(b.platform_binary?),
+        MacosFileAttr::UserId => AttrValue::UInt(b.user_id?.into()),
+        MacosFileAttr::User => AttrValue::String(b.user.as_deref()?),
+        MacosFileAttr::TargetFilename => AttrValue::String(b.target_filename.as_deref()?),
+        MacosFileAttr::PreviousFilename => AttrValue::String(b.previous_filename.as_deref()?),
+    })
+}
+
+fn macos_network_attr<'a>(
+    b: &'a raw_event::MacosNetwork,
+    attr: &MacosNetworkAttr,
+) -> Option<AttrValue<'a>> {
+    Some(match attr {
+        MacosNetworkAttr::Action => AttrValue::String(&b.action),
+        MacosNetworkAttr::FlowId => AttrValue::VecString(Cow::Owned(vec![b.flow_id.to_string()])),
+        MacosNetworkAttr::ProcessId => AttrValue::UInt(b.process_id?.into()),
+        MacosNetworkAttr::Image => AttrValue::String(b.image.as_deref()?),
+        MacosNetworkAttr::SigningId => AttrValue::String(b.signing_id.as_deref()?),
+        MacosNetworkAttr::TeamId => AttrValue::String(b.team_id.as_deref()?),
+        MacosNetworkAttr::PlatformBinary => AttrValue::Bool(b.platform_binary?),
+        MacosNetworkAttr::UserId => AttrValue::UInt(b.user_id?.into()),
+        MacosNetworkAttr::User => AttrValue::String(b.user.as_deref()?),
+        MacosNetworkAttr::ViaProcessId => AttrValue::UInt(b.via_process_id?.into()),
+        MacosNetworkAttr::ViaImage => AttrValue::String(b.via_image.as_deref()?),
+        MacosNetworkAttr::Protocol => AttrValue::UInt(b.protocol?.into()),
+        MacosNetworkAttr::Initiated => AttrValue::Bool(b.initiated?),
+        MacosNetworkAttr::LocalIp => AttrValue::Addr(b.local_ip?),
+        MacosNetworkAttr::LocalPort => AttrValue::UInt(b.local_port?.into()),
+        MacosNetworkAttr::RemoteIp => AttrValue::Addr(b.remote_ip?),
+        MacosNetworkAttr::RemotePort => AttrValue::UInt(b.remote_port?.into()),
+        MacosNetworkAttr::RemoteHostname => AttrValue::String(b.remote_hostname.as_deref()?),
+        MacosNetworkAttr::DnsQuery => AttrValue::String(b.dns_query.as_deref()?),
+        MacosNetworkAttr::DnsCount => AttrValue::UInt(b.dns_count?.into()),
+        MacosNetworkAttr::EndedAt => AttrValue::SInt(b.ended_at?),
+        MacosNetworkAttr::BytesIn => AttrValue::UInt(b.bytes_in?),
+        MacosNetworkAttr::BytesOut => AttrValue::UInt(b.bytes_out?),
+    })
+}
+
+fn macos_event_attr<'a>(
+    b: &'a raw_event::MacosEvent,
+    attr: &MacosEventAttr,
+) -> Option<AttrValue<'a>> {
+    Some(match attr {
+        MacosEventAttr::SentaKind => AttrValue::UInt(b.senta_kind.into()),
+        MacosEventAttr::Event => AttrValue::String(&b.event),
+        MacosEventAttr::ProcessId => AttrValue::UInt(b.process_id?.into()),
+        MacosEventAttr::Image => AttrValue::String(b.image.as_deref()?),
+        MacosEventAttr::SigningId => AttrValue::String(b.signing_id.as_deref()?),
+        MacosEventAttr::TeamId => AttrValue::String(b.team_id.as_deref()?),
+        MacosEventAttr::PlatformBinary => AttrValue::Bool(b.platform_binary?),
+        MacosEventAttr::UserId => AttrValue::UInt(b.user_id?.into()),
+        MacosEventAttr::User => AttrValue::String(b.user.as_deref()?),
+        MacosEventAttr::SubmitterImage => AttrValue::String(b.submitter_image.as_deref()?),
+        MacosEventAttr::Fields => list_strings(Some(&b.fields), ListElement::LogField),
+    })
+}
+
 /// Reads the attribute `attr` from `body`.
 ///
 /// Returns `None` when `attr` belongs to another kind than `body`, for
 /// the list attributes that read no value from an empty list, and for an
 /// optional scalar field that is `None`. A list field of an endpoint log
 /// body (`WindowsEventLog.event_data`, `Journald.fields`, `Etw.properties`,
-/// `Auditd.records`) reads as one string per element, built by
-/// [`list_element_string`], and as an empty list when it is empty or `None`.
+/// `Auditd.records`, `MacosEvent.fields`) reads as one string per element,
+/// built by [`list_element_string`], and as an empty list when it is empty or
+/// `None`. `MacosProcessExec.args` reads as its arguments, and as an empty
+/// list when it is empty.
 /// No attribute reads a body's host header.
 ///
 /// Every kind and every attribute has its own arm, with no wildcard, so
@@ -1302,7 +1427,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 SmbAttr::FileName => AttrValue::String(&b.file_name),
                 SmbAttr::FileSize => AttrValue::UInt(b.file_size),
                 SmbAttr::ResourceType => AttrValue::UInt(b.resource_type.into()),
-                SmbAttr::Fid => smb_id_text(&b.fid),
+                SmbAttr::Fid => hex_text(&b.fid),
                 SmbAttr::CreateTime => AttrValue::SInt(b.create_time),
                 SmbAttr::AccessTime => AttrValue::SInt(b.access_time),
                 SmbAttr::WriteTime => AttrValue::SInt(b.write_time),
@@ -1323,7 +1448,7 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 SmbAttr::Encrypted => AttrValue::Bool(b.encrypted),
                 SmbAttr::Continued => AttrValue::Bool(b.continued),
                 SmbAttr::PreviousSessionId => AttrValue::UInt(b.previous_session_id),
-                SmbAttr::ServerGuid => smb_id_text(&b.server_guid),
+                SmbAttr::ServerGuid => hex_text(&b.server_guid),
             })
         }
         RawEventAttrKind::Nfs(attr) => {
@@ -1680,6 +1805,36 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 return None;
             };
             return auditd_attr(b, &attr);
+        }
+        RawEventAttrKind::MacosProcessExec(attr) => {
+            let RawEventBody::MacosProcessExec(b) = body else {
+                return None;
+            };
+            return macos_process_exec_attr(b, &attr);
+        }
+        RawEventAttrKind::MacosProcessExit(attr) => {
+            let RawEventBody::MacosProcessExit(b) = body else {
+                return None;
+            };
+            return macos_process_exit_attr(b, &attr);
+        }
+        RawEventAttrKind::MacosFile(attr) => {
+            let RawEventBody::MacosFile(b) = body else {
+                return None;
+            };
+            return macos_file_attr(b, &attr);
+        }
+        RawEventAttrKind::MacosNetwork(attr) => {
+            let RawEventBody::MacosNetwork(b) = body else {
+                return None;
+            };
+            return macos_network_attr(b, &attr);
+        }
+        RawEventAttrKind::MacosEvent(attr) => {
+            let RawEventBody::MacosEvent(b) = body else {
+                return None;
+            };
+            return macos_event_attr(b, &attr);
         }
     };
     Some(value)
@@ -3877,6 +4032,11 @@ mod tests {
         check::<attrievent::attribute::WindowsEventLogAttr>(RawEventKind::WindowsEventLog);
         check::<attrievent::attribute::JournaldAttr>(RawEventKind::Journald);
         check::<attrievent::attribute::AuditdAttr>(RawEventKind::Auditd);
+        check::<attrievent::attribute::MacosProcessExecAttr>(RawEventKind::MacosProcessExec);
+        check::<attrievent::attribute::MacosProcessExitAttr>(RawEventKind::MacosProcessExit);
+        check::<attrievent::attribute::MacosFileAttr>(RawEventKind::MacosFile);
+        check::<attrievent::attribute::MacosNetworkAttr>(RawEventKind::MacosNetwork);
+        check::<attrievent::attribute::MacosEventAttr>(RawEventKind::MacosEvent);
         check::<attrievent::attribute::ArpAttr>(RawEventKind::Arp);
     }
 

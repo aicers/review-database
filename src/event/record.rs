@@ -109,8 +109,8 @@ mod optional_i128_nanoseconds {
 /// [`Target::Subject`], the host addresses of its primary subject (the IP of
 /// a [`PrimarySubject::Host`], or every element of the `ips` of a
 /// [`PrimarySubject::Endpoint`]) and every related IP. A body without both
-/// fields, such as a Sysmon, an endpoint log or a Netflow v5 body, has no
-/// endpoint address; the addresses in a body's host header never count.
+/// fields, such as a Sysmon, an endpoint log, a macOS or a Netflow v5 body, has
+/// no endpoint address; the addresses in a body's host header never count.
 ///
 /// The `device_history` of a [`WindowClusterShiftDetail`], a
 /// [`TimeOfWeekDeviationDetail`] or a [`TimeSeriesFirstSeenDetail`] is stored
