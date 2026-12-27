@@ -725,11 +725,13 @@ mod tests {
     };
     use crate::test::acquire_db_permit;
     use crate::{
-        Agent, AgentKind, AgentStatus, ChannelFields, ChannelMember, ChannelSegment,
+        Agent, AgentKind, AgentStatus, AlertCondition, AlertKind, AlertLevel, AlertPause,
+        AlertThreshold, AlertThresholds, AlertValue, ChannelFields, ChannelMember, ChannelSegment,
         CustomerDataDeletionJob, CustomerDataDeletionService, CustomerDataDeletionServiceResult,
         CustomerDataDeletionStatus, DEFAULT_STATES, DataStoreMinute, DetectionEventStamp,
-        HostNetworkGroup, Lifecycle, MetricMinuteValues, ModelInstance, Node, NodeProfile,
-        OwnedNetwork, OwnedNetworkSet, PacketHold, PolledMinute, SensorCustomerParts, Store,
+        HostAlertThresholds, HostNetworkGroup, Lifecycle, MetricMinuteValues, ModelInstance,
+        NewAlert, Node, NodeProfile, OwnedNetwork, OwnedNetworkSet, PacketHold, PolledMinute,
+        SensorCustomerParts, Store,
         event::NetworkType,
         migration::DATABASE_FORMAT_VERSION,
         tables::{
@@ -1431,7 +1433,8 @@ mod tests {
 
     /// The column families every backup of an older format lacks, quoted and
     /// in the order the refusal lists them.
-    const MISSING_FROM_OLDER: &str = "\"channels\", \"config revision history\", \"config revisions\", \
+    const MISSING_FROM_OLDER: &str = "\"alert events\", \"alert indexes\", \"alert pauses\", \"alert setting revisions\", \"alert thresholds\", \"alerts\", \
+                                      \"channels\", \"config revision history\", \"config revisions\", \
                                       \"customer data deletion jobs\", \"customer network changes\", \
                                       \"dai account aliases\", \
                                       \"dai account bare names\", \"dai account bindings\", \"dai account changes\", \"dai account devices\", \"dai account evidence\", \
@@ -1469,8 +1472,8 @@ mod tests {
                                       \"dai site policy guard\", \
                                       \"dai slot sends\", \"dai software products\", \"dai software strings\", \
                                       \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection event arrival\", \"detection scenarios\", \
-                                      \"endpoint pack bytes\", \"endpoint pack guard\", \"endpoint pack markers\", \"endpoint packs\", \"endpoint target revision\", \"engine exclusion reports\", \
-                                      \"format 0.63\", \"indicator list archives\", \
+                                      \"endpoint pack bytes\", \"endpoint pack guard\", \"endpoint pack markers\", \"endpoint packs\", \"endpoint target revision\", \"engine exclusion reports\", \"excluded periods\", \
+                                      \"format 0.63\", \"host components\", \"indicator list archives\", \
                                       \"indicator list definitions\", \"indicator list manual revisions\", \
                                       \"indicator list sets\", \"indicator list versions\", \
                                       \"indicator lists\", \"indicator push revision\", \
@@ -1499,7 +1502,8 @@ mod tests {
                                       \"signature source archives\", \
                                       \"signature source versions\", \"signature sources\", \
                                       \"signature status\", \"signature truncation sums\", \
-                                      \"time series generation policy\", \"training filter reports\"";
+                                      \"time series generation policy\", \"training filter reports\", \
+                                      \"unregistered hosts\", \"watched channels\"";
 
     const OBSERVED_FAMILIES: [&str; 2] = ["dai device attributes", "dai dhcp fingerprints"];
 
@@ -1634,6 +1638,20 @@ mod tests {
         "metric messages",
         "metric minutes",
     ];
+    /// The families of the alerts, their settings and what goes with them, which every
+    /// backup of the `0.109.0` release and earlier lacks.
+    const HEALTH_FAMILIES: [&str; 10] = [
+        "alert events",
+        "alert indexes",
+        "alert pauses",
+        "alert setting revisions",
+        "alert thresholds",
+        "alerts",
+        "excluded periods",
+        "host components",
+        "unregistered hosts",
+        "watched channels",
+    ];
     /// The families of the sites of each customer and of their history, which
     /// every backup of the `0.103.0` release and earlier lacks.
     const SITE_FAMILIES: [&str; 2] = ["dai customer sites", "dai sensor site history"];
@@ -1744,6 +1762,7 @@ mod tests {
         names.extend(SCENARIO_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(METRIC_FAMILIES.map(|name| format!("\"{name}\"")));
         names.push(format!("\"{SIGNATURE_CONVERSION_ATTEMPTS}\""));
+        names.extend(HEALTH_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(SITE_FAMILIES.map(|name| format!("\"{name}\"")));
         names.push(format!("\"{SENSOR_CUSTOMER_FAMILY}\""));
         names.push(format!("\"{SENSOR_GAP_FAMILY}\""));
@@ -2336,6 +2355,16 @@ mod tests {
             METRIC_FAMILIES[3],
             METRIC_FAMILIES[4],
             SIGNATURE_CONVERSION_ATTEMPTS,
+            HEALTH_FAMILIES[0],
+            HEALTH_FAMILIES[1],
+            HEALTH_FAMILIES[2],
+            HEALTH_FAMILIES[3],
+            HEALTH_FAMILIES[4],
+            HEALTH_FAMILIES[5],
+            HEALTH_FAMILIES[6],
+            HEALTH_FAMILIES[7],
+            HEALTH_FAMILIES[8],
+            HEALTH_FAMILIES[9],
             SITE_FAMILIES[0],
             SITE_FAMILIES[1],
             SENSOR_CUSTOMER_FAMILY,
@@ -2389,7 +2418,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 220);
+        assert_eq!(MAP_NAMES.len(), 230);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2422,6 +2451,7 @@ mod tests {
                     || SCENARIO_FAMILIES.contains(name)
                     || METRIC_FAMILIES.contains(name)
                     || *name == SIGNATURE_CONVERSION_ATTEMPTS
+                    || HEALTH_FAMILIES.contains(name)
                     || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
@@ -2490,6 +2520,7 @@ mod tests {
         missing.extend(SCENARIO_FAMILIES);
         missing.extend(METRIC_FAMILIES);
         missing.push(SIGNATURE_CONVERSION_ATTEMPTS);
+        missing.extend(HEALTH_FAMILIES);
         missing.extend(SITE_FAMILIES);
         missing.push(SENSOR_CUSTOMER_FAMILY);
         missing.push(JOB_FAMILY);
@@ -2553,7 +2584,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // Every family group, one after the other.
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 220);
+        assert_eq!(MAP_NAMES.len(), 230);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2586,6 +2617,7 @@ mod tests {
                     || SCENARIO_FAMILIES.contains(name)
                     || METRIC_FAMILIES.contains(name)
                     || *name == SIGNATURE_CONVERSION_ATTEMPTS
+                    || HEALTH_FAMILIES.contains(name)
                     || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
@@ -2652,6 +2684,7 @@ mod tests {
         missing.extend(SCENARIO_FAMILIES);
         missing.extend(METRIC_FAMILIES);
         missing.push(SIGNATURE_CONVERSION_ATTEMPTS);
+        missing.extend(HEALTH_FAMILIES);
         missing.extend(SITE_FAMILIES);
         missing.push(SENSOR_CUSTOMER_FAMILY);
         missing.push(JOB_FAMILY);
@@ -2711,7 +2744,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 220);
+        assert_eq!(MAP_NAMES.len(), 230);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2739,6 +2772,7 @@ mod tests {
                     || SCENARIO_FAMILIES.contains(name)
                     || METRIC_FAMILIES.contains(name)
                     || *name == SIGNATURE_CONVERSION_ATTEMPTS
+                    || HEALTH_FAMILIES.contains(name)
                     || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
@@ -2813,7 +2847,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 220);
+        assert_eq!(MAP_NAMES.len(), 230);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2841,6 +2875,7 @@ mod tests {
                     || SCENARIO_FAMILIES.contains(name)
                     || METRIC_FAMILIES.contains(name)
                     || *name == SIGNATURE_CONVERSION_ATTEMPTS
+                    || HEALTH_FAMILIES.contains(name)
                     || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
@@ -2941,6 +2976,7 @@ mod tests {
                     || SCENARIO_FAMILIES.contains(name)
                     || METRIC_FAMILIES.contains(name)
                     || *name == SIGNATURE_CONVERSION_ATTEMPTS
+                    || HEALTH_FAMILIES.contains(name)
                     || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
@@ -2970,7 +3006,7 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [{UNEXPECTED_FAMILIES}], missing column families [\"channels\", \"customer data deletion jobs\", \"customer network changes\", \"dai account aliases\", \
+             families [{UNEXPECTED_FAMILIES}], missing column families [\"alert events\", \"alert indexes\", \"alert pauses\", \"alert setting revisions\", \"alert thresholds\", \"alerts\", \"channels\", \"customer data deletion jobs\", \"customer network changes\", \"dai account aliases\", \
              \"dai account bare names\", \"dai account bindings\", \
              \"dai account changes\", \"dai account devices\", \"dai account evidence\", \"dai account names\", \"dai account sessions\", \"dai account sids\", \"dai accounts\", \
              \"dai arp creations\", \"dai arp ips\", \"dai arp macs\", \
@@ -2981,7 +3017,7 @@ mod tests {
              \"dai coverage state\", \"dai customer sites\", \"dai cut slot notices\", \"dai cut slots\", \"dai device accounts\", \"dai device classification\", \
              \"dai domains\", \"dai duid devices\", \"dai duid sightings\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai fixed ip ends\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai ip sent\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai record gaps\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"indicator list manual revisions\", \"metric hours\", \"metric last stored\", \"metric marked hours\", \"metric messages\", \"metric minutes\", \"packet_holds\", \"scenario status\", \"sensor_customers\", \"signature conversion attempts\", \"signature truncation sums\"]; nothing \
+             \"dai fingerprint labels\", \"dai fixed ip ends\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai ip sent\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai record gaps\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"excluded periods\", \"host components\", \"indicator list manual revisions\", \"metric hours\", \"metric last stored\", \"metric marked hours\", \"metric messages\", \"metric minutes\", \"packet_holds\", \"scenario status\", \"sensor_customers\", \"signature conversion attempts\", \"signature truncation sums\", \"unregistered hosts\", \"watched channels\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -3029,6 +3065,7 @@ mod tests {
                     || SCENARIO_FAMILIES.contains(name)
                     || METRIC_FAMILIES.contains(name)
                     || *name == SIGNATURE_CONVERSION_ATTEMPTS
+                    || HEALTH_FAMILIES.contains(name)
                     || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
@@ -3062,13 +3099,13 @@ mod tests {
 
         let expected = format!(
             "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
-             families [{UNEXPECTED_FAMILIES}], missing column families [\"channels\", \"customer data deletion jobs\", \"customer network changes\", \"dai account aliases\", \
+             families [{UNEXPECTED_FAMILIES}], missing column families [\"alert events\", \"alert indexes\", \"alert pauses\", \"alert setting revisions\", \"alert thresholds\", \"alerts\", \"channels\", \"customer data deletion jobs\", \"customer network changes\", \"dai account aliases\", \
              \"dai account bindings\", \"dai account changes\", \"dai account devices\", \"dai account sessions\", \"dai account sids\", \"dai change feed\", \"dai change feed heads\", \
              \"dai check account matches\", \"dai check matches\", \"dai check settings\", \"dai check state\", \
              \"dai coverage daily\", \"dai coverage state\", \"dai customer sites\", \"dai cut slot notices\", \"dai cut slots\", \"dai device accounts\", \
              \"dai domains\", \"dai duid devices\", \"dai duid sightings\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai fixed ip ends\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai ip sent\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai record gaps\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"indicator list manual revisions\", \"metric hours\", \"metric last stored\", \"metric marked hours\", \"metric messages\", \"metric minutes\", \"packet_holds\", \"scenario status\", \"sensor_customers\", \"signature conversion attempts\", \"signature truncation sums\"]; nothing was restored"
+             \"dai fingerprint labels\", \"dai fixed ip ends\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai ip sent\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai record gaps\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"excluded periods\", \"host components\", \"indicator list manual revisions\", \"metric hours\", \"metric last stored\", \"metric marked hours\", \"metric messages\", \"metric minutes\", \"packet_holds\", \"scenario status\", \"sensor_customers\", \"signature conversion attempts\", \"signature truncation sums\", \"unregistered hosts\", \"watched channels\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);
@@ -3745,6 +3782,130 @@ mod tests {
             assert_eq!(row.values, MetricMinuteValues::DataStore(values));
         }
         assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    /// Stores something in every family of the alerts and their settings.
+    fn fill_health_families(store: &Store) {
+        let alerts = store.alerts_map();
+        let alert = NewAlert {
+            customer_id: Some(1),
+            level: AlertLevel::Critical,
+            condition: AlertCondition::CpuUsage {
+                host: "host".to_string(),
+                percent: AlertValue::new(97.5),
+            },
+            thresholds: AlertThresholds::default(),
+            last_value: 1,
+            opened: 2,
+        };
+        alerts.open_alert(&alert).unwrap();
+
+        let mut own = HostAlertThresholds::default();
+        let level = (AlertKind::CpuUsage, AlertLevel::Warning);
+        own.levels.insert(level, AlertThreshold::at(50.0));
+        let thresholds = store.alert_thresholds_map();
+        let revision = thresholds.host("host").unwrap().revision;
+        thresholds.set_host("host", &own, revision).unwrap();
+
+        // This also leaves an excluded period.
+        let pause = AlertPause {
+            start: 1,
+            end: 2,
+            reason: "maintenance".to_string(),
+        };
+        let pauses = store.alert_pauses_map();
+        let revision = pauses.get("host", 0).unwrap().revision;
+        pauses.set("host", &pause, revision).unwrap();
+
+        let hosts = store.monitored_hosts_map();
+        hosts.record_unregistered("host", 1).unwrap();
+        hosts.record_component("host", "roxyd", 1).unwrap();
+
+        let channels = store.channels_map();
+        let id = channels.add(1, &channel_fields("line", None)).unwrap();
+        let revision = channels.watched(1).unwrap().revision;
+        channels.set_watched(1, id, true, revision).unwrap();
+    }
+
+    /// A key and its value.
+    type RawRow = (Box<[u8]>, Box<[u8]>);
+
+    /// The rows of each family of the alerts and their settings.
+    fn health_rows(store: &Store) -> Vec<Vec<RawRow>> {
+        let db = store.states.db();
+        HEALTH_FAMILIES
+            .into_iter()
+            .map(|name| {
+                let cf = db.cf_handle(name).unwrap();
+                db.iterator_cf(cf, rocksdb::IteratorMode::Start)
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// A backup without the families of the alerts, as every one of an earlier
+    /// release, is refused by id and as the latest, naming them, and those of the
+    /// running database stay.
+    #[test]
+    fn online_restore_refuses_a_backup_before_the_alerts() {
+        let _permit = acquire_db_permit();
+        let families: Vec<_> = MAP_NAMES
+            .into_iter()
+            .filter(|name| !HEALTH_FAMILIES.contains(name))
+            .collect();
+        assert_eq!(families.len(), MAP_NAMES.len() - HEALTH_FAMILIES.len());
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        put_event(&store);
+        fill_health_families(&store.read().unwrap());
+        let rows = health_rows(&store.read().unwrap());
+        add_backup_with_families(backup.path(), &families);
+        let before = RestoreState::read(&store, data.path(), backup.path());
+
+        let names = HEALTH_FAMILIES.map(|name| format!("\"{name}\""));
+        let expected = format!(
+            "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected \
+             column families [], missing column families [{}]; nothing was restored",
+            names.join(", ")
+        );
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let error = store
+            .write()
+            .unwrap()
+            .restore_from_latest_backup()
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(health_rows(&store.read().unwrap()), rows);
+        assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    /// A backup holds the alerts, their settings and what goes with them, and
+    /// restoring it brings back what was changed since.
+    #[test]
+    fn restoring_a_backup_brings_back_the_alerts_and_their_settings() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        fill_health_families(&store.read().unwrap());
+        let backed_up = health_rows(&store.read().unwrap());
+        assert!(backed_up.iter().all(|rows| !rows.is_empty()));
+        create(&store, true, 3).unwrap();
+        {
+            let store = store.read().unwrap();
+            assert!(store.alerts_map().customer_deletion_step(1).unwrap());
+            store.monitored_hosts_map().remove_host("host", 1).unwrap();
+            store.channels_map().remove_all(1).unwrap();
+            let changed = health_rows(&store);
+            assert!(changed.iter().zip(&backed_up).all(|(a, b)| a != b));
+        }
+
+        restore(&store, Some(1)).unwrap();
+
+        assert_eq!(health_rows(&store.read().unwrap()), backed_up);
     }
 
     /// A backup holds the scenario lists and the statuses with their customers.

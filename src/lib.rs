@@ -111,10 +111,16 @@ pub use self::signature::{
 };
 use self::tables::StateDb;
 pub use self::tables::{
-    AddressAllocationError, Agent, AgentConfig, AgentKind, AgentStatus, AttrCmpKind, BackupConfig,
-    BackupConfigUpdate, BuildSelector, Channel, ChannelError, ChannelFields, ChannelHour,
-    ChannelMember, ChannelSegment, ChannelTable, Cluster, ClusterTimeSeries, ColumnStats,
-    ColumnTimeSeries, ConfigRevisionRecord, CoreComponent, CsvColumnExtra as CsvColumnExtraConfig,
+    AddressAllocationError, Agent, AgentConfig, AgentKind, AgentStatus, Alert, AlertCause,
+    AlertChange, AlertChannelLoss, AlertCloseReason, AlertClosing, AlertCondition, AlertError,
+    AlertEvent, AlertEventKind, AlertFilter, AlertKind, AlertLevel, AlertPause, AlertPauseError,
+    AlertPauseState, AlertPauseTable, AlertPort, AlertPosition, AlertScope, AlertSensor,
+    AlertSensorPort, AlertSetting, AlertSettingChanged, AlertSettingRevision, AlertTable,
+    AlertThreshold, AlertThresholdError, AlertThresholdSet, AlertThresholdTable, AlertThresholds,
+    AlertValue, AlertWorst, AttrCmpKind, BackupConfig, BackupConfigUpdate, BuildSelector, Channel,
+    ChannelError, ChannelFields, ChannelHour, ChannelMember, ChannelSegment, ChannelTable,
+    ClockCause, Cluster, ClusterTimeSeries, ColumnStats, ColumnTimeSeries, ComponentStopCause,
+    ConfigRevisionRecord, CoreComponent, CsvColumnExtra as CsvColumnExtraConfig,
     CustomerDataDeletionJob, CustomerDataDeletionService, CustomerDataDeletionServiceResult,
     CustomerDataDeletionStatus, CustomerDeletionFinished, CustomerDeletionInProgress,
     CustomerReferences, CustomerSensor, CustomerSensorPart, CustomerSensorPeriods,
@@ -188,34 +194,39 @@ pub use self::tables::{
     DaiVerdict, DataStoreHour, DataStoreMinute, DetectionScenarioList,
     DetectionScenarioReplaceOutcome, DetectionScenarioTable, DetectorSourceStatus, DetectorState,
     DetectorStatus, EngineDetectorRef, EngineDocumentError, EngineDocumentRefs,
-    EngineDocumentWrite, EngineExclusionTotal, EngineInstanceState, ExternalService,
-    ExternalServiceConfig, ExternalServiceKind, ExternalServiceStatus, FilesystemHour,
-    HostAddressConflict, HostHour, HostMinute, HostnameInUse, HourPercent, IndexedTable,
-    InstallIntent, InstanceAllocation, InstanceAllocationError, Iterable, LabelDb, LabelDbKind,
+    EngineDocumentWrite, EngineExclusionTotal, EngineInstanceState, ExcludedPeriod,
+    ExcludedPeriodTable, ExclusionCause, ExternalService, ExternalServiceConfig,
+    ExternalServiceKind, ExternalServiceStatus, FilesystemHour, HostAddressConflict,
+    HostAlertThresholds, HostComponent, HostHour, HostMinute, HostStopCause, HostnameInUse,
+    HourPercent, IndexedTable, InstallIntent, InstanceAllocation, InstanceAllocationError,
+    InvalidAlertSettingRevision, InvertedAlertThreshold, Iterable, LabelDb, LabelDbKind,
     LabelDbRule, LabelDbRuleKind, Lifecycle, ListenerBinding, ListenerTransport,
-    ManagedSecretRecord, MarkedMetricHour, MetricCustomerDeletionRun, MetricHour,
-    MetricHourReading, MetricHourValues, MetricMinute, MetricMinuteValues, MetricRetentionRun,
-    MetricSettleOutcome, MetricSource, MetricSourceKind, MetricStoreOutcome, MetricsTable,
+    MAX_ALERT_CHANNELS, MAX_ALERT_PAUSE, ManagedSecretRecord, MarkedMetricHour,
+    MergedAlertThresholds, MetricCustomerDeletionRun, MetricHour, MetricHourReading,
+    MetricHourValues, MetricMinute, MetricMinuteValues, MetricRetentionRun, MetricSettleOutcome,
+    MetricSource, MetricSourceKind, MetricStoreOutcome, MetricsMissingTarget, MetricsTable,
     Model as ModelDigest, ModelIndicator, ModelInstance, ModelMethod, ModelOwner, ModelRun,
-    ModelUse, Network, NetworkListEntry, NetworkListReplaceOutcome, NetworkListSet,
-    NetworkListTable, NetworkUpdate, NewTimeSeriesGenerationPolicy, NewTrainingDefinition, Node,
-    NodeProfile, NodeTable, NodeUpdate, OperationAction, OperationAttempt, OperationCleanupState,
-    OperationFailureKind, OperationOnFailure, OperationOutcome, OperationPhase,
-    OperationRetentionBound, OperationRetryPolicy, OutlierInfo, OutlierInfoKey, OutlierInfoValue,
-    OwnedNetwork, OwnedNetworkSet, OwnedNetworkTable, PacketAttr, PacketHold, PacketHoldError,
-    PacketHoldTable, PolicySite, PolicyState, PolicyUse, PolledMinute, PortAllocation,
-    PortAllocationError, PortHour, PortOwner, PreviousTraining, PreviousTrainingResults,
-    ProtocolPorts, RecordHour, ReplaceOutcome, ReplacedModel, ReportedRunState, RequestKeyError,
-    Response, ResponseKind, RetentionConfig, RetentionConfigUpdate, RoundOutcome, RunId, RunKind,
-    RunState, ScoreCondition, SensorCustomerParts, SensorCustomerTable, SensorHour, SensorMinute,
-    SensorOwnerPart, SensorRole, SentaEndpoint, SentaEndpointActiveList,
-    SentaEndpointActiveListEntry, SentaEndpointActiveListTable, SentaEndpointAddressRoot,
-    SentaEndpointCommand, SentaEndpointCommandState, SentaEndpointCurrentDocument,
-    SentaEndpointCustomer, SentaEndpointDeletionState, SentaEndpointDocumentResult,
-    SentaEndpointDocumentResultKey, SentaEndpointDocumentResultTable,
-    SentaEndpointEnrollmentAttempt, SentaEndpointEnrollmentResult, SentaEndpointError,
-    SentaEndpointEvent, SentaEndpointEventKey, SentaEndpointEventSource, SentaEndpointEventTable,
-    SentaEndpointGigantoEntry, SentaEndpointGigantoEntryTable, SentaEndpointGigantoLastReceived,
+    ModelUse, MonitoredHostTable, Network, NetworkListEntry, NetworkListReplaceOutcome,
+    NetworkListSet, NetworkListTable, NetworkUpdate, NewAlert, NewTimeSeriesGenerationPolicy,
+    NewTrainingDefinition, NoTrafficTarget, Node, NodeProfile, NodeTable, NodeUpdate,
+    OperationAction, OperationAttempt, OperationCleanupState, OperationFailureKind,
+    OperationOnFailure, OperationOutcome, OperationPhase, OperationRetentionBound,
+    OperationRetryPolicy, OutlierInfo, OutlierInfoKey, OutlierInfoValue, OwnedNetwork,
+    OwnedNetworkSet, OwnedNetworkTable, PacketAttr, PacketHold, PacketHoldError, PacketHoldTable,
+    PacketRetentionCause, PausePeriodRefused, PolicySite, PolicyState, PolicyUse, PolledMinute,
+    PortAllocation, PortAllocationError, PortHour, PortOwner, PreviousTraining,
+    PreviousTrainingResults, ProtocolPorts, RecordHour, ReplaceOutcome, ReplacedModel,
+    ReportedRunState, RequestKeyError, Response, ResponseKind, RetentionConfig,
+    RetentionConfigUpdate, RoundOutcome, RunId, RunKind, RunState, ScoreCondition,
+    SensorCustomerParts, SensorCustomerTable, SensorHour, SensorMinute, SensorOwnerPart,
+    SensorRole, SentaEndpoint, SentaEndpointActiveList, SentaEndpointActiveListEntry,
+    SentaEndpointActiveListTable, SentaEndpointAddressRoot, SentaEndpointCommand,
+    SentaEndpointCommandState, SentaEndpointCurrentDocument, SentaEndpointCustomer,
+    SentaEndpointDeletionState, SentaEndpointDocumentResult, SentaEndpointDocumentResultKey,
+    SentaEndpointDocumentResultTable, SentaEndpointEnrollmentAttempt,
+    SentaEndpointEnrollmentResult, SentaEndpointError, SentaEndpointEvent, SentaEndpointEventKey,
+    SentaEndpointEventSource, SentaEndpointEventTable, SentaEndpointGigantoEntry,
+    SentaEndpointGigantoEntryTable, SentaEndpointGigantoLastReceived,
     SentaEndpointGigantoLastReceivedKey, SentaEndpointGigantoLastReceivedTable,
     SentaEndpointGigantoLoss, SentaEndpointGigantoLossKey, SentaEndpointGigantoLossTable,
     SentaEndpointGigantoNode, SentaEndpointInstall, SentaEndpointIpHistory,
@@ -223,14 +234,14 @@ pub use self::tables::{
     SentaEndpointRecoveryKeyDocument, SentaEndpointShellCloseStatement,
     SentaEndpointShellCloseStatementOutcome, SentaEndpointStatusReport,
     SentaEndpointStatusReportTable, SentaEndpointUnenrollRequest,
-    SentaEndpointUnenrollRequestTable, SlotSize, SourceState, StorageHour, Structured,
-    StructuredClusteringAlgorithm, SystemInstallRecord, SystemLogCollector,
+    SentaEndpointUnenrollRequestTable, SlotSize, SourceState, StoppedTarget, StorageHour,
+    Structured, StructuredClusteringAlgorithm, SystemInstallRecord, SystemLogCollector,
     SystemLogCollectorRefusal, SystemLogCollectorTable, Table, Template, TimeSeries,
     TimeSeriesGenerationPolicy, TimeSeriesGenerationPolicyError, TimeSeriesGenerationPolicyUpdate,
     TimeSeriesRange, TopColumnsOfCluster, TopMultimaps, TorExitNode, TrafficFilter, TrainedWith,
     TrainingDefinition, TrainingDefinitionUpdate, TriagePolicyInput, TrustedDomain,
-    TrustedUserAgent, UniqueKey, Unstructured, UnstructuredClusteringAlgorithm, ValueKind,
-    WindowSize, dai_network_digest, metric_hour_end, sensor_name, sensor_role,
+    TrustedUserAgent, UniqueKey, UnregisteredHost, Unstructured, UnstructuredClusteringAlgorithm,
+    ValueKind, WindowSize, dai_network_digest, metric_hour_end, sensor_name, sensor_role,
 };
 pub use self::time_series_type::{TimeSeriesType, time_series_type, time_series_types};
 pub use self::top_n::*;
@@ -876,7 +887,7 @@ impl Store {
     ///
     /// The table does not check that the sensors of a channel belong to its
     /// customer; a caller that needs this must check it. See [`ChannelTable`]
-    /// for the rules for members.
+    /// for the rules for members and for the channels that are watched for alerts.
     #[must_use]
     // `StateDb::open` creates the column families the table opens, so the
     // getter's `expect` cannot fire on an opened store.
@@ -911,6 +922,65 @@ impl Store {
     #[allow(clippy::missing_panics_doc)]
     pub fn metrics_map(&self) -> MetricsTable<'_> {
         self.states.metrics()
+    }
+
+    /// Returns the alerts of the sensors, hosts, Data Stores and watched channels,
+    /// with their events.
+    ///
+    /// The table does not judge values and does not check who may see an alert. See
+    /// [`AlertTable`] for the numbers, the events and what the caller has to do.
+    #[must_use]
+    // `StateDb::open` creates the column families the table opens, so the
+    // getter's `expect` cannot fire on an opened store.
+    #[allow(clippy::missing_panics_doc)]
+    pub fn alerts_map(&self) -> AlertTable<'_> {
+        self.states.alerts()
+    }
+
+    /// Returns the alert thresholds of the installation and of each host.
+    ///
+    /// See [`AlertThresholdTable`] for the defaults and the allowed values.
+    #[must_use]
+    // `StateDb::open` creates the column families the table opens, so the
+    // getter's `expect` cannot fire on an opened store.
+    #[allow(clippy::missing_panics_doc)]
+    pub fn alert_thresholds_map(&self) -> AlertThresholdTable<'_> {
+        self.states.alert_thresholds()
+    }
+
+    /// Returns the pauses of the alerts of each host.
+    ///
+    /// The table also records when a pause was in effect, for
+    /// [`Store::excluded_periods_map`].
+    #[must_use]
+    // `StateDb::open` creates the column families the table opens, so the
+    // getter's `expect` cannot fire on an opened store.
+    #[allow(clippy::missing_panics_doc)]
+    pub fn alert_pauses_map(&self) -> AlertPauseTable<'_> {
+        self.states.alert_pauses()
+    }
+
+    /// Returns the periods of each host that later calculations leave out, because its
+    /// alerts were paused or a larger cause was present.
+    #[must_use]
+    // `StateDb::open` creates the column families the table opens, so the
+    // getter's `expect` cannot fire on an opened store.
+    #[allow(clippy::missing_panics_doc)]
+    pub fn excluded_periods_map(&self) -> ExcludedPeriodTable<'_> {
+        self.states.excluded_periods()
+    }
+
+    /// Returns the hosts that were seen but are not registered as a node, and the
+    /// components that have run on each host.
+    ///
+    /// [`MonitoredHostTable::remove_host`] removes a host from these and from the
+    /// settings of the alerts.
+    #[must_use]
+    // `StateDb::open` creates the column families the table opens, so the
+    // getter's `expect` cannot fire on an opened store.
+    #[allow(clippy::missing_panics_doc)]
+    pub fn monitored_hosts_map(&self) -> MonitoredHostTable<'_> {
+        self.states.monitored_hosts()
     }
 
     /// Returns the history of the customer of each sensor name, which tells to
