@@ -38,9 +38,7 @@ adds this section with `enabled = true` for catalog raw-event centroid clusterin
 types. Older engines can reject the whole completed configuration document.
 
 Custom definitions receive no detection models, including `ClusterNovelty` and
-`EmergingPattern`. Their type reference does not record a clustering approach,
-so there is no custom centroid detection-model list to extend. Offering detection
-models to custom definitions requires a separate maintainer design decision.
+`EmergingPattern`.
 
 ## Country Codes At Ingestion
 
