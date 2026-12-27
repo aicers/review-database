@@ -2257,6 +2257,7 @@ mod tests {
         for (section, body) in [
             ("cluster_novelty", CLUSTER_NOVELTY),
             ("repeated_outlier", REPEATED_OUTLIER),
+            ("emerging_pattern", EMERGING_PATTERN),
         ] {
             let document = format!("{}{body}", detector(URL_PROFILE));
             let error = apply(&document).unwrap_err();
@@ -2280,16 +2281,16 @@ mod tests {
                 "{section}"
             );
         }
-        // Both, among allowed sections that are kept.
+        // All three, among allowed sections that are kept.
         let document = format!(
-            "{}{FAR_OUTLIER}{REPEATED_OUTLIER}{CLUSTER_NOVELTY}{CLUSTER_INFLOW_SURGE}",
+            "{}{FAR_OUTLIER}{REPEATED_OUTLIER}{CLUSTER_NOVELTY}{CLUSTER_INFLOW_SURGE}{EMERGING_PATTERN}",
             detector(URL_PROFILE)
         );
         assert!(apply(&document).is_err());
         assert_eq!(
             recomplete(&document).as_deref(),
             Ok(format!(
-                "{}{FAR_OUTLIER}{CLUSTER_INFLOW_SURGE}\n{SOURCE_CONCENTRATED_OUTLIER}\n{EMERGING_PATTERN}",
+                "{}{FAR_OUTLIER}{CLUSTER_INFLOW_SURGE}\n{SOURCE_CONCENTRATED_OUTLIER}",
                 detector(URL_PROFILE)
             )
             .as_str())
