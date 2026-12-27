@@ -40,6 +40,25 @@ types. Older engines can reject the whole completed configuration document.
 Custom definitions receive no detection models, including `ClusterNovelty` and
 `EmergingPattern`.
 
+## Semi-supervised Engine Compatibility
+
+Completing a Semi-supervised Engine document adds the missing
+`periodic_connections`, `large_outbound_transfer`, `new_destination_upload`,
+`remote_execution_first_seen`, `remote_admin_first_seen`, `remote_admin_fan_out`,
+`listed_address_logon` and `roasted_account_logon` sections with `enabled = true`.
+An engine that reads a completed document must know all eight sections. Explicit
+`enabled = false` values are preserved.
+
+## Stored Data Compatibility
+
+The upgrade to `review-protocol` 0.61.0 changes the stored forms of
+`Kerberoasting` detections and signature status reports. Previously stored rows
+of these types no longer decode. There is no migration or reader for their
+earlier formats, and the database format and compatibility markers are unchanged.
+A previously stored signature status report can cause the entire
+`signature_statuses()` listing to fail until a new report replaces that row;
+each instance with an old report must report again.
+
 ## Country Codes At Ingestion
 
 Open an IP2Location database in the caller application and pass it to
