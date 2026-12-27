@@ -30,6 +30,13 @@ flexible database interface for efficient data management.
 - Data Analysis: Support for outlier detection, time series analysis, and
   statistical computations
 
+## EmergingPattern Engine Compatibility
+
+The server using this crate must be released together with an engine that
+understands `detectors.detection_models.emerging_pattern`. Detector completion
+adds this section with `enabled = true` for raw-event centroid clustering types.
+Older engines can reject the whole completed configuration document.
+
 ## Country Codes At Ingestion
 
 Open an IP2Location database in the caller application and pass it to
