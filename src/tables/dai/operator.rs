@@ -43,9 +43,10 @@ use super::{
     customer_key,
     device::{
         Activity, AliasReason, AliasRow, ChangeKind, ChangeReason, ChangeSource, DeviceEdits,
-        DeviceRow, FixedIpRow, Identifier, IdentifierKind, IdentifierRow, Origin, SeenTimes,
-        ServiceRow, Verdict, address_key, alias_key, decode_device_binding_key, decode_service_key,
-        decode_software_key, device_prefix, service_key, software_key, valid_mac,
+        DeviceRow, FixedIpEndRow, FixedIpRow, Identifier, IdentifierKind, IdentifierRow, Origin,
+        SeenTimes, ServiceRow, Verdict, address_key, alias_key, decode_device_binding_key,
+        decode_service_key, decode_software_key, device_prefix, fixed_ip_end_key, service_key,
+        software_key, valid_mac,
     },
 };
 use crate::{
@@ -913,6 +914,15 @@ impl Dai<'_> {
 
         for (site, ip) in held_fixed.difference(&row.fixed_ips) {
             Self::delete_row(txn, &self.fixed_ips, &address_key(customer, site, *ip))?;
+            // What the address sent until now is not of a device that had it before.
+            let key = fixed_ip_end_key(customer, site, *ip, device);
+            let end = Self::get_row::<FixedIpEndRow>(txn, &self.fixed_ip_ends, &key)?;
+            Self::put_row(
+                txn,
+                &self.fixed_ip_ends,
+                &key,
+                &end.map_or(now, |end| end.max(now)),
+            )?;
         }
         for (site, ip) in row.fixed_ips.difference(&held_fixed) {
             Self::put_row(

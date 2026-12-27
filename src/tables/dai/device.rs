@@ -994,6 +994,12 @@ pub(crate) struct ChangeReason {
 /// device with a `dai devices` row.
 pub(crate) type FixedIpRow = Uuid;
 
+/// The stored value of a `dai fixed ip ends` row, keyed by (customer, site, IP, device)
+/// as [`fixed_ip_end_key`] encodes it: the latest time until which the address was fixed
+/// for the device, when an import took it away. The device is that of the import; if it
+/// was merged since, `dai device aliases` has the current one.
+pub(crate) type FixedIpEndRow = i64;
+
 /// The JSON text of no value.
 const JSON_NULL: &str = "null";
 
@@ -1113,6 +1119,28 @@ pub(super) fn identifier_key(customer: u32, id: &Identifier) -> Vec<u8> {
 /// the last two.
 pub(super) fn address_key(customer: u32, site: &str, ip: IpAddr) -> Vec<u8> {
     KeyWriter::default().u32(customer).str(site).ip(ip).finish()
+}
+
+/// Returns the key of the `dai fixed ip ends` row of `device`, which starts with the
+/// [`address_key`] of the address.
+pub(super) fn fixed_ip_end_key(customer: u32, site: &str, ip: IpAddr, device: Uuid) -> Vec<u8> {
+    KeyWriter::default()
+        .u32(customer)
+        .str(site)
+        .ip(ip)
+        .uuid(device)
+        .finish()
+}
+
+/// Returns the device in the key of a `dai fixed ip ends` row.
+pub(super) fn fixed_ip_end_device(key: &[u8]) -> Result<Uuid> {
+    let mut reader = KeyReader::new(key);
+    reader.u32()?;
+    reader.str()?;
+    reader.ip()?;
+    let device = reader.uuid()?;
+    reader.finish()?;
+    Ok(device)
 }
 
 pub(super) fn binding_key(customer: u32, site: &str, ip: IpAddr, start: i64) -> Vec<u8> {

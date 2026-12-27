@@ -30,7 +30,9 @@
 //!   rows deleted of other sensors and kinds.
 //! - Deleting the expired summaries visits at most
 //!   [`SUMMARIES_VISITED_PER_STEP`] rows in a step and deletes at most
-//!   [`SUMMARIES_DELETED_PER_STEP`].
+//!   [`SUMMARIES_DELETED_PER_STEP`]. Deleting the expired rows of `dai ip sent`
+//!   is bounded the same way, by [`SENT_VISITED_PER_STEP`] and
+//!   [`SENT_DELETED_PER_STEP`].
 //! - Every other rule is one step.
 //!
 //! The place moves on only after a transaction has committed, so a step that
@@ -76,6 +78,10 @@ const OBSERVATIONS_PER_STEP: usize = 25_000;
 const SUMMARIES_VISITED_PER_STEP: usize = 200_000;
 /// The most expired observation summaries one step of a run deletes.
 const SUMMARIES_DELETED_PER_STEP: usize = 50_000;
+/// The most rows of `dai ip sent` one step of a run visits.
+const SENT_VISITED_PER_STEP: usize = 100_000;
+/// The most expired rows of `dai ip sent` one step of a run deletes.
+const SENT_DELETED_PER_STEP: usize = 10_000;
 
 /// One run of retention, made step by step.
 ///
@@ -128,6 +134,8 @@ pub(super) struct StepLimits {
     pub(super) folded: usize,
     /// The expired summaries looked for.
     pub(super) summaries: ExpiryLimits,
+    /// The expired rows of `dai ip sent` looked for.
+    pub(super) sent: ExpiryLimits,
 }
 
 impl Default for StepLimits {
@@ -137,6 +145,10 @@ impl Default for StepLimits {
             summaries: ExpiryLimits {
                 visited: SUMMARIES_VISITED_PER_STEP,
                 deleted: SUMMARIES_DELETED_PER_STEP,
+            },
+            sent: ExpiryLimits {
+                visited: SENT_VISITED_PER_STEP,
+                deleted: SENT_DELETED_PER_STEP,
             },
         }
     }
@@ -170,7 +182,9 @@ pub(super) enum Place {
     /// the first.
     Summaries(Option<Vec<u8>>),
     IpActivity,
-    IpSent,
+    /// The expired rows of `dai ip sent`, with the first key not visited yet; `None`
+    /// before the first.
+    IpSent(Option<Vec<u8>>),
     RecordGaps,
     Gaps,
     HostRows,
@@ -306,12 +320,20 @@ impl Dai<'_> {
                 self.delete_expired(&self.ip_activity, starts, |value| {
                     Ok(super::super::deserialize::<ActivityRow>(value)?.last_seen)
                 })?;
-                Place::IpSent
+                Place::IpSent(None)
             }
-            Place::IpSent => {
-                self.delete_expired(&self.ip_sent, starts, |value| {
-                    super::super::deserialize::<i64>(value)
-                })?;
+            Place::IpSent(from) => {
+                if !self.delete_next_where(
+                    &self.ip_sent,
+                    run.limits.sent,
+                    from,
+                    |_| Ok(()),
+                    |(), key, value| {
+                        Ok(super::super::deserialize::<i64>(value)? < starts.of_key(key)?)
+                    },
+                )? {
+                    return Ok(false);
+                }
                 Place::RecordGaps
             }
             Place::RecordGaps => {
@@ -419,10 +441,33 @@ impl Dai<'_> {
         limits: ExpiryLimits,
         from: &mut Option<Vec<u8>>,
     ) -> Result<bool> {
-        let expired = |sensors: &CustomerSensors, key: &[u8], value: &[u8]| -> Result<bool> {
-            Ok(time(value)? < starts.of_sensor_key(sensors, key)?)
-        };
-        let sensors = self.read(|txn| self.customer_sensors_in(txn))?;
+        self.delete_next_where(
+            map,
+            limits,
+            from,
+            |txn| self.customer_sensors_in(txn),
+            |sensors, key, value| Ok(time(value)? < starts.of_sensor_key(sensors, key)?),
+        )
+    }
+
+    /// Deletes the rows of `map` that `expired` selects, from the key `from` on, or from
+    /// the first row without one, until `limits` are reached.
+    ///
+    /// `expired` is given what `known` reads, once for the scan and again in each
+    /// transaction, where each row is read for update and checked again before it is
+    /// deleted.
+    ///
+    /// Returns whether it came to the end of the table. If it did not, or if it
+    /// fails, `from` is where to go on.
+    fn delete_next_where<K>(
+        &self,
+        map: &Map<'_>,
+        limits: ExpiryLimits,
+        from: &mut Option<Vec<u8>>,
+        known: impl Fn(&Txn<'_>) -> Result<K>,
+        expired: impl Fn(&K, &[u8], &[u8]) -> Result<bool>,
+    ) -> Result<bool> {
+        let known_now = self.read(&known)?;
         let mut opts = ReadOptions::default();
         if let Some(from) = from.as_deref() {
             opts.set_iterate_lower_bound(from);
@@ -434,7 +479,7 @@ impl Dai<'_> {
         for entry in self.db.iterator_cf_opt(map.cf, opts, IteratorMode::Start) {
             let (key, value) = entry.context("cannot read DAI tables")?;
             visited += 1;
-            let is_expired = expired(&sensors, &key, &value)?;
+            let is_expired = expired(&known_now, &key, &value)?;
             let after = key_after(&key);
             if is_expired {
                 keys.push(key);
@@ -448,9 +493,9 @@ impl Dai<'_> {
         run_sensor_rows_scanned_hook(self.db);
         for chunk in keys.chunks(ROWS_PER_TRANSACTION) {
             self.write(|txn| {
-                let sensors = self.customer_sensors_in(txn)?;
+                let known = known(txn)?;
                 for key in chunk {
-                    Self::delete_if(txn, map, key, |key, value| expired(&sensors, key, value))?;
+                    Self::delete_if(txn, map, key, |key, value| expired(&known, key, value))?;
                 }
                 Ok(())
             })?;
@@ -1025,13 +1070,13 @@ thread_local! {
     pub(super) static OBSERVATIONS_VISITED: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
     /// A hook the tests run once, in the thread that set it, in the next
-    /// expiry of a table keyed by sensor or deletion of unfinished sends in that
+    /// expiry made in bounded parts or deletion of unfinished sends in that
     /// thread, right after its scan and before the transactions that delete rows.
     static SENSOR_ROWS_SCANNED: std::cell::RefCell<Option<super::TestHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Sets the hook the next expiry of a table keyed by sensor, or deletion of
+/// Sets the hook the next expiry made in bounded parts, or deletion of
 /// unfinished sends, in this thread runs after its scan.
 #[cfg(test)]
 pub(super) fn set_sensor_rows_scanned_hook(hook: super::TestHook) {

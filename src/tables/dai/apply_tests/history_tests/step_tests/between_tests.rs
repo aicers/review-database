@@ -550,6 +550,7 @@ fn two_runs_in_two_threads_fold_and_delete_each_row_once() {
                         visited: 7,
                         deleted: 3,
                     },
+                    ..StepLimits::default()
                 };
                 let mut run = DaiRetentionRun::with_limits(NOON, limits);
                 start.wait();

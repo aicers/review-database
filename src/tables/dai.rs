@@ -84,7 +84,7 @@
 //! - `dai range ignores`: the ranges each customer ignores, keyed by
 //!   (customer, range).
 //!
-//! Twenty-one more hold the devices that slot application derives from the
+//! Twenty-two more hold the devices that slot application derives from the
 //! pending observations and the operator operations change; see `device`
 //! (their rows and the IP state lock), `binding` (the binding rules),
 //! `apply` (slot application), `operator` (import, merge, split, state
@@ -103,6 +103,8 @@
 //!   applied there;
 //! - `dai fixed ips`: the device an operator fixed at a (customer, site,
 //!   IP);
+//! - `dai fixed ip ends`: until when each device an operator no longer fixes at a
+//!   (customer, site, IP) was, keyed by these and the device;
 //! - `dai conflicts`: the devices that claimed a strong identifier another
 //!   device holds, with the state operators gave the conflict (see
 //!   `conflict`);
@@ -1877,6 +1879,7 @@ pub(crate) struct Dai<'d> {
     evidence: Map<'d>,
     ip_state: Map<'d>,
     fixed_ips: Map<'d>,
+    fixed_ip_ends: Map<'d>,
     conflicts: Map<'d>,
     services: Map<'d>,
     fingerprints: Map<'d>,
@@ -2005,6 +2008,7 @@ impl<'d> Dai<'d> {
             evidence: Map::open(db, super::DAI_EVIDENCE)?,
             ip_state: Map::open(db, super::DAI_IP_STATE)?,
             fixed_ips: Map::open(db, super::DAI_FIXED_IPS)?,
+            fixed_ip_ends: Map::open(db, super::DAI_FIXED_IP_ENDS)?,
             conflicts: Map::open(db, super::DAI_CONFLICTS)?,
             services: Map::open(db, super::DAI_SERVICES)?,
             fingerprints: Map::open(db, super::DAI_DHCP_FINGERPRINTS)?,

@@ -421,6 +421,9 @@ pub(super) const DAI_EVIDENCE: &str = "dai evidence";
 pub(super) const DAI_IP_STATE: &str = "dai ip state";
 /// The device fixed at each site and IP address of each customer.
 pub(super) const DAI_FIXED_IPS: &str = "dai fixed ips";
+/// Until when a site and IP address of each customer was fixed for each device it is
+/// no longer fixed for.
+pub(super) const DAI_FIXED_IP_ENDS: &str = "dai fixed ip ends";
 /// The devices that claimed each strong identifier held by another one.
 pub(super) const DAI_CONFLICTS: &str = "dai conflicts";
 /// The services of each device.
@@ -756,7 +759,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 218] = [
+pub(crate) const MAP_NAMES: [&str; 219] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -874,6 +877,7 @@ pub(crate) const MAP_NAMES: [&str; 218] = [
     DAI_EVIDENCE,
     DAI_IP_STATE,
     DAI_FIXED_IPS,
+    DAI_FIXED_IP_ENDS,
     DAI_CONFLICTS,
     DAI_SERVICES,
     DAI_SOFTWARE_STRINGS,

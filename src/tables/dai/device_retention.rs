@@ -35,10 +35,10 @@ use super::{
     customer_key,
     device::{
         Activity, AliasRow, BindingRow, ChangeEntry, ChangeSource, DeviceEdits, DeviceRow,
-        EvidenceRow, Identifier, IdentifierRow, IpStateLock, NameSource, OrderKey, address_key,
-        binding_key, decode_address_key, decode_binding_key, decode_device_binding_key,
-        decode_device_key, decode_evidence_key, decode_identifier_key, device_binding_key,
-        resolver_point_key,
+        EvidenceRow, FixedIpEndRow, Identifier, IdentifierRow, IpStateLock, NameSource, OrderKey,
+        address_key, binding_key, decode_address_key, decode_binding_key,
+        decode_device_binding_key, decode_device_key, decode_evidence_key, decode_identifier_key,
+        device_binding_key, resolver_point_key,
     },
     host_evidence::decode_host_evidence_key,
     retention::HistoryStarts,
@@ -159,6 +159,11 @@ impl Dai<'_> {
         self.apply_duid_retention(now, starts)?;
         self.expire_duid_sightings(now)?;
         self.delete_ended_bindings(starts)?;
+        // After the bindings that ended before these, whose devices they concern, and
+        // before the aliases, by which their devices are found.
+        self.delete_expired(&self.fixed_ip_ends, starts, |value| {
+            super::super::deserialize::<FixedIpEndRow>(value)
+        })?;
         self.delete_old_evidence(starts)?;
         self.delete_old_host_evidence(starts)?;
         self.delete_expired(&self.aliases, starts, |value| {
@@ -624,6 +629,7 @@ impl Dai<'_> {
         self.delete_customer_addresses(customer_id)?;
         for map in [
             &self.fixed_ips,
+            &self.fixed_ip_ends,
             &self.conflicts,
             &self.services,
             &self.software,

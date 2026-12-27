@@ -586,6 +586,66 @@ fn a_time_counts_as_far_as_the_address_was_that_of_the_device() {
 }
 
 #[test]
+fn an_address_that_was_fixed_for_another_device_is_not_heard_for_the_earlier_one() {
+    let f = watching();
+    configure(&f.store, |c| c.device_silent.hours = 1).unwrap();
+    f.watch(A, NOW);
+    let device = f.add_critical([1])[0];
+    let site = f.first_site();
+    // Sets the addresses fixed for the device of `asset` at `time`.
+    let fix = |asset: &str, addrs: &[&str], time: i64| -> Uuid {
+        let row = DaiImportRow {
+            asset_id: asset.to_string(),
+            fixed_ips: addrs.iter().map(|a| (site.clone(), ip(a))).collect(),
+            ..DaiImportRow::default()
+        };
+        match f.dai().import_devices(CUSTOMER, &[row], &time).unwrap()[0] {
+            DaiImportOutcome::Created { device } | DaiImportOutcome::Updated { device } => device,
+            ref other => panic!("{other:?}"),
+        }
+    };
+    let bind = || {
+        f.clear_bindings();
+        f.bind_on(device, &site, ADDR, ago(100), Some(ago(60)));
+    };
+    bind();
+    f.hear(A, &site, ADDR, ago(50));
+
+    // Taken away before the binding ended.
+    fix("early", &[ADDR], ago(90));
+    fix("early", &[], ago(70));
+    assert_eq!(last_heard(&f, device), Some(ago(50)));
+
+    // The other one had it from two hours after the end on, and sent something.
+    let other = fix("other", &[ADDR], ago(58));
+    assert_eq!(last_heard(&f, device), Some(ago(60)));
+    f.evaluate_checks(NOW);
+    let (match_before, reports) = (f.silence(device), f.silences_reported());
+    assert!(match_before.is_some());
+    // Once it is taken away, and also if it was given and taken again, nothing changes.
+    fix("other", &["10.0.0.2"], ago(40));
+    f.evaluate_checks(NOW + 1);
+    assert_eq!(f.silence(device), match_before);
+    assert_eq!(f.silences_reported(), reports);
+    assert_eq!(last_heard(&f, device), Some(ago(60)));
+    fix("other", &[ADDR], ago(30));
+    fix("other", &[], ago(20));
+    assert_eq!(last_heard(&f, device), Some(ago(60)));
+
+    // It turns out to be the same device. The merge decides the bindings anew.
+    let context = DaiDeviceContextEdit::default();
+    f.store
+        .merge_dai_devices(CUSTOMER, device, &[other], &context)
+        .unwrap();
+    bind();
+    assert_eq!(last_heard(&f, device), Some(ago(50)));
+    // Of two that lost it, one that is another device counts.
+    fix("third", &[ADDR], ago(19));
+    fix("third", &[], ago(18));
+    assert_eq!(last_heard(&f, device), Some(ago(60)));
+}
+
+#[test]
 fn the_same_address_at_two_sites_is_two_addresses() {
     let f = watching();
     configure(&f.store, |c| c.device_silent.hours = 1).unwrap();

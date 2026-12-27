@@ -15,7 +15,9 @@ use super::super::change_feed::{FeedRow, feed_key};
 use super::super::coverage::daily_key;
 use super::super::cursor::CursorRow;
 use super::super::cut_slot::{CutSlotRow, cut_slot_key};
-use super::super::device::{EarlierOwner, Origin, alias_key, change_key, software_key};
+use super::super::device::{
+    EarlierOwner, Origin, alias_key, change_key, fixed_ip_end_key, software_key,
+};
 use super::super::ip_sent::ip_sent_key;
 use super::super::netbios::{AccountAliasRow, LearnedRealm, RealmsRow, account_alias_key};
 use super::super::observation::{
@@ -229,6 +231,11 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
         (
             tables::DAI_IP_SENT,
             ip_sent_key(customer, "site", addr, E),
+            serialize(&time).unwrap(),
+        ),
+        (
+            tables::DAI_FIXED_IP_ENDS,
+            fixed_ip_end_key(customer, "site", addr, id(2)),
             serialize(&time).unwrap(),
         ),
         (

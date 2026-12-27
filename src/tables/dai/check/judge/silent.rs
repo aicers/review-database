@@ -20,7 +20,9 @@ use crate::{
     tables::dai::{
         Dai, DaiCheckReason, DaiCriticality, DaiNotJudgedReason, DaiRead, SensorSite, Snapshot,
         cursor::DAY,
-        device::{FixedIpRow, address_key},
+        device::{
+            AliasRow, FixedIpEndRow, FixedIpRow, address_key, alias_key, fixed_ip_end_device,
+        },
         sensor_only,
         sensor_owner::SensorOwners,
     },
@@ -113,7 +115,8 @@ struct Address {
     /// The sensors that heard it, each with the latest time.
     sent: Vec<(String, i64)>,
     /// Until when another device had it: the latest effective end of a binding of
-    /// another one, or the end of time if it is fixed for one. `None` if none had it.
+    /// another one, or time until which it was fixed for one, or the end of time if it
+    /// still is. `None` if none had it.
     others_until: Option<i64>,
 }
 
@@ -277,8 +280,25 @@ impl<R: DaiRead + ?Sized> Judge<'_, '_, R> {
                 .filter(|(_, binding)| binding.device != device)
                 .map(|(_, binding)| binding.effective_end())
                 .max()
+                .max(self.fixed_for_others_until(device, &key)?)
         };
         Ok(Address { sent, others_until })
+    }
+
+    /// Returns the latest time until which the address of the key `address` was fixed for
+    /// a device other than `device` that it no longer is fixed for.
+    fn fixed_for_others_until(&self, device: Uuid, address: &[u8]) -> Result<Option<i64>> {
+        let mut until = None;
+        for (key, value) in Dai::scan(&self.dai.fixed_ip_ends, self.reader, address)? {
+            let holder = fixed_ip_end_device(&key)?;
+            let alias = alias_key(self.run.customer, holder);
+            let merged: Option<AliasRow> = Dai::value_in(self.reader, &self.dai.aliases, &alias)?;
+            if merged.map_or(holder, |alias| alias.current) != device {
+                let end: FixedIpEndRow = super::super::super::super::deserialize(&value)?;
+                until = until.max(Some(end));
+            }
+        }
+        Ok(until)
     }
 }
 

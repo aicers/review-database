@@ -2848,7 +2848,9 @@
 //!   binding also ends when its evidence is no longer renewed, while the device goes on
 //!   sending, so the end alone does not tell that the device is gone. One address at two
 //!   sites is two addresses.
-//! - A fixed address counts for the whole time.
+//! - A fixed address counts for the whole time. Until when an address was fixed for a
+//!   device that an import took it from is kept in `dai fixed ip ends`, as long as the
+//!   history period, so another device has had it also after that.
 //!
 //! **How long a sensor has watched** since a time is the time from then to its *watched
 //! end*, the earliest of its last record time and its cursors of O34 and O7, without the
@@ -2941,7 +2943,7 @@
 //! show the checks of a device do. Deleting those rows of the `dai check settings` table
 //! once, when updating, and saving the settings again resolves this. A customer that never
 //! saved any has no such row. An online restore refuses an older backup, which lacks the
-//! two tables of `DeviceSilent`.
+//! three tables of `DeviceSilent`.
 //!
 //! # Coverage
 //!
@@ -4233,7 +4235,8 @@ impl Store {
     /// included, and IP states, one
     /// address at a time, in transactions that read the address's IP state
     /// for update before its bindings and evidence and write it, so a writer
-    /// of the address racing the deletion conflicts; its fixed IPs,
+    /// of the address racing the deletion conflicts; its fixed IPs, the times until
+    /// which others were fixed,
     /// conflicts, services, software strings, DHCP fingerprints, observed
     /// attributes, device classifications and device changes; its change
     /// feed with the feed's last number; its O20 (ARP) and O37 (neighbor
@@ -4514,6 +4517,8 @@ impl Store {
     /// - folds at most 25,000 old observations, all of one sensor and kind;
     /// - or visits at most 200,000 observation summaries and deletes at most
     ///   50,000 of them;
+    /// - or visits at most 100,000 of the times of what addresses last sent and deletes
+    ///   at most 10,000 of them;
     /// - or applies one of the other rules, or a group of them, as a whole.
     ///
     /// It commits in several transactions, each row's change atomic. Where the
@@ -4636,7 +4641,8 @@ impl Store {
     ///    placed it: a VDI that is reset at each start leaves a new endpoint id
     ///    behind every time;
     /// 4. deletes, when their time is longer ago than the history period: the
-    ///    ended bindings (by end) with their reverse index rows; the evidence
+    ///    ended bindings (by end) with their reverse index rows; the times until
+    ///    which addresses were fixed for devices an import took them from; the evidence
     ///    (by last seen), except binding evidence and "ARP exclusion end" rows
     ///    at or after the start of a stored binding of its (site, IP) that has
     ///    no end or ended within the period, which a recomputation may still
@@ -5394,7 +5400,8 @@ impl Store {
     /// (its bindings stay, and the MAC belongs to no device from the import
     /// time until a device next takes it), unless an endpoint of the device
     /// reported it in the last 30 days, which would bring it back, and a fixed
-    /// IP it does not list is deleted. Its observed names stay. Of the tags, the owner, the
+    /// IP it does not list is deleted, and only until when it was fixed is kept. Its
+    /// observed names stay. Of the tags, the owner, the
     /// criticality and the memo, one the row does not have keeps what the
     /// device has, one that is given but empty clears it, and any other
     /// replaces it, the tags as a whole. A nonempty `machine_account`
