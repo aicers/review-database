@@ -52,6 +52,18 @@ pub struct SensorCustomerParts {
     pub registered_since: Option<i64>,
 }
 
+/// A part of a time range in which a sensor name had one owner, as
+/// [`SensorCustomerTable::owners`] returns it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SensorOwnerPart {
+    /// The times of the part, with its start included and its end excluded, in
+    /// nanoseconds since 1970 (UTC). It is not empty.
+    pub times: Range<i64>,
+    /// The customer the name belonged to, or `None` if it belonged to nobody:
+    /// the time was closed, or before the name was registered.
+    pub customer_id: Option<u32>,
+}
+
 /// A sensor that a customer has or had, and when, as
 /// [`Store::sensors_of_customer`](crate::Store::sensors_of_customer) returns
 /// it.
@@ -242,6 +254,10 @@ pub(super) struct SensorHost {
 /// who asks or whether the sensor still belongs to the customer: one that no
 /// longer has the sensor is still given the parts of the time in which it had
 /// it. Its records of that time stay open to it, but the packets do not.
+///
+/// [`owners`](Self::owners) tells who had a name over a time range, for a caller
+/// that acts for no customer. The one-hour rows of the metrics of a sensor are
+/// computed by it; see [`MetricsTable`](crate::MetricsTable).
 ///
 /// [`parts`](Self::parts) answers for one name, and
 /// [`Store::sensors_of_customer`](crate::Store::sensors_of_customer) for every
@@ -440,6 +456,73 @@ impl<'d> SensorCustomerTable<'d> {
         sensor: &str,
         range: Range<i64>,
     ) -> Result<SensorCustomerParts> {
+        let history = self.history_of(sensor)?;
+        let parts = parts_of(&history, customer_id)
+            .into_iter()
+            .filter_map(|part| {
+                let start = part
+                    .start
+                    .map_or(range.start, |start| start.max(range.start));
+                let end = part.end.map_or(range.end, |end| end.min(range.end));
+                (start < end).then_some(start..end)
+            })
+            .collect();
+        Ok(SensorCustomerParts {
+            parts,
+            registered_since: registered_since(&history),
+        })
+    }
+
+    /// Returns who owned the sensor name `sensor` in `range`, its start included
+    /// and its end excluded: the parts of the range in order of time, each with
+    /// its customer or none.
+    ///
+    /// The times are in nanoseconds since 1970 (UTC). The parts cover the whole
+    /// range, and two that touch have different owners. A range that is empty, or
+    /// ends before it starts, has no parts.
+    ///
+    /// The time before the name was registered has no customer, and neither has
+    /// closed time; the two are not told apart, so where they touch they are one
+    /// part. A name without an entry is judged as in [`parts`](Self::parts): it
+    /// belongs, for all time, to the customer whose node gives it, and to nobody
+    /// if no node gives it or nodes of two customers do. For every customer, the
+    /// parts with its ID are those that [`parts`](Self::parts) returns.
+    ///
+    /// The answer names every customer that had the sensor. A caller that answers
+    /// a customer uses [`parts`](Self::parts), which names no other.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails or a stored record cannot be
+    /// decoded.
+    pub fn owners(&self, sensor: &str, range: Range<i64>) -> Result<Vec<SensorOwnerPart>> {
+        let history = self.history_of(sensor)?;
+        // The unregistered time comes first; it is empty if the first entry holds
+        // from the beginning of time.
+        let starts = iter::once((BEGINNING, None))
+            .chain(history.iter().map(|entry| (entry.time, entry.customer_id)));
+        let ends = history
+            .iter()
+            .map(|entry| entry.time)
+            .chain(iter::once(i64::MAX));
+        let mut parts: Vec<SensorOwnerPart> = Vec::new();
+        for ((start, customer_id), end) in starts.zip(ends) {
+            let times = start.max(range.start)..end.min(range.end);
+            if times.is_empty() {
+                continue;
+            }
+            match parts.last_mut() {
+                Some(last) if last.customer_id == customer_id => last.times.end = times.end,
+                _ => parts.push(SensorOwnerPart { times, customer_id }),
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Returns the history of the sensor name `sensor`. That of a name without an
+    /// entry is one entry from the beginning of time for the customer whose nodes
+    /// give it, or empty if no node or nodes of two customers do.
+    fn history_of(&self, sensor: &str) -> Result<Vec<Entry>> {
         // The history and the nodes are read as of one moment.
         let snapshot = self.map.db.snapshot();
         let mut history = snapshot
@@ -459,21 +542,7 @@ impl<'d> SensorCustomerTable<'d> {
                 history.extend(customers.into_iter().map(from_beginning));
             }
         }
-
-        let parts = parts_of(&history, customer_id)
-            .into_iter()
-            .filter_map(|part| {
-                let start = part
-                    .start
-                    .map_or(range.start, |start| start.max(range.start));
-                let end = part.end.map_or(range.end, |end| end.min(range.end));
-                (start < end).then_some(start..end)
-            })
-            .collect();
-        Ok(SensorCustomerParts {
-            parts,
-            registered_since: registered_since(&history),
-        })
+        Ok(history)
     }
 
     /// Returns every sensor the customer `customer_id` has or had, sorted by

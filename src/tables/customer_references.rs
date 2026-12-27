@@ -26,6 +26,9 @@ use crate::{Store, types::FromKeyValue};
 /// - the tables of device identification (DAI);
 /// - the capture channels;
 /// - the packet holds;
+/// - the metrics of hosts and Data Stores, which
+///   [`MetricsTable::holds_customer`](crate::MetricsTable::holds_customer)
+///   searches;
 /// - the times at which customer networks changed;
 /// - the detection scenario lists and the statuses engines report about them;
 /// - the history of sensor names.

@@ -23,6 +23,7 @@ mod journal_tests;
 mod key_segment;
 mod label_db;
 mod lifecycle;
+mod metrics;
 mod model;
 mod model_indicator;
 mod model_run;
@@ -183,6 +184,13 @@ pub use self::label_db::{
     Kind as LabelDbKind, LabelDb, Rule as LabelDbRule, RuleKind as LabelDbRuleKind,
 };
 pub use self::lifecycle::Lifecycle;
+pub use self::metrics::{
+    ChannelHour, DataStoreHour, DataStoreMinute, FilesystemHour, HostHour, HostMinute, HourPercent,
+    MarkedMetricHour, MetricCustomerDeletionRun, MetricHour, MetricHourReading, MetricHourValues,
+    MetricMinute, MetricMinuteValues, MetricRetentionRun, MetricSettleOutcome, MetricSource,
+    MetricSourceKind, MetricStoreOutcome, MetricsTable, PolledMinute, PortHour, RecordHour,
+    SensorHour, SensorMinute, StorageHour, metric_hour_end,
+};
 pub use self::model::{
     Model, ModelInstance, ModelOwner, PreviousTraining, ReplacedModel, TrainedWith,
 };
@@ -216,7 +224,7 @@ pub use self::previous_training::PreviousTrainingResults;
 pub use self::retention_config::{RetentionConfig, RetentionConfigUpdate};
 pub use self::sensor_customer::{
     CustomerDeletionInProgress, CustomerSensor, CustomerSensorPart, CustomerSensorPeriods,
-    SensorCustomerParts, SensorCustomerTable,
+    SensorCustomerParts, SensorCustomerTable, SensorOwnerPart,
 };
 pub(crate) use self::senta_endpoint::shell_close_statement::key as shell_close_statement_key;
 pub use self::senta_endpoint::trust::{
@@ -596,6 +604,18 @@ pub(super) const INSTANCE_ALLOCATIONS: &str = "instance allocations";
 pub(super) const MODELS: &str = "models";
 pub(super) const MODEL_INDICATORS: &str = "model indicators";
 pub(crate) const META: &str = "meta";
+// The metrics of sensors, hosts and Data Stores, one table in five column
+// families; see `metrics`.
+/// The one-hour rows of each source.
+pub(super) const METRIC_HOURS: &str = "metric hours";
+/// Which one-minute row of each source was stored last.
+pub(super) const METRIC_LAST_STORED: &str = "metric last stored";
+/// The hours whose one-hour row is to be computed.
+pub(super) const METRIC_MARKED_HOURS: &str = "metric marked hours";
+/// The messages of the sensors that have a one-minute row, which tell repeats.
+pub(super) const METRIC_MESSAGES: &str = "metric messages";
+/// The one-minute rows of each source.
+pub(super) const METRIC_MINUTES: &str = "metric minutes";
 pub(super) const TRAINING_FILTER_REPORTS: &str = "training filter reports";
 pub(super) const MODEL_RUNS: &str = "model runs";
 pub(super) const NETWORK_LISTS: &str = "network lists";
@@ -729,7 +749,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 211] = [
+pub(crate) const MAP_NAMES: [&str; 216] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -941,6 +961,11 @@ pub(crate) const MAP_NAMES: [&str; 211] = [
     DAI_LATE_DHCPV6_REPLIES,
     DETECTION_SCENARIOS,
     SCENARIO_STATUS,
+    METRIC_HOURS,
+    METRIC_LAST_STORED,
+    METRIC_MARKED_HOURS,
+    METRIC_MESSAGES,
+    METRIC_MINUTES,
 ];
 
 // Keys for the meta map.
@@ -1234,6 +1259,12 @@ impl StateDb {
     pub(crate) fn packet_holds(&self) -> PacketHoldTable<'_> {
         PacketHoldTable::open(self.db())
             .expect("StateDb::open creates the packet holds column family")
+    }
+
+    #[must_use]
+    pub(crate) fn metrics(&self) -> MetricsTable<'_> {
+        MetricsTable::open(self.db(), self.reopens)
+            .expect("StateDb::open creates the metrics column families")
     }
 
     #[must_use]
