@@ -409,7 +409,7 @@ fn an_earlier_pause_goes_on_until_the_planned_one_starts() {
 }
 
 #[test]
-fn an_earlier_pause_that_goes_on_ends_with_the_planned_one() {
+fn an_earlier_pause_that_goes_on_ends_when_the_host_is_removed() {
     let mut test = with_planned_pause();
     test.reopen();
     // Another host, and a period of another kind.
@@ -425,14 +425,19 @@ fn an_earlier_pause_that_goes_on_ends_with_the_planned_one() {
     assert_eq!(periods(store), [(T, T + 5)]);
     assert_eq!(before.len(), 2);
     assert_eq!(excluded.of_host("h.b", &(T..T + 1)).unwrap(), before);
+}
 
+#[test]
+fn an_earlier_pause_that_goes_on_ends_when_the_planned_one_is_ended() {
     let test = with_planned_pause();
     let store = test.store();
     end_early(store, T + 6).unwrap();
     assert_eq!(periods(store), [(T, T + 6)]);
     assert_eq!(store.alert_pauses_map().get("h", T).unwrap().value, None);
+}
 
-    // One that starts before the planned ones.
+#[test]
+fn an_earlier_pause_that_goes_on_ends_at_the_start_of_a_sooner_one() {
     let test = with_planned_pause();
     let store = test.store();
     set(store, T + 7, T + 8).unwrap();
