@@ -44,8 +44,9 @@
 //!
 //! An O31 that ends a lease, or moves its end to an earlier time, can be applied after O37s
 //! from after that end, which then decided Replies of the lease. [`Env::revise`] empties
-//! those Replies and has step 3 decide them again. The Replies after the new end keep
-//! their decisions.
+//! those Replies and has step 3 decide them again. If it splits a lease, the part after it is
+//! a lease with an end of its own: its Replies keep their decisions if that end is no earlier
+//! than before, and are decided again by the same rule if it is.
 //!
 //! # Exclusions
 //!
@@ -977,11 +978,16 @@ impl Env<'_> {
     ///
     /// If it ended a lease or moved its end to an earlier time, the Replies of the lease that
     /// an O37 first seen at the new end or later decided become empty, and the O37s seen
-    /// during the lease fill them as any others.
+    /// during the lease fill them as any others. If it split a lease, this holds for each part
+    /// whose own end moved, also for the one after it.
     ///
     /// The O37s after a Reply, or after such an end, recorded what they did to another
-    /// binding, or with none open. The stored rows decide that again, unless a Reply is
-    /// there already: then all after it stays as it is.
+    /// binding, or with none open. The stored rows decide that again:
+    ///
+    /// - from the first Reply that became empty up to the end of its lease;
+    /// - from the applied Reply, and from each such end, on, if no other Reply is stored then
+    ///   or later, whether or not a Reply became empty. If one is, what the O37s recorded
+    ///   stays.
     pub(super) fn revise(
         &self,
         address: &mut Address,

@@ -244,6 +244,50 @@ fn a_late_reply_that_splits_a_lease_leaves_the_part_after_it() {
 }
 
 #[test]
+fn the_part_after_a_split_is_decided_anew_if_it_ends_earlier_itself() {
+    // The first Reply has the lease last a day, and the second one a part that starts with
+    // it only 20 minutes.
+    let w = after(&[Seen(5, Claimed, 60), Reply(1, 0)]);
+    w.gives(&with_lifetime(given(1, V, 30), 600));
+    let steps = |times: &[i64]| times.iter().map(|time| w.by(*time)).collect::<Vec<_>>();
+    assert_eq!(steps(&[0, 30]), [By::Ndp(5); 2]);
+    w.happens(Reply(2, 20));
+    assert_eq!(steps(&[0, 20, 30]), [By::Nothing; 3]);
+    assert_eq!(w.bound(), [(60, 120, NDP, 5, false)]);
+    w.stays();
+}
+
+#[test]
+fn o37s_after_a_late_end_keep_what_they_did_if_there_is_a_later_reply() {
+    // The lease of MAC 5 ends at 10:45, and MAC 6 has the address from then on. Then it
+    // turns out to have ended at 10:15, so that MAC 5 has a binding by its O37 instead, which
+    // the second O37 of MAC 6 would switch.
+    let events = [
+        Release(1, 45),
+        Reply(1, 0),
+        Seen(6, Claimed, 45),
+        Seen(5, Claimed, 15),
+        Seen(6, Claimed, 55),
+    ];
+    for later in [false, true] {
+        let w = after(&events);
+        assert_eq!(w.bound(), [shown(0, 45, 5), (45, 115, NDP, 6, false)]);
+        if later {
+            w.happens(Reply(1, 70));
+        }
+        w.happens(Release(1, 15));
+        let expected = if later {
+            vec![(15, 75, NDP, 5, false)]
+        } else {
+            vec![(15, 55, NDP, 5, false), (55, 115, NDP, 6, false)]
+        };
+        assert_eq!(w.bound(), expected, "{later}");
+        assert_eq!(w.by(0), By::Nothing);
+        w.stays();
+    }
+}
+
+#[test]
 fn a_decision_by_the_client_id_stays_when_the_lease_ends_earlier() {
     for by in [By::Mac, By::Duid] {
         let mut w = office();
