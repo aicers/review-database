@@ -1441,7 +1441,7 @@ mod tests {
                                       \"dai classification recompute\", \"dai conflicts\", \
                                       \"dai counters\", \"dai coverage daily\", \
                                       \"dai coverage state\", \"dai cursors\", \
-                                      \"dai customer settings\", \"dai customer sites\", \"dai device accounts\", \"dai device aliases\", \
+                                      \"dai customer settings\", \"dai customer sites\", \"dai cut slot notices\", \"dai cut slots\", \"dai device accounts\", \"dai device aliases\", \
                                       \"dai device attributes\", \"dai device bindings\", \"dai device changes\", \
                                       \"dai device classification\", \
                                       \"dai device identifiers\", \"dai devices\", \"dai dhcp fingerprints\", \
@@ -1643,6 +1643,9 @@ mod tests {
     /// The family of the times in which customers had sensors they lost, which
     /// every backup of the `0.105.0` release and earlier lacks.
     const SENSOR_DEPARTURE_FAMILY: &str = "dai sensor departures";
+    /// The families of the slots of which observations were left out, which every
+    /// backup of the `0.107.0` release and earlier lacks.
+    const CUT_SLOT_FAMILIES: [&str; 2] = ["dai cut slot notices", "dai cut slots"];
     /// The family of the removed triage responses, which every backup of the
     /// `0.104.0` release and earlier has.
     const RETIRED_RESPONSE_FAMILY: &str = "triage response";
@@ -1721,6 +1724,7 @@ mod tests {
         names.push(format!("\"{SENSOR_CUSTOMER_FAMILY}\""));
         names.push(format!("\"{SENSOR_GAP_FAMILY}\""));
         names.push(format!("\"{SENSOR_DEPARTURE_FAMILY}\""));
+        names.extend(CUT_SLOT_FAMILIES.map(|name| format!("\"{name}\"")));
         names.push(format!("\"{KIND_RECEIPT_FAMILY}\""));
         names.push(format!("\"{NETWORK_CHANGE_FAMILY}\""));
         names.extend(COUNT_FAMILIES.map(|name| format!("\"{name}\"")));
@@ -2353,7 +2357,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 209);
+        assert_eq!(MAP_NAMES.len(), 211);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2387,6 +2391,7 @@ mod tests {
                     || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
+                    || CUT_SLOT_FAMILIES.contains(name)
                     || *name == NETWORK_CHANGE_FAMILY
                 {
                     return false;
@@ -2454,6 +2459,7 @@ mod tests {
         missing.push(SENSOR_GAP_FAMILY);
         missing.push(KIND_RECEIPT_FAMILY);
         missing.push(SENSOR_DEPARTURE_FAMILY);
+        missing.extend(CUT_SLOT_FAMILIES);
         missing.push(NETWORK_CHANGE_FAMILY);
         missing.push(ENGINE_EXCLUSION_REPORTS);
         missing.sort_unstable();
@@ -2509,7 +2515,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // Every family group, one after the other.
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 209);
+        assert_eq!(MAP_NAMES.len(), 211);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2543,6 +2549,7 @@ mod tests {
                     || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
+                    || CUT_SLOT_FAMILIES.contains(name)
                     || *name == NETWORK_CHANGE_FAMILY
                 {
                     return false;
@@ -2608,6 +2615,7 @@ mod tests {
         missing.push(SENSOR_GAP_FAMILY);
         missing.push(KIND_RECEIPT_FAMILY);
         missing.push(SENSOR_DEPARTURE_FAMILY);
+        missing.extend(CUT_SLOT_FAMILIES);
         missing.push(NETWORK_CHANGE_FAMILY);
         missing.extend(COUNT_FAMILIES);
         missing.sort_unstable();
@@ -2659,7 +2667,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 209);
+        assert_eq!(MAP_NAMES.len(), 211);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2688,6 +2696,7 @@ mod tests {
                     || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
+                    || CUT_SLOT_FAMILIES.contains(name)
                     || *name == NETWORK_CHANGE_FAMILY
                 {
                     return false;
@@ -2757,7 +2766,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 209);
+        assert_eq!(MAP_NAMES.len(), 211);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2786,6 +2795,7 @@ mod tests {
                     || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
+                    || CUT_SLOT_FAMILIES.contains(name)
                     || *name == NETWORK_CHANGE_FAMILY
                 {
                     return false;
@@ -2882,6 +2892,7 @@ mod tests {
                     || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
+                    || CUT_SLOT_FAMILIES.contains(name)
                     || *name == NETWORK_CHANGE_FAMILY
                 {
                     return false;
@@ -2914,7 +2925,7 @@ mod tests {
              \"dai check account matches\", \"dai check matches\", \"dai check settings\", \"dai check state\", \
              \"dai classification pack archives\", \"dai classification packs\", \
              \"dai classification recompute\", \"dai coverage daily\", \
-             \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \"dai device classification\", \
+             \"dai coverage state\", \"dai customer sites\", \"dai cut slot notices\", \"dai cut slots\", \"dai device accounts\", \"dai device classification\", \
              \"dai domains\", \"dai duid devices\", \"dai duid sightings\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
              \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"indicator list manual revisions\", \"packet_holds\", \"scenario status\", \"sensor_customers\", \"signature truncation sums\"]; nothing \
@@ -2966,6 +2977,7 @@ mod tests {
                     || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
+                    || CUT_SLOT_FAMILIES.contains(name)
                     || *name == NETWORK_CHANGE_FAMILY
                 {
                     return false;
@@ -2997,7 +3009,7 @@ mod tests {
              families [{UNEXPECTED_FAMILIES}], missing column families [\"channels\", \"customer data deletion jobs\", \"customer network changes\", \"dai account aliases\", \
              \"dai account bindings\", \"dai account changes\", \"dai account devices\", \"dai account sessions\", \"dai account sids\", \"dai change feed\", \"dai change feed heads\", \
              \"dai check account matches\", \"dai check matches\", \"dai check settings\", \"dai check state\", \
-             \"dai coverage daily\", \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \
+             \"dai coverage daily\", \"dai coverage state\", \"dai customer sites\", \"dai cut slot notices\", \"dai cut slots\", \"dai device accounts\", \
              \"dai domains\", \"dai duid devices\", \"dai duid sightings\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
              \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"indicator list manual revisions\", \"packet_holds\", \"scenario status\", \"sensor_customers\", \"signature truncation sums\"]; nothing was restored"
@@ -3911,6 +3923,38 @@ mod tests {
                  [\"dai sensor departures\", \"dai sensor gaps\"]; nothing was restored"
             )
         );
+        assert_still_open(&store, data.path(), backup.path(), &before);
+    }
+
+    /// A backup from before the slots with observations left out were recorded is
+    /// refused by id and as the latest, and nothing is restored.
+    #[test]
+    fn online_restore_refuses_a_backup_before_the_cut_slots() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        put_event(&store);
+        let families: Vec<&str> = MAP_NAMES
+            .into_iter()
+            .filter(|name| !CUT_SLOT_FAMILIES.contains(name))
+            .collect();
+        assert_eq!(families.len(), MAP_NAMES.len() - 2);
+        add_backup_with_families(backup.path(), &families);
+        let before = RestoreState::read(&store, data.path(), backup.path());
+        let expected = format!(
+            "backup 1 is not in database format {DATABASE_FORMAT_VERSION}: unexpected column \
+             families [], missing column families [\"dai cut slot notices\", \"dai cut slots\"]; nothing was restored"
+        );
+        let error = store.write().unwrap().restore_from_backup(1).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let error = store
+            .write()
+            .unwrap()
+            .restore_from_latest_backup()
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(live_event_count(&store), 1);
         assert_still_open(&store, data.path(), backup.path(), &before);
     }
 

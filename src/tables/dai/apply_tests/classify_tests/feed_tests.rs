@@ -909,6 +909,12 @@ fn each_kind() -> Vec<(FeedChange, DaiFeedChange, DaiFeedChangeKind)> {
             },
             K::CheckMatched,
         ),
+        both!(ObservationsLeftOut {
+            sensor: A.to_string() => A.to_string(),
+            kind: 31 => Kind::Dhcpv6Lease,
+            slot_start: m(-5) => m(-5),
+            left_out: 300 => 300
+        }),
     ]
 }
 
@@ -916,7 +922,7 @@ fn each_kind() -> Vec<(FeedChange, DaiFeedChange, DaiFeedChangeKind)> {
 fn every_kind_is_read_back_as_stored() {
     let f = setup();
     let all = each_kind();
-    assert_eq!(all.len(), 13);
+    assert_eq!(all.len(), 14);
     let stored: Vec<FeedChange> = all.iter().map(|(stored, ..)| stored.clone()).collect();
     let dai = f.dai();
     dai.write(|txn| dai.append_changes(txn, CUSTOMER, NOON, m(-5), stored.clone()))
@@ -928,7 +934,7 @@ fn every_kind_is_read_back_as_stored() {
         (page.next_number, page.last_number),
         (None, f.head(CUSTOMER).unwrap())
     );
-    assert_eq!(page.changes.len(), 13);
+    assert_eq!(page.changes.len(), 14);
     for (index, (entry, (_, read, _))) in (0..).zip(page.changes.iter().zip(&all)) {
         assert_eq!(entry.number, micros(NOON) + index);
         assert_eq!((entry.recorded_at, entry.observed_at), (NOON, m(-5)));
@@ -953,7 +959,7 @@ fn every_kind_is_read_back_as_stored() {
         };
         assert_eq!(own.len(), expected, "{kind:?}");
     }
-    assert_eq!(kinds.len(), 12);
+    assert_eq!(kinds.len(), 13);
 
     // The position of a variant is what a row holds: moving one would make
     // the stored rows another kind.

@@ -159,7 +159,8 @@ fn gap_sensors(f: &Fixture, site: &str, time: i64, now: i64) -> BTreeSet<String>
         .into_iter()
         .map(|cause| match cause {
             DaiGapCause::AfterComparedTime { sensor, .. }
-            | DaiGapCause::SkippedByCatchup { sensor, .. } => sensor,
+            | DaiGapCause::SkippedByCatchup { sensor, .. }
+            | DaiGapCause::ObservationsLeftOut { sensor, .. } => sensor,
         })
         .collect()
 }

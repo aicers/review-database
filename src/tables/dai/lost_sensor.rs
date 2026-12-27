@@ -18,6 +18,9 @@
 //!   one forgotten, a quiet one that decided nothing until then would turn the
 //!   answers for all the time since it fell silent into evidence gaps.
 //!
+//! Its cut slots are left alone: each names the customer it was stored for, which
+//! alone reads it (see `cut_slot`).
+//!
 //! A removal of the node is no loss, and the customer can add it again. But a sensor
 //! that no site lists is known by its node alone, so the state keeps the time of the
 //! removal. The sensor counts until then, and if it is lost later, that is where what

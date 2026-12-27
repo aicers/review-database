@@ -14,6 +14,7 @@ use super::super::apply::arp::{ArpCandidate, ArpMacRow, arp_mac_key};
 use super::super::change_feed::{FeedRow, feed_key};
 use super::super::coverage::daily_key;
 use super::super::cursor::CursorRow;
+use super::super::cut_slot::{CutSlotRow, cut_slot_key};
 use super::super::device::{EarlierOwner, Origin, alias_key, change_key, software_key};
 use super::super::netbios::{AccountAliasRow, LearnedRealm, RealmsRow, account_alias_key};
 use super::super::observation::{
@@ -193,7 +194,7 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
     let mut fingerprint = fingerprint_prefix(customer, &mac);
     fingerprint.extend_from_slice(&hash);
     vec![
-        // The gaps and the departures of a sensor follow the customer in their key,
+        // The gaps, the departures and the cut slots of a sensor follow the customer in their key,
         // also if the sensor is another customer's.
         (
             tables::DAI_SENSOR_GAPS,
@@ -204,6 +205,16 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
             tables::DAI_SENSOR_DEPARTURES,
             KeyWriter::default().u32(customer).str(E).i64(time).finish(),
             serialize(&(time - DAY, time - HOUR)).unwrap(),
+        ),
+        (
+            tables::DAI_CUT_SLOTS,
+            cut_slot_key(customer, E, Kind::DnsName, time - 5 * MINUTE),
+            serialize(&CutSlotRow {
+                left_out: 1,
+                left_out_one_device: 0,
+                counted_from: time - 5 * MINUTE,
+            })
+            .unwrap(),
         ),
         (
             tables::DAI_IP_ACTIVITY,
@@ -1037,7 +1048,17 @@ fn short_lived_rows(n: u8, age: ShortAges) -> Vec<Stored> {
         1_u32,
         BTreeSet::<u32>::new(),
         (0_u64, 0_u64, 0_u64),
-        (None::<i64>, Vec::<()>::new(), None::<u64>, None::<i64>, 0),
+        (
+            (
+                None::<i64>,
+                Vec::<()>::new(),
+                None::<u64>,
+                None::<i64>,
+                0_i64,
+            ),
+            // The numbers of observations left out.
+            (0_u64, 0_u64),
+        ),
         created,
         false,
         Vec::<()>::new(),

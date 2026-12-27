@@ -5,7 +5,8 @@
 //! `dai send parts` under the send's `dai slot sends` row, and only the
 //! arrival of the last missing part applies them: the observations are
 //! filtered and upserted, the cursor, the marks, the gaps and the counters
-//! move, and the send is marked finished with the marks it returned.
+//! move, what the agent left out of the slot is recorded (see `cut_slot`), and the
+//! send is marked finished with the marks it returned.
 //!
 //! The rows of observations are keyed by the channel an observation names too,
 //! or by its naming none, and each is stored at the site of its channel. All else
@@ -28,7 +29,9 @@ use uuid::Uuid;
 use super::{
     Dai, FIVE_MINUTES, KeyReader, KeyWriter, SensorSite, SensorState, Txn,
     cursor::{CursorRow, DAY, date_of, pair_key, slot_floor},
-    customer_key, dai_network_digest,
+    customer_key,
+    cut_slot::CutSlotRow,
+    dai_network_digest,
     hash::{IDENTIFIER_HASH_LEN, identifier_hash},
     host_range::HostRangeEvidence,
     kind_number,
@@ -222,6 +225,8 @@ struct SendMeta {
     reextract_mark: Option<u64>,
     lost_before: Option<i64>,
     counted_from: i64,
+    left_out: u64,
+    left_out_one_device: u64,
 }
 
 impl SendMeta {
@@ -232,6 +237,8 @@ impl SendMeta {
             reextract_mark: batch.reextract_mark,
             lost_before: batch.lost_before,
             counted_from: batch.counted_from,
+            left_out: batch.left_out,
+            left_out_one_device: batch.left_out_one_device,
         }
     }
 }
@@ -1080,6 +1087,16 @@ impl Dai<'_> {
 
         // Shrink gaps.
         self.shrink_gaps(txn, customer, sensor, kind, batch.counted_from, slot.end)?;
+
+        // Record what was left out. A kind that is off has nothing to miss.
+        if kind_enabled {
+            let sent = CutSlotRow {
+                left_out: batch.left_out,
+                left_out_one_device: batch.left_out_one_device,
+                counted_from: batch.counted_from,
+            };
+            self.record_cut_slot(txn, (customer, sensor, kind), slot.start, sent, now)?;
+        }
 
         // Marks.
         let today = date_of(now)?;

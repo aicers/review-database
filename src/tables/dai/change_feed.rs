@@ -34,13 +34,14 @@
 //! Rows are stored with `bincode`, which writes the position of a variant
 //! and no field names. Adding, removing, reordering or changing a variant or
 //! a field of [`FeedChange`] or of an enum it holds can make stored rows
-//! unreadable, but for a variant added after the last one. The twelve kinds are the
+//! unreadable, but for a variant added after the last one. The thirteen kinds are the
 //! four of [`push_created`] and
 //! [`push_classification`], a new service, a new version of SSH server
 //! software, the first use of a device by an account, privileged or not, the
-//! conflict of [`Dai::record_conflict`], the two of a coverage evaluation (see
-//! `coverage`) and that of the evaluation of the checks (see `check`), which has two
-//! variants: [`FeedChange::CheckMatched`] for a device and
+//! conflict of [`Dai::record_conflict`], the observations left out of a slot (see
+//! `cut_slot`), the two of a coverage evaluation (see `coverage`) and that of the
+//! evaluation of the checks (see `check`), which has two variants:
+//! [`FeedChange::CheckMatched`] for a device and
 //! [`FeedChange::AccountCheckMatched`] for a member of a privileged group. No device
 //! name, account name or identifier value is stored, and no SID but that of the group.
 //!
@@ -60,15 +61,17 @@
 //! never the rows it is about, so what is first seen in one is not reported
 //! afterwards:
 //! that of the customer, from its last-enabled time, for every kind but an
-//! opened conflict; that of the device, from its creation, for services and
-//! software; and that of the account, from its first seen time, for the
-//! devices it uses. No period holds back an opened conflict, because the same
-//! devices would not report it again. An evaluation, of the coverage or the
+//! opened conflict and the observations left out of a slot; that of the device, from
+//! its creation, for services and software; and that of the account, from its first
+//! seen time, for the devices it uses. No period holds back an opened conflict, because
+//! the same devices would not report it again, nor observations left out, which tell of
+//! the collection and not of what is new to it. An evaluation, of the coverage or the
 //! checks, heeds only the customer's; see `coverage` and `check`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
+use review_protocol::types::DaiObservationKind;
 use rocksdb::IteratorMode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -82,6 +85,7 @@ use super::{
     customer_key,
     device::{DeviceRow, IdentifierKind, device_key},
     device_read::{DeviceBinding, current_ips},
+    kind_from_number,
     port_alert::EndpointsOfDevices,
     retention::HistoryStarts,
 };
@@ -161,7 +165,9 @@ pub struct DaiFeedEntry {
     pub recorded_at: i64,
     /// The time of the observation that made the change, in nanoseconds
     /// since the UNIX epoch; a late observation has an old one. A change of
-    /// a coverage evaluation, or of one of the checks, has its recorded time.
+    /// a coverage evaluation, or of one of the checks, has its recorded time, and
+    /// [`ObservationsLeftOut`](DaiFeedChange::ObservationsLeftOut) the start of its
+    /// slot.
     pub observed_at: i64,
     pub change: DaiFeedChange,
 }
@@ -303,6 +309,22 @@ pub enum DaiFeedChange {
         /// found.
         account: Option<DaiFeedAccount>,
     },
+    /// An agent left observations out of a slot of a sensor and kind because of a
+    /// limit over many devices or the whole slot, so what is known of any device
+    /// then can be incomplete.
+    ///
+    /// A sensor and kind gets one such change in 24 hours, however many slots it is
+    /// about. [`DaiCollectionStatus::cut_slots`](crate::DaiCollectionStatus::cut_slots)
+    /// has all of them. Observations left out only because one device had too many
+    /// make none.
+    ObservationsLeftOut {
+        sensor: String,
+        kind: DaiObservationKind,
+        slot_start: i64,
+        /// How many were left out of the slot as the change was written. A later send
+        /// of the slot can make it fewer, and does not change this.
+        left_out: u64,
+    },
 }
 
 /// The kind of a change of the change feed.
@@ -322,6 +344,7 @@ pub enum DaiFeedChangeKind {
     CheckMatched,
     CoverageLow,
     CoverageRecovered,
+    ObservationsLeftOut,
 }
 
 /// A check, one of five fixed rules a customer turns on with
@@ -399,7 +422,7 @@ pub(super) struct FeedRow {
     pub(super) recorded_at: i64,
     /// The time the device's change entry gets: the observation's order-key
     /// time. That of an evaluation, of the coverage or the checks, is its
-    /// "now".
+    /// "now", and that of observations left out the start of their slot.
     pub(super) observed_at: i64,
     pub(super) change: FeedChange,
 }
@@ -472,6 +495,13 @@ pub(super) enum FeedChange {
         group: String,
         account: Option<Uuid>,
     },
+    ObservationsLeftOut {
+        sensor: String,
+        /// The number of the observation kind.
+        kind: u8,
+        slot_start: i64,
+        left_out: u64,
+    },
 }
 
 impl FeedChange {
@@ -503,6 +533,7 @@ impl FeedChange {
             }
             Self::CoverageLow { .. } => DaiFeedChangeKind::CoverageLow,
             Self::CoverageRecovered { .. } => DaiFeedChangeKind::CoverageRecovered,
+            Self::ObservationsLeftOut { .. } => DaiFeedChangeKind::ObservationsLeftOut,
         }
     }
 }
@@ -1079,6 +1110,18 @@ impl<'r, 'd> FeedReader<'r, 'd> {
                 check,
                 group,
                 account: account.map(|account| self.account(account)).transpose()?,
+            },
+            FeedChange::ObservationsLeftOut {
+                sensor,
+                kind,
+                slot_start,
+                left_out,
+            } => DaiFeedChange::ObservationsLeftOut {
+                sensor,
+                kind: kind_from_number(kind)
+                    .with_context(|| format!("no DAI observation kind has the number {kind}"))?,
+                slot_start,
+                left_out,
             },
         })
     }

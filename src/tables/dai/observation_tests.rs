@@ -46,7 +46,7 @@ const GONE: &str = "piglet.g.example";
 /// A name nodes of both customers give, so not a customer sensor.
 const SHARED: &str = "piglet.s.example";
 /// The DAI column families.
-const FAMILIES: [&str; 19] = [
+const FAMILIES: [&str; 21] = [
     super::super::DAI_CUSTOMER_SETTINGS,
     super::super::DAI_RELAY_SITES,
     super::super::DAI_SENSOR_SITE_HISTORY,
@@ -59,6 +59,8 @@ const FAMILIES: [&str; 19] = [
     super::super::DAI_SEND_PARTS,
     super::super::DAI_SENSOR_GAPS,
     super::super::DAI_SENSOR_DEPARTURES,
+    super::super::DAI_CUT_SLOTS,
+    super::super::DAI_CUT_SLOT_NOTICES,
     super::super::DAI_SENSOR_KIND_RECEIPTS,
     super::super::DAI_COUNTERS,
     super::super::DAI_EARLIEST_PENDING,
@@ -1745,6 +1747,8 @@ fn a_part_with_other_metadata_discards_the_send() {
         |b| b.reextract_mark = Some(1),
         |b| b.lost_before = Some(at(-1)),
         |b| b.counted_from = at(1),
+        |b| b.left_out = 1,
+        |b| b.left_out_one_device = 1,
     ] {
         f.store(&part(&f, 3, 2), at(6));
         let mut other = part(&f, 3, 1);
@@ -2964,6 +2968,7 @@ fn observation_keys_read_back_and_order_by_their_components() {
 
 #[cfg(test)]
 mod channel_tests;
+mod cut_slot_tests;
 #[cfg(test)]
 mod host_tests;
 mod kind_tests;
