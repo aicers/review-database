@@ -1,11 +1,12 @@
 //! O31 (`DHCPv6`) address and prefix records: what each does to the bindings.
 //!
 //! A DUID is no identifier of a device. Whose a Reply for an address is `apply::lease`
-//! decides when it is first applied, which stores that with the evidence, and
-//! everything that asks whose the lease is goes by it. An O31 that ends a lease late has
-//! some of its Replies decided anew. A Reply without a device binds
-//! nothing, but one of another client still ends what the lease before had. Prefixes
-//! are stored nowhere, and go by the MAC in the DUID only.
+//! decides when it is first applied, which stores that with the evidence. Everything
+//! that asks whose the lease is goes by it: the bindings here, a recomputation, and the
+//! certainty by confirmed reports. Not every use of a Reply asks that; see the `lease`
+//! module. An O31 that ends a lease late has some of its Replies decided anew. A Reply
+//! without a device binds nothing, but one of another client still ends what the lease
+//! before had. Prefixes are stored nowhere, and go by the MAC in the DUID only.
 
 use anyhow::Result;
 use review_protocol::types::DaiDhcpv6Msg;

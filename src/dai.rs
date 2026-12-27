@@ -1786,14 +1786,18 @@
 //! empty. For step 1 it has the result for the MAC in the DUID, for step 2 the endpoint,
 //! and for step 3 the MAC, the result for that and the slot and first seen time of the
 //! O37 that decided. It also records the inactivity time of a binding the Reply opens, by
-//! the settings of then. Whatever asks whose the lease is goes by these alone. A
+//! the settings of then. Whatever asks whose the lease is goes by these alone: the
+//! bindings, a recomputation, and the certainty an answer has by confirmed reports. A
 //! recomputation decides nothing again: an empty Reply stays empty in it, also if a device
 //! got the MAC in the DUID since, and the Reply keeps its step if it is applied again.
 //!
-//! Three uses of a Reply go by the MAC in its DUID, whatever its step: the confirmation of
-//! endpoint reports, the check whether an endpoint's MAC was just seen at an address, and
-//! the sightings for automatic merges. They ask whether a MAC was seen, not whose the lease
-//! is.
+//! Not every use of a Reply asks that. Some ask whether a MAC was seen, and go by the one
+//! in the DUID, whatever step is recorded and also if the Reply is empty: among them the
+//! confirmation of endpoint reports, the check whether an endpoint's MAC was just seen at
+//! an address, and the sightings for automatic merges. Whether an endpoint can link the
+//! DUID (see "DUIDs of endpoints" below) depends on both: a Reply by step 2 or 3 counts as
+//! one without a device by MAC, and for any other, an empty one included, it matters
+//! whether a device held the MAC in the DUID at its time or an endpoint was chosen for it.
 //!
 //! ## Taking a decision over
 //!
