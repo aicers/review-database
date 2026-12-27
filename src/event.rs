@@ -424,8 +424,9 @@ impl<'a> EventDb<'a> {
     /// stored and returned exactly as received, `None` included: it is not
     /// checked against the customer's sites, corrected or filled in, and a later
     /// change of the sites does not change it. Nor are the part number and the
-    /// counts of omitted entries of a network body checked or corrected. The
-    /// country code of each endpoint address is looked up and stored with the
+    /// counts of omitted entries of a network body checked or corrected, nor
+    /// the refused-login count of an FTP brute-force detection. The country
+    /// code of each endpoint address is looked up and stored with the
     /// record; without a country lookup every one is
     /// [`crate::COUNTRY_CODE_UNRESOLVED`].
     ///

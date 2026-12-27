@@ -58,8 +58,8 @@ use std::{
 
 use jiff::SignedDuration;
 use review_protocol::types::{
-    Detail, DetectionEvent, DetectionOrigin, EndpointRole, PrimarySubject, RawEventBody,
-    ScenarioGroupBy, ScenarioMethod, Target, ThreatRole, raw_event,
+    Detail, DetectionEvent, DetectionOrigin, EndpointRole, FtpBruteForceDetail, PrimarySubject,
+    RawEventBody, ScenarioGroupBy, ScenarioMethod, Target, ThreatRole, raw_event,
 };
 use serde_json::Value;
 
@@ -410,6 +410,28 @@ fn encode_event_matches_the_baseline() {
         let decoded: DetectionEvent = bincode::deserialize(&expected).unwrap();
         assert_eq!(decoded, event, "decoded fixture {name}");
     }
+}
+
+/// The stored FTP detail keeps its earlier fields, followed by the refused
+/// login count as a little-endian `u64` (bincode 1).
+#[test]
+fn ftp_refused_logins_end_the_stored_detail() {
+    let detail = FtpBruteForceDetail {
+        resp_port: 21,
+        proto: 6,
+        user_list: vec!["user-a".to_string(), "user-b".to_string()],
+        is_internal: false,
+        refused_logins: 300,
+    };
+    let expected = b"\x15\x00\x06\x02\x00\x00\x00\x00\x00\x00\x00\
+        \x06\x00\x00\x00\x00\x00\x00\x00user-a\
+        \x06\x00\x00\x00\x00\x00\x00\x00user-b\x00\
+        \x2c\x01\x00\x00\x00\x00\x00\x00";
+    assert_eq!(bincode::serialize(&detail).unwrap(), expected);
+    assert_eq!(
+        bincode::deserialize::<FtpBruteForceDetail>(expected).unwrap(),
+        detail
+    );
 }
 
 /// Returns whether `event` is about a body whose layout release 0.56.0 changed:
