@@ -103,10 +103,11 @@ pub use self::scores::Scores;
 pub use self::senta_endpoint::EndpointDetectionEventError;
 pub use self::signature::{
     DroppedEndpointRule, EndpointRule, EndpointTargetResult, EndpointView, EndpointViewSource,
-    NewSignatureVersion, SignatureError, SignatureOrderKey, SignatureOrigin, SignatureReconversion,
-    SignatureReconversionOutcome, SignatureReconversionSuccess, SignatureRuleOverride,
-    SignatureSnapshotRejection, SignatureSnapshotValidator, SignatureSourceState, SignatureStatus,
-    SignatureTruncationDaily, SignatureVersion, SignatureVersionState,
+    NewSignatureVersion, SignatureConversionAttempt, SignatureError, SignatureOrderKey,
+    SignatureOrigin, SignatureReconversion, SignatureReconversionOutcome,
+    SignatureReconversionSuccess, SignatureRuleOverride, SignatureSnapshotRejection,
+    SignatureSnapshotValidator, SignatureSourceState, SignatureStatus, SignatureTruncationDaily,
+    SignatureVersion, SignatureVersionState,
 };
 use self::tables::StateDb;
 pub use self::tables::{

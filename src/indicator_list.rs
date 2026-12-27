@@ -1117,7 +1117,9 @@ impl Store {
     /// configured [`SignatureSnapshotValidator`], `edit` changes the list
     /// as it would through [`Store::update_indicator_list`], and the
     /// indicator push revision is raised exactly once, whether or not
-    /// `edit` asked for it. The source's versions are left as they are.
+    /// `edit` asked for it. The source's versions are left as they are, but
+    /// enabling removes the conversion attempts and the given-up mark of the
+    /// applied one.
     /// Changing a Sigma source with an applied version also raises the
     /// endpoint target revision in the same transaction.
     ///
