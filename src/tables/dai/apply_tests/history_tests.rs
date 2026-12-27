@@ -16,6 +16,7 @@ use super::super::coverage::daily_key;
 use super::super::cursor::CursorRow;
 use super::super::cut_slot::{CutSlotRow, cut_slot_key};
 use super::super::device::{EarlierOwner, Origin, alias_key, change_key, software_key};
+use super::super::ip_sent::ip_sent_key;
 use super::super::netbios::{AccountAliasRow, LearnedRealm, RealmsRow, account_alias_key};
 use super::super::observation::{
     ActivityRow, GapRow, ObservationRow, counter_key, gap_key, observation_key, part_key,
@@ -194,8 +195,8 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
     let mut fingerprint = fingerprint_prefix(customer, &mac);
     fingerprint.extend_from_slice(&hash);
     vec![
-        // The gaps, the departures and the cut slots of a sensor follow the customer in their key,
-        // also if the sensor is another customer's.
+        // The gaps, the departures and the cut slots of a sensor, and what it heard, follow
+        // the customer in their key, also if the sensor is another customer's.
         (
             tables::DAI_SENSOR_GAPS,
             gap_key(customer, E, Kind::DnsName, time - HOUR),
@@ -224,6 +225,11 @@ fn customer_rows(customer: u32, n: u8, time: i64, date: i32) -> Vec<Stored> {
                 last_seen: time,
             })
             .unwrap(),
+        ),
+        (
+            tables::DAI_IP_SENT,
+            ip_sent_key(customer, "site", addr, E),
+            serialize(&time).unwrap(),
         ),
         (
             tables::DAI_BINDINGS,

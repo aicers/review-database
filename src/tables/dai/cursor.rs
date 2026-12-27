@@ -19,7 +19,9 @@ use anyhow::{Context, Result, anyhow};
 use review_protocol::types::{DaiCursorEntry, DaiCursors, DaiObservationKind, DaiReextractMark};
 use serde::{Deserialize, Serialize};
 
-use super::{CustomerSensors, Dai, DaiSettings, FIVE_MINUTES, KINDS, Txn, sensor_key};
+use super::{
+    CustomerSensors, Dai, DaiSettings, FIVE_MINUTES, KINDS, Txn, ip_sent::SENT_KINDS, sensor_key,
+};
 use crate::EXCLUSIVE;
 
 /// The key of the restore generation in `dai meta`.
@@ -316,6 +318,10 @@ impl Dai<'_> {
     /// confirmed slot and no re-extract mark. The arrival delays and whether a send has
     /// finished stay: the row is moved, not created. A missing row is
     /// created there if `create_missing`, and left missing otherwise.
+    ///
+    /// No catch-up gap tells of what is passed over. If the kinds that tell what an
+    /// address sent are moved, as when device identification is turned on, a record gap
+    /// does; see `watched_time`.
     pub(super) fn move_cursors_to_enable(
         &self,
         txn: &Txn<'_>,
@@ -327,6 +333,9 @@ impl Dai<'_> {
         for sensor in sensors {
             let state = self.sensor_state_for_update(txn, sensor)?;
             let floor = state.not_before_border(enabled_at);
+            if SENT_KINDS.iter().all(|kind| kinds.contains(kind)) {
+                self.record_cursor_move(txn, sensor, &state, slot_floor(floor)?)?;
+            }
             for kind in kinds {
                 let moved = match self.cursor_in(txn, sensor, *kind)? {
                     Some(row) => CursorRow {

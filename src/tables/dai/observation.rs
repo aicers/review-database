@@ -27,13 +27,14 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use super::{
-    Dai, FIVE_MINUTES, KeyReader, KeyWriter, SensorSite, SensorState, Txn,
+    Dai, DaiRead, FIVE_MINUTES, KeyReader, KeyWriter, SensorSite, SensorState, Txn,
     cursor::{CursorRow, DAY, date_of, pair_key, slot_floor},
     customer_key,
     cut_slot::CutSlotRow,
     dai_network_digest,
     hash::{IDENTIFIER_HASH_LEN, identifier_hash},
     host_range::HostRangeEvidence,
+    ip_sent::SentTimes,
     kind_number,
     kind_receipt::KindReceiptRow,
 };
@@ -1017,6 +1018,7 @@ impl Dai<'_> {
         // Filter and upsert.
         let mut filtered = 0_u64;
         let mut stored = 0_usize;
+        let mut sent = SentTimes::default();
         for observation in observations {
             if !kind_enabled {
                 filtered += 1;
@@ -1043,8 +1045,13 @@ impl Dai<'_> {
                 },
                 observation,
             )?;
+            sent.add(
+                assignment.observation_site(observation.channel.as_ref()),
+                observation,
+            );
             stored += 1;
         }
+        self.widen_ip_sent(txn, customer, sensor, &sent)?;
         if !kind_enabled && filtered > 0 {
             tracing::warn!(
                 "dropping {filtered} DAI observations of sensor {sensor:?}, kind {}, slot {}: \
@@ -1130,6 +1137,7 @@ impl Dai<'_> {
         let last_record_time = batch
             .last_record_time
             .filter(|time| !state.is_before_move(*time));
+        self.record_step(txn, sensor, state.last_record_time, last_record_time)?;
         state.last_record_time = match (state.last_record_time, last_record_time) {
             (Some(stored), Some(new)) => Some(stored.max(new)),
             (stored, new) => stored.or(new),
@@ -1332,17 +1340,17 @@ impl Dai<'_> {
             .expect("the counter is readable")
     }
 
-    /// Returns the customer's gaps of (`sensor`, `kind`) as `txn` sees them,
+    /// Returns the customer's gaps of (`sensor`, `kind`) as `reader` sees them,
     /// in start order.
     pub(super) fn gaps_in(
         &self,
-        txn: &Txn<'_>,
+        reader: &(impl DaiRead + ?Sized),
         customer: u32,
         sensor: &str,
         kind: DaiObservationKind,
     ) -> Result<Vec<(i64, i64)>> {
         let prefix = [customer_key(customer), pair_key(sensor, kind)].concat();
-        Self::scan(&self.sensor_gaps, txn, &prefix)?
+        Self::scan(&self.sensor_gaps, reader, &prefix)?
             .into_iter()
             .map(|(key, value)| {
                 let (_, _, start) = decode_gap_key(&key)?;

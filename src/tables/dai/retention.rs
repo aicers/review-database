@@ -170,6 +170,8 @@ pub(super) enum Place {
     /// the first.
     Summaries(Option<Vec<u8>>),
     IpActivity,
+    IpSent,
+    RecordGaps,
     Gaps,
     HostRows,
     Counters,
@@ -247,6 +249,7 @@ impl Dai<'_> {
     /// Makes the next step of `run` and returns whether the run is finished, as
     /// [`Store::apply_dai_retention_step`](crate::Store::apply_dai_retention_step)
     /// describes. `reopens` is how often the database has been reopened.
+    #[allow(clippy::too_many_lines)] // Every rule, in the order they are applied.
     pub(crate) fn retention_step(&self, run: &mut DaiRetentionRun, reopens: u64) -> Result<bool> {
         if matches!(run.place, Place::Finished) {
             return Ok(true);
@@ -303,6 +306,16 @@ impl Dai<'_> {
                 self.delete_expired(&self.ip_activity, starts, |value| {
                     Ok(super::super::deserialize::<ActivityRow>(value)?.last_seen)
                 })?;
+                Place::IpSent
+            }
+            Place::IpSent => {
+                self.delete_expired(&self.ip_sent, starts, |value| {
+                    super::super::deserialize::<i64>(value)
+                })?;
+                Place::RecordGaps
+            }
+            Place::RecordGaps => {
+                self.expire_record_gaps(now)?;
                 Place::Gaps
             }
             Place::Gaps => {
@@ -780,9 +793,9 @@ impl Dai<'_> {
 
     // ---- Customer deletion ----
 
-    /// Deletes the sensor-keyed observation rows of `names`, the names the
-    /// deletion owns, with their resolver points after their pending rows, then
-    /// their range days, then the sends of the sensors in the customer's deletion
+    /// Deletes the sensor-keyed observation rows and the record gaps of `names`, the
+    /// names the deletion owns, with their resolver points after their pending rows,
+    /// then their range days, then the sends of the sensors in the customer's deletion
     /// job that began while the customer had them, and then the late subnets,
     /// observations, summaries, pending observations and receipts of the customer
     /// that are left, of whatever sensor.
@@ -796,6 +809,7 @@ impl Dai<'_> {
             &self.send_parts,
             &self.sensor_kind_receipts,
             &self.summaries,
+            &self.record_gaps,
         ];
         for name in names {
             self.delete_observations_and_cursors(name)?;
@@ -983,11 +997,12 @@ impl Dai<'_> {
         Ok(())
     }
 
-    /// Deletes the customer's address activity, range blocks, range subnets and
-    /// ignored ranges. Its counters go with its accounts.
+    /// Deletes the customer's address activity, what its addresses sent, range blocks,
+    /// range subnets and ignored ranges. Its counters go with its accounts.
     pub(super) fn delete_customer_observation_rows(&self, customer_id: u32) -> Result<()> {
         let prefix = customer_key(customer_id);
         self.delete_prefix(&self.ip_activity, &prefix)?;
+        self.delete_prefix(&self.ip_sent, &prefix)?;
         self.delete_prefix(&self.range_blocks, &prefix)?;
         self.delete_prefix(&self.range_subnets, &prefix)?;
         self.delete_prefix(&self.range_ignores, &prefix)

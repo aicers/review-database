@@ -256,6 +256,8 @@
 //!   first cursor time, if there is one, becomes the time of the move, so that the
 //!   range days to collect begin with the day after it; the configuration epoch is
 //!   incremented; and the last record time and the last store time are cleared.
+//!   The record gaps of the sensor stay: they name no customer, and only a customer that
+//!   had the sensor without a break since is told anything by them.
 //! - **Receipts.** `dai sensor kind receipts` holds when observations of each
 //!   (sensor, kind) were last stored, and the customer they were stored for, and
 //!   the move leaves it alone. A row counts for that customer only: for any other,
@@ -2728,7 +2730,7 @@
 //!
 //! # Checks
 //!
-//! Five fixed *checks* tell an operator which devices need attention, and who was
+//! Six fixed *checks* tell an operator which devices need attention, and who was
 //! added to a privileged group. A customer turns each on or off and sets its thresholds with
 //! [`Store::set_dai_check_settings`]:
 //!
@@ -2739,8 +2741,9 @@
 //! | `CriticalWithoutOwner` | the device's criticality is `critical` and it has no owner | none | on |
 //! | `MobileInServerRange` | the device's type is `mobile` and one of its current IPs is in a chosen range of the same site | up to 100 ranges (none), grade floor (medium) | off |
 //! | `PrivilegedGroupAdded` | a member was added to a privileged group within the last N days | N (7; 1 to 30) | on |
+//! | `DeviceSilent` | the device's criticality is `critical` and it was not heard while the sensors that heard it watched for N hours | N (24; 1 to 720), include servers (no), grade floor of those (medium) | on |
 //!
-//! All but `PrivilegedGroupAdded`, which is described at the end, are matched by
+//! All but `PrivilegedGroupAdded`, which is described further below, are matched by
 //! devices. Only devices that are active and not ignored are judged; any other
 //! matches nothing. A value of the classification below the grade floor, or
 //! in conflict, counts as absent; one an operator set has no grade and always
@@ -2818,6 +2821,102 @@
 //! [`Store::dai_check_matches`] is empty for it.
 //! [`Store::dai_account_check_matches`] lists them.
 //!
+//! ## Silent devices
+//!
+//! `DeviceSilent` finds the devices that were heard before and fell silent. The hard
+//! part is telling such a device from a sensor that wasn't looking: if a sensor stops,
+//! moves to another customer or comes back after an outage, all devices behind it look
+//! silent at once. So the check counts only the time in which the sensors watched.
+//!
+//! **Which devices:** those whose criticality is `critical`. With `include_servers`, also
+//! those whose type is `server` at or above the grade floor, or set by an operator.
+//!
+//! **When a sensor last heard an address** is kept in `dai ip sent`, for each site and
+//! sensor. Only what the address sent itself counts: an `IpActivity` (O34) with the side
+//! `Client`, a connection it opened, and a `Service` (O7), which an agent only reports
+//! when the server answered. [`Store::store_dai_observations`] writes it as a send
+//! finishes. The address activity would not do: it also moves when somebody else tries to
+//! reach the address, so a server that is down but still asked for would look alive.
+//!
+//! **When a device was last heard** is the latest such time over the addresses of its
+//! bindings and those an operator fixed for it, at any sensor:
+//!
+//! - A time before the start of a binding does not count for it.
+//! - A time after the end of a binding counts as it is, unless since that end another
+//!   device has had the address, by a binding or as a fixed address, or the device itself
+//!   got a binding of another address of the same IP version. Then it counts as the end. A
+//!   binding also ends when its evidence is no longer renewed, while the device goes on
+//!   sending, so the end alone does not tell that the device is gone. One address at two
+//!   sites is two addresses.
+//! - A fixed address counts for the whole time.
+//!
+//! **How long a sensor has watched** since a time is the time from then to its *watched
+//! end*, the earliest of its last record time and its cursors of O34 and O7, without the
+//! parts in which something is missing. Those are the customer's catch-up gaps of the two
+//! kinds, its slots of them with a `left_out` above 0 (see "Observations left out") and
+//! the *record gaps* of the sensor in `dai record gaps`: each time by which its last
+//! record time moved forward at once if that is more than an hour, and the time that
+//! turning device identification on passed over. A time that several of them cover counts
+//! once. A sensor without a last record time or one of the two cursors has watched for no
+//! time.
+//!
+//! For each device the first of these steps that applies decides:
+//!
+//! 1. An endpoint of the device sent its latest status report within the last N hours:
+//!    the device does not match.
+//! 2. No sensor has heard the device: it is counted as `NeverHeard`.
+//! 3. An endpoint of the device sent a status report more than N hours after the device
+//!    was last heard. It was alive then and no sensor heard it, so their silence tells
+//!    nothing: it is counted as `SensorDataMissing`.
+//! 4. The device matches if each sensor that heard it, at most 30 days before it was last
+//!    heard at all,
+//!    - belongs to the customer now and has without a break since it heard the device,
+//!    - has not left the site it heard the device at since, neither itself nor with one of
+//!      its channels. A channel that is listed for another site for the first time leaves
+//!      the sensor's own site by that. If the sensor heard the device at several sites,
+//!      this goes for each;
+//!    - has watched for N hours or more since the device was last heard at any sensor.
+//! 5. Otherwise the device does not match if it was last heard less than N hours ago, and
+//!    is counted as `SensorDataMissing` if it was longer ago.
+//!
+//! The reason of a match is when the device was last heard. If that moves although the
+//! device matches still, as after a backlog, the match gets the new time and keeps its
+//! first one. **A device that matches and can't be judged any more keeps its match**, and
+//! counts as one, as long as it was not heard after the time of the match. Otherwise the
+//! loss of a sensor would end the match, and report the device a second time later.
+//!
+//! What the check can't tell:
+//!
+//! - It reports a device that keeps one connection open for longer than N hours and does
+//!   nothing else: a connection is only recorded when it ends.
+//! - A device that sends nothing but ARP or neighbor discovery counts as silent.
+//! - A device known only by its address is no device and can't be watched. An operator can
+//!   import it with a fixed address.
+//! - A device whose address is bound at a site without a sensor, as a lease through a
+//!   relay can be, is counted as `NeverHeard`.
+//! - A device that falls silent within 30 days after a sensor that heard it stopped for
+//!   good, moved to another customer or left the site is not reported, but counted as
+//!   `SensorDataMissing`. A sensor that is replaced by one of another name counts as
+//!   stopped.
+//! - Nor is a device whose endpoint still reported more than N hours after a sensor last
+//!   heard it.
+//! - If nothing but the device sends anything behind the sensor, the last record time
+//!   stops with the device, and it can't be told from a sensor that stopped.
+//! - If only the agent stood still, that time does not count as watched either, although
+//!   the records were there. This delays a match and never causes one.
+//! - If observations are left out of nearly every slot, the watched time hardly grows.
+//! - If a record of a sensor has a time ahead of now, by a wrong clock, nothing up to that
+//!   time counts as watched.
+//! - If a host without a binding takes over the last address of the device, the device
+//!   counts as heard.
+//! - If one input port of a sensor goes dark and the others don't, the devices behind it
+//!   look silent, since the last record time is that of the whole sensor.
+//! - After an outage the watched time starts to count again where it stopped. So a device
+//!   that fell silent with the sensor is reported only after N hours of watching.
+//! - A match ends when the device turns to "not seen" after 90 days, as for every check.
+//!
+//! ## Sources and evaluation
+//!
 //! `EolOs` has no *source* while no pack with end-of-support rows is
 //! applied, `EndpointMissing` while no endpoint of the customer reported
 //! an address in the last 30 days, and `PrivilegedGroupAdded` while no confirmed domain
@@ -2834,6 +2933,15 @@
 //! [`Store::dai_devices`], [`Store::dai_devices_by_id`],
 //! [`Store::dai_device`] and [`Store::dai_resolve`] the checks of a device. A
 //! check that is off is in none of them.
+//!
+//! Check settings that releases up to 0.107.0 saved lack those of `DeviceSilent`. They are
+//! not converted, and reading them is an error: while a customer has such a row, whatever
+//! reads its check settings fails, as [`Store::dai_checks`],
+//! [`Store::set_dai_check_settings`], [`Store::evaluate_dai_checks`] and the reads that
+//! show the checks of a device do. Deleting those rows of the `dai check settings` table
+//! once, when updating, and saving the settings again resolves this. A customer that never
+//! saved any has no such row. An online restore refuses an older backup, which lacks the
+//! two tables of `DeviceSilent`.
 //!
 //! # Coverage
 //!
@@ -3263,7 +3371,9 @@ impl Store {
     /// send has finished. Turning a settable kind on moves the rows of that
     /// kind of every sensor of the customer the same way and creates the
     /// missing ones at the time of the write. So a re-enable never fills in
-    /// the time it was off. The rows of a kind that is off stay as they are.
+    /// the time it was off. What `device_account_identification` passes over so is stored
+    /// as a record gap of each sensor; see "Silent devices" in the module documentation of
+    /// `dai`. The rows of a kind that is off stay as they are.
     /// The customer's sensors here are those the node table gives the
     /// customer at the write; a sensor a site of the customer still lists
     /// but the node table gives another customer keeps its rows as they are.
@@ -4101,8 +4211,8 @@ impl Store {
     /// It deletes, in this order and in separate transactions: the
     /// observations, the cursors, each together with the observations of its
     /// kind stored meanwhile, the sends, staged parts, sensor
-    /// kind receipts, summaries, pending observations and earliest pending slots
-    /// of the names it owns, each name's resolver point after its pending
+    /// kind receipts, summaries, record gaps, pending observations and earliest
+    /// pending slots of the names it owns, each name's resolver point after its pending
     /// observations; the range days of the names it owns, except the late
     /// subnets reported for another customer, and the late subnets reported
     /// for this customer of every other sensor; the sends of other sensors that
@@ -4115,7 +4225,8 @@ impl Store {
     /// other sensor, found by reading all of them once; every sensor site
     /// history row of the customer, and the sensor state rows of the names it
     /// owns; the customer's address
-    /// activity, range blocks, range subnets and ignored ranges; the
+    /// activity, the times its addresses last sent something, range blocks, range
+    /// subnets and ignored ranges; the
     /// customer's devices, device identifiers and device aliases; its
     /// bindings with their reverse index rows, evidence, that of its endpoints
     /// (`dai host evidence`) and the machine accounts of its domain controllers
@@ -4338,6 +4449,14 @@ impl Store {
     /// of the sensor if it names none or one that no site listed then; see
     /// "Channels of observations" in the module documentation of `dai`.
     ///
+    /// An `IpActivity` with the side `Client` and a `Service` tell that their address sent
+    /// something itself. The latest time of it is kept for the address, its site and the
+    /// sensor, by which the check
+    /// [`DeviceSilent`](crate::DaiDeviceCheck::DeviceSilent) goes, and a send writes it at
+    /// most once. If the send moves the last record time of the sensor forward by more than
+    /// an hour, the time in between is stored as a record gap in the same transaction. See
+    /// "Silent devices" in the module documentation of `dai`.
+    ///
     /// A send with a number of observations left out above 0 is stored as any other,
     /// and what it left out is recorded with the slot, unless the customer has the kind
     /// off. If `left_out` is above 0, the customer's change feed can get an
@@ -4448,10 +4567,12 @@ impl Store {
     /// sends created more than one day ago, finished or not, with their
     /// staged parts; removes the re-extract marks whose slot started more
     /// than 30 days ago; and deletes the summaries and address activity last
-    /// seen, and the catch-up gaps, the slots with observations left out and the times
+    /// seen, the times of what addresses last sent, and the catch-up gaps, the slots with
+    /// observations left out and the times
     /// in which a customer had a sensor it lost that ended, longer ago than the history
     /// period, the times of the last changes about observations left out that are older
-    /// than 24 hours, and the counters (the per-server and per-endpoint refused
+    /// than 24 hours, the record gaps that ended more than 365 days ago, the longest
+    /// history period, and the counters (the per-server and per-endpoint refused
     /// account creations, the logons not counted for want of a device and the
     /// numbers of the ranges of `dai host ranges` included), range blocks, range
     /// subnets and range days
@@ -6629,7 +6750,7 @@ impl Store {
         self.dai().customer_checks(customer_id, now)
     }
 
-    /// Replaces the settings of all five checks of the customer, given the
+    /// Replaces the settings of all six checks of the customer, given the
     /// expected revision, and returns the stored ones.
     ///
     /// Every save raises the revision by one, also one that changes nothing.
@@ -6651,6 +6772,7 @@ impl Store {
     /// stored one, if `expected_revision` is not the stored revision;
     /// `DaysOutOfRange`, naming the check, if the days of `EndpointMissing` or of
     /// `PrivilegedGroupAdded` are not 1 to 30;
+    /// `HoursOutOfRange` if the hours of `DeviceSilent` are not 1 to 720;
     /// `TooManyRanges` if there are more than 100 distinct ranges;
     /// `UnknownRangeSite` if the customer has no site of a range that is not
     /// stored yet; and `NoSource`, naming the check, if a check that is off
@@ -6689,10 +6811,12 @@ impl Store {
     ///   as both of its times, whatever caused the match.
     /// - A match that still holds keeps its first time. Its reason is
     ///   replaced, without a change in the feed, when it is another
-    ///   end-of-support row or date, or when the address or the range no
-    ///   longer matches and another one does.
+    ///   end-of-support row or date, when the address or the range no
+    ///   longer matches and another one does, or when the time a silent device was last
+    ///   heard has moved.
     /// - A match that no longer holds is deleted, without a change in the
-    ///   feed. If the device matches again later, that is a new match.
+    ///   feed. If the device matches again later, that is a new match. A match of
+    ///   `DeviceSilent` stays while the device can't be judged and was not heard since.
     ///
     /// The members that match `PrivilegedGroupAdded` are written likewise, at most 100
     /// per transaction, with an `AccountCheckMatched` change in place of the

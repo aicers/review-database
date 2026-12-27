@@ -124,8 +124,9 @@ fn assert_as_listed(f: &Fixture, answer: &DaiResolveAnswer, device: Uuid) {
 fn a_device_subject_has_the_criticality_and_checks_of_the_device_list() {
     let (f, site) = resolvable();
     all_on(&f, &site);
-    // No device matches the last one.
-    let [mut reversed @ .., _] = Check::ALL;
+    let mut reversed = Check::ALL.to_vec();
+    // The one no device matches.
+    reversed.retain(|check| *check != Check::PrivilegedGroupAdded);
     reversed.reverse();
     for (n, addr, criticality, checks) in [
         (1, "10.0.0.1", None, &[][..]),
@@ -163,7 +164,8 @@ fn a_device_subject_has_the_criticality_and_checks_of_the_device_list() {
             Check::EolOs,
             Check::EndpointMissing,
             Check::CriticalWithoutOwner,
-            Check::MobileInServerRange
+            Check::MobileInServerRange,
+            Check::DeviceSilent
         ]
     );
 }
