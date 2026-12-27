@@ -125,15 +125,49 @@ impl Fixture {
         })
     }
 
-    /// Returns the start and the end of each part of `range`.
+    /// Returns the start and the end of each part of `range`, after checking that
+    /// [`SensorCustomerTable::owners`] gives the same.
     fn parts_of(&self, customer_id: u32, hostname: &str, range: Range<i64>) -> Vec<(i64, i64)> {
-        self.table()
-            .parts(customer_id, &sensor(hostname), range)
+        let parts: Vec<_> = self
+            .table()
+            .parts(customer_id, &sensor(hostname), range.clone())
             .unwrap()
             .parts
             .into_iter()
             .map(|part| (part.start, part.end))
-            .collect()
+            .collect();
+        let owned: Vec<_> = self
+            .owners(hostname, range)
+            .into_iter()
+            .filter(|(_, _, owner)| *owner == Some(customer_id))
+            .map(|(start, end, _)| (start, end))
+            .collect();
+        assert_eq!(owned, parts);
+        parts
+    }
+
+    /// Returns the start, the end and the owner of each part of `range`, after
+    /// checking that they cover it without a gap.
+    fn owners(&self, hostname: &str, range: Range<i64>) -> Vec<(i64, i64, Option<u32>)> {
+        let parts: Vec<_> = self
+            .table()
+            .owners(&sensor(hostname), range.clone())
+            .unwrap()
+            .into_iter()
+            .map(|part| (part.times.start, part.times.end, part.customer_id))
+            .collect();
+        if range.is_empty() {
+            assert_eq!(parts, []);
+        } else {
+            assert_eq!(parts.first().unwrap().0, range.start);
+            assert_eq!(parts.last().unwrap().1, range.end);
+        }
+        assert!(parts.iter().all(|(start, end, _)| start < end));
+        for (earlier, later) in parts.iter().zip(parts.iter().skip(1)) {
+            assert_eq!(earlier.1, later.0);
+            assert_ne!(earlier.2, later.2);
+        }
+        parts
     }
 
     /// Returns the parts of all time.
@@ -336,6 +370,51 @@ fn a_move_splits_a_range_at_its_time() {
         assert_eq!(f.parts_of(A, "h", range.clone()), []);
         assert_eq!(f.parts_of(B, "h", range), []);
     }
+}
+
+#[test]
+fn the_owners_of_a_range_are_its_parts_with_a_customer_or_none() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    f.move_to(200, id, B);
+    f.move_and_rename(300, id, C, "h2");
+    let added = Node {
+        name: "new".to_string(),
+        ..node(A, "h")
+    };
+    f.put(400, &added);
+    // Before the registration, a move, closed time and a new owner.
+    let all = [
+        (50, 100, None),
+        (100, 200, Some(A)),
+        (200, 300, Some(B)),
+        (300, 400, None),
+        (400, 500, Some(A)),
+    ];
+    assert_eq!(f.owners("h", 50..500), all);
+    assert_eq!(f.owners("h", 150..350)[0], (150, 200, Some(A)));
+    assert_eq!(f.owners("h", 150..350).len(), 3);
+    assert_eq!(f.owners("h", 100..200), [(100, 200, Some(A))]);
+    assert_eq!(f.owners("h", 99..100), [(99, 100, None)]);
+    assert_eq!(f.owners("h", 350..350), []);
+    assert_eq!(f.owners("h", Range { start: 9, end: 3 }), []);
+    assert_eq!(f.owners("h", ALL).len(), 5);
+    for customer_id in [A, B, C] {
+        for range in [50..500, 150..350, 0..100, 300..400, ALL] {
+            f.parts_of(customer_id, "h", range);
+        }
+    }
+    // A name nobody had, and one that only a node gives.
+    assert_eq!(f.owners("x", 0..10), [(0, 10, None)]);
+    f.put_before_the_table(&node(B, "y"));
+    assert_eq!(f.owners("y", 0..10), [(0, 10, Some(B))]);
+
+    // Closed time of a forgotten customer joins the time before the registration.
+    f.table().forget_customer(A).unwrap();
+    assert_eq!(
+        f.owners("h", 50..500),
+        [(50, 200, None), (200, 300, Some(B)), (300, 500, None)]
+    );
 }
 
 #[test]
