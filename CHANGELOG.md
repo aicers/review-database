@@ -5,6 +5,26 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.108.0](https://github.com/aicers/review-database/compare/0.107.0...0.108.0) - 2026-12-27
+
+### Added
+
+- support macOS endpoint events in triage policies and list macOS process execution and file events for `SigmaSignature` ([#1563](https://github.com/aicers/review-database/pull/1563))
+- [**breaking**] record DAI slots with observations left out, list them, and lower the certainty of answers they touch ([#1547](https://github.com/aicers/review-database/pull/1547))
+- return a typed error when a restore is refused before anything changes ([#1559](https://github.com/aicers/review-database/pull/1559))
+- [**breaking**] store manually entered indicator versions and writer revisions ([#1554](https://github.com/aicers/review-database/pull/1554))
+- [**breaking**] store detection scenarios, their detections and engine status, and filter events by scenario ([#1515](https://github.com/aicers/review-database/pull/1515))
+
+### Fixed
+
+- keep events of other models out of the filter by scenario ([#1555](https://github.com/aicers/review-database/pull/1555))
+- stop giving a DHCPv6 lease to a device first seen after the lease ended ([#1552](https://github.com/aicers/review-database/pull/1552))
+
+### Other
+
+- tell whose a DHCPv6 lease is apart from whether a MAC was seen ([#1562](https://github.com/aicers/review-database/pull/1562))
+- say when the part after a split lease is decided anew ([#1561](https://github.com/aicers/review-database/pull/1561))
+
 ## [0.107.0](https://github.com/aicers/review-database/compare/0.106.0...0.107.0) - 2026-12-26
 
 ### Added
