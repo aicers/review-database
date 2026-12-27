@@ -1423,7 +1423,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error, before closing anything, if no backup has id
+    /// Returns a [`backup::RestoreRefusal`] inside the error, before closing
+    /// anything, if the backups cannot be opened, if no backup has id
     /// `backup_id`, or if the backup's database format cannot be determined
     /// or is not the current one. A refused call leaves `states.db`, the
     /// backups and the `VERSION` markers unchanged, and the database stays
@@ -1452,9 +1453,10 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error, before closing anything, if there is no backup, or
-    /// if the latest backup's database format cannot be determined or is not
-    /// the current one. Only the latest backup is checked; an older one is
+    /// Returns a [`backup::RestoreRefusal`] inside the error, before closing
+    /// anything, if the backups cannot be opened, if there is none, or if the
+    /// latest backup's database format cannot be determined or is not the
+    /// current one. Only the latest backup is checked; an older one is
     /// never restored in its place. A refused call leaves `states.db`, the
     /// backups and the `VERSION` markers unchanged, and the database stays
     /// open. A backup taken at another format is restored offline with

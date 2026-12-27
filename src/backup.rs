@@ -12,6 +12,7 @@ use rocksdb::backup::BackupEngineInfo;
 
 use crate::{
     DEFAULT_STATES, Store,
+    migration::DATABASE_FORMAT_VERSION,
     tables::{
         DirId, mark_restored, open_rocksdb_backup_engine, open_state_dbs, restore_rocksdb_backup,
     },
@@ -98,14 +99,15 @@ pub fn list(store: &Arc<RwLock<Store>>) -> Result<Vec<BackupInfo>> {
 ///
 /// # Errors
 ///
-/// Returns an error, before closing anything, if no backup has the specified
-/// ID, if `backup_id` is `None` and there is no backup, or if the backup's
-/// database format cannot be determined or is not the current one. With
-/// `None`, only the latest backup is checked; an older one is never restored
-/// in its place. A refused call leaves `states.db`, the backups and the
-/// `VERSION` markers unchanged, and the database stays open. A backup taken
-/// at another format is restored offline with [`restore_states_offline`]
-/// followed by [`crate::write_version_markers`].
+/// Returns a [`RestoreRefusal`] inside the error, before closing anything, if
+/// the backups cannot be opened, if no backup has the specified ID, if
+/// `backup_id` is `None` and there is no backup, or if the backup's database
+/// format cannot be determined or is not the current one. With `None`, only
+/// the latest backup is checked; an older one is never restored in its place.
+/// A refused call leaves `states.db`, the backups and the `VERSION` markers
+/// unchanged, and the database stays open. A backup taken at another format
+/// is restored offline with [`restore_states_offline`] followed by
+/// [`crate::write_version_markers`].
 ///
 /// Returns an error if the restore operation fails after the check has
 /// passed, in which case the database is left closed, or if the restored
@@ -125,6 +127,71 @@ pub fn restore(store: &Arc<RwLock<Store>>, backup_id: Option<u32>) -> Result<()>
         Some(id) => store.restore_from_backup(*id),
         None => store.restore_from_latest_backup(),
     }
+}
+
+/// A refusal of a restore into the open database, made before anything is
+/// changed.
+///
+/// [`restore`], [`Store::restore_from_backup`] and
+/// [`Store::restore_from_latest_backup`] return it inside an
+/// [`anyhow::Error`], so that a caller can `downcast_ref` it. With it,
+/// `states.db`, the backups and the `VERSION` markers are unchanged and the
+/// database is still open. An error without it says nothing about that: the
+/// database may be closed, or be the restored one.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RestoreRefusal {
+    /// No ID was given, and there is no backup.
+    #[error("no backup to restore; nothing was restored")]
+    NoBackup,
+    /// No backup has the requested ID.
+    #[error("no backup with id {id}; nothing was restored")]
+    BackupNotFound {
+        /// The requested backup ID.
+        id: u32,
+    },
+    /// The database format of the backup cannot be determined.
+    #[error("cannot determine the database format of backup {id}: {source}; nothing was restored")]
+    UnknownFormat {
+        /// The ID of the backup.
+        id: u32,
+        /// The error RocksDB reported.
+        #[source]
+        source: rocksdb::Error,
+    },
+    /// The backup is not in the current database format.
+    #[error(
+        "backup {id} is not in database format {}: unexpected column families [{}], missing \
+         column families [{}]; nothing was restored",
+        DATABASE_FORMAT_VERSION,
+        quoted(unexpected),
+        quoted(missing)
+    )]
+    OtherFormat {
+        /// The ID of the backup.
+        id: u32,
+        /// The column families of the backup that the format does not have,
+        /// sorted.
+        unexpected: Vec<String>,
+        /// The column families of the format that the backup lacks, sorted.
+        missing: Vec<String>,
+    },
+    /// The backup engine could not be opened.
+    #[error("cannot open the backups: {source}; nothing was restored")]
+    OpenBackupEngine {
+        /// The error RocksDB reported.
+        #[source]
+        source: rocksdb::Error,
+    },
+}
+
+/// Returns `names`, each in double quotes, separated by commas.
+fn quoted(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// An error returned by [`restore_states_offline`].
@@ -646,7 +713,9 @@ mod tests {
         TruncationKey, TruncationOrigin, raw_event,
     };
 
-    use super::{OfflineRestoreError, create, list, restore, restore_states_offline};
+    use super::{
+        OfflineRestoreError, RestoreRefusal, create, list, restore, restore_states_offline,
+    };
     use crate::test::acquire_db_permit;
     use crate::{
         Agent, AgentKind, AgentStatus, ChannelFields, ChannelMember, ChannelSegment,
@@ -4420,6 +4489,10 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.to_string(), "no backup with id 7; nothing was restored");
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(RestoreRefusal::BackupNotFound { id: 7 })
+        ));
         assert_eq!(live_event_count(&store), 1);
         assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
         drop(store);
@@ -4446,6 +4519,7 @@ mod tests {
             err.to_string(),
             "no backup to restore; nothing was restored"
         );
+        assert!(matches!(err.downcast_ref(), Some(RestoreRefusal::NoBackup)));
         assert_eq!(live_event_count(&store), 1);
         assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
         drop(store);
@@ -4475,9 +4549,13 @@ mod tests {
             .write()
             .expect("test holds no other locks")
             .restore_from_backup(1)
-            .unwrap_err()
-            .to_string();
+            .unwrap_err();
 
+        let Some(refusal @ RestoreRefusal::UnknownFormat { id: 1, .. }) = err.downcast_ref() else {
+            panic!("{err:?}");
+        };
+        assert!(std::error::Error::source(refusal).is_some());
+        let err = err.to_string();
         assert!(
             err.starts_with("cannot determine the database format of backup 1: "),
             "{err}"
@@ -4502,6 +4580,116 @@ mod tests {
         assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
         drop(store);
         assert_eq!(event_count(data_dir.path(), backup_dir.path()), 3);
+    }
+
+    /// Each refusal reaches a caller of [`restore`] with its type, by ID and
+    /// for the latest, and leaves the database open and unchanged.
+    #[test]
+    fn a_refused_restore_has_a_type() {
+        let _permit = acquire_db_permit();
+        let data_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = open_current_store(data_dir.path(), backup_dir.path());
+        let refused = |id| {
+            let before = RestoreState::read(&store, data_dir.path(), backup_dir.path());
+            // A context on the way up does not hide the type.
+            let err = restore(&store, id).unwrap_err().context("restoring");
+            assert_still_open(&store, data_dir.path(), backup_dir.path(), &before);
+            err.downcast::<RestoreRefusal>().unwrap()
+        };
+
+        assert!(matches!(refused(None), RestoreRefusal::NoBackup));
+        assert!(matches!(
+            refused(Some(1)),
+            RestoreRefusal::BackupNotFound { id: 1 }
+        ));
+
+        let families: Vec<_> = MAP_NAMES
+            .into_iter()
+            .filter(|name| *name != NETWORK_CHANGE_FAMILY)
+            .chain(["other", "hosts"])
+            .collect();
+        add_backup_with_families(backup_dir.path(), &families);
+        for id in [None, Some(1)] {
+            let RestoreRefusal::OtherFormat {
+                id,
+                unexpected,
+                missing,
+            } = refused(id)
+            else {
+                panic!("the backup is in another format");
+            };
+            assert_eq!(id, 1);
+            assert_eq!(unexpected, ["hosts", "other"]);
+            assert_eq!(missing, [NETWORK_CHANGE_FAMILY]);
+        }
+    }
+
+    /// Backups that cannot be opened are a refusal, too: the database stays
+    /// open, and the text says that nothing was restored.
+    #[test]
+    fn a_restore_without_a_backup_engine_is_refused() {
+        let _permit = acquire_db_permit();
+        let data_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = open_current_store(data_dir.path(), backup_dir.path());
+        put_event(&store);
+        // A file where the engine wants its directory.
+        let states = backup_dir.path().join(DEFAULT_STATES);
+        if states.exists() {
+            std::fs::remove_dir_all(&states).unwrap();
+        }
+        std::fs::write(&states, b"not a directory").unwrap();
+
+        for id in [None, Some(1)] {
+            let err = restore(&store, id).unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref(),
+                    Some(RestoreRefusal::OpenBackupEngine { .. })
+                ),
+                "{err:?}"
+            );
+            let text = err.to_string();
+            assert!(text.starts_with("cannot open the backups: "), "{text}");
+            assert!(text.ends_with("; nothing was restored"), "{text}");
+        }
+        let count = live_event_count(&store);
+        put_event(&store);
+        assert_eq!(live_event_count(&store), count + 1);
+    }
+
+    /// A restore that fails after the check has no such type, as the database
+    /// is closed by then.
+    #[test]
+    fn a_restore_that_fails_later_is_no_refusal() {
+        let _permit = acquire_db_permit();
+        for by_id in [false, true] {
+            let data_dir = tempfile::tempdir().unwrap();
+            let backup_dir = tempfile::tempdir().unwrap();
+            let store = open_current_store(data_dir.path(), backup_dir.path());
+            put_event(&store);
+            create(&store, true, 3).unwrap();
+            // The engine checks the size of a data file when it opens and its
+            // checksum only when it restores, so keep the size.
+            let shared = backup_dir
+                .path()
+                .join(DEFAULT_STATES)
+                .join("shared_checksum");
+            let mut damaged = 0;
+            for entry in std::fs::read_dir(shared).unwrap() {
+                let path = entry.unwrap().path();
+                let len = usize::try_from(std::fs::metadata(&path).unwrap().len()).unwrap();
+                std::fs::write(&path, vec![0; len]).unwrap();
+                damaged += 1;
+            }
+            assert!(damaged > 0);
+
+            let err = restore(&store, by_id.then_some(1)).unwrap_err();
+
+            assert!(!err.is::<RestoreRefusal>(), "{err:?}");
+            assert!(!err.to_string().contains("nothing was restored"), "{err}");
+        }
     }
 
     #[test]
