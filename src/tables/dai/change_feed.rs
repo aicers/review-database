@@ -347,7 +347,7 @@ pub enum DaiFeedChangeKind {
     ObservationsLeftOut,
 }
 
-/// A check, one of five fixed rules a customer turns on with
+/// A check, one of six fixed rules a customer turns on with
 /// [`Store::set_dai_check_settings`](crate::Store::set_dai_check_settings).
 ///
 /// All but [`PrivilegedGroupAdded`](Self::PrivilegedGroupAdded) are matched by
@@ -412,6 +412,35 @@ pub enum DaiDeviceCheck {
     /// group table of the domain brought in has no time of addition and never
     /// matches.
     PrivilegedGroupAdded,
+    /// A critical device that was heard before has not been heard for the number of
+    /// hours set, although every sensor that heard it was watching.
+    ///
+    /// It is for devices whose criticality is critical and, if that is set, for those
+    /// of the type server. A device is *heard* when it opens a connection or answers
+    /// one; what others send to it, and a DNS answer that names it, count for nothing.
+    /// The first of these steps that applies decides:
+    ///
+    /// 1. An endpoint of the device sent its latest status report in the last hours
+    ///    set: the device is not silent.
+    /// 2. No sensor has heard the device at an address it had, by a binding or fixed by
+    ///    an operator: it is counted as
+    ///    [`DaiNotJudgedReason::NeverHeard`](crate::DaiNotJudgedReason).
+    /// 3. An endpoint of the device sent a status report more than those hours after a
+    ///    sensor last heard the device. It was alive then and no sensor heard it, so it
+    ///    is counted as
+    ///    [`DaiNotJudgedReason::SensorDataMissing`](crate::DaiNotJudgedReason).
+    /// 4. Each sensor that heard the device at most 30 days before it was last heard
+    ///    has been the customer's since, has not left the site, itself or with a
+    ///    channel, and has watched for those hours since the device was last heard: the
+    ///    device matches. The time a sensor watched is without its outages, the slots it
+    ///    did not deliver and those it left observations out of.
+    /// 5. Otherwise the device does not match if it was heard in the last hours set, and
+    ///    is counted as `SensorDataMissing` if not.
+    ///
+    /// A device that matches and can't be judged any more keeps its match, unless it was
+    /// heard since. "Checks" in the module documentation of `dai` lists what the check
+    /// can miss, and what it can report although the device is well.
+    DeviceSilent,
 }
 
 /// The stored value of a `dai change feed` row, keyed by (customer, sequence

@@ -1,4 +1,4 @@
-//! The checks of device identification (DAI): five fixed rules a customer
+//! The checks of device identification (DAI): six fixed rules a customer
 //! turns on to be told which devices need attention, and who was added to a
 //! privileged group.
 //!
@@ -88,7 +88,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub use self::account_match::{DaiAccountMatch, DaiAccountMatchKey};
-use self::judge::{Judge, Outcome, Subject};
+use self::judge::{Judge, Outcome, SensorPlaces, Subject};
 use super::{
     Clock, Dai, DaiDeviceCheck, DaiFeedDevice, DaiPage, DaiPageRequest, DaiRead, DaiSettings,
     KeyReader, KeyWriter, Txn,
@@ -108,27 +108,35 @@ pub const DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS: u32 = 1;
 pub const DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS: u32 = 30;
 /// The most distinct ranges of `mobile_in_server_range`.
 pub const DAI_SERVER_RANGES_MAX: usize = 100;
+/// The least number of hours after which `device_silent` takes a device for silent.
+pub const DAI_DEVICE_SILENT_MIN_HOURS: u32 = 1;
+/// The most hours after which `device_silent` takes a device for silent.
+pub const DAI_DEVICE_SILENT_MAX_HOURS: u32 = 720;
 /// The number of days `endpoint_missing` and `privileged_group_added` look back
 /// unless a customer sets another.
 const DEFAULT_DAYS: u32 = 7;
+/// The number of hours of `device_silent` unless a customer sets another.
+const DEFAULT_SILENT_HOURS: u32 = 24;
 /// The most devices, or members of a group, one transaction of an evaluation handles.
 const DEVICES_PER_TRANSACTION: usize = 100;
 
 impl DaiDeviceCheck {
     /// Every check.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::EolOs,
         Self::EndpointMissing,
         Self::CriticalWithoutOwner,
         Self::MobileInServerRange,
         Self::PrivilegedGroupAdded,
+        Self::DeviceSilent,
     ];
     /// The checks that devices match.
-    const OF_DEVICES: [Self; 4] = [
+    const OF_DEVICES: [Self; 5] = [
         Self::EolOs,
         Self::EndpointMissing,
         Self::CriticalWithoutOwner,
         Self::MobileInServerRange,
+        Self::DeviceSilent,
     ];
 
     /// Returns the byte the keys hold for the check.
@@ -139,6 +147,7 @@ impl DaiDeviceCheck {
             Self::CriticalWithoutOwner => 3,
             Self::MobileInServerRange => 4,
             Self::PrivilegedGroupAdded => 5,
+            Self::DeviceSilent => 6,
         }
     }
 
@@ -153,7 +162,10 @@ impl DaiDeviceCheck {
                 DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS,
                 DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS,
             )),
-            Self::EolOs | Self::CriticalWithoutOwner | Self::MobileInServerRange => None,
+            Self::EolOs
+            | Self::CriticalWithoutOwner
+            | Self::MobileInServerRange
+            | Self::DeviceSilent => None,
         }
     }
 }
@@ -231,12 +243,28 @@ pub struct DaiPrivilegedGroupAddedSettings {
     pub days: u32,
 }
 
-/// Which of the five checks a customer has on, with their thresholds.
+/// The settings of [`DaiDeviceCheck::DeviceSilent`].
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DaiDeviceSilentSettings {
+    pub enabled: bool,
+    /// The number of hours the sensors have to have watched since they last heard a
+    /// device before it matches, [`DAI_DEVICE_SILENT_MIN_HOURS`] to
+    /// [`DAI_DEVICE_SILENT_MAX_HOURS`].
+    pub hours: u32,
+    /// Whether devices of the type server are judged too, and not only critical ones.
+    pub include_servers: bool,
+    /// The least grade of the type server. It makes no difference without
+    /// `include_servers`.
+    pub grade_floor: DaiGradeFloor,
+}
+
+/// Which of the six checks a customer has on, with their thresholds.
 ///
 /// The [`Default`] is what a customer that never saved any has: `eol_os` and
 /// `critical_without_owner` on, `endpoint_missing` off with 7 days,
 /// `mobile_in_server_range` off without a range, `privileged_group_added` on
-/// with 7 days, and every grade floor medium.
+/// with 7 days, `device_silent` on with 24 hours for critical devices only, and every
+/// grade floor medium.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DaiChecks {
     pub eol_os: DaiEolOsSettings,
@@ -244,6 +272,7 @@ pub struct DaiChecks {
     pub critical_without_owner: DaiCriticalWithoutOwnerSettings,
     pub mobile_in_server_range: DaiMobileInServerRangeSettings,
     pub privileged_group_added: DaiPrivilegedGroupAddedSettings,
+    pub device_silent: DaiDeviceSilentSettings,
 }
 
 impl Default for DaiChecks {
@@ -268,6 +297,12 @@ impl Default for DaiChecks {
                 enabled: true,
                 days: DEFAULT_DAYS,
             },
+            device_silent: DaiDeviceSilentSettings {
+                enabled: true,
+                hours: DEFAULT_SILENT_HOURS,
+                include_servers: false,
+                grade_floor: DaiGradeFloor::Medium,
+            },
         }
     }
 }
@@ -282,6 +317,7 @@ impl DaiChecks {
             DaiDeviceCheck::CriticalWithoutOwner => self.critical_without_owner.enabled,
             DaiDeviceCheck::MobileInServerRange => self.mobile_in_server_range.enabled,
             DaiDeviceCheck::PrivilegedGroupAdded => self.privileged_group_added.enabled,
+            DaiDeviceCheck::DeviceSilent => self.device_silent.enabled,
         }
     }
 
@@ -300,6 +336,7 @@ impl DaiChecks {
             DaiDeviceCheck::PrivilegedGroupAdded => {
                 self.privileged_group_added != other.privileged_group_added
             }
+            DaiDeviceCheck::DeviceSilent => self.device_silent != other.device_silent,
         }
     }
 
@@ -329,6 +366,10 @@ impl DaiChecks {
             {
                 return Err(DaiCheckError::DaysOutOfRange { check, days });
             }
+        }
+        let hours = self.device_silent.hours;
+        if !(DAI_DEVICE_SILENT_MIN_HOURS..=DAI_DEVICE_SILENT_MAX_HOURS).contains(&hours) {
+            return Err(DaiCheckError::HoursOutOfRange { hours });
         }
         let count = self.mobile_in_server_range.ranges.len();
         if count > DAI_SERVER_RANGES_MAX {
@@ -368,6 +409,13 @@ pub enum DaiCheckError {
     /// The save turns on a check that has no source.
     #[error("check {check:?} cannot be turned on without a source")]
     NoSource { check: DaiDeviceCheck },
+    /// The number of hours of `DeviceSilent` is not [`DAI_DEVICE_SILENT_MIN_HOURS`] to
+    /// [`DAI_DEVICE_SILENT_MAX_HOURS`].
+    #[error(
+        "the hours of check DeviceSilent are out of range: {hours} is not \
+         {DAI_DEVICE_SILENT_MIN_HOURS} to {DAI_DEVICE_SILENT_MAX_HOURS}"
+    )]
+    HoursOutOfRange { hours: u32 },
 }
 
 /// Returns the text that names the days `check` takes, empty if it takes none.
@@ -405,6 +453,8 @@ pub enum DaiCheckReason {
         ip: IpAddr,
         network: IpNet,
     },
+    /// When a sensor last heard the device, in nanoseconds since the UNIX epoch.
+    DeviceSilent { last_heard: i64 },
 }
 
 /// Why a check could not judge a device.
@@ -424,6 +474,14 @@ pub enum DaiNotJudgedReason {
     /// tells that the two may be one machine, so an endpoint of the other may be its
     /// own.
     EndpointUndecided,
+    /// `device_silent`: no sensor has heard the device at an address it had, so there is
+    /// no time to count from.
+    NeverHeard,
+    /// `device_silent`: the device was last heard long enough ago, but a sensor that
+    /// heard it has not watched for as long since, is not the customer's any more or has
+    /// left the site; or an endpoint of the device sent a status report long after a
+    /// sensor last heard it. The silence tells nothing then.
+    SensorDataMissing,
 }
 
 /// What the last finished evaluation of a check found.
@@ -457,7 +515,7 @@ pub struct DaiCheckStatus {
 pub struct DaiCustomerChecks {
     /// The settings, with the revision a save takes.
     pub settings: DaiCheckSettings,
-    /// Each of the five checks, in the order of [`DaiDeviceCheck::ALL`].
+    /// Each of the six checks, in the order of [`DaiDeviceCheck::ALL`].
     pub statuses: Vec<DaiCheckStatus>,
 }
 
@@ -512,6 +570,32 @@ pub(super) struct MatchRow {
     pub(super) reason: DaiCheckReason,
 }
 
+impl MatchRow {
+    /// Returns the match of a device that two devices with these matches of one check
+    /// were merged into: the one with the earliest first time, `self` if they are equal.
+    ///
+    /// The device was heard whenever one of the two was, so a match of `device_silent`
+    /// gets the later of their times. With the earlier one, the device would look heard
+    /// since it matched, and lose the match if it can't be judged.
+    fn merged(self, other: Self) -> Self {
+        let (mut first, second) = if other.first_matched_at < self.first_matched_at {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        if let (
+            DaiCheckReason::DeviceSilent { last_heard },
+            DaiCheckReason::DeviceSilent {
+                last_heard: of_second,
+            },
+        ) = (&mut first.reason, &second.reason)
+        {
+            *last_heard = (*last_heard).max(*of_second);
+        }
+        first
+    }
+}
+
 /// The stored value of a `dai check state` row.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct StateRow {
@@ -564,6 +648,8 @@ struct Run {
     settings: CheckSettingsRow,
     /// Whether the customer has one site in use, which `endpoint_missing` goes by.
     has_single_site: bool,
+    /// Whose the sensors are and which sites they were in, which `device_silent` goes by.
+    sensors: SensorPlaces,
     matcher: Matcher,
 }
 
@@ -687,7 +773,9 @@ impl Dai<'_> {
             DaiDeviceCheck::EndpointMissing => {
                 self.has_recent_endpoint_history(reader, customer, now)
             }
-            DaiDeviceCheck::CriticalWithoutOwner | DaiDeviceCheck::MobileInServerRange => Ok(true),
+            DaiDeviceCheck::CriticalWithoutOwner
+            | DaiDeviceCheck::MobileInServerRange
+            | DaiDeviceCheck::DeviceSilent => Ok(true),
             DaiDeviceCheck::PrivilegedGroupAdded => self.has_member_source(reader, customer, now),
         }
     }
@@ -786,6 +874,7 @@ impl Dai<'_> {
                 .sites_in_use_in(&snapshot, customer)?
                 .single_site
                 .is_some(),
+            sensors: self.sensor_places_in(&snapshot, customer)?,
             matcher: Matcher::new(tables),
         };
         #[cfg(test)]
@@ -1166,7 +1255,8 @@ impl Dai<'_> {
 
     /// Moves, within `txn`, the matches of the devices `absorbed` to
     /// `survivor`. If several devices have a match of one check, the one with
-    /// the earliest first time stays, the survivor's if they are equal.
+    /// the earliest first time stays, the survivor's if they are equal; see
+    /// [`MatchRow::merged`].
     pub(super) fn merge_check_matches(
         &self,
         txn: &Txn<'_>,
@@ -1177,7 +1267,7 @@ impl Dai<'_> {
         for check in DaiDeviceCheck::OF_DEVICES {
             let target = match_key(customer, check, survivor);
             let kept: Option<MatchRow> = Self::get_row(txn, &self.check_matches, &target)?;
-            let mut earliest = kept.clone();
+            let mut merged = kept.clone();
             for &device in absorbed {
                 // Read for update also where there is none, so that the merge
                 // conflicts with an evaluation adding one.
@@ -1186,14 +1276,12 @@ impl Dai<'_> {
                     continue;
                 };
                 Self::delete_row(txn, &self.check_matches, &key)?;
-                if earliest
-                    .as_ref()
-                    .is_none_or(|earliest| row.first_matched_at < earliest.first_matched_at)
-                {
-                    earliest = Some(row);
-                }
+                merged = Some(match merged {
+                    Some(earlier) => earlier.merged(row),
+                    None => row,
+                });
             }
-            if let Some(row) = earliest.filter(|row| kept.as_ref() != Some(row)) {
+            if let Some(row) = merged.filter(|row| kept.as_ref() != Some(row)) {
                 Self::put_row(txn, &self.check_matches, &target, &row)?;
             }
         }

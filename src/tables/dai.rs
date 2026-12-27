@@ -25,11 +25,12 @@
 //!   first cursor time, last move to another customer, last removal of its node)
 //!   of each sensor, keyed by sensor name; see `sensor_move` and `lost_sensor`.
 //!
-//! Fifteen more hold the observations agents send and the agents' read
+//! Seventeen more hold the observations agents send and the agents' read
 //! positions; see `cursor` (the restore generation and the cursors),
 //! `observation` (storing a send), `lost_sensor` (what a customer keeps of a
-//! sensor it lost), `cut_slot` (what agents left out) and `retention` (which is applied
-//! in steps):
+//! sensor it lost), `cut_slot` (what agents left out), `ip_sent` (what addresses sent
+//! themselves), `watched_time` (how long a sensor has watched) and `retention` (which is
+//! applied in steps):
 //!
 //! - `dai meta`: the restore generation, under a fixed key;
 //! - `dai cursors`: the cursor, read floor, confirmed slots, re-extract
@@ -62,7 +63,12 @@
 //!   the first and the last by slot start too; each names the customer it
 //!   belongs to;
 //! - `dai ip activity`: when each address of each customer's site was
-//!   active.
+//!   active;
+//! - `dai ip sent`: when a sensor last recorded something that an address itself sent,
+//!   keyed by (customer, site, address, sensor);
+//! - `dai record gaps`: the end of each time in which a sensor recorded nothing for more
+//!   than an hour, or in which nobody read what it recorded because device
+//!   identification was turned on, keyed by (sensor, start).
 //!
 //! Four more hold the per-day counts of addresses and of advertised `IPv6`
 //! prefixes that agents send to propose unregistered ranges, and the ranges an
@@ -78,7 +84,7 @@
 //! - `dai range ignores`: the ranges each customer ignores, keyed by
 //!   (customer, range).
 //!
-//! Twenty-one more hold the devices that slot application derives from the
+//! Twenty-two more hold the devices that slot application derives from the
 //! pending observations and the operator operations change; see `device`
 //! (their rows and the IP state lock), `binding` (the binding rules),
 //! `apply` (slot application), `operator` (import, merge, split, state
@@ -97,6 +103,8 @@
 //!   applied there;
 //! - `dai fixed ips`: the device an operator fixed at a (customer, site,
 //!   IP);
+//! - `dai fixed ip ends`: until when each device an operator no longer fixes at a
+//!   (customer, site, IP) was, keyed by these and the device;
 //! - `dai conflicts`: the devices that claimed a strong identifier another
 //!   device holds, with the state operators gave the conflict (see
 //!   `conflict`);
@@ -418,6 +426,7 @@ mod host_mac;
 mod host_range;
 mod host_read;
 mod host_state;
+mod ip_sent;
 mod kind_receipt;
 mod lease;
 mod logon_session;
@@ -455,6 +464,7 @@ pub use unknown_fingerprints::{
 };
 mod status;
 mod view;
+mod watched_time;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -486,12 +496,13 @@ pub use self::change_feed::{
     DaiFeedPage, DaiFeedRequest,
 };
 pub use self::check::{
-    DAI_ENDPOINT_MISSING_MAX_DAYS, DAI_ENDPOINT_MISSING_MIN_DAYS,
-    DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS, DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS,
-    DAI_SERVER_RANGES_MAX, DaiAccountMatch, DaiAccountMatchKey, DaiCheckError, DaiCheckEvaluation,
-    DaiCheckMatch, DaiCheckMatchKey, DaiCheckReason, DaiCheckSettings, DaiCheckStatus, DaiChecks,
-    DaiCriticalWithoutOwnerSettings, DaiCustomerChecks, DaiEndpointMissingSettings,
-    DaiEolOsSettings, DaiGradeFloor, DaiMobileInServerRangeSettings, DaiNotJudgedReason,
+    DAI_DEVICE_SILENT_MAX_HOURS, DAI_DEVICE_SILENT_MIN_HOURS, DAI_ENDPOINT_MISSING_MAX_DAYS,
+    DAI_ENDPOINT_MISSING_MIN_DAYS, DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS,
+    DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS, DAI_SERVER_RANGES_MAX, DaiAccountMatch,
+    DaiAccountMatchKey, DaiCheckError, DaiCheckEvaluation, DaiCheckMatch, DaiCheckMatchKey,
+    DaiCheckReason, DaiCheckSettings, DaiCheckStatus, DaiChecks, DaiCriticalWithoutOwnerSettings,
+    DaiCustomerChecks, DaiDeviceSilentSettings, DaiEndpointMissingSettings, DaiEolOsSettings,
+    DaiGradeFloor, DaiMobileInServerRangeSettings, DaiNotJudgedReason,
     DaiPrivilegedGroupAddedSettings, DaiServerRange,
 };
 pub use self::conflict::{DaiConflict, DaiConflictKey, DaiConflictState};
@@ -1853,6 +1864,8 @@ pub(crate) struct Dai<'d> {
     summaries: Map<'d>,
     pending: Map<'d>,
     ip_activity: Map<'d>,
+    ip_sent: Map<'d>,
+    record_gaps: Map<'d>,
     range_blocks: Map<'d>,
     range_subnets: Map<'d>,
     range_days: Map<'d>,
@@ -1866,6 +1879,7 @@ pub(crate) struct Dai<'d> {
     evidence: Map<'d>,
     ip_state: Map<'d>,
     fixed_ips: Map<'d>,
+    fixed_ip_ends: Map<'d>,
     conflicts: Map<'d>,
     services: Map<'d>,
     fingerprints: Map<'d>,
@@ -1979,6 +1993,8 @@ impl<'d> Dai<'d> {
             summaries: Map::open(db, super::DAI_OBSERVATION_SUMMARIES)?,
             pending: Map::open(db, super::DAI_PENDING)?,
             ip_activity: Map::open(db, super::DAI_IP_ACTIVITY)?,
+            ip_sent: Map::open(db, super::DAI_IP_SENT)?,
+            record_gaps: Map::open(db, super::DAI_RECORD_GAPS)?,
             range_blocks: Map::open(db, super::DAI_RANGE_BLOCKS)?,
             range_subnets: Map::open(db, super::DAI_RANGE_SUBNETS)?,
             range_days: Map::open(db, super::DAI_RANGE_DAYS)?,
@@ -1992,6 +2008,7 @@ impl<'d> Dai<'d> {
             evidence: Map::open(db, super::DAI_EVIDENCE)?,
             ip_state: Map::open(db, super::DAI_IP_STATE)?,
             fixed_ips: Map::open(db, super::DAI_FIXED_IPS)?,
+            fixed_ip_ends: Map::open(db, super::DAI_FIXED_IP_ENDS)?,
             conflicts: Map::open(db, super::DAI_CONFLICTS)?,
             services: Map::open(db, super::DAI_SERVICES)?,
             fingerprints: Map::open(db, super::DAI_DHCP_FINGERPRINTS)?,

@@ -197,12 +197,13 @@ impl Fixture {
     }
 
     fn status(&self, now: i64) -> DaiCheckStatus {
-        let checks = self.store.dai_checks(CUSTOMER, now).unwrap();
-        let [.., last] = &checks.statuses[..] else {
-            panic!("no check");
-        };
-        assert_eq!(last.check, ADDED);
-        last.clone()
+        self.status_of(CUSTOMER, now)
+    }
+
+    fn status_of(&self, customer: u32, now: i64) -> DaiCheckStatus {
+        let checks = self.store.dai_checks(customer, now).unwrap();
+        let mut statuses = checks.statuses.into_iter();
+        statuses.find(|status| status.check == ADDED).unwrap()
     }
 
     fn has_source(&self, now: i64) -> bool {
@@ -490,8 +491,7 @@ fn only_a_confirmed_controller_that_tells_of_groups_is_a_source() {
     assert!(f.has_source(NOON + MONTH));
     assert!(!f.has_source(NOON + MONTH + 1));
     // Another customer has none.
-    let theirs = f.store.dai_checks(OTHER, NOON).unwrap().statuses;
-    assert!(!theirs.last().unwrap().has_source);
+    assert!(!f.status_of(OTHER, NOON).has_source);
 }
 
 #[test]

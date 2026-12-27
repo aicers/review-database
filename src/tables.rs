@@ -98,17 +98,18 @@ pub use self::dai::{
     DAI_ACCOUNT_LOGON_MAX_ROWS, DAI_ACCOUNT_SEARCH_MIN_CHARS, DAI_ACCOUNTS_BY_ID_MAX_IDS,
     DAI_APPLY_DEFAULT_MAX_COUNT, DAI_CHANGE_FEED_MAX_EXAMINED, DAI_CHANGE_FEED_MAX_LIMIT,
     DAI_CONTEXT_EDIT_MAX_DEVICES, DAI_COVERAGE_MAX_SUBNETS, DAI_CUT_SLOTS_MAX_ENTRIES,
-    DAI_DEVICE_MAX_TAGS, DAI_DEVICES_BY_ID_MAX_IDS, DAI_ENDPOINT_MISSING_MAX_DAYS,
-    DAI_ENDPOINT_MISSING_MIN_DAYS, DAI_EXPLANATION_EVIDENCE_ROWS, DAI_HOST_APPLY_DEFAULT_MAX_COUNT,
-    DAI_HOST_READ_MAX_LIMIT, DAI_IMPORT_MAX_ROWS, DAI_IPV6_NETWORKS_MAX,
-    DAI_LOGON_SESSION_MAX_ROWS, DAI_MERGE_DEFAULT_MAX_COUNT, DAI_NAMES_BY_ID_MAX_IDS,
-    DAI_NETWORK_SITES_MAX_ROWS, DAI_OWNER_MAX_CHARS, DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS,
-    DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS, DAI_PROCESS_MAX_ENDPOINTS, DAI_RESOLVE_MAX_ITEMS,
-    DAI_SEARCH_MAX_ACCOUNTS, DAI_SEARCH_MAX_MATCHES, DAI_SELF_REPORT_MAX_DEVICES,
-    DAI_SERVER_RANGES_MAX, DAI_STATE_CHANGE_MAX_DEVICES, DAI_TAG_MAX_CHARS,
-    DAI_UNKNOWN_SITE_MAX_NETWORKS, DaiAccountBinding, DaiAccountChange, DaiAccountChangeKey,
-    DaiAccountChangeKind, DaiAccountChangeOrigin, DaiAccountDetail, DaiAccountDeviceSession,
-    DaiAccountError, DaiAccountEvidenceSource, DaiAccountFilter, DaiAccountGroup, DaiAccountKind,
+    DAI_DEVICE_MAX_TAGS, DAI_DEVICE_SILENT_MAX_HOURS, DAI_DEVICE_SILENT_MIN_HOURS,
+    DAI_DEVICES_BY_ID_MAX_IDS, DAI_ENDPOINT_MISSING_MAX_DAYS, DAI_ENDPOINT_MISSING_MIN_DAYS,
+    DAI_EXPLANATION_EVIDENCE_ROWS, DAI_HOST_APPLY_DEFAULT_MAX_COUNT, DAI_HOST_READ_MAX_LIMIT,
+    DAI_IMPORT_MAX_ROWS, DAI_IPV6_NETWORKS_MAX, DAI_LOGON_SESSION_MAX_ROWS,
+    DAI_MERGE_DEFAULT_MAX_COUNT, DAI_NAMES_BY_ID_MAX_IDS, DAI_NETWORK_SITES_MAX_ROWS,
+    DAI_OWNER_MAX_CHARS, DAI_PRIVILEGED_GROUP_ADDED_MAX_DAYS, DAI_PRIVILEGED_GROUP_ADDED_MIN_DAYS,
+    DAI_PROCESS_MAX_ENDPOINTS, DAI_RESOLVE_MAX_ITEMS, DAI_SEARCH_MAX_ACCOUNTS,
+    DAI_SEARCH_MAX_MATCHES, DAI_SELF_REPORT_MAX_DEVICES, DAI_SERVER_RANGES_MAX,
+    DAI_STATE_CHANGE_MAX_DEVICES, DAI_TAG_MAX_CHARS, DAI_UNKNOWN_SITE_MAX_NETWORKS,
+    DaiAccountBinding, DaiAccountChange, DaiAccountChangeKey, DaiAccountChangeKind,
+    DaiAccountChangeOrigin, DaiAccountDetail, DaiAccountDeviceSession, DaiAccountError,
+    DaiAccountEvidenceSource, DaiAccountFilter, DaiAccountGroup, DaiAccountKind,
     DaiAccountKindSource, DaiAccountListRow, DaiAccountMatch, DaiAccountMatchKey,
     DaiAccountPrivilege, DaiAccountsByIdError, DaiActiveAnswer, DaiActiveQueryEnabledSite,
     DaiActiveQueryError, DaiActiveQueryKind, DaiActiveQueryKindCounts, DaiActiveQueryMdns,
@@ -125,16 +126,16 @@ pub use self::dai::{
     DaiDeviceChange, DaiDeviceChangeKey, DaiDeviceCheck, DaiDeviceContextEdit, DaiDeviceDetail,
     DaiDeviceEndpoint, DaiDeviceError, DaiDeviceFilter, DaiDeviceHost, DaiDeviceIdentifier,
     DaiDeviceListRow, DaiDeviceLogon, DaiDeviceLogonKey, DaiDeviceName, DaiDeviceOccupancyError,
-    DaiDeviceTag, DaiDevicesByIdError, DaiDhcpFingerprint, DaiDomainController,
-    DaiDuplicateCandidate, DaiDuplicateCandidateError, DaiDuplicateCandidatePageKey,
-    DaiDuplicateCandidateState, DaiDuplicateDevice, DaiDuplicateEvidence, DaiEarlierIdentifier,
-    DaiEarlierOwner, DaiEndpointAddress, DaiEndpointDailyCount, DaiEndpointHardware,
-    DaiEndpointMissingSettings, DaiEndpointReport, DaiEndpointReportTimes,
-    DaiEndpointResolveAnswer, DaiEndpointResolveItem, DaiEolOsSettings, DaiEvidenceRef,
-    DaiEvidenceSource, DaiExplanation, DaiFeedAccount, DaiFeedChange, DaiFeedChangeKind,
-    DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage, DaiFeedRequest,
-    DaiFieldChange, DaiFingerprintExport, DaiFingerprintExportRow, DaiFingerprintKind,
-    DaiFingerprintLabel, DaiFingerprintLabelError, DaiFingerprintLabelFields,
+    DaiDeviceSilentSettings, DaiDeviceTag, DaiDevicesByIdError, DaiDhcpFingerprint,
+    DaiDomainController, DaiDuplicateCandidate, DaiDuplicateCandidateError,
+    DaiDuplicateCandidatePageKey, DaiDuplicateCandidateState, DaiDuplicateDevice,
+    DaiDuplicateEvidence, DaiEarlierIdentifier, DaiEarlierOwner, DaiEndpointAddress,
+    DaiEndpointDailyCount, DaiEndpointHardware, DaiEndpointMissingSettings, DaiEndpointReport,
+    DaiEndpointReportTimes, DaiEndpointResolveAnswer, DaiEndpointResolveItem, DaiEolOsSettings,
+    DaiEvidenceRef, DaiEvidenceSource, DaiExplanation, DaiFeedAccount, DaiFeedChange,
+    DaiFeedChangeKind, DaiFeedDevice, DaiFeedEntry, DaiFeedError, DaiFeedOrder, DaiFeedPage,
+    DaiFeedRequest, DaiFieldChange, DaiFingerprintExport, DaiFingerprintExportRow,
+    DaiFingerprintKind, DaiFingerprintLabel, DaiFingerprintLabelError, DaiFingerprintLabelFields,
     DaiFingerprintPageKey, DaiFollowedSite, DaiFollowingPolicy, DaiGapCause, DaiGradeFloor,
     DaiHostAdministrator, DaiHostAdministrators, DaiHostBacklog, DaiHostCollectionStatus,
     DaiHostEndpointCount, DaiHostExtractor, DaiHostGap, DaiHostGapCause, DaiHostPage, DaiHostPort,
@@ -381,6 +382,12 @@ pub(super) const DAI_OBSERVATION_SUMMARIES: &str = "dai observation summaries";
 pub(super) const DAI_PENDING: &str = "dai pending";
 /// When each address of each site of each customer was active.
 pub(super) const DAI_IP_ACTIVITY: &str = "dai ip activity";
+/// When each sensor last recorded something that an address of a site of a customer
+/// sent itself.
+pub(super) const DAI_IP_SENT: &str = "dai ip sent";
+/// The times in which each sensor recorded nothing, or in which nobody read what it
+/// recorded.
+pub(super) const DAI_RECORD_GAPS: &str = "dai record gaps";
 // The unregistered range tables of device identification (DAI), one column
 // family each; see `dai`.
 /// The counts of the address blocks or advertised prefixes of each range day of
@@ -414,6 +421,9 @@ pub(super) const DAI_EVIDENCE: &str = "dai evidence";
 pub(super) const DAI_IP_STATE: &str = "dai ip state";
 /// The device fixed at each site and IP address of each customer.
 pub(super) const DAI_FIXED_IPS: &str = "dai fixed ips";
+/// Until when a site and IP address of each customer was fixed for each device it is
+/// no longer fixed for.
+pub(super) const DAI_FIXED_IP_ENDS: &str = "dai fixed ip ends";
 /// The devices that claimed each strong identifier held by another one.
 pub(super) const DAI_CONFLICTS: &str = "dai conflicts";
 /// The services of each device.
@@ -752,7 +762,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 217] = [
+pub(crate) const MAP_NAMES: [&str; 220] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -855,6 +865,8 @@ pub(crate) const MAP_NAMES: [&str; 217] = [
     DAI_OBSERVATION_SUMMARIES,
     DAI_PENDING,
     DAI_IP_ACTIVITY,
+    DAI_IP_SENT,
+    DAI_RECORD_GAPS,
     DAI_RANGE_BLOCKS,
     DAI_RANGE_SUBNETS,
     DAI_RANGE_DAYS,
@@ -868,6 +880,7 @@ pub(crate) const MAP_NAMES: [&str; 217] = [
     DAI_EVIDENCE,
     DAI_IP_STATE,
     DAI_FIXED_IPS,
+    DAI_FIXED_IP_ENDS,
     DAI_CONFLICTS,
     DAI_SERVICES,
     DAI_SOFTWARE_STRINGS,

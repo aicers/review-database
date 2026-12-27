@@ -6,6 +6,7 @@ mod evaluation_tests;
 mod judge_tests;
 mod resolve_tests;
 mod settings_tests;
+mod silent_tests;
 
 use super::{
     super::super::{
@@ -447,6 +448,8 @@ impl Fixture {
             (0, [(NotJudged::VersionUnknown, 1)]) => "version_unknown",
             (0, [(NotJudged::SiteAmbiguous, 1)]) => "site_ambiguous",
             (0, [(NotJudged::EndpointUndecided, 1)]) => "endpoint_undecided",
+            (0, [(NotJudged::NeverHeard, 1)]) => "never_heard",
+            (0, [(NotJudged::SensorDataMissing, 1)]) => "sensor_data_missing",
             other => panic!("not of one device: {other:?}"),
         }
     }

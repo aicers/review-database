@@ -275,6 +275,26 @@ impl Dai<'_> {
         Ok(slots)
     }
 
+    /// Returns the slots of the customer's (`sensor`, `kind`) with a `left_out` above 0
+    /// as `reader` sees them, each `[start, end)`, in the order of their start.
+    pub(super) fn left_out_ranges(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        customer: u32,
+        sensor: &str,
+        kind: DaiObservationKind,
+    ) -> Result<Vec<(i64, i64)>> {
+        let mut ranges = Vec::new();
+        let prefix = customer_pair_key(customer, sensor, kind);
+        for (key, value) in Self::scan(&self.cut_slots, reader, &prefix)? {
+            if super::super::deserialize::<CutSlotRow>(&value)?.left_out > 0 {
+                let (_, _, _, start) = decode_cut_slot_key(&key)?;
+                ranges.push((start, start.saturating_add(FIVE_MINUTES)));
+            }
+        }
+        Ok(ranges)
+    }
+
     /// Returns the slots of `pairs`, sensors and kinds of the customer of `view`, that
     /// have a `left_out` above 0, overlap the closed window `[from, to]` and whose
     /// sensor belonged to `site` in the overlap. Those that follow each other are

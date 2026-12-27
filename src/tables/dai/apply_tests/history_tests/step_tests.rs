@@ -19,6 +19,10 @@ const ONE: StepLimits = StepLimits {
         visited: 1,
         deleted: 1,
     },
+    sent: ExpiryLimits {
+        visited: 1,
+        deleted: 1,
+    },
 };
 /// The start of a slot whose observations are folded at [`NOON`].
 const OLD: i64 = NOON - 8 * DAY;
@@ -165,11 +169,11 @@ fn a_run_folds_25_000_observations_in_a_step() {
 #[test]
 fn a_step_visits_and_deletes_summaries_up_to_the_limits() {
     let limits = StepLimits {
-        folded: 1,
         summaries: ExpiryLimits {
             visited: 4,
             deleted: 2,
         },
+        ..ONE
     };
     let kept = NOON - 90 * DAY;
     // How many summaries each step deletes, given which of them are expired in
@@ -216,6 +220,78 @@ fn a_step_visits_and_deletes_summaries_up_to_the_limits() {
     assert_eq!(steps_of(&[true, true, false, false, true]), [2, 1]);
     assert_eq!(steps_of(&[true, false, false, false, true]), [1, 1]);
     assert_eq!(steps_of(&[true, false, false, true, true]), [2, 1]);
+}
+
+#[test]
+fn a_step_visits_and_deletes_sent_times_up_to_the_limits() {
+    let limits = StepLimits {
+        sent: ExpiryLimits {
+            visited: 4,
+            deleted: 2,
+        },
+        ..ONE
+    };
+    // CUSTOMER has 90 days, and OTHER, whose rows come later, has 180.
+    let start = NOON - 90 * DAY;
+    let sent = |customer, n: u8, time: i64| -> Stored {
+        let key = ip_sent_key(customer, "site", ip(&format!("10.1.0.{n}")), A);
+        (tables::DAI_IP_SENT, key, serialize(&time).unwrap())
+    };
+    for (expired, steps) in [
+        (&[][..], &[0][..]),
+        (&[true, true, true], &[2, 1]),
+        (&[true, true], &[2, 0]),
+        (&[false, false, false, false, true], &[0, 1]),
+        (&[true, false, false, false, true], &[1, 1]),
+        (&[true, false, true, true, false, false, true], &[2, 2, 0]),
+    ] {
+        let f = periods();
+        let mut rows: Vec<Stored> = (0..)
+            .zip(expired)
+            .map(|(n, expired)| sent(CUSTOMER, n, start - i64::from(*expired)))
+            .collect();
+        f.store_rows(&rows);
+        let mut run = DaiRetentionRun::with_limits(NOON, limits);
+        while !matches!(run.place(), Place::IpSent(_)) {
+            step(&f, &mut run);
+        }
+        let mut deleted = Vec::new();
+        while matches!(run.place(), Place::IpSent(_)) {
+            let before = f.count(tables::DAI_IP_SENT);
+            assert!(!step(&f, &mut run));
+            deleted.push(before - f.count(tables::DAI_IP_SENT));
+        }
+        assert_eq!(deleted, steps, "{expired:?}");
+        let mut left: Vec<bool> = expired.iter().map(|expired| !expired).collect();
+        // The period is that of the customer of each row.
+        rows.push(sent(OTHER, 0, start - 1));
+        f.store_rows(&rows[expired.len()..]);
+        f.retention(NOON);
+        left.push(true);
+        assert_eq!(f.are_stored(&rows), left);
+    }
+    let limits = StepLimits::default().sent;
+    assert_eq!((limits.visited, limits.deleted), (100_000, 10_000));
+}
+
+#[test]
+fn a_time_sent_again_between_the_scan_and_the_deletion_stays() {
+    let f = periods();
+    let key = ip_sent_key(CUSTOMER, "site", ip("10.1.0.1"), A);
+    let old = serialize(&(NOON - 91 * DAY)).unwrap();
+    f.store_rows(&[(tables::DAI_IP_SENT, key.clone(), old)]);
+    let mut run = DaiRetentionRun::new(NOON);
+    while !matches!(run.place(), Place::IpSent(_)) {
+        step(&f, &mut run);
+    }
+    let stored = key.clone();
+    set_sensor_rows_scanned_hook(Box::new(move |db| {
+        let family = db.cf_handle(tables::DAI_IP_SENT).unwrap();
+        db.put_cf(family, &stored, serialize(&NOON).unwrap())
+            .unwrap();
+    }));
+    finish(&f, &mut run);
+    assert_eq!(row::<i64>(&f, tables::DAI_IP_SENT, &key), NOON);
 }
 
 // ---- The search ----
