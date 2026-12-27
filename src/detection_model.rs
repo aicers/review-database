@@ -31,7 +31,7 @@ const DETECTION_MODELS: &str = "detection_models";
 const ENABLED: &str = "enabled";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 47] = [
+const ALL_MODELS: [DetectionModel; 48] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -79,6 +79,7 @@ const ALL_MODELS: [DetectionModel; 47] = [
     DetectionModel::TimeSeriesFirstSeen,
     DetectionModel::ScenarioMatch,
     DetectionModel::PolicyScenarioMatch,
+    DetectionModel::EmergingPattern,
 ];
 
 /// Every event category, in number order.
@@ -761,6 +762,10 @@ static CLUSTER_NOVELTY_KINDS: LazyLock<Vec<RawEventKind>> =
 static CLUSTER_INFLOW_SURGE_KINDS: LazyLock<Vec<RawEventKind>> =
     LazyLock::new(|| raw_event_kinds_of(DetectionModel::ClusterInflowSurge));
 
+/// The raw event kinds of `EmergingPattern`, from the centroid catalog types.
+static EMERGING_PATTERN_KINDS: LazyLock<Vec<RawEventKind>> =
+    LazyLock::new(|| raw_event_kinds_of(DetectionModel::EmergingPattern));
+
 static REPEATED_OUTLIER: LazyLock<DetectionModelProperties> =
     LazyLock::new(|| DetectionModelProperties {
         family: DetectionFamily::ClusteringAnomaly,
@@ -815,6 +820,21 @@ static CLUSTER_INFLOW_SURGE: LazyLock<DetectionModelProperties> =
         primary_subject: PrimarySubjectKind::Cluster,
         score_meaning: "\u{2212}log10 of the negative binomial tail probability of this inflow \
                         under the forgetting Gamma\u{2013}Poisson rate.",
+        requires_device_account_identification: false,
+        used_in_triage: true,
+        counted_per_scenario: false,
+        operator_values: ENABLED_ONLY,
+    });
+
+static EMERGING_PATTERN: LazyLock<DetectionModelProperties> =
+    LazyLock::new(|| DetectionModelProperties {
+        family: DetectionFamily::ClusteringAnomaly,
+        categories: &[],
+        learning_method: LearningMethod::Unsupervised,
+        raw_event_kinds: EMERGING_PATTERN_KINDS.as_slice(),
+        primary_subject: PrimarySubjectKind::Cluster,
+        score_meaning: "how unlikely so many raw events in one place of a cluster are if it is \
+                        no busier than before, as −log10 of a probability, at most 300",
         requires_device_account_identification: false,
         used_in_triage: true,
         counted_per_scenario: false,
@@ -1084,6 +1104,7 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
         DetectionModel::SourceConcentratedOutlier => &SOURCE_CONCENTRATED_OUTLIER,
         DetectionModel::ClusterNovelty => &CLUSTER_NOVELTY,
         DetectionModel::ClusterInflowSurge => &CLUSTER_INFLOW_SURGE,
+        DetectionModel::EmergingPattern => &EMERGING_PATTERN,
         DetectionModel::WindowClusterNovelty => &WINDOW_CLUSTER_NOVELTY,
         DetectionModel::WindowClusterShift => &WINDOW_CLUSTER_SHIFT,
         DetectionModel::TimeOfWeekDeviation => &TIME_OF_WEEK_DEVIATION,
@@ -1386,6 +1407,7 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::SourceConcentratedOutlier => "source_concentrated_outlier",
         DetectionModel::ClusterNovelty => "cluster_novelty",
         DetectionModel::ClusterInflowSurge => "cluster_inflow_surge",
+        DetectionModel::EmergingPattern => "emerging_pattern",
         DetectionModel::EndpointVerdict => "endpoint_verdict",
         DetectionModel::CustomerFirstSeenBinary => "customer_first_seen_binary",
         DetectionModel::WindowClusterNovelty => "window_cluster_novelty",
@@ -2603,6 +2625,30 @@ mod tests {
         PrimarySubjectKind,
         &'static str,
     );
+
+    #[test]
+    fn emerging_pattern_properties() {
+        let model = DetectionModel::EmergingPattern;
+        assert_eq!(section_name(model), "emerging_pattern");
+        assert_eq!(ALL_MODELS.last(), Some(&model));
+        assert_eq!(
+            properties(model),
+            &DetectionModelProperties {
+                family: DetectionFamily::ClusteringAnomaly,
+                categories: &[],
+                learning_method: LearningMethod::Unsupervised,
+                raw_event_kinds: &[R::Conn, R::Http],
+                primary_subject: PrimarySubjectKind::Cluster,
+                score_meaning: "how unlikely so many raw events in one place of a cluster are if it is \
+                            no busier than before, as −log10 of a probability, at most 300",
+                requires_device_account_identification: false,
+                used_in_triage: true,
+                counted_per_scenario: false,
+                operator_values: ENABLED_ONLY,
+            }
+        );
+        assert_eq!(properties(model).raw_event_kinds, raw_event_kinds_of(model));
+    }
 
     #[test]
     fn endpoint_subject_models() {
@@ -4713,6 +4759,7 @@ rdp_brute_force.enabled = false
                 DetectionModel::ClusterInflowSurge,
                 DetectionModel::WindowClusterNovelty,
                 DetectionModel::WindowClusterShift,
+                DetectionModel::EmergingPattern,
             ]
         );
         assert_eq!(semi_models().count(), 36);

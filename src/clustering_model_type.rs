@@ -908,12 +908,14 @@ const RAW_EVENT_JOINT_MODELS: &[DetectionModel] = &[
 ];
 
 /// The detection models of a raw-event centroid type: those of a prefix
-/// type without `RepeatedOutlier`, which needs a token pattern.
+/// type without `RepeatedOutlier`, which needs a token pattern, plus
+/// `EmergingPattern`, which measures a place around a centroid.
 const RAW_EVENT_CENTROID_MODELS: &[DetectionModel] = &[
     DetectionModel::FarOutlier,
     DetectionModel::SourceConcentratedOutlier,
     DetectionModel::ClusterNovelty,
     DetectionModel::ClusterInflowSurge,
+    DetectionModel::EmergingPattern,
 ];
 
 const TLS_SNI_FORMAT: &[&[FixedValue]] = &[
@@ -1950,6 +1952,7 @@ mod tests {
             DetectionModel::SourceConcentratedOutlier,
             DetectionModel::ClusterNovelty,
             DetectionModel::ClusterInflowSurge,
+            DetectionModel::EmergingPattern,
         ];
         let conn_shape_log1p = [
             "duration",

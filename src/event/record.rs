@@ -5,8 +5,8 @@ use std::{borrow::Cow, net::IpAddr};
 
 use anyhow::{Context, Result, bail};
 use review_protocol::types::{
-    Detail, DetectionEvent, EndpointRole, PrimarySubject, RawEventBody, RelatedIp, SlotDeviation,
-    Target, raw_event::CaptureOrigin,
+    Detail, DetectionEvent, EmergingPatternDetail, EndpointRole, PatternValue, PrimarySubject,
+    RawEventBody, RelatedIp, SlotDeviation, Target, raw_event::CaptureOrigin,
 };
 use serde::{Deserialize, Serialize};
 
@@ -530,6 +530,41 @@ fn positive_zero_slot_deviations(slots: &mut [SlotDeviation]) {
     }
 }
 
+/// Returns whether an emerging pattern detail contains a negative zero.
+fn emerging_pattern_has_negative_zero(detail: &EmergingPatternDetail) -> bool {
+    is_negative_zero(detail.usual_records)
+        || detail.columns.iter().any(|column| match &column.value {
+            PatternValue::Same { .. } => false,
+            PatternValue::Range {
+                low,
+                high,
+                usual_low,
+                usual_high,
+            } => [*low, *high, *usual_low, *usual_high]
+                .into_iter()
+                .any(is_negative_zero),
+        })
+}
+
+/// Replaces negative zeros in an emerging pattern detail by positive zeros.
+fn positive_zero_emerging_pattern(detail: &mut EmergingPatternDetail) {
+    detail.usual_records = positive_zero(detail.usual_records);
+    for column in &mut detail.columns {
+        if let PatternValue::Range {
+            low,
+            high,
+            usual_low,
+            usual_high,
+        } = &mut column.value
+        {
+            *low = positive_zero(*low);
+            *high = positive_zero(*high);
+            *usual_low = positive_zero(*usual_low);
+            *usual_high = positive_zero(*usual_high);
+        }
+    }
+}
+
 /// Returns `event` with every negative zero replaced by a positive one.
 ///
 /// `-0.0` and `0.0` are equal values with different bytes; replacing one by
@@ -575,6 +610,7 @@ fn without_negative_zeros(event: &DetectionEvent) -> Cow<'_, DetectionEvent> {
                         || total.score.is_some_and(is_negative_zero)
                 })
         }
+        Detail::EmergingPattern(detail) => emerging_pattern_has_negative_zero(detail),
         Detail::TimeSeriesFirstSeen(detail) => is_negative_zero(detail.value),
         _ => false,
     };
@@ -623,6 +659,7 @@ fn without_negative_zeros(event: &DetectionEvent) -> Cow<'_, DetectionEvent> {
                 total.score = total.score.map(positive_zero);
             }
         }
+        Detail::EmergingPattern(detail) => positive_zero_emerging_pattern(detail),
         Detail::TimeSeriesFirstSeen(detail) => {
             detail.value = positive_zero(detail.value);
         }

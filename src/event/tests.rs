@@ -1671,8 +1671,8 @@ fn iterator_skips_unknown_detection_models() {
     let valid = db.put(&event_at_nanos(2_000_000_000), &stamp()).unwrap();
     let value = db.inner.get(valid.to_be_bytes()).unwrap().unwrap();
 
-    // Model 47 is the first number review-protocol has not assigned.
-    for model in [47_i128, 9999, i128::from(u32::MAX)] {
+    // Model 48 is the first number review-protocol has not assigned.
+    for model in [48_i128, 9999, i128::from(u32::MAX)] {
         let key = (1_000_000_000_i128 << 64) | (model << 32);
         db.put_raw(&key.to_be_bytes(), &value);
     }
@@ -2343,4 +2343,125 @@ fn put_stores_the_stamp_verbatim() {
         .map(|(_, record)| record.stamp().clone())
         .collect();
     assert_eq!(stored, stamps);
+}
+
+fn emerging_pattern_event(values: [f64; 5]) -> DetectionEvent {
+    use review_protocol::types::{
+        ClusterShape, EmergingPatternDetail, PatternColumn, PatternValue,
+    };
+
+    let [usual_records, low, high, usual_low, usual_high] = values;
+    let mut event = subject_event(
+        PrimarySubject::Cluster {
+            clustering_model: 3,
+            cluster_id: 4,
+        },
+        Vec::new(),
+    );
+    event.detection_model = DetectionModel::EmergingPattern;
+    event.category = None;
+    event.detail = Detail::EmergingPattern(EmergingPatternDetail {
+        records: 12,
+        usual_records,
+        cluster_records: 20,
+        known_records: 100,
+        known_since: time(),
+        columns: vec![
+            PatternColumn {
+                name: "duration".to_owned(),
+                value: PatternValue::Range {
+                    low,
+                    high,
+                    usual_low,
+                    usual_high,
+                },
+            },
+            PatternColumn {
+                name: "service".to_owned(),
+                value: PatternValue::Same {
+                    value: "http".to_owned(),
+                },
+            },
+        ],
+        top_sources: vec![("192.0.2.9".to_owned(), 12)],
+        top_destinations: Vec::new(),
+        truncated_sources: 1,
+        truncated_destinations: 0,
+        shape: ClusterShape::Profile {
+            columns: vec![("duration".to_owned(), "1".to_owned())],
+        },
+        representatives: Vec::new(),
+        truncated: 2,
+    });
+    event
+}
+
+#[test]
+fn emerging_pattern_round_trips_filters_and_counts() {
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let event = emerging_pattern_event([1.0, 2.0, 3.0, 4.0, 5.0]);
+    db.put(&event, &stamp()).unwrap();
+    let stored = records(&db);
+    let record = &stored.first().unwrap().1;
+    assert_eq!(record.event(), &event);
+    assert_eq!(record.stamp(), &stamp());
+    let mut filter = EventFilter::new(
+        None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None, None, None,
+    );
+    filter.detection_models = Some(vec![DetectionModel::EmergingPattern]);
+    assert!(record.matches(&filter).unwrap().0);
+    let mut counts = HashMap::new();
+    record.count_detection_model(&mut counts, &filter).unwrap();
+    assert_eq!(counts.get(&DetectionModel::EmergingPattern), Some(&1));
+    filter.detection_models = Some(vec![DetectionModel::ClusterInflowSurge]);
+    assert!(!record.matches(&filter).unwrap().0);
+    record.count_detection_model(&mut counts, &filter).unwrap();
+    assert_eq!(counts.len(), 1);
+}
+
+#[test]
+fn emerging_pattern_negative_zeros_encode_as_zeros() {
+    let encode = |values| super::record::encode_event(&emerging_pattern_event(values)).unwrap();
+    assert_eq!(encode([-0.0; 5]), encode([0.0; 5]));
+    for index in 0..5 {
+        let mut values = [1.0; 5];
+        values[index] = -0.0;
+        let negative = encode(values);
+        values[index] = 0.0;
+        assert_eq!(negative, encode(values));
+        values[index] = 0.5;
+        assert_ne!(negative, encode(values));
+    }
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    assert!(matches!(
+        db.put_unless_stored(&emerging_pattern_event([-0.0; 5]), &stamp())
+            .unwrap(),
+        PutOutcome::Stored(_)
+    ));
+    assert_eq!(
+        db.put_unless_stored(&emerging_pattern_event([0.0; 5]), &stamp())
+            .unwrap(),
+        PutOutcome::AlreadyStored
+    );
+}
+
+#[test]
+fn emerging_pattern_is_appended_to_the_stored_enums() {
+    assert_eq!(
+        bincode::serialize(&DetectionModel::EmergingPattern).unwrap(),
+        47_u32.to_le_bytes()
+    );
+    let detail = bincode::serialize(&emerging_pattern_event([1.0; 5]).detail).unwrap();
+    assert_eq!(detail.get(..4), Some(47_u32.to_le_bytes().as_slice()));
+    assert_eq!(
+        bincode::serialize(&Detail::NonBrowser).unwrap(),
+        13_u32.to_le_bytes()
+    );
+    assert_eq!(
+        bincode::serialize(&DetectionModel::PolicyScenarioMatch).unwrap(),
+        46_u32.to_le_bytes()
+    );
 }

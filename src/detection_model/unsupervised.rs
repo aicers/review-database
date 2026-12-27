@@ -1170,6 +1170,9 @@ mod tests {
     const CLUSTER_INFLOW_SURGE: &str =
         "[detectors.detection_models.cluster_inflow_surge]\nenabled = true\n";
 
+    const EMERGING_PATTERN: &str =
+        "[detectors.detection_models.emerging_pattern]\nenabled = true\n";
+
     /// Returns the sections completion adds to an `http_url` detector.
     fn sections() -> String {
         format!("\n{LABEL_DB_MATCH}\n{FAR_OUTLIER}{}", raw_event_sections())
@@ -1197,7 +1200,7 @@ mod tests {
     /// pattern.
     fn centroid_sections() -> String {
         format!(
-            "\n{FAR_OUTLIER}\n{SOURCE_CONCENTRATED_OUTLIER}\n{CLUSTER_NOVELTY}\n{CLUSTER_INFLOW_SURGE}"
+            "\n{FAR_OUTLIER}\n{SOURCE_CONCENTRATED_OUTLIER}\n{CLUSTER_NOVELTY}\n{CLUSTER_INFLOW_SURGE}\n{EMERGING_PATTERN}"
         )
     }
 
@@ -1231,6 +1234,65 @@ mod tests {
             cell: cell.to_owned(),
             kind,
         }))
+    }
+
+    #[test]
+    fn emerging_pattern_is_only_completed_and_allowed_on_centroid_types() {
+        for t in crate::clustering_model_types() {
+            let document = detector("test");
+            let resolver = |_: &str| {
+                Some(ClusteringModelTypeRef::Catalog {
+                    id: t.id.to_owned(),
+                    version: t.version,
+                })
+            };
+            let complete = |input: &str| {
+                complete_engine_document(
+                    AgentKind::Unsupervised,
+                    input,
+                    &resolver,
+                    &policies,
+                    CompletionMode::Apply,
+                )
+            };
+            let centroid = t.approach == crate::ClusteringApproach::Centroid;
+            assert_eq!(
+                t.detection_models
+                    .contains(&DetectionModel::EmergingPattern),
+                centroid
+            );
+            let output = complete(&document).unwrap();
+            assert_eq!(
+                output.contains("[detectors.detection_models.emerging_pattern]\nenabled = true"),
+                centroid,
+                "{}",
+                t.id
+            );
+            let explicit = format!(
+                "{document}[detectors.detection_models.emerging_pattern]\nenabled = true\n"
+            );
+            assert_eq!(complete(&explicit).is_ok(), centroid, "{}", t.id);
+        }
+        for t in crate::time_series_types() {
+            assert!(
+                !t.detection_models
+                    .contains(&DetectionModel::EmergingPattern)
+            );
+            let document = detector(&format!("{SERIES_PREFIX}{}", t.id));
+            assert!(!apply(&document).unwrap().contains("emerging_pattern"));
+            let explicit = format!(
+                "{document}[detectors.detection_models.emerging_pattern]\nenabled = true\n"
+            );
+            assert!(apply(&explicit).is_err(), "{}", t.id);
+        }
+        let document = detector(CUSTOM);
+        assert!(!apply(&document).unwrap().contains("emerging_pattern"));
+        assert!(
+            apply(&format!(
+                "{document}[detectors.detection_models.emerging_pattern]\nenabled = true\n"
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -2227,7 +2289,7 @@ mod tests {
         assert_eq!(
             recomplete(&document).as_deref(),
             Ok(format!(
-                "{}{FAR_OUTLIER}{CLUSTER_INFLOW_SURGE}\n{SOURCE_CONCENTRATED_OUTLIER}",
+                "{}{FAR_OUTLIER}{CLUSTER_INFLOW_SURGE}\n{SOURCE_CONCENTRATED_OUTLIER}\n{EMERGING_PATTERN}",
                 detector(URL_PROFILE)
             )
             .as_str())
@@ -2269,7 +2331,7 @@ mod tests {
             assert_eq!(
                 recomplete(&document).as_deref(),
                 Ok(format!(
-                    "{}{FAR_OUTLIER}{CLUSTER_NOVELTY}{CLUSTER_INFLOW_SURGE}\n{SOURCE_CONCENTRATED_OUTLIER}",
+                    "{}{FAR_OUTLIER}{CLUSTER_NOVELTY}{CLUSTER_INFLOW_SURGE}\n{SOURCE_CONCENTRATED_OUTLIER}\n{EMERGING_PATTERN}",
                     detector(model)
                 )
                 .as_str()),
