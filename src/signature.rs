@@ -14,15 +14,23 @@
 //! stored and returned unchanged. Sigma conversions may also carry an opaque
 //! endpoint target result, deleted with their rule sets. The endpoint view
 //! reads applied Sigma results, revisions and overrides from one snapshot.
+//!
+//! A conversion can end the caller's process, which then finds the version as
+//! it left it. So the store also counts the conversion attempts begun for a
+//! version with a converter version, and keeps whether the caller gave the
+//! version up for it. Both are void for any other converter version.
+//!
 //! Source versions, order keys, digests and every time are the caller's; no
 //! operation reads the clock.
 //!
 //! Every operation on a version or a source runs in one transaction that
 //! reads the source's row for update and, when it changes anything, writes
 //! it, so concurrent operations on one source conflict and are retried one
-//! after another. Every read of a transaction sees the snapshot taken when
-//! it began, so an operation refuses only on a state that existed. An
-//! operation that returns an error changes nothing.
+//! after another. Beginning and withdrawing a conversion attempt read the
+//! version's row and its attempts for update instead. Every read of a
+//! transaction sees the snapshot taken when it began, so an operation
+//! refuses only on a state that existed. An operation that returns an error
+//! changes nothing.
 
 #[cfg(test)]
 mod tests;
@@ -50,8 +58,20 @@ use crate::{
 /// The most kept versions a source has.
 const MAX_KEPT: usize = 2;
 
+/// The most conversion attempts begun for a version with one converter
+/// version.
+const MAX_ATTEMPTS: u32 = 2;
+
 /// The key of the single row of the `signature push revision` family.
 const PUSH_REVISION_KEY: &[u8] = b"revision";
+
+/// The states a conversion or a reconversion takes.
+const ATTEMPTABLE: &[SignatureVersionState] = &[
+    SignatureVersionState::Converting,
+    SignatureVersionState::Applied,
+    SignatureVersionState::Kept,
+    SignatureVersionState::Staged,
+];
 
 /// The states a reconversion takes.
 const RECONVERTIBLE: &[SignatureVersionState] = &[
@@ -247,8 +267,9 @@ pub enum SignatureVersionState {
     /// Its conversion failed; only the most recent one per source is kept,
     /// without its archive.
     Failed,
-    /// Discarded or replaced while staged; only the most recent one per
-    /// source is kept, without its archive and rule set.
+    /// Discarded while converting or staged, or replaced while staged; only
+    /// the most recent one per source is kept, without its archive and rule
+    /// set.
     Discarded,
 }
 
@@ -301,6 +322,20 @@ pub struct NewSignatureVersion<'a> {
     pub received_at: Timestamp,
     /// The original archive.
     pub archive: &'a [u8],
+}
+
+/// The answer to [`Store::begin_signature_conversion_attempt`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignatureConversionAttempt {
+    /// The attempt was begun and recorded.
+    Begun {
+        /// The number of attempts begun with the converter version, this one
+        /// included.
+        count: u32,
+    },
+    /// Two attempts were already begun with the converter version, so no
+    /// other was, and nothing changed.
+    LimitReached,
 }
 
 /// The outcome of a reconversion of a signature source version.
@@ -484,6 +519,27 @@ impl SourceRow {
     }
 }
 
+/// The stored row of the conversion attempts of a version. All of it is about
+/// `converter_version`, so it is void for another one.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct AttemptRow {
+    converter_version: String,
+    /// The number of attempts begun, at most [`MAX_ATTEMPTS`].
+    begun: u32,
+    /// Why the version was given up, if it was.
+    given_up: Option<String>,
+}
+
+impl AttemptRow {
+    fn new(converter_version: &str) -> Self {
+        Self {
+            converter_version: converter_version.to_owned(),
+            begun: 0,
+            given_up: None,
+        }
+    }
+}
+
 /// The stored row of a rule override.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct OverrideRow {
@@ -501,6 +557,7 @@ struct Families<'d> {
     archives: &'d ColumnFamily,
     rule_sets: &'d ColumnFamily,
     endpoint_results: &'d ColumnFamily,
+    attempts: &'d ColumnFamily,
     endpoint_revision: &'d ColumnFamily,
     overrides: &'d ColumnFamily,
     revision: &'d ColumnFamily,
@@ -737,6 +794,7 @@ impl<'d> Families<'d> {
             archives: cf(tables::SIGNATURE_SOURCE_ARCHIVES),
             rule_sets: cf(tables::SIGNATURE_RULE_SETS),
             endpoint_results: cf(tables::SIGNATURE_ENDPOINT_RESULTS),
+            attempts: cf(tables::SIGNATURE_CONVERSION_ATTEMPTS),
             endpoint_revision: cf(tables::ENDPOINT_TARGET_REVISION),
             overrides: cf(tables::SIGNATURE_RULE_OVERRIDES),
             revision: cf(tables::SIGNATURE_PUSH_REVISION),
@@ -777,7 +835,8 @@ impl<'d> Families<'d> {
     }
 
     /// Sets the enabled flag of `source` within `txn`, returning whether it
-    /// changed.
+    /// changed. Enabling removes the conversion attempts and the given-up
+    /// mark of the applied version.
     fn set_enabled(&self, txn: &Txn<'d>, source: SignatureSource, enabled: bool) -> Result<bool> {
         let mut row = self.source_for_update(txn, source)?;
         if row.enabled == enabled {
@@ -785,6 +844,9 @@ impl<'d> Families<'d> {
         }
         if is_sigma(source) && row.applied.is_some() {
             self.raise_endpoint_revision(txn)?;
+        }
+        if enabled && let Some(applied) = row.applied {
+            self.delete_attempts(txn, applied)?;
         }
         row.enabled = enabled;
         self.put_source(txn, source, &row)?;
@@ -872,6 +934,78 @@ impl<'d> Families<'d> {
         .context("cannot write endpoint target revision")
     }
 
+    fn attempts_for_update(&self, txn: &Txn<'d>, id: u64) -> Result<Option<AttemptRow>> {
+        txn.get_for_update_cf(self.attempts, id.to_be_bytes(), EXCLUSIVE)
+            .context("cannot read signature conversion attempts")?
+            .map(|value| deserialize(&value))
+            .transpose()
+    }
+
+    /// Writes the attempts of version `id`, or deletes the row if it would
+    /// hold neither an attempt nor a given-up mark.
+    fn put_attempts(&self, txn: &Txn<'d>, id: u64, row: &AttemptRow) -> Result<()> {
+        if row.begun == 0 && row.given_up.is_none() {
+            return self.delete_attempts(txn, id);
+        }
+        txn.put_cf(self.attempts, id.to_be_bytes(), serialize(row)?)
+            .context("cannot write signature conversion attempts")
+    }
+
+    /// Deletes the attempts of version `id` and its given-up mark.
+    fn delete_attempts(&self, txn: &Txn<'d>, id: u64) -> Result<()> {
+        txn.delete_cf(self.attempts, id.to_be_bytes())
+            .context("cannot delete signature conversion attempts")
+    }
+
+    /// Records the failed reconversion of `version` on its source, which it
+    /// disables if `disable` is set. Returns the new push revision if that
+    /// turned the source off, which raises it.
+    fn put_failed_reconversion(
+        &self,
+        txn: &Txn<'d>,
+        version: SignatureVersion,
+        converter_version: &str,
+        reason: &str,
+        time: Timestamp,
+        disable: bool,
+    ) -> Result<Option<u64>> {
+        let source = version.source;
+        let mut row = self.source_for_update(txn, source)?;
+        let turned_off = disable && row.enabled;
+        row.enabled &= !disable;
+        row.last_reconversion = Some(SignatureReconversion {
+            time,
+            version_id: version.id,
+            previous_converter_version: version.converter_version,
+            attempted_converter_version: converter_version.to_owned(),
+            outcome: SignatureReconversionOutcome::Failed {
+                reason: reason.to_owned(),
+            },
+        });
+        self.put_source(txn, source, &row)?;
+        if !turned_off {
+            return Ok(None);
+        }
+        if is_sigma(source) && row.applied.is_some() {
+            self.raise_endpoint_revision(txn)?;
+        }
+        self.raise_revision(txn).map(Some)
+    }
+
+    /// Moves a `Converting` version to `Failed` with `reason`.
+    fn put_failed_conversion(
+        &self,
+        txn: &Txn<'d>,
+        mut version: SignatureVersion,
+        reason: &str,
+    ) -> Result<()> {
+        let source = version.source;
+        let mut row = self.source_for_update(txn, source)?;
+        version.failure_reason = Some(reason.to_owned());
+        self.retire(txn, &mut row, version, Retired::Failed)?;
+        self.put_source(txn, source, &row)
+    }
+
     /// Deletes the archive, rule set and endpoint result of version `id`.
     fn delete_bytes(&self, txn: &Txn<'d>, id: u64) -> Result<()> {
         let key = id.to_be_bytes();
@@ -883,15 +1017,18 @@ impl<'d> Families<'d> {
             .context("cannot delete signature rule set")
     }
 
-    /// Deletes version `id`: its record, archive and rule set.
+    /// Deletes version `id`: its record, archive, rule set and conversion
+    /// attempts.
     fn delete_version(&self, txn: &Txn<'d>, id: u64) -> Result<()> {
         txn.delete_cf(self.versions, id.to_be_bytes())
             .context("cannot delete signature version")?;
+        self.delete_attempts(txn, id)?;
         self.delete_bytes(txn, id)
     }
 
-    /// Moves `version` to `Failed` or `Discarded`, dropping its archive and
-    /// rule set and deleting the source's earlier version of that state.
+    /// Moves `version` to `Failed` or `Discarded`, dropping its archive, rule
+    /// set and conversion attempts and deleting the source's earlier version
+    /// of that state.
     fn retire(
         &self,
         txn: &Txn<'d>,
@@ -909,6 +1046,7 @@ impl<'d> Families<'d> {
             self.delete_version(txn, earlier)?;
         }
         version.state = state;
+        self.delete_attempts(txn, version.id)?;
         self.delete_bytes(txn, version.id)?;
         self.put_version(txn, &version)
     }
@@ -1132,8 +1270,9 @@ impl Store {
 
     /// Records the successful conversion of a `Converting` version: it
     /// becomes `Staged` with the converter version, rule set and summary,
-    /// and optional endpoint target result. The source's previously staged
-    /// version, if any, becomes `Discarded`.
+    /// and optional endpoint target result, and its conversion attempts are
+    /// removed. The source's previously staged version, if any, becomes
+    /// `Discarded`.
     ///
     /// # Errors
     ///
@@ -1167,6 +1306,7 @@ impl Store {
             version.state = SignatureVersionState::Staged;
             version.converter_version = Some(converter_version.to_owned());
             version.summary = Some(summary.to_owned());
+            f.delete_attempts(txn, version_id)?;
             f.put_version(txn, &version)?;
             f.put_rule_set(txn, version_id, rule_set)?;
             f.put_source(txn, version.source, &row)
@@ -1174,8 +1314,8 @@ impl Store {
     }
 
     /// Records the failed conversion of a `Converting` version: it becomes
-    /// `Failed` with `reason` and loses its archive, and the source's
-    /// earlier `Failed` version, if any, is deleted.
+    /// `Failed` with `reason` and loses its archive and conversion attempts,
+    /// and the source's earlier `Failed` version, if any, is deleted.
     ///
     /// # Errors
     ///
@@ -1185,29 +1325,173 @@ impl Store {
     pub fn fail_signature_conversion(&self, version_id: u64, reason: &str) -> Result<()> {
         let f = self.signature_families();
         f.run("record a signature conversion failure", |txn| {
-            let mut version =
-                f.version_in(txn, version_id, &[SignatureVersionState::Converting])?;
-            let source = version.source;
-            let mut row = f.source_for_update(txn, source)?;
-            version.failure_reason = Some(reason.to_owned());
-            f.retire(txn, &mut row, version, Retired::Failed)?;
-            f.put_source(txn, source, &row)
+            let version = f.version_in(txn, version_id, &[SignatureVersionState::Converting])?;
+            f.put_failed_conversion(txn, version, reason)
         })
     }
 
-    /// Discards a `Staged` version: it becomes `Discarded`, loses its
-    /// archive and rule set, and leaves the source's staged slot empty; the
-    /// source's earlier `Discarded` version, if any, is deleted.
+    /// Records that a conversion of a `Converting` version, or a reconversion
+    /// of an `Applied`, `Kept` or `Staged` one, begins with
+    /// `converter_version`, unless two attempts were already begun with it.
+    ///
+    /// The caller records an attempt before it starts the converter, so an
+    /// attempt whose process ended counts too. Attempts with another converter
+    /// version do not count: they are dropped, with a given-up mark for it.
+    /// A mark for `converter_version` itself is kept and does not stop the
+    /// attempt; the caller reads it with
+    /// [`signature_version_given_up`](Self::signature_version_given_up).
     ///
     /// # Errors
     ///
     /// Returns an error, and changes nothing, if the database operation
     /// fails, or with a [`SignatureError`] inside if the version does not
-    /// exist or is not `Staged`.
+    /// exist or is in another state.
+    pub fn begin_signature_conversion_attempt(
+        &self,
+        version_id: u64,
+        converter_version: &str,
+    ) -> Result<SignatureConversionAttempt> {
+        let f = self.signature_families();
+        f.run("begin a signature conversion attempt", |txn| {
+            f.version_in(txn, version_id, ATTEMPTABLE)?;
+            let mut row = f
+                .attempts_for_update(txn, version_id)?
+                .filter(|row| row.converter_version == converter_version)
+                .unwrap_or_else(|| AttemptRow::new(converter_version));
+            if row.begun >= MAX_ATTEMPTS {
+                return Ok(SignatureConversionAttempt::LimitReached);
+            }
+            row.begun += 1;
+            f.put_attempts(txn, version_id, &row)?;
+            Ok(SignatureConversionAttempt::Begun { count: row.begun })
+        })
+    }
+
+    /// Withdraws the last begun conversion attempt of a version, for a caller
+    /// that ended the conversion on purpose, and returns the number of
+    /// attempts left. With no attempt begun it changes nothing and returns 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and changes nothing, if the database operation
+    /// fails, or with a [`SignatureError`] inside if the version does not
+    /// exist or is `Failed` or `Discarded`.
+    pub fn withdraw_signature_conversion_attempt(&self, version_id: u64) -> Result<u32> {
+        let f = self.signature_families();
+        f.run("withdraw a signature conversion attempt", |txn| {
+            f.version_in(txn, version_id, ATTEMPTABLE)?;
+            let Some(mut row) = f.attempts_for_update(txn, version_id)? else {
+                return Ok(0);
+            };
+            let Some(left) = row.begun.checked_sub(1) else {
+                return Ok(0);
+            };
+            row.begun = left;
+            f.put_attempts(txn, version_id, &row)?;
+            Ok(left)
+        })
+    }
+
+    /// Gives up converting a version with `converter_version`.
+    ///
+    /// A `Converting` version becomes `Failed` with `reason`, as in
+    /// [`fail_signature_conversion`](Self::fail_signature_conversion).
+    ///
+    /// For an `Applied`, `Kept` or `Staged` version the failed reconversion is
+    /// recorded on its source with `reason` and `time`, and the version, left
+    /// as it is, is marked as given up for `converter_version`; its attempts
+    /// with that converter version are kept. Unlike
+    /// [`fail_signature_reconversion`](Self::fail_signature_reconversion),
+    /// this disables the source only if the version is the applied one.
+    ///
+    /// Returns the new push revision if an enabled source was disabled, which
+    /// raises it, and `None` otherwise. Disabling a Sigma source also raises
+    /// the endpoint target revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and changes nothing, if the database operation
+    /// fails, or with a [`SignatureError`] inside if the version does not
+    /// exist or is `Failed` or `Discarded`. If the validator rejects the
+    /// proposed snapshot, the error contains a [`SignatureSnapshotRejection`].
+    pub fn give_up_signature_version(
+        &self,
+        version_id: u64,
+        converter_version: &str,
+        reason: &str,
+        time: Timestamp,
+    ) -> Result<Option<u64>> {
+        let f = self.signature_families();
+        f.run("give up a signature version", |txn| {
+            let version = f.version_in(txn, version_id, ATTEMPTABLE)?;
+            if version.state == SignatureVersionState::Converting {
+                f.put_failed_conversion(txn, version, reason)?;
+                return Ok(None);
+            }
+            let mut row = f
+                .attempts_for_update(txn, version_id)?
+                .filter(|row| row.converter_version == converter_version)
+                .unwrap_or_else(|| AttemptRow::new(converter_version));
+            row.given_up = Some(reason.to_owned());
+            f.put_attempts(txn, version_id, &row)?;
+            let disable = version.state == SignatureVersionState::Applied;
+            f.put_failed_reconversion(txn, version, converter_version, reason, time, disable)
+        })
+    }
+
+    /// Returns the reason a version was given up with for
+    /// `converter_version`, or `None` if it was not.
+    ///
+    /// A version given up while `Converting` is `Failed` and has no mark: its
+    /// record holds the reason. A mark is gone once the version is reconverted
+    /// successfully, deleted, `Failed` or `Discarded`, once an attempt, a
+    /// failure or giving up is recorded with another converter version, and
+    /// once the disabled source of an applied version is enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails or the stored row
+    /// cannot be decoded.
+    pub fn signature_version_given_up(
+        &self,
+        version_id: u64,
+        converter_version: &str,
+    ) -> Result<Option<String>> {
+        let f = self.signature_families();
+        let row: Option<AttemptRow> = f
+            .get_bytes(f.attempts, version_id, "conversion attempts")?
+            .map(|bytes| deserialize(&bytes))
+            .transpose()?;
+        Ok(row
+            .filter(|row| row.converter_version == converter_version)
+            .and_then(|row| row.given_up))
+    }
+
+    /// Discards a `Converting` or `Staged` version: it becomes `Discarded`
+    /// and loses its archive, rule set and conversion attempts; the source's
+    /// earlier `Discarded` version, if any, is deleted. Discarding the staged
+    /// version leaves the source's staged slot empty, and discarding a
+    /// `Converting` one leaves the staged version as it is.
+    ///
+    /// The result of a conversion still running for a discarded version is
+    /// refused, as the version is no longer `Converting`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and changes nothing, if the database operation
+    /// fails, or with a [`SignatureError`] inside if the version does not
+    /// exist or is neither `Converting` nor `Staged`.
     pub fn discard_signature_version(&self, version_id: u64) -> Result<()> {
         let f = self.signature_families();
         f.run("discard a signature version", |txn| {
-            let version = f.version_in(txn, version_id, &[SignatureVersionState::Staged])?;
+            let version = f.version_in(
+                txn,
+                version_id,
+                &[
+                    SignatureVersionState::Converting,
+                    SignatureVersionState::Staged,
+                ],
+            )?;
             let source = version.source;
             let mut row = f.source_for_update(txn, source)?;
             if row.staged == Some(version_id) {
@@ -1273,8 +1557,9 @@ impl Store {
 
     /// Records the successful reconversion of an `Applied`, `Kept` or
     /// `Staged` version: its converter version, rule set and summary are
-    /// replaced, including the optional endpoint target result. Its state is
-    /// kept, and the reconversion is recorded on its source.
+    /// replaced, including the optional endpoint target result, and its
+    /// conversion attempts and given-up mark are removed. Its state is kept,
+    /// and the reconversion is recorded on its source.
     ///
     /// Returns the new push revision if the version is the applied one,
     /// which raises it, and `None` otherwise. An applied, enabled Sigma
@@ -1312,6 +1597,7 @@ impl Store {
                     rule_count: success.rule_count,
                 },
             });
+            f.delete_attempts(txn, version_id)?;
             f.put_version(txn, &version)?;
             f.put_rule_set(txn, version_id, success.rule_set)?;
             f.put_source(txn, version.source, &row)?;
@@ -1329,7 +1615,9 @@ impl Store {
     /// Records the failed reconversion of an `Applied`, `Kept` or `Staged`
     /// version with `converter_version`: the version's source is disabled,
     /// and the reconversion is recorded on it with the version's stored
-    /// converter version and `reason`. Versions are left as they are.
+    /// converter version and `reason`. Versions are left as they are, but the
+    /// version's conversion attempts are removed, and so is its given-up mark
+    /// if it is for another converter version.
     ///
     /// Returns the new push revision if the source was enabled, which
     /// raises it, and `None` otherwise. Disabling a Sigma source with an
@@ -1351,31 +1639,21 @@ impl Store {
         let f = self.signature_families();
         f.run("record a signature reconversion failure", |txn| {
             let version = f.version_in(txn, version_id, RECONVERTIBLE)?;
-            let mut row = f.source_for_update(txn, version.source)?;
-            let was_enabled = std::mem::replace(&mut row.enabled, false);
-            row.last_reconversion = Some(SignatureReconversion {
-                time,
-                version_id,
-                previous_converter_version: version.converter_version,
-                attempted_converter_version: converter_version.to_owned(),
-                outcome: SignatureReconversionOutcome::Failed {
-                    reason: reason.to_owned(),
-                },
-            });
-            f.put_source(txn, version.source, &row)?;
-            if was_enabled {
-                if is_sigma(version.source) && row.applied.is_some() {
-                    f.raise_endpoint_revision(txn)?;
+            if let Some(mut row) = f.attempts_for_update(txn, version_id)? {
+                row.begun = 0;
+                if row.converter_version != converter_version {
+                    row.given_up = None;
                 }
-                f.raise_revision(txn).map(Some)
-            } else {
-                Ok(None)
+                f.put_attempts(txn, version_id, &row)?;
             }
+            f.put_failed_reconversion(txn, version, converter_version, reason, time, true)
         })
     }
 
     /// Turns a signature source on or off; its versions are left as they
-    /// are, and enabling needs no applied version.
+    /// are, and enabling needs no applied version. Enabling a disabled source
+    /// removes the conversion attempts and the given-up mark of its applied
+    /// version.
     ///
     /// Returns the new push revision if the flag changed, which raises it,
     /// and `None` if it already had the value.

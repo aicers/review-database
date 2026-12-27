@@ -1,5 +1,7 @@
 //! Tests of the signature rule source storage.
 
+mod attempts;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Condvar, Mutex};
@@ -35,12 +37,13 @@ const OTHER_HOG: &str = "hog-2";
 const ENGINE: &str = "reconverge";
 
 /// Every family this crate keeps signature records in.
-const FAMILIES: [&str; 10] = [
+const FAMILIES: [&str; 11] = [
     tables::SIGNATURE_SOURCES,
     tables::SIGNATURE_SOURCE_VERSIONS,
     tables::SIGNATURE_SOURCE_ARCHIVES,
     tables::SIGNATURE_RULE_SETS,
     tables::SIGNATURE_ENDPOINT_RESULTS,
+    tables::SIGNATURE_CONVERSION_ATTEMPTS,
     tables::ENDPOINT_TARGET_REVISION,
     tables::SIGNATURE_RULE_OVERRIDES,
     tables::SIGNATURE_PUSH_REVISION,
@@ -1084,8 +1087,31 @@ fn operations_on_a_version_in_another_state_are_refused() {
             Box::new(|id| store.fail_signature_conversion(id, "y")),
         ),
         (
+            "begin an attempt",
+            &[Converting, Applied, Kept, Staged],
+            Box::new(|id| {
+                store
+                    .begin_signature_conversion_attempt(id, "conv-2")
+                    .map(drop)
+            }),
+        ),
+        (
+            "withdraw an attempt",
+            &[Converting, Applied, Kept, Staged],
+            Box::new(|id| store.withdraw_signature_conversion_attempt(id).map(drop)),
+        ),
+        (
+            "give up",
+            &[Converting, Applied, Kept, Staged],
+            Box::new(|id| {
+                store
+                    .give_up_signature_version(id, "conv-2", "z", at(5))
+                    .map(drop)
+            }),
+        ),
+        (
             "discard",
-            &[Staged],
+            &[Converting, Staged],
             Box::new(|id| store.discard_signature_version(id)),
         ),
         (
@@ -2218,7 +2244,10 @@ fn customer_data_deletion_leaves_the_signature_records() {
     let applied = apply_new(store, ET, "a", 1);
     apply_new(store, ET, "b", 2);
     stage(store, ET, "c", 3);
-    ingest(store, SIGMA, "d", key(2026, 3, 1, None)).unwrap();
+    let converting = ingest(store, SIGMA, "d", key(2026, 3, 1, None)).unwrap();
+    store
+        .begin_signature_conversion_attempt(converting, "conv-1")
+        .unwrap();
     store.set_signature_source_enabled(ET, true).unwrap();
     store
         .fail_signature_reconversion(applied, "conv-2", "x", at(1))

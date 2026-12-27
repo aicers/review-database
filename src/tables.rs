@@ -714,6 +714,9 @@ pub(crate) const SIGNATURE_SOURCE_VERSIONS: &str = "signature source versions";
 pub(crate) const SIGNATURE_SOURCE_ARCHIVES: &str = "signature source archives";
 /// The serialized rule set of each signature source version, by version id.
 pub(crate) const SIGNATURE_RULE_SETS: &str = "signature rule sets";
+/// The conversion attempts begun for each signature source version and whether
+/// it was given up, by version id; no row means neither.
+pub(crate) const SIGNATURE_CONVERSION_ATTEMPTS: &str = "signature conversion attempts";
 /// The signature rules an operator turned off, by source and rule id.
 pub(crate) const SIGNATURE_RULE_OVERRIDES: &str = "signature rule overrides";
 /// The revision of the signature rule sets pushed to engines.
@@ -759,7 +762,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 219] = [
+pub(crate) const MAP_NAMES: [&str; 220] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -979,6 +982,7 @@ pub(crate) const MAP_NAMES: [&str; 219] = [
     METRIC_MARKED_HOURS,
     METRIC_MESSAGES,
     METRIC_MINUTES,
+    SIGNATURE_CONVERSION_ATTEMPTS,
 ];
 
 // Keys for the meta map.
