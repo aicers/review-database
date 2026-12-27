@@ -34,8 +34,13 @@ flexible database interface for efficient data management.
 
 The server using this crate must be released together with an engine that
 understands `detectors.detection_models.emerging_pattern`. Detector completion
-adds this section with `enabled = true` for raw-event centroid clustering types.
-Older engines can reject the whole completed configuration document.
+adds this section with `enabled = true` for catalog raw-event centroid clustering
+types. Older engines can reject the whole completed configuration document.
+
+Custom definitions receive no detection models, including `ClusterNovelty` and
+`EmergingPattern`. Their type reference does not record a clustering approach,
+so there is no custom centroid detection-model list to extend. Offering detection
+models to custom definitions requires a separate maintainer design decision.
 
 ## Country Codes At Ingestion
 
