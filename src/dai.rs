@@ -2934,7 +2934,7 @@
 //! [`Store::dai_device`] and [`Store::dai_resolve`] the checks of a device. A
 //! check that is off is in none of them.
 //!
-//! Check settings that releases up to 0.107.0 saved lack those of `DeviceSilent`. They are
+//! Check settings that releases up to 0.108.0 saved lack those of `DeviceSilent`. They are
 //! not converted, and reading them is an error: while a customer has such a row, whatever
 //! reads its check settings fails, as [`Store::dai_checks`],
 //! [`Store::set_dai_check_settings`], [`Store::evaluate_dai_checks`] and the reads that

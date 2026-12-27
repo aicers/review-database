@@ -1665,7 +1665,7 @@ mod tests {
     /// backup of the `0.107.0` release and earlier lacks.
     const CUT_SLOT_FAMILIES: [&str; 2] = ["dai cut slot notices", "dai cut slots"];
     /// The families of what tells how long a device was silent, which every backup of the
-    /// `0.107.0` release and earlier lacks.
+    /// `0.108.0` release and earlier lacks.
     const WATCHED_FAMILIES: [&str; 2] = ["dai ip sent", "dai record gaps"];
     /// The family of the removed triage responses, which every backup of the
     /// `0.104.0` release and earlier has.
