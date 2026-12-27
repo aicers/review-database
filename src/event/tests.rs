@@ -1671,8 +1671,8 @@ fn iterator_skips_unknown_detection_models() {
     let valid = db.put(&event_at_nanos(2_000_000_000), &stamp()).unwrap();
     let value = db.inner.get(valid.to_be_bytes()).unwrap().unwrap();
 
-    // Model 48 is the first number review-protocol has not assigned.
-    for model in [48_i128, 9999, i128::from(u32::MAX)] {
+    // Model 56 is the first number review-protocol has not assigned.
+    for model in [56_i128, 9999, i128::from(u32::MAX)] {
         let key = (1_000_000_000_i128 << 64) | (model << 32);
         db.put_raw(&key.to_be_bytes(), &value);
     }
@@ -2464,4 +2464,247 @@ fn emerging_pattern_is_appended_to_the_stored_enums() {
         bincode::serialize(&DetectionModel::PolicyScenarioMatch).unwrap(),
         46_u32.to_le_bytes()
     );
+}
+
+/// Events exercising the connection and remote administration details.
+#[allow(clippy::too_many_lines)]
+fn connection_model_events() -> Vec<DetectionEvent> {
+    use review_protocol::types::{
+        Destination as ExternalDestination, DestinationNameSource, OutboundTransferDetail,
+        PeriodicConnectionsDetail, RemoteAction, RemoteAdminChannel, RemoteAdminDetail,
+        RemoteInterface, RemoteOperation, TransferBasis,
+    };
+
+    let mut events = Vec::new();
+    for filled in [false, true] {
+        let destination = ExternalDestination {
+            name: if filled {
+                "example.com"
+            } else {
+                "198.51.100.0/24"
+            }
+            .to_owned(),
+            name_source: if filled {
+                DestinationNameSource::Dns
+            } else {
+                DestinationNameSource::None
+            },
+            ports: vec![443, 8443],
+            internal_hosts: 8,
+            internal_share: 0.25,
+            first_seen: -123,
+        };
+        let periodic = Detail::PeriodicConnections(PeriodicConnectionsDetail {
+            destination: destination.clone(),
+            port: 443,
+            proto: 6,
+            check_ins: 17,
+            median_interval_secs: 42.5,
+            dispersion: 0.125,
+            median_sent_bytes: 1024,
+            sent_dispersion: 0.375,
+            active_hours: 11,
+            unanswered_share: 0.5,
+            other_hosts: 6,
+            repeated: filled,
+            suppressed_detections: 9,
+            truncated_related_ips: 3,
+        });
+        let outbound = OutboundTransferDetail {
+            basis: if filled {
+                TransferBasis::Week
+            } else {
+                TransferBasis::Day
+            },
+            destination,
+            sent_bytes: 1_234_567,
+            received_bytes: 42,
+            daily_sent: if filled {
+                vec![(-86400, 765_432), (0, 469_135)]
+            } else {
+                Vec::new()
+            },
+            previous_daily_max: 500_000,
+            host_daily_max: 900_000,
+            other_uploading_hosts: 4,
+            host_first_seen: -456,
+            repeated: filled,
+            suppressed_detections: 7,
+            truncated_related_ips: 2,
+        };
+        let remote = RemoteAdminDetail {
+            channels: vec![
+                RemoteAdminChannel::WinRm,
+                RemoteAdminChannel::RemoteExecution,
+            ],
+            ports: vec![5985, 135],
+            operations: if filled {
+                vec![RemoteOperation {
+                    interface: RemoteInterface::ServiceControl,
+                    opnum: 12,
+                    action: RemoteAction::Start,
+                    technique: "T1569.002".to_owned(),
+                }]
+            } else {
+                Vec::new()
+            },
+            new_targets: 15,
+            usual_targets: 2,
+            previous_max: 5,
+            source_first_seen: -789,
+            target_limit_reached: filled,
+            repeated: filled,
+            suppressed_detections: 13,
+            truncated_related_ips: 11,
+        };
+        for (model, detail) in [
+            (DetectionModel::PeriodicConnections, periodic),
+            (
+                DetectionModel::LargeOutboundTransfer,
+                Detail::LargeOutboundTransfer(outbound.clone()),
+            ),
+            (
+                DetectionModel::NewDestinationUpload,
+                Detail::NewDestinationUpload(OutboundTransferDetail {
+                    basis: TransferBasis::Day,
+                    ..outbound
+                }),
+            ),
+            (
+                DetectionModel::RemoteExecutionFirstSeen,
+                Detail::RemoteExecutionFirstSeen(remote.clone()),
+            ),
+            (
+                DetectionModel::RemoteAdminFirstSeen,
+                Detail::RemoteAdminFirstSeen(remote.clone()),
+            ),
+            (
+                DetectionModel::RemoteAdminFanOut,
+                Detail::RemoteAdminFanOut(remote),
+            ),
+        ] {
+            let mut event = subject_event(
+                host("192.0.2.1"),
+                vec![related("198.51.100.1", Destination)],
+            );
+            event.time = at(1_700_000_000_000_000_000 + i64::try_from(events.len()).unwrap());
+            event.detection_model = model;
+            event.raw_event_kind = if model == DetectionModel::RemoteExecutionFirstSeen {
+                RawEventKind::DceRpc
+            } else {
+                RawEventKind::Conn
+            };
+            event.category = Some(match model {
+                DetectionModel::PeriodicConnections => {
+                    review_protocol::types::EventCategory::CommandAndControl
+                }
+                DetectionModel::LargeOutboundTransfer | DetectionModel::NewDestinationUpload => {
+                    review_protocol::types::EventCategory::Exfiltration
+                }
+                _ => review_protocol::types::EventCategory::LateralMovement,
+            });
+            event.detail = detail;
+            events.push(event);
+        }
+    }
+    events
+}
+
+#[test]
+fn connection_models_survive_reopen_and_restore() {
+    assert_survive_a_reopen_and_a_restore(&connection_model_events());
+}
+
+#[test]
+fn connection_models_round_trip_filter_and_count() {
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let events = connection_model_events();
+    for event in &events {
+        db.put(event, &stamp()).unwrap();
+    }
+    let stored = records(&db);
+    assert_eq!(stored.len(), events.len());
+    for event in &events {
+        assert!(stored.iter().any(|(_, record)| record.event() == event));
+        let mut filter = EventFilter::new(
+            None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None,
+        );
+        filter.detection_models = Some(vec![event.detection_model]);
+        let mut counts = HashMap::new();
+        let mut found = 0;
+        for (_, record) in &stored {
+            if record.matches(&filter).unwrap().0 {
+                found += 1;
+                assert_eq!(record.event().detection_model, event.detection_model);
+            }
+            record.count_detection_model(&mut counts, &filter).unwrap();
+        }
+        assert_eq!(found, 2);
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts.get(&event.detection_model), Some(&2));
+    }
+}
+
+fn connection_detail_floats(event: &mut DetectionEvent) -> Vec<&mut f64> {
+    match &mut event.detail {
+        Detail::PeriodicConnections(detail) => vec![
+            &mut detail.destination.internal_share,
+            &mut detail.median_interval_secs,
+            &mut detail.dispersion,
+            &mut detail.sent_dispersion,
+            &mut detail.unanswered_share,
+        ],
+        Detail::LargeOutboundTransfer(detail) | Detail::NewDestinationUpload(detail) => {
+            vec![&mut detail.destination.internal_share]
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn connection_detail_negative_zeros_encode_as_positive_zeros() {
+    use super::record::encode_event;
+
+    for mut event in connection_model_events() {
+        let fields = connection_detail_floats(&mut event).len();
+        for field in 0..fields {
+            let mut negative = event.clone();
+            *connection_detail_floats(&mut negative)[field] = -0.0;
+            let mut positive = event.clone();
+            *connection_detail_floats(&mut positive)[field] = 0.0;
+            assert_eq!(
+                encode_event(&negative).unwrap(),
+                encode_event(&positive).unwrap()
+            );
+            assert_ne!(
+                encode_event(&event).unwrap(),
+                encode_event(&positive).unwrap()
+            );
+        }
+        for value in connection_detail_floats(&mut event) {
+            *value = -0.0;
+        }
+        let negative_event = event.clone();
+        let negative = encode_event(&event).unwrap();
+        for value in connection_detail_floats(&mut event) {
+            *value = 0.0;
+        }
+        assert_eq!(negative, encode_event(&event).unwrap());
+        let (_permit, store) = setup_store();
+        let db = store.events();
+        let mut decoded: DetectionEvent = bincode::deserialize(&negative).unwrap();
+        assert!(
+            connection_detail_floats(&mut decoded)
+                .into_iter()
+                .all(|value| value.to_bits() == 0)
+        );
+        db.put(&negative_event, &stamp()).unwrap();
+        assert_eq!(records(&db).first().unwrap().1.event(), &event);
+        assert_eq!(
+            db.put_unless_stored(&event, &stamp()).unwrap(),
+            PutOutcome::AlreadyStored
+        );
+    }
 }

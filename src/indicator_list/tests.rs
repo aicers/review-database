@@ -1366,6 +1366,9 @@ fn insert_hog(store: &Store) -> ModelInstance {
 
 fn indicator_report() -> SignatureStatusReport {
     SignatureStatusReport {
+        kerberoasting: None,
+        listed_address_logon: None,
+        roasted_account_logon: None,
         applied_revision: None,
         first_seen_binary: None,
         loaded: Vec::new(),

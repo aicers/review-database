@@ -569,6 +569,7 @@ fn positive_zero_emerging_pattern(detail: &mut EmergingPatternDetail) {
 ///
 /// `-0.0` and `0.0` are equal values with different bytes; replacing one by
 /// the other keeps equal events at equal bytes.
+#[allow(clippy::too_many_lines)]
 fn without_negative_zeros(event: &DetectionEvent) -> Cow<'_, DetectionEvent> {
     let detail_has_negative_zero = match &event.detail {
         Detail::UnusualDestinationPattern(detail) => {
@@ -609,6 +610,18 @@ fn without_negative_zeros(event: &DetectionEvent) -> Cow<'_, DetectionEvent> {
                         || is_negative_zero(total.usual_mean)
                         || total.score.is_some_and(is_negative_zero)
                 })
+        }
+        Detail::PeriodicConnections(detail) => [
+            detail.destination.internal_share,
+            detail.median_interval_secs,
+            detail.dispersion,
+            detail.sent_dispersion,
+            detail.unanswered_share,
+        ]
+        .into_iter()
+        .any(is_negative_zero),
+        Detail::LargeOutboundTransfer(detail) | Detail::NewDestinationUpload(detail) => {
+            is_negative_zero(detail.destination.internal_share)
         }
         Detail::EmergingPattern(detail) => emerging_pattern_has_negative_zero(detail),
         Detail::TimeSeriesFirstSeen(detail) => is_negative_zero(detail.value),
@@ -658,6 +671,16 @@ fn without_negative_zeros(event: &DetectionEvent) -> Cow<'_, DetectionEvent> {
                 total.usual_mean = positive_zero(total.usual_mean);
                 total.score = total.score.map(positive_zero);
             }
+        }
+        Detail::PeriodicConnections(detail) => {
+            detail.destination.internal_share = positive_zero(detail.destination.internal_share);
+            detail.median_interval_secs = positive_zero(detail.median_interval_secs);
+            detail.dispersion = positive_zero(detail.dispersion);
+            detail.sent_dispersion = positive_zero(detail.sent_dispersion);
+            detail.unanswered_share = positive_zero(detail.unanswered_share);
+        }
+        Detail::LargeOutboundTransfer(detail) | Detail::NewDestinationUpload(detail) => {
+            detail.destination.internal_share = positive_zero(detail.destination.internal_share);
         }
         Detail::EmergingPattern(detail) => positive_zero_emerging_pattern(detail),
         Detail::TimeSeriesFirstSeen(detail) => {

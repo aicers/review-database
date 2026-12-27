@@ -1842,6 +1842,9 @@ fn truncated_key(
 
 fn report(truncated: Vec<TruncatedCount>) -> SignatureStatusReport {
     SignatureStatusReport {
+        kerberoasting: None,
+        listed_address_logon: None,
+        roasted_account_logon: None,
         applied_revision: None,
         first_seen_binary: None,
         loaded: vec![LoadedSignatureSet {

@@ -185,6 +185,7 @@ const CATALOG: &[TimeSeriesType] = &[
     NETWORK_DAILY_HTTP,
     NETWORK_DAILY_TLS_SOURCE,
     NETWORK_DAILY_TLS_DESTINATION,
+    HOST_DAILY_EXTERNAL_SENT_BYTES,
 ];
 
 /// The length of one slot of every type, in seconds, as the training
@@ -549,6 +550,18 @@ const HOST_DAILY_EXTERNAL_INBOUND: TimeSeriesType = TimeSeriesType {
     ..IP_DAILY
 };
 
+const HOST_DAILY_EXTERNAL_SENT_BYTES: TimeSeriesType = TimeSeriesType {
+    id: "host_daily_external_sent_bytes",
+    order: 22,
+    measure: Measure::Sum(ConnField::OrigBytes),
+    counterpart_scope: CounterpartScope::External,
+    detection_models: &[DetectionModel::TimeOfWeekDeviation],
+    description_en: "Host daily external bytes sent. Sums the bytes each source IP sent to \
+        external destinations in its Conn events, per 5-minute slot of a day.",
+    description_ko: "호스트 하루 외부 송신량. 출발지 IP마다 외부 목적지로 보낸 Conn의 바이트를 하루의 5분 슬롯별로 합한다.",
+    ..IP_DAILY
+};
+
 const SERVER_DAILY_EXTERNAL_RDP: TimeSeriesType = TimeSeriesType {
     id: "server_daily_external_rdp",
     order: 11,
@@ -765,6 +778,38 @@ mod tests {
     );
 
     #[test]
+    fn external_sent_bytes_ends_the_catalog() {
+        let t = time_series_types().last().unwrap();
+        assert_eq!(
+            t,
+            &TimeSeriesType {
+                id: "host_daily_external_sent_bytes",
+                version: 1,
+                order: 22,
+                raw_event_kind: RawEventKind::Conn,
+                method: ModelMethod::Timeseries,
+                measure: Measure::Sum(ConnField::OrigBytes),
+                group_by: EndpointRole::Source,
+                group_by_unit: GroupByUnit::Ip,
+                counterpart_scope: CounterpartScope::External,
+                slot_size: SlotSize::FiveMinutes,
+                window_size: WindowSize::OneDay,
+                threat_role: ThreatRole::Actor,
+                fixed: &[],
+                operator_values: &[],
+                detection_models: &[DetectionModel::TimeOfWeekDeviation],
+                ip_columns: &[],
+                description_en: "Host daily external bytes sent. Sums the bytes each source IP \
+                    sent to external destinations in its Conn events, per 5-minute \
+                    slot of a day.",
+                description_ko: "호스트 하루 외부 송신량. 출발지 IP마다 외부 목적지로 보낸 Conn의 바이트를 하루의 5분 슬롯별로 합한다.",
+            }
+        );
+        assert_eq!(time_series_type(t.id), Some(t));
+        assert!(!t.trains());
+    }
+
+    #[test]
     // The expected catalog is written out row by row, as the contract states
     // it.
     #[allow(clippy::too_many_lines)]
@@ -917,7 +962,7 @@ mod tests {
         ];
 
         let catalog = time_series_types();
-        assert_eq!(catalog.len(), expected.len() + 10);
+        assert_eq!(catalog.len(), expected.len() + 11);
         for ((order, t), row) in (0_u32..).zip(catalog).zip(expected) {
             let (id, kind, measure, group_by, scope, threat_role, transform, models) = row;
             assert_eq!(t.id, id);
@@ -953,7 +998,7 @@ mod tests {
     #[test]
     // Keep the expected recipes together so the catalog order is explicit.
     #[allow(clippy::too_many_lines)]
-    fn the_catalog_ends_with_ten_network_types() {
+    fn ten_network_types_follow_the_twelve_ip_types() {
         let expected = [
             (
                 "network_daily_activity_source",
@@ -1027,7 +1072,7 @@ mod tests {
             ),
         ];
         let catalog = time_series_types();
-        assert_eq!(catalog.len(), 22);
+        assert_eq!(catalog.len(), 23);
         for ((order, t), (id, kind, measure, group_by, role)) in
             (12_u32..).zip(catalog.iter().skip(12)).zip(expected)
         {
@@ -1134,6 +1179,7 @@ mod tests {
                     "host_daily_rdp",
                     "host_daily_external_inbound",
                     "server_daily_external_rdp",
+                    "host_daily_external_sent_bytes",
                 ]
                 .contains(&t.id)
             {
@@ -1283,6 +1329,7 @@ mod tests {
                 "네트워크 하루 TLS(목적지)",
                 "Network daily TLS (destination)",
             ),
+            ("호스트 하루 외부 송신량", "Host daily external bytes sent"),
         ];
         assert_eq!(time_series_types().len(), names.len());
         for (t, (ko, en)) in time_series_types().iter().zip(names) {

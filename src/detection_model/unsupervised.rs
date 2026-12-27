@@ -1498,11 +1498,23 @@ mod tests {
         );
     }
 
-    /// The scenario models, which have no section in any document, are models
-    /// of another engine here, as `port_scan` is.
+    /// Semi-supervised Engine models, including the scenario models that
+    /// have no settings section, are refused here and removed in recompletion.
     #[test]
-    fn scenario_models_are_models_of_another_engine() {
-        for section in ["port_scan", "scenario_match", "policy_scenario_match"] {
+    fn semi_supervised_models_are_models_of_another_engine() {
+        for section in [
+            "port_scan",
+            "scenario_match",
+            "policy_scenario_match",
+            "periodic_connections",
+            "large_outbound_transfer",
+            "new_destination_upload",
+            "remote_execution_first_seen",
+            "remote_admin_first_seen",
+            "remote_admin_fan_out",
+            "listed_address_logon",
+            "roasted_account_logon",
+        ] {
             for body in ["", "enabled = true\n"] {
                 let document = format!(
                     "{}{}\n[detectors.detection_models.{section}]\n{body}",
@@ -2193,6 +2205,7 @@ mod tests {
             "host_daily_rdp",
             "host_daily_external_inbound",
             "server_daily_external_rdp",
+            "host_daily_external_sent_bytes",
             "network_daily_activity_source",
             "network_daily_activity_destination",
             "network_daily_sent_bytes",
