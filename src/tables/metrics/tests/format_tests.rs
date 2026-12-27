@@ -375,3 +375,72 @@ fn one_hour_rows_are_stored_as_expected() {
         ]
     );
 }
+
+/// A packet store or a file system can be known while some of its values are not,
+/// which is another stored form than having no packet store or file system.
+#[test]
+fn one_hour_rows_store_the_absent_values_of_a_known_storage() {
+    let f = Fixture::new();
+    let table = f.table();
+    let (sensor, host) = (sensor("h", "s"), host("h"));
+    let [MetricHourValues::Sensor(mut sensor_row), _] = hour_values(&sensor) else {
+        panic!("the row of a sensor");
+    };
+    let storage = sensor_row.storage.as_mut().unwrap();
+    *storage = StorageHour {
+        usage: None,
+        actual_retention: None,
+        device: None,
+        total_bytes: None,
+        used_bytes: None,
+        packet_bytes: None,
+        expired_file_bytes: None,
+        held_bytes: None,
+        first_stored: None,
+        oldest_packet: None,
+        last_early_deletion: None,
+        channels: Vec::new(),
+        unknown_channel_bytes: None,
+        ..storage.clone()
+    };
+    let host_row = HostHour {
+        minutes: 1,
+        filesystems: Some(vec![FilesystemHour {
+            path: "/".to_string(),
+            usage: None,
+            total_bytes: None,
+            used_bytes: None,
+        }]),
+        ..HostHour::default()
+    };
+    let rows = [
+        (&sensor, MetricHourValues::Sensor(sensor_row)),
+        (&host, MetricHourValues::Host(host_row)),
+    ];
+    for (source, row) in &rows {
+        put_minute(&table, source, 259, None);
+        let reading = read(&table, source, metric_hour_end(259).unwrap());
+        table.settle_hour(&reading, Some(row)).unwrap();
+        let read_back = table.latest_hour(source).unwrap().unwrap();
+        assert_eq!(read_back.values, *row);
+    }
+    let hours = stored(&f, "metric hours");
+    let [(_, host_value), (_, sensor_value)] = &hours[..] else {
+        panic!("two rows: {hours:?}");
+    };
+    // The file system: path, usage, total_bytes, used_bytes.
+    assert_eq!(
+        *host_value,
+        [0, 1, 0, 0, 0, 0, 1, 1, 1, b'/', 0, 0, 0, 0, 0]
+    );
+    // The packet store: minutes, length, written_bytes, usage, actual_retention, path,
+    // the five sizes with the device before them, retention_hours, the three times,
+    // channels and unknown_channel_bytes.
+    let storage = [
+        &[1, 31, 32, 33, 34, 0, 0, 1, b'/'][..],
+        &[0; 6],
+        &[42, 0, 0, 0, 0, 0],
+    ]
+    .concat();
+    assert!(sensor_value.ends_with(&storage), "{sensor_value:?}");
+}
