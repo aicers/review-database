@@ -1,4 +1,10 @@
 mod agent;
+mod alert;
+mod alert_pause;
+mod alert_setting;
+#[cfg(test)]
+mod alert_test_store;
+mod alert_threshold;
 #[cfg(test)]
 mod allocation_test;
 mod backup_config;
@@ -16,6 +22,7 @@ mod customer_references;
 mod dai;
 mod detection_scenario;
 mod engine_instance;
+mod excluded_period;
 mod external_service;
 mod instance_allocation;
 #[cfg(test)]
@@ -27,6 +34,7 @@ mod metrics;
 mod model;
 mod model_indicator;
 mod model_run;
+mod monitored_host;
 mod network;
 mod network_list;
 mod node;
@@ -52,6 +60,7 @@ mod training_definition;
 mod triage_policy;
 mod trusted_domain;
 mod trusted_user_agent;
+mod txn;
 
 use std::{
     collections::BTreeSet,
@@ -68,6 +77,23 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 pub(crate) use self::agent::with_newer_lifecycle;
 pub use self::agent::{Agent, AgentKind, SensorRole, sensor_role};
+pub use self::alert::{
+    Alert, AlertCause, AlertChange, AlertChannelLoss, AlertCloseReason, AlertClosing,
+    AlertCondition, AlertError, AlertEvent, AlertEventKind, AlertFilter, AlertKind, AlertLevel,
+    AlertPort, AlertPosition, AlertScope, AlertSensor, AlertTable, AlertThreshold, AlertThresholds,
+    AlertValue, AlertWorst, ClockCause, ComponentStopCause, HostStopCause, MAX_ALERT_CHANNELS,
+    MetricsMissingTarget, NewAlert, NoTrafficTarget, PacketRetentionCause, StoppedTarget,
+};
+pub use self::alert_pause::{
+    AlertPause, AlertPauseError, AlertPauseState, AlertPauseTable, MAX_ALERT_PAUSE,
+};
+pub use self::alert_setting::{
+    AlertSetting, AlertSettingChanged, AlertSettingRevision, InvalidAlertSettingRevision,
+};
+pub use self::alert_threshold::{
+    AlertSensorPort, AlertThresholdError, AlertThresholdSet, AlertThresholdTable,
+    HostAlertThresholds, InvertedAlertThreshold, MergedAlertThresholds,
+};
 pub use self::backup_config::{BackupConfig, BackupConfigUpdate};
 pub use self::channel::{
     Channel, ChannelError, ChannelFields, ChannelMember, ChannelSegment, ChannelTable,
@@ -179,6 +205,9 @@ pub use self::engine_instance::{
     EngineDocumentRefs, EngineDocumentWrite, EngineExclusionTotal, EngineInstanceState, ModelUse,
     RoundOutcome, SourceState,
 };
+pub use self::excluded_period::{
+    ExcludedPeriod, ExcludedPeriodTable, ExclusionCause, PausePeriodRefused,
+};
 pub use self::external_service::{ExternalService, ExternalServiceKind};
 pub use self::instance_allocation::{InstanceAllocation, InstanceAllocationError};
 pub use self::label_db::{
@@ -198,6 +227,7 @@ pub use self::model::{
 pub use self::model_indicator::ModelIndicator;
 pub(crate) use self::model_run::ModelRuns;
 pub use self::model_run::{ModelRun, ReportedRunState, RunId, RunKind, RunState};
+pub use self::monitored_host::{HostComponent, MonitoredHostTable, UnregisteredHost};
 pub use self::network::{Network, Update as NetworkUpdate};
 pub use self::network_list::{
     NetworkListEntry, NetworkListReplaceOutcome, NetworkListSet, NetworkListTable,
@@ -290,6 +320,19 @@ use crate::{
 
 // Key-value map names in `Database`.
 pub(super) const AGENTS: &str = "agents";
+// The alerts, one table in three column families; see `alert`.
+/// The alerts, open and closed.
+pub(super) const ALERTS: &str = "alerts";
+/// The events of all alerts.
+pub(super) const ALERT_EVENTS: &str = "alert events";
+/// The open alert of each target, and the alerts by time and by customer.
+pub(super) const ALERT_INDEXES: &str = "alert indexes";
+/// The pause of the alerts of each host.
+pub(super) const ALERT_PAUSES: &str = "alert pauses";
+/// The revision of each unit of alert settings; see `alert_setting`.
+pub(super) const ALERT_SETTING_REVISIONS: &str = "alert setting revisions";
+/// The alert thresholds of the installation, and the own ones of each host.
+pub(super) const ALERT_THRESHOLDS: &str = "alert thresholds";
 pub(super) const BATCH_INFO: &str = "batch_info";
 pub(super) const CATEGORY: &str = "category";
 /// The channels of each customer: its names for capture points.
@@ -610,6 +653,14 @@ pub(super) const ENGINE_INSTANCES: &str = "engine instances";
 /// taken before 0.63 lacks it and is refused. Nothing reads or writes rows in
 /// it.
 pub(super) const FORMAT_0_63: &str = "format 0.63";
+/// The periods of each host that later calculations leave out.
+pub(super) const EXCLUDED_PERIODS: &str = "excluded periods";
+/// The components that have run on each host.
+pub(super) const HOST_COMPONENTS: &str = "host components";
+/// The hosts that were seen but are not registered as a node.
+pub(super) const UNREGISTERED_HOSTS: &str = "unregistered hosts";
+/// The watched channels of each customer.
+pub(super) const WATCHED_CHANNELS: &str = "watched channels";
 pub(super) const INSTANCE_ALLOCATIONS: &str = "instance allocations";
 pub(super) const MODELS: &str = "models";
 pub(super) const MODEL_INDICATORS: &str = "model indicators";
@@ -762,7 +813,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 220] = [
+pub(crate) const MAP_NAMES: [&str; 230] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -983,6 +1034,16 @@ pub(crate) const MAP_NAMES: [&str; 220] = [
     METRIC_MESSAGES,
     METRIC_MINUTES,
     SIGNATURE_CONVERSION_ATTEMPTS,
+    ALERTS,
+    ALERT_EVENTS,
+    ALERT_INDEXES,
+    ALERT_PAUSES,
+    ALERT_SETTING_REVISIONS,
+    ALERT_THRESHOLDS,
+    EXCLUDED_PERIODS,
+    HOST_COMPONENTS,
+    UNREGISTERED_HOSTS,
+    WATCHED_CHANNELS,
 ];
 
 // Keys for the meta map.
@@ -994,6 +1055,13 @@ pub(super) const MODEL_RUN_ID_COUNTER: &[u8] = b"model run id counter";
 /// channel. IDs are never reused, so the counter is kept apart from the channels
 /// it numbers.
 pub(super) const CHANNEL_ID_COUNTER: &[u8] = b"channel id counter";
+/// The last assigned number of an alert, as a big-endian `u64`; absent before the
+/// first alert. Numbers are never assigned again, so the counter is kept apart from
+/// the alerts, as is that of the events.
+pub(super) const ALERT_NUMBER_COUNTER: &[u8] = b"alert number counter";
+/// The last assigned number of an alert event, as a big-endian `u64`; absent before
+/// the first event.
+pub(super) const ALERT_EVENT_NUMBER_COUNTER: &[u8] = b"alert event number counter";
 /// The last arrival time stamped on a detection event, in epoch nanoseconds
 /// as a big-endian `i64`; absent before the first event a build with the
 /// arrival index stored. It is written with every index row, so arrival
@@ -1269,7 +1337,7 @@ impl StateDb {
     #[must_use]
     pub(crate) fn channels(&self) -> ChannelTable<'_> {
         ChannelTable::open(self.db())
-            .expect("StateDb::open creates the channels and meta column families")
+            .expect("StateDb::open creates the channel, meta and alert setting column families")
     }
 
     #[must_use]
@@ -1282,6 +1350,36 @@ impl StateDb {
     pub(crate) fn metrics(&self) -> MetricsTable<'_> {
         MetricsTable::open(self.db(), self.reopens)
             .expect("StateDb::open creates the metrics column families")
+    }
+
+    #[must_use]
+    pub(crate) fn alerts(&self) -> AlertTable<'_> {
+        AlertTable::open(self.db())
+            .expect("StateDb::open creates the alert and meta column families")
+    }
+
+    #[must_use]
+    pub(crate) fn alert_thresholds(&self) -> AlertThresholdTable<'_> {
+        AlertThresholdTable::open(self.db())
+            .expect("StateDb::open creates the alert setting column families")
+    }
+
+    #[must_use]
+    pub(crate) fn alert_pauses(&self) -> AlertPauseTable<'_> {
+        AlertPauseTable::open(self.db())
+            .expect("StateDb::open creates the alert setting and excluded periods column families")
+    }
+
+    #[must_use]
+    pub(crate) fn excluded_periods(&self) -> ExcludedPeriodTable<'_> {
+        ExcludedPeriodTable::open(self.db())
+            .expect("StateDb::open creates the excluded periods column family")
+    }
+
+    #[must_use]
+    pub(crate) fn monitored_hosts(&self) -> MonitoredHostTable<'_> {
+        MonitoredHostTable::open(self.db())
+            .expect("StateDb::open creates the host and alert setting column families")
     }
 
     #[must_use]

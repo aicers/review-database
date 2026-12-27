@@ -24,7 +24,9 @@ use crate::{Store, types::FromKeyValue};
 ///
 /// - the detection events;
 /// - the tables of device identification (DAI);
-/// - the capture channels;
+/// - the capture channels, and which of them are watched;
+/// - the alerts, of which [`AlertTable::list`](crate::AlertTable::list) finds those of
+///   a customer;
 /// - the packet holds;
 /// - the metrics of hosts and Data Stores, which
 ///   [`MetricsTable::holds_customer`](crate::MetricsTable::holds_customer)

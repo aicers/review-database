@@ -9,14 +9,22 @@
 //! writes for one customer therefore always conflict, and the retried one
 //! checks the names and members again. The last assigned ID is kept apart
 //! from the rows, in the `meta` table, so it outlives every channel.
+//!
+//! The IDs of the watched channels of a customer are one row of the `watched
+//! channels` table, in ascending order; a customer without one has no row. A write
+//! that turns the watching on reads the row of the channels for update, and one that
+//! removes channels writes it and reads the row of the watched ones for update. So
+//! of two such writes, the one that commits later is decided anew, and no channel
+//! that does not exist is watched.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow};
-use rocksdb::{IteratorMode, OptimisticTransactionDB, Transaction};
+use rocksdb::{IteratorMode, OptimisticTransactionDB, SnapshotWithThreadMode, Transaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::alert_setting::{AlertSetting, AlertSettingRevision, Revisions, Unit};
 use crate::{EXCLUSIVE, Map};
 
 /// The lowest channel VLAN tag a member can have. Events record tag 0 as no
@@ -145,12 +153,12 @@ pub enum ChannelError {
 
 /// The `channels` table, holding the [`Channel`]s of each customer.
 ///
-/// Every method but [`ChannelTable::iter`] works on the channels of the one
-/// customer it is given, and neither returns nor changes those of another.
-/// `iter` reads the channels of all customers, so a caller limited to some
-/// customers must not pass its result on. The rules for names and members apply
-/// within a customer: two customers can each have a channel of the same name and
-/// the same members.
+/// Every method but [`ChannelTable::iter`] and [`ChannelTable::all_watched`] works
+/// on the channels of the one customer it is given, and neither returns nor changes
+/// those of another. These two read the channels of all customers, so a caller
+/// limited to some customers must not pass their results on. The rules for names
+/// and members apply within a customer: two customers can each have a channel of
+/// the same name and the same members.
 ///
 /// # Members
 ///
@@ -180,6 +188,22 @@ pub enum ChannelError {
 /// [`Storage`]: crate::SensorRole::Storage
 /// [`Collector`]: crate::SensorRole::Collector
 ///
+/// # Watched channels
+///
+/// A channel is watched or not, by default not. The caller opens an alert if a
+/// watched channel has no traffic. [`set_watched`](ChannelTable::set_watched) turns
+/// the watching on or off.
+/// Changing a channel keeps it, and removing the channel ends it in the same
+/// transaction, so a watched channel always exists.
+///
+/// The watched channels of a customer have one revision together, which
+/// [`watched`](ChannelTable::watched) returns, also if none was ever watched.
+/// **Turning the watching on or off states the revision it is based on**, and is
+/// refused with [`AlertSettingChanged`](crate::AlertSettingChanged) if the watched
+/// channels of the customer changed since. Every accepted write gives a new revision,
+/// also one that changes nothing, and so does removing a watched channel. A revision
+/// is never used again for the same customer.
+///
 /// # Refusals
 ///
 /// Each write is one transaction, retried on a conflicting write, so of two
@@ -189,16 +213,21 @@ pub enum ChannelError {
 pub struct ChannelTable<'d> {
     map: Map<'d>,
     meta: Map<'d>,
+    watched: Map<'d>,
+    revisions: Revisions<'d>,
 }
 
 impl<'d> ChannelTable<'d> {
     /// Opens the `channels` table in the database.
     ///
-    /// Returns `None` if it or the `meta` table does not exist.
+    /// Returns `None` if it, the `meta` table or one of those of the watched
+    /// channels does not exist.
     pub(super) fn open(db: &'d OptimisticTransactionDB) -> Option<Self> {
         Some(Self {
             map: Map::open(db, super::CHANNELS)?,
             meta: Map::open(db, super::META)?,
+            watched: Map::open(db, super::WATCHED_CHANNELS)?,
+            revisions: Revisions::open(db)?,
         })
     }
 
@@ -333,6 +362,9 @@ impl<'d> ChannelTable<'d> {
     /// Its name and members can then be used in another channel. Its ID is not
     /// assigned again, unless a backup is restored: see [`ChannelTable::add`].
     ///
+    /// If the channel is watched, that ends with it, and the watched channels of
+    /// the customer get a new revision.
+    ///
     /// # Errors
     ///
     /// Returns [`ChannelError::NotFound`] if the customer has no channel `id`.
@@ -340,11 +372,15 @@ impl<'d> ChannelTable<'d> {
     /// Returns an error if the stored channels cannot be decoded or the
     /// database operation fails.
     pub fn remove(&self, customer_id: u32, id: u32) -> Result<Channel> {
-        self.write(customer_id, |_, channels| {
+        self.write(customer_id, |txn, channels| {
             let position = channels
                 .iter()
                 .position(|channel| channel.id == id)
                 .ok_or(ChannelError::NotFound { customer_id, id })?;
+            let mut watched = self.watched_for_update(txn, customer_id)?;
+            if watched.remove(&id) {
+                self.put_watched(txn, customer_id, &watched)?;
+            }
             Ok(channels.remove(position))
         })
     }
@@ -356,14 +392,158 @@ impl<'d> ChannelTable<'d> {
     /// again. The IDs of the removed channels are not assigned again, unless a
     /// backup is restored: see [`ChannelTable::add`].
     ///
+    /// No channel of the customer is watched then. If one was, the watched channels
+    /// get a new revision.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database operation fails.
     pub fn remove_all(&self, customer_id: u32) -> Result<()> {
-        // The row is not read, so one that cannot be decoded is removed too.
-        self.map
-            .delete(&customer_id.to_be_bytes())
-            .with_context(|| format!("failed to remove channels of customer {customer_id}"))
+        let key = customer_id.to_be_bytes();
+        let context = || format!("failed to remove channels of customer {customer_id}");
+        crate::util::retry_on_contention(|| {
+            let txn = self.map.db.transaction();
+            // The rows are not decoded, so those that cannot be are removed too.
+            txn.delete_cf(self.map.cf, key).with_context(context)?;
+            let watched = txn
+                .get_for_update_cf(self.watched.cf, key, EXCLUSIVE)
+                .with_context(context)?;
+            if watched.is_some() {
+                self.put_watched(&txn, customer_id, &BTreeSet::new())?;
+            }
+            txn.commit().with_context(context)
+        })
+    }
+
+    /// Returns the watched channels of the customer `customer_id`, in ascending
+    /// order of their IDs, with their revision, as of one moment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails or a stored row cannot be
+    /// decoded.
+    pub fn watched(&self, customer_id: u32) -> Result<AlertSetting<Vec<Channel>>> {
+        let snapshot = self.map.db.snapshot();
+        let row = snapshot
+            .get_cf(self.watched.cf, customer_id.to_be_bytes())
+            .with_context(|| {
+                format!("failed to read the watched channels of customer {customer_id}")
+            })?;
+        self.watched_setting(&snapshot, customer_id, row.as_deref())
+    }
+
+    /// Returns the watched channels of every customer that has any, as
+    /// [`ChannelTable::watched`] returns them, in ascending order of the customer
+    /// IDs. All are read as of one moment.
+    ///
+    /// It goes over all customers, whoever asks. A caller limited to some customers
+    /// must not pass its result on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails or a stored row cannot be
+    /// decoded.
+    pub fn all_watched(&self) -> Result<Vec<(u32, AlertSetting<Vec<Channel>>)>> {
+        let snapshot = self.map.db.snapshot();
+        snapshot
+            .iterator_cf(self.watched.cf, IteratorMode::Start)
+            .map(|entry| {
+                let (key, row) = entry.context("failed to read the watched channels")?;
+                let key = <[u8; 4]>::try_from(key.as_ref())
+                    .context("a key of the watched channels is not a customer ID")?;
+                let customer_id = u32::from_be_bytes(key);
+                let watched = self.watched_setting(&snapshot, customer_id, Some(&row))?;
+                Ok((customer_id, watched))
+            })
+            .collect()
+    }
+
+    /// Turns the watching of the channel `id` of the customer `customer_id` on or
+    /// off, based on the revision `based_on` of the watched channels of the customer,
+    /// and returns their new revision.
+    ///
+    /// It succeeds if the channel is watched, or not, as stated already.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AlertSettingChanged`](crate::AlertSettingChanged), and writes
+    /// nothing, if the watched channels of the customer changed since that revision,
+    /// or else [`ChannelError::NotFound`] if the customer has no channel `id`.
+    ///
+    /// Returns an error if a stored row cannot be decoded or the database operation
+    /// fails.
+    pub fn set_watched(
+        &self,
+        customer_id: u32,
+        id: u32,
+        watched: bool,
+        based_on: AlertSettingRevision,
+    ) -> Result<AlertSettingRevision> {
+        super::txn::write(self.map.db, |txn| {
+            self.revisions
+                .check(txn, Unit::WatchedChannels(customer_id), based_on)?;
+            let exists = super::txn::get_for_update(txn, &self.map, &customer_id.to_be_bytes())?
+                .map_or_else(|| Ok(Vec::new()), |row| decode(customer_id, &row))?
+                .iter()
+                .any(|channel| channel.id == id);
+            if !exists {
+                return Err(ChannelError::NotFound { customer_id, id }.into());
+            }
+            let mut ids = self.watched_for_update(txn, customer_id)?;
+            if watched {
+                ids.insert(id);
+            } else {
+                ids.remove(&id);
+            }
+            self.put_watched(txn, customer_id, &ids)
+        })
+    }
+
+    /// Returns the channels in `snapshot` of which `row`, the watched channels of the
+    /// customer, holds the IDs, with their revision.
+    fn watched_setting(
+        &self,
+        snapshot: &SnapshotWithThreadMode<'_, OptimisticTransactionDB>,
+        customer_id: u32,
+        row: Option<&[u8]>,
+    ) -> Result<AlertSetting<Vec<Channel>>> {
+        let ids = decode_watched(customer_id, row)?;
+        let mut channels = snapshot
+            .get_cf(self.map.cf, customer_id.to_be_bytes())
+            .with_context(|| format!("failed to read channels of customer {customer_id}"))?
+            .map_or_else(|| Ok(Vec::new()), |row| decode(customer_id, &row))?;
+        channels.retain(|channel| ids.contains(&channel.id));
+        Ok(AlertSetting {
+            value: channels,
+            revision: self
+                .revisions
+                .get(snapshot, Unit::WatchedChannels(customer_id))?,
+        })
+    }
+
+    /// Reads, within `txn`, the IDs of the watched channels of the customer, so that
+    /// `txn` conflicts with any other write of them.
+    fn watched_for_update(&self, txn: &Txn<'_>, customer_id: u32) -> Result<BTreeSet<u32>> {
+        let row = super::txn::get_for_update(txn, &self.watched, &customer_id.to_be_bytes())?;
+        decode_watched(customer_id, row.as_deref())
+    }
+
+    /// Writes, within `txn`, `ids` as those of the watched channels of the customer and
+    /// returns their new revision.
+    fn put_watched(
+        &self,
+        txn: &Txn<'_>,
+        customer_id: u32,
+        ids: &BTreeSet<u32>,
+    ) -> Result<AlertSettingRevision> {
+        let key = customer_id.to_be_bytes();
+        if ids.is_empty() {
+            super::txn::delete(txn, &self.watched, &key)?;
+        } else {
+            super::txn::put(txn, &self.watched, &key, &super::serialize(ids)?)?;
+        }
+        self.revisions
+            .renew(txn, Unit::WatchedChannels(customer_id))
     }
 
     /// Changes the channels of `customer_id` with `change` in a transaction,
@@ -478,6 +658,21 @@ fn decode(customer_id: u32, row: &[u8]) -> Result<Vec<Channel>> {
     super::deserialize(row)
         .with_context(|| format!("failed to decode channels of customer {customer_id}"))
 }
+
+/// Decodes the stored IDs of the watched channels of `customer_id`.
+fn decode_watched(customer_id: u32, row: Option<&[u8]>) -> Result<BTreeSet<u32>> {
+    row.map_or_else(
+        || Ok(BTreeSet::new()),
+        |row| {
+            super::deserialize(row).with_context(|| {
+                format!("failed to decode the watched channels of customer {customer_id}")
+            })
+        },
+    )
+}
+
+#[cfg(test)]
+mod watched_tests;
 
 #[cfg(test)]
 mod tests {
