@@ -5,6 +5,18 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.109.0](https://github.com/aicers/review-database/compare/0.108.0...0.109.0) - 2026-12-27
+
+### Added
+
+- [**breaking**] report critical devices and servers that have gone silent with a new DAI check ([#1566](https://github.com/aicers/review-database/pull/1566))
+- [**breaking**] store one-minute and one-hour metrics of sensors, hosts and Data Stores, and tell who owned a sensor name over a time range ([#1565](https://github.com/aicers/review-database/pull/1565))
+- [**breaking**] store refused FTP login counts and clarify detection scores ([#1564](https://github.com/aicers/review-database/pull/1564))
+
+### Fixed
+
+- limit the journals of the store and drop later ones in a restore ([#1568](https://github.com/aicers/review-database/pull/1568))
+
 ## [0.108.0](https://github.com/aicers/review-database/compare/0.107.0...0.108.0) - 2026-12-27
 
 ### Added
