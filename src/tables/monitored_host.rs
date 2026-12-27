@@ -178,13 +178,14 @@ impl<'d> MonitoredHostTable<'d> {
     /// refused. These revisions are all that stays of the settings.
     ///
     /// The alerts, excluded periods and metrics of the host stay. The period of a pause
-    /// that is in effect ends at `time`. The caller closes the open alerts of the host,
-    /// and [ends](crate::ExcludedPeriodTable::end) its other periods that are not over.
+    /// that is in effect ends at `time`, also of an earlier one that was replaced by one
+    /// that has not started. The caller closes the open alerts of the host, and
+    /// [ends](crate::ExcludedPeriodTable::end) its other periods that are not over.
     ///
     /// # Errors
     ///
-    /// Returns an error, and removes nothing, if the stored pause cannot be decoded or
-    /// the database operation fails.
+    /// Returns an error, and removes nothing, if a stored row of the host cannot be
+    /// decoded or the database operation fails.
     pub fn remove_host(&self, host: &str, time: i64) -> Result<()> {
         write(self.db, |txn| {
             delete(txn, &self.unregistered, &host_key(host))?;

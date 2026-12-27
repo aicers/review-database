@@ -9,9 +9,10 @@
 //! | [`BY_END`], end, and the first key without its first byte | empty |
 //! | [`NOT_OVER`], hostname, cause | the start |
 //!
-//! The ID is random for the period of a pause, and 0 for any other. So the period
-//! of a pause is told apart from that of an earlier one also if they cover the same
-//! time, while another period that is recorded twice is stored once.
+//! The ID is 0 for a period that is not that of a pause, so one that is recorded twice
+//! is stored once. That of a pause is random, and a pause that replaces another one
+//! takes over its ID. So the periods that the current pause of a host can still end are
+//! told apart from those of the pauses before it, also if they cover the same time.
 //!
 //! [`NOT_OVER`] holds the periods without an end. That of a pause has one from the
 //! beginning and is over when that has passed, so only [`BY_END`] tells it.
@@ -26,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{
+    alert_pause::MAX_ALERT_PAUSE,
     senta_endpoint::{KeyReader, KeyWriter},
     txn::{Txn, delete, get_for_update, put, write},
 };
@@ -48,7 +50,8 @@ const PERIODS_PER_STEP: usize = 10_000;
 /// The most periods deleted in one transaction.
 const PERIODS_PER_TRANSACTION: usize = 500;
 
-type PeriodId = [u8; 16];
+type Snapshot<'d> = SnapshotWithThreadMode<'d, OptimisticTransactionDB>;
+pub(super) type PeriodId = [u8; 16];
 /// The ID of a period that is not that of a pause.
 const NO_ID: PeriodId = [0; 16];
 
@@ -343,46 +346,83 @@ impl<'d> ExcludedPeriodTable<'d> {
         Ok(keys.len() < limit)
     }
 
-    /// Adds, within `txn`, the period of a pause of `host`, and returns its ID.
+    /// Adds, within `txn`, the period `id` of a pause of `host`. The caller has
+    /// [ended](Self::end_pauses) the earlier ones of the ID at `start`, so no two of an
+    /// ID overlap.
     pub(super) fn add_pause(
         &self,
         txn: &Txn<'_>,
         host: &str,
+        id: PeriodId,
         start: i64,
         end: i64,
-    ) -> Result<PeriodId> {
-        let id = rand::random();
+    ) -> Result<()> {
         let key = period_key(host, &ExclusionCause::AlertsPaused, start, Some(end), id);
-        self.put_period(txn, &key, Some(end))?;
-        Ok(id)
+        self.put_period(txn, &key, Some(end))
     }
 
-    /// Has, within `txn`, the period `id` of a pause of `host`, which lasts from
-    /// `start` to `end`, end at `time` instead if that is earlier. It is removed if it
-    /// then covers no time, and does not come back if it was deleted by age.
-    pub(super) fn end_pause(
+    /// Has, within `txn`, every period `id` of a pause of `host` that ends after `time`
+    /// end at `time`. One that then covers no time is removed. That can be several, as a
+    /// pause goes on until the one that replaces it starts.
+    ///
+    /// `txn` already conflicts with any other change of the pause of `host`, so no
+    /// period is added after this search.
+    pub(super) fn end_pauses(
         &self,
         txn: &Txn<'_>,
         host: &str,
-        [start, end]: [i64; 2],
         id: PeriodId,
         time: i64,
     ) -> Result<()> {
-        if time >= end {
-            return Ok(());
-        }
         let cause = ExclusionCause::AlertsPaused;
-        let key = period_key(host, &cause, start, Some(end), id);
-        if get_for_update(txn, &self.map, &key)?.is_none() {
-            return Ok(());
-        }
-        delete(txn, &self.map, &key)?;
-        delete(txn, &self.map, &by_end_key(&key, end))?;
-        if time > start {
-            let key = period_key(host, &cause, start, Some(time), id);
-            self.put_period(txn, &key, Some(time))?;
+        for (start, end) in self.pauses_after(&self.db.snapshot(), host, id, time)? {
+            let key = period_key(host, &cause, start, Some(end), id);
+            if get_for_update(txn, &self.map, &key)?.is_none() {
+                // It was deleted by age since, and does not come back.
+                continue;
+            }
+            delete(txn, &self.map, &key)?;
+            delete(txn, &self.map, &by_end_key(&key, end))?;
+            if time > start {
+                self.add_pause(txn, host, id, start, time)?;
+            }
         }
         Ok(())
+    }
+
+    /// Returns whether a period `id` of a pause of `host` covers `time` in `snapshot`.
+    pub(super) fn is_paused(
+        &self,
+        snapshot: &Snapshot<'_>,
+        host: &str,
+        id: PeriodId,
+        time: i64,
+    ) -> Result<bool> {
+        let pauses = self.pauses_after(snapshot, host, id, time)?;
+        Ok(pauses.iter().any(|(start, _)| *start <= time))
+    }
+
+    /// Returns the start and end of each period `id` of a pause of `host` in `snapshot`
+    /// that ends after `time`.
+    fn pauses_after(
+        &self,
+        snapshot: &Snapshot<'_>,
+        host: &str,
+        id: PeriodId,
+        time: i64,
+    ) -> Result<Vec<(i64, i64)>> {
+        let of_host = || KeyWriter::default().byte(PERIODS).str(host);
+        let mut opts = prefix(&of_host().finish());
+        // One that starts earlier is over by then.
+        let first = time.saturating_sub(MAX_ALERT_PAUSE);
+        opts.set_iterate_lower_bound(of_host().i64(first).finish());
+        let periods = self.rows(snapshot, opts, |key, _| decode_period_with_id(key))?;
+        Ok(periods
+            .into_iter()
+            .filter(|(period, of)| period.cause == ExclusionCause::AlertsPaused && *of == id)
+            .filter_map(|(period, _)| Some((period.start, period.end?)))
+            .filter(|(_, end)| *end > time)
+            .collect())
     }
 
     /// Writes, within `txn`, the period with the key `key` that ends at `end`.
@@ -395,7 +435,7 @@ impl<'d> ExcludedPeriodTable<'d> {
 
     fn rows<T>(
         &self,
-        snapshot: &SnapshotWithThreadMode<'_, OptimisticTransactionDB>,
+        snapshot: &Snapshot<'_>,
         opts: ReadOptions,
         decode: impl Fn(&[u8], &[u8]) -> Result<T>,
     ) -> Result<Vec<T>> {
@@ -472,6 +512,10 @@ fn period_key(
 }
 
 fn decode_period(key: &[u8]) -> Result<ExcludedPeriod> {
+    decode_period_with_id(key).map(|(period, _)| period)
+}
+
+fn decode_period_with_id(key: &[u8]) -> Result<(ExcludedPeriod, PeriodId)> {
     let mut reader = KeyReader::new(key);
     reader.byte()?;
     let host = reader.str()?;
@@ -482,14 +526,15 @@ fn decode_period(key: &[u8]) -> Result<ExcludedPeriod> {
     } else {
         None
     };
-    reader.hash()?;
+    let id = reader.hash()?;
     reader.finish()?;
-    Ok(ExcludedPeriod {
+    let period = ExcludedPeriod {
         host,
         cause,
         start,
         end,
-    })
+    };
+    Ok((period, id))
 }
 
 /// Returns the key in the index by end of the period with the key `period`.

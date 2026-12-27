@@ -81,6 +81,7 @@ fn a_pause_reads_back_until_it_is_replaced() {
             value: AlertPauseState {
                 pause: pause(T, T + 10),
                 active,
+                earlier_active: false,
             },
             revision: set_at,
         };
@@ -283,69 +284,157 @@ fn one_of_two_writes_on_a_revision_succeeds() {
     }
 }
 
-/// Random changes, each at any time around the others, against a plain list of
-/// what the documentation says of each pause.
+const MOMENTS: usize = 60;
+
+/// How often each moment is paused, by the pause that the host has with those that it
+/// replaced, and by all before these.
+#[derive(Default)]
+struct Model {
+    current: Option<[bool; MOMENTS]>,
+    earlier: Vec<[bool; MOMENTS]>,
+}
+
+impl Model {
+    /// Whatever changes the pause ends all that was planned from its time on.
+    fn end(&mut self, at: usize) {
+        if let Some(paused) = &mut self.current {
+            paused[at..].fill(false);
+        }
+    }
+
+    /// Asserts that the periods cover the paused moments and nothing else, and that the
+    /// stored pause tells the same.
+    fn assert_stored(&self, store: &Store) {
+        let table = store.alert_pauses_map();
+        let periods = periods(store);
+        assert!(periods.iter().all(|(start, end)| start < end));
+        for (at, now) in (T..).take(MOMENTS).enumerate() {
+            let covering = periods
+                .iter()
+                .filter(|(start, end)| (*start..*end).contains(&now))
+                .count();
+            let paused = self.earlier.iter().chain(&self.current);
+            let expected = paused.filter(|paused| paused[at]).count();
+            assert_eq!(covering, expected, "{at} in {periods:?}");
+            let state = table.get("h", now).unwrap().value;
+            let is_paused = state.map(|state| {
+                assert!(!(state.active && state.earlier_active));
+                state.active || state.earlier_active
+            });
+            assert_eq!(is_paused, self.current.map(|paused| paused[at]));
+        }
+    }
+}
+
+/// Random changes, each at any time around the others.
 #[test]
 fn the_periods_cover_when_a_pause_was_in_effect() {
     for _ in 0..30 {
         let test = TestStore::new();
         let store = test.store();
-        let mut effective: Vec<(i64, i64)> = Vec::new();
-        // The place in the list of the pause that the host has.
-        let mut current: Option<usize> = None;
+        let table = store.alert_pauses_map();
+        let mut model = Model::default();
         for _ in 0..25 {
-            let time = T + i64::from(rand::random::<u8>() % 40);
-            let length = i64::from(rand::random::<u8>() % 20);
-            match rand::random::<u8>() % 5 {
+            let at = usize::from(rand::random::<u8>() % 40);
+            let length = usize::from(rand::random::<u8>() % 20);
+            let time = T + i64::try_from(at).unwrap();
+            let end = T + i64::try_from(at + length).unwrap();
+            match rand::random::<u8>() % 6 {
                 0 => {
                     let result = end_early(store, time);
-                    assert_eq!(result.is_ok(), current.is_some());
+                    assert_eq!(result.is_ok(), model.current.is_some());
+                    model.end(at);
+                    if table.get("h", 0).unwrap().value.is_none() {
+                        model.earlier.extend(model.current.take());
+                    }
                 }
-                1 => remove(store, time),
+                1 => {
+                    remove(store, time);
+                    model.end(at);
+                    model.earlier.extend(model.current.take());
+                }
                 2 => {
-                    // A refused change.
-                    let wrong = if length % 2 == 0 {
-                        set(store, time, time)
-                    } else {
-                        let stale = "0123456789abcdef0123456789abcdef".parse().unwrap();
-                        let table = store.alert_pauses_map();
-                        table.set("h", &pause(time, time + 1), stale)
-                    };
-                    wrong.unwrap_err();
-                    continue;
+                    let stale = "0123456789abcdef0123456789abcdef".parse().unwrap();
+                    let refused = table.set("h", &pause(time, time + 1), stale);
+                    refused.unwrap_err();
+                }
+                _ if length == 0 => {
+                    set(store, time, end).unwrap_err();
                 }
                 _ => {
-                    if length == 0 {
-                        continue;
-                    }
-                    set(store, time, time + length).unwrap();
-                    if let Some(of) = current {
-                        effective[of].1 = effective[of].1.min(time);
-                    }
-                    effective.push((time, time + length));
-                    current = Some(effective.len() - 1);
-                    assert_covered(store, &effective);
-                    continue;
+                    set(store, time, end).unwrap();
+                    model.end(at);
+                    let paused = model.current.get_or_insert([false; MOMENTS]);
+                    paused[at..at + length].fill(true);
                 }
             }
-            if let Some(of) = current {
-                effective[of].1 = effective[of].1.min(time);
-            }
-            let is_stored = store.alert_pauses_map().get("h", 0).unwrap().value;
-            if is_stored.is_none() {
-                current = None;
-            }
-            assert_covered(store, &effective);
+            model.assert_stored(store);
         }
     }
 }
 
-fn assert_covered(store: &Store, effective: &[(i64, i64)]) {
-    let mut expected: Vec<_> = effective
-        .iter()
-        .copied()
-        .filter(|(start, end)| end > start)
-        .collect();
-    expected.sort_unstable();
-    assert_eq!(periods(store), expected);
+/// Sets a pause, and replaces it twice by one that starts later, before the first one
+/// is over.
+fn with_planned_pause() -> TestStore {
+    let test = TestStore::new();
+    let store = test.store();
+    set(store, T, T + 20).unwrap();
+    set(store, T + 10, T + 30).unwrap();
+    assert_eq!(periods(store), [(T, T + 10), (T + 10, T + 30)]);
+    set(store, T + 15, T + 40).unwrap();
+    let planned = [(T, T + 10), (T + 10, T + 15), (T + 15, T + 40)];
+    assert_eq!(periods(store), planned);
+    test
+}
+
+#[test]
+fn an_earlier_pause_goes_on_until_the_planned_one_starts() {
+    let test = with_planned_pause();
+    let table = test.store().alert_pauses_map();
+    for (now, active, earlier_active) in [
+        (T - 1, false, false),
+        (T, false, true),
+        (T + 14, false, true),
+        (T + 15, true, false),
+        (T + 40, false, false),
+    ] {
+        let expected = AlertPauseState {
+            pause: pause(T + 15, T + 40),
+            active,
+            earlier_active,
+        };
+        assert_eq!(table.get("h", now).unwrap().value, Some(expected.clone()));
+        assert_eq!(table.list(now).unwrap()[0].1.value, expected);
+    }
+}
+
+#[test]
+fn an_earlier_pause_that_goes_on_ends_with_the_planned_one() {
+    let mut test = with_planned_pause();
+    test.reopen();
+    // Another host, and a period of another kind.
+    let store = test.store();
+    let excluded = store.excluded_periods_map();
+    let cause = ExclusionCause::HostNotAnswering;
+    excluded.record("h.b", &cause, T, T + 50).unwrap();
+    let of_other = AlertSettingRevision::default();
+    let pauses = store.alert_pauses_map();
+    pauses.set("h.b", &pause(T, T + 50), of_other).unwrap();
+    let before = excluded.of_host("h.b", &(T..T + 1)).unwrap();
+    remove(store, T + 5);
+    assert_eq!(periods(store), [(T, T + 5)]);
+    assert_eq!(before.len(), 2);
+    assert_eq!(excluded.of_host("h.b", &(T..T + 1)).unwrap(), before);
+
+    let test = with_planned_pause();
+    let store = test.store();
+    end_early(store, T + 6).unwrap();
+    assert_eq!(periods(store), [(T, T + 6)]);
+    assert_eq!(store.alert_pauses_map().get("h", T).unwrap().value, None);
+
+    // One that starts before the planned ones.
+    let test = with_planned_pause();
+    let store = test.store();
+    set(store, T + 7, T + 8).unwrap();
+    assert_eq!(periods(store), [(T, T + 7), (T + 7, T + 8)]);
 }
