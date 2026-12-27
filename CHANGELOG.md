@@ -5,6 +5,18 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.110.0](https://github.com/aicers/review-database/compare/0.109.0...0.110.0) - 2026-12-27
+
+### Added
+
+- [**breaking**] store alerts with their events, thresholds and pauses, watched channels, and excluded periods of hosts ([#1581](https://github.com/aicers/review-database/pull/1581))
+- [**breaking**] count signature conversion attempts, give up versions that keep failing to convert, and discard a version still converting ([#1575](https://github.com/aicers/review-database/pull/1575))
+- [**breaking**] add EmergingPattern support and require the server to ship with an engine that supports it ([#1571](https://github.com/aicers/review-database/pull/1571))
+
+### Other
+
+- compare the hour rows with unknown storage values ([#1574](https://github.com/aicers/review-database/pull/1574))
+
 ## [0.109.0](https://github.com/aicers/review-database/compare/0.108.0...0.109.0) - 2026-12-27
 
 ### Added
