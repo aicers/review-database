@@ -661,13 +661,13 @@ mod tests {
             DAI_ACCOUNT_NAMES, DAI_ACCOUNTS, DAI_CLASSIFICATION_PACK_ARCHIVES,
             DAI_CLASSIFICATION_PACKS, DAI_CLASSIFICATION_RECOMPUTE, DAI_LOGONS,
             DAI_NETBIOS_PENDING, DAI_NETBIOS_REALMS, ENGINE_EXCLUSION_REPORTS,
-            INDICATOR_LIST_ARCHIVES, INDICATOR_LIST_DEFINITIONS, INDICATOR_LIST_SETS,
-            INDICATOR_LIST_VERSIONS, INDICATOR_LISTS, INDICATOR_PUSH_REVISION, MAP_NAMES,
-            SENTA_ENDPOINT_IP_HISTORY, SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS, SENTA_ENDPOINTS,
-            SIGNATURE_PUSH_REVISION, SIGNATURE_RULE_OVERRIDES, SIGNATURE_RULE_SETS,
-            SIGNATURE_SOURCE_ARCHIVES, SIGNATURE_SOURCE_VERSIONS, SIGNATURE_SOURCES,
-            SIGNATURE_STATUS, SIGNATURE_TRUNCATION_SUMS, TIME_SERIES_GENERATION_POLICY,
-            open_rocksdb_backup_engine,
+            INDICATOR_LIST_ARCHIVES, INDICATOR_LIST_DEFINITIONS, INDICATOR_LIST_MANUAL_REVISIONS,
+            INDICATOR_LIST_SETS, INDICATOR_LIST_VERSIONS, INDICATOR_LISTS, INDICATOR_PUSH_REVISION,
+            MAP_NAMES, SENTA_ENDPOINT_IP_HISTORY, SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS,
+            SENTA_ENDPOINTS, SIGNATURE_PUSH_REVISION, SIGNATURE_RULE_OVERRIDES,
+            SIGNATURE_RULE_SETS, SIGNATURE_SOURCE_ARCHIVES, SIGNATURE_SOURCE_VERSIONS,
+            SIGNATURE_SOURCES, SIGNATURE_STATUS, SIGNATURE_TRUNCATION_SUMS,
+            TIME_SERIES_GENERATION_POLICY, open_rocksdb_backup_engine,
         },
     };
 
@@ -1395,7 +1395,7 @@ mod tests {
                                       \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection event arrival\", \"detection scenarios\", \
                                       \"endpoint pack bytes\", \"endpoint pack guard\", \"endpoint pack markers\", \"endpoint packs\", \"endpoint target revision\", \"engine exclusion reports\", \
                                       \"format 0.63\", \"indicator list archives\", \
-                                      \"indicator list definitions\", \
+                                      \"indicator list definitions\", \"indicator list manual revisions\", \
                                       \"indicator list sets\", \"indicator list versions\", \
                                       \"indicator lists\", \"indicator push revision\", \
                                       \"packet_holds\", \"scenario status\", \"sensor_customers\", \
@@ -1646,6 +1646,7 @@ mod tests {
         names.push(format!("\"{CHANNEL_FAMILY}\""));
         names.push(format!("\"{PACKET_HOLD_FAMILY}\""));
         names.extend(NDP_FAMILIES.map(|name| format!("\"{name}\"")));
+        names.push(format!("\"{INDICATOR_LIST_MANUAL_REVISIONS}\""));
         names.extend(SCENARIO_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(SITE_FAMILIES.map(|name| format!("\"{name}\"")));
         names.push(format!("\"{SENSOR_CUSTOMER_FAMILY}\""));
@@ -1683,10 +1684,11 @@ mod tests {
         SIGNATURE_TRUNCATION_SUMS,
     ];
 
-    /// The six indicator list families, which every backup of the `0.81.0`
+    /// The indicator list families, which every backup of the `0.81.0`
     /// release and earlier lacks.
-    const INDICATOR_FAMILIES: [&str; 6] = [
+    const INDICATOR_FAMILIES: [&str; 7] = [
         INDICATOR_LISTS,
+        INDICATOR_LIST_MANUAL_REVISIONS,
         INDICATOR_LIST_DEFINITIONS,
         INDICATOR_LIST_VERSIONS,
         INDICATOR_LIST_ARCHIVES,
@@ -2179,6 +2181,7 @@ mod tests {
             SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS,
             SIGNATURE_SOURCES,
             INDICATOR_LISTS,
+            INDICATOR_LIST_MANUAL_REVISIONS,
             INDICATOR_LIST_DEFINITIONS,
             INDICATOR_LIST_VERSIONS,
             INDICATOR_LIST_ARCHIVES,
@@ -2281,7 +2284,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 208);
+        assert_eq!(MAP_NAMES.len(), 209);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2312,6 +2315,7 @@ mod tests {
                     || *name == PACKET_HOLD_FAMILY
                     || NDP_FAMILIES.contains(name)
                     || SCENARIO_FAMILIES.contains(name)
+                    || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
                     || *name == NETWORK_CHANGE_FAMILY
@@ -2436,7 +2440,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // Every family group, one after the other.
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 208);
+        assert_eq!(MAP_NAMES.len(), 209);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2467,6 +2471,7 @@ mod tests {
                     || *name == PACKET_HOLD_FAMILY
                     || NDP_FAMILIES.contains(name)
                     || SCENARIO_FAMILIES.contains(name)
+                    || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
                     || *name == NETWORK_CHANGE_FAMILY
@@ -2585,7 +2590,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 208);
+        assert_eq!(MAP_NAMES.len(), 209);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2611,6 +2616,7 @@ mod tests {
                     || *name == PACKET_HOLD_FAMILY
                     || NDP_FAMILIES.contains(name)
                     || SCENARIO_FAMILIES.contains(name)
+                    || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
                     || *name == NETWORK_CHANGE_FAMILY
@@ -2682,7 +2688,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 208);
+        assert_eq!(MAP_NAMES.len(), 209);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2708,6 +2714,7 @@ mod tests {
                     || *name == PACKET_HOLD_FAMILY
                     || NDP_FAMILIES.contains(name)
                     || SCENARIO_FAMILIES.contains(name)
+                    || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
                     || *name == NETWORK_CHANGE_FAMILY
@@ -2803,6 +2810,7 @@ mod tests {
                     || *name == PACKET_HOLD_FAMILY
                     || NDP_FAMILIES.contains(name)
                     || SCENARIO_FAMILIES.contains(name)
+                    || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
                     || *name == NETWORK_CHANGE_FAMILY
@@ -2840,7 +2848,7 @@ mod tests {
              \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \"dai device classification\", \
              \"dai domains\", \"dai duid devices\", \"dai duid sightings\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"packet_holds\", \"scenario status\", \"sensor_customers\", \"signature truncation sums\"]; nothing \
+             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"indicator list manual revisions\", \"packet_holds\", \"scenario status\", \"sensor_customers\", \"signature truncation sums\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -2886,6 +2894,7 @@ mod tests {
                     || *name == PACKET_HOLD_FAMILY
                     || NDP_FAMILIES.contains(name)
                     || SCENARIO_FAMILIES.contains(name)
+                    || *name == INDICATOR_LIST_MANUAL_REVISIONS
                     || *name == SENSOR_CUSTOMER_FAMILY
                     || *name == SENSOR_DEPARTURE_FAMILY
                     || *name == NETWORK_CHANGE_FAMILY
@@ -2922,7 +2931,7 @@ mod tests {
              \"dai coverage daily\", \"dai coverage state\", \"dai customer sites\", \"dai device accounts\", \
              \"dai domains\", \"dai duid devices\", \"dai duid sightings\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"packet_holds\", \"scenario status\", \"sensor_customers\", \"signature truncation sums\"]; nothing was restored"
+             \"dai fingerprint labels\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"indicator list manual revisions\", \"packet_holds\", \"scenario status\", \"sensor_customers\", \"signature truncation sums\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);

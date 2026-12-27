@@ -25,6 +25,22 @@
 //! update, so concurrent changes of one list conflict and are retried one
 //! after another. An operation that returns an error changes nothing.
 //!
+//! A manually entered version has origin [`IndicatorOrigin::Manual`]. The
+//! caller may receive, parse and apply it in one change, including an empty
+//! original and an empty bundle. An `Off` list accepts new versions and keeps
+//! them in its roles; turning it on and raising the push revision remain the
+//! caller's decisions.
+//!
+//! Each list also keeps an optional writer's manual revision in the separate
+//! `indicator list manual revisions` table, keyed by list id. Recording a
+//! first revision (including 0) or a higher one changes it in the list's
+//! transaction; an equal one is a no-op and a lower one is refused with the
+//! recorded revision. Returning that refusal drops the whole change. A
+//! revision can be recorded without a version and never raises the push
+//! revision. Replacing fields or deleting versions leaves it intact; removing
+//! the list removes it. The store restricts neither origins nor revisions to
+//! a particular list.
+//!
 //! The records are installation-wide: no customer data deletion touches
 //! them.
 
@@ -72,6 +88,8 @@ pub enum IndicatorOrigin {
     Fetch,
     /// Uploaded by an operator.
     Upload,
+    /// Entered manually by an administrator.
+    Manual,
 }
 
 /// The state of an indicator list version.
@@ -99,18 +117,28 @@ pub enum IndicatorVersionState {
 /// The record of an indicator list.
 ///
 /// The fields a change may set are in [`IndicatorList::fields`]; the list
-/// id, the versions still being parsed and the most recent failed version
-/// are kept by the store and read through methods, so no change can replace
-/// them.
+/// id, the manual revision, the versions still being parsed and the most
+/// recent failed version are kept by the store and read through methods,
+/// so no change can replace them.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct IndicatorList {
     id: String,
     pub fields: IndicatorListFields,
     parsing_versions: Vec<u64>,
     failed_version: Option<u64>,
+    // Loaded from its own table; the stored list row keeps its existing form.
+    #[serde(skip)]
+    manual_revision: Option<u64>,
 }
 
 impl IndicatorList {
+    /// Returns the writer's highest recorded manual revision, or `None` if
+    /// none has been recorded, including for a newly inserted list.
+    #[must_use]
+    pub fn manual_revision(&self) -> Option<u64> {
+        self.manual_revision
+    }
+
     /// Returns the list's id.
     #[must_use]
     pub fn id(&self) -> &str {
@@ -308,6 +336,9 @@ pub enum IndicatorListError {
     /// The received address carries credentials.
     #[error("the received address of an indicator list version carries credentials")]
     CredentialsInAddress,
+    /// The proposed manual revision is lower than the recorded revision.
+    #[error("the indicator list already has manual revision {recorded_revision}")]
+    StaleManualRevision { recorded_revision: u64 },
 }
 
 /// The result of a change made by
@@ -374,6 +405,7 @@ struct Families<'d> {
     archives: &'d ColumnFamily,
     sets: &'d ColumnFamily,
     revision: &'d ColumnFamily,
+    manual_revisions: &'d ColumnFamily,
     meta: &'d ColumnFamily,
 }
 
@@ -391,6 +423,7 @@ impl<'d> Families<'d> {
             archives: cf(tables::INDICATOR_LIST_ARCHIVES),
             sets: cf(tables::INDICATOR_LIST_SETS),
             revision: cf(tables::INDICATOR_PUSH_REVISION),
+            manual_revisions: cf(tables::INDICATOR_LIST_MANUAL_REVISIONS),
             meta: cf(tables::META),
         }
     }
@@ -408,10 +441,19 @@ impl<'d> Families<'d> {
     }
 
     fn list_for_update(&self, txn: &Txn<'d>, list_id: &str) -> Result<Option<ListRow>> {
-        txn.get_for_update_cf(self.lists, list_id.as_bytes(), EXCLUSIVE)
+        let Some(value) = txn
+            .get_for_update_cf(self.lists, list_id.as_bytes(), EXCLUSIVE)
             .context("cannot read indicator list")?
-            .map(|value| deserialize(&value))
-            .transpose()
+        else {
+            return Ok(None);
+        };
+        let mut row: ListRow = deserialize(&value)?;
+        row.list.manual_revision = txn
+            .get_for_update_cf(self.manual_revisions, list_id.as_bytes(), EXCLUSIVE)
+            .with_context(|| format!("reading manual revision of indicator list {list_id:?}"))?
+            .map(|value| u64_of(&value))
+            .transpose()?;
+        Ok(Some(row))
     }
 
     fn version_in_txn(&self, txn: &Txn<'d>, id: u64) -> Result<Option<IndicatorListVersion>> {
@@ -570,15 +612,53 @@ impl IndicatorListEditor<'_, '_> {
     /// Returns the list's changeable fields.
     ///
     /// Only these can be changed this way: the list id and the versions
-    /// still being parsed or failed last stay the store's to keep, so even
-    /// replacing the fields with those of an earlier read or of another
-    /// list leaves them intact.
+    /// still being parsed or failed last, and its manual revision, stay the
+    /// store's to keep. Replacing the fields with those of an earlier read
+    /// or of another list leaves them intact.
     ///
     /// When the change ends, each of the four role fields must name a
     /// version of this list that is neither `Parsing` nor `Failed`, and each
     /// definition revision field a definition of this list.
     pub fn list_mut(&mut self) -> &mut IndicatorListFields {
         &mut self.row.list.fields
+    }
+
+    /// Records the writer's manual revision in this change's transaction.
+    ///
+    /// Accepts the first revision, including 0, and any higher revision. An
+    /// equal revision changes nothing. No version is required, and the push
+    /// revision is not raised. Reads through [`Self::list`] see the revision
+    /// immediately; it is committed with the rest of the change or not at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndicatorListError::StaleManualRevision`] inside the error
+    /// with the recorded revision if `revision` is lower. Returning this
+    /// error from the change drops all its edits. Also returns an error if
+    /// writing the revision for this list fails.
+    pub fn record_manual_revision(&mut self, revision: u64) -> Result<()> {
+        if let Some(recorded_revision) = self.row.list.manual_revision {
+            if revision < recorded_revision {
+                return Err(IndicatorListError::StaleManualRevision { recorded_revision }.into());
+            }
+            if revision == recorded_revision {
+                return Ok(());
+            }
+        }
+        self.txn
+            .put_cf(
+                self.f.manual_revisions,
+                self.row.list.id.as_bytes(),
+                revision.to_be_bytes(),
+            )
+            .with_context(|| {
+                format!(
+                    "writing manual revision of indicator list {:?}",
+                    self.row.list.id
+                )
+            })?;
+        self.row.list.manual_revision = Some(revision);
+        Ok(())
     }
 
     /// Raises the push revision by one when the change is committed.
@@ -924,7 +1004,7 @@ impl Store {
     }
 
     /// Stores a new indicator list with its first definition as revision 1
-    /// and no versions.
+    /// and no versions or manual revision.
     ///
     /// # Errors
     ///
@@ -964,6 +1044,7 @@ impl Store {
                     },
                     parsing_versions: Vec::new(),
                     failed_version: None,
+                    manual_revision: None,
                 },
                 versions: BTreeSet::new(),
                 last_definition_revision: 1,
@@ -1103,9 +1184,9 @@ impl Store {
         )
     }
 
-    /// Removes an indicator list with every version, original, bundle and
-    /// definition of it, raising the push revision if `raise_push_revision`
-    /// is set, and returns the new push revision, if raised.
+    /// Removes an indicator list with its manual revision and every version,
+    /// original, bundle and definition, raising the push revision if
+    /// `raise_push_revision` is set, and returns the new push revision, if raised.
     ///
     /// Version ids of the removed versions are never reused.
     ///
@@ -1133,6 +1214,10 @@ impl Store {
                 txn.delete_cf(f.definitions, &key)
                     .context("cannot delete indicator list definition")?;
             }
+            txn.delete_cf(f.manual_revisions, list_id.as_bytes())
+                .with_context(|| {
+                    format!("removing manual revision of indicator list {list_id:?}")
+                })?;
             txn.delete_cf(f.lists, list_id.as_bytes())
                 .context("cannot delete indicator list")?;
             if raise_push_revision {
@@ -1177,10 +1262,21 @@ impl Store {
     /// Returns an error if the database operation fails or the stored
     /// record cannot be decoded.
     pub fn indicator_list(&self, list_id: &str) -> Result<Option<IndicatorList>> {
-        Ok(self
-            .indicator_families()
-            .get_list(list_id)?
-            .map(|row| row.list))
+        let f = self.indicator_families();
+        let snapshot = f.db.snapshot();
+        let Some(value) = snapshot
+            .get_cf(f.lists, list_id.as_bytes())
+            .with_context(|| format!("reading indicator list {list_id:?}"))?
+        else {
+            return Ok(None);
+        };
+        let mut row: ListRow = deserialize(&value)?;
+        row.list.manual_revision = snapshot
+            .get_cf(f.manual_revisions, list_id.as_bytes())
+            .with_context(|| format!("reading manual revision of indicator list {list_id:?}"))?
+            .map(|value| u64_of(&value))
+            .transpose()?;
+        Ok(Some(row.list))
     }
 
     /// Returns every indicator list, ordered by the bytes of its id.
@@ -1191,10 +1287,23 @@ impl Store {
     /// cannot be decoded.
     pub fn indicator_lists(&self) -> Result<Vec<IndicatorList>> {
         let f = self.indicator_families();
-        f.db.iterator_cf(f.lists, IteratorMode::Start)
+        let snapshot = f.db.snapshot();
+        snapshot
+            .iterator_cf(f.lists, IteratorMode::Start)
             .map(|entry| {
-                let (_, value) = entry.context("cannot read indicator lists")?;
-                deserialize::<ListRow>(&value).map(|row| row.list)
+                let (key, value) = entry.context("cannot read indicator lists")?;
+                let mut row: ListRow = deserialize(&value)?;
+                row.list.manual_revision = snapshot
+                    .get_cf(f.manual_revisions, &key)
+                    .with_context(|| {
+                        format!(
+                            "reading manual revision of indicator list {:?}",
+                            row.list.id
+                        )
+                    })?
+                    .map(|value| u64_of(&value))
+                    .transpose()?;
+                Ok(row.list)
             })
             .collect()
     }
