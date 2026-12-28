@@ -3113,3 +3113,34 @@ fn yara_signatures_survive_reopen_restore_and_model_filtering() {
     }
     assert_eq!(counts, HashMap::from([(DetectionModel::YaraSignature, 4)]));
 }
+
+#[test]
+fn yara_signature_storage_preserves_detail_beyond_producer_limits() {
+    let mut event = yara_events().into_iter().next().unwrap();
+    let Detail::YaraSignature(detail) = &mut event.detail else {
+        panic!("the fixture contains a YaraSignature detail");
+    };
+    let mut rule = detail.rules.first().unwrap().clone();
+    rule.title = "synthetic title ".repeat(32);
+    rule.strings = (0..9)
+        .map(|offset| review_protocol::types::YaraMatchedString {
+            name: format!("$synthetic{offset}"),
+            offset,
+            length: 1,
+        })
+        .collect();
+    detail.rules = (0..17)
+        .rev()
+        .map(|i| review_protocol::types::YaraMatchedRule {
+            id: format!("SyntheticRule{i:02}"),
+            ..rule.clone()
+        })
+        .collect();
+    detail.other_rules = vec![review_protocol::types::YaraRulesByAuthor {
+        author: "Synthetic Author ".repeat(4096),
+        ids: vec!["SyntheticOther".to_owned()],
+    }];
+    // The engine owns these limits; storage keeps the detail verbatim.
+    event.validate().unwrap();
+    assert_survive_a_reopen_and_a_restore(&[event]);
+}
