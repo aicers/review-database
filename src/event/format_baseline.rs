@@ -1,9 +1,8 @@
 //! Stored-format baseline of detection events.
 //!
-//! The fixtures under `tests/fixtures/detection_event_review_protocol_0_64/`
-//! were generated on review-protocol 0.64.0, which removed a detail and so
-//! lowered the tag of every later one, by the ignored test
-//! [`generate_detection_event_fixtures`]:
+//! The fixtures under `tests/fixtures/detection_event_review_protocol_0_65/`
+//! were generated on review-protocol 0.65.0, which added fields to the `Smb` and
+//! `DceRpc` bodies, by the ignored test [`generate_detection_event_fixtures`]:
 //!
 //! ```sh
 //! cargo test --all-features --lib generate_detection_event_fixtures -- --ignored
@@ -23,16 +22,22 @@
 //! The tests compare against the committed files and never regenerate them;
 //! the generator stays only to document how they were made.
 //!
-//! The `.bin` files of [`PREVIOUS_FIXTURES`] and [`EARLIER_FIXTURES`] are
-//! older. They hold events of this baseline whose body layout did not change
-//! since, and tie the layout to bytes the present types did not produce. Each
-//! is compared with the detail tag of today in the place of its own
-//! ([`DETAIL_TAGS`]), and every other byte as it is:
+//! The `.bin` files of [`PREVIOUS_FIXTURES`], [`TAGGED_FIXTURES`] and
+//! [`EARLIER_FIXTURES`] are older. They hold events of this baseline, and tie the
+//! layout to bytes the present types did not produce. Each is compared with the
+//! fields release 0.65.0 added put into an `Smb` or `DceRpc` body
+//! ([`with_new_body_fields`]) and, but for the first directory, with the detail
+//! tag of today in the place of its own ([`DETAIL_TAGS`]). Every other byte is
+//! compared as it is:
 //!
+//! - `tests/fixtures/detection_event_review_protocol_0_64/` was generated on
+//!   review-protocol 0.64.0, which removed a detail and so lowered the tag of
+//!   every later one. It has every event but the [`unknown_events`], and shows
+//!   that release 0.65.0 changed only the events about the two bodies, and those
+//!   only by the added fields;
 //! - `tests/fixtures/detection_event_review_protocol_0_57/` was generated on
-//!   review-protocol 0.57.0. No later release changed the layout of an event of
-//!   this baseline but for the detail tag, so every one of them has its bytes
-//!   from there;
+//!   review-protocol 0.57.0, and has the same events. It shows that release
+//!   0.64.0 changed only the detail tag;
 //! - `tests/fixtures/detection_event_review_protocol_0_56/` was generated on
 //!   review-protocol 0.56.0. Release 0.57.0 appended `range_changed` to the
 //!   `TimeOfWeekDeviation` detail and changed nothing else. So an event of
@@ -52,8 +57,8 @@
 //!   with neither has its bytes from there followed by two zero bytes.
 //!
 //! None of them has a data directory or a backup any more: a database of an
-//! earlier release holds the earlier tags, and there is no reader for them. The
-//! format is deployed by a fresh install.
+//! earlier release holds the earlier bodies or tags, and there is no reader for
+//! them. The format is deployed by a fresh install.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -75,20 +80,24 @@ use super::{
         network_time_of_week_event, range_changed, raw_event_event, related, scenario_detail,
         scenario_event, stamp, subject_event, time,
     },
-    network_fixture::{flag_variants, network_bodies},
+    network_fixture::{flag_variants, network_bodies, unknown_smb_and_dce_rpc},
     record,
 };
 use crate::{ClusteringModelTypeRef, ModelInstance, Store};
 
 /// The fixture directory, relative to the crate root.
-const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_64";
+const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_65";
 
 /// The fixture directory of the previous baseline, relative to the crate root.
-/// It has every one of [`baseline_events`].
-const PREVIOUS_FIXTURES: &str = "tests/fixtures/detection_event_review_protocol_0_57";
+/// It has every one of [`baseline_events`] but the [`unknown_events`].
+const PREVIOUS_FIXTURES: &str = "tests/fixtures/detection_event_review_protocol_0_64";
 
-/// The models of the baseline, each with the tag of its detail in the earlier
-/// fixtures and with that of today.
+/// The fixture directory of the last baseline with the earlier detail tags,
+/// relative to the crate root. It has the events of [`PREVIOUS_FIXTURES`].
+const TAGGED_FIXTURES: &str = "tests/fixtures/detection_event_review_protocol_0_57";
+
+/// The models of the baseline, each with the tag of its detail in
+/// [`TAGGED_FIXTURES`] and [`EARLIER_FIXTURES`] and with that of today.
 const DETAIL_TAGS: [(DetectionModel, u32, u32); 5] = [
     (DetectionModel::PortScan, 4, 4),
     (DetectionModel::NonBrowser, 13, 12),
@@ -97,7 +106,7 @@ const DETAIL_TAGS: [(DetectionModel, u32, u32); 5] = [
     (DetectionModel::TimeSeriesFirstSeen, 44, 43),
 ];
 
-/// The fixture directories before [`PREVIOUS_FIXTURES`], relative to the crate root,
+/// The fixture directories before [`TAGGED_FIXTURES`], relative to the crate root,
 /// each with the bytes later releases appended to an event that has none of the
 /// fields they added.
 const EARLIER_FIXTURES: [(&str, &[u8]); 4] = [
@@ -172,7 +181,20 @@ fn baseline_events() -> Vec<(String, DetectionEvent)> {
     let mut events = events_before_time_of_week();
     events.extend(time_series_events());
     events.extend(time_of_week_events());
+    events.extend(unknown_events());
     events
+}
+
+/// The events of the baseline about an `Smb` and a `DceRpc` body whose fields
+/// release 0.65.0 added are unknown.
+fn unknown_events() -> Vec<(String, DetectionEvent)> {
+    unknown_smb_and_dce_rpc()
+        .into_iter()
+        .map(|body| {
+            let name = format!("unknown_{:?}", kind_of(&body)).to_lowercase();
+            (name, raw_event_event(time(), "sensor-1", body))
+        })
+        .collect()
 }
 
 /// The `TimeOfWeekDeviation` events of the baseline: about a host and about a
@@ -194,9 +216,9 @@ fn time_of_week_events() -> Vec<(String, DetectionEvent)> {
     .into()
 }
 
-/// The events of the baseline but the [`time_series_events`] and the
-/// [`time_of_week_events`]: those without a site, and two subjects and a network
-/// body with one.
+/// The events of the baseline but the [`time_series_events`], the
+/// [`time_of_week_events`] and the [`unknown_events`]: those without a site, and
+/// two subjects and a network body with one.
 fn events_before_time_of_week() -> Vec<(String, DetectionEvent)> {
     let mut events = events_without_site();
     let with_site = [
@@ -371,7 +393,7 @@ fn stored_baseline_events() -> Vec<DetectionEvent> {
 }
 
 #[test]
-#[ignore = "run once to generate tests/fixtures/detection_event_review_protocol_0_64"]
+#[ignore = "run once to generate tests/fixtures/detection_event_review_protocol_0_65"]
 fn generate_detection_event_fixtures() {
     let dir = crate_path(FIXTURE_DIR);
     assert!(!dir.exists(), "remove {} first", dir.display());
@@ -490,20 +512,91 @@ fn with_present_tag(event: &DetectionEvent, earlier: &[u8]) -> Vec<u8> {
     [before, &tag.to_le_bytes(), after].concat()
 }
 
-/// Every event of the baseline differs from the previous one in the detail tag
-/// alone, which is one lower for a detail after the removed one.
+/// Returns the bytes of the fields release 0.65.0 added to the body of `event`,
+/// in their order, and the length of the body's `origin`, which they come right
+/// before. `None` for a body it did not change and for a subject.
+fn new_body_fields(event: &DetectionEvent) -> Option<(Vec<u8>, usize)> {
+    let Target::RawEvent { body, .. } = &event.target else {
+        return None;
+    };
+    let (fields, origin) = match body {
+        RawEventBody::Smb(smb) => (
+            [
+                &smb.min_write_offset.to_le_bytes()[..],
+                &smb.set_file_size.to_le_bytes(),
+                &[u8::from(smb.rename_replaces)],
+                &smb.create_options.to_le_bytes(),
+                &smb.file_attributes.to_le_bytes(),
+                &smb.server_flags.to_le_bytes(),
+            ]
+            .concat(),
+            &smb.origin,
+        ),
+        RawEventBody::DceRpc(rpc) => (
+            [
+                &u64::try_from(rpc.pipe.len()).unwrap().to_le_bytes()[..],
+                rpc.pipe.as_bytes(),
+                &rpc.session_id.to_le_bytes(),
+                &rpc.fid,
+                &rpc.server_guid,
+            ]
+            .concat(),
+            &rpc.origin,
+        ),
+        _ => return None,
+    };
+    Some((fields, bincode::serialize(origin).unwrap().len()))
+}
+
+/// Returns `earlier`, the bytes of `event` in an earlier fixture, with the
+/// [`new_body_fields`] in their place.
+fn with_new_body_fields(event: &DetectionEvent, earlier: Vec<u8>) -> Vec<u8> {
+    let Some((fields, origin)) = new_body_fields(event) else {
+        return earlier;
+    };
+    // The body ends the target, so its `origin` ends where the score starts.
+    let end = bincode::serialize(&(
+        event.time.as_nanosecond(),
+        &event.sensor,
+        event.detection_model,
+        event.raw_event_kind,
+        event.category,
+        &event.target,
+    ))
+    .unwrap()
+    .len();
+    let (before, after) = earlier.split_at(end - origin - fields.len());
+    [before, &fields, after].concat()
+}
+
+/// An event about an `Smb` or `DceRpc` body differs from the previous baseline by
+/// the bytes of the added fields alone, and every other one not at all. The
+/// baseline before that differs in the detail tag too, which is one lower today
+/// for a detail after the removed one.
 #[test]
-fn the_baseline_differs_from_the_previous_one_only_in_the_detail_tag() {
+fn the_baseline_differs_from_earlier_ones_only_in_new_body_fields_and_the_detail_tag() {
     let previous = crate_path(PREVIOUS_FIXTURES);
+    let tagged = crate_path(TAGGED_FIXTURES);
     let present = crate_path(FIXTURE_DIR);
-    assert_eq!(fixture_names(&previous), fixture_names(&present));
-    for (name, event) in baseline_events() {
-        assert_eq!(
-            read_fixture(&present, &name),
-            with_present_tag(&event, &read_fixture(&previous, &name)),
-            "{name}"
-        );
+    let mut events: BTreeMap<_, _> = baseline_events().into_iter().collect();
+    for (name, _) in unknown_events() {
+        events.remove(&name).unwrap();
     }
+    let names: BTreeSet<_> = events.keys().cloned().collect();
+    assert_eq!(fixture_names(&previous), names);
+    assert_eq!(fixture_names(&tagged), names);
+    let mut changed = Vec::new();
+    for (name, event) in &events {
+        let bytes = read_fixture(&present, name);
+        let earlier = read_fixture(&previous, name);
+        if bytes != earlier {
+            changed.push(name.as_str());
+        }
+        assert_eq!(bytes, with_new_body_fields(event, earlier), "{name}");
+        let earlier = with_new_body_fields(event, read_fixture(&tagged, name));
+        assert_eq!(bytes, with_present_tag(event, &earlier), "{name}");
+    }
+    assert_eq!(changed, ["filled_dcerpc", "filled_smb", "flags_3_smb"]);
 }
 
 /// The layout follows from bytes the present types did not produce.
@@ -531,7 +624,8 @@ fn an_event_without_later_fields_is_its_earlier_bytes_and_zero_bytes() {
         assert_eq!(fixture_names(&path), names, "{dir}");
         for name in names {
             let event = events.get(&name).unwrap();
-            let earlier = with_present_tag(event, &read_fixture(&path, &name));
+            let earlier = with_new_body_fields(event, read_fixture(&path, &name));
+            let earlier = with_present_tag(event, &earlier);
             let mut appended = appended.to_vec();
             if matches!(event.detail, Detail::TimeOfWeekDeviation(_)) {
                 // `range_changed`

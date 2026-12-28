@@ -1523,6 +1523,8 @@ mod tests {
             "as_rep_roasting",
             "rogue_ipv6_router",
             "ipv6_address_conflict",
+            "remote_file_encryption",
+            "credential_store_read",
         ] {
             for body in ["", "enabled = true\n"] {
                 let document = format!(

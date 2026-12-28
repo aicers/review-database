@@ -64,7 +64,19 @@ Completion also adds the missing `network_password_spray`,
 section. An engine that reads a completed document must know all seven sections
 and must not need the removed one. Values already given are preserved.
 
+Completion adds the missing `remote_file_encryption` and `credential_store_read`
+sections with `enabled = true`. An engine that reads a completed document must
+know both sections, so the server using this crate must be released together
+with such an engine. An explicit `enabled = false` is preserved.
+
 ## Stored Data Compatibility
+
+The upgrade to `review-protocol` 0.65.0 changes the stored forms of events about
+`Smb` and `DceRpc` and of `RemoteExecutionFirstSeen`, `RemoteAdminFirstSeen` and
+`RemoteAdminFanOut` detections. Detections stored by an earlier version, and
+backups made with one, must not be used with this version: nothing refuses them
+up front. A new installation is needed. There is no migration or reader for the
+earlier format, and the database format and compatibility markers are unchanged.
 
 The upgrade to `review-protocol` 0.64.0 changes the stored bytes of most
 detection events. Detections stored by an earlier version, and backups made with

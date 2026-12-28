@@ -31,7 +31,7 @@ const DETECTION_MODELS: &str = "detection_models";
 const ENABLED: &str = "enabled";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 64] = [
+const ALL_MODELS: [DetectionModel; 66] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -96,6 +96,8 @@ const ALL_MODELS: [DetectionModel; 64] = [
     DetectionModel::AsRepRoasting,
     DetectionModel::RogueIpv6Router,
     DetectionModel::Ipv6AddressConflict,
+    DetectionModel::RemoteFileEncryption,
+    DetectionModel::CredentialStoreRead,
 ];
 
 /// Every event category, in number order.
@@ -213,7 +215,8 @@ const IPV6_ADDRESS_CONFLICT_VALUES: &[OperatorValueSpec] = &[
     },
 ];
 
-/// What the score of a model for account attacks or `IPv6` spoofing measures.
+/// What the score of a model for account attacks, `IPv6` spoofing or attacks
+/// over `SMB` measures.
 const SUSPICION_SCORE_MEANING: &str = "From 0 to 1; higher is more suspicious.";
 
 /// What the score of a signature model measures.
@@ -1432,7 +1435,12 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                 &semi_supervised(
                     BaselineDeviation,
                     &[LateralMovement],
-                    &[RawEventKind::Http, RawEventKind::Conn, RawEventKind::DceRpc],
+                    &[
+                        RawEventKind::Http,
+                        RawEventKind::Conn,
+                        RawEventKind::DceRpc,
+                        RawEventKind::Smb,
+                    ],
                     Host(Fixed(Actor)),
                     "From 0 to 1; higher is more suspicious.",
                 )
@@ -1472,6 +1480,7 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                         RawEventKind::Kerberos,
                         RawEventKind::Ldap,
                         RawEventKind::Ntlm,
+                        RawEventKind::Smb,
                     ],
                     Host(Fixed(Actor)),
                     SUSPICION_SCORE_MEANING,
@@ -1530,6 +1539,28 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                         SUSPICION_SCORE_MEANING,
                     )
                 }
+            }
+        }
+        DetectionModel::RemoteFileEncryption => {
+            const {
+                &semi_supervised(
+                    BehaviorThreshold,
+                    &[Impact],
+                    &[RawEventKind::Smb],
+                    Host(PerEvent),
+                    SUSPICION_SCORE_MEANING,
+                )
+            }
+        }
+        DetectionModel::CredentialStoreRead => {
+            const {
+                &semi_supervised(
+                    BehaviorThreshold,
+                    &[CredentialAccess],
+                    &[RawEventKind::Smb, RawEventKind::DceRpc],
+                    Host(Fixed(Actor)),
+                    SUSPICION_SCORE_MEANING,
+                )
             }
         }
         // The scenario list alone turns scenarios on and off, so neither
@@ -1636,6 +1667,8 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::AsRepRoasting => "as_rep_roasting",
         DetectionModel::RogueIpv6Router => "rogue_ipv6_router",
         DetectionModel::Ipv6AddressConflict => "ipv6_address_conflict",
+        DetectionModel::RemoteFileEncryption => "remote_file_encryption",
+        DetectionModel::CredentialStoreRead => "credential_store_read",
     }
 }
 
@@ -2903,7 +2936,7 @@ mod tests {
                 "remote_admin_first_seen",
                 BaselineDeviation,
                 &[C::LateralMovement],
-                &[R::Http, R::Conn, R::DceRpc],
+                &[R::Http, R::Conn, R::DceRpc, R::Smb],
                 Host(Fixed(ThreatRole::Actor)),
                 "From 0 to 1; higher is more suspicious.",
             ),
@@ -2912,7 +2945,7 @@ mod tests {
                 "remote_admin_fan_out",
                 BaselineDeviation,
                 &[C::LateralMovement],
-                &[R::Http, R::Conn, R::DceRpc],
+                &[R::Http, R::Conn, R::DceRpc, R::Smb],
                 Host(Fixed(ThreatRole::Actor)),
                 "From 0 to 1; higher is more suspicious.",
             ),
@@ -2938,7 +2971,7 @@ mod tests {
                     for the account.",
             ),
         ];
-        assert_eq!(ALL_MODELS.len(), 64);
+        assert_eq!(ALL_MODELS.len(), 66);
         for (number, model) in (0_u32..).filter(|n| *n != 9).zip(ALL_MODELS) {
             assert_eq!(u32::from(model), number);
         }
@@ -4777,13 +4810,14 @@ allowed_address_macs = []
         ];
         const CONFLICT: &[OperatorValueSpec] = &[ON, list("allowed_address_macs")];
         const LOGONS: &[R] = &[R::Kerberos, R::Ldap, R::Ntlm];
+        const PASSWORDS: &[R] = &[R::Kerberos, R::Ldap, R::Ntlm, R::Smb];
 
         let rows = [
             (
                 DetectionModel::NetworkPasswordSpray,
                 BehaviorThreshold,
                 &[C::CredentialAccess][..],
-                LOGONS,
+                PASSWORDS,
                 Actor,
                 ENABLED_TRUE,
             ),
@@ -4791,7 +4825,7 @@ allowed_address_macs = []
                 DetectionModel::NetworkPasswordGuessing,
                 BehaviorThreshold,
                 &[C::CredentialAccess][..],
-                LOGONS,
+                PASSWORDS,
                 Actor,
                 ENABLED_TRUE,
             ),
@@ -4837,7 +4871,7 @@ allowed_address_macs = []
             ),
         ];
         assert_eq!(
-            ALL_MODELS.get(57..),
+            ALL_MODELS.get(57..64),
             Some(&rows.map(|(model, ..)| model)[..])
         );
         for (((model, family, categories, kinds, role, values), section), number) in
@@ -4866,8 +4900,8 @@ allowed_address_macs = []
 
     #[test]
     fn account_and_ipv6_sections_are_completed_in_order() {
-        assert!(semi("").unwrap().ends_with(&format!(
-            "[detection_models.yara_signature]\nenabled = false\n\n{ACCOUNT_AND_IPV6_SECTIONS}"
+        assert!(semi("").unwrap().contains(&format!(
+            "[detection_models.yara_signature]\nenabled = false\n\n{ACCOUNT_AND_IPV6_SECTIONS}\n["
         )));
         let others = sections_without(&ACCOUNT_AND_IPV6_NAMES);
         let complete = format!("{others}\n{ACCOUNT_AND_IPV6_SECTIONS}");
@@ -4998,6 +5032,118 @@ allowed_address_macs = []
         let completed = semi("").unwrap();
         assert!(!completed.contains(section));
         assert!(completed.contains("[detection_models.ldap_plain_text]\nenabled = true\n"));
+    }
+
+    /// The sections of the models for attacks over `SMB`, as completion adds
+    /// them.
+    const SMB_SECTIONS: &str = "\
+[detection_models.remote_file_encryption]
+enabled = true
+
+[detection_models.credential_store_read]
+enabled = true
+";
+
+    const SMB_NAMES: [&str; 2] = ["remote_file_encryption", "credential_store_read"];
+
+    #[test]
+    fn smb_model_rows() {
+        let rows = [
+            (
+                DetectionModel::RemoteFileEncryption,
+                &[C::Impact][..],
+                &[R::Smb][..],
+                RoleSource::PerEvent,
+            ),
+            (
+                DetectionModel::CredentialStoreRead,
+                &[C::CredentialAccess],
+                &[R::Smb, R::DceRpc],
+                RoleSource::Fixed(ThreatRole::Actor),
+            ),
+        ];
+        assert_eq!(
+            ALL_MODELS.get(64..),
+            Some(&rows.map(|(model, ..)| model)[..])
+        );
+        for (((model, categories, kinds, role), section), number) in
+            rows.into_iter().zip(SMB_NAMES).zip(65_u32..)
+        {
+            assert_eq!(u32::from(model), number);
+            assert_eq!(section_name(model), section);
+            assert_eq!(
+                properties(model),
+                &DetectionModelProperties {
+                    family: DetectionFamily::BehaviorThreshold,
+                    categories,
+                    learning_method: LearningMethod::SemiSupervised,
+                    raw_event_kinds: kinds,
+                    primary_subject: PrimarySubjectKind::Host(role),
+                    score_meaning: "From 0 to 1; higher is more suspicious.",
+                    requires_device_account_identification: false,
+                    used_in_triage: true,
+                    counted_per_scenario: false,
+                    operator_values: ENABLED_TRUE,
+                },
+                "{model:?}"
+            );
+        }
+    }
+
+    /// `semi` checks both completion modes, and that a completed document is
+    /// left as it is.
+    #[test]
+    fn smb_sections_are_completed_and_keep_given_values() {
+        assert!(semi("").unwrap().ends_with(&format!("\n\n{SMB_SECTIONS}")));
+        let others = sections_without(&SMB_NAMES);
+        let complete = format!("{others}\n{SMB_SECTIONS}");
+        assert_eq!(semi(&others).as_ref(), Ok(&complete));
+        assert_eq!(semi(&complete).as_ref(), Ok(&complete));
+
+        for (name, other) in SMB_NAMES.into_iter().zip(SMB_NAMES.into_iter().rev()) {
+            let added = format!("[detection_models.{other}]\nenabled = true\n");
+            for given in ["enabled = true\n", "enabled = false\n"] {
+                let given = format!("{others}\n[detection_models.{name}]\n{given}");
+                assert_eq!(semi(&given), Ok(format!("{given}\n{added}")));
+            }
+            // An empty section gets the default.
+            let given = format!("{others}\n[detection_models.{name}]\n");
+            assert_eq!(
+                semi(&given),
+                Ok(format!("{given}enabled = true\n\n{added}"))
+            );
+        }
+    }
+
+    #[test]
+    fn smb_sections_take_only_a_boolean_enabled() {
+        for section in SMB_NAMES {
+            for key in ["threshold", "allowed_servers", "Enabled"] {
+                for enabled in ["", "enabled = true\n"] {
+                    assert_eq!(
+                        semi(&format!(
+                            "[detection_models.{section}]\n{enabled}{key} = true\n"
+                        )),
+                        Err(DetectionModelsSectionError::UnknownKey {
+                            section: section.to_owned(),
+                            key: key.to_owned(),
+                        })
+                    );
+                }
+            }
+            for value in ["1", "'true'", "[]", "[true]", "{}"] {
+                assert_eq!(
+                    semi(&format!(
+                        "[detection_models.{section}]\nenabled = {value}\n"
+                    )),
+                    Err(DetectionModelsSectionError::TypeMismatch {
+                        section: section.to_owned(),
+                        key: "enabled".to_owned(),
+                        expected: OperatorValueType::Bool,
+                    })
+                );
+            }
+        }
     }
 
     #[test]
@@ -5574,7 +5720,7 @@ allowed_address_macs = []
                 DetectionModel::EmergingPattern,
             ]
         );
-        assert_eq!(semi_models().count(), 52);
+        assert_eq!(semi_models().count(), 54);
     }
 
     #[test]
@@ -5584,7 +5730,7 @@ allowed_address_macs = []
             .lines()
             .filter(|line| line.starts_with('['))
             .collect();
-        assert_eq!(headers.len(), 52);
+        assert_eq!(headers.len(), 54);
         assert!(!output.contains("label_db_match"));
         assert!(!output.contains("far_outlier"));
         let output = semi("detection_models = {}").unwrap();

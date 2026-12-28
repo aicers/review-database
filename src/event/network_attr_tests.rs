@@ -17,7 +17,7 @@ use super::{
     fixture::{SENSOR, kind_of, raw_event_event, stored, time},
     network_fixture::{
         FIRST_CHANNEL_VLAN, FIRST_VLAN, INPUT_PORT, NUMBER_FIELDS, body_of, network_bodies,
-        origin_mut,
+        origin_mut, unknown_smb_and_dce_rpc,
     },
     triage::{AttrValue, attr_value},
 };
@@ -303,6 +303,10 @@ fn every_attribute_of_every_network_kind_reads_its_field() {
                     (RequestOpnum, "uints 15|16"),
                     (OmittedContexts, "uint 358"),
                     (OmittedRequests, "uint 359"),
+                    (Pipe, "text server\\pipe\\winreg"),
+                    (SessionId, "uint 70368744177730"),
+                    (Fid, "texts 1032547698badcfef1e2d3c4b5a69788"),
+                    (ServerGuid, "texts 0a1b2c3d4e5f60718293a4b5c6d7e8f9"),
                 ]
             ),
             RawEventKind::Ftp => check_network!(
@@ -425,6 +429,12 @@ fn every_attribute_of_every_network_kind_reads_its_field() {
                     (Continued, "bool true"),
                     (PreviousSessionId, "uint 18446744073709551612"),
                     (ServerGuid, "texts f0e1d2c3b4a5968778695a4b3c2d1e00"),
+                    (MinWriteOffset, "uint 8589934593"),
+                    (SetFileSize, "uint 4294967298"),
+                    (RenameReplaces, "bool true"),
+                    (CreateOptions, "uint 2147491843"),
+                    (FileAttributes, "uint 2147483684"),
+                    (ServerFlags, "uint 2147516421"),
                 ]
             ),
             RawEventKind::Nfs => check_network!(
@@ -913,10 +923,10 @@ fn unknown_values_are_read_as_stored() {
     }
 }
 
-/// Each part number and count of omitted entries is read from its own field,
-/// up to the maximum of its type and with its unknown value like any other.
+/// Each number is read from its own field, up to the maximum of its type and
+/// with its unknown value like any other.
 #[test]
-fn part_numbers_and_omitted_counts_read_their_own_field() {
+fn number_fields_read_their_own_field() {
     for field in &NUMBER_FIELDS {
         let name = field.attr;
         for value in [field.filled, field.unknown, field.max] {
@@ -944,7 +954,7 @@ fn part_numbers_and_omitted_counts_read_their_own_field() {
 }
 
 #[test]
-fn part_numbers_and_omitted_counts_match_equal_not_equal_and_range_conditions() {
+fn number_fields_match_equal_not_equal_and_range_conditions() {
     for field in &NUMBER_FIELDS {
         for value in [field.filled, field.unknown, field.max] {
             let mut body = body_of(field.kind);
@@ -983,6 +993,119 @@ fn part_numbers_and_omitted_counts_match_equal_not_equal_and_range_conditions() 
                 }
             }
         }
+    }
+}
+
+#[test]
+fn rename_replaces_compares_as_a_boolean() {
+    for value in [true, false] {
+        let body = RawEventBody::Smb(raw_event::Smb {
+            rename_replaces: value,
+            ..smb()
+        });
+        let is = |cmp_kind, value| is_matched(&body, "Replace on Rename", cmp_kind, value);
+        assert!(is(Equal, Bool(value)));
+        assert!(!is(Equal, Bool(!value)));
+        assert!(is(NotEqual, Bool(!value)));
+        assert!(!is(NotEqual, Bool(value)));
+    }
+}
+
+#[test]
+fn unknown_smb_and_dce_rpc_fields_are_read_as_stored() {
+    const ZEROS: &str = "00000000000000000000000000000000";
+    let [smb, over_tcp] = unknown_smb_and_dce_rpc();
+    check_reads(
+        &smb,
+        &[
+            (SmbAttr::MinWriteOffset, "uint 18446744073709551615"),
+            (SmbAttr::SetFileSize, "uint 18446744073709551615"),
+            (SmbAttr::RenameReplaces, "bool false"),
+            (SmbAttr::CreateOptions, "uint 0"),
+            (SmbAttr::FileAttributes, "uint 0"),
+            (SmbAttr::ServerFlags, "uint 0"),
+        ],
+    );
+    let zeros = format!("texts {ZEROS}");
+    check_reads(
+        &over_tcp,
+        &[
+            (DceRpcAttr::Pipe, "text "),
+            (DceRpcAttr::SessionId, "uint 0"),
+            (DceRpcAttr::Fid, &zeros),
+            (DceRpcAttr::ServerGuid, &zeros),
+        ],
+    );
+    // A condition sees the value too: a negated one matches it.
+    for (body, name, cmp_kind, value) in [
+        (&smb, "Lowest Write Offset", Greater, UInt(0)),
+        (&smb, "Replace on Rename", Equal, Bool(false)),
+        (&smb, "Replace on Rename", NotEqual, Bool(true)),
+        (&over_tcp, "Pipe Name", NotContain, Text("winreg")),
+        (&over_tcp, "File ID", Contain, Text(ZEROS)),
+        (&over_tcp, "Server GUID", Contain, Text(ZEROS)),
+    ] {
+        assert!(is_matched(body, name, cmp_kind, value), "{name}");
+    }
+}
+
+/// `Session ID`, `File ID` and `Server GUID` name an attribute of both kinds,
+/// which reads the body of its own kind.
+#[test]
+fn smb_and_dce_rpc_share_names_but_not_values() {
+    let smb = RawEventBody::Smb(smb());
+    let rpc = body_of(RawEventKind::DceRpc);
+    for (name, of_smb, of_rpc) in [
+        ("Session ID", UInt(u64::MAX), UInt(0x4000_0000_0042)),
+        (
+            "File ID",
+            Text("0123456789abcdef0f1e2d3c4b5a6978"),
+            Text("1032547698badcfef1e2d3c4b5a69788"),
+        ),
+        (
+            "Server GUID",
+            Text("f0e1d2c3b4a5968778695a4b3c2d1e00"),
+            Text("0a1b2c3d4e5f60718293a4b5c6d7e8f9"),
+        ),
+    ] {
+        for (body, own, other) in [(&smb, of_smb, of_rpc), (&rpc, of_rpc, of_smb)] {
+            let (positive, negative) = match own {
+                Text(_) => (Contain, NotContain),
+                _ => (Equal, NotEqual),
+            };
+            assert!(is_matched(body, name, positive, own), "{name}");
+            assert!(!is_matched(body, name, negative, own), "{name}");
+            assert!(!is_matched(body, name, positive, other), "{name}");
+            assert!(is_matched(body, name, negative, other), "{name}");
+            if matches!(own, Text(_)) {
+                // It is not a number, nor text in other digits.
+                assert!(!is_matched(body, name, NotEqual, UInt(0)), "{name}");
+                assert!(!is_matched(body, name, Contain, Text("ABCDEF")), "{name}");
+            }
+        }
+    }
+}
+
+/// A pipe whose open was not seen has a file ID but no name.
+#[test]
+fn a_pipe_without_a_name_keeps_its_file_id() {
+    let RawEventBody::DceRpc(mut rpc) = body_of(RawEventKind::DceRpc) else {
+        unreachable!()
+    };
+    let named = RawEventBody::DceRpc(rpc.clone());
+    rpc.pipe.clear();
+    let unnamed = RawEventBody::DceRpc(rpc);
+    let fid = Text("1032547698badcfef1e2d3c4b5a69788");
+    for (body, is_named) in [(&named, true), (&unnamed, false)] {
+        assert!(is_matched(body, "File ID", Contain, fid));
+        assert_eq!(
+            is_matched(body, "Pipe Name", Contain, Text("winreg")),
+            is_named
+        );
+        assert_eq!(
+            is_matched(body, "Pipe Name", NotContain, Text("winreg")),
+            !is_named
+        );
     }
 }
 
