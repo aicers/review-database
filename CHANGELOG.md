@@ -5,6 +5,13 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.111.0](https://github.com/aicers/review-database/compare/0.110.0...0.111.0) - 2026-12-28
+
+### Added
+
+- [**breaking**] store logon detection details and signature status counts ([#1585](https://github.com/aicers/review-database/pull/1585))
+- [**breaking**] register connection, transfer, remote administration and logon models and add a time series for bytes sent externally ([#1578](https://github.com/aicers/review-database/pull/1578))
+
 ## [0.110.0](https://github.com/aicers/review-database/compare/0.109.0...0.110.0) - 2026-12-27
 
 ### Added
