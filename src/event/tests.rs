@@ -30,6 +30,8 @@ use crate::{
     util::{COUNTRY_CODE_UNKNOWN, COUNTRY_CODE_UNRESOLVED},
 };
 
+mod account_ipv6;
+
 fn event_at_nanos(nanos: i64) -> DetectionEvent {
     raw_event_event(
         at(nanos),
@@ -1671,8 +1673,8 @@ fn iterator_skips_unknown_detection_models() {
     let valid = db.put(&event_at_nanos(2_000_000_000), &stamp()).unwrap();
     let value = db.inner.get(valid.to_be_bytes()).unwrap().unwrap();
 
-    // Model 58 is the first number review-protocol has not assigned.
-    for model in [58_i128, 9999, i128::from(u32::MAX)] {
+    // Models 9 and 65 are the first numbers review-protocol has not assigned.
+    for model in [9_i128, 65, 9999, i128::from(u32::MAX)] {
         let key = (1_000_000_000_i128 << 64) | (model << 32);
         db.put_raw(&key.to_be_bytes(), &value);
     }
@@ -2465,10 +2467,10 @@ fn emerging_pattern_is_appended_to_the_stored_enums() {
         47_u32.to_le_bytes()
     );
     let detail = bincode::serialize(&emerging_pattern_event([1.0; 5]).detail).unwrap();
-    assert_eq!(detail.get(..4), Some(47_u32.to_le_bytes().as_slice()));
+    assert_eq!(detail.get(..4), Some(46_u32.to_le_bytes().as_slice()));
     assert_eq!(
         bincode::serialize(&Detail::NonBrowser).unwrap(),
-        13_u32.to_le_bytes()
+        12_u32.to_le_bytes()
     );
     assert_eq!(
         bincode::serialize(&DetectionModel::PolicyScenarioMatch).unwrap(),

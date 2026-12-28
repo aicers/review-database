@@ -57,7 +57,21 @@ Completion adds `[detection_models.yara_signature]` with `enabled = false`.
 An engine that reads a completed document must know this section, even while
 the model is off. Explicit `true` and `false` values are preserved.
 
+Completion also adds the missing `network_password_spray`,
+`network_password_guessing`, `account_enumeration`, `network_kerberoasting`,
+`as_rep_roasting`, `rogue_ipv6_router` and `ipv6_address_conflict` sections with
+`enabled = true`, and refuses a document that still has an `ldap_brute_force`
+section. An engine that reads a completed document must know all seven sections
+and must not need the removed one. Values already given are preserved.
+
 ## Stored Data Compatibility
+
+The upgrade to `review-protocol` 0.64.0 changes the stored bytes of most
+detection events. Detections stored by an earlier version, and backups made with
+one, must not be used with this version: nothing refuses them, and their
+detections can be read as those of another model. A new installation is needed.
+There is no migration or reader for the earlier format, and the database format
+and compatibility markers are unchanged.
 
 The upgrade to `review-protocol` 0.63.0 appends optional `yara` scan counts to
 stored signature status reports. Previously stored reports no longer decode.

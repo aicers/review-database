@@ -1,8 +1,8 @@
 //! Stored-format baseline of detection events.
 //!
-//! The fixtures under `tests/fixtures/detection_event_review_protocol_0_57/`
-//! were generated on review-protocol 0.57.0, whose `TimeOfWeekDeviation` detail
-//! says when the ranges of its network changed, by the ignored test
+//! The fixtures under `tests/fixtures/detection_event_review_protocol_0_64/`
+//! were generated on review-protocol 0.64.0, which removed a detail and so
+//! lowered the tag of every later one, by the ignored test
 //! [`generate_detection_event_fixtures`]:
 //!
 //! ```sh
@@ -16,20 +16,23 @@
 //!   every one of [`baseline_events`], `backup/` as backup [`BACKUP_ID`] of
 //!   `data/`. They were stored with [`EventDb::put`] and the stamp [`stamp`],
 //!   one second apart, in [`baseline_events`] order. RocksDB's informational
-//!   `LOG` file was deleted from `data/states.db/` before the commit; nothing
-//!   reads it.
+//!   `LOG` file was deleted from `data/states.db/` before the commit, as was the
+//!   empty `data/pretrained/`; nothing reads them. The host name `RocksDB` writes
+//!   into its table files was replaced by `localhost` when they were made.
 //!
 //! The tests compare against the committed files and never regenerate them;
 //! the generator stays only to document how they were made.
 //!
-//! The database has two empty column families that were renamed or removed
-//! since, [`RETIRED_FAMILIES`]. No store with them opens, so the tests drop
-//! them from their copy first. The stored events stay as they were generated.
+//! The `.bin` files of [`PREVIOUS_FIXTURES`] and [`EARLIER_FIXTURES`] are
+//! older. They hold events of this baseline whose body layout did not change
+//! since, and tie the layout to bytes the present types did not produce. Each
+//! is compared with the detail tag of today in the place of its own
+//! ([`DETAIL_TAGS`]), and every other byte as it is:
 //!
-//! The `.bin` files of [`EARLIER_FIXTURES`] are older. They hold events of
-//! this baseline whose body layout did not change since, and tie the layout to
-//! bytes the present types did not produce:
-//!
+//! - `tests/fixtures/detection_event_review_protocol_0_57/` was generated on
+//!   review-protocol 0.57.0. No later release changed the layout of an event of
+//!   this baseline but for the detail tag, so every one of them has its bytes
+//!   from there;
 //! - `tests/fixtures/detection_event_review_protocol_0_56/` was generated on
 //!   review-protocol 0.56.0. Release 0.57.0 appended `range_changed` to the
 //!   `TimeOfWeekDeviation` detail and changed nothing else. So an event of
@@ -48,8 +51,9 @@
 //!   on review-protocol 0.32.0. Release 0.52.0 appended `origin`, so an event
 //!   with neither has its bytes from there followed by two zero bytes.
 //!
-//! The bytes of the last two alone can no longer be read, and there is no reader
-//! for them: the format is deployed by a fresh install.
+//! None of them has a data directory or a backup any more: a database of an
+//! earlier release holds the earlier tags, and there is no reader for them. The
+//! format is deployed by a fresh install.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -58,8 +62,8 @@ use std::{
 
 use jiff::SignedDuration;
 use review_protocol::types::{
-    Detail, DetectionEvent, DetectionOrigin, EndpointRole, FtpBruteForceDetail, PrimarySubject,
-    RawEventBody, ScenarioGroupBy, ScenarioMethod, Target, ThreatRole, raw_event,
+    Detail, DetectionEvent, DetectionModel, DetectionOrigin, EndpointRole, FtpBruteForceDetail,
+    PrimarySubject, RawEventBody, ScenarioGroupBy, ScenarioMethod, Target, ThreatRole, raw_event,
 };
 use serde_json::Value;
 
@@ -77,9 +81,23 @@ use super::{
 use crate::{ClusteringModelTypeRef, ModelInstance, Store};
 
 /// The fixture directory, relative to the crate root.
-const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_57";
+const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_64";
 
-/// The fixture directories of earlier releases, relative to the crate root,
+/// The fixture directory of the previous baseline, relative to the crate root.
+/// It has every one of [`baseline_events`].
+const PREVIOUS_FIXTURES: &str = "tests/fixtures/detection_event_review_protocol_0_57";
+
+/// The models of the baseline, each with the tag of its detail in the earlier
+/// fixtures and with that of today.
+const DETAIL_TAGS: [(DetectionModel, u32, u32); 5] = [
+    (DetectionModel::PortScan, 4, 4),
+    (DetectionModel::NonBrowser, 13, 12),
+    (DetectionModel::WindowClusterShift, 42, 41),
+    (DetectionModel::TimeOfWeekDeviation, 43, 42),
+    (DetectionModel::TimeSeriesFirstSeen, 44, 43),
+];
+
+/// The fixture directories before [`PREVIOUS_FIXTURES`], relative to the crate root,
 /// each with the bytes later releases appended to an event that has none of the
 /// fields they added.
 const EARLIER_FIXTURES: [(&str, &[u8]); 4] = [
@@ -96,9 +114,6 @@ const EARLIER_FIXTURES: [(&str, &[u8]); 4] = [
         &[0, 0],
     ),
 ];
-
-/// The column families of the baseline database that no store has any more.
-const RETIRED_FAMILIES: [&str; 2] = ["dai catchup gaps", "dai sensor kind state"];
 
 /// The events of the oldest directory of [`EARLIER_FIXTURES`]. The newest has
 /// every one of [`events_before_time_of_week`] and of [`time_series_events`]. Of
@@ -356,7 +371,7 @@ fn stored_baseline_events() -> Vec<DetectionEvent> {
 }
 
 #[test]
-#[ignore = "run once to generate tests/fixtures/detection_event_review_protocol_0_57"]
+#[ignore = "run once to generate tests/fixtures/detection_event_review_protocol_0_64"]
 fn generate_detection_event_fixtures() {
     let dir = crate_path(FIXTURE_DIR);
     assert!(!dir.exists(), "remove {} first", dir.display());
@@ -451,6 +466,46 @@ fn has_changed_body(event: &DetectionEvent) -> bool {
     )
 }
 
+/// Returns `earlier`, the bytes of `event` in an earlier fixture, with the
+/// detail tag of today, after checking that they have the earlier one there.
+fn with_present_tag(event: &DetectionEvent, earlier: &[u8]) -> Vec<u8> {
+    let (_, earlier_tag, tag) = DETAIL_TAGS
+        .into_iter()
+        .find(|(model, ..)| *model == event.detection_model)
+        .unwrap();
+    // The fields before `detail`, which end where its tag starts.
+    let start = bincode::serialize(&(
+        event.time.as_nanosecond(),
+        &event.sensor,
+        event.detection_model,
+        event.raw_event_kind,
+        event.category,
+        &event.target,
+        event.score,
+    ))
+    .unwrap()
+    .len();
+    let (before, rest) = earlier.split_at(start);
+    let after = rest.strip_prefix(&earlier_tag.to_le_bytes()).unwrap();
+    [before, &tag.to_le_bytes(), after].concat()
+}
+
+/// Every event of the baseline differs from the previous one in the detail tag
+/// alone, which is one lower for a detail after the removed one.
+#[test]
+fn the_baseline_differs_from_the_previous_one_only_in_the_detail_tag() {
+    let previous = crate_path(PREVIOUS_FIXTURES);
+    let present = crate_path(FIXTURE_DIR);
+    assert_eq!(fixture_names(&previous), fixture_names(&present));
+    for (name, event) in baseline_events() {
+        assert_eq!(
+            read_fixture(&present, &name),
+            with_present_tag(&event, &read_fixture(&previous, &name)),
+            "{name}"
+        );
+    }
+}
+
 /// The layout follows from bytes the present types did not produce.
 #[test]
 fn an_event_without_later_fields_is_its_earlier_bytes_and_zero_bytes() {
@@ -476,7 +531,7 @@ fn an_event_without_later_fields_is_its_earlier_bytes_and_zero_bytes() {
         assert_eq!(fixture_names(&path), names, "{dir}");
         for name in names {
             let event = events.get(&name).unwrap();
-            let earlier = read_fixture(&path, &name);
+            let earlier = with_present_tag(event, &read_fixture(&path, &name));
             let mut appended = appended.to_vec();
             if matches!(event.detail, Detail::TimeOfWeekDeviation(_)) {
                 // `range_changed`
@@ -696,8 +751,9 @@ fn a_scenario_detection_has_its_pinned_bytes() {
             &nanos(time()),
             // `score`
             &2.5_f64.to_le_bytes(),
-            // `detail`: the variant, then `scenario_id`
-            &model.to_le_bytes(),
+            // `detail`: the variant, one lower than the model since number 9
+            // names none, then `scenario_id`
+            &(model - 1).to_le_bytes(),
             &16_u64.to_le_bytes(),
             &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
             // `scenario_revision`
@@ -855,21 +911,6 @@ fn assert_holds_the_baseline(events: &EventDb<'_>) {
     assert_eq!(arrival, baseline);
 }
 
-/// Drops [`RETIRED_FAMILIES`], which must be empty, from the database in the
-/// data directory `data`.
-fn drop_retired_families(data: &Path) {
-    let path = data.join(crate::DEFAULT_STATES);
-    let options = rocksdb::Options::default();
-    let families = rocksdb::DB::list_cf(&options, &path).unwrap();
-    let mut db = rocksdb::DB::open_cf(&options, &path, families).unwrap();
-    for name in RETIRED_FAMILIES {
-        let family = db.cf_handle(name).unwrap();
-        let rows = db.iterator_cf(family, rocksdb::IteratorMode::Start);
-        assert_eq!(rows.count(), 0, "{name}");
-        db.drop_cf(name).unwrap();
-    }
-}
-
 #[test]
 fn the_baseline_data_directory_reads_unchanged() {
     let _permit = crate::test::acquire_db_permit();
@@ -878,7 +919,6 @@ fn the_baseline_data_directory_reads_unchanged() {
     let backup = dir.path().join("backup");
     copy_dir(&crate_path(FIXTURE_DIR).join("data"), &data);
     copy_dir(&crate_path(FIXTURE_DIR).join("backup"), &backup);
-    drop_retired_families(&data);
 
     crate::migrate_data_dir(&data, &backup, None).unwrap();
     for marker_dir in [&data, &backup] {
@@ -905,7 +945,6 @@ fn the_baseline_backup_restores_unchanged() {
     copy_dir(&crate_path(FIXTURE_DIR).join("backup"), &backup);
 
     crate::backup::restore_states_offline(&data, &backup, BACKUP_ID).unwrap();
-    drop_retired_families(&data);
     let store = Store::new(&data, &backup, None).unwrap();
     assert_holds_the_baseline(&store.events());
 }

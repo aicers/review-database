@@ -31,7 +31,7 @@ const DETECTION_MODELS: &str = "detection_models";
 const ENABLED: &str = "enabled";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 58] = [
+const ALL_MODELS: [DetectionModel; 64] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -41,7 +41,6 @@ const ALL_MODELS: [DetectionModel; 58] = [
     DetectionModel::ExternalDdos,
     DetectionModel::RdpBruteForce,
     DetectionModel::FtpBruteForce,
-    DetectionModel::LdapBruteForce,
     DetectionModel::RepeatedHttpSessions,
     DetectionModel::FtpPlainText,
     DetectionModel::LdapPlainText,
@@ -90,6 +89,13 @@ const ALL_MODELS: [DetectionModel; 58] = [
     DetectionModel::RoastedAccountLogon,
     DetectionModel::SnortSignature,
     DetectionModel::YaraSignature,
+    DetectionModel::NetworkPasswordSpray,
+    DetectionModel::NetworkPasswordGuessing,
+    DetectionModel::AccountEnumeration,
+    DetectionModel::NetworkKerberoasting,
+    DetectionModel::AsRepRoasting,
+    DetectionModel::RogueIpv6Router,
+    DetectionModel::Ipv6AddressConflict,
 ];
 
 /// Every event category, in number order.
@@ -172,6 +178,43 @@ const ROGUE_DHCP_SERVER_VALUES: &[OperatorValueSpec] = &[
         kind: OperatorValueKind::Bool { default: false },
     },
 ];
+
+const ROGUE_IPV6_ROUTER_VALUES: &[OperatorValueSpec] = &[
+    OperatorValueSpec {
+        name: ENABLED,
+        kind: OperatorValueKind::Bool { default: true },
+    },
+    OperatorValueSpec {
+        name: "allowed_routers",
+        kind: OperatorValueKind::StringList { default: &[] },
+    },
+    OperatorValueSpec {
+        name: "allowed_dhcpv6_servers",
+        kind: OperatorValueKind::StringList { default: &[] },
+    },
+    OperatorValueSpec {
+        name: "allowed_dns_servers",
+        kind: OperatorValueKind::StringList { default: &[] },
+    },
+    OperatorValueSpec {
+        name: "allowed_only",
+        kind: OperatorValueKind::Bool { default: false },
+    },
+];
+
+const IPV6_ADDRESS_CONFLICT_VALUES: &[OperatorValueSpec] = &[
+    OperatorValueSpec {
+        name: ENABLED,
+        kind: OperatorValueKind::Bool { default: true },
+    },
+    OperatorValueSpec {
+        name: "allowed_address_macs",
+        kind: OperatorValueKind::StringList { default: &[] },
+    },
+];
+
+/// What the score of a model for account attacks or `IPv6` spoofing measures.
+const SUSPICION_SCORE_MEANING: &str = "From 0 to 1; higher is more suspicious.";
 
 /// What the score of a signature model measures.
 const SIGNATURE_SCORE_MEANING: &str = "Severity of the matched rule";
@@ -1000,18 +1043,6 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                 )
             }
         }
-        DetectionModel::LdapBruteForce => {
-            const {
-                &semi_supervised(
-                    BehaviorThreshold,
-                    &[CredentialAccess],
-                    &[RawEventKind::Ldap],
-                    Host(Fixed(Actor)),
-                    "0.3, 0.5 or 0.7 as the count of distinct user and password pairs tried \
-                 reaches the threshold, 1.5 times it, or twice it.",
-                )
-            }
-        }
         DetectionModel::RepeatedHttpSessions => {
             const {
                 &semi_supervised(
@@ -1432,6 +1463,75 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                 )
             }
         }
+        DetectionModel::NetworkPasswordSpray | DetectionModel::NetworkPasswordGuessing => {
+            const {
+                &semi_supervised(
+                    BehaviorThreshold,
+                    &[CredentialAccess],
+                    &[
+                        RawEventKind::Kerberos,
+                        RawEventKind::Ldap,
+                        RawEventKind::Ntlm,
+                    ],
+                    Host(Fixed(Actor)),
+                    SUSPICION_SCORE_MEANING,
+                )
+            }
+        }
+        DetectionModel::AccountEnumeration => {
+            const {
+                &semi_supervised(
+                    BehaviorThreshold,
+                    &[Discovery],
+                    &[
+                        RawEventKind::Kerberos,
+                        RawEventKind::Ldap,
+                        RawEventKind::Ntlm,
+                    ],
+                    Host(Fixed(Actor)),
+                    SUSPICION_SCORE_MEANING,
+                )
+            }
+        }
+        DetectionModel::NetworkKerberoasting | DetectionModel::AsRepRoasting => {
+            const {
+                &semi_supervised(
+                    BehaviorThreshold,
+                    &[CredentialAccess],
+                    &[RawEventKind::Kerberos],
+                    Host(Fixed(Actor)),
+                    SUSPICION_SCORE_MEANING,
+                )
+            }
+        }
+        DetectionModel::RogueIpv6Router => {
+            const {
+                &DetectionModelProperties {
+                    operator_values: ROGUE_IPV6_ROUTER_VALUES,
+                    ..semi_supervised(
+                        BaselineDeviation,
+                        &[CredentialAccess],
+                        &[RawEventKind::Ndp, RawEventKind::Dhcpv6],
+                        Host(Fixed(Actor)),
+                        SUSPICION_SCORE_MEANING,
+                    )
+                }
+            }
+        }
+        DetectionModel::Ipv6AddressConflict => {
+            const {
+                &DetectionModelProperties {
+                    operator_values: IPV6_ADDRESS_CONFLICT_VALUES,
+                    ..semi_supervised(
+                        BaselineDeviation,
+                        &[CredentialAccess],
+                        &[RawEventKind::Ndp],
+                        Host(Fixed(Target)),
+                        SUSPICION_SCORE_MEANING,
+                    )
+                }
+            }
+        }
         // The scenario list alone turns scenarios on and off, so neither
         // scenario model has an operator value.
         DetectionModel::ScenarioMatch => {
@@ -1481,7 +1581,6 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::ExternalDdos => "external_ddos",
         DetectionModel::RdpBruteForce => "rdp_brute_force",
         DetectionModel::FtpBruteForce => "ftp_brute_force",
-        DetectionModel::LdapBruteForce => "ldap_brute_force",
         DetectionModel::RepeatedHttpSessions => "repeated_http_sessions",
         DetectionModel::FtpPlainText => "ftp_plain_text",
         DetectionModel::LdapPlainText => "ldap_plain_text",
@@ -1530,6 +1629,13 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::TimeSeriesFirstSeen => "time_series_first_seen",
         DetectionModel::ScenarioMatch => "scenario_match",
         DetectionModel::PolicyScenarioMatch => "policy_scenario_match",
+        DetectionModel::NetworkPasswordSpray => "network_password_spray",
+        DetectionModel::NetworkPasswordGuessing => "network_password_guessing",
+        DetectionModel::AccountEnumeration => "account_enumeration",
+        DetectionModel::NetworkKerberoasting => "network_kerberoasting",
+        DetectionModel::AsRepRoasting => "as_rep_roasting",
+        DetectionModel::RogueIpv6Router => "rogue_ipv6_router",
+        DetectionModel::Ipv6AddressConflict => "ipv6_address_conflict",
     }
 }
 
@@ -2690,6 +2796,14 @@ mod tests {
         })
     }
 
+    /// Returns the model at the place in the list of all models that `number`
+    /// has there. Number 9 names no model, so those after it are one earlier.
+    fn model_numbered(number: usize) -> Option<&'static DetectionModel> {
+        static MODELS: [DetectionModel; ALL_MODELS.len()] = ALL_MODELS;
+        assert_ne!(number, 9);
+        MODELS.get(number - usize::from(number > 9))
+    }
+
     /// Returns the default of a Semi-supervised Engine model's `enabled`.
     fn default_enabled(model: DetectionModel) -> bool {
         let spec = properties(model)
@@ -2824,8 +2938,8 @@ mod tests {
                     for the account.",
             ),
         ];
-        assert_eq!(ALL_MODELS.len(), 58);
-        for (number, model) in (0_u32..).zip(ALL_MODELS) {
+        assert_eq!(ALL_MODELS.len(), 64);
+        for (number, model) in (0_u32..).filter(|n| *n != 9).zip(ALL_MODELS) {
             assert_eq!(u32::from(model), number);
         }
         for &(
@@ -2936,7 +3050,7 @@ mod tests {
     fn emerging_pattern_properties() {
         let model = DetectionModel::EmergingPattern;
         assert_eq!(section_name(model), "emerging_pattern");
-        assert_eq!(ALL_MODELS.get(47), Some(&model));
+        assert_eq!(model_numbered(47), Some(&model));
         assert_eq!(
             properties(model),
             &DetectionModelProperties {
@@ -2988,7 +3102,7 @@ mod tests {
         use PrimarySubjectKind::{Host, RawEvent, Sensor};
         use RoleSource::{Fixed, PerEvent};
 
-        let rows: [Row; 18] = [
+        let rows: [Row; 17] = [
             (
                 DetectionModel::WatchlistMatch,
                 "watchlist_match",
@@ -3096,16 +3210,6 @@ mod tests {
                  threshold, 1.5 times it, or twice it.",
             ),
             (
-                DetectionModel::LdapBruteForce,
-                "ldap_brute_force",
-                BehaviorThreshold,
-                &[C::CredentialAccess],
-                &[R::Ldap],
-                Host(Fixed(ThreatRole::Actor)),
-                "0.3, 0.5 or 0.7 as the count of distinct user and password pairs tried reaches \
-                 the threshold, 1.5 times it, or twice it.",
-            ),
-            (
                 DetectionModel::RepeatedHttpSessions,
                 "repeated_http_sessions",
                 BehaviorThreshold,
@@ -3185,7 +3289,9 @@ mod tests {
         for (i, (model, section, family, categories, kinds, subject, meaning)) in
             rows.into_iter().enumerate()
         {
-            assert_eq!(u32::from(model), u32::try_from(i).unwrap());
+            // Number 9 names no model.
+            let number = i + usize::from(i >= 9);
+            assert_eq!(u32::from(model), u32::try_from(number).unwrap());
             assert_eq!(ALL_MODELS.get(i), Some(&model));
             assert_eq!(section_name(model), section);
             let expected = DetectionModelProperties {
@@ -3239,7 +3345,7 @@ mod tests {
             ),
         ];
         for (index, number, model, section, kind, subject, meaning, keys) in rows {
-            assert_eq!(ALL_MODELS.get(index), Some(&model));
+            assert_eq!(model_numbered(index), Some(&model));
             assert_eq!(u32::from(model), number);
             assert_eq!(section_name(model), section);
             let values = keys
@@ -3442,6 +3548,8 @@ mod tests {
                 .windows(2)
                 .all(|w| u32::from(w[0]) < u32::from(w[1]))
         );
+        assert!(DetectionModel::try_from(9_u32).is_err());
+        assert!(ALL_MODELS.iter().all(|model| u32::from(*model) != 9));
     }
 
     #[test]
@@ -4031,7 +4139,7 @@ rdp_brute_force.enabled = false
     #[test]
     #[allow(clippy::too_many_lines)]
     fn label_db_match_row() {
-        assert_eq!(ALL_MODELS.get(18), Some(&DetectionModel::LabelDbMatch));
+        assert_eq!(model_numbered(18), Some(&DetectionModel::LabelDbMatch));
         assert_eq!(section_name(DetectionModel::LabelDbMatch), "label_db_match");
         let expected = DetectionModelProperties {
             family: DetectionFamily::KnownThreat,
@@ -4169,7 +4277,7 @@ rdp_brute_force.enabled = false
 
     #[test]
     fn far_outlier_row() {
-        assert_eq!(ALL_MODELS.get(19), Some(&DetectionModel::FarOutlier));
+        assert_eq!(model_numbered(19), Some(&DetectionModel::FarOutlier));
         assert_eq!(section_name(DetectionModel::FarOutlier), "far_outlier");
         let expected = DetectionModelProperties {
             family: DetectionFamily::ClusteringAnomaly,
@@ -4220,7 +4328,7 @@ rdp_brute_force.enabled = false
             ),
         ];
         assert_eq!(
-            ALL_MODELS.get(35..39),
+            ALL_MODELS.get(34..38),
             Some(&rows.map(|(model, ..)| model)[..])
         );
         for (model, section, primary_subject, score_meaning) in rows {
@@ -4264,7 +4372,7 @@ rdp_brute_force.enabled = false
 
     #[test]
     fn window_outlier_row() {
-        assert_eq!(ALL_MODELS.get(20), Some(&DetectionModel::WindowOutlier));
+        assert_eq!(model_numbered(20), Some(&DetectionModel::WindowOutlier));
         assert_eq!(
             section_name(DetectionModel::WindowOutlier),
             "window_outlier"
@@ -4354,7 +4462,7 @@ rdp_brute_force.enabled = false
             ),
         ];
         assert_eq!(
-            ALL_MODELS.get(41..45),
+            ALL_MODELS.get(40..44),
             Some(&rows.map(|(model, ..)| model)[..])
         );
         for (number, (model, section, family, learning_method, kinds, subject, meaning)) in
@@ -4574,7 +4682,7 @@ rdp_brute_force.enabled = false
     fn yara_signature_row() {
         let model = DetectionModel::YaraSignature;
         assert_eq!(u32::from(model), 57);
-        assert_eq!(ALL_MODELS.get(57), Some(&model));
+        assert_eq!(model_numbered(57), Some(&model));
         assert_eq!(section_name(model), "yara_signature");
         assert_eq!(
             properties(model),
@@ -4593,9 +4701,308 @@ rdp_brute_force.enabled = false
         );
     }
 
+    /// The sections of the models for account attacks and `IPv6` spoofing, as
+    /// completion adds them.
+    const ACCOUNT_AND_IPV6_SECTIONS: &str = "\
+[detection_models.network_password_spray]
+enabled = true
+
+[detection_models.network_password_guessing]
+enabled = true
+
+[detection_models.account_enumeration]
+enabled = true
+
+[detection_models.network_kerberoasting]
+enabled = true
+
+[detection_models.as_rep_roasting]
+enabled = true
+
+[detection_models.rogue_ipv6_router]
+enabled = true
+allowed_routers = []
+allowed_dhcpv6_servers = []
+allowed_dns_servers = []
+allowed_only = false
+
+[detection_models.ipv6_address_conflict]
+enabled = true
+allowed_address_macs = []
+";
+
+    const ACCOUNT_AND_IPV6_NAMES: [&str; 7] = [
+        "network_password_spray",
+        "network_password_guessing",
+        "account_enumeration",
+        "network_kerberoasting",
+        "as_rep_roasting",
+        "rogue_ipv6_router",
+        "ipv6_address_conflict",
+    ];
+
+    /// The string lists of the models for `IPv6` spoofing, with their sections.
+    const IPV6_LISTS: [(&str, &str); 4] = [
+        ("rogue_ipv6_router", "allowed_routers"),
+        ("rogue_ipv6_router", "allowed_dhcpv6_servers"),
+        ("rogue_ipv6_router", "allowed_dns_servers"),
+        ("ipv6_address_conflict", "allowed_address_macs"),
+    ];
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn account_and_ipv6_model_rows() {
+        use DetectionFamily::{BaselineDeviation, BehaviorThreshold};
+        use ThreatRole::{Actor, Target};
+
+        const fn list(name: &'static str) -> OperatorValueSpec {
+            OperatorValueSpec {
+                name,
+                kind: OperatorValueKind::StringList { default: &[] },
+            }
+        }
+        const ON: OperatorValueSpec = OperatorValueSpec {
+            name: "enabled",
+            kind: OperatorValueKind::Bool { default: true },
+        };
+        const ROUTER: &[OperatorValueSpec] = &[
+            ON,
+            list("allowed_routers"),
+            list("allowed_dhcpv6_servers"),
+            list("allowed_dns_servers"),
+            OperatorValueSpec {
+                name: "allowed_only",
+                kind: OperatorValueKind::Bool { default: false },
+            },
+        ];
+        const CONFLICT: &[OperatorValueSpec] = &[ON, list("allowed_address_macs")];
+        const LOGONS: &[R] = &[R::Kerberos, R::Ldap, R::Ntlm];
+
+        let rows = [
+            (
+                DetectionModel::NetworkPasswordSpray,
+                BehaviorThreshold,
+                &[C::CredentialAccess][..],
+                LOGONS,
+                Actor,
+                ENABLED_TRUE,
+            ),
+            (
+                DetectionModel::NetworkPasswordGuessing,
+                BehaviorThreshold,
+                &[C::CredentialAccess][..],
+                LOGONS,
+                Actor,
+                ENABLED_TRUE,
+            ),
+            (
+                DetectionModel::AccountEnumeration,
+                BehaviorThreshold,
+                &[C::Discovery],
+                LOGONS,
+                Actor,
+                ENABLED_TRUE,
+            ),
+            (
+                DetectionModel::NetworkKerberoasting,
+                BehaviorThreshold,
+                &[C::CredentialAccess][..],
+                &[R::Kerberos],
+                Actor,
+                ENABLED_TRUE,
+            ),
+            (
+                DetectionModel::AsRepRoasting,
+                BehaviorThreshold,
+                &[C::CredentialAccess][..],
+                &[R::Kerberos],
+                Actor,
+                ENABLED_TRUE,
+            ),
+            (
+                DetectionModel::RogueIpv6Router,
+                BaselineDeviation,
+                &[C::CredentialAccess][..],
+                &[R::Ndp, R::Dhcpv6],
+                Actor,
+                ROUTER,
+            ),
+            (
+                DetectionModel::Ipv6AddressConflict,
+                BaselineDeviation,
+                &[C::CredentialAccess][..],
+                &[R::Ndp],
+                Target,
+                CONFLICT,
+            ),
+        ];
+        assert_eq!(
+            ALL_MODELS.get(57..),
+            Some(&rows.map(|(model, ..)| model)[..])
+        );
+        for (((model, family, categories, kinds, role, values), section), number) in
+            rows.into_iter().zip(ACCOUNT_AND_IPV6_NAMES).zip(58_u32..)
+        {
+            assert_eq!(u32::from(model), number);
+            assert_eq!(section_name(model), section);
+            assert_eq!(
+                properties(model),
+                &DetectionModelProperties {
+                    family,
+                    categories,
+                    learning_method: LearningMethod::SemiSupervised,
+                    raw_event_kinds: kinds,
+                    primary_subject: PrimarySubjectKind::Host(RoleSource::Fixed(role)),
+                    score_meaning: "From 0 to 1; higher is more suspicious.",
+                    requires_device_account_identification: false,
+                    used_in_triage: true,
+                    counted_per_scenario: false,
+                    operator_values: values,
+                },
+                "{model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn account_and_ipv6_sections_are_completed_in_order() {
+        assert!(semi("").unwrap().ends_with(&format!(
+            "[detection_models.yara_signature]\nenabled = false\n\n{ACCOUNT_AND_IPV6_SECTIONS}"
+        )));
+        let others = sections_without(&ACCOUNT_AND_IPV6_NAMES);
+        let complete = format!("{others}\n{ACCOUNT_AND_IPV6_SECTIONS}");
+        assert_eq!(semi(&others).as_ref(), Ok(&complete));
+        assert_eq!(semi(&complete).as_ref(), Ok(&complete));
+    }
+
+    #[test]
+    fn account_and_ipv6_sections_keep_given_values() {
+        // One section present and turned off: the other six are added.
+        for name in ACCOUNT_AND_IPV6_NAMES {
+            let given = format!("[detection_models.{name}]\nenabled = false\n");
+            let output = semi(&given).unwrap();
+            assert!(output.starts_with(&given), "{output}");
+            assert_complete(&output);
+            for section in ACCOUNT_AND_IPV6_NAMES {
+                let header = format!("[detection_models.{section}]\n");
+                assert_eq!(output.matches(&header).count(), 1, "{section}");
+                assert_eq!(
+                    output.contains(&format!("{header}enabled = false\n")),
+                    section == name,
+                    "{section}"
+                );
+            }
+        }
+        for (given, added) in [
+            (
+                "[detection_models.rogue_ipv6_router]\n\
+                 allowed_only = true\n\
+                 allowed_dns_servers = ['b', 'a']\n",
+                "enabled = true\nallowed_routers = []\nallowed_dhcpv6_servers = []\n",
+            ),
+            (
+                "[detection_models.ipv6_address_conflict]\nallowed_address_macs = ['x']\n",
+                "enabled = true\n",
+            ),
+            (
+                "[detection_models.rogue_ipv6_router]\n\
+                 allowed_only = true\n\
+                 allowed_dns_servers = ['']\n\
+                 allowed_dhcpv6_servers = ['?']\n\
+                 allowed_routers = ['a', 'a']\n\
+                 enabled = false\n",
+                "",
+            ),
+        ] {
+            let output = semi(given).unwrap();
+            assert!(
+                output.starts_with(&format!("{given}{added}\n[")),
+                "{output}"
+            );
+            assert_complete(&output);
+        }
+    }
+
+    #[test]
+    fn account_and_ipv6_values_are_checked() {
+        use DetectionModelsSectionError as E;
+
+        let check = |section: &str, key: &str, value: &str| {
+            let given = format!("[detection_models.{section}]\n{key} = {value}\n");
+            let output = semi(&given)?;
+            assert!(output.starts_with(&given), "{output}");
+            Ok(())
+        };
+        let mismatch = |section: &str, key: &str, expected| {
+            Err(E::TypeMismatch {
+                section: section.to_owned(),
+                key: key.to_owned(),
+                expected,
+            })
+        };
+        for (section, key) in IPV6_LISTS {
+            for value in ["[]", "['']", "['not an address', '\u{e9} | , ', 'a', 'a']"] {
+                assert_eq!(check(section, key, value), Ok(()), "{key} = {value}");
+            }
+            for value in ["'a'", "1", "true", "{}", "[1]", "['a', false]", "[['a']]"] {
+                assert_eq!(
+                    check(section, key, value),
+                    mismatch(section, key, OperatorValueType::StringList),
+                    "{key} = {value}"
+                );
+            }
+        }
+        for (section, key) in ACCOUNT_AND_IPV6_NAMES
+            .map(|section| (section, "enabled"))
+            .into_iter()
+            .chain([("rogue_ipv6_router", "allowed_only")])
+        {
+            for value in ["true", "false"] {
+                assert_eq!(check(section, key, value), Ok(()), "{section}.{key}");
+            }
+            for value in ["1", "0.0", "'true'", "[]", "[true]", "{}"] {
+                assert_eq!(
+                    check(section, key, value),
+                    mismatch(section, key, OperatorValueType::Bool),
+                    "{section}.{key} = {value}"
+                );
+            }
+        }
+        for section in ACCOUNT_AND_IPV6_NAMES {
+            for key in ["threshold", "allowed_servers"] {
+                assert_eq!(
+                    check(section, key, "[]"),
+                    Err(E::UnknownKey {
+                        section: section.to_owned(),
+                        key: key.to_owned(),
+                    })
+                );
+            }
+        }
+    }
+
+    /// `semi` checks both completion modes.
+    #[test]
+    fn a_section_of_the_removed_ldap_model_names_no_model() {
+        let section = "ldap_brute_force";
+        for body in ["", "enabled = true\n", "enabled = false\n"] {
+            for others in [String::new(), all_sections()] {
+                assert_eq!(
+                    semi(&format!("{others}\n[detection_models.{section}]\n{body}")),
+                    Err(DetectionModelsSectionError::UnknownModel {
+                        section: section.to_owned(),
+                    })
+                );
+            }
+        }
+        let completed = semi("").unwrap();
+        assert!(!completed.contains(section));
+        assert!(completed.contains("[detection_models.ldap_plain_text]\nenabled = true\n"));
+    }
+
     #[test]
     fn signature_rows() {
-        assert_eq!(ALL_MODELS.get(23), Some(&DetectionModel::SigmaSignature));
+        assert_eq!(model_numbered(23), Some(&DetectionModel::SigmaSignature));
         let rows: [SignatureRow; 5] = [
             (
                 21,
@@ -4673,7 +5080,7 @@ rdp_brute_force.enabled = false
         ];
         for (index, model, section, family, kinds, enabled) in rows {
             assert_eq!(u32::from(model), u32::try_from(index).unwrap());
-            assert_eq!(ALL_MODELS.get(index), Some(&model));
+            assert_eq!(model_numbered(index), Some(&model));
             assert_eq!(section_name(model), section);
             let expected = DetectionModelProperties {
                 family,
@@ -4739,7 +5146,7 @@ rdp_brute_force.enabled = false
         ] {
             assert_eq!(u32::from(model), number);
             assert_eq!(
-                ALL_MODELS.get(usize::try_from(number).unwrap()),
+                model_numbered(usize::try_from(number).unwrap()),
                 Some(&model)
             );
             assert_eq!(section_name(model), section);
@@ -4824,7 +5231,7 @@ rdp_brute_force.enabled = false
         {
             let index = 24 + offset;
             assert_eq!(u32::from(model), u32::try_from(index).unwrap());
-            assert_eq!(ALL_MODELS.get(index), Some(&model));
+            assert_eq!(model_numbered(index), Some(&model));
             assert_eq!(section_name(model), section);
             let expected = DetectionModelProperties {
                 family,
@@ -5167,7 +5574,7 @@ rdp_brute_force.enabled = false
                 DetectionModel::EmergingPattern,
             ]
         );
-        assert_eq!(semi_models().count(), 46);
+        assert_eq!(semi_models().count(), 52);
     }
 
     #[test]
@@ -5177,7 +5584,7 @@ rdp_brute_force.enabled = false
             .lines()
             .filter(|line| line.starts_with('['))
             .collect();
-        assert_eq!(headers.len(), 46);
+        assert_eq!(headers.len(), 52);
         assert!(!output.contains("label_db_match"));
         assert!(!output.contains("far_outlier"));
         let output = semi("detection_models = {}").unwrap();
