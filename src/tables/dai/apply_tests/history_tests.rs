@@ -705,6 +705,7 @@ fn a_change_of_the_period_takes_effect_at_the_next_run() {
     f.retention(NOON);
     assert!(all(&f, &old, false));
     assert!(all(&f, &recent, true));
+    drop(f);
 
     // A longer period keeps what is still stored, also when a shorter one was
     // saved in between without a run.

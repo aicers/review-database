@@ -815,6 +815,7 @@ fn an_accounts_learning_period_holds_back_its_devices_to_its_end() {
     );
     // An account's first logon creates it, in its own period.
     assert_eq!(f.writes(&o4(ADDR, "carol", true), END), EMPTY_FEED);
+    drop(f);
 
     // The same of a session's account, by the time of the record.
     let (f, device, alice) = with_radius_device();

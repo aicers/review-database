@@ -1152,6 +1152,7 @@ fn an_endpoint_id_chooses_the_site_with_device_identification_off() {
         subject(&f, &[&e1], EXTERNAL),
         Ok((sites.default, format!("ip:{EXTERNAL}")))
     );
+    drop(f);
 
     // With one site in use the table does not matter.
     let (f, default) = single_setup();

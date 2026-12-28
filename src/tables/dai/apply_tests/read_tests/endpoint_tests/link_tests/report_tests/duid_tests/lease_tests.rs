@@ -385,6 +385,8 @@ fn the_device_of_the_earlier_binding_needs_to_be_seen_during_the_lease() {
     // An empty Reply leaves that binding alone.
     assert_eq!(w.bound(), [(-5, 55, NDP, 5, false)]);
     w.stays();
+    drop(w);
+
     for claim in CLAIMS {
         for events in [
             [before, Reply(1, 0), Seen(5, claim, 3)],
@@ -770,6 +772,8 @@ fn a_late_o37_fills_the_run_it_lies_in_only() {
     let w = start();
     let (none, mac, ndp) = (By::Nothing, By::Mac, By::Ndp(5));
     assert_eq!(steps(&w), [none, none, mac, none, none, mac]);
+    drop(w);
+
     for (time, expected) in [
         (5, [ndp, ndp, mac, none, none, mac]),
         (15, [ndp, ndp, mac, none, none, mac]),

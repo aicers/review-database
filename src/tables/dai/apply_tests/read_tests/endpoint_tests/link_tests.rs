@@ -970,6 +970,7 @@ fn an_endpoint_a_report_moves_has_its_tables_gone_by_again() {
     assert_ne!(new, device);
     assert_eq!(w.device(new).representative_name(), Some("pc2"));
     w.assert_replays_write_nothing(m(6));
+    drop(w);
 
     // Linked by its hardware during a wait, it has the MACs at once.
     let mut w = world();

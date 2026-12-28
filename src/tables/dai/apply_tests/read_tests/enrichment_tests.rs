@@ -521,8 +521,11 @@ fn resolve_explains_new_binding_kinds_and_multi_site() {
 
 /// Returns a store with the rows that the answers for `count` items are made of, each
 /// with 100 account evidence rows and 19 past IPs, and those items.
-fn items_with_accounts_and_past_ips(count: u16) -> (Fixture, Vec<DaiResolveItem>) {
-    let f = setup();
+fn items_with_accounts_and_past_ips(
+    count: u16,
+    permit: DbGuard<'static>,
+) -> (Fixture, Vec<DaiResolveItem>) {
+    let f = setup_with_permit(permit);
     let site = f.store.ensure_default_site(CUSTOMER).unwrap();
     f.applied(A, &long_ack(NOON, "10.0.0.9", 9));
     let template = f.binding("10.0.0.9", NOON);
@@ -575,8 +578,9 @@ fn resolve_with_accounts_and_past_ips_does_not_slow_with_the_rows_of_other_items
     const MAX_RATIO: f64 = 3.0;
     const ROUNDS: usize = 5;
 
-    let few = items_with_accounts_and_past_ips(ITEMS);
-    let many = items_with_accounts_and_past_ips(10 * ITEMS);
+    let [few_permit, many_permit] = crate::test::acquire_db_permits();
+    let few = items_with_accounts_and_past_ips(ITEMS, few_permit);
+    let many = items_with_accounts_and_past_ips(10 * ITEMS, many_permit);
     let resolved = |f: &Fixture, items: &[DaiResolveItem]| {
         let options = DaiResolveOptions {
             with_explanation: false,

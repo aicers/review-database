@@ -281,6 +281,7 @@ fn the_seen_addresses_are_the_most_of_one_evidence_on_a_date() {
     assert_eq!(seen(&f), (256, false));
     f.put_ranges(Evidence::HostState, wide, &[2], with(256, true));
     assert_eq!(seen(&f), (256, true));
+    drop(f);
 
     // More of a sensor are exact.
     let f = fixture();

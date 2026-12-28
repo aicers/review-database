@@ -105,6 +105,7 @@ fn controllers_that_agree_replace_nothing_and_the_only_one_can_rename() {
     f.controller(DC2, DNS, m(1));
     assert_eq!(f.stated(), Some((DNS.to_string(), NOON)));
     assert!(!differs(&f, DC2, m(1)));
+    drop(f);
 
     let f = domain();
     f.ticket(&ALICE);
@@ -131,6 +132,7 @@ fn a_denial_lets_the_next_table_replace_the_name() {
     );
     f.confirm(DC2, DaiHostTable::Group, m(62));
     assert_eq!(f.stated(), Some((NEW.to_string(), m(62))));
+    drop(f);
 
     // Denying the one that states another name instead.
     let f = domain();

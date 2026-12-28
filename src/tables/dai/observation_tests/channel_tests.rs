@@ -307,6 +307,7 @@ fn address_activity_is_recorded_at_the_site_of_each_channel() {
         (west, (at(0), at(2))),
     ]);
     assert_eq!(f.activity_of("10.0.0.9"), expected);
+    drop(f);
     // So it is for a slot that goes to the summaries only.
     let f = setup();
     f.cursors(&[A], at(0));

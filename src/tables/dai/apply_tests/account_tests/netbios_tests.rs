@@ -179,6 +179,7 @@ fn logons_of_one_binding_pair_within_10_minutes() {
             last_seen: m(10),
         }]
     );
+    drop(f);
 
     // 15 minutes apart: nothing.
     let f = bound();
@@ -187,6 +188,7 @@ fn logons_of_one_binding_pair_within_10_minutes() {
     assert_eq!(f.learned(), []);
     // The two pending logons are there all the same.
     assert_eq!(f.pending_logons().len(), 2);
+    drop(f);
 
     // Another user: nothing.
     let f = bound();
@@ -205,6 +207,7 @@ fn logons_of_two_bindings_or_devices_do_not_pair() {
     f.observed(A, &krb_local("alice"), m(7), m(7));
     assert_eq!(f.spans(CLIENT).len(), 2);
     assert_eq!(f.learned(), []);
+    drop(f);
 
     // Two devices.
     let f = bound();

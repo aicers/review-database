@@ -644,6 +644,7 @@ fn network_logons_and_sudo_count_what_their_observations_do() {
     assert_eq!(f.counted(), [(today, String::new(), 8, 10)]);
     assert_eq!(f.session_rows().len(), 0);
     assert_eq!(f.use_count(), 0);
+    drop(f);
 
     // A `sudo` of an account that is not known counts and makes nothing.
     let f = hosts();

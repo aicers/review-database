@@ -877,6 +877,8 @@ fn a_mapping_saved_while_observations_are_applied_leaves_no_unmapped_account() {
     f.apply_hosts(NOON);
     assert_eq!(f.labels(), ["ALICE@CORP.EXAMPLE"]);
 
+    drop(f);
+
     // Applied before the mapping commits, which is then done again.
     for existing in [false, true] {
         let f = hosts();

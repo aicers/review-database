@@ -341,6 +341,8 @@ fn channels_of_one_site_merge_as_sensors_of_one_site_do() {
         }
         let expected = derived(&f, &default);
         let evidence = f.evidence().len();
+        let actual_bindings = f.bindings().len();
+        drop(f);
         for (places, listed) in &places {
             let (f, default) = bound();
             // Two of them listed in one site, or following their sensor to it.
@@ -361,7 +363,7 @@ fn channels_of_one_site_merge_as_sensors_of_one_site_do() {
         );
         assert_eq!(evidence, 1 + usize::from(indexed), "{kind:?}");
         let bindings = 1 + usize::from(kind == Kind::ArpPair);
-        assert_eq!(f.bindings().len(), bindings, "{kind:?}");
+        assert_eq!(actual_bindings, bindings, "{kind:?}");
     }
 }
 
@@ -526,6 +528,7 @@ fn relayed_dhcp_on_a_listed_channel_uses_the_relay_table_first() {
     set_relay(&f, &west);
     relayed(&f, tagged(100).as_ref(), t(20), 1);
     assert_eq!(sites(&f), [(west, t(20))]);
+    drop(f);
 
     // One with a single site in use, which its channel left meanwhile.
     let f = setup();

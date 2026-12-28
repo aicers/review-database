@@ -260,7 +260,10 @@ struct Fixture {
 /// inactivity multiplier of 2, an hour without a lease, 180 days of evidence
 /// aging and the realm [`REALM`].
 fn setup() -> Fixture {
-    let permit = acquire_db_permit();
+    setup_with_permit(acquire_db_permit())
+}
+
+fn setup_with_permit(permit: DbGuard<'static>) -> Fixture {
     let data = tempfile::tempdir().unwrap();
     let backup = tempfile::tempdir().unwrap();
     let store = Store::new(data.path(), backup.path(), None).unwrap();

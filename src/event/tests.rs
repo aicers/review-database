@@ -1696,56 +1696,66 @@ fn iterator_returns_none_when_only_unknown_detection_models() {
 
 #[test]
 fn iterator_errors_on_malformed_key_and_value() {
-    let (_permit, store) = setup_store();
-    let db = store.events();
-    db.put_raw(&[0xAB; 8], b"dummy");
-    assert!(matches!(
-        db.iter_forward().next(),
-        Some(Err(InvalidEvent::Key(_)))
-    ));
+    {
+        let (_permit, store) = setup_store();
+        let db = store.events();
+        db.put_raw(&[0xAB; 8], b"dummy");
+        assert!(matches!(
+            db.iter_forward().next(),
+            Some(Err(InvalidEvent::Key(_)))
+        ));
+    }
 
-    let (_permit, store) = setup_store();
-    let db = store.events();
-    let key = (1_000_000_000_i128 << 64) | (i128::from(u32::from(DetectionModel::PortScan)) << 32);
-    db.put_raw(&key.to_be_bytes(), b"dummy");
-    assert!(matches!(
-        db.iter_forward().next(),
-        Some(Err(InvalidEvent::Value(_)))
-    ));
+    {
+        let (_permit, store) = setup_store();
+        let db = store.events();
+        let key =
+            (1_000_000_000_i128 << 64) | (i128::from(u32::from(DetectionModel::PortScan)) << 32);
+        db.put_raw(&key.to_be_bytes(), b"dummy");
+        assert!(matches!(
+            db.iter_forward().next(),
+            Some(Err(InvalidEvent::Value(_)))
+        ));
+    }
 }
 
 /// After an undecodable value or a malformed key, the iterator goes on to
 /// the next valid record.
 #[test]
 fn iterator_yields_the_next_record_after_an_invalid_key_or_value() {
-    let (_permit, store) = setup_store();
-    let db = store.events();
-    let before = db.put(&event_at_nanos(1_000_000_000), &stamp()).unwrap();
-    let key = (2_000_000_000_i128 << 64) | (i128::from(u32::from(DetectionModel::PortScan)) << 32);
-    db.put_raw(&key.to_be_bytes(), b"dummy");
-    let after = db.put(&event_at_nanos(3_000_000_000), &stamp()).unwrap();
+    {
+        let (_permit, store) = setup_store();
+        let db = store.events();
+        let before = db.put(&event_at_nanos(1_000_000_000), &stamp()).unwrap();
+        let key =
+            (2_000_000_000_i128 << 64) | (i128::from(u32::from(DetectionModel::PortScan)) << 32);
+        db.put_raw(&key.to_be_bytes(), b"dummy");
+        let after = db.put(&event_at_nanos(3_000_000_000), &stamp()).unwrap();
 
-    let mut iter = db.iter_forward();
-    assert_eq!(iter.next().unwrap().unwrap().0, before);
-    assert!(matches!(iter.next(), Some(Err(InvalidEvent::Value(_)))));
-    assert_eq!(iter.next().unwrap().unwrap().0, after);
-    assert!(iter.next().is_none());
+        let mut iter = db.iter_forward();
+        assert_eq!(iter.next().unwrap().unwrap().0, before);
+        assert!(matches!(iter.next(), Some(Err(InvalidEvent::Value(_)))));
+        assert_eq!(iter.next().unwrap().unwrap().0, after);
+        assert!(iter.next().is_none());
+    }
 
-    let (_permit, store) = setup_store();
-    let db = store.events();
-    // An 8-byte key in the region of negative keys, followed there by a
-    // record whose time starts with the next byte.
-    db.put_raw(&[0xAB; 8], b"dummy");
-    let next = db
-        .put(
-            &event_at_nanos(i64::from_be_bytes([0xAC, 0, 0, 0, 0, 0, 0, 0])),
-            &stamp(),
-        )
-        .unwrap();
-    let mut iter = db.iter_forward();
-    assert!(matches!(iter.next(), Some(Err(InvalidEvent::Key(_)))));
-    assert_eq!(iter.next().unwrap().unwrap().0, next);
-    assert!(iter.next().is_none());
+    {
+        let (_permit, store) = setup_store();
+        let db = store.events();
+        // An 8-byte key in the region of negative keys, followed there by a
+        // record whose time starts with the next byte.
+        db.put_raw(&[0xAB; 8], b"dummy");
+        let next = db
+            .put(
+                &event_at_nanos(i64::from_be_bytes([0xAC, 0, 0, 0, 0, 0, 0, 0])),
+                &stamp(),
+            )
+            .unwrap();
+        let mut iter = db.iter_forward();
+        assert!(matches!(iter.next(), Some(Err(InvalidEvent::Key(_)))));
+        assert_eq!(iter.next().unwrap().unwrap().0, next);
+        assert!(iter.next().is_none());
+    }
 }
 
 #[test]

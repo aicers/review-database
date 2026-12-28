@@ -13,7 +13,10 @@
 //! this module provides [`DbGuard`] and [`acquire_db_permit`] to limit the
 //! number of concurrent database instances.
 
-use std::sync::{Condvar, Mutex};
+use std::{
+    sync::{Condvar, Mutex},
+    thread::{self, ThreadId},
+};
 
 use rocksdb::OptimisticTransactionDB;
 
@@ -27,7 +30,7 @@ const MAX_CONCURRENT_DBS: usize = 4;
 
 /// A semaphore that limits the number of concurrent database instances.
 struct DbSemaphore {
-    state: Mutex<usize>,
+    owners: Mutex<Vec<ThreadId>>,
     condvar: Condvar,
     max: usize,
 }
@@ -36,27 +39,46 @@ impl DbSemaphore {
     /// Creates a new semaphore with the given maximum count.
     const fn new(max: usize) -> Self {
         Self {
-            state: Mutex::new(0),
+            owners: Mutex::new(Vec::new()),
             condvar: Condvar::new(),
             max,
         }
     }
 
-    /// Acquires a permit from the semaphore, blocking if necessary.
-    fn acquire(&self) -> DbGuard<'_> {
-        let mut count = self.state.lock().unwrap();
-        while *count >= self.max {
-            count = self.condvar.wait(count).unwrap();
+    /// Acquires all requested permits together, blocking if necessary.
+    fn acquire<const N: usize>(&self) -> [DbGuard<'_>; N] {
+        assert!(N > 0 && N <= self.max, "invalid database permit count");
+        let owner = thread::current().id();
+        let mut owners = self.owners.lock().unwrap();
+        if owners.contains(&owner) {
+            // Panic outside the lock so the existing guards can still release.
+            drop(owners);
+            panic!(
+                "this thread already holds a database permit; drop the previous store and \
+                 its guard before acquiring another, or acquire_db_permits for all stores \
+                 together before starting any worker threads"
+            );
         }
-        *count += 1;
-        DbGuard(self)
+        while owners.len() + N > self.max {
+            owners = self.condvar.wait(owners).unwrap();
+        }
+        owners.extend(std::iter::repeat_n(owner, N));
+        std::array::from_fn(|_| DbGuard {
+            semaphore: self,
+            owner,
+        })
     }
 
-    /// Releases a permit back to the semaphore.
-    fn release(&self) {
-        let mut count = self.state.lock().unwrap();
-        *count -= 1;
-        self.condvar.notify_one();
+    /// Releases a permit belonging to its acquiring thread, even on another thread.
+    fn release(&self, owner: ThreadId) {
+        let mut owners = self.owners.lock().unwrap();
+        let index = owners
+            .iter()
+            .position(|held| *held == owner)
+            .expect("each guard has an entry until it is dropped");
+        owners.swap_remove(index);
+        // Waiters may request different counts; wake every eligible one.
+        self.condvar.notify_all();
     }
 }
 
@@ -65,11 +87,14 @@ static DB_SEMAPHORE: DbSemaphore = DbSemaphore::new(MAX_CONCURRENT_DBS);
 /// A guard that holds a permit for creating a test database.
 ///
 /// When dropped, the permit is released, allowing another test to proceed.
-pub(crate) struct DbGuard<'a>(&'a DbSemaphore);
+pub(crate) struct DbGuard<'a> {
+    semaphore: &'a DbSemaphore,
+    owner: ThreadId,
+}
 
 impl Drop for DbGuard<'_> {
     fn drop(&mut self) {
-        self.0.release();
+        self.semaphore.release(self.owner);
     }
 }
 
@@ -77,7 +102,28 @@ impl Drop for DbGuard<'_> {
 ///
 /// This function blocks if the maximum number of concurrent database instances
 /// has been reached. The permit is released when the returned guard is dropped.
+///
+/// # Panics
+///
+/// Panics if this thread already holds a permit. Drop the previous store and
+/// guard first, or reserve all simultaneous stores with [`acquire_db_permits`].
+#[must_use]
 pub(crate) fn acquire_db_permit() -> DbGuard<'static> {
+    let [guard] = acquire_db_permits();
+    guard
+}
+
+/// Acquires permits for `N` simultaneous databases in one step.
+///
+/// Reserve these before opening any stores or starting workers that need their
+/// own stores, and pass a guard to each fixture instead of acquiring there.
+///
+/// # Panics
+///
+/// Panics if `N` is zero or exceeds the database limit, or this thread already
+/// holds a permit.
+#[must_use]
+pub(crate) fn acquire_db_permits<const N: usize>() -> [DbGuard<'static>; N] {
     DB_SEMAPHORE.acquire()
 }
 
@@ -288,6 +334,120 @@ pub(crate) fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
 }
 
 mod tests {
+    #[test]
+    fn a_nested_database_permit_panics_and_dropping_the_guard_allows_another() {
+        let guard = super::acquire_db_permit();
+        let panic = std::panic::catch_unwind(super::acquire_db_permit)
+            .err()
+            .expect("a nested acquisition must panic");
+        let message = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .expect("the permit panic has a string message");
+        assert!(message.contains("drop the previous store"));
+        assert!(message.contains("acquire_db_permits"));
+        drop(guard);
+        drop(super::acquire_db_permit());
+    }
+
+    #[test]
+    fn a_guard_dropped_on_another_thread_releases_its_original_owner() {
+        let guard = super::acquire_db_permit();
+        std::thread::spawn(move || drop(guard)).join().unwrap();
+        drop(super::acquire_db_permit());
+    }
+
+    #[test]
+    fn a_group_keeps_its_owner_until_every_guard_is_dropped() {
+        let [first, second] = super::acquire_db_permits();
+        drop(first);
+        assert!(std::panic::catch_unwind(super::acquire_db_permit).is_err());
+        std::thread::spawn(move || drop(second)).join().unwrap();
+        drop(super::acquire_db_permit());
+    }
+
+    #[test]
+    fn invalid_group_sizes_leave_the_semaphore_usable() {
+        let semaphore = super::DbSemaphore::new(super::MAX_CONCURRENT_DBS);
+        assert!(std::panic::catch_unwind(|| semaphore.acquire::<0>()).is_err());
+        assert!(
+            std::panic::catch_unwind(|| {
+                semaphore.acquire::<{ super::MAX_CONCURRENT_DBS + 1 }>()
+            })
+            .is_err()
+        );
+        let guards = semaphore.acquire::<{ super::MAX_CONCURRENT_DBS }>();
+        assert_eq!(
+            semaphore.owners.lock().unwrap().len(),
+            super::MAX_CONCURRENT_DBS
+        );
+        drop(guards);
+        assert!(semaphore.owners.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dropping_a_transferred_guard_keeps_the_receiving_threads_own_permit() {
+        let semaphore = super::DbSemaphore::new(2);
+        let [transferred] = semaphore.acquire();
+        std::thread::scope(|scope| {
+            let semaphore = &semaphore;
+            scope
+                .spawn(move || {
+                    let [own] = semaphore.acquire();
+                    drop(transferred);
+                    assert!(std::panic::catch_unwind(|| semaphore.acquire::<1>()).is_err());
+                    drop(own);
+                    drop(semaphore.acquire::<1>());
+                })
+                .join()
+                .unwrap();
+        });
+        drop(semaphore.acquire::<1>());
+        assert!(semaphore.owners.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_waiting_group_leaves_the_remaining_permit_available() {
+        use std::sync::mpsc;
+
+        let semaphore = super::DbSemaphore::new(2);
+        let [first] = semaphore.acquire();
+        let (starting, started) = mpsc::channel();
+        let (acquired, acquisition) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let semaphore = &semaphore;
+            let group = scope.spawn(move || {
+                starting.send(()).unwrap();
+                let guards = semaphore.acquire::<2>();
+                acquired.send(()).unwrap();
+                released.recv().unwrap();
+                drop(guards);
+            });
+            started.recv().unwrap();
+            // A waiting pair must not reserve the only available permit.
+            scope
+                .spawn(move || {
+                    let [remaining] = semaphore.acquire();
+                    assert_eq!(semaphore.owners.lock().unwrap().len(), 2);
+                    drop(remaining);
+                })
+                .join()
+                .unwrap();
+            assert!(matches!(
+                acquisition.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            drop(first);
+            acquisition.recv().unwrap();
+            assert_eq!(semaphore.owners.lock().unwrap().len(), 2);
+            release.send(()).unwrap();
+            group.join().unwrap();
+        });
+        assert!(semaphore.owners.lock().unwrap().is_empty());
+    }
+
     /// Logs a warning from a callsite no other code hits.
     fn warn_once_more() {
         tracing::warn!(probe = 1, "capture probe");

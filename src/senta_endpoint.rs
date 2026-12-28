@@ -1639,7 +1639,7 @@ mod tests {
 
         // The rotation commits while the registration is in flight: the
         // registration retries and sees the new version.
-        let (_permit, _db, _backup, store) = setup_store();
+        let (permit, _db, _backup, store) = setup_store();
         store
             .senta_endpoint_install_map()
             .register(INSTALL, "{}", 1)
@@ -1668,6 +1668,7 @@ mod tests {
             None
         );
         drop(store);
+        drop(permit);
 
         // The registration commits while the rotation is in flight: the
         // rotation retries, finds the new customer and has no row for it.

@@ -666,6 +666,8 @@ fn a_machine_account_counts_only_by_a_usable_table_of_a_windows_endpoint() {
     assert!(!w.is_certain(1, when(0), month));
     assert!(w.is_certain(1, when(0), month + 1));
 
+    drop(w);
+
     // Confirmed by the end of the last mark, and after it.
     for (confirmed, usable) in [(m(DAILY), false), (m(DAILY) + 1, true)] {
         let mut w = office();

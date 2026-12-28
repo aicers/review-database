@@ -960,6 +960,7 @@ fn a_queued_pair_whose_match_is_too_old_is_not_merged() {
     let last = m(90) + 7 * DAY;
     let (w, ..) = queued(|_, _, _| {});
     assert_eq!(w.merge(1, last), (1, 0));
+    drop(w);
     let (w, own, other) = queued(|_, _, _| {});
     assert_not_merged(&w, (own, other), Effect::Nothing, last + 1, "too old");
 }

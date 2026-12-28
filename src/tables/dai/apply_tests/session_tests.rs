@@ -1421,6 +1421,7 @@ fn an_application_racing_an_os_table_or_a_processing_is_as_if_sequential() {
     }));
     f.at_now(NOON, &start(X, h(10, 0)));
     assert_eq!(f.session_ends(), ended);
+    drop(f);
 
     // An `end` is applied during the processing.
     let f = hosts();
@@ -1432,6 +1433,7 @@ fn an_application_racing_an_os_table_or_a_processing_is_as_if_sequential() {
     f.process_hosts(&[1], NOON);
     assert_eq!(f.session_ends(), [(h(10, 0), Some((h(10, 20), Logoff)))]);
     assert_eq!(f.ends_in(State::Waiting), NO_TIMES);
+    drop(f);
 
     // The processing displaces the `end` of a session while its next one is
     // applied, which takes it.

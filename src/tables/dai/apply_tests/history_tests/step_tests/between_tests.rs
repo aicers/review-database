@@ -205,6 +205,8 @@ fn a_customer_deleted_during_a_run_leaves_nothing_and_no_summary_appears() {
     f.retention(NOON);
     let expected = observed(&f);
     assert!(folded(&f, D).is_some());
+    drop(f);
+
     for at in PLACES {
         let f = history();
         let mut run = run_up_to(&f, at);
@@ -451,6 +453,7 @@ fn a_run_starts_again_after_a_restore() {
         ];
         assert!(all(&f, &kept, true));
         assert!(all(&f, &others, true));
+        drop(f);
         for at in PLACES {
             let mut f = backed_up(fails);
             let mut run = run_up_to(&f, at);
