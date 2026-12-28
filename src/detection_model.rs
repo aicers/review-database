@@ -31,7 +31,7 @@ const DETECTION_MODELS: &str = "detection_models";
 const ENABLED: &str = "enabled";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 56] = [
+const ALL_MODELS: [DetectionModel; 57] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -88,6 +88,7 @@ const ALL_MODELS: [DetectionModel; 56] = [
     DetectionModel::RemoteAdminFanOut,
     DetectionModel::ListedAddressLogon,
     DetectionModel::RoastedAccountLogon,
+    DetectionModel::SnortSignature,
 ];
 
 /// Every event category, in number order.
@@ -1130,6 +1131,17 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                 )
             }
         }
+        DetectionModel::SnortSignature => {
+            const {
+                &semi_supervised(
+                    KnownThreat,
+                    &ALL_CATEGORIES,
+                    &[RawEventKind::Http],
+                    RawEvent,
+                    SIGNATURE_SCORE_MEANING,
+                )
+            }
+        }
         DetectionModel::EtPolicySignature => {
             const {
                 &DetectionModelProperties {
@@ -1467,6 +1479,7 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::FarOutlier => "far_outlier",
         DetectionModel::WindowOutlier => "window_outlier",
         DetectionModel::EtSignature => "et_signature",
+        DetectionModel::SnortSignature => "snort_signature",
         DetectionModel::EtPolicySignature => "et_policy_signature",
         DetectionModel::SigmaSignature => "sigma_signature",
         DetectionModel::ThreatFeedMatch => "threat_feed_match",
@@ -2795,7 +2808,7 @@ mod tests {
                     for the account.",
             ),
         ];
-        assert_eq!(ALL_MODELS.len(), 56);
+        assert_eq!(ALL_MODELS.len(), 57);
         for (number, model) in (0_u32..).zip(ALL_MODELS) {
             assert_eq!(u32::from(model), number);
         }
@@ -4544,7 +4557,7 @@ rdp_brute_force.enabled = false
     #[test]
     fn signature_rows() {
         assert_eq!(ALL_MODELS.get(23), Some(&DetectionModel::SigmaSignature));
-        let rows: [SignatureRow; 4] = [
+        let rows: [SignatureRow; 5] = [
             (
                 21,
                 DetectionModel::EtSignature,
@@ -4608,6 +4621,14 @@ rdp_brute_force.enabled = false
                 "agentic_attack_signature",
                 DetectionFamily::KnownThreat,
                 &[R::Http, R::Dns, R::Tls, R::Ssh, R::Conn],
+                true,
+            ),
+            (
+                56,
+                DetectionModel::SnortSignature,
+                "snort_signature",
+                DetectionFamily::KnownThreat,
+                &[R::Http],
                 true,
             ),
         ];
@@ -4845,12 +4866,40 @@ rdp_brute_force.enabled = false
     }
 
     #[test]
+    fn snort_section_completes_and_preserves_disabled_values() {
+        let section = "snort_signature";
+        for document in [
+            sections_without(&[section]),
+            format!("[detection_models.{section}]\nenabled = false\n"),
+            format!("[detection_models.{section}]\n"),
+        ] {
+            let completed = semi(&document).unwrap();
+            assert_complete(&completed);
+            let parsed: toml::Table = completed.parse().unwrap();
+            let table = parsed["detection_models"][section].as_table().unwrap();
+            assert_eq!(table.len(), 1);
+            assert_eq!(
+                table["enabled"].as_bool(),
+                Some(!document.contains("[detection_models.snort_signature]\nenabled = false"))
+            );
+        }
+        assert_eq!(
+            semi("[detection_models.snort_signature]\nthreshold = 1\n"),
+            Err(DetectionModelsSectionError::UnknownKey {
+                section: section.to_owned(),
+                key: "threshold".to_owned(),
+            })
+        );
+    }
+
+    #[test]
     fn signature_sections_are_completed_with_their_defaults() {
         let output = semi("").unwrap();
         for (section, enabled) in [
             ("et_signature", true),
             ("et_policy_signature", false),
             ("sigma_signature", true),
+            ("snort_signature", true),
         ] {
             let parsed: toml::Table = toml::from_str(&output).unwrap();
             let value = parsed
@@ -5040,7 +5089,7 @@ rdp_brute_force.enabled = false
                 DetectionModel::EmergingPattern,
             ]
         );
-        assert_eq!(semi_models().count(), 44);
+        assert_eq!(semi_models().count(), 45);
     }
 
     #[test]
@@ -5050,7 +5099,7 @@ rdp_brute_force.enabled = false
             .lines()
             .filter(|line| line.starts_with('['))
             .collect();
-        assert_eq!(headers.len(), 44);
+        assert_eq!(headers.len(), 45);
         assert!(!output.contains("label_db_match"));
         assert!(!output.contains("far_outlier"));
         let output = semi("detection_models = {}").unwrap();

@@ -4367,6 +4367,8 @@ mod tests {
             .set_signature_status_report(
                 &hog,
                 &SignatureStatusReport {
+                    dropped_records: Vec::new(),
+                    script_content: None,
                     kerberoasting: None,
                     listed_address_logon: None,
                     roasted_account_logon: None,
