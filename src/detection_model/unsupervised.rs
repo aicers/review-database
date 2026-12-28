@@ -1514,6 +1514,7 @@ mod tests {
             "remote_admin_fan_out",
             "listed_address_logon",
             "roasted_account_logon",
+            "snort_signature",
         ] {
             for body in ["", "enabled = true\n"] {
                 let document = format!(

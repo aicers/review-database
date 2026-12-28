@@ -1,6 +1,7 @@
 //! Tests of the signature rule source storage.
 
 mod attempts;
+mod snort;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -30,7 +31,8 @@ const ET: SignatureSource = SignatureSource::EtOpen;
 const SIGMA: SignatureSource = SignatureSource::SigmaHq;
 const EMERGING: SignatureSource = SignatureSource::SigmaHqEmerging;
 const AGENTIC: SignatureSource = SignatureSource::AgenticAttackDetections;
-const ALL_SOURCES: [SignatureSource; 4] = [ET, SIGMA, EMERGING, AGENTIC];
+const SNORT: SignatureSource = SignatureSource::SnortCommunity;
+const ALL_SOURCES: [SignatureSource; 5] = [ET, SIGMA, EMERGING, AGENTIC, SNORT];
 
 const HOG: &str = "hog";
 const OTHER_HOG: &str = "hog-2";
@@ -1842,6 +1844,8 @@ fn truncated_key(
 
 fn report(truncated: Vec<TruncatedCount>) -> SignatureStatusReport {
     SignatureStatusReport {
+        dropped_records: Vec::new(),
+        script_content: None,
         kerberoasting: None,
         listed_address_logon: None,
         roasted_account_logon: None,
@@ -2406,22 +2410,33 @@ fn other_sources(
 
 #[test]
 fn the_agentic_attack_source_has_the_whole_lifecycle_on_its_own() {
+    source_has_the_whole_lifecycle_on_its_own(AGENTIC);
+}
+
+#[test]
+fn the_snort_community_source_has_the_whole_lifecycle_on_its_own() {
+    source_has_the_whole_lifecycle_on_its_own(SNORT);
+}
+
+fn source_has_the_whole_lifecycle_on_its_own(source: SignatureSource) {
     let t = setup_store();
     let store = &t.store;
     // The other sources have versions and overrides of their own.
     let et = apply_new(store, ET, "same", 1);
-    stage(store, SIGMA, "same", 1);
+    for other in ALL_SOURCES.into_iter().filter(|s| *s != source && *s != ET) {
+        stage(store, other, "same", 1);
+    }
     store.set_signature_source_enabled(ET, true).unwrap();
     store
         .disable_signature_rule(ET, "shared-id", "alice", at(1))
         .unwrap();
-    let others = other_sources(store, AGENTIC);
+    let others = other_sources(store, source);
 
     // It starts disabled with no versions.
     assert_eq!(
-        store.signature_source(AGENTIC).unwrap(),
+        store.signature_source(source).unwrap(),
         SignatureSourceState {
-            source: AGENTIC,
+            source,
             enabled: false,
             applied: None,
             kept: Vec::new(),
@@ -2432,32 +2447,32 @@ fn the_agentic_attack_source_has_the_whole_lifecycle_on_its_own() {
 
     // The same content as another source's applied version is not present
     // in this one.
-    let a = apply_new(store, AGENTIC, "same", 1);
+    let a = apply_new(store, source, "same", 1);
     assert_ne!(a, et);
     assert_eq!(
         store.signature_archive(a).unwrap(),
         Some(archive_of("same"))
     );
     assert_eq!(store.signature_rule_set(a).unwrap(), Some(rules_of(a)));
-    let b = apply_new(store, AGENTIC, "b", 2);
-    let c = stage(store, AGENTIC, "c", 3);
-    let failed = ingest(store, AGENTIC, "d", key(2026, 3, 4, None)).unwrap();
+    let b = apply_new(store, source, "b", 2);
+    let c = stage(store, source, "c", 3);
+    let failed = ingest(store, source, "d", key(2026, 3, 4, None)).unwrap();
     store
         .fail_signature_conversion(failed, "cannot convert")
         .unwrap();
-    let state = store.signature_source(AGENTIC).unwrap();
+    let state = store.signature_source(source).unwrap();
     assert_eq!(state.applied, Some(b));
     assert_eq!(state.kept, [a]);
     assert_eq!(state.staged, Some(c));
     assert!(!state.enabled);
     assert_eq!(
-        refusal(&ingest(store, AGENTIC, "b", key(2026, 3, 5, None)).unwrap_err()),
+        refusal(&ingest(store, source, "b", key(2026, 3, 5, None)).unwrap_err()),
         &SignatureError::AlreadyPresent { version_id: b }
     );
 
     // Rollback, reconversion, enabling and overrides.
     store.apply_signature_version(a, at(200)).unwrap();
-    assert_eq!(store.signature_source(AGENTIC).unwrap().kept, [b]);
+    assert_eq!(store.signature_source(source).unwrap().kept, [b]);
     store
         .complete_signature_reconversion(
             a,
@@ -2478,30 +2493,32 @@ fn the_agentic_attack_source_has_the_whole_lifecycle_on_its_own() {
     );
     assert!(
         store
-            .set_signature_source_enabled(AGENTIC, true)
+            .set_signature_source_enabled(source, true)
             .unwrap()
             .is_some()
     );
     store
-        .disable_signature_rule(AGENTIC, "shared-id", "bob", at(6))
+        .disable_signature_rule(source, "shared-id", "bob", at(6))
         .unwrap();
     assert_eq!(
         store.signature_disabled_rules().unwrap(),
         [
             (ET, "shared-id".to_owned()),
-            (AGENTIC, "shared-id".to_owned())
+            (source, "shared-id".to_owned())
         ]
     );
-    store.enable_signature_rule(AGENTIC, "shared-id").unwrap();
+    store.enable_signature_rule(source, "shared-id").unwrap();
     assert_eq!(
         store.signature_disabled_rules().unwrap(),
         [(ET, "shared-id".to_owned())]
     );
     store.discard_signature_version(c).unwrap();
-    assert_consistent(store, AGENTIC);
+    store.set_signature_source_enabled(source, false).unwrap();
+    assert!(!store.signature_source(source).unwrap().enabled);
+    assert_consistent(store, source);
 
     // Nothing of the other sources changed.
-    assert_eq!(other_sources(store, AGENTIC), others);
+    assert_eq!(other_sources(store, source), others);
 }
 
 fn indicator_key(list_id: &str, kind: IndicatorKind, indicator: &str) -> TruncationKey {

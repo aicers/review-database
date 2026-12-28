@@ -49,7 +49,16 @@ Completing a Semi-supervised Engine document adds the missing
 An engine that reads a completed document must know all eight sections. Explicit
 `enabled = false` values are preserved.
 
+Completion also adds `[detection_models.snort_signature]` with `enabled = true`.
+An engine that reads a completed document must know this section too. An explicit
+`enabled = false` is preserved.
+
 ## Stored Data Compatibility
+
+The upgrade to `review-protocol` 0.62.0 adds `dropped_records` and `script_content`
+to stored signature status reports (`SignatureStatus.report`). Reports stored
+with 0.61.0 no longer decode. The stored bytes of existing detection-event models
+are unchanged.
 
 The upgrade to `review-protocol` 0.61.0 changes the stored forms of
 `Kerberoasting` detections and signature status reports. Previously stored rows

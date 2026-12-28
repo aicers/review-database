@@ -1671,8 +1671,8 @@ fn iterator_skips_unknown_detection_models() {
     let valid = db.put(&event_at_nanos(2_000_000_000), &stamp()).unwrap();
     let value = db.inner.get(valid.to_be_bytes()).unwrap().unwrap();
 
-    // Model 56 is the first number review-protocol has not assigned.
-    for model in [56_i128, 9999, i128::from(u32::MAX)] {
+    // Model 57 is the first number review-protocol has not assigned.
+    for model in [57_i128, 9999, i128::from(u32::MAX)] {
         let key = (1_000_000_000_i128 << 64) | (model << 32);
         db.put_raw(&key.to_be_bytes(), &value);
     }
@@ -2950,4 +2950,59 @@ fn listed_logon_source_negative_zeros_have_identical_stored_bytes() {
             );
         }
     }
+}
+
+#[test]
+fn snort_signature_survives_reopen_restore_and_filtering() {
+    use review_protocol::types::{SignatureMatchDetail, SignatureSource};
+
+    let mut event = raw_event_event(
+        time(),
+        SENSOR,
+        http_body(ip("192.0.2.1"), ip("198.51.100.1")),
+    );
+    event.detection_model = DetectionModel::SnortSignature;
+    event.category = None;
+    event.detail = Detail::SnortSignature(SignatureMatchDetail {
+        source: SignatureSource::SnortCommunity,
+        source_version: "2026-12-01".to_owned(),
+        converter_version: "1.0.0".to_owned(),
+        rule_id: "1000001".to_owned(),
+        rule_revision: Some("2".to_owned()),
+        rule_title: "Suspicious HTTP request".to_owned(),
+        classification: None,
+        techniques: Vec::new(),
+        severity: "Major".to_owned(),
+        author: None,
+        matched_fields: vec!["uri".to_owned()],
+        home_net_fallback: false,
+        event_channel: None,
+        event_id: None,
+    });
+    event.validate().unwrap();
+    assert_survive_a_reopen_and_a_restore(std::slice::from_ref(&event));
+
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    db.put(&conn_event("192.0.2.1", "198.51.100.1"), &stamp())
+        .unwrap();
+    db.put(&event, &stamp()).unwrap();
+    let mut filter = EventFilter::new(
+        None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None, None, None,
+    );
+    filter.detection_models = Some(vec![DetectionModel::SnortSignature]);
+    let found: Vec<_> = db
+        .read_by_arrival(&filter, None, usize::MAX, usize::MAX)
+        .unwrap()
+        .events
+        .into_iter()
+        .map(|(_, record)| record.into_parts().0)
+        .collect();
+    assert_eq!(found, [event]);
+    let mut counts = HashMap::new();
+    for (_, record) in records(&db) {
+        record.count_detection_model(&mut counts, &filter).unwrap();
+    }
+    assert_eq!(counts, HashMap::from([(DetectionModel::SnortSignature, 1)]));
 }
