@@ -1870,6 +1870,94 @@ fn status_rows(store: &Store) -> usize {
 }
 
 #[test]
+fn logon_status_blocks_survive_reopening_and_restore() {
+    use review_protocol::types::{
+        KerberoastingStatus, ListedAddressLogonStatus, RoastedAccountLogonStatus,
+    };
+
+    let TestStore {
+        _permit,
+        mut store,
+        _db_dir: db,
+        _backup_dir: backup,
+    } = setup_store();
+    crate::write_version_markers(
+        db.path(),
+        backup.path(),
+        crate::migration::DATABASE_FORMAT_VERSION,
+    )
+    .unwrap();
+    let node = insert_node(&store, "node");
+    let mut expected = Vec::new();
+    // Every combination of optional blocks, with ordinary, zero and maximum counts.
+    for mask in 0_u8..8 {
+        for count in [0, 17, u64::MAX] {
+            let mut report = report(Vec::new());
+            report.kerberoasting = (mask & 1 != 0).then_some(KerberoastingStatus {
+                reported_services_evicted: count,
+            });
+            report.listed_address_logon = (mask & 2 != 0).then_some(ListedAddressLogonStatus {
+                reported_sources_evicted: count,
+                dropped_queue_full: count.saturating_sub(1),
+                dropped_expired: count.saturating_sub(2),
+            });
+            report.roasted_account_logon = (mask & 4 != 0).then_some(RoastedAccountLogonStatus {
+                addresses_evicted: count,
+                account_marks_evicted: count.saturating_sub(1),
+                address_details_evicted: count.saturating_sub(2),
+                settled_addresses_evicted: count.saturating_sub(3),
+                watched_accounts_evicted: count.saturating_sub(4),
+                ticket_requesters_evicted: count.saturating_sub(5),
+                logons_without_host_name: count.saturating_sub(6),
+                dropped_queue_full: count.saturating_sub(7),
+                dropped_expired: count.saturating_sub(8),
+            });
+            let key = format!("status-{mask}-{count}");
+            let mut agent = agent(&key, AgentKind::SemiSupervised);
+            agent.node_id = node.id;
+            store.agents_map().put(&agent).unwrap();
+            let instance = instance(node.id, &key);
+            let status = SignatureStatus {
+                report,
+                received_at: at(10),
+            };
+            store
+                .set_signature_status_report(&instance, &status.report, status.received_at)
+                .unwrap();
+            assert_eq!(
+                store.signature_status(&instance).unwrap(),
+                Some(status.clone())
+            );
+            expected.push((instance, status));
+        }
+    }
+    store.backup(true, 1).unwrap();
+    drop(store);
+    let mut store = Store::new(db.path(), backup.path(), None).unwrap();
+    for restore in [false, true] {
+        if restore {
+            for (instance, _) in &expected {
+                store
+                    .set_signature_status_report(instance, &report(Vec::new()), at(20))
+                    .unwrap();
+            }
+            store.restore_from_backup(1).unwrap();
+        }
+        for (instance, status) in &expected {
+            assert_eq!(
+                store.signature_status(instance).unwrap().as_ref(),
+                Some(status)
+            );
+        }
+        let statuses = store.signature_statuses().unwrap();
+        assert_eq!(statuses.len(), expected.len());
+        for entry in &expected {
+            assert!(statuses.contains(entry));
+        }
+    }
+}
+
+#[test]
 fn status_report_preserves_every_truncation_origin_and_sums_them_daily() {
     let t = setup_store();
     let store = &t.store;

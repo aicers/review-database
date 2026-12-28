@@ -623,6 +623,10 @@ fn without_negative_zeros(event: &DetectionEvent) -> Cow<'_, DetectionEvent> {
         Detail::LargeOutboundTransfer(detail) | Detail::NewDestinationUpload(detail) => {
             is_negative_zero(detail.destination.internal_share)
         }
+        Detail::ListedAddressLogon(detail) => detail
+            .sources
+            .iter()
+            .any(|source| is_negative_zero(source.list_score)),
         Detail::EmergingPattern(detail) => emerging_pattern_has_negative_zero(detail),
         Detail::TimeSeriesFirstSeen(detail) => is_negative_zero(detail.value),
         _ => false,
@@ -681,6 +685,11 @@ fn without_negative_zeros(event: &DetectionEvent) -> Cow<'_, DetectionEvent> {
         }
         Detail::LargeOutboundTransfer(detail) | Detail::NewDestinationUpload(detail) => {
             detail.destination.internal_share = positive_zero(detail.destination.internal_share);
+        }
+        Detail::ListedAddressLogon(detail) => {
+            for source in &mut detail.sources {
+                source.list_score = positive_zero(source.list_score);
+            }
         }
         Detail::EmergingPattern(detail) => positive_zero_emerging_pattern(detail),
         Detail::TimeSeriesFirstSeen(detail) => {

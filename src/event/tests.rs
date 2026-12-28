@@ -2708,3 +2708,236 @@ fn connection_detail_negative_zeros_encode_as_positive_zeros() {
         );
     }
 }
+
+/// The changed Kerberoasting detail and both logon details, with empty and
+/// filled collections, optional values, both address families and full counts.
+#[allow(clippy::too_many_lines)]
+fn logon_model_events() -> Vec<DetectionEvent> {
+    use review_protocol::types::{
+        KerberoastingDetail, ListedAddressLogonDetail, ListedLogonSource, LogonCount, LogonKind,
+        LogonsByKind, RequestedService, RoastedAccountLogonDetail, ServiceBurst, TicketRequester,
+    };
+
+    let mut events = Vec::new();
+    for filled in [false, true] {
+        let kerberos = KerberoastingDetail {
+            dc_endpoint_ids: vec![uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2)],
+            account: "user@example.test".to_owned(),
+            services: u64::MAX,
+            services_requested: if filled {
+                vec![
+                    RequestedService {
+                        name: "service-a".to_owned(),
+                        first_time: -123,
+                        encryption_type: Some("type-a".to_owned()),
+                        reported_before: true,
+                    },
+                    RequestedService {
+                        name: "service-b".to_owned(),
+                        first_time: 456,
+                        encryption_type: None,
+                        reported_before: false,
+                    },
+                ]
+            } else {
+                Vec::new()
+            },
+            burst: ServiceBurst {
+                start: -789,
+                services: u64::MAX,
+                new_services: u64::MAX - 1,
+            },
+            history_since: -987,
+            encryption_types: vec!["type-a".to_owned(), "type-b".to_owned()],
+            truncated: u64::MAX,
+        };
+        let sources = ["198.51.100.9", "2001:db8::9"]
+            .into_iter()
+            .map(|addr| ListedLogonSource {
+                ip: ip(addr),
+                first_time: -123,
+                last_time: 456,
+                logons: u64::MAX,
+                list_id: format!("list-{addr}"),
+                list_name: format!("name-{addr}"),
+                list_score: 0.75,
+                indicator: addr.to_owned(),
+            })
+            .collect();
+        let listed = ListedAddressLogonDetail {
+            account: "user".to_owned(),
+            logon_kind: if filled {
+                LogonKind::Ssh
+            } else {
+                LogonKind::Windows
+            },
+            sources,
+            sources_total: u64::MAX,
+            truncated: u64::MAX,
+        };
+        let count = LogonCount {
+            count: u64::MAX,
+            first_time: -321,
+            last_time: 654,
+        };
+        let roasted = RoastedAccountLogonDetail {
+            account: "user".to_owned(),
+            domains: vec!["example.test".to_owned(), "other.test".to_owned()],
+            logons_by_kind: LogonsByKind {
+                windows: (!filled).then_some(count.clone()),
+                kerberos: filled.then_some(count),
+            },
+            endpoint_ids: vec![uuid::Uuid::from_u128(3), uuid::Uuid::from_u128(4)],
+            endpoints_total: u64::MAX,
+            first_time: -321,
+            last_time: 654,
+            requests: if filled {
+                ["192.0.2.9", "2001:db8::19"]
+                    .into_iter()
+                    .map(|addr| TicketRequester {
+                        account: format!("requester-{addr}"),
+                        client: ip(addr),
+                        first_time: -999,
+                        last_time: 888,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            requests_truncated: filled,
+            same_client: filled,
+            truncated: u64::MAX,
+        };
+        let mut target = endpoint(&["192.0.2.1", "2001:db8::1"], None);
+        if let PrimarySubject::Endpoint { role, .. } = &mut target {
+            *role = ThreatRole::Target;
+        }
+        for (primary, detail, kind, category) in [
+            (
+                host("192.0.2.1"),
+                Detail::Kerberoasting(kerberos),
+                RawEventKind::WindowsEventLog,
+                review_protocol::types::EventCategory::CredentialAccess,
+            ),
+            (
+                target,
+                Detail::ListedAddressLogon(listed),
+                if filled {
+                    RawEventKind::Journald
+                } else {
+                    RawEventKind::WindowsEventLog
+                },
+                review_protocol::types::EventCategory::InitialAccess,
+            ),
+            (
+                host("2001:db8::1"),
+                Detail::RoastedAccountLogon(roasted),
+                RawEventKind::WindowsEventLog,
+                review_protocol::types::EventCategory::LateralMovement,
+            ),
+        ] {
+            let mut event = subject_event(primary, vec![related("198.51.100.9", Source)]);
+            event.time = at(1_700_000_000_000_000_000 + i64::try_from(events.len()).unwrap());
+            event.detection_model = detail.detection_model();
+            event.detail = detail;
+            event.raw_event_kind = kind;
+            event.category = Some(category);
+            events.push(event);
+        }
+    }
+    events
+}
+
+#[test]
+fn logon_models_survive_reopen_and_restore() {
+    assert_survive_a_reopen_and_a_restore(&logon_model_events());
+}
+
+#[test]
+fn logon_models_round_trip_and_filter_by_model() {
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    let events = logon_model_events();
+    for event in &events {
+        db.put(event, &stamp()).unwrap();
+    }
+    assert_holds(&store, &events);
+    for model in [
+        DetectionModel::Kerberoasting,
+        DetectionModel::ListedAddressLogon,
+        DetectionModel::RoastedAccountLogon,
+    ] {
+        let mut filter = EventFilter::new(
+            None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None,
+        );
+        filter.detection_models = Some(vec![model]);
+        let found: Vec<_> = db
+            .read_by_arrival(&filter, None, usize::MAX, usize::MAX)
+            .unwrap()
+            .events
+            .into_iter()
+            .map(|(_, record)| record.into_parts().0)
+            .collect();
+        let expected: Vec<_> = events
+            .iter()
+            .filter(|event| event.detection_model == model)
+            .cloned()
+            .collect();
+        assert_eq!(found, expected);
+        assert_eq!(found.len(), 2);
+    }
+}
+
+#[test]
+fn listed_logon_source_negative_zeros_have_identical_stored_bytes() {
+    use super::record::encode_event;
+
+    for event in logon_model_events()
+        .into_iter()
+        .filter(|event| event.detection_model == DetectionModel::ListedAddressLogon)
+    {
+        // Exercise either source separately and both together.
+        for positions in [&[0][..], &[1][..], &[0, 1][..]] {
+            let mut negative = event.clone();
+            let mut positive = event.clone();
+            for (event, value) in [(&mut negative, -0.0), (&mut positive, 0.0)] {
+                let Detail::ListedAddressLogon(detail) = &mut event.detail else {
+                    panic!("the event has a listed-address logon detail");
+                };
+                for &position in positions {
+                    detail.sources.get_mut(position).unwrap().list_score = value;
+                }
+            }
+            let bytes = encode_event(&negative).unwrap();
+            assert_eq!(bytes, encode_event(&positive).unwrap());
+            let decoded: DetectionEvent = bincode::deserialize(&bytes).unwrap();
+            assert_eq!(decoded, positive);
+            let Detail::ListedAddressLogon(detail) = &decoded.detail else {
+                panic!("the decoded event has a listed-address logon detail");
+            };
+            for &position in positions {
+                assert_eq!(
+                    detail.sources.get(position).unwrap().list_score.to_bits(),
+                    0
+                );
+            }
+            let (_permit, store) = setup_store();
+            let db = store.events();
+            db.put(&negative, &stamp()).unwrap();
+            assert_eq!(records(&db).first().unwrap().1.event(), &positive);
+            assert_eq!(
+                db.put_unless_stored(&positive, &stamp()).unwrap(),
+                PutOutcome::AlreadyStored
+            );
+            let (key, _) = records(&db).into_iter().next().unwrap();
+            let stored_negative = db.inner.get(key.to_be_bytes()).unwrap().unwrap();
+            db.remove_before(Timestamp::MAX).unwrap();
+            let key = db.put(&positive, &stamp()).unwrap();
+            assert_eq!(
+                db.inner.get(key.to_be_bytes()).unwrap().unwrap(),
+                stored_negative
+            );
+        }
+    }
+}
