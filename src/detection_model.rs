@@ -31,7 +31,7 @@ const DETECTION_MODELS: &str = "detection_models";
 const ENABLED: &str = "enabled";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 57] = [
+const ALL_MODELS: [DetectionModel; 58] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -89,6 +89,7 @@ const ALL_MODELS: [DetectionModel; 57] = [
     DetectionModel::ListedAddressLogon,
     DetectionModel::RoastedAccountLogon,
     DetectionModel::SnortSignature,
+    DetectionModel::YaraSignature,
 ];
 
 /// Every event category, in number order.
@@ -115,8 +116,8 @@ const ENABLED_ONLY: &[OperatorValueSpec] = &[OperatorValueSpec {
     kind: OperatorValueKind::Bool { default: true },
 }];
 
-/// The operator values of `EtPolicySignature`: like [`ENABLED_ONLY`], but
-/// off unless an operator turns it on.
+/// The operator values of models like `EtPolicySignature` and `YaraSignature`,
+/// off unless an operator turns them on.
 const DISABLED_BY_DEFAULT: &[OperatorValueSpec] = &[OperatorValueSpec {
     name: ENABLED,
     kind: OperatorValueKind::Bool { default: false },
@@ -1142,6 +1143,20 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                 )
             }
         }
+        DetectionModel::YaraSignature => {
+            const {
+                &DetectionModelProperties {
+                    operator_values: DISABLED_BY_DEFAULT,
+                    ..semi_supervised(
+                        KnownThreat,
+                        &[EventCategory::Execution],
+                        &[RawEventKind::Amsi],
+                        RawEvent,
+                        "Highest score among the matched rules, divided by 100",
+                    )
+                }
+            }
+        }
         DetectionModel::EtPolicySignature => {
             const {
                 &DetectionModelProperties {
@@ -1480,6 +1495,7 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::WindowOutlier => "window_outlier",
         DetectionModel::EtSignature => "et_signature",
         DetectionModel::SnortSignature => "snort_signature",
+        DetectionModel::YaraSignature => "yara_signature",
         DetectionModel::EtPolicySignature => "et_policy_signature",
         DetectionModel::SigmaSignature => "sigma_signature",
         DetectionModel::ThreatFeedMatch => "threat_feed_match",
@@ -2808,7 +2824,7 @@ mod tests {
                     for the account.",
             ),
         ];
-        assert_eq!(ALL_MODELS.len(), 57);
+        assert_eq!(ALL_MODELS.len(), 58);
         for (number, model) in (0_u32..).zip(ALL_MODELS) {
             assert_eq!(u32::from(model), number);
         }
@@ -4555,6 +4571,29 @@ rdp_brute_force.enabled = false
     }
 
     #[test]
+    fn yara_signature_row() {
+        let model = DetectionModel::YaraSignature;
+        assert_eq!(u32::from(model), 57);
+        assert_eq!(ALL_MODELS.get(57), Some(&model));
+        assert_eq!(section_name(model), "yara_signature");
+        assert_eq!(
+            properties(model),
+            &DetectionModelProperties {
+                family: DetectionFamily::KnownThreat,
+                categories: &[EventCategory::Execution],
+                learning_method: LearningMethod::SemiSupervised,
+                raw_event_kinds: &[R::Amsi],
+                primary_subject: PrimarySubjectKind::RawEvent,
+                score_meaning: "Highest score among the matched rules, divided by 100",
+                requires_device_account_identification: false,
+                used_in_triage: true,
+                counted_per_scenario: false,
+                operator_values: ENABLED_FALSE,
+            }
+        );
+    }
+
+    #[test]
     fn signature_rows() {
         assert_eq!(ALL_MODELS.get(23), Some(&DetectionModel::SigmaSignature));
         let rows: [SignatureRow; 5] = [
@@ -4866,6 +4905,44 @@ rdp_brute_force.enabled = false
     }
 
     #[test]
+    fn yara_section_defaults_to_disabled_and_preserves_given_values() {
+        let section = "yara_signature";
+        for (document, enabled) in [
+            (sections_without(&[section]), false),
+            (format!("[detection_models.{section}]\n"), false),
+            (
+                format!("[detection_models.{section}]\nenabled = false\n"),
+                false,
+            ),
+            (
+                format!("[detection_models.{section}]\nenabled = true\n"),
+                true,
+            ),
+        ] {
+            let completed = semi(&document).unwrap();
+            assert_complete(&completed);
+            let parsed: toml::Table = completed.parse().unwrap();
+            let table = parsed
+                .get("detection_models")
+                .and_then(|t| t.get(section))
+                .and_then(toml::Value::as_table)
+                .unwrap();
+            assert_eq!(table.len(), 1);
+            assert_eq!(
+                table.get("enabled").and_then(toml::Value::as_bool),
+                Some(enabled)
+            );
+        }
+        assert_eq!(
+            semi("[detection_models.yara_signature]\nthreshold = 1\n"),
+            Err(DetectionModelsSectionError::UnknownKey {
+                section: section.to_owned(),
+                key: "threshold".to_owned(),
+            })
+        );
+    }
+
+    #[test]
     fn snort_section_completes_and_preserves_disabled_values() {
         let section = "snort_signature";
         for document in [
@@ -4900,6 +4977,7 @@ rdp_brute_force.enabled = false
             ("et_policy_signature", false),
             ("sigma_signature", true),
             ("snort_signature", true),
+            ("yara_signature", false),
         ] {
             let parsed: toml::Table = toml::from_str(&output).unwrap();
             let value = parsed
@@ -5089,7 +5167,7 @@ rdp_brute_force.enabled = false
                 DetectionModel::EmergingPattern,
             ]
         );
-        assert_eq!(semi_models().count(), 45);
+        assert_eq!(semi_models().count(), 46);
     }
 
     #[test]
@@ -5099,7 +5177,7 @@ rdp_brute_force.enabled = false
             .lines()
             .filter(|line| line.starts_with('['))
             .collect();
-        assert_eq!(headers.len(), 45);
+        assert_eq!(headers.len(), 46);
         assert!(!output.contains("label_db_match"));
         assert!(!output.contains("far_outlier"));
         let output = semi("detection_models = {}").unwrap();

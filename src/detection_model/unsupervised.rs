@@ -1515,6 +1515,7 @@ mod tests {
             "listed_address_logon",
             "roasted_account_logon",
             "snort_signature",
+            "yara_signature",
         ] {
             for body in ["", "enabled = true\n"] {
                 let document = format!(

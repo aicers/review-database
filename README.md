@@ -53,7 +53,17 @@ Completion also adds `[detection_models.snort_signature]` with `enabled = true`.
 An engine that reads a completed document must know this section too. An explicit
 `enabled = false` is preserved.
 
+Completion adds `[detection_models.yara_signature]` with `enabled = false`.
+An engine that reads a completed document must know this section, even while
+the model is off. Explicit `true` and `false` values are preserved.
+
 ## Stored Data Compatibility
+
+The upgrade to `review-protocol` 0.63.0 appends optional `yara` scan counts to
+stored signature status reports. Previously stored reports no longer decode.
+There is no migration or reader for their earlier format; format and
+compatibility markers are unchanged. Existing detection-event bytes are
+unchanged.
 
 The upgrade to `review-protocol` 0.62.0 adds `dropped_records` and `script_content`
 to stored signature status reports (`SignatureStatus.report`). Reports stored

@@ -2,6 +2,7 @@
 
 mod attempts;
 mod snort;
+mod yara;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -32,7 +33,8 @@ const SIGMA: SignatureSource = SignatureSource::SigmaHq;
 const EMERGING: SignatureSource = SignatureSource::SigmaHqEmerging;
 const AGENTIC: SignatureSource = SignatureSource::AgenticAttackDetections;
 const SNORT: SignatureSource = SignatureSource::SnortCommunity;
-const ALL_SOURCES: [SignatureSource; 5] = [ET, SIGMA, EMERGING, AGENTIC, SNORT];
+const YARA: SignatureSource = SignatureSource::YaraForge;
+const ALL_SOURCES: [SignatureSource; 6] = [ET, SIGMA, EMERGING, AGENTIC, SNORT, YARA];
 
 const HOG: &str = "hog";
 const OTHER_HOG: &str = "hog-2";
@@ -1846,6 +1848,7 @@ fn report(truncated: Vec<TruncatedCount>) -> SignatureStatusReport {
     SignatureStatusReport {
         dropped_records: Vec::new(),
         script_content: None,
+        yara: None,
         kerberoasting: None,
         listed_address_logon: None,
         roasted_account_logon: None,

@@ -1368,6 +1368,7 @@ fn indicator_report() -> SignatureStatusReport {
     SignatureStatusReport {
         dropped_records: Vec::new(),
         script_content: None,
+        yara: None,
         kerberoasting: None,
         listed_address_logon: None,
         roasted_account_logon: None,
