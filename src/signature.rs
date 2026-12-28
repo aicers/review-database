@@ -432,6 +432,9 @@ pub struct SignatureSnapshotRejection {
 }
 
 /// The last signature status report of an engine instance.
+///
+/// Model count blocks are kept as received, including the distinction between
+/// an absent block and one whose counts are all zero.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SignatureStatus {
     pub report: SignatureStatusReport,

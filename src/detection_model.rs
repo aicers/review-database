@@ -2868,6 +2868,42 @@ mod tests {
     }
 
     #[test]
+    fn logon_sections_complete_existing_documents_and_preserve_disabled_values() {
+        let sections = ["listed_address_logon", "roasted_account_logon"];
+        for document in [
+            sections_without(&sections),
+            format!(
+                "{}\n[detection_models.listed_address_logon]\nenabled = false\n",
+                sections_without(&sections)
+            ),
+            format!(
+                "{}\n[detection_models.roasted_account_logon]\nenabled = false\n",
+                sections_without(&sections)
+            ),
+        ] {
+            let completed = semi(&document).unwrap();
+            assert_complete(&completed);
+            let parsed: toml::Table = completed.parse().unwrap();
+            for section in sections {
+                assert_eq!(
+                    parsed["detection_models"][section]["enabled"].as_bool(),
+                    Some(
+                        !document
+                            .contains(&format!("[detection_models.{section}]\nenabled = false"))
+                    )
+                );
+                assert_eq!(
+                    parsed["detection_models"][section]
+                        .as_table()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
     fn emerging_pattern_properties() {
         let model = DetectionModel::EmergingPattern;
         assert_eq!(section_name(model), "emerging_pattern");
