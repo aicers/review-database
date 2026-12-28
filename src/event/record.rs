@@ -629,6 +629,12 @@ fn without_negative_zeros(event: &DetectionEvent) -> Cow<'_, DetectionEvent> {
             .any(|source| is_negative_zero(source.list_score)),
         Detail::EmergingPattern(detail) => emerging_pattern_has_negative_zero(detail),
         Detail::TimeSeriesFirstSeen(detail) => is_negative_zero(detail.value),
+        Detail::NetworkPasswordSpray(detail) => {
+            detail.usual_level.is_some_and(is_negative_zero)
+                || is_negative_zero(detail.low_per_account_share)
+        }
+        Detail::NetworkPasswordGuessing(detail) => is_negative_zero(detail.per_hour),
+        Detail::AccountEnumeration(detail) => detail.usual_level.is_some_and(is_negative_zero),
         _ => false,
     };
     if !is_negative_zero(event.score) && !detail_has_negative_zero {
@@ -694,6 +700,16 @@ fn without_negative_zeros(event: &DetectionEvent) -> Cow<'_, DetectionEvent> {
         Detail::EmergingPattern(detail) => positive_zero_emerging_pattern(detail),
         Detail::TimeSeriesFirstSeen(detail) => {
             detail.value = positive_zero(detail.value);
+        }
+        Detail::NetworkPasswordSpray(detail) => {
+            detail.usual_level = detail.usual_level.map(positive_zero);
+            detail.low_per_account_share = positive_zero(detail.low_per_account_share);
+        }
+        Detail::NetworkPasswordGuessing(detail) => {
+            detail.per_hour = positive_zero(detail.per_hour);
+        }
+        Detail::AccountEnumeration(detail) => {
+            detail.usual_level = detail.usual_level.map(positive_zero);
         }
         _ => {}
     }

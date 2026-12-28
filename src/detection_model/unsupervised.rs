@@ -1516,6 +1516,13 @@ mod tests {
             "roasted_account_logon",
             "snort_signature",
             "yara_signature",
+            "network_password_spray",
+            "network_password_guessing",
+            "account_enumeration",
+            "network_kerberoasting",
+            "as_rep_roasting",
+            "rogue_ipv6_router",
+            "ipv6_address_conflict",
         ] {
             for body in ["", "enabled = true\n"] {
                 let document = format!(

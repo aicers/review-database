@@ -1108,6 +1108,8 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
             }
         }
         RawEventAttrKind::HostState(attr) => match attr {},
+        RawEventAttrKind::Dhcpv6(attr) => match attr {},
+        RawEventAttrKind::Ndp(attr) => match attr {},
         RawEventAttrKind::Arp(attr) => {
             let RawEventBody::Arp(b) = body else {
                 return None;
@@ -3946,10 +3948,17 @@ mod tests {
     }
 
     #[test]
-    fn host_state_has_no_attributes() {
+    fn kinds_without_a_body_have_no_attributes() {
         assert!(raw_event_attribute(RawEventKind::WindowsEventLog, "Event ID").is_ok());
-        for name in ["Event ID", ""] {
-            assert!(raw_event_attribute(RawEventKind::HostState, name).is_err());
+        assert!(raw_event_attribute(RawEventKind::Dhcp, "VLAN").is_ok());
+        for kind in [
+            RawEventKind::HostState,
+            RawEventKind::Dhcpv6,
+            RawEventKind::Ndp,
+        ] {
+            for name in ["Event ID", "Input Port", "Channel VLAN", "VLAN", ""] {
+                assert!(raw_event_attribute(kind, name).is_err(), "{kind:?} {name}");
+            }
         }
     }
 
@@ -4027,6 +4036,8 @@ mod tests {
         check::<attrievent::attribute::AmsiAttr>(RawEventKind::Amsi);
         check::<attrievent::attribute::EtwAttr>(RawEventKind::Etw);
         check::<attrievent::attribute::HostStateAttr>(RawEventKind::HostState);
+        check::<attrievent::attribute::Dhcpv6Attr>(RawEventKind::Dhcpv6);
+        check::<attrievent::attribute::NdpAttr>(RawEventKind::Ndp);
         check::<attrievent::attribute::Netflow5Attr>(RawEventKind::Netflow5);
         check::<attrievent::attribute::Netflow9Attr>(RawEventKind::Netflow9);
         check::<attrievent::attribute::WindowsEventLogAttr>(RawEventKind::WindowsEventLog);
