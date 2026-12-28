@@ -27,14 +27,24 @@ pub(super) const FIRST_CHANNEL_VLAN: u16 = 1001;
 /// next one.
 pub(super) const FIRST_VLAN: u16 = 2001;
 
-/// The file ID of the [`smb`] body.
+/// The file ID of the SMB bodies.
 const SMB2_FID: [u8; 16] = [
     0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78,
 ];
 
-/// The server GUID of the [`smb`] body.
+/// The server GUID of the SMB bodies.
 const SERVER_GUID: [u8; 16] = [
     0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b, 0x3c, 0x2d, 0x1e, 0x00,
+];
+
+/// The file ID of the pipe of the [`dce_rpc`] body.
+const PIPE_FID: [u8; 16] = [
+    0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0xf1, 0xe2, 0xd3, 0xc4, 0xb5, 0xa6, 0x97, 0x88,
+];
+
+/// The server GUID of the [`dce_rpc`] body.
+const PIPE_SERVER_GUID: [u8; 16] = [
+    0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x60, 0x71, 0x82, 0x93, 0xa4, 0xb5, 0xc6, 0xd7, 0xe8, 0xf9,
 ];
 
 /// Returns an origin with every part filled.
@@ -341,6 +351,10 @@ fn dce_rpc() -> RawEventBody {
         request: texts(&["1:15", "2:16"]),
         omitted_contexts: 358,
         omitted_requests: 359,
+        pipe: "server\\pipe\\winreg".to_string(),
+        session_id: 0x4000_0000_0042,
+        fid: PIPE_FID,
+        server_guid: PIPE_SERVER_GUID,
     })
 }
 
@@ -438,10 +452,10 @@ fn tls() -> RawEventBody {
     })
 }
 
-/// Returns an SMB2 body whose `deleted`, `encrypted` and `continued` are
-/// `flags`, with the largest 64-bit values.
-fn smb_with_flags(flags: [bool; 3]) -> RawEventBody {
-    let [deleted, encrypted, continued] = flags;
+/// Returns an SMB2 body whose `deleted`, `encrypted`, `continued` and
+/// `rename_replaces` are `flags`, with the largest 64-bit values.
+fn smb_with_flags(flags: [bool; 4]) -> RawEventBody {
+    let [deleted, encrypted, continued, rename_replaces] = flags;
     network_body!(Smb {
         command: 5,
         path: "\\\\server\\share".to_string(),
@@ -471,6 +485,12 @@ fn smb_with_flags(flags: [bool; 3]) -> RawEventBody {
         continued: continued,
         previous_session_id: u64::MAX - 3,
         server_guid: SERVER_GUID,
+        min_write_offset: 0x2_0000_0001,
+        set_file_size: 0x1_0000_0002,
+        rename_replaces: rename_replaces,
+        create_options: 0x8000_2003,
+        file_attributes: 0x8000_0024,
+        server_flags: 0x8000_8005,
     })
 }
 
@@ -595,7 +615,7 @@ pub(super) fn network_bodies() -> Vec<RawEventBody> {
         mqtt(),
         ldap(),
         tls(),
-        smb_with_flags([true, false, true]),
+        smb_with_flags([true, false, true, true]),
         nfs(),
         bootp(),
         dhcp(),
@@ -611,18 +631,45 @@ pub(super) fn network_bodies() -> Vec<RawEventBody> {
     bodies
 }
 
-/// Returns the bodies that, with those of [`network_bodies`], tell apart the
-/// flags of the kinds that have several: any two flags of a kind differ in
-/// one of its bodies.
+/// Returns the bodies that, with those of [`network_bodies`] and of
+/// [`unknown_smb_and_dce_rpc`], tell apart the flags of the kinds that have
+/// several: any two flags of a kind differ in one of its bodies.
 pub(super) fn flag_variants() -> Vec<RawEventBody> {
     vec![
         dns_with_flags([false, true, true, false, false, true]),
         dns_with_flags([false, false, false, true, true, true]),
-        smb_with_flags([false, true, true]),
+        smb_with_flags([false, true, true, false]),
     ]
 }
 
-/// A part number or a count of omitted entries of a network body.
+/// Returns an SMB body and a DCE/RPC body whose fields about writes, about the
+/// open and about the pipe all have their unknown value: that of a DCE/RPC
+/// record over TCP.
+pub(super) fn unknown_smb_and_dce_rpc() -> [RawEventBody; 2] {
+    let mut bodies = [smb_with_flags([true, false, false, false]), dce_rpc()];
+    for body in &mut bodies {
+        match body {
+            RawEventBody::Smb(smb) => {
+                smb.min_write_offset = u64::MAX;
+                smb.set_file_size = u64::MAX;
+                smb.create_options = 0;
+                smb.file_attributes = 0;
+                smb.server_flags = 0;
+            }
+            RawEventBody::DceRpc(rpc) => {
+                rpc.pipe.clear();
+                rpc.session_id = 0;
+                rpc.fid = [0; 16];
+                rpc.server_guid = [0; 16];
+            }
+            other => panic!("neither SMB nor DCE/RPC: {other:?}"),
+        }
+    }
+    bodies
+}
+
+/// A field of a network body that holds a number and stores its unknown value
+/// like any other.
 pub(super) struct NumberField {
     /// The kind whose body has the field.
     pub(super) kind: RawEventKind,
@@ -657,8 +704,9 @@ macro_rules! number_field {
     };
 }
 
-/// Every part number and count of omitted entries.
-pub(super) const NUMBER_FIELDS: [NumberField; 7] = [
+/// Every part number and count of omitted entries, and the numbers of SMB and
+/// DCE/RPC bodies about writes, about the open and about the pipe.
+pub(super) const NUMBER_FIELDS: [NumberField; 13] = [
     number_field!(Ftp, part: u32, "Part Number", 366, 1),
     number_field!(Nfs, part: u32, "Part Number", 401, 1),
     number_field!(DceRpc, omitted_contexts: u64, "Omitted Presentation Contexts", 358, 0),
@@ -666,6 +714,12 @@ pub(super) const NUMBER_FIELDS: [NumberField; 7] = [
     number_field!(Ldap, omitted_operations: u64, "Omitted Operations", 374, 0),
     number_field!(Mqtt, omitted_subscriptions: u64, "Omitted Subscriptions", 346, 0),
     number_field!(Http, omitted_files: u64, "Omitted Files", 333, 0),
+    number_field!(DceRpc, session_id: u64, "Session ID", 0x4000_0000_0042, 0),
+    number_field!(Smb, min_write_offset: u64, "Lowest Write Offset", 0x2_0000_0001, u64::MAX),
+    number_field!(Smb, set_file_size: u64, "New File Size", 0x1_0000_0002, u64::MAX),
+    number_field!(Smb, create_options: u32, "Create Options", 0x8000_2003, 0),
+    number_field!(Smb, file_attributes: u32, "File Attributes", 0x8000_0024, 0),
+    number_field!(Smb, server_flags: u32, "Server Flags", 0x8000_8005, 0),
 ];
 
 /// Returns the filled body of `kind`.

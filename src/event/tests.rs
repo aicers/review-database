@@ -31,6 +31,7 @@ use crate::{
 };
 
 mod account_ipv6;
+mod smb;
 
 fn event_at_nanos(nanos: i64) -> DetectionEvent {
     raw_event_event(
@@ -322,30 +323,29 @@ fn ftp_refused_logins_survive_a_reopen_and_a_restore() {
     assert_survive_a_reopen_and_a_restore(&events);
 }
 
-/// Returns bodies of the six kinds with a part number or counts of omitted
-/// entries: for each such field, the filled body and that body with only the
-/// field at its unknown value and at its maximum.
+/// Returns bodies of the kinds with [`NUMBER_FIELDS`], all different: for each
+/// such field, the filled body and that body with only the field at its unknown
+/// value and at its maximum.
 fn bodies_with_number_fields() -> Vec<RawEventBody> {
     let mut bodies = Vec::new();
     for field in &NUMBER_FIELDS {
-        // `DceRpc` has two of the fields, but one filled body.
-        if !bodies.contains(&body_of(field.kind)) {
-            bodies.push(body_of(field.kind));
-        }
-        for value in [field.unknown, field.max] {
+        for value in [field.filled, field.unknown, field.max] {
             let mut body = body_of(field.kind);
             (field.set)(&mut body, value);
-            bodies.push(body);
+            // A kind with several of the fields has one filled body, and the
+            // unknown value of a field can be its maximum.
+            if !bodies.contains(&body) {
+                bodies.push(body);
+            }
         }
     }
     bodies
 }
 
-/// Part numbers and counts of omitted entries are returned as received,
-/// whatever they hold, also after the store is reopened and after a backup is
-/// restored.
+/// Numbers that can be unknown are returned as received, whatever they hold,
+/// also after the store is reopened and after a backup is restored.
 #[test]
-fn part_numbers_and_omitted_counts_survive_a_reopen_and_a_restore() {
+fn number_fields_survive_a_reopen_and_a_restore() {
     let mut events: Vec<_> = bodies_with_number_fields()
         .into_iter()
         .map(|body| raw_event_event(time(), SENSOR, body))
@@ -359,10 +359,10 @@ fn part_numbers_and_omitted_counts_survive_a_reopen_and_a_restore() {
     assert_survive_a_reopen_and_a_restore(&events);
 }
 
-/// Events that differ only in a part number or a count of omitted entries are
-/// different events, and each is stored once.
+/// Events that differ only in one of [`NUMBER_FIELDS`] are different events, and
+/// each is stored once.
 #[test]
-fn put_unless_stored_tells_apart_part_numbers_and_omitted_counts() {
+fn put_unless_stored_tells_apart_number_fields() {
     let (_permit, store) = setup_store();
     let db = store.events();
     let mut bodies = bodies_with_number_fields();
@@ -1673,8 +1673,8 @@ fn iterator_skips_unknown_detection_models() {
     let valid = db.put(&event_at_nanos(2_000_000_000), &stamp()).unwrap();
     let value = db.inner.get(valid.to_be_bytes()).unwrap().unwrap();
 
-    // Models 9 and 65 are the first numbers review-protocol has not assigned.
-    for model in [9_i128, 65, 9999, i128::from(u32::MAX)] {
+    // Models 9 and 67 are the first numbers review-protocol has not assigned.
+    for model in [9_i128, 67, 9999, i128::from(u32::MAX)] {
         let key = (1_000_000_000_i128 << 64) | (model << 32);
         db.put_raw(&key.to_be_bytes(), &value);
     }
@@ -2565,6 +2565,7 @@ fn connection_model_events() -> Vec<DetectionEvent> {
             previous_max: 5,
             source_first_seen: -789,
             target_limit_reached: filled,
+            uploaded_file: None,
             repeated: filled,
             suppressed_detections: 13,
             truncated_related_ips: 11,

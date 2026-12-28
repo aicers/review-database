@@ -1304,6 +1304,10 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 )),
                 DceRpcAttr::OmittedContexts => AttrValue::UInt(b.omitted_contexts),
                 DceRpcAttr::OmittedRequests => AttrValue::UInt(b.omitted_requests),
+                DceRpcAttr::Pipe => AttrValue::String(&b.pipe),
+                DceRpcAttr::SessionId => AttrValue::UInt(b.session_id),
+                DceRpcAttr::Fid => hex_text(&b.fid),
+                DceRpcAttr::ServerGuid => hex_text(&b.server_guid),
             })
         }
         RawEventAttrKind::Ftp(attr) => {
@@ -1451,6 +1455,12 @@ pub(super) fn attr_value(body: &RawEventBody, attr: RawEventAttrKind) -> Option<
                 SmbAttr::Continued => AttrValue::Bool(b.continued),
                 SmbAttr::PreviousSessionId => AttrValue::UInt(b.previous_session_id),
                 SmbAttr::ServerGuid => hex_text(&b.server_guid),
+                SmbAttr::MinWriteOffset => AttrValue::UInt(b.min_write_offset),
+                SmbAttr::SetFileSize => AttrValue::UInt(b.set_file_size),
+                SmbAttr::RenameReplaces => AttrValue::Bool(b.rename_replaces),
+                SmbAttr::CreateOptions => AttrValue::UInt(b.create_options.into()),
+                SmbAttr::FileAttributes => AttrValue::UInt(b.file_attributes.into()),
+                SmbAttr::ServerFlags => AttrValue::UInt(b.server_flags.into()),
             })
         }
         RawEventAttrKind::Nfs(attr) => {
