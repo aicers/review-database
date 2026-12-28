@@ -2872,9 +2872,11 @@ fn logon_models_round_trip_and_filter_by_model() {
             None, None, None, None, None,
         );
         filter.detection_models = Some(vec![model]);
-        let found: Vec<_> = records(&db)
+        let found: Vec<_> = db
+            .read_by_arrival(&filter, None, usize::MAX, usize::MAX)
+            .unwrap()
+            .events
             .into_iter()
-            .filter(|(_, record)| record.matches(&filter).unwrap().0)
             .map(|(_, record)| record.into_parts().0)
             .collect();
         let expected: Vec<_> = events
