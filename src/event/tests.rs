@@ -1671,8 +1671,8 @@ fn iterator_skips_unknown_detection_models() {
     let valid = db.put(&event_at_nanos(2_000_000_000), &stamp()).unwrap();
     let value = db.inner.get(valid.to_be_bytes()).unwrap().unwrap();
 
-    // Model 57 is the first number review-protocol has not assigned.
-    for model in [57_i128, 9999, i128::from(u32::MAX)] {
+    // Model 58 is the first number review-protocol has not assigned.
+    for model in [58_i128, 9999, i128::from(u32::MAX)] {
         let key = (1_000_000_000_i128 << 64) | (model << 32);
         db.put_raw(&key.to_be_bytes(), &value);
     }
@@ -3005,4 +3005,142 @@ fn snort_signature_survives_reopen_restore_and_filtering() {
         record.count_detection_model(&mut counts, &filter).unwrap();
     }
     assert_eq!(counts, HashMap::from([(DetectionModel::SnortSignature, 1)]));
+}
+
+/// Script bytes and rule attribution remain intact, including full-sized
+/// content and minimal lists. These names and scripts are synthetic fixtures.
+fn yara_events() -> Vec<DetectionEvent> {
+    use review_protocol::types::{
+        EventCategory, SignatureSource, YaraMatchedRule, YaraMatchedString, YaraRulesByAuthor,
+        YaraSignatureDetail,
+    };
+
+    let mut events = Vec::new();
+    for binary in [false, true] {
+        for full_rules in [false, true] {
+            let mut body = super::fixture::amsi_body();
+            body.content_state = "full".to_owned();
+            body.content_text = (!binary).then(|| {
+                let script = "Write-Output 'synthetic fixture'\n";
+                format!("{script}{}", " ".repeat(128 * 1024 - script.len()))
+            });
+            body.content_bytes = binary.then(|| {
+                [0x00, 0x7f, 0x80, 0xff]
+                    .into_iter()
+                    .cycle()
+                    .take(128 * 1024)
+                    .collect()
+            });
+            body.original_size = 128 * 1024;
+            let sensor = body.endpoint.endpoint_id.to_string();
+            let truncated = body.truncated;
+            let mut event = raw_event_event(
+                at(i64::try_from(events.len()).unwrap()),
+                &sensor,
+                RawEventBody::Amsi(body),
+            );
+            event.detection_model = DetectionModel::YaraSignature;
+            event.category = Some(EventCategory::Execution);
+            event.score = if full_rules { 1.0 } else { 0.0 };
+            event.detail = Detail::YaraSignature(YaraSignatureDetail {
+                source: SignatureSource::YaraForge,
+                source_version: "synthetic-1".to_owned(),
+                converter_version: "1.0.0".to_owned(),
+                rules: (0..if full_rules { 16 } else { 1 })
+                    .map(|i| YaraMatchedRule {
+                        id: format!("SyntheticRule{i:02}"),
+                        title: format!("Synthetic script match {i}"),
+                        author: format!("Synthetic Author {}", i % 3),
+                        severity: if full_rules { "Major" } else { "Informational" }.to_owned(),
+                        score: full_rules.then_some(100),
+                        reference: full_rules.then(|| "https://example.org/reference".to_owned()),
+                        license_url: "https://example.org/license".to_owned(),
+                        strings: (0..if full_rules { 8 } else { 0 })
+                            .map(|n| YaraMatchedString {
+                                name: format!("$synthetic{n}"),
+                                offset: n * 100,
+                                length: n + 1,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                other_rules: (0..if full_rules { 3 } else { 0 })
+                    .map(|i| YaraRulesByAuthor {
+                        author: format!("Other Synthetic Author {i}"),
+                        ids: vec![format!("SyntheticOther{i}a"), format!("SyntheticOther{i}b")],
+                    })
+                    .collect(),
+                omitted_rules: if full_rules { u64::MAX } else { 0 },
+                scanned_bytes: 128 * 1024,
+                truncated,
+                endpoint_cap_reached: full_rules,
+            });
+            event.validate().unwrap();
+            events.push(event);
+        }
+    }
+    events
+}
+
+#[test]
+fn yara_signatures_survive_reopen_restore_and_model_filtering() {
+    let events = yara_events();
+    assert_survive_a_reopen_and_a_restore(&events);
+
+    let (_permit, store) = setup_store();
+    let db = store.events();
+    db.put(&conn_event("192.0.2.1", "198.51.100.1"), &stamp())
+        .unwrap();
+    for event in &events {
+        db.put(event, &stamp()).unwrap();
+    }
+    let mut filter = EventFilter::new(
+        None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+        None, None, None, None,
+    );
+    filter.detection_models = Some(vec![DetectionModel::YaraSignature]);
+    let found: Vec<_> = db
+        .read_by_arrival(&filter, None, usize::MAX, usize::MAX)
+        .unwrap()
+        .events
+        .into_iter()
+        .map(|(_, record)| record.into_parts().0)
+        .collect();
+    assert_eq!(found, events);
+    let mut counts = HashMap::new();
+    for (_, record) in records(&db) {
+        record.count_detection_model(&mut counts, &filter).unwrap();
+    }
+    assert_eq!(counts, HashMap::from([(DetectionModel::YaraSignature, 4)]));
+}
+
+#[test]
+fn yara_signature_storage_preserves_detail_beyond_producer_limits() {
+    let mut event = yara_events().into_iter().next().unwrap();
+    let Detail::YaraSignature(detail) = &mut event.detail else {
+        panic!("the fixture contains a YaraSignature detail");
+    };
+    let mut rule = detail.rules.first().unwrap().clone();
+    rule.title = "synthetic title ".repeat(32);
+    rule.strings = (0..9)
+        .map(|offset| review_protocol::types::YaraMatchedString {
+            name: format!("$synthetic{offset}"),
+            offset,
+            length: 1,
+        })
+        .collect();
+    detail.rules = (0..17)
+        .rev()
+        .map(|i| review_protocol::types::YaraMatchedRule {
+            id: format!("SyntheticRule{i:02}"),
+            ..rule.clone()
+        })
+        .collect();
+    detail.other_rules = vec![review_protocol::types::YaraRulesByAuthor {
+        author: "Synthetic Author ".repeat(4096),
+        ids: vec!["SyntheticOther".to_owned()],
+    }];
+    // The engine owns these limits; storage keeps the detail verbatim.
+    event.validate().unwrap();
+    assert_survive_a_reopen_and_a_restore(&[event]);
 }
