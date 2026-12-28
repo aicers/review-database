@@ -539,6 +539,7 @@ fn summaries_of_two_customers_are_not_merged() {
         [(CUSTOMER, at(26), at(26)), of_other],
         "the lease of CUSTOMER alone stays as it is"
     );
+    drop(f);
 
     // An old slot replaces the folded summary.
     let f = moved();
@@ -548,6 +549,7 @@ fn summaries_of_two_customers_are_not_merged() {
     assert!(f.summary_times().contains(&of_other));
     assert!(!f.summary_times().contains(&(CUSTOMER, at(1), at(2))));
     assert_eq!(f.pending_times(), [of_other]);
+    drop(f);
 
     // An observation of the earlier customer folded late leaves it alone.
     let f = moved();
@@ -738,6 +740,7 @@ fn a_rename_to_a_name_another_customer_had_starts_it_anew() {
     assert_eq!(f.sensor_state(GONE).first_cursor_time, Some(MOVE));
     assert_eq!(f.row(GONE, Kind::DnsName).unwrap().cursor, BORDER);
     assert_eq!(f.sensor_state(C).epoch, before_c);
+    drop(f);
 
     // A name of its own takes the history of the old one, and so is one that
     // moved, without rows.
@@ -1169,6 +1172,7 @@ fn a_store_and_a_cursor_read_racing_a_move_follow_it() {
         f.row(C, Kind::DnsName),
         Some(CursorRow::at(BORDER).unwrap())
     );
+    drop(f);
 
     let f = setup();
     set_before_commit_hook(Box::new(|db| give_c_to(db, Via::Update, OTHER, MOVE)));

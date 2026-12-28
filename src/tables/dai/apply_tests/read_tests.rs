@@ -867,6 +867,7 @@ fn pending_expiry_moves_the_resolver_point_and_a_later_store_does_not() {
     f.enqueue(A, &dns("later.example", "10.0.0.5"), m(1), m(1));
     assert_eq!(f.resolver_point(A), None);
     assert_eq!(cause(m(6)), None);
+    drop(f);
 
     // Retention moves a point it alone held back to "caught up".
     let f = setup();

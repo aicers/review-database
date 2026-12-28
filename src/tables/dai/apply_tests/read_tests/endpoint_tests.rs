@@ -978,6 +978,7 @@ fn an_operators_endpoint_is_not_detached() {
     w.take_turns(&[1, 2, 1, 2], &same, 8);
     let row = w.dispute(&smbios(1));
     assert_eq!((row.state, row.version, row.last), (Dismissed, 2, m(11)));
+    drop(w);
 
     // The one enrolled earlier is placed: the other leaves.
     let mut w = world();
@@ -1065,6 +1066,7 @@ fn a_new_value_another_device_holds_stays_and_is_disputed_only_by_its_endpoint()
     assert_eq!(w.feed_rows()[0].0, m(5));
     assert_eq!(w.ids(two), BTreeSet::from([mac_id(2), endpoint_id(2)]));
     assert!(w.ids(one).contains(&smbios(1)));
+    drop(w);
 
     // The endpoint of the device has another SMBIOS identifier.
     let mut w = world();
@@ -1074,6 +1076,7 @@ fn a_new_value_another_device_holds_stays_and_is_disputed_only_by_its_endpoint()
     w.reported(2, hw(1, Some(2)), m(5));
     assert_eq!(w.disputes(), BTreeMap::new());
     assert!(w.ids(one).contains(&machine(1)));
+    drop(w);
 
     // The device holds the value without an endpoint that has it.
     let mut w = world();
@@ -1630,6 +1633,7 @@ fn a_merge_or_split_racing_the_processing_sees_what_it_did() {
     merge_in(&w.dai(), two, &[one]).unwrap();
     assert_eq!((w.device_of(1), w.device_of(2)), (Some(two), Some(two)));
     assert!(w.ids(two).contains(&endpoint_id(2)));
+    drop(w);
 
     // The split leaves the hardware the endpoint linked meanwhile has too.
     let (w, [one, _]) = before_link();

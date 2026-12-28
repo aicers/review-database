@@ -931,6 +931,7 @@ fn a_settings_save_and_an_evaluation_do_not_cross() {
     assert_eq!(f.feed(), feed);
     assert_eq!(f.alert(&open), (1, None));
     assert_eq!(f.alert(&counting), (1, None));
+    drop(f);
 
     // The evaluation commits first: the save deletes what it wrote.
     let (f, _, counting) = with_alerts();
@@ -962,6 +963,7 @@ fn a_site_removal_and_an_evaluation_do_not_cross() {
         .map(|row| row.1)
         .collect();
     assert_eq!(sites, [open]);
+    drop(f);
 
     // The evaluation commits first.
     let (f, _, removed) = with_alerts();

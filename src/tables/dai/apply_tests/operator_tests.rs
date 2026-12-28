@@ -1642,6 +1642,7 @@ fn a_refusal_decided_before_a_concurrent_commit_is_retried() {
         f.import(row("asset-1", &[1, 2])),
         DaiImportOutcome::Attached { device: first }
     );
+    drop(f);
     // An operation's refusal is checked the same way: the asset id of the
     // device to merge conflicts when read, and a split moves it off before
     // the refusal commits.

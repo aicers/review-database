@@ -577,6 +577,7 @@ fn an_observation_counts_without_a_device_or_an_account() {
         row("10.1.0.0/24", Evidence::Logon, 1),
     ];
     assert_eq!(f.range_counts(), expected);
+    drop(f);
 
     // The daily cap refuses these accounts.
     let f = fixture();
@@ -706,6 +707,7 @@ fn only_a_server_counts_its_addresses() {
     let f = fixture();
     f.put_interfaces(WIN, &[ethernet("10.1.0.1")], NOON);
     assert_eq!(f.addrs(), Vec::<String>::new());
+    drop(f);
 
     // Linux, by its interfaces, whatever its os table says.
     let wifi = (Some("wifi"), "10.9.0.1", Some(24), None);

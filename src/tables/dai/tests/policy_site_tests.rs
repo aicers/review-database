@@ -1056,6 +1056,7 @@ fn a_site_write_and_a_concurrent_creation_agree_on_the_site() {
         created.site_history,
         rows(&[(i64::MIN, &default), (at(15, 0), &seoul)])
     );
+    drop(f);
 
     // The site write commits first, and the policy is created in the new site.
     let f = setup();

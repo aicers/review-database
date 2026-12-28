@@ -1006,6 +1006,7 @@ fn a_detachment_a_merge_and_a_split_compute_with_their_own_source() {
     assert_eq!(w.feed_rows(), []);
     w.process(&[1, 2], NOW + 2);
     w.assert_replays_write_nothing(NOW + 2);
+    drop(w);
 
     // A detachment: two endpoints of one hardware that take turns.
     let mut w = ruled();
@@ -1443,6 +1444,7 @@ fn a_table_stored_during_a_computation_is_found_by_the_next_processing() {
     w.process(&[1], m(11));
     assert!(w.values(device).ends_with("s:domain_controller"));
     w.assert_current(device, m(11));
+    drop(w);
 
     let mut w = ruled();
     let device = w.with_endpoint();

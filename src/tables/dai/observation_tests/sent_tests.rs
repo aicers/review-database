@@ -317,6 +317,7 @@ fn turning_device_identification_on_leaves_a_record_gap_up_to_the_cursors() {
     f.set_ends(Some(at(0)), [Some(at(0)), None]);
     switch(&f);
     assert_eq!(f.record_gaps(A), []);
+    drop(f);
     // Turning a kind on, or saving the settings, moves none of the two.
     let f = collecting();
     f.set_ends(Some(at(0)), [Some(at(0)); 2]);

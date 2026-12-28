@@ -827,6 +827,7 @@ fn records_are_released_with_device_identification_off_too() {
     assert_eq!(states, [0, count]);
     f.apply_dc_log(m(2));
     assert_eq!(f.account_list(), ["CORP\\ALICE"]);
+    drop(f);
 
     // By an os table, and nothing else is written.
     let f = directory();
@@ -904,6 +905,7 @@ fn a_release_racing_an_application_or_retention_leaves_every_record_in_one_state
     dai.release_dc_log(CUSTOMER, &[id(DC)], m(5)).unwrap();
     let states = [State::Waiting, State::Unapplied, State::Applied].map(|s| f.records_in(s));
     assert_eq!(states, [0, 1, 1]);
+    drop(f);
 
     let f = directory();
     f.ticket(&ALICE);
@@ -1101,6 +1103,7 @@ fn a_denial_taken_back_while_host_state_is_turned_on_records_the_confirmation() 
     }));
     f.host_state(true);
     assert_eq!(f.shown(DC2, NOON).unwrap().first_confirmed, Some(SAVED));
+    drop(f);
 
     let f = unrecorded();
     let stored = f.dai().settings(CUSTOMER).unwrap();

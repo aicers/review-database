@@ -1295,9 +1295,11 @@ fn forgetting_a_customer_finds_the_first_entry_stored_between_its_scans() {
 
     let f = forget_during(|f, id| f.move_to(100, id, B));
     assert_eq!(f.history("h"), [(i64::MIN, None), (100, Some(B))]);
+    drop(f);
 
     let f = forget_during(|f, id| f.remove(100, id));
     assert_eq!(f.history("h"), [(i64::MIN, None)]);
+    drop(f);
 
     let f = forget_during(|f, id| {
         f.edit(100, id, |node| *profile(node) = profile_of(B, "h2"));
@@ -1440,6 +1442,8 @@ fn the_range_of_a_removed_sensor_goes_on_until_another_customer_gets_it() {
     assert_eq!(f.sensors(A), gone(None));
     f.put(300, &node(B, "h"));
     assert_eq!(f.sensors(A), gone(Some(300)));
+
+    drop(f);
 
     // The node stays, but without its sensor agent or its applied profile.
     let edits: [fn(&mut Node); 2] = [

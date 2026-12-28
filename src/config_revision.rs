@@ -888,6 +888,7 @@ mod tests {
             );
             assert_eq!(revision(store, node.id, HOG), Some(2), "{name}");
             assert_eq!(record(store, node.id, HOG, 3), None, "{name}");
+            drop(f);
 
             // Status-only and draft-only writes over a stored `config` that
             // fails completion succeed and leave it and its revision as they

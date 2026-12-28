@@ -496,6 +496,7 @@ fn a_session_names_the_current_account_of_its_own_start() {
     f.put(DAI_ACCOUNT_ALIASES, &account_key(CUSTOMER, id(77)), &alias);
     f.records(&[start(Y, NOON - HOUR)]);
     assert_eq!(f.present(At(NOON)), found);
+    drop(f);
 
     // The account of a second start does not count.
     let (f, _) = desk();

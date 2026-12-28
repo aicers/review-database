@@ -1440,6 +1440,7 @@ fn a_bulk_edit_and_a_merge_racing_an_observation_keep_both() {
     assert_eq!(row.tags, ["a"]);
     assert!(row.names.iter().any(|name| name.value == "second"));
     assert_eq!(f.binding("10.0.0.2", m(0)).last_strong, m(15));
+    drop(f);
 
     // A refusal decided before an edit that resolves it is retried.
     let f = setup();
