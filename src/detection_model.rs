@@ -152,6 +152,10 @@ const ARP_DHCP_MISMATCH_VALUES: &[OperatorValueSpec] = &[
         name: "proxy_arp_macs",
         kind: OperatorValueKind::StringList { default: &[] },
     },
+    OperatorValueSpec {
+        name: "site_wide",
+        kind: OperatorValueKind::Bool { default: true },
+    },
 ];
 
 const ROGUE_DHCP_SERVER_VALUES: &[OperatorValueSpec] = &[
@@ -178,6 +182,10 @@ const ROGUE_DHCP_SERVER_VALUES: &[OperatorValueSpec] = &[
     OperatorValueSpec {
         name: "allowed_servers_only",
         kind: OperatorValueKind::Bool { default: false },
+    },
+    OperatorValueSpec {
+        name: "site_wide",
+        kind: OperatorValueKind::Bool { default: true },
     },
 ];
 
@@ -3356,7 +3364,13 @@ mod tests {
                 "0.5 + 0.25 * min(1, n / 10) + 0.25 * min(1, d / 10 minutes), where n is the \
                          group's reply_count (its conflicting ARPs that are replies or gratuitous) and d \
                          is the group's window, from its first to its last event.",
-                vec!["enabled", "learning_days", "role_ips", "proxy_arp_macs"],
+                vec![
+                    "enabled",
+                    "learning_days",
+                    "role_ips",
+                    "proxy_arp_macs",
+                    "site_wide",
+                ],
             ),
             (
                 28,
@@ -3374,6 +3388,7 @@ mod tests {
                     "allowed_servers",
                     "allowed_relayed_servers",
                     "allowed_servers_only",
+                    "site_wide",
                 ],
             ),
         ];
@@ -3386,7 +3401,7 @@ mod tests {
                 .map(|name| OperatorValueSpec {
                     name,
                     kind: match name {
-                        "enabled" => OperatorValueKind::Bool { default: true },
+                        "enabled" | "site_wide" => OperatorValueKind::Bool { default: true },
                         "learning_days" => OperatorValueKind::Integer {
                             min: 1,
                             max: 90,
@@ -3405,6 +3420,8 @@ mod tests {
             assert_eq!(p.primary_subject, subject);
             assert_eq!(p.score_meaning, meaning);
             assert!(!p.requires_device_account_identification);
+            assert!(p.used_in_triage);
+            assert!(!p.counted_per_scenario);
             assert_eq!(p.operator_values, values);
         }
     }
@@ -3415,13 +3432,15 @@ mod tests {
          enabled = true\n\
          learning_days = 14\n\
          role_ips = []\n\
-         proxy_arp_macs = []\n";
+         proxy_arp_macs = []\n\
+         site_wide = true\n";
         let rogue = "[detection_models.rogue_dhcp_server]\n\
          enabled = true\n\
          learning_days = 14\n\
          allowed_servers = []\n\
          allowed_relayed_servers = []\n\
-         allowed_servers_only = false\n";
+         allowed_servers_only = false\n\
+         site_wide = true\n";
         let empty = semi("").unwrap();
         assert!(empty.contains(&format!(
             "{arp}\n{rogue}\n[detection_models.host_logon_brute_force]\n"
@@ -3440,7 +3459,8 @@ mod tests {
                  role_ips = ['anything', '']\n\
                  enabled = true\n\
                  learning_days = 14\n\
-                 proxy_arp_macs = []\n",
+                 proxy_arp_macs = []\n\
+                 site_wide = true\n",
             ),
             (
                 "[detection_models.rogue_dhcp_server]\n\
@@ -3452,7 +3472,8 @@ mod tests {
                  learning_days = 90\n\
                  allowed_servers = ['not an IP']\n\
                  enabled = true\n\
-                 allowed_relayed_servers = []\n",
+                 allowed_relayed_servers = []\n\
+                 site_wide = true\n",
             ),
         ] {
             let output = semi(document).unwrap();
@@ -3464,13 +3485,15 @@ mod tests {
          learning_days = 1\n\
          role_ips = ['?']\n\
          proxy_arp_macs = ['invalid MAC']\n\
+         site_wide = true\n\
          \n\
          [detection_models.rogue_dhcp_server]\n\
          enabled = false\n\
          learning_days = 90\n\
          allowed_servers = ['']\n\
          allowed_relayed_servers = ['sensor|arbitrary']\n\
-         allowed_servers_only = true\n";
+         allowed_servers_only = true\n\
+         site_wide = true\n";
         let output = semi(custom).unwrap();
         assert!(output.starts_with(custom));
         assert_complete(&output);
@@ -3566,6 +3589,108 @@ mod tests {
                     ..
                 })
             ));
+        }
+    }
+
+    #[test]
+    fn arp_dhcp_site_wide_preserves_explicit_values_independently() {
+        let sections = ["arp_dhcp_mismatch", "rogue_dhcp_server"];
+        for values in [[false, true], [true, false], [false, false], [true, true]] {
+            // Omit the other section when only one switch is off, so its
+            // default must be supplied independently.
+            let document = sections
+                .iter()
+                .zip(values)
+                .filter(|(_, value)| !value || values == [true, true])
+                .map(|(section, value)| {
+                    format!(
+                        "[detection_models.{section}]\n\
+                         'site_wide' = {value} # keep this setting\n"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let output = hog(&document, &no_policy).unwrap();
+            let parsed: toml::Table = toml::from_str(&output).unwrap();
+            for (section, value) in sections.into_iter().zip(values) {
+                assert_eq!(
+                    parsed
+                        .get("detection_models")
+                        .and_then(|t| t.get(section))
+                        .and_then(|t| t.get("site_wide"))
+                        .and_then(toml::Value::as_bool),
+                    Some(value),
+                    "{section} in {output}"
+                );
+                if !value || values == [true, true] {
+                    assert!(output.contains(&format!(
+                        "[detection_models.{section}]\n\
+                         'site_wide' = {value} # keep this setting\n"
+                    )));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arp_dhcp_site_wide_requires_a_boolean() {
+        for section in ["arp_dhcp_mismatch", "rogue_dhcp_server"] {
+            for value in ["1", "'false'", "[]", "{}"] {
+                let document = format!("[detection_models.{section}]\nsite_wide = {value}\n");
+                assert_eq!(
+                    hog(&document, &no_policy),
+                    Err(DetectionModelsSectionError::TypeMismatch {
+                        section: section.to_owned(),
+                        key: "site_wide".to_owned(),
+                        expected: OperatorValueType::Bool,
+                    }),
+                    "{document}"
+                );
+            }
+            let document = format!("[detection_models.{section}.site_wide]\n");
+            assert_eq!(
+                hog(&document, &no_policy),
+                Err(DetectionModelsSectionError::TypeMismatch {
+                    section: section.to_owned(),
+                    key: "site_wide".to_owned(),
+                    expected: OperatorValueType::Bool,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn arp_dhcp_site_wide_is_unknown_to_other_models() {
+        for model in ALL_MODELS.into_iter().filter(|model| {
+            !matches!(
+                model,
+                DetectionModel::ArpDhcpMismatch | DetectionModel::RogueDhcpServer
+            )
+        }) {
+            assert!(
+                properties(model)
+                    .operator_values
+                    .iter()
+                    .all(|spec| spec.name != "site_wide"),
+                "{model:?}"
+            );
+        }
+        for model in semi_models().filter(|model| {
+            !matches!(
+                model,
+                DetectionModel::ArpDhcpMismatch | DetectionModel::RogueDhcpServer
+            )
+        }) {
+            let section = section_name(model);
+            let document = format!("[detection_models.{section}]\nsite_wide = true\n");
+            assert_eq!(
+                hog(&document, &no_policy),
+                Err(DetectionModelsSectionError::UnknownKey {
+                    section: section.to_owned(),
+                    key: "site_wide".to_owned(),
+                }),
+                "{model:?}"
+            );
         }
     }
 
