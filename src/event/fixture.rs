@@ -8,10 +8,12 @@ use std::{
 
 use jiff::Timestamp;
 use review_protocol::types::{
-    DayTotal, Detail, DetectionEvent, DetectionModel, DeviatingSlot, DeviationBasis,
-    DeviationHistory, DeviceHistory, EndpointRole, EventCategory, HostStateChange,
-    HostStateChangeDetail, PortScanDetail, PrimarySubject, RawEventBody, RawEventKind, RelatedIp,
-    ScenarioGroupBy, ScenarioMatchDetail, ScenarioMethod, SlotDeviation, Target, ThreatRole,
+    ClusterInflowSurgeDetail, ClusterNoveltyDetail, ClusterShape, DayTotal, Detail, DetectionEvent,
+    DetectionModel, DeviatingSlot, DeviationBasis, DeviationHistory, DeviceHistory, EndpointRole,
+    EventCategory, FarOutlierDetail, HostStateChange, HostStateChangeDetail, PortScanDetail,
+    PrimarySubject, RawEventBody, RawEventKind, RelatedIp, RepeatedOutlierDetail,
+    RepresentativeEvent, RuleCandidate, RuleLikeness, RuleMember, ScenarioGroupBy,
+    ScenarioMatchDetail, ScenarioMethod, SignatureSource, SlotDeviation, Target, ThreatRole,
     TimeOfWeekDeviationDetail, TimeSeriesFirstSeenDetail, TimeWindow, WindowClusterShiftDetail,
     encode_network_series,
     raw_event::{
@@ -1615,6 +1617,208 @@ pub(crate) fn set_device_history(event: &mut DetectionEvent, history: Option<Dev
         Detail::TimeSeriesFirstSeen(detail) => detail.device_history = history,
         other => panic!("no device history in {other:?}"),
     }
+}
+
+/// A full rule likeness, whose fields all have a value of their own: a
+/// candidate of two rules, with an author and with none, whose highest severity
+/// no listed rule has, and one of a single rule without optional values.
+pub(crate) fn compared() -> RuleLikeness {
+    let first = RuleMember {
+        source: SignatureSource::SigmaHq,
+        rule_id: "rule-1".to_string(),
+        title: "Synthetic rule 1".to_string(),
+        author: Some("Synthetic Author".to_string()),
+        classification: Some("synthetic".to_string()),
+        techniques: vec!["T1059".to_string(), "T1105".to_string()],
+        severity: Some("medium".to_string()),
+        similarity: 0.75,
+        evidence: 12.5,
+        matched_source_samples: 21,
+        matched_record_samples: 22,
+        missing_words: 23,
+        other_words: 24,
+        conditions_unread: true,
+        exclusion_unread: false,
+    };
+    let second = RuleMember {
+        source: SignatureSource::EtOpen,
+        rule_id: "2000001".to_string(),
+        title: "Synthetic rule 2".to_string(),
+        author: None,
+        severity: Some("low".to_string()),
+        similarity: 0.5,
+        evidence: 6.25,
+        exclusion_unread: true,
+        ..first.clone()
+    };
+    let third = RuleMember {
+        rule_id: "rule-3".to_string(),
+        title: "Synthetic rule 3".to_string(),
+        classification: None,
+        techniques: Vec::new(),
+        severity: None,
+        conditions_unread: false,
+        ..second.clone()
+    };
+    RuleLikeness::Compared {
+        rules_digest: std::array::from_fn(|i| u8::try_from(i + 1).expect("at most 32")),
+        measured_at: 1_766_218_150_123_456_789,
+        rules: 11,
+        rules_skipped: 12,
+        source_samples: 13,
+        record_samples: 14,
+        total: 15,
+        value_truncated: true,
+        rules_unchecked: 16,
+        site_words_known: false,
+        candidates: vec![
+            RuleCandidate {
+                matched_words: vec!["powershell".to_string(), "downloadstring".to_string()],
+                matched_total: 17,
+                members: vec![first, second],
+                members_total: 18,
+                members_max_severity: Some("critical".to_string()),
+            },
+            RuleCandidate {
+                matched_words: vec!["certutil".to_string()],
+                matched_total: 1,
+                members: vec![third],
+                members_total: 1,
+                members_max_severity: None,
+            },
+        ],
+    }
+}
+
+/// A rule likeness that found no similar rule, with the flags of [`compared`]
+/// the other way round.
+pub(crate) fn compared_without_candidates() -> RuleLikeness {
+    RuleLikeness::Compared {
+        rules_digest: [7; 32],
+        measured_at: 1,
+        rules: 2,
+        rules_skipped: 0,
+        source_samples: 1,
+        record_samples: 1,
+        total: 0,
+        value_truncated: false,
+        rules_unchecked: 0,
+        site_words_known: true,
+        candidates: Vec::new(),
+    }
+}
+
+/// Returns the rule likeness of `event`, whose detail must have one.
+pub(crate) fn rule_likeness_mut(event: &mut DetectionEvent) -> &mut Option<RuleLikeness> {
+    match &mut event.detail {
+        Detail::FarOutlier(FarOutlierDetail::Prefix { rule_likeness, .. }) => rule_likeness,
+        Detail::RepeatedOutlier(detail) => &mut detail.rule_likeness,
+        Detail::ClusterNovelty(detail) => &mut detail.rule_likeness,
+        Detail::ClusterInflowSurge(detail) => &mut detail.rule_likeness,
+        other => panic!("no rule likeness in {other:?}"),
+    }
+}
+
+/// A detection of each model whose detail has a rule likeness, with `likeness`
+/// as that and every other field of the detail filled with a value of its own.
+pub(crate) fn rule_likeness_events(likeness: Option<&RuleLikeness>) -> [DetectionEvent; 4] {
+    let sources = || vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()];
+    let representatives = || {
+        vec![RepresentativeEvent {
+            sensor: SENSOR.to_string(),
+            time: 1_766_218_140_000_000_001,
+        }]
+    };
+    let shape = || ClusterShape::Prefix {
+        signature: "example.com /index".to_string(),
+    };
+    let raw_event = |model, detail| {
+        let mut event = raw_event_event(
+            time(),
+            SENSOR,
+            http_body(ip("10.0.0.1"), ip("198.51.100.7")),
+        );
+        event.detection_model = model;
+        event.detail = detail;
+        event
+    };
+    let cluster = |model, detail| {
+        let mut event = subject_event(
+            PrimarySubject::Cluster {
+                clustering_model: 12,
+                cluster_id: 34,
+            },
+            vec![related("10.0.0.1", EndpointRole::Source)],
+        );
+        event.detection_model = model;
+        event.raw_event_kind = RawEventKind::Http;
+        event.detail = detail;
+        event
+    };
+    let mut events = [
+        raw_event(
+            DetectionModel::FarOutlier,
+            Detail::FarOutlier(FarOutlierDetail::Prefix {
+                nearest_cluster_id: Some(1),
+                nearest_signature: Some("example.com /".to_string()),
+                matched_tokens: 2,
+                prefix_len: 3,
+                diverged_token: Some("cmd.php".to_string()),
+                pattern_count: 4,
+                truncated_in_pattern: 5,
+                rule_likeness: None,
+            }),
+        ),
+        raw_event(
+            DetectionModel::RepeatedOutlier,
+            Detail::RepeatedOutlier(RepeatedOutlierDetail {
+                pattern: "example.com cmd.php".to_string(),
+                first_seen: 1_766_218_140_000_000_002,
+                rounds: 6,
+                cumulative: 7,
+                this_round: 8,
+                sources: 9,
+                top_sources: sources(),
+                truncated_in_pattern: 10,
+                rule_likeness: None,
+            }),
+        ),
+        cluster(
+            DetectionModel::ClusterNovelty,
+            Detail::ClusterNovelty(ClusterNoveltyDetail {
+                created_at: 1_766_218_140_000_000_003,
+                age_seconds: 11,
+                first_seen: Some(1_766_218_140_000_000_004),
+                outlier_rounds: Some(12),
+                cumulative: 13,
+                this_round: 14,
+                sources: 15,
+                top_sources: sources(),
+                truncated_related_ips: 16,
+                shape: shape(),
+                representatives: representatives(),
+                rule_likeness: None,
+            }),
+        ),
+        cluster(
+            DetectionModel::ClusterInflowSurge,
+            Detail::ClusterInflowSurge(ClusterInflowSurgeDetail {
+                inflow: 17,
+                carried_inflow: 18,
+                expected: 1.25,
+                ratio: 13.5,
+                top_sources: vec![("10.0.0.1".to_string(), 19)],
+                truncated_related_ips: 20,
+                shape: shape(),
+                representatives: representatives(),
+                rule_likeness: None,
+            }),
+        ),
+    ];
+    for event in &mut events {
+        *rule_likeness_mut(event) = likeness.cloned();
+    }
+    events
 }
 
 /// A detection about the host 192.0.2.9 of each model whose detail has a

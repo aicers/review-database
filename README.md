@@ -43,6 +43,16 @@ types. Older engines can reject the whole completed configuration document.
 Custom definitions receive no detection models, including `ClusterNovelty` and
 `EmergingPattern`.
 
+## Rule Likeness Engine Compatibility
+
+Completing an Unsupervised Engine document adds `[detectors.rule_likeness]` with
+`enabled = false` to every detector whose model was trained as `http_url`,
+`http_user_agent`, `process_command_line_windows` or
+`process_command_line_linux`. An engine that reads a completed document must know
+this section, even while it is off, so the server using this crate must be
+released together with such an engine. Explicit `true` and `false` values are
+preserved. A detector of any other model must not have the section.
+
 ## Semi-supervised Engine Compatibility
 
 Completing a Semi-supervised Engine document adds the missing
@@ -79,6 +89,15 @@ completed document must know the key in both sections, so the server using this
 crate must be released together with such an engine.
 
 ## Stored Data Compatibility
+
+The upgrade to `review-protocol` 0.66.0 adds an optional rule likeness to the
+stored forms of `FarOutlier` detections of prefix clustering models, of
+`RepeatedOutlier`, `ClusterNovelty` and `ClusterInflowSurge` detections, and of
+clusters. Detections and clusters stored by an earlier version, and backups made
+with one, must not be used with this version: opening such a data directory
+refuses nothing, but its rows of these forms can no longer be read. A new
+installation is needed. There is no migration or reader for the earlier forms,
+and the database format and compatibility markers are unchanged.
 
 The upgrade to `review-protocol` 0.65.0 changes the stored forms of events about
 `Smb` and `DceRpc` and of `RemoteExecutionFirstSeen`, `RemoteAdminFirstSeen` and

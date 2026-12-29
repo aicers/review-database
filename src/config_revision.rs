@@ -412,14 +412,14 @@ mod tests {
     /// A custom Unsupervised Engine model.
     const CUSTOM_MODEL: &str = "custom";
     const FAR_OUTLIER: &str = "[detectors.detection_models.far_outlier]\nenabled = true\n";
-    /// The sections of the raw-event clustering models completion adds after
-    /// `far_outlier` for a model of the `http_url` type.
+    /// The sections of the raw-event clustering models and the rule likeness
+    /// completion adds after `far_outlier` for a model of the `http_url` type.
     const RAW_EVENT_SECTIONS: &str = "\n[detectors.detection_models.repeated_outlier]\nenabled = \
                                       true\n\n[detectors.detection_models.\
                                       source_concentrated_outlier]\nenabled = true\n\n\
                                       [detectors.detection_models.cluster_novelty]\nenabled = \
                                       true\n\n[detectors.detection_models.cluster_inflow_surge]\n\
-                                      enabled = true\n";
+                                      enabled = true\n\n[detectors.rule_likeness]\nenabled = false\n";
 
     fn http_url() -> ClusteringModelTypeRef {
         ClusteringModelTypeRef::Catalog {

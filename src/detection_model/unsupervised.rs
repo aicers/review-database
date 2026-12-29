@@ -1,7 +1,8 @@
 //! The completion of an Unsupervised Engine document: one
 //! `[detectors.detection_models.<section>]` table per detection model under
 //! each `[[detectors]]` entry, allowed by the catalog type of the model the
-//! detector runs, and, for a detector of a time-series type's model, the
+//! detector runs, the switch `[detectors.rule_likeness]` for a type that has
+//! rule likeness, and, for a detector of a time-series type's model, the
 //! sensors of its source policies in `source_sensors`.
 
 use std::ops::Range;
@@ -11,9 +12,9 @@ use toml_edit::{Array, Document, Item, Table, Value};
 
 use super::{
     ALL_MODELS, CellErrorKind, CellKind, CellSpec, Child, CompletionMode, DETECTION_MODELS,
-    DetectionModelsSectionError, DetectorError, IncompleteSection, Node, OperatorValueKind,
-    OperatorValueSpec, assignment, check_value, inline_insert, inline_pairs, newline_of,
-    properties, section_insert, section_name,
+    DetectionModelsSectionError, DetectorError, ENABLED, IncompleteSection, Node,
+    OperatorValueKind, OperatorValueSpec, RULE_LIKENESS, assignment, check_value, inline_insert,
+    inline_pairs, newline_of, properties, section_insert, section_name,
 };
 use crate::clustering_model_type::clustering_model_type;
 use crate::event::LearningMethod;
@@ -39,6 +40,9 @@ struct TypeOf {
     /// Whether the type is a time-series type, whose detector is given the
     /// sensors of its source policies.
     time_series: bool,
+    /// The default of `enabled` in the detector's `rule_likeness`; `None` if
+    /// the type has no rule likeness.
+    rule_likeness: Option<bool>,
 }
 
 impl TypeOf {
@@ -50,6 +54,7 @@ impl TypeOf {
         let none = Self {
             allowed: Vec::new(),
             time_series: false,
+            rule_likeness: None,
         };
         let Some(ClusteringModelTypeRef::Catalog { id, .. }) = model_type else {
             return none;
@@ -58,6 +63,7 @@ impl TypeOf {
             return Self {
                 allowed: t.detection_models.to_vec(),
                 time_series: false,
+                rule_likeness: t.rule_likeness.then_some(t.rule_likeness_default),
             };
         }
         if let Some(t) = time_series_type(&id) {
@@ -69,6 +75,7 @@ impl TypeOf {
                     .filter(|m| properties(*m).learning_method == LearningMethod::Unsupervised)
                     .collect(),
                 time_series: true,
+                rule_likeness: None,
             };
         }
         none
@@ -249,10 +256,99 @@ impl Completion<'_> {
             }
         };
         let type_of = TypeOf::of(model_type(model));
+        // Before every header added for the detector, which would take a value
+        // added at the same offset into its own table.
+        self.present_rule_likeness(index, detector, type_of.rule_likeness, edits)?;
         if type_of.time_series {
             self.source_sensors(detector, policy, edits);
         }
-        let allowed = type_of.allowed.as_slice();
+        self.detection_models(index, detector, &type_of.allowed, edits)?;
+        if let Some(default) = type_of.rule_likeness
+            && !detector.contains_key(RULE_LIKENESS)
+        {
+            let table = (
+                RULE_LIKENESS.to_owned(),
+                vec![rule_likeness_assignment(default)],
+            );
+            let (offset, text) =
+                self.header_tables(std::iter::once(table), detector_end(detector), edits);
+            edits.insert(offset, text);
+        }
+        Ok(())
+    }
+
+    /// Checks the `rule_likeness` of `detector`, if it has one, and adds the
+    /// edits that complete it with `default`, the default of its `enabled`, or
+    /// that remove it if `default` is `None`, for a type without rule likeness.
+    fn present_rule_likeness(
+        &self,
+        index: usize,
+        detector: &Table,
+        default: Option<bool>,
+        edits: &mut Edits,
+    ) -> Result<(), DetectionModelsSectionError> {
+        let Some(present) = detector.get(RULE_LIKENESS).map(Child::from_item) else {
+            return Ok(());
+        };
+        let Some(default) = default else {
+            if self.mode == CompletionMode::Apply {
+                return Err(reject(
+                    index,
+                    DetectionModelsSectionError::DisallowedRuleLikeness,
+                    None,
+                ));
+            }
+            self.remove_child(&present, edits);
+            return Ok(());
+        };
+        let Child::Node(node) = present else {
+            return Err(reject(
+                index,
+                DetectionModelsSectionError::RuleLikenessNotATable,
+                Some(self.render(&present)),
+            ));
+        };
+        for (key, child) in node.entries() {
+            if key != ENABLED {
+                return Err(reject(
+                    index,
+                    DetectionModelsSectionError::UnknownRuleLikenessKey {
+                        key: key.to_owned(),
+                    },
+                    None,
+                ));
+            }
+            if !matches!(child, Child::Value(Value::Boolean(_))) {
+                return Err(reject(
+                    index,
+                    DetectionModelsSectionError::RuleLikenessEnabledNotABoolean,
+                    Some(self.render(&child)),
+                ));
+            }
+        }
+        if node.contains_key(ENABLED) {
+            return Ok(());
+        }
+        // An empty table is written with a header or inline: dotted keys and a
+        // header under it would each have given it a key.
+        let line = std::iter::once(rule_likeness_assignment(default));
+        let (offset, text) = match node {
+            Node::Inline(table) => inline_insert(self.document, table, line),
+            Node::Table(table) => self.table_insert(table, node, "", line),
+        };
+        edits.insert(offset, text);
+        Ok(())
+    }
+
+    /// Checks the `detection_models` of `detector` and adds the edits that
+    /// complete it with the sections of the models in `allowed`.
+    fn detection_models(
+        &self,
+        index: usize,
+        detector: &Table,
+        allowed: &[DetectionModel],
+        edits: &mut Edits,
+    ) -> Result<(), DetectionModelsSectionError> {
         let container = match detector.get(DETECTION_MODELS).map(Child::from_item) {
             None => None,
             Some(Child::Node(node)) => Some(node),
@@ -274,7 +370,8 @@ impl Completion<'_> {
 
         let Some(container) = container else {
             if !missing_models.is_empty() {
-                let (offset, text) = self.headers(&[], &missing_models, detector_end(detector));
+                let (offset, text) =
+                    self.headers(&[], &missing_models, detector_end(detector), edits);
                 edits.insert(offset, text);
             }
             return Ok(());
@@ -353,13 +450,8 @@ impl Completion<'_> {
                 edits.replace(span, text);
                 return;
             }
-            Some(Child::Node(node)) => self.remove(node, false, edits),
-            Some(Child::Tables(tables)) => {
-                for table in tables {
-                    self.remove(Node::Table(table), false, edits);
-                }
-            }
-            Some(Child::Other) | None => {}
+            Some(other) => self.remove_child(&other, edits),
+            None => {}
         }
         let anchor = Node::Table(detector)
             .last_value_end()
@@ -370,6 +462,7 @@ impl Completion<'_> {
         let line = format!("{SOURCE_SENSORS} = {text}");
         let (offset, text) = match self.after_line(anchor) {
             (offset, false) => (offset, format!("{line}{}", self.newline)),
+            (offset, true) if self.ends_line(offset, edits) => (offset, line),
             (offset, true) => (offset, format!("{}{line}", self.newline)),
         };
         edits.insert(offset, text);
@@ -560,11 +653,12 @@ impl Completion<'_> {
                 edits.insert(offset, text);
             }
             if !headerless.is_empty() {
-                let (offset, text) = self.headers(&headerless, &[], detector_end(detector));
+                let (offset, text) = self.headers(&headerless, &[], detector_end(detector), edits);
                 edits.insert(offset, text);
             }
         } else if !headerless.is_empty() || !missing_models.is_empty() {
-            let (offset, text) = self.headers(&headerless, missing_models, detector_end(detector));
+            let (offset, text) =
+                self.headers(&headerless, missing_models, detector_end(detector), edits);
             edits.insert(offset, text);
         }
     }
@@ -578,39 +672,69 @@ impl Completion<'_> {
         headerless: &[&Kept<'_>],
         missing_models: &[DetectionModel],
         end: usize,
+        edits: &Edits,
     ) -> (usize, String) {
+        let name = |section: &str| format!("{DETECTION_MODELS}.{section}");
         let sections = headerless
             .iter()
-            .map(|k| (key_repr(k.name), k.missing.clone()))
+            .map(|k| {
+                let lines = k.missing.iter().map(|spec| assignment(spec)).collect();
+                (name(&key_repr(k.name)), lines)
+            })
             .chain(missing_models.iter().map(|m| {
+                let specs = properties(*m).operator_values;
                 (
-                    section_name(*m).to_owned(),
-                    properties(*m).operator_values.iter().collect(),
+                    name(section_name(*m)),
+                    specs.iter().map(assignment).collect(),
                 )
             }));
+        self.header_tables(sections, end, edits)
+    }
+
+    /// Returns where and what to insert to add, after the line holding offset
+    /// `end`, each of `tables`: the dotted key of a table under a detector and
+    /// the lines of its body. `edits` are those already made, which the text
+    /// follows.
+    fn header_tables(
+        &self,
+        tables: impl Iterator<Item = (String, Vec<String>)>,
+        end: usize,
+        edits: &Edits,
+    ) -> (usize, String) {
         let (offset, at_eof) = self.after_line(end);
         let mut text = String::new();
-        if at_eof && !self.document.is_empty() && !self.document.ends_with('\n') {
+        if at_eof && !self.document.is_empty() && !self.ends_line(offset, edits) {
             text.push_str(self.newline);
         }
-        for (name, specs) in sections {
+        for (name, lines) in tables {
             if !self.document.is_empty() || !text.is_empty() {
                 text.push_str(self.newline);
             }
             text.push('[');
             text.push_str(DETECTORS);
             text.push('.');
-            text.push_str(DETECTION_MODELS);
-            text.push('.');
             text.push_str(&name);
             text.push(']');
             text.push_str(self.newline);
-            for spec in specs {
-                text.push_str(&assignment(spec));
+            for line in lines {
+                text.push_str(&line);
                 text.push_str(self.newline);
             }
         }
         (offset, text)
+    }
+
+    /// Returns whether what `edits` leave before `offset` ends with a line
+    /// ending: the last text inserted there or, without one, the document up to
+    /// the start of what is removed right before `offset`.
+    fn ends_line(&self, offset: usize, edits: &Edits) -> bool {
+        if let Some(text) = edits.inserted_at(offset) {
+            return text.ends_with('\n');
+        }
+        let end = edits.removed_before(offset);
+        self.document
+            .get(..end)
+            .is_some_and(|before| before.ends_with('\n'))
     }
 
     /// Returns where and what to insert to add `lines`, each prefixed with
@@ -734,6 +858,24 @@ impl Completion<'_> {
                 }
                 Child::Other => {}
             }
+        }
+    }
+
+    /// Adds the edits that remove `child`, a value or a table of any form under
+    /// a detector.
+    fn remove_child(&self, child: &Child<'_>, edits: &mut Edits) {
+        match child {
+            Child::Value(value) => {
+                let span = value.span().expect("a parsed value has a span");
+                edits.remove(self.line(&span));
+            }
+            Child::Node(node) => self.remove(*node, false, edits),
+            Child::Tables(tables) => {
+                for table in *tables {
+                    self.remove(Node::Table(table), false, edits);
+                }
+            }
+            Child::Other => {}
         }
     }
 
@@ -951,6 +1093,11 @@ fn detector_end(detector: &Table) -> usize {
     end(Node::Table(detector))
 }
 
+/// Returns `enabled = <enabled>`, the only line of a `rule_likeness` table.
+fn rule_likeness_assignment(enabled: bool) -> String {
+    format!("{ENABLED} = {enabled}")
+}
+
 /// Returns `name` as a TOML key.
 pub(super) fn key_repr(name: &str) -> String {
     toml_edit::Key::new(name).display_repr().into_owned()
@@ -1000,6 +1147,26 @@ pub(super) struct Edits {
 impl Edits {
     pub(super) fn insert(&mut self, offset: usize, text: String) {
         self.edits.push((offset..offset, text));
+    }
+
+    /// Returns the last text inserted at `offset`, if any.
+    fn inserted_at(&self, offset: usize) -> Option<&str> {
+        self.edits
+            .iter()
+            .rev()
+            .find(|(range, _)| range.is_empty() && range.start == offset)
+            .map(|(_, text)| text.as_str())
+    }
+
+    /// Returns the start of what is removed right before `offset`, or `offset`
+    /// if nothing is.
+    fn removed_before(&self, offset: usize) -> usize {
+        self.edits
+            .iter()
+            .filter(|(range, text)| !range.is_empty() && range.end == offset && text.is_empty())
+            .map(|(range, _)| range.start)
+            .min()
+            .unwrap_or(offset)
     }
 
     fn remove(&mut self, range: Range<usize>) {
@@ -1070,6 +1237,9 @@ mod tests {
     /// A model of the `http_url_profile` type at its current version.
     const URL_PROFILE: &str = "url-profile";
 
+    /// A model of the `process_command_line_linux` type at its current version.
+    const LINUX_PROCESS: &str = "linux-process";
+
     /// The prefix of a model named after the time-series type it is of, at
     /// version 1: `series:<type id>`.
     const SERIES_PREFIX: &str = "series:";
@@ -1088,6 +1258,7 @@ mod tests {
             OLD_TLS => Some(catalog("server_daily_tls", 0)),
             RDP => Some(catalog("host_daily_rdp", 1)),
             PROCESS => Some(catalog("process_command_line_windows", 2)),
+            LINUX_PROCESS => Some(catalog("process_command_line_linux", 2)),
             TLS_SNI => Some(catalog("tls_sni", 2)),
             CONN_SHAPE => Some(catalog("conn_shape", 2)),
             HTTP_REQUEST => Some(catalog("http_request", 3)),
@@ -1173,9 +1344,20 @@ mod tests {
     const EMERGING_PATTERN: &str =
         "[detectors.detection_models.emerging_pattern]\nenabled = true\n";
 
+    const RULE_LIKENESS_OFF: &str = "[detectors.rule_likeness]\nenabled = false\n";
+
     /// Returns the sections completion adds to an `http_url` detector.
     fn sections() -> String {
-        format!("\n{LABEL_DB_MATCH}\n{FAR_OUTLIER}{}", raw_event_sections())
+        format!(
+            "\n{LABEL_DB_MATCH}\n{FAR_OUTLIER}{}",
+            raw_event_and_likeness_sections()
+        )
+    }
+
+    /// Returns [`raw_event_sections`] and the rule likeness that a type which
+    /// has it gets after them.
+    fn raw_event_and_likeness_sections() -> String {
+        format!("{}\n{RULE_LIKENESS_OFF}", raw_event_sections())
     }
 
     /// Returns the sections of the raw-event clustering models, which every
@@ -1307,7 +1489,10 @@ mod tests {
     fn empty_detection_models_get_the_allowed_sections_in_model_order() {
         for (model, allowed) in [
             (WEB, sections()),
-            (PROCESS, format!("\n{FAR_OUTLIER}{}", raw_event_sections())),
+            (
+                PROCESS,
+                format!("\n{FAR_OUTLIER}{}", raw_event_and_likeness_sections()),
+            ),
             (TLS_SNI, format!("\n{FAR_OUTLIER}{}", raw_event_sections())),
             (CONN_SHAPE, centroid_sections()),
             (HTTP_REQUEST, centroid_sections()),
@@ -1317,7 +1502,7 @@ mod tests {
             ),
             (
                 USER_AGENT,
-                format!("\n{FAR_OUTLIER}{}", raw_event_sections()),
+                format!("\n{FAR_OUTLIER}{}", raw_event_and_likeness_sections()),
             ),
             (URL_PROFILE, joint_sections()),
         ] {
@@ -1344,7 +1529,7 @@ mod tests {
              [2], db = \"b\", min_score = 0.5 }}]\nmin_events_ratio = 10\n\n\
              [detectors.detection_models.far_outlier]\nenabled = false\n{}",
             detector(WEB),
-            raw_event_sections()
+            raw_event_and_likeness_sections()
         );
         both(&document, &expected);
 
@@ -1360,7 +1545,7 @@ mod tests {
              true\n\n[detectors.detection_models.label_db_match]\nenabled = true\nevent_range = \
              100\nmin_events_ratio = 10\n{}",
             detector(WEB),
-            raw_event_sections()
+            raw_event_and_likeness_sections()
         );
         both(&document, &expected);
     }
@@ -1381,7 +1566,7 @@ mod tests {
              detection_models.repeated_outlier.enabled = true\n\
              detection_models.source_concentrated_outlier.enabled = true\n\
              detection_models.cluster_novelty.enabled = true\n\
-             detection_models.cluster_inflow_surge.enabled = true\n[detectors.labeldb]\nx = 1\n",
+             detection_models.cluster_inflow_surge.enabled = true\n[detectors.labeldb]\nx = 1\n\n{RULE_LIKENESS_OFF}",
             detector(WEB)
         );
         both(&document, &expected);
@@ -1396,7 +1581,7 @@ mod tests {
              enabled = true, event_range = 100, min_events_ratio = 10, columns = [] }}, \
              repeated_outlier = {{ enabled = true }}, source_concentrated_outlier = {{ enabled \
              = true }}, cluster_novelty = {{ enabled = true }}, cluster_inflow_surge = {{ \
-             enabled = true }} }} # kept\n",
+             enabled = true }} }} # kept\n\n{RULE_LIKENESS_OFF}",
             detector(WEB)
         );
         both(&document, &expected);
@@ -1408,7 +1593,10 @@ mod tests {
         );
         both(
             &document,
-            &format!("{document}\n{LABEL_DB_MATCH}{}", raw_event_sections()),
+            &format!(
+                "{document}\n{LABEL_DB_MATCH}{}",
+                raw_event_and_likeness_sections()
+            ),
         );
     }
 
@@ -1584,7 +1772,7 @@ mod tests {
             Ok(format!(
                 "{}[detectors.detection_models.far_outlier]\nenabled = false\n\n{LABEL_DB_MATCH}{}",
                 detector(WEB),
-                raw_event_sections()
+                raw_event_and_likeness_sections()
             ))
         );
         let document = format!(
@@ -1599,7 +1787,7 @@ mod tests {
                  {{ columns = [{{ column_ids = [1], db = \"a\", min_score = 0.7 }}], enabled = \
                  true, event_range = 100, min_events_ratio = 10 }}, repeated_outlier = {{ enabled \
                  = true }}, source_concentrated_outlier = {{ enabled = true }}, cluster_novelty = \
-                 {{ enabled = true }}, cluster_inflow_surge = {{ enabled = true }} }}\n",
+                 {{ enabled = true }}, cluster_inflow_surge = {{ enabled = true }} }}\n\n{RULE_LIKENESS_OFF}",
                 detector(WEB)
             ))
         );
@@ -2003,7 +2191,7 @@ mod tests {
                         true\r\n\r\n[detectors.detection_models.source_concentrated_outlier]\r\n\
                         enabled = true\r\n\r\n[detectors.detection_models.cluster_novelty]\r\n\
                         enabled = true\r\n\r\n[detectors.detection_models.cluster_inflow_surge]\
-                        \r\nenabled = true\r\n[other]\r\nkey = \"\"\"\r\nmulti\r\n\"\"\"";
+                        \r\nenabled = true\r\n\r\n[detectors.rule_likeness]\r\nenabled = false\r\n[other]\r\nkey = \"\"\"\r\nmulti\r\n\"\"\"";
         assert_eq!(recomplete(document).as_deref(), Ok(expected));
 
         // No trailing line ending.
@@ -2551,5 +2739,388 @@ mod tests {
             source_policy_ids("detectors = 1", &types),
             Vec::<u32>::new()
         );
+    }
+
+    /// A model of each clustering model type with rule likeness, one of them
+    /// also at an earlier version.
+    const LIKENESS_MODELS: [&str; 5] = [WEB, OLD_WEB, USER_AGENT, PROCESS, LINUX_PROCESS];
+
+    /// A model of each other kind: the other clustering model types, two
+    /// time-series types, a custom and a retired one, and none.
+    const OTHER_MODELS: [&str; 11] = [
+        TLS_SNI,
+        CONN_SHAPE,
+        HTTP_REQUEST,
+        DNS_QUERY,
+        URL_PROFILE,
+        TLS,
+        OLD_TLS,
+        RDP,
+        CUSTOM,
+        RETIRED,
+        "missing",
+    ];
+
+    /// Returns a detector of `model`, complete but for its `rule_likeness`.
+    fn without_likeness(model: &str) -> String {
+        let complete = apply(&detector(model)).unwrap();
+        complete.replace(&format!("\n{RULE_LIKENESS_OFF}"), "")
+    }
+
+    #[test]
+    fn a_missing_rule_likeness_is_added_at_the_default() {
+        for model in LIKENESS_MODELS {
+            let document = without_likeness(model);
+            assert!(!document.contains("rule_likeness"));
+            both(&document, &format!("{document}\n{RULE_LIKENESS_OFF}"));
+            // Together with the sections of the detection models.
+            both(
+                &detector(model),
+                &format!("{document}\n{RULE_LIKENESS_OFF}"),
+            );
+        }
+        for model in OTHER_MODELS {
+            assert!(!apply(&detector(model)).unwrap().contains("rule_likeness"));
+        }
+    }
+
+    #[test]
+    fn a_present_rule_likeness_is_kept_or_filled_in_its_form() {
+        for model in LIKENESS_MODELS {
+            let body = detector(model);
+            let sections = without_likeness(model);
+            let sections = sections.strip_prefix(&body).unwrap();
+            for enabled in [true, false] {
+                for likeness in [
+                    format!("[detectors.rule_likeness]\nenabled = {enabled} # kept\n"),
+                    format!("rule_likeness.enabled = {enabled} # kept\n"),
+                    format!("rule_likeness = {{ enabled = {enabled} }} # kept\n"),
+                    format!("rule_likeness = {{enabled={enabled}}}\n"),
+                    format!("\"rule_likeness\" . 'enabled'={enabled}\n"),
+                ] {
+                    // Without and with `detection_models`.
+                    let document = format!("{body}{likeness}");
+                    both(&document, &format!("{document}{sections}"));
+                    let document = format!("{document}{sections}");
+                    both(&document, &document);
+                }
+            }
+            for (empty, filled) in [
+                (
+                    "[detectors.rule_likeness] # kept\n",
+                    "[detectors.rule_likeness] # kept\nenabled = false\n",
+                ),
+                (
+                    "rule_likeness = {} # kept\n",
+                    "rule_likeness = { enabled = false } # kept\n",
+                ),
+                (
+                    "rule_likeness = { }\n",
+                    "rule_likeness = { enabled = false }\n",
+                ),
+            ] {
+                both(
+                    &format!("{body}{empty}"),
+                    &format!("{body}{filled}{sections}"),
+                );
+                both(
+                    &format!("{body}{empty}{sections}"),
+                    &format!("{body}{filled}{sections}"),
+                );
+            }
+            // After the other sections.
+            both(
+                &format!("{body}{sections}\n[detectors.rule_likeness]\n"),
+                &format!("{body}{sections}\n{RULE_LIKENESS_OFF}"),
+            );
+        }
+    }
+
+    #[test]
+    fn rule_likeness_is_added_beside_each_form_of_detection_models() {
+        for models in [
+            "detection_models.far_outlier.enabled = false\n",
+            "detection_models = { far_outlier = { enabled = false } }\n",
+            "[detectors.detection_models]\nfar_outlier.enabled = false\n",
+            "[detectors.detection_models.far_outlier]\nenabled = false\n",
+        ] {
+            let document = format!("{}{models}[detectors.labeldb]\nx = 1\n", detector(PROCESS));
+            let output = apply(&document).unwrap();
+            assert_eq!(recomplete(&document).as_deref(), Ok(output.as_str()));
+            assert!(
+                output.ends_with(&format!("\n{RULE_LIKENESS_OFF}")),
+                "{output}"
+            );
+            assert!(output.contains("[detectors.labeldb]\nx = 1\n"));
+        }
+    }
+
+    #[test]
+    fn rule_likeness_keeps_the_line_endings_of_the_document() {
+        for model in LIKENESS_MODELS {
+            let sections = without_likeness(model);
+            let sections = sections.strip_prefix(&detector(model)).unwrap();
+            let body = detector(model);
+            for (present, completed) in [
+                (String::new(), format!("{sections}\n{RULE_LIKENESS_OFF}")),
+                (
+                    "[detectors.rule_likeness]\n".to_owned(),
+                    format!("{RULE_LIKENESS_OFF}{sections}"),
+                ),
+                (
+                    "rule_likeness = {}\n".to_owned(),
+                    format!("rule_likeness = {{ enabled = false }}\n{sections}"),
+                ),
+                (
+                    "rule_likeness.enabled = true\n".to_owned(),
+                    format!("rule_likeness.enabled = true\n{sections}"),
+                ),
+                (
+                    format!("{sections}\n[detectors.rule_likeness]\n"),
+                    format!("{sections}\n{RULE_LIKENESS_OFF}"),
+                ),
+                (
+                    sections.to_owned(),
+                    format!("{sections}\n{RULE_LIKENESS_OFF}"),
+                ),
+            ] {
+                let document = format!("{body}{present}");
+                let expected = format!("{body}{completed}");
+                both(&document, &expected);
+                both(document.trim_end(), &expected);
+                let crlf = |text: &str| text.replace('\n', "\r\n");
+                both(&crlf(&document), &crlf(&expected));
+                both(&crlf(document.trim_end()), &crlf(&expected));
+            }
+        }
+    }
+
+    #[test]
+    fn rule_likeness_belongs_to_its_own_detector() {
+        let likeness = "[detectors.rule_likeness]\nenabled = true\n";
+        let document = format!(
+            "# first\n{}{}\n# second\n{}{likeness}\n{}\n{}[other]\nx = 1\n",
+            detector(WEB),
+            "threshold = 1 # kept",
+            detector(PROCESS),
+            detector(CUSTOM),
+            detector(USER_AGENT),
+        );
+        let output = apply(&document).unwrap();
+        assert_eq!(recomplete(&document).as_deref(), Ok(output.as_str()));
+        let parsed = Document::parse(output.as_str()).unwrap();
+        let enabled: Vec<_> = parsed["detectors"]
+            .as_array_of_tables()
+            .unwrap()
+            .iter()
+            .map(|detector| {
+                let likeness = detector.get("rule_likeness")?.as_table()?;
+                assert_eq!(likeness.len(), 1);
+                likeness.get("enabled")?.as_bool()
+            })
+            .collect();
+        assert_eq!(enabled, [Some(false), Some(true), None, Some(false)]);
+        // Without what was added, the document is as it was.
+        for line in document.lines() {
+            assert!(output.lines().any(|l| l == line), "{line}");
+        }
+        assert!(output.ends_with(&format!("\n{RULE_LIKENESS_OFF}[other]\nx = 1\n")));
+    }
+
+    #[test]
+    fn a_wrong_rule_likeness_is_refused_in_both_modes() {
+        use DetectionModelsSectionError::{
+            RuleLikenessEnabledNotABoolean, RuleLikenessNotATable, UnknownRuleLikenessKey,
+        };
+
+        let unknown = |key: &str| UnknownRuleLikenessKey {
+            key: key.to_owned(),
+        };
+        for model in LIKENESS_MODELS {
+            for (body, error, value, located) in [
+                (
+                    "rule_likeness = true",
+                    RuleLikenessNotATable,
+                    Some("true"),
+                    "",
+                ),
+                ("rule_likeness = []", RuleLikenessNotATable, Some("[]"), ""),
+                (
+                    "[[detectors.rule_likeness]]\nenabled = true",
+                    RuleLikenessNotATable,
+                    Some("[{ enabled = true }]"),
+                    "",
+                ),
+                (
+                    "[detectors.rule_likeness]\nenabled = true\nlimit = 1",
+                    unknown("limit"),
+                    None,
+                    ".limit",
+                ),
+                (
+                    "rule_likeness = { \"a b\" = 1 }",
+                    unknown("a b"),
+                    None,
+                    ".\"a b\"",
+                ),
+                ("rule_likeness.limit = 1", unknown("limit"), None, ".limit"),
+                (
+                    "[detectors.rule_likeness.rules]",
+                    unknown("rules"),
+                    None,
+                    ".rules",
+                ),
+                (
+                    "[detectors.rule_likeness]\nenabled = 'true'",
+                    RuleLikenessEnabledNotABoolean,
+                    Some("'true'"),
+                    ".enabled",
+                ),
+                (
+                    "rule_likeness.enabled = 1",
+                    RuleLikenessEnabledNotABoolean,
+                    Some("1"),
+                    ".enabled",
+                ),
+                (
+                    "rule_likeness = { enabled = [true] }",
+                    RuleLikenessEnabledNotABoolean,
+                    Some("[true]"),
+                    ".enabled",
+                ),
+                (
+                    "[detectors.rule_likeness.enabled]\nx = 1",
+                    RuleLikenessEnabledNotABoolean,
+                    Some("{ x = 1 }"),
+                    ".enabled",
+                ),
+            ] {
+                let document = format!("{}{}{body}\n", detector(CUSTOM), detector(model));
+                let expected = at(1, error, value);
+                assert_eq!(apply(&document), Err(expected.clone()), "{document}");
+                assert_eq!(recomplete(&document), Err(expected.clone()), "{document}");
+                assert_eq!(
+                    path(&expected),
+                    format!("detectors[1].rule_likeness{located}")
+                );
+            }
+        }
+        let error = apply(&format!("{}rule_likeness.enabled = 1\n", detector(WEB))).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`detectors[0]`: `rule_likeness.enabled` must be a boolean (found `1`)"
+        );
+    }
+
+    #[test]
+    fn rule_likeness_of_any_other_detector_is_refused_or_removed() {
+        let kept = "# kept\n[detectors.labeldb]\nx = 1\n";
+        for model in OTHER_MODELS {
+            let without = recomplete(&format!("{}{kept}", detector(model))).unwrap();
+            for likeness in [
+                "\n[detectors.rule_likeness]\nenabled = true\n",
+                "[detectors.rule_likeness]\n",
+                "rule_likeness.enabled = false\n",
+                "rule_likeness = { enabled = true }\n",
+                // What the four types refuse is removed too.
+                "rule_likeness = [\n  1,\n]\n",
+                "rule_likeness = 1\n",
+                "[detectors.rule_likeness]\nlimit = 1\n[detectors.rule_likeness.rules]\ny = 1\n",
+                "[detectors.rule_likeness.rules]\ny = 1\n",
+                "[[detectors.rule_likeness]]\nenabled = 1\n\n[[detectors.rule_likeness]]\n",
+            ] {
+                let document = format!("{}{likeness}{kept}", detector(model));
+                let error = apply(&document).unwrap_err();
+                assert_eq!(
+                    error,
+                    at(0, DetectionModelsSectionError::DisallowedRuleLikeness, None)
+                );
+                assert_eq!(path(&error), "detectors[0].rule_likeness");
+                assert_eq!(
+                    recomplete(&document).as_deref(),
+                    Ok(without.as_str()),
+                    "{document}"
+                );
+                // As the last thing written, with and without a line ending.
+                let document = format!("{}{likeness}", detector(model));
+                let expected = recomplete(&detector(model));
+                assert_eq!(recomplete(&document), expected, "{document}");
+                let trimmed = recomplete(document.trim_end()).unwrap();
+                assert_eq!(
+                    trimmed.trim_end(),
+                    expected.unwrap().trim_end(),
+                    "{document}"
+                );
+            }
+        }
+    }
+
+    /// The ways to write the two tables of a detector, in either order, among
+    /// other content and before anything that can follow, so that edits which
+    /// meet at one offset are applied in an order that keeps the document valid.
+    #[test]
+    fn combined_forms_complete_to_a_valid_document() {
+        let likenesses = [
+            ("", false),
+            ("rule_likeness.enabled = true\n", true),
+            ("rule_likeness = { enabled = true }\n", true),
+            ("rule_likeness = {}\n", false),
+            ("[detectors.rule_likeness]\nenabled = true\n", true),
+            ("\n[detectors.rule_likeness]\n", false),
+        ];
+        let models = [
+            "",
+            "detection_models.far_outlier.enabled = false\n",
+            "detection_models = { far_outlier = { enabled = false } }\n",
+            "[detectors.detection_models]\n",
+            "\n[detectors.detection_models.far_outlier]\nenabled = false\n",
+        ];
+        let others = ["", "y = 1\n", "[detectors.labeldb]\nx = 1\n"];
+        let next = format!("\n{}", detector(PROCESS));
+        let followers = ["", "[other]\nz = 1\n", next.as_str()];
+        for model in [WEB, TLS] {
+            for (likeness, on) in likenesses {
+                for (models, other) in models.iter().flat_map(|m| others.map(|o| (*m, o))) {
+                    for mut parts in [[likeness, models, other], [other, models, likeness]] {
+                        // Values of the detector precede its header tables.
+                        parts.sort_by_key(|part| part.trim_start().starts_with('['));
+                        for follower in followers {
+                            let lf = format!("{}{}{follower}", detector(model), parts.concat());
+                            let crlf = lf.replace('\n', "\r\n");
+                            for document in [lf.trim_end(), &crlf] {
+                                let expected = (model == WEB).then_some(on);
+                                assert_completes(document, expected, follower == next);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Asserts that `document` completes to a valid one that is complete, whose
+    /// first detector has `enabled` as its rule likeness and which has a second
+    /// detector, of a type with rule likeness, if `followed`.
+    fn assert_completes(document: &str, enabled: Option<bool>, followed: bool) {
+        let output = recomplete(document).unwrap();
+        assert_eq!(apply(&output).as_ref(), Ok(&output), "{document:?}");
+        assert_eq!(recomplete(&output).as_ref(), Ok(&output), "{document:?}");
+        if enabled.is_some() {
+            assert_eq!(apply(document).as_ref(), Ok(&output), "{document:?}");
+        }
+        let parsed = Document::parse(output.as_str()).unwrap();
+        let found: Vec<_> = parsed["detectors"]
+            .as_array_of_tables()
+            .unwrap()
+            .iter()
+            .map(|detector| detector.get(RULE_LIKENESS)?.get(ENABLED)?.as_bool())
+            .collect();
+        let mut expected = vec![enabled];
+        expected.extend(followed.then_some(Some(false)));
+        assert_eq!(found, expected, "{document:?}\n{output}");
+        for line in ["y = 1", "[detectors.labeldb]", "x = 1", "[other]", "z = 1"] {
+            let count = |text: &str| text.lines().filter(|l| *l == line).count();
+            assert_eq!(count(&output), count(document), "{document:?}\n{output}");
+        }
     }
 }

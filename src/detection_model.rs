@@ -30,6 +30,9 @@ const DETECTION_MODELS: &str = "detection_models";
 /// off.
 const ENABLED: &str = "enabled";
 
+/// The key of a detector's rule likeness table, beside `detection_models`.
+const RULE_LIKENESS: &str = "rule_likeness";
+
 /// Every detection model, in number order.
 const ALL_MODELS: [DetectionModel; 66] = [
     DetectionModel::WatchlistMatch,
@@ -1760,6 +1763,23 @@ pub enum DetectionModelsSectionError {
          model does not allow"
     )]
     DisallowedModel { section: String },
+    /// A detector has a `rule_likeness` though the type of its model has no
+    /// rule likeness. It is reported inside
+    /// [`DetectionModelsSectionError::Detector`].
+    #[error("the type of the detector's model has no `rule_likeness`")]
+    DisallowedRuleLikeness,
+    /// A detector's `rule_likeness` is not a table. It is reported inside
+    /// [`DetectionModelsSectionError::Detector`].
+    #[error("`rule_likeness` is not a table")]
+    RuleLikenessNotATable,
+    /// A key in a detector's `rule_likeness` is not `enabled`. It is reported
+    /// inside [`DetectionModelsSectionError::Detector`].
+    #[error("`rule_likeness` has no value `{key}`")]
+    UnknownRuleLikenessKey { key: String },
+    /// The `enabled` in a detector's `rule_likeness` is not a boolean. It is
+    /// reported inside [`DetectionModelsSectionError::Detector`].
+    #[error("`rule_likeness.enabled` must be a boolean")]
+    RuleLikenessEnabledNotABoolean,
     /// A `[[detectors]]` entry of an Unsupervised Engine document was
     /// rejected; every rejection of such a document other than
     /// [`InvalidToml`](Self::InvalidToml) and
@@ -1794,12 +1814,14 @@ pub struct DetectorError {
     /// [`InvalidToml`](DetectionModelsSectionError::InvalidToml),
     /// [`DetectorsNotAnArrayOfTables`](DetectionModelsSectionError::DetectorsNotAnArrayOfTables)
     /// and [`Detector`](DetectionModelsSectionError::Detector), as it locates
-    /// the offence within the entry's `detection_models` table.
+    /// the offence within the entry's `detection_models` table or its
+    /// `rule_likeness`.
     pub error: DetectionModelsSectionError,
     /// The offending value as TOML text, for a value, `detection_models`
     /// table, section, list entry or cell of the wrong type, out of its range
-    /// or empty, and for a `model` that is not a string; a number in a list
-    /// that is out of range is given alone. `None` for every other error.
+    /// or empty, for a `model` that is not a string, and for a
+    /// `rule_likeness` or an `enabled` in it of the wrong type; a number in a
+    /// list that is out of range is given alone. `None` for every other error.
     pub value: Option<String>,
 }
 
@@ -1817,6 +1839,15 @@ impl DetectorError {
         match &self.error {
             E::ModelNotAString => format!("{detector}.model"),
             E::NotATable => container,
+            E::DisallowedRuleLikeness | E::RuleLikenessNotATable => {
+                format!("{detector}.{RULE_LIKENESS}")
+            }
+            E::UnknownRuleLikenessKey { key: name } => {
+                format!("{detector}.{RULE_LIKENESS}.{}", key(name))
+            }
+            E::RuleLikenessEnabledNotABoolean => {
+                format!("{detector}.{RULE_LIKENESS}.{ENABLED}")
+            }
             E::SectionNotATable { section }
             | E::UnknownModel { section }
             | E::ModelOfAnotherEngine { section, .. }
@@ -1865,7 +1896,7 @@ impl std::error::Error for DetectorError {}
 
 /// How [`complete_engine_document`] treats a section of an Unsupervised
 /// Engine document that the catalog type of its detector's model does not
-/// allow.
+/// allow, be it one of a detection model or `rule_likeness`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CompletionMode {
     /// Refuses the section: the mode of a write that applies a document.
@@ -2014,6 +2045,28 @@ impl std::error::Error for CellError {}
 /// a whole with the values it holds, an entry of it. A document with no
 /// `detectors` is returned unchanged.
 ///
+/// Beside `detection_models`, a detector whose model's type is a clustering
+/// model type with rule likeness
+/// ([`ClusteringModelType::rule_likeness`](crate::ClusteringModelType::rule_likeness)),
+/// whatever version the model was trained with, has a table `rule_likeness`
+/// with the single key `enabled`, a boolean that turns the comparison with the
+/// words of the public signature rules on or off:
+///
+/// ```toml
+/// [detectors.rule_likeness]
+/// enabled = false
+/// ```
+///
+/// In both modes, a missing `enabled` is added at the default of the type
+/// ([`ClusteringModelType::rule_likeness_default`](crate::ClusteringModelType::rule_likeness_default)),
+/// in the form the table is written in, and a missing table is added as a
+/// header table after everything else written for the detector. A present
+/// value is kept, so a later change of a default reaches only the documents
+/// without the value. The `rule_likeness` of any other detector (one whose
+/// model is of a type without rule likeness, of a time-series type or custom,
+/// or does not exist) is refused in [`CompletionMode::Apply`] and removed in
+/// [`CompletionMode::Recomplete`], whatever it holds.
+///
 /// In both modes, a detector whose model's type is a time-series type gets a
 /// `source_sensors` key: an inline table from each source policy id to the
 /// sensors of that policy, in the policy's order, such as
@@ -2031,8 +2084,8 @@ impl std::error::Error for CellError {}
 /// detector is left as it is.
 ///
 /// In both kinds, everything outside the detection model sections,
-/// `source_sensors`, `time_series_sources` and `time_series_policies` is
-/// kept byte for byte, and a complete document is
+/// `rule_likeness`, `source_sensors`, `time_series_sources` and
+/// `time_series_policies` is kept byte for byte, and a complete document is
 /// returned unchanged, so completing any output again in either mode is a
 /// no-op. Every other kind is returned unchanged without being checked.
 ///
@@ -2067,8 +2120,15 @@ impl std::error::Error for CellError {}
 /// `detection_models` table, with a section of a model the detector does not
 /// allow rejected in [`CompletionMode::Apply`] only, as
 /// [`DetectionModelsSectionError::DisallowedModel`] for a model of the
-/// Unsupervised Engine. In [`CompletionMode::Recomplete`] any other error is
-/// returned even when the document also holds a section to remove.
+/// Unsupervised Engine. The `rule_likeness` of an entry is rejected before its
+/// `detection_models`: as [`DetectionModelsSectionError::DisallowedRuleLikeness`]
+/// in [`CompletionMode::Apply`] if the detector's model has no rule likeness,
+/// and otherwise, in both modes, as
+/// [`DetectionModelsSectionError::RuleLikenessNotATable`],
+/// [`DetectionModelsSectionError::UnknownRuleLikenessKey`] or
+/// [`DetectionModelsSectionError::RuleLikenessEnabledNotABoolean`].
+/// In [`CompletionMode::Recomplete`] any other error is returned even when the
+/// document also holds a section to remove.
 pub fn complete_engine_document(
     kind: AgentKind,
     document: &str,

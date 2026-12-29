@@ -156,6 +156,14 @@ pub struct ClusteringModelType {
     /// The detection models allowed to run on the model, in
     /// [`DetectionModel`] order.
     pub detection_models: &'static [DetectionModel],
+    /// Whether the type has rule likeness: whether a detector running a model
+    /// of the type compares raw events with the words of the public signature
+    /// rules, and so has the section `[detectors.rule_likeness]` in its engine
+    /// document.
+    pub rule_likeness: bool,
+    /// The default of `enabled` in `[detectors.rule_likeness]`, set for each
+    /// type on its own. It has no meaning for a type without rule likeness.
+    pub rule_likeness_default: bool,
     /// The names of the IP columns, kept in the raw event table but not used
     /// as features.
     pub ip_columns: &'static [&'static str],
@@ -476,6 +484,8 @@ const HTTP_URL: ClusteringModelType = ClusteringModelType {
         DetectionModel::ClusterNovelty,
         DetectionModel::ClusterInflowSurge,
     ],
+    rule_likeness: true,
+    rule_likeness_default: false,
     ip_columns: &["orig_addr", "resp_addr"],
     source_column: SourceColumn::Ip("orig_addr"),
     description_en: "Groups HTTP requests by the shape of their host and URI: requests whose \
@@ -691,6 +701,8 @@ const PROCESS_COMMAND_LINE_WINDOWS: ClusteringModelType = ClusteringModelType {
         DetectionModel::ClusterNovelty,
         DetectionModel::ClusterInflowSurge,
     ],
+    rule_likeness: true,
+    rule_likeness_default: false,
     ip_columns: &["ips", "default_route_ip"],
     source_column: SourceColumn::Endpoint("endpoint_id"),
     description_en: PROCESS_COMMAND_LINE_DESCRIPTION_EN,
@@ -713,6 +725,8 @@ const PROCESS_COMMAND_LINE_LINUX: ClusteringModelType = ClusteringModelType {
         DetectionModel::ClusterNovelty,
         DetectionModel::ClusterInflowSurge,
     ],
+    rule_likeness: true,
+    rule_likeness_default: false,
     ip_columns: &["ips", "default_route_ip"],
     source_column: SourceColumn::Endpoint("endpoint_id"),
     description_en: PROCESS_COMMAND_LINE_DESCRIPTION_EN,
@@ -972,6 +986,8 @@ const TLS_SNI: ClusteringModelType = ClusteringModelType {
     fixed: &raw_event_fixed("tls", TLS_SNI_CSV, &[30; 38], RAW_EVENT_PREFIX_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_PREFIX_MODELS,
+    rule_likeness: false,
+    rule_likeness_default: false,
     ip_columns: &["orig_addr", "resp_addr"],
     source_column: SourceColumn::Ip("orig_addr"),
     description_en: "Groups TLS sessions by the shape of their SNI server name: sessions whose \
@@ -1025,6 +1041,8 @@ const CONN_SHAPE: ClusteringModelType = ClusteringModelType {
     fixed: &raw_event_fixed("conn", CONN_SHAPE_CSV, &[30; 23], RAW_EVENT_CENTROID_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_CENTROID_MODELS,
+    rule_likeness: false,
+    rule_likeness_default: false,
     ip_columns: &["orig_addr", "resp_addr"],
     source_column: SourceColumn::Ip("orig_addr"),
     description_en: "Groups Conn sessions around centroids of their protocol, connection state, \
@@ -1099,6 +1117,8 @@ const HTTP_REQUEST: ClusteringModelType = ClusteringModelType {
     fixed: &raw_event_fixed("http", HTTP_REQUEST_CSV, &[30; 44], RAW_EVENT_CENTROID_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_CENTROID_MODELS,
+    rule_likeness: false,
+    rule_likeness_default: false,
     ip_columns: &["orig_addr", "resp_addr"],
     source_column: SourceColumn::Ip("orig_addr"),
     description_en: "Groups HTTP requests around centroids of their method, status code, content \
@@ -1161,6 +1181,8 @@ const DNS_QUERY: ClusteringModelType = ClusteringModelType {
     fixed: &raw_event_fixed("dns", DNS_QUERY_CSV, &[30; 32], RAW_EVENT_PREFIX_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_PREFIX_MODELS,
+    rule_likeness: false,
+    rule_likeness_default: false,
     ip_columns: &["orig_addr", "resp_addr"],
     source_column: SourceColumn::Ip("orig_addr"),
     description_en: "Groups DNS sessions by the shape of the queried name: sessions whose query \
@@ -1233,6 +1255,8 @@ const HTTP_USER_AGENT: ClusteringModelType = ClusteringModelType {
     fixed: &raw_event_fixed("http", HTTP_USER_AGENT_CSV, &[30; 44], RAW_EVENT_PREFIX_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_PREFIX_MODELS,
+    rule_likeness: true,
+    rule_likeness_default: false,
     ip_columns: &["orig_addr", "resp_addr"],
     source_column: SourceColumn::Ip("orig_addr"),
     description_en: "Groups HTTP requests by the shape of their User-Agent: requests whose \
@@ -1305,6 +1329,8 @@ const HTTP_URL_PROFILE: ClusteringModelType = ClusteringModelType {
     fixed: &raw_event_fixed("http", HTTP_URL_PROFILE_CSV, &[30; 44], RAW_EVENT_JOINT_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_JOINT_MODELS,
+    rule_likeness: false,
+    rule_likeness_default: false,
     ip_columns: &["orig_addr", "resp_addr"],
     source_column: SourceColumn::Ip("orig_addr"),
     description_en: "Groups HTTP requests by a joint distance of their host+uri tokens and their \
@@ -2528,6 +2554,28 @@ mod tests {
         assert_eq!(
             c.get(..3),
             Some(column("request_len", "int64", 1.0).as_slice())
+        );
+    }
+
+    #[test]
+    fn four_types_have_rule_likeness_and_none_has_it_on_by_default() {
+        let fields: Vec<_> = clustering_model_types()
+            .iter()
+            .map(|t| (t.id, t.version, t.rule_likeness, t.rule_likeness_default))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("http_url", 3, true, false),
+                ("tls_sni", 2, false, false),
+                ("conn_shape", 2, false, false),
+                ("http_request", 2, false, false),
+                ("dns_query", 2, false, false),
+                ("http_user_agent", 2, true, false),
+                ("process_command_line_windows", 2, true, false),
+                ("process_command_line_linux", 2, true, false),
+                ("http_url_profile", 2, false, false),
+            ]
         );
     }
 

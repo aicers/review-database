@@ -1,5 +1,6 @@
 #![allow(deprecated)]
 use jiff::Timestamp;
+use review_protocol::types::RuleLikeness;
 use serde::{Deserialize, Serialize};
 
 use crate::types::Cluster;
@@ -14,6 +15,10 @@ pub struct UpdateClusterRequest {
     pub event_ids: Vec<crate::types::Id>,
     pub status_id: i32,
     pub labels: Option<Vec<String>>,
+    /// The rule likeness of the cluster. Only a
+    /// [`Compared`](RuleLikeness::Compared) replaces the stored result; `None`
+    /// and [`NotCompared`](RuleLikeness::NotCompared) leave it as it is.
+    pub rule_likeness: Option<RuleLikeness>,
 }
 
 struct ClusterDbSchema {
