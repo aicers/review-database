@@ -2566,15 +2566,15 @@ mod tests {
         assert_eq!(
             fields,
             [
-                ("http_url", 3, true, false),
+                ("http_url", 4, true, false),
                 ("tls_sni", 2, false, false),
                 ("conn_shape", 2, false, false),
-                ("http_request", 2, false, false),
+                ("http_request", 3, false, false),
                 ("dns_query", 2, false, false),
-                ("http_user_agent", 2, true, false),
+                ("http_user_agent", 3, true, false),
                 ("process_command_line_windows", 2, true, false),
                 ("process_command_line_linux", 2, true, false),
-                ("http_url_profile", 2, false, false),
+                ("http_url_profile", 3, false, false),
             ]
         );
     }
