@@ -1,6 +1,6 @@
 use std::{cmp::Reverse, mem::size_of};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use jiff::Timestamp;
 use review_protocol::types::RuleLikeness;
 use rocksdb::{Direction, OptimisticTransactionDB};
@@ -72,6 +72,10 @@ impl<'d> Table<'d, Cluster> {
 
     /// Updates the cluster with the given ID, keeping its rule likeness.
     ///
+    /// Only the given fields and the last modification time change. If the
+    /// cluster is written concurrently, the update is applied again to what
+    /// that write stored.
+    ///
     /// # Errors
     ///
     /// Returns [`EntryError::NotFound`] inside the error if the cluster is not
@@ -94,24 +98,31 @@ impl<'d> Table<'d, Cluster> {
             cluster_id: id,
         }
         .to_bytes();
-        let Some(value) = self.map.get(&key)? else {
-            return Err(anyhow::Error::new(EntryError::NotFound).context(format!(
-                "cluster with model_id {model_id} and id {id} not found"
-            )));
-        };
-        let mut entry: Cluster = FromKeyValue::from_key_value(&key, value.as_ref())?;
-        if let Some(category) = category {
-            entry.category_id = category;
-        }
-        if let Some(qualifier) = qualifier {
-            entry.qualifier_id = qualifier;
-        }
-        if let Some(status) = status {
-            entry.status_id = status;
-        }
+        crate::util::retry_on_contention(|| {
+            let txn = self.map.db.transaction();
+            let Some(value) = txn.get_for_update_cf(self.map.cf, &key, crate::EXCLUSIVE)? else {
+                return Err(anyhow::Error::new(EntryError::NotFound).context(format!(
+                    "cluster with model_id {model_id} and id {id} not found"
+                )));
+            };
+            let mut entry: Cluster = FromKeyValue::from_key_value(&key, value.as_ref())?;
+            if let Some(category) = category {
+                entry.category_id = category;
+            }
+            if let Some(qualifier) = qualifier {
+                entry.qualifier_id = qualifier;
+            }
+            if let Some(status) = status {
+                entry.status_id = status;
+            }
 
-        entry.last_modification_time = Some(Timestamp::now());
-        self.put(&entry)
+            entry.last_modification_time = Some(Timestamp::now());
+            self.put_with_transaction(&entry, &txn)?;
+            #[cfg(test)]
+            super::run_hook(super::HookPoint::EntryCommit, self.map.db);
+            txn.commit().context("failed to update cluster")?;
+            Ok(())
+        })
     }
 
     /// Updates the clusters with the given cluster IDs. Retain only the top `max_event_id_num` event IDs per cluster.
@@ -466,13 +477,14 @@ mod tests {
         );
     }
 
-    use std::sync::Arc;
+    use std::{cell::Cell, rc::Rc, sync::Arc};
 
     use review_protocol::types::NotComparedReason;
 
     use super::*;
     use crate::Store;
     use crate::event::fixture::{compared, compared_without_candidates};
+    use crate::tables::{HookPoint, set_hook};
     use crate::test::{DbGuard, acquire_db_permit};
 
     #[test]
@@ -772,6 +784,76 @@ mod tests {
         assert_eq!(update(3, &not_compared), empty);
         assert_eq!(update(3, &full), full);
         assert_eq!(stored_likeness(&table, 1), full);
+    }
+
+    /// An engine's update committed between the read and the commit of an
+    /// analyst's change is kept, and so is the analyst's change.
+    #[test]
+    fn an_analysts_change_keeps_a_concurrent_update() {
+        let (_permit, store) = setup_store();
+        let table = store.cluster_map();
+        let full = Some(compared());
+        let empty = Some(compared_without_candidates());
+
+        for (id, before, after) in [(1, &None, &full), (2, &full, &empty)] {
+            let mut cluster = make_cluster(1, id);
+            cluster.rule_likeness.clone_from(before);
+            table.insert(&cluster).unwrap();
+
+            let request = crate::UpdateClusterRequest {
+                cluster_id: id,
+                detector_id: 1,
+                event_ids: vec![(30, "s2".into())],
+                labels: None,
+                status_id: 5,
+                signature: "concurrent".into(),
+                size: 7,
+                score: None,
+                rule_likeness: after.clone(),
+            };
+            let ran = Rc::new(Cell::new(false));
+            let hook_ran = Rc::clone(&ran);
+            set_hook(HookPoint::EntryCommit, move |db| {
+                let table = Table::<Cluster>::open(db).unwrap();
+                table.update_clusters(&[request], 1, 10).unwrap();
+                hook_ran.set(true);
+            });
+            table
+                .update_cluster(1, id, Some(20), Some(30), None)
+                .unwrap();
+            assert!(ran.get());
+
+            let clusters = table
+                .load_clusters(1, None, None, None, None, &None, &None, true, 10)
+                .unwrap();
+            let stored = clusters.iter().find(|cluster| cluster.id == id).unwrap();
+            assert_eq!(&stored.rule_likeness, after);
+            assert_eq!(stored.size, 107);
+            assert_eq!(stored.signature, "concurrent");
+            assert_eq!(stored.status_id, 5);
+            assert_eq!(stored.category_id, 20);
+            assert_eq!(stored.qualifier_id, 30);
+        }
+    }
+
+    /// A cluster removed between the read and the commit of an analyst's
+    /// change is not stored again.
+    #[test]
+    fn an_analysts_change_does_not_restore_a_removed_cluster() {
+        let (_permit, store) = setup_store();
+        let table = store.cluster_map();
+        let cluster = make_cluster(1, 1);
+        table.insert(&cluster).unwrap();
+
+        set_hook(HookPoint::EntryCommit, move |db| {
+            let table = Table::<Cluster>::open(db).unwrap();
+            table.map.delete(&cluster.unique_key()).unwrap();
+        });
+        let error = table
+            .update_cluster(1, 1, Some(20), None, None)
+            .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&crate::EntryError::NotFound));
+        assert_eq!(table.count_clusters(1, None, None, None, None).unwrap(), 0);
     }
 
     /// The stored bytes of a rule likeness follow those of the other fields as
