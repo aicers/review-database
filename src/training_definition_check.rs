@@ -1754,12 +1754,12 @@ mod tests {
         .unwrap()
     }
 
-    /// A complete `http_url` v3 definition.
+    /// A complete `http_url` v4 definition.
     fn http_url() -> Table {
         let t = clustering_model_type("http_url").unwrap();
         let mut table = operator_values();
         table.insert("type".to_string(), v(r#""http_url""#));
-        table.insert("type_version".to_string(), v("3"));
+        table.insert("type_version".to_string(), v("4"));
         table.extend(toml_table(t.fixed));
         table
     }
@@ -1863,10 +1863,10 @@ mod tests {
         (code, key.to_string(), value.to_string())
     }
 
-    fn http_url_v3() -> ClusteringModelTypeRef {
+    fn http_url_v4() -> ClusteringModelTypeRef {
         ClusteringModelTypeRef::Catalog {
             id: "http_url".to_string(),
-            version: 3,
+            version: 4,
         }
     }
 
@@ -2356,10 +2356,10 @@ mod tests {
 
     #[test]
     fn complete_definitions_pass() {
-        assert_eq!(check(&http_url()), Ok(http_url_v3()));
+        assert_eq!(check(&http_url()), Ok(http_url_v4()));
         assert_eq!(
             check(&without(http_url(), "suspicious_tokens")),
-            Ok(http_url_v3())
+            Ok(http_url_v4())
         );
         for method in METHODS {
             assert_eq!(
@@ -2467,7 +2467,8 @@ mod tests {
             (Some("0"), r(ModelTypeVersionMismatch, "type_version", "0")),
             (Some("1"), r(ModelTypeVersionMismatch, "type_version", "1")),
             (Some("2"), r(ModelTypeVersionMismatch, "type_version", "2")),
-            (Some("4"), r(ModelTypeVersionMismatch, "type_version", "4")),
+            (Some("3"), r(ModelTypeVersionMismatch, "type_version", "3")),
+            (Some("5"), r(ModelTypeVersionMismatch, "type_version", "5")),
             (None, r(ModelTypeVersionMismatch, "type_version", "")),
             (Some(r#""3""#), r(InvalidDocument, "type_version", "3")),
         ];
@@ -2654,8 +2655,8 @@ mod tests {
 
     #[test]
     fn http_url_fixed_values() {
-        assert_eq!(check(&with(http_url(), "eps", v("5"))), Ok(http_url_v3()));
-        assert_eq!(check(&with(http_url(), "eps", v("5.0"))), Ok(http_url_v3()));
+        assert_eq!(check(&with(http_url(), "eps", v("5"))), Ok(http_url_v4()));
+        assert_eq!(check(&with(http_url(), "eps", v("5.0"))), Ok(http_url_v4()));
         assert_eq!(
             refused(&with(http_url(), "eps", v("3.0"))),
             r(FieldFixed, "eps", "3.0")
@@ -2737,7 +2738,7 @@ mod tests {
         let mut table = http_url();
         let column = format_mut(&mut table)[15].as_table_mut().unwrap();
         column.insert("weight".to_string(), v("2147483647"));
-        assert_eq!(check(&table), Ok(http_url_v3()));
+        assert_eq!(check(&table), Ok(http_url_v4()));
 
         // A key the fixed column lacks differs.
         let mut table = http_url();
@@ -2760,8 +2761,8 @@ mod tests {
         assert_eq!(refused(&table), r(FieldFixed, "csv.format[30]", ""));
         let mut table = http_url();
         format_mut(&mut table).push(v(r#"{ name = "x", data_type = "utf8", weight = 0.0 }"#));
-        let text = value_text(&format_mut(&mut table)[43]);
-        assert_eq!(refused(&table), r(FieldFixed, "csv.format[43]", &text));
+        let text = value_text(&format_mut(&mut table)[44]);
+        assert_eq!(refused(&table), r(FieldFixed, "csv.format[44]", &text));
 
         // The first differing column is named.
         let mut table = http_url();
@@ -2809,7 +2810,7 @@ mod tests {
         for operator_value in t.operator_values {
             let table = without(http_url(), operator_value.name);
             if operator_value.optional {
-                assert_eq!(check(&table), Ok(http_url_v3()));
+                assert_eq!(check(&table), Ok(http_url_v4()));
             } else {
                 assert_eq!(
                     refused(&table),
@@ -2884,7 +2885,7 @@ mod tests {
         ] {
             let table = with(http_url(), "window_start", Value::String(start.to_string()));
             let table = with(table, "window_end", Value::String(end.to_string()));
-            assert_eq!(check(&table), Ok(http_url_v3()), "{start} {end}");
+            assert_eq!(check(&table), Ok(http_url_v4()), "{start} {end}");
         }
     }
 
@@ -2939,7 +2940,7 @@ mod tests {
         ] {
             let table = with(http_url(), "window_start", Value::String(start.to_string()));
             let table = with(table, "window_end", Value::String(end.to_string()));
-            assert_eq!(check(&table), Ok(http_url_v3()), "{start} {end}");
+            assert_eq!(check(&table), Ok(http_url_v4()), "{start} {end}");
         }
         for (start, end) in [
             ("2026-01-01T00:00:01Z", "2026-01-08T00:00:00Z"),
@@ -2964,7 +2965,7 @@ mod tests {
         ] {
             assert_eq!(
                 check(&with(http_url(), key, Value::Integer(value))),
-                Ok(http_url_v3()),
+                Ok(http_url_v4()),
                 "{key} {value}"
             );
         }
@@ -3308,10 +3309,10 @@ mod tests {
         table
     }
 
-    fn catalog_v2(id: &str) -> ClusteringModelTypeRef {
+    fn catalog_ref(id: &str) -> ClusteringModelTypeRef {
         ClusteringModelTypeRef::Catalog {
             id: id.to_string(),
-            version: 2,
+            version: clustering_model_type(id).unwrap().version,
         }
     }
 
@@ -3326,11 +3327,15 @@ mod tests {
 
     #[test]
     fn network_type_definitions_pass_at_their_current_version_only() {
-        for (id, version) in RAW_EVENT_TYPES
-            .into_iter()
-            .map(|id| (id, 2))
-            .chain([("http_url", 3)])
-        {
+        for (id, version) in [
+            ("tls_sni", 2),
+            ("conn_shape", 2),
+            ("http_request", 3),
+            ("dns_query", 2),
+            ("http_user_agent", 3),
+            ("http_url_profile", 3),
+            ("http_url", 4),
+        ] {
             let current = ClusteringModelTypeRef::Catalog {
                 id: id.to_string(),
                 version,
@@ -3398,7 +3403,20 @@ mod tests {
                     );
                 }
             }
-            // The earlier column list, at the current version.
+            // HTTP's immediately preceding list retains the capture point.
+            if kind == "http" {
+                let mut table = catalog(id);
+                let omitted = format_mut(&mut table).remove(40);
+                assert_eq!(omitted["name"].as_str(), Some("omitted_files"));
+                assert_eq!(format_mut(&mut table).len(), 43);
+                let text = value_text(&format_mut(&mut table)[40]);
+                assert_eq!(
+                    refused(&table),
+                    r(FieldFixed, "csv.format[40]", &text),
+                    "{id}"
+                );
+            }
+            // The pre-capture-origin column list, at the current version.
             let mut table = catalog(id);
             format_mut(&mut table).truncate(earlier);
             assert_eq!(
@@ -3420,6 +3438,7 @@ mod tests {
             "accept_language",
             "pragma",
             "file_sha256",
+            "omitted_files",
         ];
         for (kind, earlier) in EARLIER_COLUMN_COUNTS.into_iter().chain([("http", 33)]) {
             let mut table = with(
@@ -3445,8 +3464,27 @@ mod tests {
             assert_eq!(names[names.len() - added.len()..], added, "{kind}");
 
             let top_n = |n: usize| v(&format!("{:?}", vec![30; n]));
-            let table = with(table, "numbers_of_top_n", top_n(names.len()));
+            let mut table = with(table, "numbers_of_top_n", top_n(names.len()));
             assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom), "{kind}");
+            if kind == "http" {
+                assert_eq!(names.len(), 44);
+                let omitted = format_mut(&mut table).get(40).unwrap();
+                assert_eq!(omitted["name"].as_str(), Some("omitted_files"));
+                assert_eq!(omitted["data_type"].as_str(), Some("int64"));
+                assert_eq!(omitted["weight"].as_float(), Some(0.0));
+                assert!(omitted.get("transform").is_none());
+
+                let mut previous = with(table.clone(), "numbers_of_top_n", top_n(43));
+                format_mut(&mut previous).remove(40);
+                assert_eq!(check(&previous), Ok(ClusteringModelTypeRef::Custom));
+
+                let mut weighted = table.clone();
+                format_mut(&mut weighted)[40]
+                    .as_table_mut()
+                    .unwrap()
+                    .insert("weight".to_string(), v("1.0"));
+                assert_eq!(check(&weighted), Ok(ClusteringModelTypeRef::Custom));
+            }
             let mut table = with(table, "numbers_of_top_n", top_n(earlier));
             format_mut(&mut table).truncate(earlier);
             assert_eq!(check(&table), Ok(ClusteringModelTypeRef::Custom), "{kind}");
@@ -3502,7 +3540,7 @@ mod tests {
         );
         assert_eq!(
             check(&with(catalog("tls_sni"), "eps", v("5"))),
-            Ok(catalog_v2("tls_sni"))
+            Ok(catalog_ref("tls_sni"))
         );
 
         // A type that does not fix `mixed_distance` does not take one.
@@ -3595,7 +3633,7 @@ mod tests {
             }
             assert_eq!(
                 check(&with(catalog(id), "eps", v("1"))),
-                Ok(catalog_v2(id)),
+                Ok(catalog_ref(id)),
                 "{id}"
             );
             let mut table = catalog(id);

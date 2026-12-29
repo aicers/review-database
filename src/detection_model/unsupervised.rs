@@ -1080,8 +1080,8 @@ mod tests {
             version,
         };
         match name {
-            WEB => Some(catalog("http_url", 3)),
-            OLD_WEB => Some(catalog("http_url", 2)),
+            WEB => Some(catalog("http_url", 4)),
+            OLD_WEB => Some(catalog("http_url", 3)),
             CUSTOM => Some(ClusteringModelTypeRef::Custom),
             RETIRED => Some(catalog("no_such_type", 1)),
             TLS => Some(catalog("server_daily_tls", 1)),
@@ -1090,10 +1090,10 @@ mod tests {
             PROCESS => Some(catalog("process_command_line_windows", 2)),
             TLS_SNI => Some(catalog("tls_sni", 2)),
             CONN_SHAPE => Some(catalog("conn_shape", 2)),
-            HTTP_REQUEST => Some(catalog("http_request", 2)),
+            HTTP_REQUEST => Some(catalog("http_request", 3)),
             DNS_QUERY => Some(catalog("dns_query", 2)),
-            USER_AGENT => Some(catalog("http_user_agent", 2)),
-            URL_PROFILE => Some(catalog("http_url_profile", 2)),
+            USER_AGENT => Some(catalog("http_user_agent", 3)),
+            URL_PROFILE => Some(catalog("http_url_profile", 3)),
             _ => name.strip_prefix(SERIES_PREFIX).map(|id| catalog(id, 1)),
         }
     }
