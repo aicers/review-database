@@ -5,6 +5,16 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.107.1](https://github.com/aicers/review-database/compare/0.107.0...0.107.1) - 2026-12-29
+
+### Upgrading
+
+The four built-in HTTP clustering types read the rows of Giganto 0.46.0, which have the column `omitted_files` before `input_port`. `http_url` is version 4, and `http_request`, `http_user_agent` and `http_url_profile` are version 3. Training definitions of the earlier versions have to be made again. In `label_db_match` over HTTP, the column IDs 40 to 42 become 41 to 43. The database format is unchanged.
+
+### Added
+
+- [**breaking**] add omitted file counts to built-in HTTP clustering types ([#1597](https://github.com/aicers/review-database/pull/1597))
+
 ## [0.107.0](https://github.com/aicers/review-database/compare/0.106.0...0.107.0) - 2026-12-26
 
 ### Added
