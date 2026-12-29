@@ -319,6 +319,7 @@ const HTTP_URL_FORMAT: &[&[FixedValue]] = &[
     &column("accept_language", "utf8", 0.0),
     &column("pragma", "utf8", 0.0),
     &column("file_sha256", "utf8", 0.0),
+    &column("omitted_files", "int64", 0.0),
     &column("input_port", "utf8", 0.0),
     &column("channel_vlan", "utf8", 0.0),
     &column("vlan", "utf8", 0.0),
@@ -375,7 +376,7 @@ const HTTP_URL_FIXED: &[FixedValue] = &[
     },
     FixedValue {
         key: "numbers_of_top_n",
-        value: DefinitionValue::IntegerList(&[30; 43]),
+        value: DefinitionValue::IntegerList(&[30; 44]),
     },
     FixedValue {
         key: "precision",
@@ -460,7 +461,7 @@ const HTTP_URL_OPERATOR_VALUES: &[TypeOperatorValue] = &[
 
 const HTTP_URL: ClusteringModelType = ClusteringModelType {
     id: "http_url",
-    version: 3,
+    version: 4,
     order: 0,
     raw_event_kind: RawEventKind::Http,
     method: ModelMethod::Multidimension,
@@ -1078,6 +1079,7 @@ const HTTP_REQUEST_FORMAT: &[&[FixedValue]] = &[
     &column("accept_language", "utf8", 0.0),
     &column("pragma", "utf8", 0.0),
     &column("file_sha256", "utf8", 0.0),
+    &column("omitted_files", "int64", 0.0),
     &column("input_port", "utf8", 0.0),
     &column("channel_vlan", "utf8", 0.0),
     &column("vlan", "utf8", 0.0),
@@ -1087,12 +1089,12 @@ const HTTP_REQUEST_CSV: &[FixedValue] = &centroid_csv(HTTP_REQUEST_FORMAT);
 
 const HTTP_REQUEST: ClusteringModelType = ClusteringModelType {
     id: "http_request",
-    version: 2,
+    version: 3,
     order: 3,
     raw_event_kind: RawEventKind::Http,
     method: ModelMethod::Multidimension,
     approach: ClusteringApproach::Centroid,
-    fixed: &raw_event_fixed("http", HTTP_REQUEST_CSV, &[30; 43], RAW_EVENT_CENTROID_EPS),
+    fixed: &raw_event_fixed("http", HTTP_REQUEST_CSV, &[30; 44], RAW_EVENT_CENTROID_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_CENTROID_MODELS,
     ip_columns: &["orig_addr", "resp_addr"],
@@ -1100,13 +1102,13 @@ const HTTP_REQUEST: ClusteringModelType = ClusteringModelType {
     description_en: "Groups HTTP requests around centroids of their method, status code, content \
         type and size: request and response lengths, duration, and packets and layer-2 bytes in \
         each direction. The numeric features are compared on a log scale. The host, the URI, the \
-        user agent, the other strings, the IP addresses, the ports, the protocol and the time are \
-        not compared. The client and server IP addresses are kept but are not features. It needs \
-        a training window of at least 7 days.",
+        user agent, the other strings, the IP addresses, the ports, the protocol, the time and \
+        the number of omitted files are not compared. The client and server IP addresses are kept \
+        but are not features. It needs a training window of at least 7 days.",
     description_ko: "HTTP 요청을 메서드, 상태 코드, 콘텐츠 유형과 크기(요청·응답 길이, 지속 시간, \
         방향별 패킷 수와 L2 바이트 수)의 중심점으로 묶는다. 수치 특징은 로그 척도로 비교한다. \
-        host, URI, user agent, 다른 문자열, IP 주소, 포트, 프로토콜, 시각은 비교하지 않는다. \
-        클라이언트와 서버 IP 주소는 남기지만 특징으로 쓰지 않는다. 학습 기간은 7일 이상이어야 \
+        host, URI, user agent, 다른 문자열, IP 주소, 포트, 프로토콜, 시각, 빠진 파일 수는 비교하지 \
+        않는다. 클라이언트와 서버 IP 주소는 남기지만 특징으로 쓰지 않는다. 학습 기간은 7일 이상이어야 \
         한다.",
 };
 
@@ -1211,6 +1213,7 @@ const HTTP_USER_AGENT_FORMAT: &[&[FixedValue]] = &[
     &column("accept_language", "utf8", 0.0),
     &column("pragma", "utf8", 0.0),
     &column("file_sha256", "utf8", 0.0),
+    &column("omitted_files", "int64", 0.0),
     &column("input_port", "utf8", 0.0),
     &column("channel_vlan", "utf8", 0.0),
     &column("vlan", "utf8", 0.0),
@@ -1220,12 +1223,12 @@ const HTTP_USER_AGENT_CSV: &[FixedValue] = &prefix_csv(HTTP_USER_AGENT_FORMAT, &
 
 const HTTP_USER_AGENT: ClusteringModelType = ClusteringModelType {
     id: "http_user_agent",
-    version: 2,
+    version: 3,
     order: 5,
     raw_event_kind: RawEventKind::Http,
     method: ModelMethod::Multidimension,
     approach: ClusteringApproach::Prefix,
-    fixed: &raw_event_fixed("http", HTTP_USER_AGENT_CSV, &[30; 43], RAW_EVENT_PREFIX_EPS),
+    fixed: &raw_event_fixed("http", HTTP_USER_AGENT_CSV, &[30; 44], RAW_EVENT_PREFIX_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_PREFIX_MODELS,
     ip_columns: &["orig_addr", "resp_addr"],
@@ -1282,6 +1285,7 @@ const HTTP_URL_PROFILE_FORMAT: &[&[FixedValue]] = &[
     &column("accept_language", "utf8", 0.0),
     &column("pragma", "utf8", 0.0),
     &column("file_sha256", "utf8", 0.0),
+    &column("omitted_files", "int64", 0.0),
     &column("input_port", "utf8", 0.0),
     &column("channel_vlan", "utf8", 0.0),
     &column("vlan", "utf8", 0.0),
@@ -1291,12 +1295,12 @@ const HTTP_URL_PROFILE_CSV: &[FixedValue] = &joint_csv(HTTP_URL_PROFILE_FORMAT, 
 
 const HTTP_URL_PROFILE: ClusteringModelType = ClusteringModelType {
     id: "http_url_profile",
-    version: 2,
+    version: 3,
     order: 8,
     raw_event_kind: RawEventKind::Http,
     method: ModelMethod::Multidimension,
     approach: ClusteringApproach::Joint,
-    fixed: &raw_event_fixed("http", HTTP_URL_PROFILE_CSV, &[30; 43], RAW_EVENT_JOINT_EPS),
+    fixed: &raw_event_fixed("http", HTTP_URL_PROFILE_CSV, &[30; 44], RAW_EVENT_JOINT_EPS),
     operator_values: HTTP_URL_OPERATOR_VALUES,
     detection_models: RAW_EVENT_JOINT_MODELS,
     ip_columns: &["orig_addr", "resp_addr"],
@@ -1324,8 +1328,8 @@ mod tests {
 
     const SNAPSHOT: &str = include_str!("../data/csv-column-snapshot.json");
 
-    /// The `http` columns in Giganto 0.42.0 (giganto-client 0.39.0).
-    const HTTP_COLUMNS: [&str; 43] = [
+    /// The `http` columns in Giganto 0.46.0 (giganto-client 0.44.0).
+    const HTTP_COLUMNS: [&str; 44] = [
         "time",
         "source",
         "orig_addr",
@@ -1366,19 +1370,21 @@ mod tests {
         "accept_language",
         "pragma",
         "file_sha256",
+        "omitted_files",
         "input_port",
         "channel_vlan",
         "vlan",
     ];
 
-    const HTTP_URL_DATA_TYPES: [&str; 43] = [
+    const HTTP_URL_DATA_TYPES: [&str; 44] = [
         "utf8", "utf8", "utf8", "enum", "utf8", "enum", "enum", "utf8", "int64", "int64", "int64",
         "int64", "int64", "enum", "utf8", "utf8", "utf8", "utf8", "utf8", "int64", "int64",
         "int64", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8",
-        "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8",
+        "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "utf8", "int64", "utf8", "utf8",
+        "utf8",
     ];
 
-    /// The `dns` columns in Giganto 0.42.0 (giganto-client 0.39.0).
+    /// The `dns` columns in Giganto 0.46.0 (giganto-client 0.44.0).
     const DNS_COLUMNS: [&str; 32] = [
         "time",
         "source",
@@ -1414,7 +1420,7 @@ mod tests {
         "vlan",
     ];
 
-    /// The `conn` columns in Giganto 0.42.0 (giganto-client 0.39.0).
+    /// The `conn` columns in Giganto 0.46.0 (giganto-client 0.44.0).
     const CONN_COLUMNS: [&str; 23] = [
         "time",
         "source",
@@ -1441,7 +1447,7 @@ mod tests {
         "vlan",
     ];
 
-    /// The `tls` columns in Giganto 0.42.0 (giganto-client 0.39.0).
+    /// The `tls` columns in Giganto 0.46.0 (giganto-client 0.44.0).
     const TLS_COLUMNS: [&str; 38] = [
         "time",
         "source",
@@ -1551,7 +1557,7 @@ mod tests {
         );
         let t = &types[0];
         assert_eq!(t.id, "http_url");
-        assert_eq!(t.version, 3);
+        assert_eq!(t.version, 4);
         assert_eq!(t.order, 0);
         assert_eq!(t.raw_event_kind, RawEventKind::Http);
         assert_eq!(t.method, ModelMethod::Multidimension);
@@ -1608,7 +1614,7 @@ mod tests {
         );
         assert_eq!(
             t.fixed_value("numbers_of_top_n"),
-            Some(&DefinitionValue::IntegerList(&[30; 43]))
+            Some(&DefinitionValue::IntegerList(&[30; 44]))
         );
         for (key, value) in [
             ("precision", 2),
@@ -1666,7 +1672,7 @@ mod tests {
         assert_eq!(integer_list(csv, "count_columns"), [0]);
 
         let format = format(t);
-        assert_eq!(format.len(), 43);
+        assert_eq!(format.len(), 44);
         for (i, column) in format.iter().enumerate() {
             let keys: Vec<_> = column.iter().map(|f| f.key).collect();
             assert_eq!(keys, ["name", "data_type", "weight"]);
@@ -2059,7 +2065,8 @@ mod tests {
                 "http_request" => &http_request_log1p,
                 _ => &[],
             };
-            assert_eq!((t.version, t.order), (2, order), "{id}");
+            let version = if kind == RawEventKind::Http { 3 } else { 2 };
+            assert_eq!((t.version, t.order), (version, order), "{id}");
             assert_eq!(t.raw_event_kind, kind, "{id}");
             assert_eq!(t.method, ModelMethod::Multidimension, "{id}");
             assert_eq!(t.approach, approach, "{id}");
@@ -2291,16 +2298,16 @@ mod tests {
             "Groups HTTP requests around centroids of their method, status code, content type and \
              size: request and response lengths, duration, and packets and layer-2 bytes in each \
              direction. The numeric features are compared on a log scale. The host, the URI, the \
-             user agent, the other strings, the IP addresses, the ports, the protocol and the time \
-             are not compared. The client and server IP addresses are kept but are not features. \
-             It needs a training window of at least 7 days."
+             user agent, the other strings, the IP addresses, the ports, the protocol, the time \
+             and the number of omitted files are not compared. The client and server IP addresses \
+             are kept but are not features. It needs a training window of at least 7 days."
         );
         assert_eq!(
             t.description_ko,
             "HTTP 요청을 메서드, 상태 코드, 콘텐츠 유형과 크기(요청·응답 길이, 지속 시간, 방향별 \
              패킷 수와 L2 바이트 수)의 중심점으로 묶는다. 수치 특징은 로그 척도로 비교한다. \
-             host, URI, user agent, 다른 문자열, IP 주소, 포트, 프로토콜, 시각은 비교하지 \
-             않는다. 클라이언트와 서버 IP 주소는 남기지만 특징으로 쓰지 않는다. 학습 기간은 7일 \
+             host, URI, user agent, 다른 문자열, IP 주소, 포트, 프로토콜, 시각, 빠진 파일 수는 \
+             비교하지 않는다. 클라이언트와 서버 IP 주소는 남기지만 특징으로 쓰지 않는다. 학습 기간은 7일 \
              이상이어야 한다."
         );
     }
@@ -2487,7 +2494,7 @@ mod tests {
             .collect();
         assert_eq!(centroid.as_slice(), without_prefix_columns);
 
-        let fixed = raw_event_fixed("http", HTTP_URL_CSV, &[30; 43], RAW_EVENT_PREFIX_EPS);
+        let fixed = raw_event_fixed("http", HTTP_URL_CSV, &[30; 44], RAW_EVENT_PREFIX_EPS);
         assert_eq!(fixed.as_slice(), HTTP_URL_FIXED);
     }
 
@@ -2613,8 +2620,8 @@ mod tests {
         let mut keys_sorted = keys.clone();
         keys_sorted.sort_unstable();
         assert_eq!(keys_sorted, expected_keys);
-        assert_eq!(snapshot["giganto"], "0.42.0");
-        assert_eq!(snapshot["gigantoClient"], "0.39.0");
+        assert_eq!(snapshot["giganto"], "0.46.0");
+        assert_eq!(snapshot["gigantoClient"], "0.44.0");
         let kinds: BTreeMap<String, Vec<String>> =
             serde_json::from_value(snapshot["kinds"].clone()).unwrap();
         assert_eq!(
@@ -2690,22 +2697,6 @@ mod tests {
         columns
     }
 
-    /// Returns the columns of [`network_body_columns`] of `Http` without
-    /// `omitted_files`, which no built-in type reads yet: it is not in the
-    /// rows of the Giganto release their columns match.
-    ///
-    /// It is the only field exempted, so any other difference between a type
-    /// and its body still shows.
-    fn http_body_columns() -> Vec<&'static str> {
-        let mut columns = network_body_columns::<raw_event::Http>();
-        let unread = columns
-            .iter()
-            .position(|column| *column == "omitted_files")
-            .expect("an HTTP body has the field");
-        columns.remove(unread);
-        columns
-    }
-
     #[test]
     fn format_matches_the_body_struct() {
         for t in clustering_model_types() {
@@ -2730,7 +2721,7 @@ mod tests {
             let columns = match t.raw_event_kind {
                 RawEventKind::Conn => network_body_columns::<raw_event::Conn>(),
                 RawEventKind::Dns => network_body_columns::<raw_event::Dns>(),
-                RawEventKind::Http => http_body_columns(),
+                RawEventKind::Http => network_body_columns::<raw_event::Http>(),
                 RawEventKind::Tls => network_body_columns::<raw_event::Tls>(),
                 other => panic!("{}: no body struct for {other:?}", t.id),
             };
@@ -2738,7 +2729,7 @@ mod tests {
         }
         assert_eq!(network_body_columns::<raw_event::Conn>(), CONN_COLUMNS);
         assert_eq!(network_body_columns::<raw_event::Dns>(), DNS_COLUMNS);
-        assert_eq!(http_body_columns(), HTTP_COLUMNS);
+        assert_eq!(network_body_columns::<raw_event::Http>(), HTTP_COLUMNS);
         assert_eq!(network_body_columns::<raw_event::Tls>(), TLS_COLUMNS);
     }
 
@@ -2752,6 +2743,7 @@ mod tests {
             ("accept_language", "utf8"),
             ("pragma", "utf8"),
             ("file_sha256", "utf8"),
+            ("omitted_files", "int64"),
         ];
         // Rows write `-` for untagged traffic, which a numeric column would
         // read as VLAN 0.
@@ -2771,7 +2763,7 @@ mod tests {
                     ],
                 ),
                 RawEventKind::Dns => (32, &[]),
-                RawEventKind::Http => (43, HTTP),
+                RawEventKind::Http => (44, HTTP),
                 RawEventKind::Tls => (38, &[("ja4", "utf8")]),
                 _ => continue,
             };
