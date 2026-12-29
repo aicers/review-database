@@ -1,6 +1,6 @@
 {
-  "giganto": "0.42.0",
-  "gigantoClient": "0.39.0",
+  "giganto": "0.46.0",
+  "gigantoClient": "0.44.0",
   "kinds": {
     "conn": [
       "time",
@@ -102,6 +102,7 @@
       "accept_language",
       "pragma",
       "file_sha256",
+      "omitted_files",
       "input_port",
       "channel_vlan",
       "vlan"
