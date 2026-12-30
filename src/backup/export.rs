@@ -31,7 +31,8 @@ type Snapshot<'a> = SnapshotWithThreadMode<'a, OptimisticTransactionDB>;
 /// export as a whole or not at all. A read guard of `store` is held while they
 /// are read, and released before the export is flushed to disk. That does not
 /// hold up a writer, which has a read guard of its own; whoever wants the write
-/// lock waits for as long. `docs/store-copy-format.md` describes the export.
+/// lock waits for as long, and may hold up new read guards, those of writers
+/// included, while waiting. `docs/store-copy-format.md` describes the export.
 ///
 /// # Errors
 ///
