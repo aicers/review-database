@@ -559,3 +559,19 @@ fn a_forgotten_sensor_is_not_given_away_until_the_deletion_is_finished() {
         assert_eq!(f.history("h"), [(100, None), (300, Some(B))]);
     }
 }
+
+#[test]
+fn marking_does_not_change_deletion_job_but_new_owner_is_checked() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    let job = f.job(A);
+    f.mark("h", Some(200));
+    assert_eq!(f.stored_job(A), job);
+    f.job(B);
+    assert_refused(f.try_edit(300, id, |n| profile(n).customer_id = B), B, "h");
+    assert_eq!(f.store.marked_sensors().unwrap().len(), 1);
+    f.finish_job(B);
+    f.move_to(400, id, B);
+    assert_eq!(f.parts(B, "h"), [(200, i64::MAX)]);
+    assert_eq!(f.stored_job(A), job);
+}

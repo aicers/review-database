@@ -1686,3 +1686,608 @@ fn a_history_that_cannot_be_decoded_fails_the_list_of_every_customer() {
 }
 
 mod deletion_tests;
+
+impl Fixture {
+    fn mark(&self, hostname: &str, time: Option<i64>) {
+        super::super::txn::write(self.table().map.db, |tx| {
+            self.table().mark_sensor(tx, &sensor(hostname), time)
+        })
+        .unwrap();
+    }
+
+    fn restore_record(&self, restored: i64, backup: i64) {
+        self.store
+            .record_restore(
+                jiff::Timestamp::from_nanosecond(i128::from(restored)).unwrap(),
+                jiff::Timestamp::from_nanosecond(i128::from(backup)).unwrap(),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn confirmation_answers_are_independent_and_reset_by_restore() {
+    use crate::{InvalidSensorMoveTime, SensorAnswer};
+    let f = Fixture::new();
+    f.put(100, &node(A, "h"));
+    f.put(100, &node(A, "other"));
+    assert!(
+        f.store
+            .answer_sensor(&sensor("h"), SensorAnswer::Correct)
+            .is_err()
+    );
+    f.restore_record(300, 200);
+    assert!(
+        f.store
+            .answer_sensor(&sensor("missing"), SensorAnswer::Correct)
+            .is_err()
+    );
+    for time in [199, i64::MAX] {
+        assert!(
+            f.store
+                .answer_sensor(&sensor("h"), SensorAnswer::Moved(Some(time)))
+                .unwrap_err()
+                .downcast_ref::<InvalidSensorMoveTime>()
+                .is_some()
+        );
+    }
+    for answer in [
+        SensorAnswer::Correct,
+        SensorAnswer::Moved(None),
+        SensorAnswer::Moved(Some(200)),
+        SensorAnswer::Correct,
+    ] {
+        f.store.answer_sensor(&sensor("h"), answer).unwrap();
+        let list = f.store.sensor_confirmations().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            list.iter()
+                .find(|s| s.sensor == sensor("h"))
+                .unwrap()
+                .answer,
+            Some(answer)
+        );
+        assert_eq!(
+            list.iter()
+                .find(|s| s.sensor == sensor("other"))
+                .unwrap()
+                .answer,
+            None
+        );
+        assert_eq!(f.history("h"), [(100, Some(A))]);
+        assert_eq!(
+            f.store.marked_sensors().unwrap(),
+            Vec::<crate::MarkedSensor>::new()
+        );
+    }
+    f.store
+        .answer_sensor(
+            &sensor("h"),
+            SensorAnswer::Moved(Some(super::super::now_nanos().unwrap())),
+        )
+        .unwrap();
+    f.mark("h", Some(250));
+    f.store
+        .answer_sensor(&sensor("h"), SensorAnswer::Correct)
+        .unwrap();
+    assert_eq!(f.history("h"), [(100, Some(A)), (250, None)]);
+    f.restore_record(300, 400);
+    f.store
+        .answer_sensor(&sensor("h"), SensorAnswer::Moved(Some(300)))
+        .unwrap();
+    assert!(
+        f.store
+            .answer_sensor(&sensor("h"), SensorAnswer::Moved(Some(299)))
+            .is_err()
+    );
+    f.restore_record(300, 200);
+    assert!(
+        f.store
+            .sensor_confirmations()
+            .unwrap()
+            .iter()
+            .all(|s| s.answer.is_none())
+    );
+    assert_eq!(f.store.marked_sensors().unwrap().len(), 1);
+    f.store.release_confirmation_mode().unwrap();
+    assert!(
+        f.store
+            .answer_sensor(&sensor("h"), SensorAnswer::Correct)
+            .is_err()
+    );
+}
+
+#[test]
+fn confirmation_answer_conflicts_with_release() {
+    let f = Fixture::new();
+    f.put(100, &node(A, "h"));
+    f.restore_record(300, 200);
+    super::super::txn::hook::before_next_commit(|db| {
+        super::super::restore_record::release(db).unwrap();
+    });
+    assert!(
+        f.store
+            .answer_sensor(&sensor("h"), crate::SensorAnswer::Correct)
+            .is_err()
+    );
+    super::super::txn::hook::assert_ran();
+    assert!(
+        f.store
+            .sensor_confirmations()
+            .unwrap()
+            .iter()
+            .all(|s| s.answer.is_none())
+    );
+}
+
+#[test]
+fn confirmation_answer_rechecks_the_backup_after_a_concurrent_restore() {
+    let f = Fixture::new();
+    f.put(100, &node(A, "h"));
+    f.restore_record(300, 200);
+    super::super::txn::hook::before_next_commit(|db| {
+        super::super::restore_record::write(
+            db,
+            jiff::Timestamp::from_nanosecond(500).unwrap(),
+            jiff::Timestamp::from_nanosecond(400).unwrap(),
+        )
+        .unwrap();
+    });
+    let error = f
+        .store
+        .answer_sensor(&sensor("h"), crate::SensorAnswer::Moved(Some(250)))
+        .unwrap_err();
+    super::super::txn::hook::assert_ran();
+    assert!(
+        error
+            .downcast_ref::<crate::InvalidSensorMoveTime>()
+            .is_some()
+    );
+    assert!(f.only_answer().is_none());
+    assert_eq!(f.history("h"), [(100, Some(A))]);
+}
+
+#[test]
+fn an_aborted_mark_leaves_ownership_and_confirmation_state_unchanged() {
+    let f = Fixture::new();
+    f.put(100, &node(A, "h"));
+    f.restore_record(300, 200);
+    f.store
+        .answer_sensor(&sensor("h"), crate::SensorAnswer::Correct)
+        .unwrap();
+    let db = f.table().map.db;
+    {
+        let tx = db.transaction();
+        f.table().mark_sensor(&tx, &sensor("h"), None).unwrap();
+        tx.rollback().unwrap();
+    }
+    assert_eq!(f.history("h"), [(100, Some(A))]);
+    assert_eq!(f.store.marked_sensors().unwrap(), []);
+    assert_eq!(f.only_answer(), Some(crate::SensorAnswer::Correct));
+    assert_eq!(
+        f.store.current_sensors_of_customer(A).unwrap(),
+        [sensor("h")]
+    );
+}
+
+#[test]
+fn marks_close_later_entries_and_replacing_them_never_opens_time() {
+    for explicit in [false, true] {
+        let f = Fixture::new();
+        let id = f.put(100, &node(A, "h"));
+        f.move_to(500, id, B);
+        f.restore_record(300, 200);
+        f.mark("h", explicit.then_some(250));
+        let boundary = if explicit { 250 } else { 200 };
+        assert_eq!(f.parts(A, "h"), [(100, boundary)]);
+        assert_eq!(f.parts(B, "h"), []);
+        assert_eq!(f.parts(C, "h"), []);
+        f.mark("h", Some(350));
+        assert_eq!(f.parts(A, "h"), [(100, boundary)]);
+        f.mark("h", None);
+        assert_eq!(f.parts(A, "h"), [(100, 200)]);
+        assert_eq!(
+            f.store.marked_sensors().unwrap().first().unwrap().since,
+            200
+        );
+    }
+    let f = Fixture::new();
+    f.put(500, &node(A, "h"));
+    f.mark("h", Some(200));
+    assert_eq!(f.history("h"), [(200, None)]);
+    assert_eq!(f.parts(A, "h"), []);
+    assert_eq!(f.sensors(A), [listed("h", false, Some(200), &[])]);
+}
+
+#[test]
+fn marked_nodes_stay_closed_through_settings_agents_and_renames() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    f.put(100, &node(A, "unmarked"));
+    f.restore_record(300, 200);
+    f.mark("h", None);
+    f.edit(400, id, |n| n.name_draft = Some("draft".into()));
+    f.edit(500, id, |n| n.agents.clear());
+    f.edit(600, id, add_sensor);
+    assert_eq!(
+        f.store.current_sensors_of_customer(A).unwrap(),
+        [sensor("unmarked")]
+    );
+    assert!(
+        !f.sensors(A)
+            .iter()
+            .find(|s| s.sensor == sensor("h"))
+            .unwrap()
+            .current
+    );
+    super::super::txn::write(f.table().map.db, |tx| {
+        assert!(
+            !f.nodes(600)
+                .is_sensor_name_in_transaction(tx, A, &sensor("h"))?
+        );
+        assert!(
+            f.nodes(600)
+                .is_sensor_name_in_transaction(tx, A, &sensor("unmarked"))?
+        );
+        Ok(())
+    })
+    .unwrap();
+    f.rename(700, id, "new");
+    assert_eq!(f.parts(A, "h"), [(100, 200)]);
+    assert_eq!(f.parts(A, "new"), [(100, 200)]);
+    assert_eq!(
+        f.store.marked_sensors().unwrap().first().unwrap().sensor,
+        sensor("new")
+    );
+    f.move_to(800, id, B);
+    assert_eq!(
+        f.store.marked_sensors().unwrap(),
+        Vec::<crate::MarkedSensor>::new()
+    );
+    assert_eq!(f.parts(B, "new"), [(800, i64::MAX)]);
+    assert_eq!(f.parts(A, "new"), [(100, 200)]);
+    assert_eq!(f.parts(C, "new"), []);
+}
+
+#[test]
+fn ending_marks_uses_move_time_and_respects_existing_name_rename_boundary() {
+    for existing in [false, true] {
+        for same_write in [false, true] {
+            let f = Fixture::new();
+            let id = f.put(100, &node(A, "h"));
+            if existing {
+                let other = f.put(50, &node(C, "new"));
+                f.remove(80, other);
+            }
+            f.mark("h", Some(200));
+            if same_write {
+                f.move_and_rename(400, id, B, "new");
+            } else {
+                f.rename(300, id, "new");
+                f.move_to(400, id, B);
+            }
+            let start = if existing {
+                if same_write { 400 } else { 300 }
+            } else {
+                200
+            };
+            assert_eq!(f.parts(B, "new"), [(start, i64::MAX)]);
+            for customer in [A, C] {
+                assert!(f.parts(customer, "new").iter().all(|(_, end)| *end <= 200));
+                assert!(f.parts(customer, "h").iter().all(|(_, end)| *end <= 200));
+            }
+        }
+    }
+}
+
+#[test]
+fn forgetting_and_removing_marked_nodes_keeps_closed_time() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    f.mark("h", Some(200));
+    f.table().forget_customer(A).unwrap();
+    assert_eq!(f.store.marked_sensors().unwrap().len(), 1);
+    f.remove(300, id);
+    assert_eq!(
+        f.store.marked_sensors().unwrap(),
+        Vec::<crate::MarkedSensor>::new()
+    );
+    assert_eq!(f.parts(A, "h"), []);
+    f.put(400, &node(B, "h"));
+    assert_eq!(f.parts(B, "h"), [(400, i64::MAX)]);
+}
+
+#[test]
+fn confirmation_state_survives_reopening_and_corruption_is_an_error() {
+    let f = Fixture::new();
+    f.put(100, &node(A, "h"));
+    f.restore_record(300, 200);
+    f.mark("h", None);
+    f.store
+        .answer_sensor(&sensor("h"), crate::SensorAnswer::Moved(Some(200)))
+        .unwrap();
+    let Fixture {
+        store,
+        _data: data,
+        _backup: backup,
+        _permit,
+    } = f;
+    drop(store);
+    let store = Store::new(data.path(), backup.path(), None).unwrap();
+    assert_eq!(
+        store
+            .sensor_confirmations()
+            .unwrap()
+            .first()
+            .unwrap()
+            .answer,
+        Some(crate::SensorAnswer::Moved(Some(200)))
+    );
+    assert_eq!(store.marked_sensors().unwrap().first().unwrap().since, 200);
+    let meta = super::super::sensor_confirmation::meta(store.states.db()).unwrap();
+    meta.put(b"sensor confirmation answers", b"broken").unwrap();
+    assert!(store.sensor_confirmations().is_err());
+    assert!(
+        store
+            .answer_sensor(&sensor("h"), crate::SensorAnswer::Correct)
+            .is_err()
+    );
+    meta.put(b"sensor ownership marks", b"broken").unwrap();
+    assert!(store.marked_sensors().is_err());
+    assert!(store.current_sensors_of_customer(A).is_err());
+    assert!(store.node_map().put(&node(B, "another")).is_err());
+}
+
+#[test]
+fn marking_legacy_sensors_preserves_time_before_the_boundary() {
+    let f = Fixture::new();
+    let id = f.put_before_the_table(&node(A, "h"));
+    f.mark("h", Some(200));
+    assert_eq!(f.parts(A, "h"), [(i64::MIN, 200)]);
+    f.move_to(300, id, B);
+    assert_eq!(f.parts(B, "h"), [(200, i64::MAX)]);
+    assert_eq!(f.parts(A, "h"), [(i64::MIN, 200)]);
+}
+
+#[test]
+fn default_mark_time_uses_restore_when_backup_clock_is_ahead() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    f.restore_record(300, 400);
+    f.mark("h", None);
+    assert_eq!(f.parts(A, "h"), [(100, 300)]);
+    assert_eq!(
+        f.store.marked_sensors().unwrap().first().unwrap().since,
+        300
+    );
+    f.store.release_confirmation_mode().unwrap();
+    assert_eq!(
+        f.store.marked_sensors().unwrap().first().unwrap().since,
+        300
+    );
+    f.move_to(500, id, B);
+    assert_eq!(f.parts(B, "h"), [(500, i64::MAX)]);
+    assert_eq!(f.parts(A, "h"), [(100, 300)]);
+}
+
+#[test]
+fn a_mark_follows_its_node_through_an_absent_profile_or_hostname() {
+    for missing_profile in [false, true] {
+        let f = Fixture::new();
+        let id = f.put(100, &node(A, "h"));
+        f.mark("h", Some(200));
+        f.edit(300, id, |n| {
+            if missing_profile {
+                n.profile = None;
+            } else {
+                profile(n).hostname.clear();
+            }
+        });
+        f.edit(400, id, |n| n.profile = Some(profile_of(A, "new")));
+        assert_eq!(
+            f.store.current_sensors_of_customer(A).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(f.parts(A, "new"), [(100, 200)]);
+        f.move_to(500, id, B);
+        assert_eq!(f.parts(B, "new"), [(200, i64::MAX)]);
+    }
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    f.mark("h", Some(200));
+    f.edit(300, id, |n| n.profile = None);
+    f.remove(400, id);
+    assert_eq!(
+        f.store.marked_sensors().unwrap(),
+        Vec::<crate::MarkedSensor>::new()
+    );
+    f.put(500, &node(B, "h"));
+    assert_eq!(f.parts(B, "h"), [(500, i64::MAX)]);
+}
+
+impl Fixture {
+    fn only_answer(&self) -> Option<crate::SensorAnswer> {
+        let sensors = self.store.sensor_confirmations().unwrap();
+        assert_eq!(sensors.len(), 1);
+        sensors.first().unwrap().answer
+    }
+
+    fn reopen(self) -> Self {
+        let Self {
+            store,
+            _data: data,
+            _backup: backup,
+            _permit: permit,
+        } = self;
+        drop(store);
+        let store = Store::new(data.path(), backup.path(), None).unwrap();
+        Self {
+            store,
+            _data: data,
+            _backup: backup,
+            _permit: permit,
+        }
+    }
+}
+
+#[test]
+fn answer_replacements_refusals_and_restore_reset_survive_reopening() {
+    use crate::{InvalidSensorMoveTime, SensorAnswer};
+    let mut f = Fixture::new();
+    f.put(100, &node(A, "h"));
+    f = f.reopen();
+    assert!(
+        f.store
+            .answer_sensor(&sensor("h"), SensorAnswer::Correct)
+            .is_err()
+    );
+    f.restore_record(300, 200);
+    f = f.reopen();
+    assert!(f.only_answer().is_none());
+    for answer in [
+        SensorAnswer::Correct,
+        SensorAnswer::Moved(Some(200)),
+        SensorAnswer::Moved(None),
+    ] {
+        f.store.answer_sensor(&sensor("h"), answer).unwrap();
+        f = f.reopen();
+        assert_eq!(f.only_answer(), Some(answer));
+        assert_eq!(f.history("h"), [(100, Some(A))]);
+    }
+    for time in [199, i64::MAX] {
+        assert!(
+            f.store
+                .answer_sensor(&sensor("h"), SensorAnswer::Moved(Some(time)))
+                .unwrap_err()
+                .downcast_ref::<InvalidSensorMoveTime>()
+                .is_some()
+        );
+        f = f.reopen();
+    }
+    assert!(
+        f.store
+            .answer_sensor(&sensor("unknown"), SensorAnswer::Correct)
+            .is_err()
+    );
+    f.restore_record(300, 400);
+    f = f.reopen();
+    assert!(f.only_answer().is_none());
+    f.store
+        .answer_sensor(&sensor("h"), SensorAnswer::Moved(Some(300)))
+        .unwrap();
+    f = f.reopen();
+    assert!(
+        f.store
+            .answer_sensor(&sensor("h"), SensorAnswer::Moved(Some(299)))
+            .unwrap_err()
+            .downcast_ref::<InvalidSensorMoveTime>()
+            .is_some()
+    );
+    f.store
+        .answer_sensor(
+            &sensor("h"),
+            SensorAnswer::Moved(Some(super::super::now_nanos().unwrap())),
+        )
+        .unwrap();
+    f.store.release_confirmation_mode().unwrap();
+    f = f.reopen();
+    assert!(
+        f.store
+            .answer_sensor(&sensor("h"), SensorAnswer::Correct)
+            .is_err()
+    );
+    f.mark("h", Some(250));
+    f.restore_record(500, 400);
+    f = f.reopen();
+    assert!(f.only_answer().is_none());
+    assert_eq!(
+        f.store.marked_sensors().unwrap().first().unwrap().since,
+        250
+    );
+}
+
+#[test]
+fn ending_a_mark_gives_no_old_period_of_an_existing_name_to_the_new_customer() {
+    for same_write in [false, true] {
+        let f = Fixture::new();
+        let id = f.put(50, &node(B, "h"));
+        f.move_to(100, id, A);
+        let target = f.put(25, &node(B, "new"));
+        f.remove(80, target);
+        f.mark("h", Some(200));
+        let renamed_at = if same_write {
+            f.move_and_rename(400, id, B, "new");
+            400
+        } else {
+            f.rename(300, id, "new");
+            f.move_to(400, id, B);
+            300
+        };
+        assert_eq!(f.parts(B, "new"), [(renamed_at, i64::MAX)]);
+        assert_eq!(f.parts(B, "h"), [(50, 100)]);
+        assert_eq!(f.parts(A, "h"), [(100, 200)]);
+    }
+}
+
+#[test]
+fn an_earlier_mark_follows_old_names_without_taking_a_later_nodes_time() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    f.mark("h", Some(250));
+    f.rename(300, id, "new");
+    f.put(
+        400,
+        &Node {
+            name: "later".to_string(),
+            ..node(C, "h")
+        },
+    );
+    f.mark("new", Some(200));
+    assert_eq!(f.parts(A, "h"), [(100, 200)]);
+    assert_eq!(f.parts(A, "new"), [(100, 200)]);
+    assert_eq!(f.parts(C, "h"), [(400, i64::MAX)]);
+    assert_eq!(
+        f.store.current_sensors_of_customer(C).unwrap(),
+        [sensor("h")]
+    );
+    f.move_to(500, id, B);
+    assert_eq!(f.parts(B, "new"), [(200, i64::MAX)]);
+    assert_eq!(f.parts(C, "h"), [(400, i64::MAX)]);
+}
+
+#[test]
+fn dormant_marks_do_not_hide_or_replace_marks_of_later_nodes() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    f.mark("h", Some(200));
+    f.edit(300, id, |n| profile(n).hostname.clear());
+    let later = f.put(
+        400,
+        &Node {
+            name: "later".to_string(),
+            ..node(C, "h")
+        },
+    );
+    assert_eq!(
+        f.store.current_sensors_of_customer(C).unwrap(),
+        [sensor("h")]
+    );
+    f.mark("h", Some(450));
+    f.edit(500, id, |n| profile(n).hostname = "new".to_string());
+    let marked: Vec<_> = f
+        .store
+        .marked_sensors()
+        .unwrap()
+        .into_iter()
+        .map(|mark| (mark.sensor, mark.customer_id))
+        .collect();
+    assert_eq!(marked, [(sensor("h"), C), (sensor("new"), A)]);
+    f.mark("new", Some(150));
+    assert_eq!(f.parts(A, "h"), [(100, 150)]);
+    assert_eq!(f.parts(C, "h"), [(400, 450)]);
+    f.move_to(600, id, B);
+    assert_eq!(f.parts(B, "new"), [(150, i64::MAX)]);
+    assert_eq!(f.store.marked_sensors().unwrap().len(), 1);
+    f.move_to(700, later, B);
+    assert_eq!(f.parts(B, "h"), [(450, i64::MAX)]);
+}

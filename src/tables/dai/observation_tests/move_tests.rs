@@ -1625,3 +1625,250 @@ fn a_deletion_made_again_after_the_history_was_cleared_removes_no_send_of_anothe
     assert_eq!(f.sends(), begun(&[2]));
     f.finish(BORDER, 2);
 }
+
+#[test]
+fn a_restore_mark_keeps_loss_once_and_assignment_starts_anew() {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    f.collect_c();
+    let epoch = f.sensor_state(C).epoch;
+    f.dai()
+        .write(|tx| {
+            f.store
+                .sensor_customers_map()
+                .mark_sensor(tx, C, Some(MOVE))
+        })
+        .unwrap();
+    let gaps = f.rows(super::super::super::DAI_SENSOR_GAPS);
+    let departures = f.rows(super::super::super::DAI_SENSOR_DEPARTURES);
+    assert_ne!(gaps, Vec::<RawRow>::new());
+    assert_eq!(f.sensor_state(C).epoch, epoch);
+    assert!(
+        !f.store
+            .current_sensors_of_customer(CUSTOMER)
+            .unwrap()
+            .contains(&C.to_string())
+    );
+    f.move_c(OTHER, MOVE + MINUTE);
+    f.assert_anew(epoch + 1, MOVE, BORDER);
+    assert_eq!(f.rows(super::super::super::DAI_SENSOR_GAPS), gaps);
+    assert_eq!(
+        f.rows(super::super::super::DAI_SENSOR_DEPARTURES),
+        departures
+    );
+}
+
+#[test]
+fn moving_a_mark_earlier_shortens_the_saved_loss() {
+    let f = setup();
+    f.collect_c();
+    let epoch = f.sensor_state(C).epoch;
+    for time in [MOVE, MOVE - 2 * MINUTE] {
+        f.dai()
+            .write(|tx| {
+                f.store
+                    .sensor_customers_map()
+                    .mark_sensor(tx, C, Some(time))
+            })
+            .unwrap();
+    }
+    let time = MOVE - 2 * MINUTE;
+    for kind in KINDS {
+        assert!(
+            f.gaps_of(CUSTOMER, C, kind)
+                .iter()
+                .all(|(_, end)| *end <= time)
+        );
+    }
+    let saved = f.rows(super::super::super::DAI_SENSOR_DEPARTURES);
+    for (key, _) in &saved {
+        let (_, sensor, until) = super::super::lost_sensor::decode_departure_key(key).unwrap();
+        if sensor == C {
+            assert!(until <= time);
+        }
+    }
+    f.move_c(OTHER, MOVE + MINUTE);
+    f.assert_anew(epoch + 1, time, NOON + 30 * MINUTE);
+    assert_eq!(f.rows(super::super::super::DAI_SENSOR_DEPARTURES), saved);
+}
+
+#[test]
+fn marking_before_a_known_move_shortens_the_earlier_owners_saved_loss() {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    f.collect_c();
+    f.move_c(OTHER, MOVE + MINUTE);
+    f.dai()
+        .write(|tx| {
+            f.store
+                .sensor_customers_map()
+                .mark_sensor(tx, C, Some(MOVE))
+        })
+        .unwrap();
+    for kind in KINDS {
+        assert!(
+            f.gaps_of(CUSTOMER, C, kind)
+                .iter()
+                .all(|(_, end)| *end <= MOVE)
+        );
+    }
+    let departures: Vec<_> = f
+        .rows(super::super::super::DAI_SENSOR_DEPARTURES)
+        .iter()
+        .filter_map(|(key, _)| {
+            let (customer, sensor, until) =
+                super::super::lost_sensor::decode_departure_key(key).unwrap();
+            (sensor == C).then_some((customer, until))
+        })
+        .collect();
+    assert_eq!(departures, [(CUSTOMER, MOVE)]);
+    for customer in [CUSTOMER, OTHER] {
+        assert!(
+            !f.store
+                .current_sensors_of_customer(customer)
+                .unwrap()
+                .contains(&C.to_string())
+        );
+    }
+}
+
+#[test]
+fn a_marked_rename_shortens_the_existing_names_saved_losses() {
+    let f = setup();
+    f.set_enabled(OTHER, true, at(-60));
+    f.collect_c();
+    f.move_c(OTHER, MOVE + MINUTE);
+    node_table(f.db(), MOVE + 2 * MINUTE)
+        .remove(node_named(f.db(), "c").id)
+        .unwrap();
+    f.dai()
+        .write(|tx| {
+            f.store
+                .sensor_customers_map()
+                .mark_sensor(tx, A, Some(MOVE))
+        })
+        .unwrap();
+    edit_node(f.db(), "a", MOVE + 3 * MINUTE, |profile| {
+        profile.hostname = "c.example".to_string();
+    })
+    .unwrap();
+    let departures: Vec<_> = f
+        .rows(super::super::super::DAI_SENSOR_DEPARTURES)
+        .iter()
+        .filter_map(|(key, _)| {
+            let (customer, sensor, until) =
+                super::super::lost_sensor::decode_departure_key(key).unwrap();
+            (sensor == C).then_some((customer, until))
+        })
+        .collect();
+    assert_eq!(departures, [(CUSTOMER, MOVE)]);
+    for kind in KINDS {
+        assert!(
+            f.gaps_of(CUSTOMER, C, kind)
+                .iter()
+                .all(|(_, end)| *end <= MOVE)
+        );
+    }
+    let marked: Vec<_> = f
+        .store
+        .marked_sensors()
+        .unwrap()
+        .into_iter()
+        .map(|mark| mark.sensor)
+        .collect();
+    assert_eq!(marked, [C]);
+}
+
+#[test]
+fn revising_a_former_name_preserves_a_later_nodes_saved_loss() {
+    let f = setup();
+    f.collect_c();
+    f.dai()
+        .write(|tx| {
+            f.store
+                .sensor_customers_map()
+                .mark_sensor(tx, C, Some(MOVE))
+        })
+        .unwrap();
+    edit_node(f.db(), "c", MOVE + 5 * MINUTE, |profile| {
+        profile.hostname = "new.example".to_string();
+    })
+    .unwrap();
+    edit_node(f.db(), "a", MOVE + 10 * MINUTE, |profile| {
+        profile.hostname = "c.example".to_string();
+    })
+    .unwrap();
+    let mut state = f.sensor_state(C);
+    state.last_record_time = Some(MOVE + 12 * MINUTE);
+    let dai = f.dai();
+    dai.write(|tx| dai.put_sensor_state(tx, C, &state)).unwrap();
+    edit_node(f.db(), "a", MOVE + 20 * MINUTE, |profile| {
+        profile.customer_id = OTHER;
+    })
+    .unwrap();
+    dai.write(|tx| {
+        f.store
+            .sensor_customers_map()
+            .mark_sensor(tx, "piglet.new.example", Some(MOVE - MINUTE))
+    })
+    .unwrap();
+    let departures: Vec<_> = f
+        .rows(super::super::super::DAI_SENSOR_DEPARTURES)
+        .iter()
+        .filter_map(|(key, _)| {
+            let (customer, sensor, until) =
+                super::super::lost_sensor::decode_departure_key(key).unwrap();
+            (customer == CUSTOMER && sensor == C).then_some(until)
+        })
+        .collect();
+    assert_eq!(departures, [MOVE - MINUTE, MOVE + 20 * MINUTE]);
+    let parts: Vec<_> = f
+        .store
+        .sensor_customers_map()
+        .parts(CUSTOMER, C, MOVE..(MOVE + 30 * MINUTE))
+        .unwrap()
+        .parts
+        .into_iter()
+        .map(|part| (part.start, part.end))
+        .collect();
+    assert_eq!(parts, [(MOVE + 10 * MINUTE, MOVE + 20 * MINUTE)]);
+    assert!(
+        f.store
+            .current_sensors_of_customer(OTHER)
+            .unwrap()
+            .contains(&C.to_string())
+    );
+}
+
+#[test]
+fn an_earlier_correction_remembers_customers_removed_from_the_history() {
+    let f = setup();
+    f.collect_c();
+    let node = node_named(f.db(), "c");
+    node_table(f.db(), MOVE - MINUTE).remove(node.id).unwrap();
+    crate::Map::open(f.db(), crate::tables::SENSOR_CUSTOMERS)
+        .unwrap()
+        .delete(C.as_bytes())
+        .unwrap();
+    node_table(f.db(), MOVE).put(&node).unwrap();
+    f.move_c(OTHER, MOVE + 4 * MINUTE);
+    for time in [MOVE, MOVE - MINUTE] {
+        f.dai()
+            .write(|tx| {
+                f.store
+                    .sensor_customers_map()
+                    .mark_sensor(tx, C, Some(time))
+            })
+            .unwrap();
+    }
+    let departures: Vec<_> = f
+        .rows(super::super::super::DAI_SENSOR_DEPARTURES)
+        .iter()
+        .filter_map(|(key, _)| {
+            let (customer, sensor, until) =
+                super::super::lost_sensor::decode_departure_key(key).unwrap();
+            (customer == CUSTOMER && sensor == C).then_some(until)
+        })
+        .collect();
+    assert_eq!(departures, [MOVE - MINUTE]);
+}

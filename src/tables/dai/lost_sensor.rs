@@ -26,7 +26,7 @@
 //! removal. The sensor counts until then, and if it is lost later, that is where what
 //! it had not delivered ends.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::Range};
 
 use anyhow::Result;
 use review_protocol::types::DaiObservationKind;
@@ -210,6 +210,66 @@ impl Dai<'_> {
             for (start, row) in &gaps {
                 let key = gap_key(customer, sensor, kind, *start);
                 Self::put_row(txn, &self.sensor_gaps, &key, row)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes times in saved losses without recording a second loss. A bounded
+    /// range leaves a later node's use of a name alone.
+    pub(in crate::tables) fn close_sensor_loss_times(
+        &self,
+        txn: &Txn<'_>,
+        customer: u32,
+        sensor: &str,
+        closed: &Range<i64>,
+    ) -> Result<()> {
+        if closed.is_empty() {
+            return Ok(());
+        }
+        for kind in KINDS {
+            let scanned = self.gaps_in(txn, customer, sensor, kind)?;
+            for (start, end) in self.gaps_for_update(txn, customer, sensor, kind, &scanned)? {
+                if end <= closed.start || start >= closed.end {
+                    continue;
+                }
+                let key = gap_key(customer, sensor, kind, start);
+                let Some(mut row) = Self::get_row::<GapRow>(txn, &self.sensor_gaps, &key)? else {
+                    continue;
+                };
+                Self::delete_row(txn, &self.sensor_gaps, &key)?;
+                for (from, to) in subtract(&[(start, end)], closed.start, closed.end) {
+                    row.end = to;
+                    Self::put_row(
+                        txn,
+                        &self.sensor_gaps,
+                        &gap_key(customer, sensor, kind, from),
+                        &row,
+                    )?;
+                }
+            }
+        }
+        for (key, _) in Self::scan(&self.sensor_departures, txn, &customer_key(customer))? {
+            let (_, name, until) = decode_departure_key(&key)?;
+            if name != sensor || until <= closed.start {
+                continue;
+            }
+            let Some(row) = Self::get_row::<DepartureRow>(txn, &self.sensor_departures, &key)?
+            else {
+                continue;
+            };
+            if row.since >= closed.end {
+                continue;
+            }
+            Self::delete_row(txn, &self.sensor_departures, &key)?;
+            for (from, to) in subtract(&[(row.since, until)], closed.start, closed.end) {
+                let kept = DepartureRow { since: from, ..row };
+                Self::put_row(
+                    txn,
+                    &self.sensor_departures,
+                    &departure_key(customer, sensor, to),
+                    &kept,
+                )?;
             }
         }
         Ok(())

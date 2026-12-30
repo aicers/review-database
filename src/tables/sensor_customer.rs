@@ -72,7 +72,7 @@ pub struct CustomerSensor {
     /// The sensor name, as [`sensor_name`](crate::sensor_name) makes it.
     pub sensor: String,
     /// Whether a node gives the name to the customer now, by its applied
-    /// profile.
+    /// profile, and the name is not marked.
     pub current: bool,
     /// Since when the name is registered, in nanoseconds since 1970 (UTC): the
     /// time of its first entry, whoever had it then. `None` if that entry holds
@@ -359,6 +359,23 @@ pub(super) struct SensorHost {
 /// the customer whose node gives it now, for all time, and to nobody if no node
 /// gives it.
 ///
+/// # Marked sensors
+///
+/// A restore confirmation mark closes the history from the supplied move time,
+/// or the earlier of the backup and restore times. Later entries are discarded.
+/// Saved DAI gaps and departures of later entries end at this boundary too.
+/// Replacing a mark never reopens closed time. Answers alone change no history.
+/// Marks survive changes of settings, sensor agents, and `forget_customer`.
+/// A rename carries the mark and its closed boundary to the new name, leaving
+/// the old name closed. Corrections also close the node's former names, only
+/// until it left each name, so later nodes that reuse them keep their time.
+/// A different applied customer ends the mark and starts ownership at its
+/// supplied move time, or the write time, never before a
+/// rename to a name with its own history. Removal ends the mark without opening
+/// closed time. Marking preserves the earlier customer's DAI gaps once, even
+/// during deletion; ending a mark checks the new customer's deletion job.
+/// Current node-based lookups exclude marked names.
+///
 /// # Deletion of a customer's data
 ///
 /// The job of a deletion, [`CustomerDataDeletionJob`], holds the sensors of its
@@ -565,11 +582,33 @@ impl<'d> SensorCustomerTable<'d> {
         before_scan();
         let given = self.nodes()?.sensor_names_in_snapshot(&snapshot)?;
         before_scan();
-        sensors_from(
+        let mut sensors = sensors_from(
             customer_id,
             snapshot.iterator_cf(self.map.cf, IteratorMode::Start),
             &given,
-        )
+        )?;
+        for mark in super::sensor_confirmation::marks_in(self.map.db, &snapshot)?.into_values() {
+            if !mark.active {
+                continue;
+            }
+            let name = mark.sensor;
+            if mark.customer_id != customer_id || sensors.iter().any(|sensor| sensor.sensor == name)
+            {
+                continue;
+            }
+            let history: Vec<Entry> = snapshot
+                .get_cf(self.map.cf, &name)
+                .with_context(|| format!("cannot read history of marked sensor {name}"))?
+                .map_or_else(|| Ok(Vec::new()), |row| decode(name.as_bytes(), &row))?;
+            sensors.push(CustomerSensor {
+                sensor: name,
+                current: false,
+                registered: registered_since(&history),
+                parts: Vec::new(),
+            });
+        }
+        sensors.sort_unstable_by(|a, b| a.sensor.cmp(&b.sensor));
+        Ok(sensors)
     }
 
     /// Returns every sensor the customer `customer_id` has or had, sorted by
@@ -740,10 +779,15 @@ impl<'d> SensorCustomerTable<'d> {
     pub(super) fn record(
         &self,
         txn: &Txn<'_>,
+        node_id: u32,
         before: Option<&SensorHost>,
         after: Option<&SensorHost>,
-        now: impl FnOnce() -> Result<i64>,
+        removed: bool,
+        now: impl Fn() -> Result<i64>,
     ) -> Result<SensorChanges> {
+        if let Some(changes) = self.record_marked(txn, node_id, after, removed, &now)? {
+            return Ok(changes);
+        }
         let mut changes = SensorChanges::default();
         let renamed = before
             .zip(after)
@@ -891,6 +935,228 @@ impl<'d> SensorCustomerTable<'d> {
         Ok(changes)
     }
 
+    /// Closes ownership from the supplied move time, or the effective backup
+    /// time, and preserves the earlier customer's DAI gaps in this transaction.
+    // The release operation that will call this is deliberately outside this issue.
+    #[allow(dead_code)]
+    pub(crate) fn mark_sensor(
+        &self,
+        txn: &Txn<'_>,
+        sensor: &str,
+        move_time: Option<i64>,
+    ) -> Result<()> {
+        use super::sensor_confirmation::{self, Mark};
+        let mut marks = sensor_confirmation::marks_for_update(self.map.db, txn)?;
+        let owner = self.nodes()?.sensor_node_in_transaction(txn, sensor)?;
+        let (node_id, customer_id) = match owner {
+            Some(owner) => owner,
+            None => sensor_confirmation::marked_owner(&marks, sensor)?
+                .with_context(|| format!("no node gives sensor {sensor}"))?,
+        };
+        let previous = marks.remove(&node_id);
+        let active = previous.as_ref().is_none_or(|mark| mark.active);
+        let since_before = previous.as_ref().map(|mark| mark.since);
+        let renamed_at = previous.as_ref().and_then(|mark| mark.renamed_at);
+        let already_marked = previous.is_some();
+        let mut aliases = previous.map_or_else(BTreeMap::new, |mark| mark.aliases);
+        let time = match move_time {
+            Some(time) => time,
+            None => sensor_confirmation::backup_time(self.map.db, txn)?,
+        };
+        let mut history = self.read_for_update(txn, sensor.as_bytes())?;
+        if history.is_empty() {
+            anyhow::ensure!(!already_marked, "marked sensor {sensor} has no history");
+            history.push(from_beginning(customer_id));
+        }
+        let alias = aliases.entry(sensor.to_string()).or_default();
+        if active {
+            alias.until = None;
+        }
+        alias
+            .customers
+            .extend(history.iter().filter_map(|entry| entry.customer_id));
+        alias.customers.insert(customer_id);
+        let dai = super::Dai::open(self.map.db).context("the DAI tables must exist")?;
+        if !already_marked && let Some(latest) = latest_of(&history) {
+            dai.keep_gaps_of_lost_sensor(
+                txn,
+                &LostSensor {
+                    name: sensor.to_string(),
+                    customer_id,
+                    since: latest.since,
+                    time,
+                },
+            )?;
+        }
+        self.revise_mark_aliases(txn, &dai, &mut aliases, sensor, history, time)?;
+        marks.insert(
+            node_id,
+            Mark {
+                sensor: sensor.to_string(),
+                active,
+                customer_id,
+                since: since_before.map_or(time, |since| since.min(time)),
+                move_time,
+                renamed_at,
+                aliases,
+            },
+        );
+        sensor_confirmation::put_marks(self.map.db, txn, &marks)
+    }
+
+    /// Revises all the names the mark has used within this transaction.
+    fn revise_mark_aliases(
+        &self,
+        txn: &Txn<'_>,
+        dai: &super::Dai<'_>,
+        aliases: &mut BTreeMap<String, super::sensor_confirmation::MarkedAlias>,
+        sensor: &str,
+        mut history: Vec<Entry>,
+        time: i64,
+    ) -> Result<()> {
+        for (name, alias) in aliases {
+            let mut stored = if name == sensor {
+                std::mem::take(&mut history)
+            } else {
+                self.read_for_update(txn, name.as_bytes())?
+            };
+            alias
+                .customers
+                .extend(stored.iter().filter_map(|entry| entry.customer_id));
+            let closed = time..alias.until.unwrap_or(i64::MAX);
+            for customer in &alias.customers {
+                dai.close_sensor_loss_times(txn, *customer, name, &closed)?;
+            }
+            close_times(&mut stored, time, alias.until);
+            self.write(txn, name.as_bytes(), &stored)?;
+        }
+        Ok(())
+    }
+
+    /// Closes the name a marked node leaves, retaining the boundary so that a
+    /// later correction cannot take a later node's ownership away.
+    fn leave_marked_name(
+        &self,
+        txn: &Txn<'_>,
+        mark: &mut super::sensor_confirmation::Mark,
+        time: i64,
+    ) -> Result<Vec<Entry>> {
+        let mut history = self.read_for_update(txn, mark.sensor.as_bytes())?;
+        if mark.active {
+            let until = time.max(mark.since);
+            let alias = mark
+                .aliases
+                .get_mut(&mark.sensor)
+                .context("marked node has no current alias")?;
+            alias.until = Some(until);
+            close_times(&mut history, mark.since, Some(until));
+            self.write(txn, mark.sensor.as_bytes(), &history)?;
+        }
+        Ok(history)
+    }
+
+    /// Takes a new name for the same marked node without reopening its history.
+    fn rename_marked(
+        &self,
+        txn: &Txn<'_>,
+        mark: &mut super::sensor_confirmation::Mark,
+        name: &str,
+        time: i64,
+    ) -> Result<Vec<Entry>> {
+        let old = self.leave_marked_name(txn, mark, time)?;
+        let stored = self.read_for_update(txn, name.as_bytes())?;
+        if !stored.is_empty() {
+            mark.renamed_at = Some(time);
+        }
+        let customers: BTreeSet<_> = mark
+            .aliases
+            .values()
+            .flat_map(|alias| alias.customers.iter().copied())
+            .chain(
+                old.iter()
+                    .chain(&stored)
+                    .filter_map(|entry| entry.customer_id),
+            )
+            .chain(iter::once(mark.customer_id))
+            .collect();
+        let alias = mark.aliases.entry(name.to_string()).or_default();
+        alias.until = None;
+        alias.customers.extend(customers);
+        let dai = super::Dai::open(self.map.db).context("the DAI tables must exist")?;
+        for customer in &alias.customers {
+            dai.close_sensor_loss_times(txn, *customer, name, &(mark.since..i64::MAX))?;
+        }
+        let mut history = if stored.is_empty() {
+            old
+        } else {
+            take_over(&old, &stored)
+        };
+        close_from(&mut history, mark.since);
+        mark.sensor = name.to_string();
+        mark.active = true;
+        Ok(history)
+    }
+
+    /// Handles the marked node before the ordinary ownership rules can give it
+    /// back to its earlier customer.
+    fn record_marked(
+        &self,
+        txn: &Txn<'_>,
+        node_id: u32,
+        after: Option<&SensorHost>,
+        removed: bool,
+        now: impl Fn() -> Result<i64>,
+    ) -> Result<Option<SensorChanges>> {
+        use super::sensor_confirmation;
+        let mut marks = sensor_confirmation::marks_for_update(self.map.db, txn)?;
+        let Some(mut mark) = marks.remove(&node_id) else {
+            return Ok(None);
+        };
+        let mut changes = SensorChanges::default();
+        if let Some(after) = after {
+            let mut history = if !mark.active || mark.sensor != after.name {
+                self.rename_marked(txn, &mut mark, &after.name, now()?)?
+            } else {
+                self.read_for_update(txn, after.name.as_bytes())?
+            };
+            if after.customer_id == mark.customer_id {
+                marks.insert(node_id, mark);
+            } else {
+                self.check_deletion_job(txn, after.customer_id, &after.name)?;
+                let time = mark.move_time.map_or_else(&now, Ok)?;
+                let time = mark.renamed_at.map_or(time, |renamed| time.max(renamed));
+                history.retain(|entry| entry.time < time);
+                if let Some(renamed_at) = mark.renamed_at {
+                    for entry in &mut history {
+                        if entry.time < renamed_at && entry.customer_id == Some(after.customer_id) {
+                            entry.customer_id = None;
+                        }
+                    }
+                }
+                history.push(Entry {
+                    time,
+                    customer_id: Some(after.customer_id),
+                });
+                changes.moved = Some(time);
+            }
+            self.write(txn, after.name.as_bytes(), &history)?;
+        } else if !removed {
+            self.leave_marked_name(txn, &mut mark, now()?)?;
+            mark.active = false;
+            let customer = self
+                .nodes()?
+                .applied_profile_in_transaction(node_id, txn)?
+                .map(|profile| profile.customer_id);
+            if let Some(customer) = customer.filter(|customer| *customer != mark.customer_id) {
+                self.check_deletion_job(txn, customer, &mark.sensor)?;
+            } else {
+                marks.insert(node_id, mark);
+            }
+        }
+        sensor_confirmation::put_marks(self.map.db, txn, &marks)?;
+        Ok(Some(changes))
+    }
+
     /// Refuses, within `txn`, a write that gives `sensor` to `customer_id` or
     /// takes it from the customer if the customer has an unfinished deletion
     /// job. Otherwise `txn` conflicts with a concurrent creation of that job.
@@ -970,6 +1236,43 @@ impl<'d> SensorCustomerTable<'d> {
     fn nodes(&self) -> Result<NodeTable<'d>> {
         NodeTable::open(self.map.db).context("the node tables do not exist")
     }
+}
+
+/// Closes every later entry without changing time before the boundary.
+fn close_from(history: &mut Vec<Entry>, time: i64) {
+    history.retain(|entry| entry.time < time);
+    history.push(Entry {
+        time,
+        customer_id: None,
+    });
+}
+
+/// Closes a former name only until the node left it. Later entries can belong
+/// to another node that reused the hostname.
+fn close_times(history: &mut Vec<Entry>, from: i64, until: Option<i64>) {
+    let Some(until) = until else {
+        close_from(history, from);
+        return;
+    };
+    if from >= until {
+        return;
+    }
+    let owner = entry_at(history, until).and_then(|entry| entry.customer_id);
+    let tail: Vec<_> = history
+        .iter()
+        .copied()
+        .filter(|entry| entry.time > until)
+        .collect();
+    history.retain(|entry| entry.time < from);
+    history.push(Entry {
+        time: from,
+        customer_id: None,
+    });
+    history.push(Entry {
+        time: until,
+        customer_id: owner,
+    });
+    history.extend(tail);
 }
 
 /// Returns the entry of a name that belongs to `customer_id` from the beginning

@@ -318,3 +318,34 @@ fn a_customer_without_a_stored_site_gets_no_closed_period() {
         assert_eq!(f.map_from(customer, at(0, 0)), SiteMap::default());
     }
 }
+
+#[test]
+fn marked_sensors_are_omitted_from_site_maps_and_current_ownership() {
+    let f = setup_sites();
+    let id = f.add(at(0, 0), "h", CUSTOMER);
+    f.add(at(0, 0), "h2", CUSTOMER);
+    let mark_time = at(10, 0);
+    f.dai()
+        .write(|tx| {
+            f.store
+                .sensor_customers_map()
+                .mark_sensor(tx, H, Some(mark_time))
+        })
+        .unwrap();
+    f.assert_closed(CUSTOMER, false, &[(H, mark_time, MAX)]);
+    assert!(listed(&f.map_from(CUSTOMER, at(0, 0))).contains(&H2));
+    assert_eq!(f.store.current_sensors_of_customer(CUSTOMER).unwrap(), [H2]);
+    let snapshot = f.store.states.db().snapshot();
+    let given = f
+        .store
+        .node_map()
+        .sensor_names_in_snapshot(&snapshot)
+        .unwrap();
+    let owners = f.dai().sensor_owners_in(&snapshot, given).unwrap();
+    for customer in [CUSTOMER, OTHER_CUSTOMER, THIRD_CUSTOMER] {
+        assert!(!owners.belongs_to(H, customer));
+    }
+    f.change_host(at(20, 0), id, OTHER_CUSTOMER, "h");
+    f.assert_closed(CUSTOMER, false, &[(H, mark_time, MAX)]);
+    f.assert_closed(OTHER_CUSTOMER, true, &[(H, MIN, mark_time)]);
+}

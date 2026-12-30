@@ -111,6 +111,9 @@ pub use self::signature::{
     SignatureVersion, SignatureVersionState,
 };
 use self::tables::StateDb;
+pub use self::tables::sensor_confirmation::{
+    InvalidSensorMoveTime, MarkedSensor, SensorAnswer, SensorConfirmation,
+};
 pub use self::tables::{
     AddressAllocationError, Agent, AgentConfig, AgentKind, AgentStatus, Alert, AlertCause,
     AlertChange, AlertChannelLoss, AlertCloseReason, AlertClosing, AlertCondition, AlertError,
@@ -1036,6 +1039,8 @@ impl Store {
     ///   customer's, also if no node gives the name any more. It ends when
     ///   another customer gets the name, or when one write gives the node
     ///   another hostname and another customer, which closes the old name.
+    /// * A marked name is not current. Its earlier customer's parts end at
+    ///   the mark's boundary, even while that customer's node gives the name.
     /// * A name without an entry, as one stored before the history existed, has
     ///   one part without start and end if only nodes of the customer give it.
     ///   If nodes of two customers give it, it belongs to nobody and is listed
@@ -1584,7 +1589,7 @@ impl Store {
     }
 
     /// Records that the store was restored from a backup, and turns
-    /// confirmation mode on.
+    /// confirmation mode on, clearing earlier sensor answers while preserving marks.
     ///
     /// `restored_at` is when the store was restored and `backup_taken_at` when
     /// the restored data was taken. Both are stored as given, in whichever
@@ -1632,6 +1637,49 @@ impl Store {
     /// decoded. Returns an error if the database operation fails.
     pub fn release_confirmation_mode(&self) -> Result<()> {
         tables::restore_record::release(self.states.db())
+    }
+
+    /// Writes or replaces an answer about a restored sensor.
+    ///
+    /// # Errors
+    /// Returns an error outside confirmation mode, for an unknown sensor, for
+    /// an invalid move time (downcastable to `InvalidSensorMoveTime`), or on
+    /// database or decoding failure.
+    pub fn answer_sensor(&self, sensor: &str, answer: SensorAnswer) -> Result<()> {
+        tables::sensor_confirmation::answer(self.states.db(), sensor, answer)
+    }
+
+    /// Lists every sensor given by a node, including marked and unanswered ones.
+    ///
+    /// # Errors
+    /// Returns an error on database or decoding failure.
+    pub fn sensor_confirmations(&self) -> Result<Vec<SensorConfirmation>> {
+        tables::sensor_confirmation::list(self.states.db())
+    }
+
+    /// Lists marked sensors, in either confirmation mode.
+    ///
+    /// A node without an applied hostname retains its mark but has no sensor
+    /// name to list until an applied hostname is supplied again.
+    ///
+    /// # Errors
+    /// Returns an error on database or decoding failure.
+    pub fn marked_sensors(&self) -> Result<Vec<MarkedSensor>> {
+        tables::sensor_confirmation::marked(self.states.db())
+    }
+
+    /// Returns sensor names currently given by a customer's nodes, excluding marks.
+    ///
+    /// # Errors
+    /// Returns an error on database or decoding failure.
+    pub fn current_sensors_of_customer(&self, customer_id: u32) -> Result<Vec<String>> {
+        let db = self.states.db();
+        Ok(tables::NodeTable::open(db)
+            .context("the node tables must exist")?
+            .sensor_names_in_snapshot(&db.snapshot())?
+            .into_iter()
+            .filter_map(|(customer, name)| (customer == customer_id).then_some(name))
+            .collect())
     }
 
     /// Purge old backups and only keep `num_backups_to_keep` backups on file
