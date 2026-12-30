@@ -23,6 +23,7 @@ rand = "0.10"
 regex = "1"
 review-protocol = { git = "https://github.com/aicers/review-protocol.git", tag = "0.67.0" }
 rocksdb = "0.25"
+rustix = { version = "1", features = ["fs"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"

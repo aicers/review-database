@@ -1,4 +1,18 @@
 //! Database backup utilities.
+//!
+//! Besides the scheduled backups ([`create`], [`list`], [`restore`]), which
+//! hold the database only and stay on the host, this module makes what a backup
+//! of the whole installation takes from the store: a consistent copy of it
+//! ([`begin_copy`]) and an export of the endpoint tables
+//! ([`export_endpoint_tables`]). [`check_output`] checks either one.
+
+mod check;
+mod copy;
+mod export;
+mod output;
+#[cfg(test)]
+mod output_tests;
+mod source;
 
 use std::{
     io,
@@ -10,6 +24,12 @@ use anyhow::Result;
 use jiff::Timestamp;
 use rocksdb::backup::BackupEngineInfo;
 
+pub use self::{
+    check::{CheckError, check_output},
+    copy::{PendingCopy, begin_copy},
+    export::export_endpoint_tables,
+    output::{OutputError, OutputInfo, OutputKind},
+};
 use crate::{
     DEFAULT_STATES, Store,
     migration::DATABASE_FORMAT_VERSION,

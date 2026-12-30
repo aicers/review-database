@@ -92,6 +92,7 @@ jobs:
             .clippy.toml
             diesel.toml
             .github/workflows/**
+            docs/store-copy-format.md
 
   markdown:
     name: Markdown

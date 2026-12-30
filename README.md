@@ -18,6 +18,9 @@ flexible database interface for efficient data management.
 - Database format version checks that refuse data directories and backups
   of an unsupported format
 - Backup and restore functionalities for data integrity
+- Consistent copies of the running store and exports of its endpoint tables
+  for a backup of a whole installation, in a
+  [documented format](docs/store-copy-format.md)
 - Efficient data structures for handling large-scale datasets
 
 ## Key Components
