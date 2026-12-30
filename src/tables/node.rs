@@ -2303,6 +2303,9 @@ mod test {
                 ExternalServiceKind::Flared => {
                     Some("listen_port = 9001".to_string().try_into().unwrap())
                 }
+                ExternalServiceKind::Arc => {
+                    Some("listen_port = 9002".to_string().try_into().unwrap())
+                }
             })
             .collect()
     }
@@ -3555,11 +3558,15 @@ mod test {
     fn update_external_service_draft_keeps_applied_config() {
         let (_permit, store) = setup_store();
 
-        let external_service_kinds = vec![ExternalServiceKind::Siro, ExternalServiceKind::Flared];
+        let external_service_kinds = vec![
+            ExternalServiceKind::Siro,
+            ExternalServiceKind::Flared,
+            ExternalServiceKind::Arc,
+        ];
         let external_service_drafts = create_external_service_configs(&external_service_kinds);
         let mut external_services =
             create_external_services(0, &external_service_kinds, &external_service_drafts);
-        for (external_service, port) in external_services.iter_mut().zip([9000, u16::MAX]) {
+        for (external_service, port) in external_services.iter_mut().zip([9000, u16::MAX, 9002]) {
             external_service.applied_config_digest = Some(format!("sha256:{port}"));
             external_service.applied_listen_port = Some(port);
         }
@@ -3577,19 +3584,22 @@ mod test {
         let mut node_table = store.node_map();
         let id = node_table.put(&node).unwrap();
         node.id = id;
-        let (stored, _, _) = node_table.get_by_id(id).unwrap().unwrap();
-        assert_eq!(stored.external_services.len(), 2);
-        for external_service in &stored.external_services {
-            assert!(external_service.applied_config_digest.is_some());
-            assert!(external_service.applied_listen_port.is_some());
+        for external_service in &mut node.external_services {
+            external_service.node_id = id;
         }
+        let (stored, invalid_agents, invalid_external_services) =
+            node_table.get_by_id(id).unwrap().unwrap();
+        assert_eq!(invalid_agents, Vec::<String>::new());
+        assert_eq!(invalid_external_services, Vec::<String>::new());
+        assert_eq!(stored, node);
 
         let old: Update = stored.clone().into();
         let mut edited = stored.clone();
         edited
             .external_services
-            .first_mut()
-            .expect("two external services")
+            .iter_mut()
+            .find(|service| service.kind == ExternalServiceKind::Arc)
+            .expect("the node includes an Arc service")
             .draft = Some(r#"edited = "true""#.to_string().try_into().unwrap());
         let new: Update = edited.clone().into();
         node_table.update(id, &old, &new).unwrap();
@@ -3604,10 +3614,27 @@ mod test {
             assert_eq!(updated.applied_config_digest, stored.applied_config_digest);
             assert_eq!(updated.applied_listen_port, stored.applied_listen_port);
         }
-        let first = updated.external_services.first().unwrap();
-        assert_eq!(first.applied_config_digest.as_deref(), Some("sha256:9000"));
-        assert_eq!(first.applied_listen_port, Some(9000));
-        assert_ne!(first.draft, stored.external_services.first().unwrap().draft);
+        let arc = updated
+            .external_services
+            .iter()
+            .find(|service| service.kind == ExternalServiceKind::Arc)
+            .unwrap();
+        assert_eq!(arc.applied_config_digest.as_deref(), Some("sha256:9002"));
+        assert_eq!(arc.applied_listen_port, Some(9002));
+        let original_arc = stored
+            .external_services
+            .iter()
+            .find(|service| service.kind == ExternalServiceKind::Arc)
+            .unwrap();
+        assert_ne!(arc.draft, original_arc.draft);
+
+        node_table.remove(id).unwrap();
+        assert!(node_table.get_by_id(id).unwrap().is_none());
+        let services = store.external_service_map();
+        for service in &stored.external_services {
+            assert!(services.get(id, &service.key).unwrap().is_none());
+        }
+        assert_eq!(services.iter(Direction::Forward, None).count(), 0);
     }
 
     /// The install state written on an agent and on an external service must
