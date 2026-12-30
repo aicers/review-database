@@ -45,7 +45,7 @@ impl ClassifierFileManager {
     }
 
     /// Returns the `classifiers` directory under the base directory.
-    fn classifiers_dir(&self) -> PathBuf {
+    pub(crate) fn classifiers_dir(&self) -> PathBuf {
         self.base_dir.join(CLASSIFIERS_DIR)
     }
 

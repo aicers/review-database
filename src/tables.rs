@@ -1048,6 +1048,70 @@ pub(crate) const MAP_NAMES: [&str; 230] = [
     WATCHED_CHANNELS,
 ];
 
+/// Whether [`crate::backup::export_endpoint_tables`] exports a table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndpointTableExport {
+    Exported,
+    /// Not exported, for this reason.
+    Omitted(&'static str),
+}
+
+/// The declaration of every table about endpoints: each column family of
+/// [`MAP_NAMES`] whose name contains `senta` or `endpoint`.
+///
+/// A backup made every few minutes takes the exported tables only, and those
+/// not exported are as old as the last copy of the whole store when it is
+/// restored. A table belongs in the export if `REview` admits endpoints by it
+/// or chooses with it the documents it sends them. A test fails for a table
+/// that is not declared here.
+pub(crate) const ENDPOINT_TABLES: [(&str, EndpointTableExport); 29] = {
+    use EndpointTableExport::{Exported, Omitted};
+
+    const COMMANDS: &str = "a restored old command could run again";
+    const OBSERVED: &str = "it holds observations, by which no endpoint is admitted";
+    const DAI: &str = "device identification derives it from what endpoints report";
+    const PACKS: &str =
+        "it belongs to the endpoint packs, which are built from the signature sources";
+    const SIGNATURES: &str = "it follows from the signature sources, which are not exported";
+    [
+        (SENTA_ENDPOINT_INSTALLS, Exported),
+        (SENTA_ENDPOINT_CUSTOMERS, Exported),
+        (SENTA_ENDPOINT_KEYSET_DOCUMENTS, Exported),
+        (SENTA_ENDPOINT_RECOVERY_KEY_DOCUMENTS, Exported),
+        (SENTA_ENDPOINT_ADDRESS_ROOTS, Exported),
+        (SENTA_ENDPOINT_ENROLLMENT_ATTEMPTS, Exported),
+        (SENTA_ENDPOINTS, Exported),
+        (SENTA_ENDPOINT_CURRENT_DOCUMENTS, Exported),
+        (SENTA_ACTIVE_LIST, Exported),
+        (SENTA_ENDPOINT_COMMANDS, Omitted(COMMANDS)),
+        (
+            SENTA_ENDPOINT_SHELL_CLOSE_STATEMENTS,
+            Omitted("it holds the ends of remote shells, whose commands are not exported"),
+        ),
+        (
+            SENTA_UNENROLL_REQUESTS,
+            Omitted("a restored old request could unenroll an endpoint again"),
+        ),
+        (SENTA_DOCUMENT_RESULTS, Omitted(OBSERVED)),
+        (SENTA_ENDPOINT_EVENTS, Omitted(OBSERVED)),
+        (SENTA_ENDPOINT_IP_HISTORY, Omitted(OBSERVED)),
+        (SENTA_STATUS_REPORTS, Omitted(OBSERVED)),
+        (SENTA_GIGANTO_ENTRIES, Omitted(OBSERVED)),
+        (SENTA_GIGANTO_LAST_RECEIVED, Omitted(OBSERVED)),
+        (SENTA_GIGANTO_LOSSES, Omitted(OBSERVED)),
+        (DAI_ENDPOINT_REPORTS, Omitted(DAI)),
+        (DAI_ENDPOINT_ADDRESSES, Omitted(DAI)),
+        (DAI_ENDPOINTS, Omitted(DAI)),
+        (DAI_ENDPOINT_HARDWARE, Omitted(DAI)),
+        (ENDPOINT_PACKS, Omitted(PACKS)),
+        (ENDPOINT_PACK_BYTES, Omitted(PACKS)),
+        (ENDPOINT_PACK_MARKERS, Omitted(PACKS)),
+        (ENDPOINT_PACK_GUARD, Omitted(PACKS)),
+        (SIGNATURE_ENDPOINT_RESULTS, Omitted(SIGNATURES)),
+        (ENDPOINT_TARGET_REVISION, Omitted(SIGNATURES)),
+    ]
+};
+
 // Keys for the meta map.
 pub(super) const WORKFLOW_TAGS: &[u8] = b"workflow tags";
 /// The last allocated model run id, as a big-endian `u32`; absent before the
@@ -1214,6 +1278,16 @@ impl StateDb {
     /// Returns the open database.
     pub(crate) fn db(&self) -> &rocksdb::OptimisticTransactionDB {
         self.inner.as_ref().expect("database must be open")
+    }
+
+    /// Returns the database, or `None` if a failed restore left it closed.
+    pub(crate) fn open_db_handle(&self) -> Option<&rocksdb::OptimisticTransactionDB> {
+        self.inner.as_ref()
+    }
+
+    /// Returns the directory of the database.
+    pub(crate) fn path(&self) -> &Path {
+        &self.db
     }
 
     /// Returns how often the database was reopened since this value was
