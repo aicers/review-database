@@ -347,7 +347,7 @@ fn bodies_with_one_other_field() -> Vec<RawEventBody> {
     smb.chain(rpc).collect()
 }
 
-fn no_filter() -> EventFilter {
+pub(super) fn no_filter() -> EventFilter {
     EventFilter::new(
         None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
         None, None, None, None,
@@ -355,7 +355,7 @@ fn no_filter() -> EventFilter {
 }
 
 /// Returns the events of `db` that `filter` selects, in arrival order.
-fn found(db: &EventDb, filter: &EventFilter) -> Vec<DetectionEvent> {
+pub(super) fn found(db: &EventDb, filter: &EventFilter) -> Vec<DetectionEvent> {
     db.read_by_arrival(filter, None, usize::MAX, usize::MAX)
         .unwrap()
         .events

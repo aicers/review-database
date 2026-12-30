@@ -82,6 +82,11 @@ sections with `enabled = true`. An engine that reads a completed document must
 know both sections, so the server using this crate must be released together
 with such an engine. An explicit `enabled = false` is preserved.
 
+Completion adds the missing `reverse_connection` section with `enabled = true`.
+An engine that reads a completed document must know this section, so the server
+using this crate must be released together with such an engine. An explicit
+`enabled = false` is preserved.
+
 Completion adds `site_wide = true` to the `arp_dhcp_mismatch` and
 `rogue_dhcp_server` sections, creating either section if it is missing. Explicit
 `site_wide` values, including `false`, are preserved. An engine that reads a
