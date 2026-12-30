@@ -5,6 +5,13 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.116.0](https://github.com/aicers/review-database/compare/0.115.0...0.116.0) - 2026-12-30
+
+### Added
+
+- add consistent copies of the running store, exports of the endpoint tables, and a check for both ([#1611](https://github.com/aicers/review-database/pull/1611))
+- [**breaking**] store the state of installation backups and add three backup alert kinds ([#1612](https://github.com/aicers/review-database/pull/1612))
+
 ## [0.115.0](https://github.com/aicers/review-database/compare/0.114.0...0.115.0) - 2026-12-30
 
 ### Added
