@@ -1214,9 +1214,12 @@ fn assert_as_documented(path: &Path, example: &Value, top_level: &[&str]) {
     );
     let manifest: Value = serde_json::from_slice(&content).unwrap();
     assert_eq!(fields(&manifest), fields(example));
-    for field in ["format_version", "kind", "database_format"] {
+    for field in ["format_version", "kind"] {
         assert_eq!(manifest[field], example[field], "{field}");
     }
+    // The document shows one of any release, so that a new database format does
+    // not change the description of this one.
+    assert_eq!(manifest["database_format"], json!(DATABASE_FORMAT_VERSION));
     let started_at = manifest["started_at"].as_str().unwrap();
     assert!(started_at.ends_with('Z'), "{started_at}");
     started_at.parse::<Timestamp>().unwrap();
