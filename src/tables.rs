@@ -24,6 +24,7 @@ mod detection_scenario;
 mod engine_instance;
 mod excluded_period;
 mod external_service;
+mod installation_backup;
 mod instance_allocation;
 #[cfg(test)]
 mod journal_tests;
@@ -210,6 +211,11 @@ pub use self::excluded_period::{
     ExcludedPeriod, ExcludedPeriodTable, ExclusionCause, PausePeriodRefused,
 };
 pub use self::external_service::{ExternalService, ExternalServiceKind};
+pub use self::installation_backup::{
+    BackupFailureCause, BackupLargeData, BackupLargeDataAge, BackupObservation, BackupRun,
+    BackupRunNumber, BackupSetup, BackupsOfKind, CompletedBackup, FailedBackup,
+    InstallationBackupError, InstallationBackupState, InstallationBackups, NewCompletedBackup,
+};
 pub use self::instance_allocation::{InstanceAllocation, InstanceAllocationError};
 pub use self::label_db::{
     Kind as LabelDbKind, LabelDb, Rule as LabelDbRule, RuleKind as LabelDbRuleKind,
@@ -1080,6 +1086,9 @@ pub(crate) const INDICATOR_VERSION_ID_COUNTER: &[u8] = b"indicator list version 
 /// The record of the last restore and whether confirmation mode is on; absent
 /// in a store that was never restored. See `restore_record`.
 pub(super) const RESTORE_RECORD: &[u8] = b"restore record";
+/// The state of the backups of the installation; absent before the first write of
+/// it. See `installation_backup`.
+pub(super) const INSTALLATION_BACKUP_STATE: &[u8] = b"installation backup state";
 
 /// The directories of the states databases a [`StateDb`] in this process has
 /// open.
@@ -1367,6 +1376,11 @@ impl StateDb {
     pub(crate) fn alert_thresholds(&self) -> AlertThresholdTable<'_> {
         AlertThresholdTable::open(self.db())
             .expect("StateDb::open creates the alert setting column families")
+    }
+
+    #[must_use]
+    pub(crate) fn installation_backups(&self) -> InstallationBackups<'_> {
+        InstallationBackups::open(self.db()).expect("StateDb::open creates the meta column family")
     }
 
     #[must_use]

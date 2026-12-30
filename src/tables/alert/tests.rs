@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use review_protocol::types::PacketChannel;
+use review_protocol::types::{PacketChannel, node::BackupData};
 
 use super::{delete::Rule, *};
 use crate::{
@@ -56,6 +56,14 @@ fn watched_channel(customer_id: u32, channel_id: u32) -> AlertCondition {
             channel_id,
             name: "line".to_string(),
         },
+    }
+}
+
+fn incomplete(host: &str, data: BackupData, last_complete: Option<i64>) -> AlertCondition {
+    AlertCondition::BackupDataIncomplete {
+        host: host.to_string(),
+        data,
+        last_complete,
     }
 }
 
@@ -155,6 +163,15 @@ fn conditions() -> Vec<AlertCondition> {
             offset_micros: absent,
             cause: ClockCause::NotSynchronized,
         },
+        AlertCondition::BackupSetOverdue {
+            last_completed: Some(T - 1),
+        },
+        AlertCondition::BackupDeltaOverdue {
+            last_completed: None,
+        },
+        incomplete("h", BackupData::Evidence, Some(T - 2)),
+        incomplete("h", BackupData::InvestigationAgent, None),
+        incomplete("h2", BackupData::Evidence, None),
     ];
     for (host, cause) in [
         ("h", PacketRetentionCause::VolumeTooSmall),
@@ -204,6 +221,16 @@ fn conditions() -> Vec<AlertCondition> {
     all
 }
 
+/// Returns `thresholds`, or none if an alert of the kind can hold none.
+fn thresholds_of(condition: &AlertCondition, thresholds: AlertThresholds) -> AlertThresholds {
+    match condition {
+        AlertCondition::BackupSetOverdue { .. }
+        | AlertCondition::BackupDeltaOverdue { .. }
+        | AlertCondition::BackupDataIncomplete { .. } => AlertThresholds::default(),
+        _ => thresholds,
+    }
+}
+
 fn new_alert(condition: AlertCondition) -> NewAlert {
     let customer_id = match condition {
         AlertCondition::NoTraffic {
@@ -211,14 +238,15 @@ fn new_alert(condition: AlertCondition) -> NewAlert {
         } => Some(customer_id),
         _ => None,
     };
+    let thresholds = AlertThresholds {
+        warning: Some(AlertThreshold::at(80.0)),
+        critical: Some(AlertThreshold::switch(false)),
+    };
     NewAlert {
         customer_id,
         level: AlertLevel::Warning,
+        thresholds: thresholds_of(&condition, thresholds),
         condition,
-        thresholds: AlertThresholds {
-            warning: Some(AlertThreshold::at(80.0)),
-            critical: Some(AlertThreshold::switch(false)),
-        },
         last_value: T - 1,
         opened: T,
     }

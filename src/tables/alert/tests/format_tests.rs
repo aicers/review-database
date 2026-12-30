@@ -199,6 +199,30 @@ fn stored() -> Vec<(AlertCondition, Vec<u8>, &'static [u8])> {
             [&[13], &h[..], &[0, 1, 5, 1]].concat(),
             b"\x0dh\0\0",
         ),
+        (
+            AlertCondition::BackupSetOverdue {
+                last_completed: Some(3),
+            },
+            vec![14, 1, 6],
+            b"\x0e",
+        ),
+        (
+            AlertCondition::BackupDeltaOverdue {
+                last_completed: None,
+            },
+            vec![15, 0],
+            b"\x0f",
+        ),
+        (
+            incomplete("h", BackupData::Evidence, Some(3)),
+            [&[16], &h[..], &[0, 1, 6]].concat(),
+            b"\x10h\0\0\x00",
+        ),
+        (
+            incomplete("h", BackupData::InvestigationAgent, None),
+            [&[16], &h[..], &[1, 0]].concat(),
+            b"\x10h\0\0\x01",
+        ),
     ]
 }
 
@@ -209,7 +233,7 @@ fn an_alert_of_each_kind_is_stored_as_before() {
     let kinds: BTreeSet<_> = stored.iter().map(|(of, ..)| of.kind()).collect();
     assert_eq!(
         kinds.iter().map(|kind| kind.number()).collect::<Vec<_>>(),
-        (0..14).collect::<Vec<_>>()
+        (0..17).collect::<Vec<_>>()
     );
 
     for (condition, bytes, target) in stored {

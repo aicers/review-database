@@ -251,6 +251,25 @@ fn levels_that_do_not_exist_are_refused() {
             set_host(store, "h", &own(&[(kind, level, on)]))
         });
     }
+    for kind in [
+        AlertKind::BackupSetOverdue,
+        AlertKind::BackupDeltaOverdue,
+        AlertKind::BackupDataIncomplete,
+    ] {
+        let set = AlertThresholdSet::default();
+        assert_eq!(set.of(kind), AlertThresholds::default());
+        for level in [Warning, Critical] {
+            let refused = AlertThresholdError::NoSuchLevel { kind, level };
+            for threshold in [on, AlertThreshold::switch(false), at(1.0)] {
+                test.assert_refused(&refused, |store| {
+                    set_installation(store, kind, level, threshold)
+                });
+                test.assert_refused(&refused, |store| {
+                    set_host(store, "h", &own(&[(kind, level, threshold)]))
+                });
+            }
+        }
+    }
     for (kind, level, threshold) in [(CpuUsage, Warning, on), (UnsentRecords, Warning, at(1.0))] {
         let refused = AlertThresholdError::ValueMismatch { kind, level };
         test.assert_refused(&refused, |store| {

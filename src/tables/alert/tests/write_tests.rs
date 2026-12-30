@@ -12,10 +12,13 @@ fn an_alert_of_every_kind_reads_back_as_stored() {
     for (at, condition) in (0..).zip(conditions()) {
         let new = NewAlert {
             opened: T + at,
-            thresholds: AlertThresholds {
-                warning: None,
-                critical: Some(AlertThreshold::at(0.1 + 0.2)),
-            },
+            thresholds: thresholds_of(
+                &condition,
+                AlertThresholds {
+                    warning: None,
+                    critical: Some(AlertThreshold::at(0.1 + 0.2)),
+                },
+            ),
             level: if at % 2 == 0 { Warning } else { Critical },
             ..new_alert(condition)
         };
@@ -116,6 +119,20 @@ fn a_target_has_one_open_alert_of_a_kind() {
     else {
         panic!("the name does not make another target");
     };
+    for condition in [
+        AlertCondition::BackupSetOverdue {
+            last_completed: None,
+        },
+        AlertCondition::BackupDeltaOverdue {
+            last_completed: Some(T),
+        },
+        incomplete("h", BackupData::Evidence, Some(T)),
+    ] {
+        let AlertError::AlreadyOpen { .. } = refusal(table.open_alert(&new_alert(condition)))
+        else {
+            panic!("the time does not make another target");
+        };
+    }
 }
 
 fn refusal<V: std::fmt::Debug>(result: Result<V>) -> AlertError {
@@ -431,6 +448,55 @@ fn what_an_alert_cannot_hold_is_refused() {
         test.assert_refused(&AlertError::OtherCustomer { customer_id: 1 }, |store| {
             store.alerts_map().open_alert(&new)
         });
+    }
+}
+
+/// Alerts about the backups have no worst value, no cause and no thresholds.
+#[test]
+fn an_alert_about_the_backups_holds_a_level_and_a_time() {
+    let test = TestStore::new();
+    let table = test.store().alerts_map();
+    for condition in [
+        AlertCondition::BackupSetOverdue {
+            last_completed: Some(T),
+        },
+        AlertCondition::BackupDeltaOverdue {
+            last_completed: None,
+        },
+        incomplete("h", BackupData::Evidence, Some(T)),
+    ] {
+        let kind = condition.kind();
+        for (warning, critical) in [
+            (Some(AlertThreshold::switch(true)), None),
+            (None, Some(AlertThreshold::at(1.0))),
+        ] {
+            let new = NewAlert {
+                thresholds: AlertThresholds { warning, critical },
+                ..new_alert(condition.clone())
+            };
+            test.assert_refused(&AlertError::ThresholdsNotOfKind { kind }, |store| {
+                store.alerts_map().open_alert(&new)
+            });
+        }
+
+        let number = table.open_alert(&new_alert(condition.clone())).unwrap();
+        for change in [
+            AlertChange {
+                worst: Some(AlertWorst::Percent(1.0)),
+                ..level(Critical)
+            },
+            AlertChange {
+                cause: Some(AlertCause::Clock(ClockCause::Offset)),
+                ..level(Critical)
+            },
+        ] {
+            test.assert_refused(&AlertError::NotOfKind { number, kind }, |store| {
+                store.alerts_map().change(number, T, &change)
+            });
+        }
+        table.change(number, T + 1, &level(Critical)).unwrap();
+        let (alert, _) = table.get(number).unwrap().unwrap();
+        assert_eq!((alert.level, alert.condition), (Critical, condition));
     }
 }
 
