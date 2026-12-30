@@ -5,6 +5,13 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.115.0](https://github.com/aicers/review-database/compare/0.114.0...0.115.0) - 2026-12-30
+
+### Added
+
+- [**breaking**] add the Arc external service kind ([#1609](https://github.com/aicers/review-database/pull/1609))
+- add a restore record with a confirmation mode that can be written, read and released ([#1605](https://github.com/aicers/review-database/pull/1605))
+
 ## [0.114.0](https://github.com/aicers/review-database/compare/0.113.0...0.114.0) - 2026-12-29
 
 ### Added
