@@ -592,9 +592,23 @@ impl<'d> Table<'d> {
         txn: &rocksdb::Transaction<OptimisticTransactionDB>,
         name: &str,
     ) -> Result<Option<(u32, u32)>> {
+        Ok(self
+            .sensor_nodes_in_transaction(txn, name)?
+            .into_iter()
+            .next())
+    }
+
+    /// Returns the identities and applied customers of all nodes giving `name`,
+    /// reading each matching node and its agents for update.
+    pub(super) fn sensor_nodes_in_transaction(
+        &self,
+        txn: &rocksdb::Transaction<OptimisticTransactionDB>,
+        name: &str,
+    ) -> Result<Vec<(u32, u32)>> {
         let Some(hostname) = sensor_hostname(name) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
+        let mut nodes = Vec::new();
         let cf = self.node.raw().cf();
         for item in txn.iterator_cf(cf, rocksdb::IteratorMode::Start) {
             let (key, value) = item.context("cannot read nodes")?;
@@ -617,10 +631,10 @@ impl<'d> Table<'d> {
                 && host.has_sensor
                 && host.name == name
             {
-                return Ok(Some((inner.id, host.customer_id)));
+                nodes.push((inner.id, host.customer_id));
             }
         }
-        Ok(None)
+        Ok(nodes)
     }
 
     /// Returns every sensor name the nodes give as `txn` sees them, each with

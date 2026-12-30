@@ -357,13 +357,16 @@ pub(super) struct SensorHost {
 ///
 /// A name without an entry, as one stored before this table existed, belongs to
 /// the customer whose node gives it now, for all time, and to nobody if no node
-/// gives it.
+/// gives it or nodes of different customers give it.
 ///
 /// # Marked sensors
 ///
 /// A restore confirmation mark closes the history from the supplied move time,
 /// or the earlier of the backup and restore times. Later entries are discarded.
 /// Saved DAI gaps and departures of later entries end at this boundary too.
+/// Time before the boundary keeps its ownership, including when a name has no
+/// history: it belongs to the single customer whose nodes give it, or to nobody
+/// if nodes of different customers give it.
 /// Replacing a mark never reopens closed time. Answers alone change no history.
 /// Marks survive changes of settings, sensor agents, and `forget_customer`.
 /// A rename carries the mark and its closed boundary to the new name, leaving
@@ -947,8 +950,8 @@ impl<'d> SensorCustomerTable<'d> {
     ) -> Result<()> {
         use super::sensor_confirmation::{self, Mark};
         let mut marks = sensor_confirmation::marks_for_update(self.map.db, txn)?;
-        let owner = self.nodes()?.sensor_node_in_transaction(txn, sensor)?;
-        let (node_id, customer_id) = match owner {
+        let nodes = self.nodes()?.sensor_nodes_in_transaction(txn, sensor)?;
+        let (node_id, customer_id) = match nodes.first().copied() {
             Some(owner) => owner,
             None => sensor_confirmation::marked_owner(&marks, sensor)?
                 .with_context(|| format!("no node gives sensor {sensor}"))?,
@@ -966,7 +969,13 @@ impl<'d> SensorCustomerTable<'d> {
         let mut history = self.read_for_update(txn, sensor.as_bytes())?;
         if history.is_empty() {
             anyhow::ensure!(!already_marked, "marked sensor {sensor} has no history");
-            history.push(from_beginning(customer_id));
+            // Match the legacy ownership lookup: different customers sharing
+            // a name gave it to nobody, even before the mark's boundary.
+            let unambiguous = nodes.iter().all(|(_, customer)| *customer == customer_id);
+            history.push(Entry {
+                time: BEGINNING,
+                customer_id: unambiguous.then_some(customer_id),
+            });
         }
         let alias = aliases.entry(sensor.to_string()).or_default();
         if active {

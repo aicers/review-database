@@ -1037,11 +1037,25 @@ fn a_node_from_before_the_table_opens_no_time_of_another_customer() {
 
 #[test]
 fn a_name_without_an_entry_that_two_customers_give_belongs_to_nobody() {
-    let f = Fixture::new();
-    f.put_before_the_table(&node(A, "h"));
-    f.put_sharing(B, "other", "h");
-    assert_eq!(f.parts(A, "h"), []);
-    assert_eq!(f.parts(B, "h"), []);
+    for move_time in [Some(200), None] {
+        let f = Fixture::new();
+        f.put_before_the_table(&node(A, "h"));
+        f.put_sharing(B, "other", "h");
+        f.restore_record(300, 200);
+        assert_eq!(f.parts(A, "h"), []);
+        assert_eq!(f.parts(B, "h"), []);
+        let owners = f.owners("h", ALL);
+        assert_eq!(owners, [(i64::MIN, i64::MAX, None)]);
+        f.mark("h", move_time);
+        assert_eq!(f.parts(A, "h"), []);
+        assert_eq!(f.parts(B, "h"), []);
+        assert_eq!(f.parts(C, "h"), []);
+        assert_eq!(f.owners("h", ALL), owners);
+        let f = f.reopen();
+        assert_eq!(f.parts(A, "h"), []);
+        assert_eq!(f.parts(B, "h"), []);
+        assert_eq!(f.owners("h", ALL), owners);
+    }
 }
 
 #[test]
@@ -2047,6 +2061,20 @@ fn marking_legacy_sensors_preserves_time_before_the_boundary() {
     f.move_to(300, id, B);
     assert_eq!(f.parts(B, "h"), [(200, i64::MAX)]);
     assert_eq!(f.parts(A, "h"), [(i64::MIN, 200)]);
+}
+
+#[test]
+fn marking_a_legacy_name_shared_by_one_customer_preserves_its_past() {
+    let f = Fixture::new();
+    f.put_before_the_table(&node(A, "h"));
+    f.put_sharing(A, "other", "h");
+    assert_eq!(f.parts(A, "h"), [(i64::MIN, i64::MAX)]);
+    f.mark("h", Some(200));
+    assert_eq!(f.parts(A, "h"), [(i64::MIN, 200)]);
+    assert_eq!(f.parts(B, "h"), []);
+    let f = f.reopen();
+    assert_eq!(f.parts(A, "h"), [(i64::MIN, 200)]);
+    assert_eq!(f.parts(B, "h"), []);
 }
 
 #[test]
