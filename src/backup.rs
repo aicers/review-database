@@ -4043,6 +4043,55 @@ mod tests {
         assert_eq!([list(1), list(2)], backed_up);
     }
 
+    /// A restore brings back the restore record of the backup: with the mode
+    /// on, released, or none at all. Neither a backup nor a restore changes it
+    /// otherwise.
+    #[test]
+    fn restoring_a_backup_brings_back_its_restore_record() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        let record = || store.read().unwrap().restore_record().unwrap();
+        let time = |second| jiff::Timestamp::new(second, 123_456_789).unwrap();
+
+        create(&store, true, 3).unwrap();
+        assert_eq!(record(), None);
+        store
+            .read()
+            .unwrap()
+            .record_restore(time(2), time(1))
+            .unwrap();
+        let on = record();
+        assert!(on.as_ref().unwrap().confirmation_mode);
+        // The journal carries the record into a backup without a flush.
+        create(&store, false, 3).unwrap();
+        assert_eq!(record(), on);
+        store.read().unwrap().release_confirmation_mode().unwrap();
+        let released = record();
+        assert!(!released.as_ref().unwrap().confirmation_mode);
+        create(&store, true, 3).unwrap();
+        store
+            .read()
+            .unwrap()
+            .record_restore(time(4), time(3))
+            .unwrap();
+
+        restore(&store, Some(2)).unwrap();
+        assert_eq!(record(), on);
+        restore(&store, None).unwrap();
+        assert_eq!(record(), released);
+        restore(&store, Some(1)).unwrap();
+        assert_eq!(record(), None);
+
+        drop(store);
+        for (id, expected) in [(2, on), (3, released), (1, None)] {
+            restore_states_offline(data.path(), backup.path(), id).unwrap();
+            let store = open_current_store(data.path(), backup.path());
+            assert_eq!(store.read().unwrap().restore_record().unwrap(), expected);
+        }
+    }
+
     /// A backup of the `0.103.0` release, which has the sites and their history
     /// and the counts of engines in the retired families, is refused by id and
     /// as the latest, naming the families it lacks, and the sites of the

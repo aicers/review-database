@@ -216,7 +216,7 @@ pub use self::tables::{
     PacketRetentionCause, PausePeriodRefused, PolicySite, PolicyState, PolicyUse, PolledMinute,
     PortAllocation, PortAllocationError, PortHour, PortOwner, PreviousTraining,
     PreviousTrainingResults, ProtocolPorts, RecordHour, ReplaceOutcome, ReplacedModel,
-    ReportedRunState, RequestKeyError, Response, ResponseKind, RetentionConfig,
+    ReportedRunState, RequestKeyError, Response, ResponseKind, RestoreRecord, RetentionConfig,
     RetentionConfigUpdate, RoundOutcome, RunId, RunKind, RunState, ScoreCondition,
     SensorCustomerParts, SensorCustomerTable, SensorHour, SensorMinute, SensorOwnerPart,
     SensorRole, SentaEndpoint, SentaEndpointActiveList, SentaEndpointActiveListEntry,
@@ -1566,6 +1566,57 @@ impl Store {
     /// is open and the in-memory classification tables are empty.
     pub fn restore_from_latest_backup(&mut self) -> Result<()> {
         self.restore_states(StateDb::restore_from_latest_backup)
+    }
+
+    /// Records that the store was restored from a backup, and turns
+    /// confirmation mode on.
+    ///
+    /// `restored_at` is when the store was restored and `backup_taken_at` when
+    /// the restored data was taken. Both are stored as given, in whichever
+    /// order they are, as the clocks of two servers may differ. Any earlier
+    /// record is replaced, whether its mode was released or not.
+    ///
+    /// The record is on disk when this returns, and survives a power failure.
+    ///
+    /// This is the only function that turns the mode on. The restore functions
+    /// do not call it: they bring back the record the backup holds, if any, so
+    /// a caller records a restore after it. This crate only keeps the record;
+    /// holding back work while the mode is on is up to the application.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn record_restore(
+        &self,
+        restored_at: jiff::Timestamp,
+        backup_taken_at: jiff::Timestamp,
+    ) -> Result<()> {
+        tables::restore_record::write(self.states.db(), restored_at, backup_taken_at)
+    }
+
+    /// Returns the record of the restore of this store, or `None` if it was
+    /// never restored, which means that it is not in confirmation mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record cannot be read or decoded. The store may
+    /// then be in confirmation mode, so an error must not be taken for the
+    /// mode being off.
+    pub fn restore_record(&self) -> Result<Option<RestoreRecord>> {
+        tables::restore_record::read(self.states.db())
+    }
+
+    /// Turns confirmation mode off, keeping both times of the record.
+    ///
+    /// The change is on disk when this returns. Nothing changes if the mode is
+    /// already off, and no record is created if there is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and changes nothing, if the record cannot be read or
+    /// decoded. Returns an error if the database operation fails.
+    pub fn release_confirmation_mode(&self) -> Result<()> {
+        tables::restore_record::release(self.states.db())
     }
 
     /// Purge old backups and only keep `num_backups_to_keep` backups on file
