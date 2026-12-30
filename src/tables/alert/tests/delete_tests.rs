@@ -83,6 +83,34 @@ fn age_deletes_what_closed_before_and_no_open_alert() {
 }
 
 #[test]
+fn age_deletes_alerts_about_the_backups() {
+    let test = TestStore::new();
+    let table = test.store().alerts_map();
+    let conditions = [
+        AlertCondition::BackupSetOverdue {
+            last_completed: Some(T),
+        },
+        AlertCondition::BackupDeltaOverdue {
+            last_completed: None,
+        },
+        incomplete("h", BackupData::Evidence, None),
+    ];
+    let open = || {
+        conditions
+            .clone()
+            .map(|condition| table.open_alert(&new_alert(condition)).unwrap())
+    };
+    for number in open() {
+        table
+            .close(number, T + 1, AlertCloseReason::Recovered)
+            .unwrap();
+    }
+    let kept = open();
+    assert!(table.retention_step(T + 2).unwrap());
+    assert_nothing_else(&test, &kept);
+}
+
+#[test]
 fn a_customer_loses_all_its_alerts_and_no_other_does() {
     let test = TestStore::new();
     let table = test.store().alerts_map();

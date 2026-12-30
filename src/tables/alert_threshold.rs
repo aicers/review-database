@@ -55,7 +55,7 @@ const fn level(kind: AlertKind, level: AlertLevel, value: Option<[f64; 3]>) -> L
     LevelRule { kind, level, value }
 }
 
-/// Every level there is. All are on by default.
+/// Every level there is. All are on by default. The kinds of the backups have none.
 const LEVELS: [LevelRule; 24] = {
     use AlertKind::{
         CaptureLoss, Clock, ComponentStopped, CpuUsage, DiskUsage, LinkDown, MemoryUsage,
@@ -298,6 +298,12 @@ pub struct MergedAlertThresholds {
 /// | [`NoDataStoreConnection`](AlertKind::NoDataStoreConnection) | | on | |
 /// | [`MetricsMissing`](AlertKind::MetricsMissing) | on | | |
 /// | [`Clock`](AlertKind::Clock) | 0.5 s | 1 s | 0.1 to 60 s |
+/// | [`BackupSetOverdue`](AlertKind::BackupSetOverdue) | | | |
+/// | [`BackupDeltaOverdue`](AlertKind::BackupDeltaOverdue) | | | |
+/// | [`BackupDataIncomplete`](AlertKind::BackupDataIncomplete) | | | |
+///
+/// The alerts about the backups have no levels, so they can be neither turned off nor
+/// set. An installation that does not want backups never sets them up.
 ///
 /// The threshold of a clock is in **seconds**, while an alert holds the offset in
 /// microseconds.
@@ -311,13 +317,14 @@ pub struct MergedAlertThresholds {
 ///
 /// # What is refused
 ///
+/// * A level that the kind does not have.
 /// * A value outside its range or not a number, also of a level that is off.
 /// * A write after which, for the installation or for any host, the warning would be
 ///   above the critical level while both are on. Equal values are allowed. This also
 ///   holds when the sets of a host and of the installation are written at the same
 ///   time. The refusal names each host and kind.
 ///
-/// Both are an [`AlertThresholdError`].
+/// Each is an [`AlertThresholdError`].
 ///
 /// # Revisions
 ///

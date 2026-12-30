@@ -717,7 +717,9 @@ mod tests {
         Detail, DetectionEvent, DetectionModel, DetectionScenario, EngineExclusionReport,
         EventCategory, ExcludedCount, RawEventBody, RawEventKind, ScenarioState, ScenarioStatus,
         ScenarioStatusReport, SignatureSource, SignatureStatusReport, Target, TruncatedCount,
-        TruncationKey, TruncationOrigin, raw_event,
+        TruncationKey, TruncationOrigin,
+        node::{BackupData, BackupKind},
+        raw_event,
     };
 
     use super::{
@@ -4041,6 +4043,74 @@ mod tests {
         restore(&store, Some(1)).unwrap();
 
         assert_eq!([list(1), list(2)], backed_up);
+    }
+
+    /// A backup holds the state of the installation backups and the alerts about
+    /// them, and each way to restore it brings them back.
+    #[test]
+    fn restoring_a_backup_brings_back_the_installation_backup_state() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        let read = |store: &Arc<RwLock<Store>>| {
+            let store = store.read().unwrap();
+            let all = crate::AlertScope::all();
+            (
+                store.installation_backups().state().unwrap(),
+                store.alerts_map().open_alerts(&all).unwrap(),
+            )
+        };
+        create(&store, true, 3).unwrap();
+        let empty = read(&store);
+        {
+            let store = store.read().unwrap();
+            let backups = store.installation_backups();
+            backups.set_counting_start(5).unwrap();
+            backups
+                .start_run(BackupKind::Set, uuid::Uuid::from_u128(1), 6)
+                .unwrap();
+            for condition in [
+                AlertCondition::BackupSetOverdue {
+                    last_completed: Some(1),
+                },
+                AlertCondition::BackupDeltaOverdue {
+                    last_completed: None,
+                },
+                AlertCondition::BackupDataIncomplete {
+                    host: "host".to_string(),
+                    data: BackupData::InvestigationAgent,
+                    last_complete: Some(2),
+                },
+            ] {
+                let alert = NewAlert {
+                    customer_id: None,
+                    level: AlertLevel::Critical,
+                    condition,
+                    thresholds: AlertThresholds::default(),
+                    last_value: 1,
+                    opened: 2,
+                };
+                store.alerts_map().open_alert(&alert).unwrap();
+            }
+        }
+        let filled = read(&store);
+        assert!(filled.0.set.run.is_some());
+        assert_eq!(filled.1.len(), 3);
+        // The journal carries the state into a backup without a flush.
+        create(&store, false, 3).unwrap();
+
+        restore(&store, Some(1)).unwrap();
+        assert_eq!(read(&store), empty);
+        restore(&store, Some(2)).unwrap();
+        assert_eq!(read(&store), filled);
+
+        drop(store);
+        for (id, expected) in [(1, empty), (2, filled)] {
+            restore_states_offline(data.path(), backup.path(), id).unwrap();
+            let store = open_current_store(data.path(), backup.path());
+            assert_eq!(read(&store), expected);
+        }
     }
 
     /// A restore brings back the restore record of the backup: with the mode

@@ -179,6 +179,51 @@ fn filters_and_pages() {
     assert!(nonempty > 300, "the filters leave something: {nonempty}");
 }
 
+/// An alert for overdue sets or deltas has no host, and one for large data has.
+#[test]
+fn filters_of_alerts_about_the_backups() {
+    let test = TestStore::new();
+    let table = test.store().alerts_map();
+    let open = |condition| table.open_alert(&new_alert(condition)).unwrap();
+    let last_completed = Some(T);
+    let cpu = open(cpu("h"));
+    let set = open(AlertCondition::BackupSetOverdue { last_completed });
+    let delta = open(AlertCondition::BackupDeltaOverdue { last_completed });
+    let [evidence, agent, other] = [
+        ("h", BackupData::Evidence),
+        ("h", BackupData::InvestigationAgent),
+        ("h2", BackupData::Evidence),
+    ]
+    .map(|(host, data)| open(incomplete(host, data, None)));
+
+    let all = AlertFilter::new(AlertScope::all());
+    for (kind, expected) in [
+        (AlertKind::BackupSetOverdue, vec![set]),
+        (AlertKind::BackupDeltaOverdue, vec![delta]),
+        (
+            AlertKind::BackupDataIncomplete,
+            vec![evidence, agent, other],
+        ),
+    ] {
+        let filter = AlertFilter {
+            kinds: Some(BTreeSet::from([kind])),
+            ..all.clone()
+        };
+        assert_pages(&table, &filter, &expected);
+    }
+    for (host, expected) in [
+        ("h", vec![cpu, evidence, agent]),
+        ("h2", vec![other]),
+        ("", vec![]),
+    ] {
+        let filter = AlertFilter {
+            hosts: Some(BTreeSet::from([host.to_string()])),
+            ..all.clone()
+        };
+        assert_pages(&table, &filter, &expected);
+    }
+}
+
 /// The filters but the scope, written another way than the table does: an alert is
 /// open at each time from its opening until before its closing, and at least at its
 /// opening.

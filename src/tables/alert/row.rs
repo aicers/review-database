@@ -6,7 +6,7 @@
 //! never changes: see [`AlertKind::number`]. `format_tests` compares the stored
 //! form of every kind with bytes written by hand.
 
-use review_protocol::types::PacketChannel;
+use review_protocol::types::{PacketChannel, node::BackupData};
 use serde::{Deserialize, Serialize};
 
 use crate::tables::senta_endpoint::KeyWriter;
@@ -53,6 +53,14 @@ pub enum AlertKind {
     MetricsMissing,
     /// The clock of a host is wrong or not synchronized.
     Clock,
+    /// No set, which is a full backup of the installation, was completed for too
+    /// long.
+    BackupSetOverdue,
+    /// No delta, which is a small backup of the installation between two sets, was
+    /// completed for too long.
+    BackupDeltaOverdue,
+    /// Some large data of a host was not whole in any completed set for too long.
+    BackupDataIncomplete,
 }
 
 impl AlertKind {
@@ -73,7 +81,28 @@ impl AlertKind {
             Self::NoDataStoreConnection => 11,
             Self::MetricsMissing => 12,
             Self::Clock => 13,
+            Self::BackupSetOverdue => 14,
+            Self::BackupDeltaOverdue => 15,
+            Self::BackupDataIncomplete => 16,
         }
+    }
+
+    /// Returns whether an alert of the kind can hold thresholds. The kinds of the
+    /// backups have no levels to set.
+    pub(super) fn has_thresholds(self) -> bool {
+        !matches!(
+            self,
+            Self::BackupSetOverdue | Self::BackupDeltaOverdue | Self::BackupDataIncomplete
+        )
+    }
+}
+
+/// Returns the number of `data` in a key, which never changes. New data gets the
+/// next one.
+pub(in crate::tables) fn backup_data_number(data: BackupData) -> u8 {
+    match data {
+        BackupData::Evidence => 0,
+        BackupData::InvestigationAgent => 1,
     }
 }
 
@@ -244,9 +273,11 @@ pub enum MetricsMissingTarget {
 /// be infinite or not a number.
 ///
 /// Two conditions have the same target if they are of the same kind and name the
-/// same host, sensor, port, mount point, component, Data Store or channel. The
-/// values, causes, channels over the threshold and the names of a watched channel
-/// and of the Data Store that a sensor reported do not count.
+/// same host, sensor, port, mount point, component, Data Store, channel or data of a
+/// backup. The values, causes, channels over the threshold, times of backups and the
+/// names of a watched channel and of the Data Store that a sensor reported do not
+/// count. So two conditions for overdue sets have the same target, which is the
+/// installation, and so have two for overdue deltas.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum AlertCondition {
     /// [`AlertKind::CpuUsage`].
@@ -355,6 +386,31 @@ pub enum AlertCondition {
         /// The cause.
         cause: ClockCause,
     },
+    /// [`AlertKind::BackupSetOverdue`].
+    BackupSetOverdue {
+        /// When the last set was completed, as known when the alert opened, in
+        /// nanoseconds since the Unix epoch, UTC. `None` if there was none that
+        /// counts.
+        last_completed: Option<i64>,
+    },
+    /// [`AlertKind::BackupDeltaOverdue`].
+    BackupDeltaOverdue {
+        /// When the last delta was completed, as known when the alert opened, in
+        /// nanoseconds since the Unix epoch, UTC. `None` if there was none that
+        /// counts.
+        last_completed: Option<i64>,
+    },
+    /// [`AlertKind::BackupDataIncomplete`].
+    BackupDataIncomplete {
+        /// The hostname.
+        host: String,
+        /// The large data.
+        data: BackupData,
+        /// When the last set that held the data whole was completed, as known when
+        /// the alert opened, in nanoseconds since the Unix epoch, UTC. `None` if
+        /// there was none that counts.
+        last_complete: Option<i64>,
+    },
 }
 
 impl AlertCondition {
@@ -376,11 +432,14 @@ impl AlertCondition {
             Self::NoDataStoreConnection { .. } => AlertKind::NoDataStoreConnection,
             Self::MetricsMissing { .. } => AlertKind::MetricsMissing,
             Self::Clock { .. } => AlertKind::Clock,
+            Self::BackupSetOverdue { .. } => AlertKind::BackupSetOverdue,
+            Self::BackupDeltaOverdue { .. } => AlertKind::BackupDeltaOverdue,
+            Self::BackupDataIncomplete { .. } => AlertKind::BackupDataIncomplete,
         }
     }
 
     /// Returns the hostname, or `None` for a watched channel, which can span
-    /// several hosts.
+    /// several hosts, and for overdue backups, which are of the installation.
     #[must_use]
     pub fn host(&self) -> Option<&str> {
         match self {
@@ -388,6 +447,7 @@ impl AlertCondition {
             | Self::MemoryUsage { host, .. }
             | Self::DiskUsage { host, .. }
             | Self::Clock { host, .. }
+            | Self::BackupDataIncomplete { host, .. }
             | Self::ReceiveErrors {
                 port: AlertPort { host, .. },
                 ..
@@ -431,7 +491,9 @@ impl AlertCondition {
             } => Some(host),
             Self::NoTraffic {
                 target: NoTrafficTarget::Channel { .. },
-            } => None,
+            }
+            | Self::BackupSetOverdue { .. }
+            | Self::BackupDeltaOverdue { .. } => None,
         }
     }
 
@@ -483,6 +545,11 @@ impl AlertCondition {
                 MetricsMissingTarget::Sensor(sensor) => sensor.write(key.byte(SENSOR)),
                 MetricsMissingTarget::Host { host } => key.byte(HOST).str(host),
             },
+            // The installation is the only target.
+            Self::BackupSetOverdue { .. } | Self::BackupDeltaOverdue { .. } => key,
+            Self::BackupDataIncomplete { host, data, .. } => {
+                key.str(host).byte(backup_data_number(*data))
+            }
         }
     }
 
@@ -510,7 +577,10 @@ impl AlertCondition {
             | Self::ComponentStopped { .. }
             | Self::NoDataStoreConnection { .. }
             | Self::MetricsMissing { .. }
-            | Self::Clock { .. } => true,
+            | Self::Clock { .. }
+            | Self::BackupSetOverdue { .. }
+            | Self::BackupDeltaOverdue { .. }
+            | Self::BackupDataIncomplete { .. } => true,
         }
     }
 }
@@ -614,7 +684,7 @@ pub struct NewAlert {
     pub level: AlertLevel,
     /// The kind, with the target and the values.
     pub condition: AlertCondition,
-    /// The thresholds in effect.
+    /// The thresholds in effect. An alert about the backups has none.
     pub thresholds: AlertThresholds,
     /// The time of the last value, in nanoseconds since the Unix epoch, UTC. It
     /// can come from the clock of a sensor.

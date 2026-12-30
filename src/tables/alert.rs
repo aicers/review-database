@@ -54,6 +54,7 @@ use rocksdb::{
 };
 use thiserror::Error;
 
+pub(super) use self::row::backup_data_number;
 pub use self::row::{
     Alert, AlertCause, AlertChange, AlertChannelLoss, AlertCloseReason, AlertClosing,
     AlertCondition, AlertEvent, AlertEventKind, AlertKind, AlertLevel, AlertPort, AlertPosition,
@@ -109,6 +110,9 @@ pub enum AlertError {
     /// A percentage, a number of hours or a threshold is infinite or not a number.
     #[error("a value of an alert is not a finite number")]
     NotFinite,
+    /// The alert holds thresholds, and its kind has no levels to set.
+    #[error("an alert of the kind {kind:?} holds no thresholds")]
+    ThresholdsNotOfKind { kind: AlertKind },
     /// The alert for a watched channel does not belong to the customer of the
     /// channel.
     #[error("an alert for a channel of customer {customer_id} must belong to that customer")]
@@ -173,7 +177,8 @@ pub struct AlertFilter {
     /// is open from its opening on, at least at that time, and until before its
     /// closing.
     pub period: Option<Range<i64>>,
-    /// The hosts. An alert for a watched channel has no host and never matches.
+    /// The hosts. An alert for a watched channel, for overdue sets or for overdue
+    /// deltas has no host and never matches.
     pub hosts: Option<BTreeSet<String>>,
     /// The kinds.
     pub kinds: Option<BTreeSet<AlertKind>>,
@@ -243,10 +248,22 @@ impl AlertFilter {
 /// | [`NoDataStoreConnection`](AlertKind::NoDataStoreConnection) | Sensor | |
 /// | [`MetricsMissing`](AlertKind::MetricsMissing) | Sensor, or the host itself | |
 /// | [`Clock`](AlertKind::Clock) | Host | Offset in microseconds |
+/// | [`BackupSetOverdue`](AlertKind::BackupSetOverdue), [`BackupDeltaOverdue`](AlertKind::BackupDeltaOverdue) | The installation | |
+/// | [`BackupDataIncomplete`](AlertKind::BackupDataIncomplete) | Large data of a host | |
 ///
-/// Every target but a watched channel includes its host, so the same mount point,
-/// port name or key on two hosts makes two targets. A value can be absent, which
-/// differs from 0; see [`AlertValue`].
+/// Every target but a watched channel and the installation includes its host, so the
+/// same mount point, port name or key on two hosts makes two targets. A value can be
+/// absent, which differs from 0; see [`AlertValue`].
+///
+/// # Alerts about the backups
+///
+/// Alerts of the kinds [`BackupSetOverdue`](AlertKind::BackupSetOverdue),
+/// [`BackupDeltaOverdue`](AlertKind::BackupDeltaOverdue) and
+/// [`BackupDataIncomplete`](AlertKind::BackupDataIncomplete) are about the backups of
+/// the whole installation. **They belong to no customer**, so the caller opens them
+/// without one. They hold the time of the last backup that counts when they open, and
+/// have no worst value and no cause to change. Their kinds have no levels in the
+/// [thresholds](crate::AlertThresholdTable), so they hold none either.
 ///
 /// # One open alert for each target
 ///
@@ -324,13 +341,14 @@ impl<'d> AlertTable<'d> {
     ///
     /// Returns an [`AlertError`], and writes nothing, if an alert of the same kind
     /// and target is open, if it holds more than [`MAX_ALERT_CHANNELS`] channels or
-    /// a fraction that is not finite, or if an alert for a watched channel does not
-    /// belong to the customer of the channel.
+    /// a fraction that is not finite, if it holds thresholds and is about the
+    /// backups, or if an alert for a watched channel does not belong to the customer
+    /// of the channel.
     ///
     /// Returns an error if the database operation fails.
     pub fn open_alert(&self, new: &NewAlert) -> Result<u64> {
         check_condition(&new.condition)?;
-        check_thresholds(&new.thresholds)?;
+        check_thresholds(new.condition.kind(), &new.thresholds)?;
         if let AlertCondition::NoTraffic {
             target: NoTrafficTarget::Channel { customer_id, .. },
         } = new.condition
@@ -799,16 +817,18 @@ fn check_condition(condition: &AlertCondition) -> Result<(), AlertError> {
     }
 }
 
-fn check_thresholds(thresholds: &AlertThresholds) -> Result<(), AlertError> {
+fn check_thresholds(kind: AlertKind, thresholds: &AlertThresholds) -> Result<(), AlertError> {
     let finite = [thresholds.warning, thresholds.critical]
         .into_iter()
         .flatten()
         .filter_map(|threshold| threshold.value)
         .all(f64::is_finite);
-    if finite {
-        Ok(())
-    } else {
+    if !finite {
         Err(AlertError::NotFinite)
+    } else if !kind.has_thresholds() && *thresholds != AlertThresholds::default() {
+        Err(AlertError::ThresholdsNotOfKind { kind })
+    } else {
+        Ok(())
     }
 }
 
