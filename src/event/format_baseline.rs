@@ -8,6 +8,8 @@
 //! cargo test --all-features --lib generate_detection_event_fixtures -- --ignored
 //! ```
 //!
+//! Release 0.67.0 changed none of these bytes.
+//!
 //! - `<name>.bin` holds the `encode_event` (bincode 1) bytes of the event
 //!   [`baseline_events`] names `<name>`;
 //! - `data/` and `backup/` are a data directory and its backup directory,

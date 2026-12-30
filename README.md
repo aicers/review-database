@@ -90,14 +90,15 @@ crate must be released together with such an engine.
 
 ## Stored Data Compatibility
 
-The upgrade to `review-protocol` 0.66.0 adds an optional rule likeness to the
-stored forms of `FarOutlier` detections of prefix clustering models, of
-`RepeatedOutlier`, `ClusterNovelty` and `ClusterInflowSurge` detections, and of
-clusters. Detections and clusters stored by an earlier version, and backups made
-with one, must not be used with this version: opening such a data directory
-refuses nothing, but its rows of these forms can no longer be read. A new
-installation is needed. There is no migration or reader for the earlier forms,
-and the database format and compatibility markers are unchanged.
+The upgrade to `review-protocol` 0.67.0, from 0.65.0, adds an optional rule
+likeness to the stored forms of `FarOutlier` detections of prefix clustering
+models and of `RepeatedOutlier`, `ClusterNovelty` and `ClusterInflowSurge`
+detections. Stored clusters have one as well. Detections and clusters stored by
+an earlier version, and backups made with one, must not be used with this
+version: opening such a data directory refuses nothing, but its rows of these
+forms can no longer be read. A new installation is needed. There is no migration
+or reader for the earlier forms, and the database format and compatibility
+markers are unchanged.
 
 The upgrade to `review-protocol` 0.65.0 changes the stored forms of events about
 `Smb` and `DceRpc` and of `RemoteExecutionFirstSeen`, `RemoteAdminFirstSeen` and

@@ -1751,7 +1751,7 @@ mod tests {
     const NETWORK_CHANGE_FAMILY: &str = "customer network changes";
 
     /// The family of the digest of the rule outlines in use, which every backup
-    /// of the `0.113.0` release and earlier lacks.
+    /// of the `0.116.0` release and earlier lacks.
     const RULE_OUTLINES_FAMILY: &str = "rule outlines digest";
 
     fn with_endpoint_families(missing: &str) -> String {
