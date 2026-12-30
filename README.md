@@ -72,6 +72,12 @@ sections with `enabled = true`. An engine that reads a completed document must
 know both sections, so the server using this crate must be released together
 with such an engine. An explicit `enabled = false` is preserved.
 
+Completion adds `site_wide = true` to the `arp_dhcp_mismatch` and
+`rogue_dhcp_server` sections, creating either section if it is missing. Explicit
+`site_wide` values, including `false`, are preserved. An engine that reads a
+completed document must know the key in both sections, so the server using this
+crate must be released together with such an engine.
+
 ## Stored Data Compatibility
 
 The upgrade to `review-protocol` 0.65.0 changes the stored forms of events about
