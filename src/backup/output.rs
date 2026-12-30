@@ -8,7 +8,7 @@
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -129,6 +129,9 @@ pub enum OutputError {
     /// The database of the store is closed, as a failed restore leaves it.
     #[error("the database of the store is closed")]
     StoreClosed,
+    /// A restore of the store closed the database an export was reading.
+    #[error("a restore of the store interrupted the export")]
+    Interrupted,
     /// A file operation failed.
     #[error("cannot {action} {}", path.display())]
     Io {
@@ -309,29 +312,6 @@ pub(super) fn create_file(path: &Path) -> io::Result<File> {
         .create_new(true)
         .mode(FILE_MODE)
         .open(path)
-}
-
-/// Copies the regular file `source` to the new file `destination` and flushes
-/// it to disk.
-pub(super) fn copy_file(source: &Path, destination: &Path) -> Result<(), OutputError> {
-    let listed = fs::symlink_metadata(source).map_err(OutputError::io("read", source))?;
-    let unsupported = || OutputError::UnsupportedFile {
-        path: source.to_path_buf(),
-    };
-    if !listed.is_file() {
-        return Err(unsupported());
-    }
-    let mut from = File::open(source).map_err(OutputError::io("open", source))?;
-    let opened = from.metadata().map_err(OutputError::io("read", source))?;
-    // A link put in the file's place since it was listed would have been
-    // followed by the open.
-    if (listed.dev(), listed.ino()) != (opened.dev(), opened.ino()) {
-        return Err(unsupported());
-    }
-
-    let mut to = create_file(destination).map_err(OutputError::io("create", destination))?;
-    io::copy(&mut from, &mut to).map_err(OutputError::io("copy", source))?;
-    to.sync_all().map_err(OutputError::io("flush", destination))
 }
 
 fn sync_dir(path: &Path) -> Result<(), OutputError> {

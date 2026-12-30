@@ -19,7 +19,7 @@ use super::output::{
 };
 use crate::{
     Store,
-    tables::{ENDPOINT_TABLES, EndpointTableExport},
+    tables::{DetachedDb, ENDPOINT_TABLES, EndpointTableExport},
 };
 
 type Snapshot<'a> = SnapshotWithThreadMode<'a, OptimisticTransactionDB>;
@@ -28,18 +28,18 @@ type Snapshot<'a> = SnapshotWithThreadMode<'a, OptimisticTransactionDB>;
 /// documents it sends them, into the new directory `destination`.
 ///
 /// The rows are those of one moment, so what one transaction wrote is in the
-/// export as a whole or not at all. A read guard of `store` is held while they
-/// are read, and released before the export is flushed to disk. That does not
-/// hold up a writer, which has a read guard of its own; whoever wants the write
-/// lock waits for as long, and may hold up new read guards, those of writers
-/// included, while waiting. `docs/store-copy-format.md` describes the export.
+/// export as a whole or not at all. A read guard of `store` is held only at the
+/// start, not while the rows are read, so the export holds up neither writers
+/// nor whoever wants the write lock. A restore of the store does not wait for
+/// the export but makes it fail. `docs/store-copy-format.md` describes the
+/// export.
 ///
 /// # Errors
 ///
 /// Returns an error if `destination` exists or is inside a directory of the
-/// store, if the lock of `store` is poisoned, if the database is closed, or if
-/// reading the tables or a file operation fails. What the call created is
-/// removed then.
+/// store, if the lock of `store` is poisoned, if the database is closed, if a
+/// restore of the store interrupts the export, or if reading the tables or a
+/// file operation fails. What the call created is removed then.
 pub fn export_endpoint_tables(
     store: &RwLock<Store>,
     destination: &Path,
@@ -61,11 +61,10 @@ pub fn export_endpoint_tables(
     let directory = output.path().join(TABLES_DIR);
     create_dir(&directory).map_err(OutputError::io("create", &directory))?;
 
+    let db = guard.states.detach().ok_or(OutputError::StoreClosed)?;
+    drop(guard);
+
     let started_at = Timestamp::now();
-    let db = guard
-        .states
-        .open_db_handle()
-        .ok_or(OutputError::StoreClosed)?;
     let snapshot = db.snapshot();
     for (name, export) in ENDPOINT_TABLES {
         if let EndpointTableExport::Omitted(reason) = export {
@@ -76,7 +75,7 @@ pub fn export_endpoint_tables(
         hook::run(hook::Point::ExportingTable);
         let file_name = file_name(name);
         let path = directory.join(&file_name);
-        let (rows, file) = write_rows(db, &snapshot, name, &path)?;
+        let (rows, file) = write_rows(&db, &snapshot, name, &path)?;
         entries.push(TableEntry {
             name: name.to_string(),
             file: format!("{TABLES_DIR}/{file_name}"),
@@ -84,8 +83,9 @@ pub fn export_endpoint_tables(
         });
         files.push((path, file));
     }
+    // A restore may close the database from here on.
     drop(snapshot);
-    drop(guard);
+    drop(db);
 
     for (path, file) in files {
         file.sync_all().map_err(OutputError::io("flush", &path))?;
@@ -108,7 +108,7 @@ fn file_name(table: &str) -> String {
 /// Writes the rows `snapshot` has in `table` to the new file `path`, and
 /// returns their number and the file, which is not flushed to disk yet.
 fn write_rows(
-    db: &OptimisticTransactionDB,
+    db: &DetachedDb,
     snapshot: &Snapshot<'_>,
     table: &str,
     path: &Path,
@@ -125,6 +125,9 @@ fn write_rows(
     iter.seek_to_first();
     let mut rows = 0;
     while let Some((key, value)) = iter.item() {
+        if db.is_interrupted() {
+            return Err(OutputError::Interrupted);
+        }
         for bytes in [key, value] {
             write_bytes(&mut writer, bytes).map_err(write_error())?;
         }

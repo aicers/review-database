@@ -540,6 +540,83 @@ fn a_link_or_special_file_fails_the_copy() {
     assert!(!copy.exists());
 }
 
+/// Has `swap` run once, when the first pretrained model is about to be copied,
+/// and returns what [`PendingCopy::finish`](super::PendingCopy::finish) does.
+fn finish_with_swap(
+    test: &TestStore,
+    copy: &Path,
+    swap: impl FnOnce() + 'static,
+) -> Result<OutputInfo, OutputError> {
+    let pending = begin_copy(&test.store, copy).unwrap();
+    let mut swap = Some(swap);
+    let _hooked = Hooked::new(move |point| {
+        if point == Point::CopyingPretrained
+            && let Some(swap) = swap.take()
+        {
+            swap();
+        }
+    });
+    pending.finish()
+}
+
+#[test]
+fn a_link_put_in_place_during_the_copy_is_not_followed() {
+    // Files are copied before directories, both in the order of their names.
+    // So `a` is the first, and nothing else has been opened yet.
+    for replaced in ["b", "nested", "nested/deep"] {
+        let test = TestStore::new();
+        let copy = test.path("copy");
+        for root in ["data/pretrained", "decoy"] {
+            fs::create_dir_all(test.path(root).join("nested/deep")).unwrap();
+            for file in ["a", "b", "nested/c", "nested/deep/d"] {
+                fs::write(test.path(root).join(file), root).unwrap();
+            }
+        }
+        let path = test.path("data/pretrained").join(replaced);
+        let (aside, decoy) = (test.path("aside"), test.path("decoy").join(replaced));
+        let result = finish_with_swap(&test, &copy, {
+            let path = path.clone();
+            move || {
+                fs::rename(&path, aside).unwrap();
+                symlink(decoy, &path).unwrap();
+            }
+        });
+        assert!(
+            matches!(&result, Err(OutputError::UnsupportedFile { path: named }) if *named == path),
+            "{replaced}: {result:?}"
+        );
+        assert!(!copy.exists());
+    }
+}
+
+#[test]
+fn a_directory_replaced_while_it_is_copied_is_copied_as_it_was() {
+    let test = TestStore::new();
+    let copy = test.path("copy");
+    for root in ["data/pretrained", "decoy"] {
+        let nested = test.path(root).join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        for file in ["a", "b"] {
+            fs::write(nested.join(file), root).unwrap();
+        }
+    }
+    let nested = test.path("data/pretrained/nested");
+    let (aside, decoy) = (test.path("aside"), test.path("decoy/nested"));
+    finish_with_swap(&test, &copy, move || {
+        fs::rename(&nested, aside).unwrap();
+        symlink(decoy, &nested).unwrap();
+    })
+    .unwrap();
+
+    check_output(&copy).unwrap();
+    for file in ["a", "b"] {
+        assert_eq!(
+            fs::read(copy.join("pretrained/nested").join(file)).unwrap(),
+            b"data/pretrained"
+        );
+    }
+}
+
 #[test]
 fn a_pending_copy_is_removed_when_dropped() {
     let test = TestStore::new();
@@ -777,6 +854,88 @@ fn an_export_is_of_one_moment_and_blocks_no_writer() {
     for (table, rows) in exported(&test.path("export")) {
         assert_eq!(rows, [(b"before".to_vec(), b"value".to_vec())], "{table}");
     }
+}
+
+#[test]
+fn an_export_does_not_hold_up_the_write_lock_nor_writers_behind_it() {
+    let test = TestStore::new();
+    put(&test.store, &EXPORTED, b"before", b"value");
+
+    // Before every table, another thread asks for the write lock, and writes
+    // once it had it. The first table is also when a copy is started.
+    let hooked = Hooked::new({
+        let store = Arc::clone(&test.store);
+        let copy = test.path("copy");
+        let mut n = 0_u8;
+        move |point| {
+            if point == Point::ExportingTable {
+                // With a guard held, waiting for the lock would never end.
+                assert!(store.try_write().is_ok(), "the export holds a guard");
+                n += 1;
+                let (store, copy) = (Arc::clone(&store), copy.clone());
+                thread::spawn(move || {
+                    if n == 1 {
+                        begin_copy(&store, &copy).unwrap().finish().unwrap();
+                    }
+                    drop(store.write().unwrap());
+                    put(&store, &EXPORTED, &[n], b"value");
+                })
+                .join()
+                .unwrap();
+            }
+        }
+    });
+    export_endpoint_tables(&test.store, &test.path("export")).unwrap();
+    drop(hooked);
+
+    check_output(&test.path("copy")).unwrap();
+    assert_eq!(rows(&test.store, SENTA_ENDPOINTS).len(), 1 + EXPORTED.len());
+    for (table, rows) in exported(&test.path("export")) {
+        assert_eq!(rows, [(b"before".to_vec(), b"value".to_vec())], "{table}");
+    }
+}
+
+#[test]
+fn a_restore_interrupts_an_export() {
+    let test = TestStore::new();
+    put(&test.store, &EXPORTED, b"backed up", b"value");
+    create(&test.store, true, 3).unwrap();
+    put(&test.store, &EXPORTED, b"later", b"value");
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let hooked = Hooked::new({
+        let store = Arc::clone(&test.store);
+        let mut handle = store.read().unwrap().states.detach();
+        move |point| {
+            if point == Point::ExportingTable
+                && let Some(handle) = handle.take()
+            {
+                let store = Arc::clone(&store);
+                sender
+                    .send(thread::spawn(move || restore(&store, Some(1))))
+                    .unwrap();
+                while !handle.is_interrupted() {
+                    thread::yield_now();
+                }
+            }
+        }
+    });
+    let error = export_endpoint_tables(&test.store, &test.path("export")).unwrap_err();
+    drop(hooked);
+
+    assert!(matches!(error, OutputError::Interrupted), "{error:?}");
+    assert!(!test.path("export").exists());
+    receiver.recv().unwrap().join().unwrap().unwrap();
+    assert_eq!(
+        rows(&test.store, SENTA_ENDPOINTS),
+        [(b"backed up".to_vec(), b"value".to_vec())]
+    );
+    // The next export is not interrupted.
+    export_endpoint_tables(&test.store, &test.path("export")).unwrap();
+    assert_eq!(
+        exported(&test.path("export"))[SENTA_ENDPOINTS],
+        [(b"backed up".to_vec(), b"value".to_vec())]
+    );
 }
 
 #[test]

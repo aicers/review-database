@@ -12,6 +12,7 @@ mod export;
 mod output;
 #[cfg(test)]
 mod output_tests;
+mod source;
 
 use std::{
     io,

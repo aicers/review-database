@@ -13,8 +13,9 @@ use tracing::info;
 
 #[cfg(test)]
 use super::output::hook;
-use super::output::{
-    Output, OutputError, OutputInfo, OutputKind, copy_file, create_dir, resolve, walk,
+use super::{
+    output::{Output, OutputError, OutputInfo, OutputKind, resolve},
+    source::{copy_file, copy_tree, link_or_copy},
 };
 use crate::{DEFAULT_STATES, Store, classifier_fs::CLASSIFIERS_DIR};
 
@@ -123,10 +124,10 @@ impl PendingCopy {
         copy_tree(
             &self.pretrained,
             &self.output.path().join(Store::DEFAULT_PRETRAINED),
-            |source, destination| {
+            |file, destination| {
                 #[cfg(test)]
                 hook::run(hook::Point::CopyingPretrained);
-                copy_file(source, destination)
+                copy_file(file, destination)
             },
         )?;
         let path = self.output.path().to_path_buf();
@@ -177,40 +178,4 @@ fn probe_link(output: &Path, database: &Path) -> Result<(), OutputError> {
         }
         Err(e) => Err(OutputError::io("create", &link)(e)),
     }
-}
-
-/// Recreates the directory `source` at `destination`, passing every file to
-/// `transfer`. A missing `source` counts as an empty one: a store that never
-/// had a model has no `classifiers/`.
-fn copy_tree(
-    source: &Path,
-    destination: &Path,
-    transfer: impl Fn(&Path, &Path) -> Result<(), OutputError>,
-) -> Result<(), OutputError> {
-    let create = |path: &Path| create_dir(path).map_err(OutputError::io("create", path));
-    create(destination)?;
-    if matches!(fs::symlink_metadata(source), Err(e) if e.kind() == io::ErrorKind::NotFound) {
-        return Ok(());
-    }
-    let tree = walk(source)?;
-    // Sorted, so a directory comes before those in it.
-    for directory in &tree.directories {
-        create(&destination.join(directory))?;
-    }
-    for file in &tree.files {
-        transfer(&source.join(file), &destination.join(file))?;
-    }
-    Ok(())
-}
-
-/// Links `source` to `destination`, or copies it where it cannot be linked,
-/// such as when `classifiers/` is a mount of its own.
-///
-/// A classifier file is on disk before it gets its name and is never written to
-/// afterwards, so a link to it is as good as a copy.
-fn link_or_copy(source: &Path, destination: &Path) -> Result<(), OutputError> {
-    if fs::hard_link(source, destination).is_ok() {
-        return Ok(());
-    }
-    copy_file(source, destination)
 }

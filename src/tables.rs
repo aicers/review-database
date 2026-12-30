@@ -20,6 +20,7 @@ mod csv_column_extra;
 mod customer_data_deletion_job;
 mod customer_references;
 mod dai;
+mod detached;
 mod detection_scenario;
 mod engine_instance;
 mod excluded_period;
@@ -193,6 +194,8 @@ pub use self::dai::{
 pub(crate) use self::dai::{
     Dai, DaiRead, PortAlert, RECOMPUTE_KEY, RecomputeRow, mark_restored, now_nanos,
 };
+pub(crate) use self::detached::DetachedDb;
+use self::detached::DetachedReads;
 pub(crate) use self::detection_scenario::decode as decode_detection_scenarios;
 pub use self::detection_scenario::{
     DetectionScenarioList, DetectionScenarioReplaceOutcome, DetectionScenarioTable,
@@ -1226,7 +1229,9 @@ fn max_total_wal_size() -> u64 {
 
 #[allow(clippy::module_name_repetitions)]
 pub(crate) struct StateDb {
-    inner: Option<rocksdb::OptimisticTransactionDB>,
+    /// Shared only with the [`DetachedDb`]s that `detached` counts.
+    inner: Option<Arc<rocksdb::OptimisticTransactionDB>>,
+    detached: Arc<DetachedReads>,
     /// How often the database was reopened; see [`StateDb::reopens`].
     reopens: u64,
     /// The arrival lock every detection-event view of the database shares.
@@ -1242,7 +1247,8 @@ impl StateDb {
     pub fn open(path: &Path, backup: PathBuf) -> Result<Self> {
         let open = Self::record_open(path)?;
         let state = Self::open_db(path).map(|db| Self {
-            inner: Some(db),
+            inner: Some(Arc::new(db)),
+            detached: Arc::default(),
             reopens: 0,
             arrival: Arc::default(),
             backup,
@@ -1282,7 +1288,16 @@ impl StateDb {
 
     /// Returns the database, or `None` if a failed restore left it closed.
     pub(crate) fn open_db_handle(&self) -> Option<&rocksdb::OptimisticTransactionDB> {
-        self.inner.as_ref()
+        self.inner.as_deref()
+    }
+
+    /// Returns a handle to the database for a long read that is to hold no
+    /// guard of the store, or `None` if a failed restore left it closed.
+    ///
+    /// The caller drops the handle before the store itself is dropped.
+    pub(crate) fn detach(&self) -> Option<DetachedDb> {
+        let db = Arc::clone(self.inner.as_ref()?);
+        Some(DetachedDb::new(db, Arc::clone(&self.detached)))
     }
 
     /// Returns the directory of the database.
@@ -1819,7 +1834,10 @@ impl StateDb {
         Ok(())
     }
 
+    /// Closes the database, after interrupting the reads that hold a
+    /// [`DetachedDb`] and waiting for them to end.
     fn close(&mut self) {
+        self.detached.interrupt();
         if let Some(db) = self.inner.as_ref() {
             db.cancel_all_background_work(true);
         }
@@ -1827,7 +1845,7 @@ impl StateDb {
     }
 
     fn reboot(&mut self) -> Result<()> {
-        self.inner = Some(Self::open_db(&self.db)?);
+        self.inner = Some(Arc::new(Self::open_db(&self.db)?));
         self.reopens += 1;
         // The reopened database may be a restored one, so the last arrival
         // time is read from its `meta` again.
