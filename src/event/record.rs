@@ -5,8 +5,9 @@ use std::{borrow::Cow, net::IpAddr};
 
 use anyhow::{Context, Result, bail};
 use review_protocol::types::{
-    Detail, DetectionEvent, EmergingPatternDetail, EndpointRole, PatternValue, PrimarySubject,
-    RawEventBody, RelatedIp, SlotDeviation, Target, raw_event::CaptureOrigin,
+    Detail, DetectionEvent, EmergingPatternDetail, EndpointRole, FarOutlierDetail, PatternValue,
+    PrimarySubject, RawEventBody, RelatedIp, RuleLikeness, SlotDeviation, Target,
+    raw_event::CaptureOrigin,
 };
 use serde::{Deserialize, Serialize};
 
@@ -121,6 +122,18 @@ mod optional_i128_nanoseconds {
 /// country code, and no filter, count, triage policy or DAI read considers
 /// them.
 ///
+/// The `rule_likeness` of a [`FarOutlierDetail::Prefix`], a
+/// [`RepeatedOutlierDetail`], a [`ClusterNoveltyDetail`] and a
+/// [`ClusterInflowSurgeDetail`] is stored and returned as received too, but for
+/// a negative zero in a `similarity` or an `evidence`, which becomes a positive
+/// one. It is no rule match, and no filter, count, score or triage policy
+/// considers it. Whether it was made with the rules now in use is for the
+/// reader to tell, with [`Store::rule_outlines_digest`].
+///
+/// [`ClusterInflowSurgeDetail`]: review_protocol::types::ClusterInflowSurgeDetail
+/// [`ClusterNoveltyDetail`]: review_protocol::types::ClusterNoveltyDetail
+/// [`RepeatedOutlierDetail`]: review_protocol::types::RepeatedOutlierDetail
+/// [`Store::rule_outlines_digest`]: crate::Store::rule_outlines_digest
 /// [`TimeOfWeekDeviationDetail`]: review_protocol::types::TimeOfWeekDeviationDetail
 /// [`TimeSeriesFirstSeenDetail`]: review_protocol::types::TimeSeriesFirstSeenDetail
 /// [`WindowClusterShiftDetail`]: review_protocol::types::WindowClusterShiftDetail
@@ -565,6 +578,33 @@ fn positive_zero_emerging_pattern(detail: &mut EmergingPatternDetail) {
     }
 }
 
+/// Returns whether the similarity or evidence of a rule in `likeness` is a
+/// negative zero.
+fn rule_likeness_has_negative_zero(likeness: Option<&RuleLikeness>) -> bool {
+    let Some(RuleLikeness::Compared { candidates, .. }) = likeness else {
+        return false;
+    };
+    candidates
+        .iter()
+        .flat_map(|candidate| &candidate.members)
+        .any(|member| is_negative_zero(member.similarity) || is_negative_zero(member.evidence))
+}
+
+/// Replaces every negative zero among the similarities and evidences of the
+/// rules in `likeness` by a positive one.
+fn positive_zero_rule_likeness(likeness: &mut Option<RuleLikeness>) {
+    let Some(RuleLikeness::Compared { candidates, .. }) = likeness else {
+        return;
+    };
+    for member in candidates
+        .iter_mut()
+        .flat_map(|candidate| &mut candidate.members)
+    {
+        member.similarity = positive_zero(member.similarity);
+        member.evidence = positive_zero(member.evidence);
+    }
+}
+
 /// Returns `event` with every negative zero replaced by a positive one.
 ///
 /// `-0.0` and `0.0` are equal values with different bytes; replacing one by
@@ -635,6 +675,18 @@ fn without_negative_zeros(event: &DetectionEvent) -> Cow<'_, DetectionEvent> {
         }
         Detail::NetworkPasswordGuessing(detail) => is_negative_zero(detail.per_hour),
         Detail::AccountEnumeration(detail) => detail.usual_level.is_some_and(is_negative_zero),
+        Detail::FarOutlier(FarOutlierDetail::Prefix { rule_likeness, .. }) => {
+            rule_likeness_has_negative_zero(rule_likeness.as_ref())
+        }
+        Detail::RepeatedOutlier(detail) => {
+            rule_likeness_has_negative_zero(detail.rule_likeness.as_ref())
+        }
+        Detail::ClusterNovelty(detail) => {
+            rule_likeness_has_negative_zero(detail.rule_likeness.as_ref())
+        }
+        Detail::ClusterInflowSurge(detail) => {
+            rule_likeness_has_negative_zero(detail.rule_likeness.as_ref())
+        }
         _ => false,
     };
     if !is_negative_zero(event.score) && !detail_has_negative_zero {
@@ -710,6 +762,18 @@ fn without_negative_zeros(event: &DetectionEvent) -> Cow<'_, DetectionEvent> {
         }
         Detail::AccountEnumeration(detail) => {
             detail.usual_level = detail.usual_level.map(positive_zero);
+        }
+        Detail::FarOutlier(FarOutlierDetail::Prefix { rule_likeness, .. }) => {
+            positive_zero_rule_likeness(rule_likeness);
+        }
+        Detail::RepeatedOutlier(detail) => {
+            positive_zero_rule_likeness(&mut detail.rule_likeness);
+        }
+        Detail::ClusterNovelty(detail) => {
+            positive_zero_rule_likeness(&mut detail.rule_likeness);
+        }
+        Detail::ClusterInflowSurge(detail) => {
+            positive_zero_rule_likeness(&mut detail.rule_likeness);
         }
         _ => {}
     }

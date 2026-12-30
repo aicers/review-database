@@ -730,6 +730,15 @@ impl Store {
     /// classification id in the same transaction, and `Ok(true)` is
     /// returned.
     ///
+    /// A [`RuleLikeness::Compared`] in an update replaces the rule likeness
+    /// stored with its cluster as a whole, in that transaction too. An update
+    /// with `None` or a [`RuleLikeness::NotCompared`] leaves the stored one as
+    /// it is. The result is stored as received: it is neither validated nor
+    /// compared with [`Store::rule_outlines_digest`].
+    ///
+    /// [`RuleLikeness::Compared`]: review_protocol::types::RuleLikeness::Compared
+    /// [`RuleLikeness::NotCompared`]: review_protocol::types::RuleLikeness::NotCompared
+    ///
     /// # Errors
     ///
     /// Returns an error, and changes nothing, if no model has the id, if its
@@ -1045,6 +1054,7 @@ mod tests {
         thread,
     };
 
+    use review_protocol::types::RuleLikeness;
     use structured::{ColumnStatistics, Description, NLargestCount};
 
     use super::*;
@@ -1052,6 +1062,7 @@ mod tests {
         ColumnTimeSeries, EngineDetectorRef, EngineDocumentRefs, ModelInstance, ModelMethod,
         ModelRun, OutlierInfo, RemovalRefused, RunId, RunKind, RunState, TrainingDefinition,
         TrainingError,
+        event::fixture::compared,
         test::{DbGuard, acquire_db_permit},
         types::{ModelBatchInfo, ModelScores},
     };
@@ -1192,6 +1203,7 @@ mod tests {
             event_ids: vec![(event, "sensor-a".to_string())],
             status_id: 2,
             labels: None,
+            rule_likeness: None,
         }
     }
 
@@ -2731,6 +2743,99 @@ mod tests {
         assert_eq!(sizes(store), vec![(4, vec![100]), (6, vec![200])]);
 
         assert!(store.update_clusters(99, &updates).is_err());
+    }
+
+    /// The result of a cluster lives as long as the training it was made for:
+    /// it survives a repeated update and a reopen, and moves with its cluster to
+    /// the previous training result.
+    #[test]
+    fn the_rule_likeness_stays_with_the_training_of_its_cluster() {
+        let _permit = acquire_db_permit();
+        let db_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(db_dir.path(), backup_dir.path(), None).unwrap();
+        let id = insert(&store, "alpha", b"first");
+        let likeness = |table: crate::Table<'_, crate::Cluster>| {
+            let mut clusters = table
+                .load_clusters(id, None, None, None, None, &None, &None, true, 10)
+                .unwrap();
+            clusters.sort_unstable_by_key(|cluster| cluster.id);
+            clusters
+                .into_iter()
+                .map(|cluster| cluster.rule_likeness)
+                .collect::<Vec<_>>()
+        };
+        // Its first candidate has a highest severity above every listed rule's.
+        let first = compared();
+        let mut second = compared();
+        if let RuleLikeness::Compared { rules_digest, .. } = &mut second {
+            *rules_digest = [9; 32];
+        }
+        let updates = |likeness: &RuleLikeness| {
+            [
+                UpdateClusterRequest {
+                    rule_likeness: Some(likeness.clone()),
+                    ..update_request(1, 100, 4)
+                },
+                update_request(2, 200, 6),
+            ]
+        };
+
+        // The digest in use makes no difference to what is stored.
+        store.set_rule_outlines_digest(&[9; 32]).unwrap();
+        assert!(store.update_clusters(id, &updates(&first)).unwrap());
+        assert_eq!(likeness(store.cluster_map()), [Some(first.clone()), None]);
+        // The same classification changes nothing, the result included.
+        assert!(!store.update_clusters(id, &updates(&second)).unwrap());
+        assert_eq!(likeness(store.cluster_map()), [Some(first.clone()), None]);
+        store
+            .cluster_map()
+            .update_cluster(id, 1, Some(5), Some(6), Some(7))
+            .unwrap();
+        drop(store);
+
+        let store = Store::new(db_dir.path(), backup_dir.path(), None).unwrap();
+        assert_eq!(likeness(store.cluster_map()), [Some(first.clone()), None]);
+
+        store
+            .replace_model(
+                body("alpha", b"second", 2),
+                owner(),
+                at(200),
+                trained(2, "run = 2"),
+            )
+            .unwrap();
+        assert_eq!(likeness(store.cluster_map()), Vec::new());
+        let without = [update_request(1, 300, 1), update_request(2, 400, 1)];
+        assert!(store.update_clusters(id, &without).unwrap());
+        assert_eq!(likeness(store.cluster_map()), [None, None]);
+        let previous = store.previous_training_results();
+        assert_eq!(likeness(previous.cluster_map()), [Some(first), None]);
+    }
+
+    /// An update that fails after the result was written leaves the result
+    /// before.
+    #[test]
+    fn a_failed_update_stores_no_rule_likeness() {
+        let ts = setup_store();
+        let store = &ts.store;
+        let id = insert(store, "alpha", b"first");
+        let updates = [
+            UpdateClusterRequest {
+                rule_likeness: Some(compared()),
+                ..update_request(1, 100, 4)
+            },
+            update_request(2, 200, i64::MAX),
+            update_request(2, 200, 1),
+        ];
+        assert!(store.update_clusters(id, &updates).is_err());
+        assert_eq!(
+            store
+                .cluster_map()
+                .count_clusters(id, None, None, None, None)
+                .unwrap(),
+            0
+        );
     }
 
     const HELD: &str = "held";

@@ -783,6 +783,8 @@ pub(crate) const SIGNATURE_CONVERSION_ATTEMPTS: &str = "signature conversion att
 pub(crate) const SIGNATURE_RULE_OVERRIDES: &str = "signature rule overrides";
 /// The revision of the signature rule sets pushed to engines.
 pub(crate) const SIGNATURE_PUSH_REVISION: &str = "signature push revision";
+/// The digest of the rule outlines now in use.
+pub(crate) const RULE_OUTLINES_DIGEST: &str = "rule outlines digest";
 /// The last scenario status report of each Semi-supervised Engine instance,
 /// with the customer it belongs to, keyed as the instance's agent row.
 pub(crate) const SCENARIO_STATUS: &str = "scenario status";
@@ -824,7 +826,7 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 230] = [
+pub(crate) const MAP_NAMES: [&str; 231] = [
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
@@ -994,6 +996,7 @@ pub(crate) const MAP_NAMES: [&str; 230] = [
     ENDPOINT_PACK_GUARD,
     SIGNATURE_RULE_OVERRIDES,
     SIGNATURE_PUSH_REVISION,
+    RULE_OUTLINES_DIGEST,
     SIGNATURE_STATUS,
     SIGNATURE_TRUNCATION_SUMS,
     DAI_ACTIVE_QUERY_SETTINGS,

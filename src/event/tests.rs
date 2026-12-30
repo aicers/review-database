@@ -31,6 +31,7 @@ use crate::{
 };
 
 mod account_ipv6;
+mod rule_likeness;
 mod smb;
 
 fn event_at_nanos(nanos: i64) -> DetectionEvent {

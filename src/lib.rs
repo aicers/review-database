@@ -19,6 +19,7 @@ mod migration;
 mod model;
 mod model_guard;
 mod model_lifecycle;
+mod rule_outlines;
 mod scenario_status;
 mod scores;
 mod senta_endpoint;

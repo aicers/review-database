@@ -1,12 +1,14 @@
 //! Stored-format baseline of detection events.
 //!
-//! The fixtures under `tests/fixtures/detection_event_review_protocol_0_65/`
-//! were generated on review-protocol 0.65.0, which added fields to the `Smb` and
-//! `DceRpc` bodies, by the ignored test [`generate_detection_event_fixtures`]:
+//! The fixtures under `tests/fixtures/detection_event_review_protocol_0_66/`
+//! were generated on review-protocol 0.66.0, which appended `rule_likeness` to
+//! four details, by the ignored test [`generate_detection_event_fixtures`]:
 //!
 //! ```sh
 //! cargo test --all-features --lib generate_detection_event_fixtures -- --ignored
 //! ```
+//!
+//! Release 0.67.0 changed none of these bytes.
 //!
 //! - `<name>.bin` holds the `encode_event` (bincode 1) bytes of the event
 //!   [`baseline_events`] names `<name>`;
@@ -22,14 +24,21 @@
 //! The tests compare against the committed files and never regenerate them;
 //! the generator stays only to document how they were made.
 //!
-//! The `.bin` files of [`PREVIOUS_FIXTURES`], [`TAGGED_FIXTURES`] and
-//! [`EARLIER_FIXTURES`] are older. They hold events of this baseline, and tie the
-//! layout to bytes the present types did not produce. Each is compared with the
-//! fields release 0.65.0 added put into an `Smb` or `DceRpc` body
-//! ([`with_new_body_fields`]) and, but for the first directory, with the detail
-//! tag of today in the place of its own ([`DETAIL_TAGS`]). Every other byte is
-//! compared as it is:
+//! The `.bin` files of [`PREVIOUS_FIXTURES`], [`EARLIER_BODY_FIXTURES`],
+//! [`TAGGED_FIXTURES`] and [`EARLIER_FIXTURES`] are older. They hold events of
+//! this baseline, and tie the layout to bytes the present types did not produce.
+//! Those of the first are compared with the rule likeness put at the end of the
+//! detail of a model that has one. Those of the others, which have no such model,
+//! are compared with the fields release 0.65.0 added put into an `Smb` or
+//! `DceRpc` body ([`with_new_body_fields`]) and, but for the second directory,
+//! with the detail tag of today in the place of its own ([`DETAIL_TAGS`]). Every
+//! other byte is compared as it is:
 //!
+//! - `tests/fixtures/detection_event_review_protocol_0_65/` was generated on
+//!   review-protocol 0.65.0. It has every event but those with a rule likeness,
+//!   and shows that release 0.66.0 changed only the events of the four models
+//!   with the field, and those only by it. The events of these models were
+//!   generated there when they joined the baseline;
 //! - `tests/fixtures/detection_event_review_protocol_0_64/` was generated on
 //!   review-protocol 0.64.0, which removed a detail and so lowered the tag of
 //!   every later one. It has every event but the [`unknown_events`], and shows
@@ -57,8 +66,8 @@
 //!   with neither has its bytes from there followed by two zero bytes.
 //!
 //! None of them has a data directory or a backup any more: a database of an
-//! earlier release holds the earlier bodies or tags, and there is no reader for
-//! them. The format is deployed by a fresh install.
+//! earlier release holds the earlier details, bodies or tags, and there is no
+//! reader for them. The format is deployed by a fresh install.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -68,17 +77,18 @@ use std::{
 use jiff::SignedDuration;
 use review_protocol::types::{
     Detail, DetectionEvent, DetectionModel, DetectionOrigin, EndpointRole, FtpBruteForceDetail,
-    PrimarySubject, RawEventBody, ScenarioGroupBy, ScenarioMethod, Target, ThreatRole, raw_event,
+    NotComparedReason, PrimarySubject, RawEventBody, RuleLikeness, ScenarioGroupBy, ScenarioMethod,
+    Target, ThreatRole, raw_event,
 };
 use serde_json::Value;
 
 use super::{
     DetectionEventStamp, EventDb, EventFilter,
     fixture::{
-        arp_body, conn_body, device_history, device_history_events, dns_body, host,
-        host_time_of_week_event, http_body, ip, kind_of, netflow5_body, netflow9_body,
-        network_time_of_week_event, range_changed, raw_event_event, related, scenario_detail,
-        scenario_event, stamp, subject_event, time,
+        arp_body, compared, compared_without_candidates, conn_body, device_history,
+        device_history_events, dns_body, host, host_time_of_week_event, http_body, ip, kind_of,
+        netflow5_body, netflow9_body, network_time_of_week_event, range_changed, raw_event_event,
+        related, rule_likeness_events, scenario_detail, scenario_event, stamp, subject_event, time,
     },
     network_fixture::{flag_variants, network_bodies, unknown_smb_and_dce_rpc},
     record,
@@ -86,14 +96,19 @@ use super::{
 use crate::{ClusteringModelTypeRef, ModelInstance, Store};
 
 /// The fixture directory, relative to the crate root.
-const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_65";
+const FIXTURE_DIR: &str = "tests/fixtures/detection_event_review_protocol_0_66";
 
 /// The fixture directory of the previous baseline, relative to the crate root.
-/// It has every one of [`baseline_events`] but the [`unknown_events`].
-const PREVIOUS_FIXTURES: &str = "tests/fixtures/detection_event_review_protocol_0_64";
+/// It has every one of [`baseline_events`] but those with a rule likeness.
+const PREVIOUS_FIXTURES: &str = "tests/fixtures/detection_event_review_protocol_0_65";
+
+/// The fixture directory of the last baseline with the earlier `Smb` and
+/// `DceRpc` bodies, relative to the crate root. It has every one of
+/// [`baseline_events`] but the [`unknown_events`] and the [`likeness_events`].
+const EARLIER_BODY_FIXTURES: &str = "tests/fixtures/detection_event_review_protocol_0_64";
 
 /// The fixture directory of the last baseline with the earlier detail tags,
-/// relative to the crate root. It has the events of [`PREVIOUS_FIXTURES`].
+/// relative to the crate root. It has the events of [`EARLIER_BODY_FIXTURES`].
 const TAGGED_FIXTURES: &str = "tests/fixtures/detection_event_review_protocol_0_57";
 
 /// The models of the baseline, each with the tag of its detail in
@@ -182,7 +197,38 @@ fn baseline_events() -> Vec<(String, DetectionEvent)> {
     events.extend(time_series_events());
     events.extend(time_of_week_events());
     events.extend(unknown_events());
+    events.extend(likeness_events().map(|(name, event, _)| (name, event)));
     events
+}
+
+/// The names of [`rule_likeness_events`] in the baseline, in their order.
+const LIKENESS_NAMES: [&str; 4] = [
+    "far_outlier",
+    "repeated_outlier",
+    "cluster_novelty",
+    "cluster_inflow_surge",
+];
+
+/// The events of the baseline of each model whose detail has a rule likeness,
+/// each with that: none, one that was not compared, one that found no similar
+/// rule and a full one.
+fn likeness_events() -> impl Iterator<Item = (String, DetectionEvent, Option<RuleLikeness>)> {
+    let not_compared = RuleLikeness::NotCompared {
+        reason: NotComparedReason::TooFewSamples,
+    };
+    [
+        ("", None),
+        ("_not_compared", Some(not_compared)),
+        ("_no_candidate", Some(compared_without_candidates())),
+        ("_compared", Some(compared())),
+    ]
+    .into_iter()
+    .flat_map(|(form, likeness)| {
+        LIKENESS_NAMES
+            .into_iter()
+            .zip(rule_likeness_events(likeness.as_ref()))
+            .map(move |(name, event)| (format!("{name}{form}"), event, likeness.clone()))
+    })
 }
 
 /// The events of the baseline about an `Smb` and a `DceRpc` body whose fields
@@ -393,7 +439,7 @@ fn stored_baseline_events() -> Vec<DetectionEvent> {
 }
 
 #[test]
-#[ignore = "run once to generate tests/fixtures/detection_event_review_protocol_0_65"]
+#[ignore = "run once to generate tests/fixtures/detection_event_review_protocol_0_66"]
 fn generate_detection_event_fixtures() {
     let dir = crate_path(FIXTURE_DIR);
     assert!(!dir.exists(), "remove {} first", dir.display());
@@ -569,17 +615,151 @@ fn with_new_body_fields(event: &DetectionEvent, earlier: Vec<u8>) -> Vec<u8> {
     [before, &fields, after].concat()
 }
 
-/// An event about an `Smb` or `DceRpc` body differs from the previous baseline by
-/// the bytes of the added fields alone, and every other one not at all. The
-/// baseline before that differs in the detail tag too, which is one lower today
-/// for a detail after the removed one.
+/// An event of a model with a rule likeness differs from the previous baseline
+/// by that field alone, the last of its detail, and every other one not at all.
+#[test]
+fn the_baseline_differs_from_the_previous_one_only_in_the_rule_likeness() {
+    let previous = crate_path(PREVIOUS_FIXTURES);
+    let present = crate_path(FIXTURE_DIR);
+    let mut names = fixture_names(&present);
+    for (name, event, likeness) in likeness_events() {
+        assert!(names.remove(&name), "{name}");
+        let (model_name, _) = LIKENESS_NAMES
+            .into_iter()
+            .zip(rule_likeness_events(None))
+            .find(|(_, plain)| plain.detection_model == event.detection_model)
+            .unwrap();
+        // The absent `origin` and `site` follow the detail.
+        let earlier = read_fixture(&previous, model_name);
+        let detail_end = earlier.strip_suffix(&[0, 0]).unwrap();
+        let field = bincode::serialize(&likeness).unwrap();
+        assert_eq!(likeness.is_none(), field == [0]);
+        assert_eq!(
+            read_fixture(&present, &name),
+            [detail_end, &field, &[0, 0]].concat(),
+            "{name}"
+        );
+        // Without the field, as the earlier release stored it, it is not read.
+        assert!(bincode::deserialize::<DetectionEvent>(&earlier).is_err());
+    }
+    for name in &names {
+        assert_eq!(
+            read_fixture(&present, name),
+            read_fixture(&previous, name),
+            "{name}"
+        );
+    }
+    names.extend(LIKENESS_NAMES.map(str::to_string));
+    assert_eq!(fixture_names(&previous), names);
+}
+
+/// A rule likeness, written out by hand, so that a field of it that is removed,
+/// added, moved or retyped shows here by its name.
+#[test]
+fn a_rule_likeness_has_its_pinned_bytes() {
+    let text = |text: &str| {
+        let length = u64::try_from(text.len()).unwrap();
+        [&length.to_le_bytes(), text.as_bytes()].concat()
+    };
+    let some = |value: &str| [vec![1], text(value)].concat();
+    let count = |count: u64| count.to_le_bytes().to_vec();
+    let numbers = |numbers: &[u32]| -> Vec<u8> {
+        numbers
+            .iter()
+            .flat_map(|number| number.to_le_bytes())
+            .collect()
+    };
+    // The four counts of each member, in their order.
+    let counts = numbers(&[21, 22, 23, 24]);
+    let expected = [
+        // `Compared`, then `rules_digest`
+        numbers(&[1]),
+        (1..=32).collect(),
+        // `measured_at`
+        1_766_218_150_123_456_789_i64.to_le_bytes().to_vec(),
+        // `rules`, `rules_skipped`, `source_samples`, `record_samples`, `total`
+        numbers(&[11, 12, 13, 14, 15]),
+        // `value_truncated`, `rules_unchecked`, `site_words_known`
+        vec![1],
+        numbers(&[16]),
+        vec![0],
+        // `candidates`, the first with its `matched_words` and `matched_total`
+        count(2),
+        count(2),
+        text("powershell"),
+        text("downloadstring"),
+        numbers(&[17]),
+        // `members`: `source`, `rule_id`, `title`, `author`, `classification`,
+        // `techniques`, `severity`, `similarity`, `evidence`, the counts,
+        // `conditions_unread`, `exclusion_unread`
+        count(2),
+        numbers(&[1]),
+        text("rule-1"),
+        text("Synthetic rule 1"),
+        some("Synthetic Author"),
+        some("synthetic"),
+        count(2),
+        text("T1059"),
+        text("T1105"),
+        some("medium"),
+        0.75_f64.to_le_bytes().to_vec(),
+        12.5_f64.to_le_bytes().to_vec(),
+        counts.clone(),
+        vec![1, 0],
+        numbers(&[0]),
+        text("2000001"),
+        text("Synthetic rule 2"),
+        vec![0],
+        some("synthetic"),
+        count(2),
+        text("T1059"),
+        text("T1105"),
+        some("low"),
+        0.5_f64.to_le_bytes().to_vec(),
+        6.25_f64.to_le_bytes().to_vec(),
+        counts.clone(),
+        vec![1, 1],
+        // `members_total`, `members_max_severity`
+        numbers(&[18]),
+        some("critical"),
+        // The second candidate
+        count(1),
+        text("certutil"),
+        numbers(&[1]),
+        count(1),
+        numbers(&[0]),
+        text("rule-3"),
+        text("Synthetic rule 3"),
+        vec![0, 0],
+        count(0),
+        vec![0],
+        0.5_f64.to_le_bytes().to_vec(),
+        6.25_f64.to_le_bytes().to_vec(),
+        counts,
+        vec![0, 1],
+        numbers(&[1]),
+        vec![0],
+    ]
+    .concat();
+    assert_eq!(bincode::serialize(&compared()).unwrap(), expected);
+    assert_eq!(
+        bincode::deserialize::<RuleLikeness>(&expected).unwrap(),
+        compared()
+    );
+}
+
+/// An event about an `Smb` or `DceRpc` body differs from the last baseline with
+/// the earlier bodies by the bytes of the added fields alone, and every other one
+/// not at all. The baseline before that differs in the detail tag too, which is
+/// one lower today for a detail after the removed one.
 #[test]
 fn the_baseline_differs_from_earlier_ones_only_in_new_body_fields_and_the_detail_tag() {
-    let previous = crate_path(PREVIOUS_FIXTURES);
+    let previous = crate_path(EARLIER_BODY_FIXTURES);
     let tagged = crate_path(TAGGED_FIXTURES);
     let present = crate_path(FIXTURE_DIR);
     let mut events: BTreeMap<_, _> = baseline_events().into_iter().collect();
-    for (name, _) in unknown_events() {
+    let later = likeness_events().map(|(name, ..)| name);
+    for name in later.chain(unknown_events().into_iter().map(|(name, _)| name)) {
         events.remove(&name).unwrap();
     }
     let names: BTreeSet<_> = events.keys().cloned().collect();

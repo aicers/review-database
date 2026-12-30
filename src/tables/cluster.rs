@@ -1,7 +1,8 @@
 use std::{cmp::Reverse, mem::size_of};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use jiff::Timestamp;
+use review_protocol::types::RuleLikeness;
 use rocksdb::{Direction, OptimisticTransactionDB};
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +26,16 @@ pub struct Cluster {
     pub size: i64,
     pub score: Option<f64>,
     pub last_modification_time: Option<Timestamp>,
+    /// The latest completed comparison of the cluster with the words of the
+    /// public signature rules, always a
+    /// [`Compared`](RuleLikeness::Compared); `None` if the cluster never got
+    /// one.
+    ///
+    /// It is stored and returned as received. Whether it was made with the
+    /// rules now in use is for the reader to tell, by comparing its
+    /// `rules_digest` with
+    /// [`Store::rule_outlines_digest`](crate::Store::rule_outlines_digest).
+    pub rule_likeness: Option<RuleLikeness>,
 }
 
 impl<'d> Table<'d, Cluster> {
@@ -59,7 +70,11 @@ impl<'d> Table<'d, Cluster> {
             })
     }
 
-    /// Updates the cluster with the given ID.
+    /// Updates the cluster with the given ID, keeping its rule likeness.
+    ///
+    /// Only the given fields and the last modification time change. If the
+    /// cluster is written concurrently, the update is applied again to what
+    /// that write stored.
     ///
     /// # Errors
     ///
@@ -83,24 +98,31 @@ impl<'d> Table<'d, Cluster> {
             cluster_id: id,
         }
         .to_bytes();
-        let Some(value) = self.map.get(&key)? else {
-            return Err(anyhow::Error::new(EntryError::NotFound).context(format!(
-                "cluster with model_id {model_id} and id {id} not found"
-            )));
-        };
-        let mut entry: Cluster = FromKeyValue::from_key_value(&key, value.as_ref())?;
-        if let Some(category) = category {
-            entry.category_id = category;
-        }
-        if let Some(qualifier) = qualifier {
-            entry.qualifier_id = qualifier;
-        }
-        if let Some(status) = status {
-            entry.status_id = status;
-        }
+        crate::util::retry_on_contention(|| {
+            let txn = self.map.db.transaction();
+            let Some(value) = txn.get_for_update_cf(self.map.cf, &key, crate::EXCLUSIVE)? else {
+                return Err(anyhow::Error::new(EntryError::NotFound).context(format!(
+                    "cluster with model_id {model_id} and id {id} not found"
+                )));
+            };
+            let mut entry: Cluster = FromKeyValue::from_key_value(&key, value.as_ref())?;
+            if let Some(category) = category {
+                entry.category_id = category;
+            }
+            if let Some(qualifier) = qualifier {
+                entry.qualifier_id = qualifier;
+            }
+            if let Some(status) = status {
+                entry.status_id = status;
+            }
 
-        entry.last_modification_time = Some(Timestamp::now());
-        self.put(&entry)
+            entry.last_modification_time = Some(Timestamp::now());
+            self.put_with_transaction(&entry, &txn)?;
+            #[cfg(test)]
+            super::run_hook(super::HookPoint::EntryCommit, self.map.db);
+            txn.commit().context("failed to update cluster")?;
+            Ok(())
+        })
     }
 
     /// Updates the clusters with the given cluster IDs. Retain only the top `max_event_id_num` event IDs per cluster.
@@ -127,6 +149,9 @@ impl<'d> Table<'d, Cluster> {
     /// Every cluster read here is read for update, so a concurrent write of
     /// it makes the transaction fail to commit rather than be overwritten.
     ///
+    /// The rule likeness of an update replaces the stored one as a whole if it
+    /// is a [`RuleLikeness::Compared`], and is ignored otherwise.
+    ///
     /// # Errors
     ///
     /// Returns an error if a database operation fails or accumulating a cluster
@@ -145,6 +170,10 @@ impl<'d> Table<'d, Cluster> {
                 cluster_id: update.cluster_id,
             }
             .to_bytes();
+            let compared = update
+                .rule_likeness
+                .as_ref()
+                .filter(|likeness| matches!(likeness, RuleLikeness::Compared { .. }));
 
             let Some(value) = txn.get_for_update_cf(self.map.cf, &key, crate::EXCLUSIVE)? else {
                 let mut event_ids = update.event_ids.clone();
@@ -165,6 +194,7 @@ impl<'d> Table<'d, Cluster> {
                     size: update.size,
                     score: update.score,
                     last_modification_time: Some(now),
+                    rule_likeness: compared.cloned(),
                 };
                 // Another insert of it since the read above makes the commit conflict.
                 self.put_with_transaction(&entry, txn)?;
@@ -202,6 +232,9 @@ impl<'d> Table<'d, Cluster> {
 
             if let Some(score) = update.score {
                 entry.score = Some(score);
+            }
+            if let Some(compared) = compared {
+                entry.rule_likeness = Some(compared.clone());
             }
             entry.last_modification_time = Some(now);
             self.put_with_transaction(&entry, txn)?;
@@ -306,6 +339,7 @@ struct Value {
     score: Option<f64>,
     #[serde(with = "ts_nanoseconds_saturating_option")]
     last_modification_time: Option<Timestamp>,
+    rule_likeness: Option<RuleLikeness>,
 }
 
 impl ValueTrait for Cluster {
@@ -324,6 +358,7 @@ impl ValueTrait for Cluster {
             size: self.size,
             score: self.score,
             last_modification_time: self.last_modification_time,
+            rule_likeness: self.rule_likeness.clone(),
         })
         .expect("serializable")
     }
@@ -353,6 +388,7 @@ impl FromKeyValue for Cluster {
             size: value.size,
             score: value.score,
             last_modification_time: value.last_modification_time,
+            rule_likeness: value.rule_likeness,
         })
     }
 }
@@ -441,10 +477,14 @@ mod tests {
         );
     }
 
-    use std::sync::Arc;
+    use std::{cell::Cell, rc::Rc, sync::Arc};
+
+    use review_protocol::types::NotComparedReason;
 
     use super::*;
     use crate::Store;
+    use crate::event::fixture::{compared, compared_without_candidates};
+    use crate::tables::{HookPoint, set_hook};
     use crate::test::{DbGuard, acquire_db_permit};
 
     #[test]
@@ -476,6 +516,7 @@ mod tests {
             size: 42,
             score: Some(0.75),
             last_modification_time: None,
+            rule_likeness: None,
         };
 
         let unique = cluster.unique_key();
@@ -505,6 +546,7 @@ mod tests {
             size: 1234,
             score: Some(9.87),
             last_modification_time: None,
+            rule_likeness: None,
         };
 
         // Serialize key + value (value uses Cluster::value via ValueTrait impl).
@@ -558,6 +600,7 @@ mod tests {
             size: 777,
             score: None,
             last_modification_time: ts,
+            rule_likeness: None,
         };
 
         let key_bytes = Key {
@@ -654,6 +697,7 @@ mod tests {
             signature: "new-sig".into(),
             size: 10,
             score: Some(0.5),
+            rule_likeness: None,
         };
         table.update_clusters(&[req], 1, 2).unwrap();
 
@@ -675,6 +719,7 @@ mod tests {
             signature: "merged-sig".into(),
             size: 5,
             score: None,
+            rule_likeness: None,
         };
         table.update_clusters(&[req2], 1, 1).unwrap();
 
@@ -688,6 +733,144 @@ mod tests {
         assert!(c.sensors.contains(&"sZ".to_string()));
         assert_eq!(c.size, 15); // 10 + 5
         assert_eq!(c.signature, "merged-sig");
+    }
+
+    fn stored_likeness(table: &Table<'_, Cluster>, id: u32) -> Option<RuleLikeness> {
+        let clusters = table
+            .load_clusters(1, None, None, None, None, &None, &None, true, 10)
+            .unwrap();
+        let cluster = clusters.into_iter().find(|cluster| cluster.id == id);
+        cluster.unwrap().rule_likeness
+    }
+
+    #[test]
+    fn only_a_compared_update_replaces_the_rule_likeness() {
+        let (_permit, store) = setup_store();
+        let table = store.cluster_map();
+        let not_compared = Some(RuleLikeness::NotCompared {
+            reason: NotComparedReason::Disabled,
+        });
+        let full = Some(compared());
+        // An empty result replaces a full one as a whole.
+        let empty = Some(compared_without_candidates());
+        let update = |id, rule_likeness: &Option<RuleLikeness>| {
+            let request = crate::UpdateClusterRequest {
+                cluster_id: id,
+                detector_id: 77,
+                event_ids: vec![(1, "sensor".into())],
+                labels: None,
+                status_id: 5,
+                signature: "signature".into(),
+                size: 1,
+                score: None,
+                rule_likeness: rule_likeness.clone(),
+            };
+            table.update_clusters(&[request], 1, 2).unwrap();
+            stored_likeness(&table, id)
+        };
+
+        for (id, first) in (1..).zip([&None, &not_compared]) {
+            assert_eq!(update(id, first), None);
+            assert_eq!(update(id, &not_compared), None);
+            assert_eq!(update(id, &None), None);
+            assert_eq!(update(id, &full), full);
+        }
+        assert_eq!(update(3, &full), full);
+        assert_eq!(update(3, &None), full);
+        assert_eq!(update(3, &not_compared), full);
+        table.update_cluster(1, 3, Some(2), None, Some(3)).unwrap();
+        assert_eq!(stored_likeness(&table, 3), full);
+        assert_eq!(update(3, &empty), empty);
+        assert_eq!(update(3, &not_compared), empty);
+        assert_eq!(update(3, &full), full);
+        assert_eq!(stored_likeness(&table, 1), full);
+    }
+
+    /// An engine's update committed between the read and the commit of an
+    /// analyst's change is kept, and so is the analyst's change.
+    #[test]
+    fn an_analysts_change_keeps_a_concurrent_update() {
+        let (_permit, store) = setup_store();
+        let table = store.cluster_map();
+        let full = Some(compared());
+        let empty = Some(compared_without_candidates());
+
+        for (id, before, after) in [(1, &None, &full), (2, &full, &empty)] {
+            let mut cluster = make_cluster(1, id);
+            cluster.rule_likeness.clone_from(before);
+            table.insert(&cluster).unwrap();
+
+            let request = crate::UpdateClusterRequest {
+                cluster_id: id,
+                detector_id: 1,
+                event_ids: vec![(30, "s2".into())],
+                labels: None,
+                status_id: 5,
+                signature: "concurrent".into(),
+                size: 7,
+                score: None,
+                rule_likeness: after.clone(),
+            };
+            let ran = Rc::new(Cell::new(false));
+            let hook_ran = Rc::clone(&ran);
+            set_hook(HookPoint::EntryCommit, move |db| {
+                let table = Table::<Cluster>::open(db).unwrap();
+                table.update_clusters(&[request], 1, 10).unwrap();
+                hook_ran.set(true);
+            });
+            table
+                .update_cluster(1, id, Some(20), Some(30), None)
+                .unwrap();
+            assert!(ran.get());
+
+            let clusters = table
+                .load_clusters(1, None, None, None, None, &None, &None, true, 10)
+                .unwrap();
+            let stored = clusters.iter().find(|cluster| cluster.id == id).unwrap();
+            assert_eq!(&stored.rule_likeness, after);
+            assert_eq!(stored.size, 107);
+            assert_eq!(stored.signature, "concurrent");
+            assert_eq!(stored.status_id, 5);
+            assert_eq!(stored.category_id, 20);
+            assert_eq!(stored.qualifier_id, 30);
+        }
+    }
+
+    /// A cluster removed between the read and the commit of an analyst's
+    /// change is not stored again.
+    #[test]
+    fn an_analysts_change_does_not_restore_a_removed_cluster() {
+        let (_permit, store) = setup_store();
+        let table = store.cluster_map();
+        let cluster = make_cluster(1, 1);
+        table.insert(&cluster).unwrap();
+
+        set_hook(HookPoint::EntryCommit, move |db| {
+            let table = Table::<Cluster>::open(db).unwrap();
+            table.map.delete(&cluster.unique_key()).unwrap();
+        });
+        let error = table
+            .update_cluster(1, 1, Some(20), None, None)
+            .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&crate::EntryError::NotFound));
+        assert_eq!(table.count_clusters(1, None, None, None, None).unwrap(), 0);
+    }
+
+    /// The stored bytes of a rule likeness follow those of the other fields as
+    /// an optional value.
+    #[test]
+    fn the_rule_likeness_ends_the_stored_value() {
+        let mut cluster = fixture_cluster(None);
+        cluster.rule_likeness = Some(compared());
+        let without = FIXTURE_OPTION_TIMESTAMP_NONE.strip_suffix(&[0]).unwrap();
+        let likeness = super::super::serialize(&Some(compared())).unwrap();
+        assert_eq!(cluster.value(), [without, &likeness].concat());
+        assert_eq!(
+            Cluster::from_key_value(&fixture_key_bytes(), &cluster.value()).unwrap(),
+            cluster
+        );
+        // The value of an earlier version is not read.
+        assert!(Cluster::from_key_value(&fixture_key_bytes(), without).is_err());
     }
 
     #[test]
@@ -711,6 +894,7 @@ mod tests {
                 signature: "new-signature".into(),
                 size: 1,
                 score: Some(0.5),
+                rule_likeness: None,
             })
             .collect::<Vec<_>>();
         assert!(table.update_clusters(&updates, 1, 2).is_err());
@@ -764,6 +948,7 @@ mod tests {
             size: 100,
             score: Some(1.0),
             last_modification_time: None,
+            rule_likeness: None,
         }
     }
 
@@ -778,21 +963,22 @@ mod tests {
     const FIXTURE_MODEL_ID: u32 = 1;
     const FIXTURE_CLUSTER_ID: u32 = 2;
 
-    // The 0.62 bytes of the production `Cluster::value()` path for
-    // `fixture_cluster` below: `last_modification_time` is an optional varint
-    // `i64` of Unix-epoch nanoseconds. Embedded as literals so these tests fail
+    // The bytes of the production `Cluster::value()` path for `fixture_cluster`
+    // below: those of format 0.62, in which `last_modification_time` is an
+    // optional varint `i64` of Unix-epoch nanoseconds, and a zero byte for the
+    // absent `rule_likeness`. Embedded as literals so these tests fail
     // if the serializer changes.
     const FIXTURE_OPTION_TIMESTAMP_SOME: &[u8] = &[
         0x14, 0x28, 0x02, 0xfb, 0xd2, 0x07, 0xfb, 0xd4, 0x07, 0x02, 0x04, 0x73, 0x72, 0x63, 0x31,
         0x04, 0x73, 0x72, 0x63, 0x32, 0x00, 0x06, 0x08, 0x06, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
         0xfb, 0xa4, 0x09, 0x01, 0x3d, 0x0a, 0xd7, 0xa3, 0x70, 0xbd, 0x23, 0x40, 0x01, 0xfd, 0x2a,
-        0x5a, 0xa2, 0x45, 0x7e, 0x24, 0x6b, 0x1a,
+        0x5a, 0xa2, 0x45, 0x7e, 0x24, 0x6b, 0x1a, 0x00,
     ];
 
     const FIXTURE_OPTION_TIMESTAMP_NONE: &[u8] = &[
         0x14, 0x28, 0x02, 0xfb, 0xd2, 0x07, 0xfb, 0xd4, 0x07, 0x02, 0x04, 0x73, 0x72, 0x63, 0x31,
         0x04, 0x73, 0x72, 0x63, 0x32, 0x00, 0x06, 0x08, 0x06, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
-        0xfb, 0xa4, 0x09, 0x01, 0x3d, 0x0a, 0xd7, 0xa3, 0x70, 0xbd, 0x23, 0x40, 0x00,
+        0xfb, 0xa4, 0x09, 0x01, 0x3d, 0x0a, 0xd7, 0xa3, 0x70, 0xbd, 0x23, 0x40, 0x00, 0x00,
     ];
 
     // The `bincode::DefaultOptions` serialization of `fixture_cluster` below.
@@ -805,13 +991,14 @@ mod tests {
         0x65, 0x66, 0xfb, 0xa4, 0x09, 0x01, 0x3d, 0x0a, 0xd7, 0xa3, 0x70, 0xbd, 0x23, 0x40, 0x01,
         0x1e, 0x32, 0x30, 0x30, 0x30, 0x2d, 0x30, 0x32, 0x2d, 0x32, 0x39, 0x54, 0x31, 0x32, 0x3a,
         0x33, 0x34, 0x3a, 0x35, 0x36, 0x2e, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
-        0x5a,
+        0x5a, 0x00,
     ];
 
     const PUBLIC_SERDE_FIXTURE_OPTION_TIMESTAMP_NONE: &[u8] = &[
         0x01, 0x02, 0x14, 0x28, 0x02, 0xfb, 0xd2, 0x07, 0xfb, 0xd4, 0x07, 0x02, 0x04, 0x73, 0x72,
         0x63, 0x31, 0x04, 0x73, 0x72, 0x63, 0x32, 0x00, 0x06, 0x08, 0x06, 0x61, 0x62, 0x63, 0x64,
         0x65, 0x66, 0xfb, 0xa4, 0x09, 0x01, 0x3d, 0x0a, 0xd7, 0xa3, 0x70, 0xbd, 0x23, 0x40, 0x00,
+        0x00,
     ];
 
     /// Returns a leap-day timestamp with full nanosecond precision to pin
@@ -835,6 +1022,7 @@ mod tests {
             size: 1234,
             score: Some(9.87),
             last_modification_time,
+            rule_likeness: None,
         }
     }
 

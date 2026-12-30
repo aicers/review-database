@@ -4437,7 +4437,7 @@ mod tests {
                                 source_concentrated_outlier]\nenabled = true\n\n\
                                 [detectors.detection_models.cluster_novelty]\nenabled = \
                                 true\n\n[detectors.detection_models.cluster_inflow_surge]\n\
-                                enabled = true\n";
+                                enabled = true\n\n[detectors.rule_likeness]\nenabled = false\n";
 
     /// A document with one detector running `model`.
     fn detector_doc(model: &str) -> String {
@@ -4658,6 +4658,65 @@ mod tests {
         assert_eq!(
             model(store, "a").clustering_model_type,
             ClusteringModelTypeRef::Custom
+        );
+    }
+
+    /// A document gains the rule likeness of a type that has it and loses it
+    /// under one that does not, and a value set by hand is kept as long as it
+    /// is allowed.
+    #[test]
+    fn a_type_change_adds_and_removes_the_rule_likeness() {
+        const LIKENESS: &str = "\n[detectors.rule_likeness]\nenabled = false\n";
+
+        let catalog = |id: &str| {
+            let model_type = crate::clustering_model_type(id).unwrap();
+            ClusteringModelTypeRef::Catalog {
+                id: id.to_string(),
+                version: model_type.version,
+            }
+        };
+        let f = setup();
+        let store = f.store();
+        let engine = instance(f.node, ENGINE);
+        store
+            .insert_training_definition(new_definition("a", engine.clone()))
+            .unwrap();
+        retrain(store, &engine, "a", catalog("http_user_agent"));
+        write_documents(store, f.node, ENGINE, Some(&with_sections("a")), None).unwrap_err();
+        let document = with_sections("a").replace(
+            "[detectors.detection_models.label_db_match]\nenabled = true\nevent_range = \
+             100\nmin_events_ratio = 10\ncolumns = []\n\n",
+            "",
+        );
+        assert!(document.ends_with(LIKENESS));
+        write_documents(store, f.node, ENGINE, Some(&document), None).unwrap();
+        let without = document.strip_suffix(LIKENESS).unwrap();
+
+        // `tls_sni` allows the same detection models, but no rule likeness.
+        let done = retrain(store, &engine, "a", catalog("tls_sni"));
+        assert_eq!(
+            done.recompleted,
+            vec![recompleted(f.node, ENGINE, 2, without)]
+        );
+        write_documents(store, f.node, ENGINE, Some(&document), None).unwrap_err();
+        let done = retrain(store, &engine, "a", catalog("process_command_line_linux"));
+        assert_eq!(
+            done.recompleted,
+            vec![recompleted(f.node, ENGINE, 3, &document)]
+        );
+
+        let enabled = document.replace(
+            "rule_likeness]\nenabled = false",
+            "rule_likeness]\nenabled = true",
+        );
+        write_documents(store, f.node, ENGINE, Some(&enabled), None).unwrap();
+        let done = retrain(store, &engine, "a", catalog("process_command_line_windows"));
+        assert_eq!(done.recompleted, Vec::new());
+        assert_eq!(applied(store, f.node, ENGINE), Some(enabled));
+        let done = retrain(store, &engine, "a", catalog("tls_sni"));
+        assert_eq!(
+            done.recompleted,
+            vec![recompleted(f.node, ENGINE, 5, without)]
         );
     }
 
