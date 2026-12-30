@@ -62,6 +62,7 @@ pub(super) struct Mark {
     pub(super) customer_id: u32,
     pub(super) since: i64,
     pub(super) move_time: Option<i64>,
+    /// The rename time of the current name, only if it already had history.
     pub(super) renamed_at: Option<i64>,
     pub(super) aliases: BTreeMap<String, MarkedAlias>,
 }

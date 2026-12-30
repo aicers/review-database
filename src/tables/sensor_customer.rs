@@ -373,10 +373,12 @@ pub(super) struct SensorHost {
 /// the old name closed. Corrections also close the node's former names, only
 /// until it left each name, so later nodes that reuse them keep their time.
 /// A different applied customer ends the mark and starts ownership at its
-/// supplied move time, or the write time, never before a
-/// rename to a name with its own history. Removal ends the mark without opening
-/// closed time. Marking preserves the earlier customer's DAI gaps once, even
-/// during deletion; ending a mark checks the new customer's deletion job.
+/// supplied move time, or the write time. If the current name had its own
+/// history before the rename, ownership starts no earlier than that rename.
+/// A later rename to a name without history removes this restriction.
+/// Removal ends the mark without opening closed time. Marking preserves the
+/// earlier customer's DAI gaps once, even during deletion; ending a mark checks
+/// the new customer's deletion job.
 /// Current node-based lookups exclude marked names.
 ///
 /// # Deletion of a customer's data
@@ -1074,9 +1076,7 @@ impl<'d> SensorCustomerTable<'d> {
     ) -> Result<Vec<Entry>> {
         let old = self.leave_marked_name(txn, mark, time)?;
         let stored = self.read_for_update(txn, name.as_bytes())?;
-        if !stored.is_empty() {
-            mark.renamed_at = Some(time);
-        }
+        mark.renamed_at = (!stored.is_empty()).then_some(time);
         let customers: BTreeSet<_> = mark
             .aliases
             .values()

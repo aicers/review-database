@@ -1659,6 +1659,51 @@ fn a_restore_mark_keeps_loss_once_and_assignment_starts_anew() {
 }
 
 #[test]
+fn consecutive_marked_renames_restart_dai_at_the_current_names_boundary() {
+    for existing_first in [false, true] {
+        let f = setup();
+        f.cursors(&[GONE], at(-30));
+        let gone = node_named(f.db(), "g");
+        node_table(f.db(), at(20)).remove(gone.id).unwrap();
+        f.dai()
+            .write(|tx| {
+                f.store
+                    .sensor_customers_map()
+                    .mark_sensor(tx, C, Some(MOVE))
+            })
+            .unwrap();
+        let (first, last, sensor, start) = if existing_first {
+            ("g.example", "fresh.example", "piglet.fresh.example", MOVE)
+        } else {
+            ("fresh.example", "g.example", GONE, at(40))
+        };
+        edit_node(f.db(), "c", at(35), |profile| {
+            profile.hostname = first.to_string();
+        })
+        .unwrap();
+        edit_node(f.db(), "c", at(40), |profile| {
+            profile.hostname = last.to_string();
+        })
+        .unwrap();
+        let before = f.sensor_state(sensor);
+        f.move_c(OTHER, at(50));
+        let state = f.sensor_state(sensor);
+        assert_eq!(state.epoch, before.epoch + 1);
+        assert_eq!(
+            state.first_cursor_time,
+            before.first_cursor_time.map(|_| start)
+        );
+        assert_eq!(state.moved.unwrap().time, start);
+        let border = if existing_first { BORDER } else { at(40) };
+        for kind in KINDS {
+            if let Some(row) = f.row(sensor, kind) {
+                assert_eq!(row, CursorRow::at(border).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
 fn moving_a_mark_earlier_shortens_the_saved_loss() {
     let f = setup();
     f.collect_c();

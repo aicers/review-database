@@ -1995,6 +1995,43 @@ fn ending_marks_uses_move_time_and_respects_existing_name_rename_boundary() {
 }
 
 #[test]
+fn consecutive_marked_renames_use_the_current_names_history_boundary() {
+    for existing_first in [false, true] {
+        let f = Fixture::new();
+        let id = f.put(100, &node(A, "h"));
+        let other = f.put(50, &node(C, "existing"));
+        f.remove(80, other);
+        f.mark("h", Some(200));
+        let (first, last, start) = if existing_first {
+            ("existing", "fresh", 200)
+        } else {
+            ("fresh", "existing", 400)
+        };
+        f.rename(300, id, first);
+        f.rename(400, id, last);
+        for name in ["h", first, last] {
+            assert_eq!(f.owners(name, 200..600), [(200, 600, None)]);
+        }
+        let f = f.reopen();
+        f.move_to(500, id, B);
+        assert_eq!(f.parts(B, last), [(start, i64::MAX)]);
+        if start > 200 {
+            assert_eq!(f.owners(last, 200..start), [(200, start, None)]);
+        }
+        for name in ["h", first] {
+            assert_eq!(f.owners(name, 200..600), [(200, 600, None)]);
+        }
+        for customer in [A, C] {
+            assert_eq!(f.parts_of(customer, last, 200..600), []);
+        }
+        assert_eq!(
+            f.store.marked_sensors().unwrap(),
+            Vec::<crate::MarkedSensor>::new()
+        );
+    }
+}
+
+#[test]
 fn forgetting_and_removing_marked_nodes_keeps_closed_time() {
     let f = Fixture::new();
     let id = f.put(100, &node(A, "h"));
