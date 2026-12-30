@@ -45,6 +45,7 @@ mod packet_hold;
 mod port_allocation;
 mod previous_training;
 mod qualifier;
+pub(crate) mod restore_record;
 mod retention_config;
 mod scores;
 mod sensor_customer;
@@ -252,6 +253,7 @@ pub use self::port_allocation::{
     ListenerBinding, PortAllocation, PortAllocationError, PortOwner, Transport as ListenerTransport,
 };
 pub use self::previous_training::PreviousTrainingResults;
+pub use self::restore_record::RestoreRecord;
 pub use self::retention_config::{RetentionConfig, RetentionConfigUpdate};
 pub use self::sensor_customer::{
     CustomerDeletionInProgress, CustomerSensor, CustomerSensorPart, CustomerSensorPeriods,
@@ -1075,6 +1077,9 @@ pub(crate) const SIGNATURE_VERSION_ID_COUNTER: &[u8] = b"signature version id co
 /// absent before the first version. Ids are never reused, so the counter is
 /// kept apart from the versions it numbers.
 pub(crate) const INDICATOR_VERSION_ID_COUNTER: &[u8] = b"indicator list version id counter";
+/// The record of the last restore and whether confirmation mode is on; absent
+/// in a store that was never restored. See `restore_record`.
+pub(super) const RESTORE_RECORD: &[u8] = b"restore record";
 
 /// The directories of the states databases a [`StateDb`] in this process has
 /// open.

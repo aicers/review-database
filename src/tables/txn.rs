@@ -2,7 +2,7 @@
 //! of their settings use them.
 
 use anyhow::{Context, Result};
-use rocksdb::{OptimisticTransactionDB, Transaction};
+use rocksdb::{OptimisticTransactionDB, OptimisticTransactionOptions, Transaction, WriteOptions};
 
 use crate::{EXCLUSIVE, Map};
 
@@ -13,10 +13,19 @@ pub(super) type Txn<'d> = Transaction<'d, OptimisticTransactionDB>;
 /// the operation with nothing written.
 pub(super) fn write<T>(
     db: &OptimisticTransactionDB,
+    attempt: impl FnMut(&Txn<'_>) -> Result<T>,
+) -> Result<T> {
+    write_opt(db, &WriteOptions::default(), attempt)
+}
+
+/// Does what [`write`] does, committing with `options`.
+pub(super) fn write_opt<T>(
+    db: &OptimisticTransactionDB,
+    options: &WriteOptions,
     mut attempt: impl FnMut(&Txn<'_>) -> Result<T>,
 ) -> Result<T> {
     crate::util::retry_on_contention(|| {
-        let txn = db.transaction();
+        let txn = db.transaction_opt(options, &OptimisticTransactionOptions::default());
         let value = attempt(&txn)?;
         #[cfg(test)]
         hook::run_before_commit(db);
