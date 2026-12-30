@@ -32,6 +32,7 @@ pub enum ExternalServiceKind {
     TiContainer = 2,
     Siro = 3,
     Flared = 4,
+    Arc = 5,
 }
 
 impl ExternalServiceKind {
@@ -49,9 +50,9 @@ impl ExternalServiceKind {
     /// deploys, so the answer is the absence of one rather than a guess.
     ///
     /// [`Siro`](Self::Siro) and [`Flared`](Self::Flared) are `siro` and
-    /// `flared`, which RFC 0041 fixes; they are recorded here ahead of the
-    /// registry, which does not list them yet, and the registry entries that
-    /// follow must use these same literals.
+    /// `flared`, as listed in the registry. [`Arc`](Self::Arc) is `arc`,
+    /// recorded here ahead of the registry; the registry entry that follows
+    /// must use this same literal.
     ///
     /// The match is exhaustive with no wildcard arm on purpose: a variant
     /// added later fails to compile until someone decides what deploys it.
@@ -62,6 +63,7 @@ impl ExternalServiceKind {
             Self::TiContainer => None,
             Self::Siro => Some("siro"),
             Self::Flared => Some("flared"),
+            Self::Arc => Some("arc"),
         }
     }
 }
@@ -364,6 +366,7 @@ mod test {
         assert_eq!(ExternalServiceKind::TiContainer.package_id(), None);
         assert_eq!(ExternalServiceKind::Siro.package_id(), Some("siro"));
         assert_eq!(ExternalServiceKind::Flared.package_id(), Some("flared"));
+        assert_eq!(ExternalServiceKind::Arc.package_id(), Some("arc"));
 
         // A variant added later must fail this match too, so the assertions
         // above cannot fall behind the enum once its arm is written.
@@ -371,7 +374,8 @@ mod test {
             ExternalServiceKind::DataStore
             | ExternalServiceKind::TiContainer
             | ExternalServiceKind::Siro
-            | ExternalServiceKind::Flared => {}
+            | ExternalServiceKind::Flared
+            | ExternalServiceKind::Arc => {}
         }
     }
 
@@ -387,6 +391,7 @@ mod test {
             (ExternalServiceKind::TiContainer, 2, "ti_container"),
             (ExternalServiceKind::Siro, 3, "siro"),
             (ExternalServiceKind::Flared, 4, "flared"),
+            (ExternalServiceKind::Arc, 5, "arc"),
         ];
         for (kind, number, spelling) in expected {
             assert_eq!(kind as u32, number);
@@ -395,8 +400,33 @@ mod test {
             assert_eq!(spelling.parse::<ExternalServiceKind>().unwrap(), kind);
         }
         assert_eq!(ExternalServiceKind::from_u32(0), None);
-        assert_eq!(ExternalServiceKind::from_u32(5), None);
+        assert_eq!(ExternalServiceKind::from_u32(6), None);
         assert!("siro_flared".parse::<ExternalServiceKind>().is_err());
+    }
+
+    /// Serde stores variant indices, not the explicit discriminants. Pin
+    /// both the kind encoding and a whole row for every existing kind.
+    #[test]
+    fn external_service_kind_stored_encoding() {
+        for (kind, index) in [
+            (ExternalServiceKind::DataStore, 0_u8),
+            (ExternalServiceKind::TiContainer, 1),
+            (ExternalServiceKind::Siro, 2),
+            (ExternalServiceKind::Flared, 3),
+            (ExternalServiceKind::Arc, 4),
+        ] {
+            assert_eq!(super::super::serialize(&kind).unwrap(), [index]);
+            let decoded: ExternalServiceKind = super::super::deserialize(&[index]).unwrap();
+            assert_eq!(decoded, kind);
+
+            let service = create_external_service(1, "service", kind, None);
+            let expected = [index, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(service.value(), expected);
+            assert_eq!(
+                ExternalService::from_key_value(&service.unique_key(), &expected).unwrap(),
+                service
+            );
+        }
     }
 
     #[test]
@@ -407,12 +437,17 @@ mod test {
         for (key, kind) in [
             ("001.siro", ExternalServiceKind::Siro),
             ("001.flared", ExternalServiceKind::Flared),
+            ("001.arc", ExternalServiceKind::Arc),
         ] {
-            let external_service = create_external_service(1, key, kind, Some(VALID_TOML));
+            let mut external_service = create_external_service(1, key, kind, Some(VALID_TOML));
+            external_service.applied_config_digest = Some("sha256:0123abcd".to_string());
+            external_service.applied_listen_port = Some(9002);
             table.insert(&external_service).unwrap();
             let stored = table.get(1, key).unwrap().unwrap();
             assert_eq!(stored, external_service);
             assert_eq!(stored.kind, kind);
+            table.delete(1, key).unwrap();
+            assert!(table.get(1, key).unwrap().is_none());
         }
     }
 
