@@ -5,6 +5,13 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.117.0](https://github.com/aicers/review-database/compare/0.116.0...0.117.0) - 2026-12-30
+
+### Added
+
+- [**breaking**] store rule likeness with detections and clusters and add its per-detector switch ([#1600](https://github.com/aicers/review-database/pull/1600))
+- [**breaking**] add site_wide defaults to ArpDhcpMismatch and RogueDhcpServer detection models ([#1598](https://github.com/aicers/review-database/pull/1598))
+
 ## [0.116.0](https://github.com/aicers/review-database/compare/0.115.0...0.116.0) - 2026-12-30
 
 ### Added
