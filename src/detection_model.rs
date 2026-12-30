@@ -34,7 +34,7 @@ const ENABLED: &str = "enabled";
 const RULE_LIKENESS: &str = "rule_likeness";
 
 /// Every detection model, in number order.
-const ALL_MODELS: [DetectionModel; 66] = [
+const ALL_MODELS: [DetectionModel; 67] = [
     DetectionModel::WatchlistMatch,
     DetectionModel::CryptocurrencyMiningPool,
     DetectionModel::LockyRansomware,
@@ -101,6 +101,7 @@ const ALL_MODELS: [DetectionModel; 66] = [
     DetectionModel::Ipv6AddressConflict,
     DetectionModel::RemoteFileEncryption,
     DetectionModel::CredentialStoreRead,
+    DetectionModel::ReverseConnection,
 ];
 
 /// Every event category, in number order.
@@ -226,8 +227,8 @@ const IPV6_ADDRESS_CONFLICT_VALUES: &[OperatorValueSpec] = &[
     },
 ];
 
-/// What the score of a model for account attacks, `IPv6` spoofing or attacks
-/// over `SMB` measures.
+/// What the score of a model for account attacks, `IPv6` spoofing, attacks over
+/// `SMB` or reverse connections measures.
 const SUSPICION_SCORE_MEANING: &str = "From 0 to 1; higher is more suspicious.";
 
 /// What the score of a signature model measures.
@@ -1574,6 +1575,17 @@ pub fn properties(model: DetectionModel) -> &'static DetectionModelProperties {
                 )
             }
         }
+        DetectionModel::ReverseConnection => {
+            const {
+                &semi_supervised(
+                    BaselineDeviation,
+                    &[CommandAndControl],
+                    &[RawEventKind::Conn],
+                    Host(Fixed(Actor)),
+                    SUSPICION_SCORE_MEANING,
+                )
+            }
+        }
         // The scenario list alone turns scenarios on and off, so neither
         // scenario model has an operator value.
         DetectionModel::ScenarioMatch => {
@@ -1680,6 +1692,7 @@ pub(crate) fn section_name(model: DetectionModel) -> &'static str {
         DetectionModel::Ipv6AddressConflict => "ipv6_address_conflict",
         DetectionModel::RemoteFileEncryption => "remote_file_encryption",
         DetectionModel::CredentialStoreRead => "credential_store_read",
+        DetectionModel::ReverseConnection => "reverse_connection",
     }
 }
 
@@ -3039,7 +3052,7 @@ mod tests {
                     for the account.",
             ),
         ];
-        assert_eq!(ALL_MODELS.len(), 66);
+        assert_eq!(ALL_MODELS.len(), 67);
         for (number, model) in (0_u32..).filter(|n| *n != 9).zip(ALL_MODELS) {
             assert_eq!(u32::from(model), number);
         }
@@ -5248,7 +5261,7 @@ enabled = true
             ),
         ];
         assert_eq!(
-            ALL_MODELS.get(64..),
+            ALL_MODELS.get(64..66),
             Some(&rows.map(|(model, ..)| model)[..])
         );
         for (((model, categories, kinds, role), section), number) in
@@ -5279,7 +5292,11 @@ enabled = true
     /// left as it is.
     #[test]
     fn smb_sections_are_completed_and_keep_given_values() {
-        assert!(semi("").unwrap().ends_with(&format!("\n\n{SMB_SECTIONS}")));
+        assert!(
+            semi("")
+                .unwrap()
+                .contains(&format!("\n\n{SMB_SECTIONS}\n["))
+        );
         let others = sections_without(&SMB_NAMES);
         let complete = format!("{others}\n{SMB_SECTIONS}");
         assert_eq!(semi(&others).as_ref(), Ok(&complete));
@@ -5328,6 +5345,90 @@ enabled = true
                     })
                 );
             }
+        }
+    }
+
+    const REVERSE_CONNECTION: &str = "reverse_connection";
+
+    /// The section of `ReverseConnection`, as completion adds it.
+    const REVERSE_CONNECTION_SECTION: &str = "\
+[detection_models.reverse_connection]
+enabled = true
+";
+
+    #[test]
+    fn reverse_connection_row() {
+        let model = DetectionModel::ReverseConnection;
+        assert_eq!(ALL_MODELS.last(), Some(&model));
+        assert_eq!(u32::from(model), 67);
+        // The list has every model of the pinned release.
+        assert!(DetectionModel::try_from(68).is_err());
+        assert_eq!(section_name(model), REVERSE_CONNECTION);
+        assert_eq!(
+            properties(model),
+            &DetectionModelProperties {
+                family: DetectionFamily::BaselineDeviation,
+                categories: &[C::CommandAndControl],
+                learning_method: LearningMethod::SemiSupervised,
+                raw_event_kinds: &[R::Conn],
+                primary_subject: PrimarySubjectKind::Host(RoleSource::Fixed(ThreatRole::Actor)),
+                score_meaning: "From 0 to 1; higher is more suspicious.",
+                requires_device_account_identification: false,
+                used_in_triage: true,
+                counted_per_scenario: false,
+                operator_values: ENABLED_TRUE,
+            }
+        );
+    }
+
+    /// `semi` checks both completion modes; each result is completed again, and
+    /// must be left as it is.
+    #[test]
+    fn reverse_connection_section_is_completed_and_keeps_given_values() {
+        assert!(
+            semi("")
+                .unwrap()
+                .ends_with(&format!("\n\n{REVERSE_CONNECTION_SECTION}"))
+        );
+        let others = sections_without(&[REVERSE_CONNECTION]);
+        let complete = format!("{others}\n{REVERSE_CONNECTION_SECTION}");
+        assert_eq!(semi(&others).as_ref(), Ok(&complete));
+        assert_complete(&complete);
+
+        // An empty section gets the default.
+        let empty = format!("{others}\n[detection_models.{REVERSE_CONNECTION}]\n");
+        assert_eq!(semi(&empty).as_ref(), Ok(&complete));
+
+        assert_complete(&format!("{empty}enabled = false\n"));
+    }
+
+    #[test]
+    fn reverse_connection_section_takes_only_a_boolean_enabled() {
+        let section = REVERSE_CONNECTION;
+        for key in ["threshold", "allowed_peers", "Enabled"] {
+            for enabled in ["", "enabled = true\n"] {
+                assert_eq!(
+                    semi(&format!(
+                        "[detection_models.{section}]\n{enabled}{key} = true\n"
+                    )),
+                    Err(DetectionModelsSectionError::UnknownKey {
+                        section: section.to_owned(),
+                        key: key.to_owned(),
+                    })
+                );
+            }
+        }
+        for value in ["1", "'true'", "[]", "[true]", "{}"] {
+            assert_eq!(
+                semi(&format!(
+                    "[detection_models.{section}]\nenabled = {value}\n"
+                )),
+                Err(DetectionModelsSectionError::TypeMismatch {
+                    section: section.to_owned(),
+                    key: "enabled".to_owned(),
+                    expected: OperatorValueType::Bool,
+                })
+            );
         }
     }
 
@@ -5905,7 +6006,7 @@ enabled = true
                 DetectionModel::EmergingPattern,
             ]
         );
-        assert_eq!(semi_models().count(), 54);
+        assert_eq!(semi_models().count(), 55);
     }
 
     #[test]
@@ -5915,7 +6016,7 @@ enabled = true
             .lines()
             .filter(|line| line.starts_with('['))
             .collect();
-        assert_eq!(headers.len(), 54);
+        assert_eq!(headers.len(), 55);
         assert!(!output.contains("label_db_match"));
         assert!(!output.contains("far_outlier"));
         let output = semi("detection_models = {}").unwrap();

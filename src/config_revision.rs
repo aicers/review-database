@@ -1644,6 +1644,54 @@ mod tests {
         assert_eq!(record(store, node.id, UNSUPERVISED, 2), None);
     }
 
+    /// Documents stored before `ReverseConnection` had its settings section get
+    /// it, and those that have it keep it as it is.
+    #[test]
+    fn recompletion_adds_the_reverse_connection_section_where_it_is_missing() {
+        const THIRD_HOG: &str = "003.hog";
+        const SECTION: &str = "\n[detection_models.reverse_connection]\nenabled = true\n";
+
+        let f = setup();
+        let store = &f.store;
+        let node = put_node(store, "n", CUSTOMER, Vec::new());
+        let on = completed(HOG_A);
+        let off = on.replace(SECTION, &SECTION.replace("true", "false"));
+        let without = on.replace(SECTION, "");
+        assert!(off != on && without != on);
+        // The first has a revision from before, and the others none.
+        store
+            .agents_map()
+            .put(&hog(node.id, HOG, Some(HOG_B)))
+            .unwrap();
+        for (key, document) in [(HOG, &without), (OTHER_HOG, &off), (THIRD_HOG, &on)] {
+            put_raw(store, &hog(node.id, key, Some(document)));
+        }
+
+        assert_eq!(
+            store.recomplete_applied_documents().unwrap(),
+            vec![RecompletedDocument {
+                instance: instance(node.id, HOG),
+                revision: 2,
+                document: on.clone(),
+            }]
+        );
+        assert_eq!(revision(store, node.id, HOG), Some(2));
+        assert_eq!(
+            recorded_document(store, node.id, HOG, 2).as_ref(),
+            Some(&on)
+        );
+        for (key, document) in [(HOG, &on), (OTHER_HOG, &off), (THIRD_HOG, &on)] {
+            assert_eq!(
+                config_of(&stored_agent(store, node.id, key).unwrap()),
+                Some(document.as_str())
+            );
+        }
+        for key in [OTHER_HOG, THIRD_HOG] {
+            assert_eq!(revision(store, node.id, key), None);
+        }
+        assert_eq!(store.recomplete_applied_documents().unwrap(), Vec::new());
+    }
+
     #[test]
     fn recompletion_follows_the_model_types_of_unsupervised_documents() {
         const FILLED: &str = "001.reconverge";

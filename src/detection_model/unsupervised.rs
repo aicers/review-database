@@ -1713,6 +1713,7 @@ mod tests {
             "ipv6_address_conflict",
             "remote_file_encryption",
             "credential_store_read",
+            "reverse_connection",
         ] {
             for body in ["", "enabled = true\n"] {
                 let document = format!(
