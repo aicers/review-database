@@ -104,6 +104,15 @@ a backup made by an earlier version because it lacks the `model samples` table.
 There is no migration, and the database format and compatibility markers stay
 unchanged.
 
+Adding cluster first-seen times and column values and outlier source and
+destination addresses changes their stored forms. Clusters and outliers stored
+by an earlier version, including those in backups, can no longer be read;
+nothing refuses them up front. Delete the models they belong to and train them
+again. Training such a model again without deleting it first leaves its
+previous training result unreadable. This change alone needs no new
+installation. There is no migration or reader for the earlier forms, and the
+database format and compatibility markers are unchanged.
+
 The upgrade to `review-protocol` 0.67.0, from 0.65.0, adds an optional rule
 likeness to the stored forms of `FarOutlier` detections of prefix clustering
 models and of `RepeatedOutlier`, `ClusterNovelty` and `ClusterInflowSurge`

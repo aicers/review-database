@@ -7,10 +7,12 @@ use rocksdb::{Direction, OptimisticTransactionDB};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    EntryError, Iterable, Map, Table, UniqueKey, tables::Value as ValueTrait,
-    timestamp::ts_nanoseconds_saturating_option, types::FromKeyValue,
+    ClusterColumnValue, ClusterFirstSeen, ClusterValue, EntryError, Iterable, Map, Table,
+    UniqueKey, tables::Value as ValueTrait, timestamp::ts_nanoseconds_saturating_option,
+    types::FromKeyValue,
 };
 
+/// A cluster and its recorded analysis results.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Cluster {
     pub model_id: u32,
@@ -36,6 +38,11 @@ pub struct Cluster {
     /// `rules_digest` with
     /// [`Store::rule_outlines_digest`](crate::Store::rule_outlines_digest).
     pub rule_likeness: Option<RuleLikeness>,
+    /// When the cluster was made, as recorded by the engine.
+    pub first_seen: ClusterFirstSeen,
+    /// The column values of the members when the cluster was made. An empty
+    /// list means that no values are recorded.
+    pub column_values: Vec<ClusterColumnValue>,
 }
 
 impl<'d> Table<'d, Cluster> {
@@ -48,9 +55,20 @@ impl<'d> Table<'d, Cluster> {
 
     /// Counts the number of clusters matching the given conditions.
     ///
+    /// All supplied conditions must match. An empty id list matches nothing.
+    /// `first_seen_start` includes only `At` times at or after it.
+    /// `search` contains text and an optional column number to exclude: it
+    /// matches the signature or a `Common` value, ignoring Unicode case.
+    /// ASCII digits alone must equal a whole `Common` value; the signature
+    /// always uses a substring match. `Median` and `Missing` never match.
+    /// Text is used as given; trimming it or removing a suffix such as `/tcp`
+    /// is the caller's responsibility.
+    ///
     /// # Errors
     ///
     /// Returns an error if a database operation fails or a stored record cannot be decoded.
+    // Separate optional conditions keep the list and count APIs consistent.
+    #[allow(clippy::too_many_arguments)]
     pub fn count_clusters(
         &self,
         model: u32,
@@ -58,6 +76,9 @@ impl<'d> Table<'d, Cluster> {
         detectors: Option<&[i32]>,
         qualifiers: Option<&[i32]>,
         statuses: Option<&[i32]>,
+        ids: Option<&[u32]>,
+        first_seen_start: Option<i64>,
+        search: Option<(&str, Option<u32>)>,
     ) -> Result<usize> {
         let prefix = model.to_be_bytes();
         self.prefix_iter(Direction::Forward, None, &prefix)
@@ -65,12 +86,20 @@ impl<'d> Table<'d, Cluster> {
                 let cluster = item?;
                 Ok(count
                     + usize::from(matches_cluster(
-                        &cluster, categories, detectors, qualifiers, statuses,
+                        &cluster,
+                        categories,
+                        detectors,
+                        qualifiers,
+                        statuses,
+                        ids,
+                        first_seen_start,
+                        search,
                     )))
             })
     }
 
-    /// Updates the cluster with the given ID, keeping its rule likeness.
+    /// Updates the cluster with the given ID, keeping its rule likeness, first-seen
+    /// time and column values.
     ///
     /// Only the given fields and the last modification time change. If the
     /// cluster is written concurrently, the update is applied again to what
@@ -149,6 +178,9 @@ impl<'d> Table<'d, Cluster> {
     /// Every cluster read here is read for update, so a concurrent write of
     /// it makes the transaction fail to commit rather than be overwritten.
     ///
+    /// First-seen time and column values are replaced as received, including
+    /// `Unknown` and an empty list.
+    ///
     /// The rule likeness of an update replaces the stored one as a whole if it
     /// is a [`RuleLikeness::Compared`], and is ignored otherwise.
     ///
@@ -195,6 +227,8 @@ impl<'d> Table<'d, Cluster> {
                     score: update.score,
                     last_modification_time: Some(now),
                     rule_likeness: compared.cloned(),
+                    first_seen: update.first_seen,
+                    column_values: update.column_values.clone(),
                 };
                 // Another insert of it since the read above makes the commit conflict.
                 self.put_with_transaction(&entry, txn)?;
@@ -225,6 +259,8 @@ impl<'d> Table<'d, Cluster> {
             }
 
             entry.signature.clone_from(&update.signature);
+            entry.first_seen = update.first_seen;
+            entry.column_values.clone_from(&update.column_values);
 
             entry.size = entry.size.checked_add(update.size).ok_or_else(|| {
                 anyhow!("size accumulation overflows i64 for cluster {}", entry.id)
@@ -244,9 +280,19 @@ impl<'d> Table<'d, Cluster> {
 
     /// Returns the clusters that satisfy the given conditions.
     ///
+    /// All supplied conditions must match. An empty id list matches nothing.
+    /// `first_seen_start` includes only `At` times at or after it.
+    /// `search` contains text and an optional column number to exclude: it
+    /// matches the signature or a `Common` value, ignoring Unicode case.
+    /// ASCII digits alone must equal a whole `Common` value; the signature
+    /// always uses a substring match. `Median` and `Missing` never match.
+    /// Text is used as given; trimming it or removing a suffix such as `/tcp`
+    /// is the caller's responsibility.
+    ///
     /// # Errors
     ///
     /// Returns an error if a database operation fails or a stored record cannot be decoded.
+    // Conditions and cursor parameters are independently optional.
     #[allow(clippy::too_many_arguments)]
     pub fn load_clusters(
         &self,
@@ -255,6 +301,9 @@ impl<'d> Table<'d, Cluster> {
         detectors: Option<&[i32]>,
         qualifiers: Option<&[i32]>,
         statuses: Option<&[i32]>,
+        ids: Option<&[u32]>,
+        first_seen_start: Option<i64>,
+        search: Option<(&str, Option<u32>)>,
         after: &Option<(u32, i64)>,
         before: &Option<(u32, i64)>,
         is_first: bool,
@@ -268,7 +317,16 @@ impl<'d> Table<'d, Cluster> {
             let cluster = item?;
             // Keep scanning after the limit so malformed records still return errors.
             if clusters.len() >= limit
-                || !matches_cluster(&cluster, categories, detectors, qualifiers, statuses)
+                || !matches_cluster(
+                    &cluster,
+                    categories,
+                    detectors,
+                    qualifiers,
+                    statuses,
+                    ids,
+                    first_seen_start,
+                    search,
+                )
             {
                 continue;
             }
@@ -295,12 +353,17 @@ impl<'d> Table<'d, Cluster> {
     }
 }
 
+// Matches the same independent conditions for both list and count.
+#[allow(clippy::too_many_arguments)]
 fn matches_cluster(
     cluster: &Cluster,
     categories: Option<&[i32]>,
     detectors: Option<&[i32]>,
     qualifiers: Option<&[i32]>,
     statuses: Option<&[i32]>,
+    ids: Option<&[u32]>,
+    first_seen_start: Option<i64>,
+    search: Option<(&str, Option<u32>)>,
 ) -> bool {
     if let Some(categories) = categories
         && !categories.contains(&cluster.category_id)
@@ -322,6 +385,34 @@ fn matches_cluster(
     {
         return false;
     }
+    if let Some(ids) = ids
+        && !ids.contains(&cluster.id)
+    {
+        return false;
+    }
+    if let Some(start) = first_seen_start
+        && !matches!(cluster.first_seen, ClusterFirstSeen::At(time) if time >= start)
+    {
+        return false;
+    }
+    if let Some((text, excluded_column)) = search {
+        let text = text.to_lowercase();
+        let digits_only = !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit());
+        return cluster.signature.to_lowercase().contains(&text)
+            || cluster.column_values.iter().any(|column| {
+                if Some(column.column) == excluded_column {
+                    return false;
+                }
+                let ClusterValue::Common { value, .. } = &column.value else {
+                    return false;
+                };
+                if digits_only {
+                    value == &text
+                } else {
+                    value.to_lowercase().contains(&text)
+                }
+            });
+    }
     true
 }
 
@@ -340,6 +431,8 @@ struct Value {
     #[serde(with = "ts_nanoseconds_saturating_option")]
     last_modification_time: Option<Timestamp>,
     rule_likeness: Option<RuleLikeness>,
+    first_seen: ClusterFirstSeen,
+    column_values: Vec<ClusterColumnValue>,
 }
 
 impl ValueTrait for Cluster {
@@ -359,6 +452,8 @@ impl ValueTrait for Cluster {
             score: self.score,
             last_modification_time: self.last_modification_time,
             rule_likeness: self.rule_likeness.clone(),
+            first_seen: self.first_seen,
+            column_values: self.column_values.clone(),
         })
         .expect("serializable")
     }
@@ -389,6 +484,8 @@ impl FromKeyValue for Cluster {
             score: value.score,
             last_modification_time: value.last_modification_time,
             rule_likeness: value.rule_likeness,
+            first_seen: value.first_seen,
+            column_values: value.column_values,
         })
     }
 }
@@ -457,22 +554,41 @@ mod tests {
                 &[0; 3],
             )
             .unwrap();
-        assert!(table.count_clusters(1, None, None, None, None).is_err());
+        assert!(
+            table
+                .count_clusters(1, None, None, None, None, None, None, None)
+                .is_err()
+        );
         for limit in [0, 1, 10] {
             assert!(
                 table
-                    .load_clusters(1, None, None, None, None, &None, &None, true, limit)
+                    .load_clusters(
+                        1, None, None, None, None, None, None, None, &None, &None, true, limit
+                    )
                     .is_err()
             );
         }
         assert!(
             table
-                .count_clusters(1, Some(&[]), None, None, None)
+                .count_clusters(1, Some(&[]), None, None, None, None, None, None)
                 .is_err()
         );
         assert!(
             table
-                .load_clusters(1, Some(&[]), None, None, None, &None, &None, true, 10)
+                .load_clusters(
+                    1,
+                    Some(&[]),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &None,
+                    &None,
+                    true,
+                    10
+                )
                 .is_err()
         );
     }
@@ -517,6 +633,8 @@ mod tests {
             score: Some(0.75),
             last_modification_time: None,
             rule_likeness: None,
+            first_seen: ClusterFirstSeen::Unknown,
+            column_values: Vec::new(),
         };
 
         let unique = cluster.unique_key();
@@ -547,6 +665,8 @@ mod tests {
             score: Some(9.87),
             last_modification_time: None,
             rule_likeness: None,
+            first_seen: ClusterFirstSeen::Unknown,
+            column_values: Vec::new(),
         };
 
         // Serialize key + value (value uses Cluster::value via ValueTrait impl).
@@ -601,6 +721,8 @@ mod tests {
             score: None,
             last_modification_time: ts,
             rule_likeness: None,
+            first_seen: ClusterFirstSeen::Unknown,
+            column_values: Vec::new(),
         };
 
         let key_bytes = Key {
@@ -630,12 +752,14 @@ mod tests {
         table.insert(&c3).unwrap();
 
         // Count all clusters for model 1
-        let count = table.count_clusters(1, None, None, None, None).unwrap();
+        let count = table
+            .count_clusters(1, None, None, None, None, None, None, None)
+            .unwrap();
         assert_eq!(count, 3);
 
         // Count with a filter that excludes everything
         let count = table
-            .count_clusters(1, Some(&[99]), None, None, None)
+            .count_clusters(1, Some(&[99]), None, None, None, None, None, None)
             .unwrap();
         assert_eq!(count, 0);
     }
@@ -660,7 +784,7 @@ mod tests {
             );
             assert_eq!(
                 table
-                    .count_clusters(model_id, None, None, None, None)
+                    .count_clusters(model_id, None, None, None, None, None, None, None)
                     .unwrap(),
                 usize::from(model_id == 1)
             );
@@ -672,7 +796,9 @@ mod tests {
             .unwrap();
 
         let loaded = table
-            .load_clusters(1, None, None, None, None, &None, &None, true, 10)
+            .load_clusters(
+                1, None, None, None, None, None, None, None, &None, &None, true, 10,
+            )
             .unwrap();
         assert_eq!(loaded.len(), 1);
         let updated = &loaded[0];
@@ -698,11 +824,15 @@ mod tests {
             size: 10,
             score: Some(0.5),
             rule_likeness: None,
+            first_seen: ClusterFirstSeen::Unknown,
+            column_values: Vec::new(),
         };
         table.update_clusters(&[req], 1, 2).unwrap();
 
         let inserted = table
-            .load_clusters(1, None, None, None, None, &None, &None, true, 10)
+            .load_clusters(
+                1, None, None, None, None, None, None, None, &None, &None, true, 10,
+            )
             .unwrap();
         assert_eq!(inserted.len(), 1);
         assert_eq!(inserted[0].id, 7);
@@ -720,11 +850,15 @@ mod tests {
             size: 5,
             score: None,
             rule_likeness: None,
+            first_seen: ClusterFirstSeen::Unknown,
+            column_values: Vec::new(),
         };
         table.update_clusters(&[req2], 1, 1).unwrap();
 
         let merged = table
-            .load_clusters(1, None, None, None, None, &None, &None, true, 10)
+            .load_clusters(
+                1, None, None, None, None, None, None, None, &None, &None, true, 10,
+            )
             .unwrap();
         assert_eq!(merged.len(), 1);
         let c = &merged[0];
@@ -737,7 +871,9 @@ mod tests {
 
     fn stored_likeness(table: &Table<'_, Cluster>, id: u32) -> Option<RuleLikeness> {
         let clusters = table
-            .load_clusters(1, None, None, None, None, &None, &None, true, 10)
+            .load_clusters(
+                1, None, None, None, None, None, None, None, &None, &None, true, 10,
+            )
             .unwrap();
         let cluster = clusters.into_iter().find(|cluster| cluster.id == id);
         cluster.unwrap().rule_likeness
@@ -764,6 +900,8 @@ mod tests {
                 size: 1,
                 score: None,
                 rule_likeness: rule_likeness.clone(),
+                first_seen: ClusterFirstSeen::Unknown,
+                column_values: Vec::new(),
             };
             table.update_clusters(&[request], 1, 2).unwrap();
             stored_likeness(&table, id)
@@ -810,6 +948,8 @@ mod tests {
                 size: 7,
                 score: None,
                 rule_likeness: after.clone(),
+                first_seen: ClusterFirstSeen::Unknown,
+                column_values: Vec::new(),
             };
             let ran = Rc::new(Cell::new(false));
             let hook_ran = Rc::clone(&ran);
@@ -824,7 +964,9 @@ mod tests {
             assert!(ran.get());
 
             let clusters = table
-                .load_clusters(1, None, None, None, None, &None, &None, true, 10)
+                .load_clusters(
+                    1, None, None, None, None, None, None, None, &None, &None, true, 10,
+                )
                 .unwrap();
             let stored = clusters.iter().find(|cluster| cluster.id == id).unwrap();
             assert_eq!(&stored.rule_likeness, after);
@@ -853,24 +995,32 @@ mod tests {
             .update_cluster(1, 1, Some(20), None, None)
             .unwrap_err();
         assert_eq!(error.downcast_ref(), Some(&crate::EntryError::NotFound));
-        assert_eq!(table.count_clusters(1, None, None, None, None).unwrap(), 0);
+        assert_eq!(
+            table
+                .count_clusters(1, None, None, None, None, None, None, None)
+                .unwrap(),
+            0
+        );
     }
 
-    /// The stored bytes of a rule likeness follow those of the other fields as
-    /// an optional value.
+    /// Rule likeness precedes the new creation fields in the stored form.
     #[test]
-    fn the_rule_likeness_ends_the_stored_value() {
+    fn the_rule_likeness_precedes_the_creation_values() {
         let mut cluster = fixture_cluster(None);
         cluster.rule_likeness = Some(compared());
-        let without = FIXTURE_OPTION_TIMESTAMP_NONE.strip_suffix(&[0]).unwrap();
+        let without = FIXTURE_OPTION_TIMESTAMP_NONE
+            .strip_suffix(&[0, 2, 0])
+            .unwrap();
         let likeness = super::super::serialize(&Some(compared())).unwrap();
-        assert_eq!(cluster.value(), [without, &likeness].concat());
+        assert_eq!(cluster.value(), [without, &likeness, &[2, 0]].concat());
         assert_eq!(
             Cluster::from_key_value(&fixture_key_bytes(), &cluster.value()).unwrap(),
             cluster
         );
-        // The value of an earlier version is not read.
-        assert!(Cluster::from_key_value(&fixture_key_bytes(), without).is_err());
+        // Earlier forms, with or without a rule likeness, are not read.
+        for old in [[without, &[0]].concat(), [without, &likeness].concat()] {
+            assert!(Cluster::from_key_value(&fixture_key_bytes(), &old).is_err());
+        }
     }
 
     #[test]
@@ -895,12 +1045,16 @@ mod tests {
                 size: 1,
                 score: Some(0.5),
                 rule_likeness: None,
+                first_seen: ClusterFirstSeen::Unknown,
+                column_values: Vec::new(),
             })
             .collect::<Vec<_>>();
         assert!(table.update_clusters(&updates, 1, 2).is_err());
 
         let mut stored = table
-            .load_clusters(1, None, None, None, None, &None, &None, true, 10)
+            .load_clusters(
+                1, None, None, None, None, None, None, None, &None, &None, true, 10,
+            )
             .unwrap();
         stored.sort_unstable_by_key(|cluster| cluster.id);
         assert_eq!(stored, vec![normal, full]);
@@ -919,14 +1073,18 @@ mod tests {
 
         // Load with limit
         let loaded = table
-            .load_clusters(1, None, None, None, None, &None, &None, true, 3)
+            .load_clusters(
+                1, None, None, None, None, None, None, None, &None, &None, true, 3,
+            )
             .unwrap();
         assert_eq!(loaded.len(), 3);
 
         // Pagination using `after` (simulate cursor)
         let after = Some((2, 20)); // after cluster id=2 size=20
         let next = table
-            .load_clusters(1, None, None, None, None, &after, &None, true, 10)
+            .load_clusters(
+                1, None, None, None, None, None, None, None, &after, &None, true, 10,
+            )
             .unwrap();
         for c in next {
             assert!(c.size < 20 || (c.id < 2 && c.size == 20));
@@ -949,7 +1107,239 @@ mod tests {
             score: Some(1.0),
             last_modification_time: None,
             rule_likeness: None,
+            first_seen: ClusterFirstSeen::Unknown,
+            column_values: Vec::new(),
         }
+    }
+
+    fn common(column: u32, value: &str) -> ClusterColumnValue {
+        ClusterColumnValue {
+            column,
+            value: ClusterValue::Common {
+                value: value.to_owned(),
+                uniform: false,
+            },
+        }
+    }
+
+    #[test]
+    fn creation_values_roundtrip_and_have_fixed_bytes() {
+        let (_permit, store) = setup_store();
+        let table = store.cluster_map();
+        let values = vec![
+            common(0, ""),
+            ClusterColumnValue {
+                column: 1,
+                value: ClusterValue::Median(1.5),
+            },
+            ClusterColumnValue {
+                column: 2,
+                value: ClusterValue::Missing,
+            },
+        ];
+        // Three columns: Common("", false), Median(1.5), Missing.
+        let column_bytes = [3, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 248, 63, 2, 2];
+        for (id, (first_seen, bytes)) in (1..).zip([
+            (ClusterFirstSeen::Training, vec![0]),
+            (ClusterFirstSeen::At(-3), vec![1, 5]),
+            (ClusterFirstSeen::Unknown, vec![2]),
+        ]) {
+            for column_values in [
+                Vec::new(),
+                values.clone(),
+                vec![ClusterColumnValue {
+                    column: u32::MAX,
+                    value: ClusterValue::Common {
+                        value: String::new(),
+                        uniform: true,
+                    },
+                }],
+            ] {
+                let mut cluster = fixture_cluster(None);
+                cluster.first_seen = first_seen;
+                cluster.column_values = column_values;
+                let prefix = FIXTURE_OPTION_TIMESTAMP_NONE.strip_suffix(&[2, 0]).unwrap();
+                if cluster.column_values == values {
+                    assert_eq!(cluster.value(), [prefix, &bytes, &column_bytes].concat());
+                }
+                cluster.id = id;
+                table.put(&cluster).unwrap();
+                let stored = table
+                    .load_clusters(
+                        1,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(&[id]),
+                        None,
+                        None,
+                        &None,
+                        &None,
+                        true,
+                        usize::MAX,
+                    )
+                    .unwrap();
+                assert_eq!(stored.as_slice(), std::slice::from_ref(&cluster));
+                assert_eq!(
+                    Cluster::from_key_value(&cluster.unique_key(), &cluster.value()).unwrap(),
+                    cluster
+                );
+            }
+        }
+    }
+
+    // Reuse one dataset for condition, count and cursor cases.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn new_conditions_share_list_count_and_cursor_semantics() {
+        let (_permit, store) = setup_store();
+        let table = store.cluster_map();
+        for (id, first_seen, signature, values) in [
+            (
+                1,
+                ClusterFirstSeen::Training,
+                "",
+                vec![common(0, "443"), common(1, "6"), common(2, "ÉCOLE/tcp")],
+            ),
+            (
+                2,
+                ClusterFirstSeen::At(99),
+                "sig8443",
+                vec![common(0, "8443")],
+            ),
+            (
+                3,
+                ClusterFirstSeen::At(100),
+                "",
+                vec![common(0, "8443"), common(1, "6"), common(2, "école")],
+            ),
+            (4, ClusterFirstSeen::At(101), "prefix443suffix", vec![]),
+            (
+                5,
+                ClusterFirstSeen::Unknown,
+                "",
+                vec![
+                    ClusterColumnValue {
+                        column: 0,
+                        value: ClusterValue::Median(443.0),
+                    },
+                    ClusterColumnValue {
+                        column: 1,
+                        value: ClusterValue::Missing,
+                    },
+                ],
+            ),
+            (6, ClusterFirstSeen::Unknown, "", vec![]),
+        ] {
+            let mut cluster = make_cluster(1, id);
+            cluster.first_seen = first_seen;
+            cluster.signature = signature.into();
+            cluster.column_values = values;
+            table.insert(&cluster).unwrap();
+        }
+        let check = |ids: Option<&[u32]>,
+                     start: Option<i64>,
+                     search: Option<(&str, Option<u32>)>,
+                     category: Option<i32>,
+                     expected: &[u32]| {
+            let categories = category.map(|category| [category]);
+            let categories = categories.as_ref().map(<[_; 1]>::as_slice);
+            let clusters = table
+                .load_clusters(
+                    1,
+                    categories,
+                    None,
+                    None,
+                    None,
+                    ids,
+                    start,
+                    search,
+                    &None,
+                    &None,
+                    true,
+                    usize::MAX,
+                )
+                .unwrap();
+            assert_eq!(clusters.iter().map(|c| c.id).collect::<Vec<_>>(), expected);
+            assert_eq!(
+                table
+                    .count_clusters(1, categories, None, None, None, ids, start, search)
+                    .unwrap(),
+                clusters.len()
+            );
+        };
+        check(None, None, None, None, &[6, 5, 4, 3, 2, 1]);
+        check(Some(&[1, 3]), None, None, None, &[3, 1]);
+        check(Some(&[]), None, None, None, &[]);
+        check(Some(&[999]), None, None, None, &[]);
+        check(None, Some(99), None, None, &[4, 3, 2]);
+        check(None, Some(100), None, None, &[4, 3]);
+        check(None, Some(101), None, None, &[4]);
+        check(None, Some(102), None, None, &[]);
+        for (text, excluded, expected) in [
+            ("443", None, vec![4, 2, 1]),
+            ("443", Some(0), vec![4, 2]),
+            ("6", None, vec![3, 1]),
+            ("6", Some(1), vec![]),
+            ("CoL", None, vec![3, 1]),
+            ("ÉCO", None, vec![3, 1]),
+            ("éco", None, vec![3, 1]),
+            ("éco", Some(2), vec![]),
+            ("école/tcp", None, vec![1]),
+            (" école", None, vec![]),
+            ("", None, vec![6, 5, 4, 3, 2, 1]),
+        ] {
+            check(None, None, Some((text, excluded)), None, &expected);
+        }
+        check(
+            Some(&[2, 3, 4]),
+            Some(100),
+            Some(("443", None)),
+            Some(1),
+            &[4],
+        );
+        check(
+            Some(&[2, 3, 4]),
+            Some(100),
+            Some(("443", None)),
+            Some(9),
+            &[],
+        );
+        let forward = table
+            .load_clusters(
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(("443", None)),
+                &Some((4, 100)),
+                &None,
+                true,
+                usize::MAX,
+            )
+            .unwrap();
+        assert_eq!(forward.iter().map(|c| c.id).collect::<Vec<_>>(), [2, 1]);
+        let backward = table
+            .load_clusters(
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(("443", None)),
+                &None,
+                &Some((1, 100)),
+                false,
+                usize::MAX,
+            )
+            .unwrap();
+        assert_eq!(backward.iter().map(|c| c.id).collect::<Vec<_>>(), [2, 4]);
     }
 
     fn setup_store() -> (DbGuard<'static>, Arc<Store>) {
@@ -964,21 +1354,21 @@ mod tests {
     const FIXTURE_CLUSTER_ID: u32 = 2;
 
     // The bytes of the production `Cluster::value()` path for `fixture_cluster`
-    // below: those of format 0.62, in which `last_modification_time` is an
-    // optional varint `i64` of Unix-epoch nanoseconds, and a zero byte for the
-    // absent `rule_likeness`. Embedded as literals so these tests fail
-    // if the serializer changes.
+    // below, with `last_modification_time` as optional varint Unix-epoch
+    // nanoseconds, absent `rule_likeness`, Unknown first-seen and no column
+    // values. Embedded as literals so these tests fail if the serializer changes.
     const FIXTURE_OPTION_TIMESTAMP_SOME: &[u8] = &[
         0x14, 0x28, 0x02, 0xfb, 0xd2, 0x07, 0xfb, 0xd4, 0x07, 0x02, 0x04, 0x73, 0x72, 0x63, 0x31,
         0x04, 0x73, 0x72, 0x63, 0x32, 0x00, 0x06, 0x08, 0x06, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
         0xfb, 0xa4, 0x09, 0x01, 0x3d, 0x0a, 0xd7, 0xa3, 0x70, 0xbd, 0x23, 0x40, 0x01, 0xfd, 0x2a,
-        0x5a, 0xa2, 0x45, 0x7e, 0x24, 0x6b, 0x1a, 0x00,
+        0x5a, 0xa2, 0x45, 0x7e, 0x24, 0x6b, 0x1a, 0x00, 0x02, 0x00,
     ];
 
     const FIXTURE_OPTION_TIMESTAMP_NONE: &[u8] = &[
         0x14, 0x28, 0x02, 0xfb, 0xd2, 0x07, 0xfb, 0xd4, 0x07, 0x02, 0x04, 0x73, 0x72, 0x63, 0x31,
         0x04, 0x73, 0x72, 0x63, 0x32, 0x00, 0x06, 0x08, 0x06, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
-        0xfb, 0xa4, 0x09, 0x01, 0x3d, 0x0a, 0xd7, 0xa3, 0x70, 0xbd, 0x23, 0x40, 0x00, 0x00,
+        0xfb, 0xa4, 0x09, 0x01, 0x3d, 0x0a, 0xd7, 0xa3, 0x70, 0xbd, 0x23, 0x40, 0x00, 0x00, 0x02,
+        0x00,
     ];
 
     // The `bincode::DefaultOptions` serialization of `fixture_cluster` below.
@@ -991,14 +1381,14 @@ mod tests {
         0x65, 0x66, 0xfb, 0xa4, 0x09, 0x01, 0x3d, 0x0a, 0xd7, 0xa3, 0x70, 0xbd, 0x23, 0x40, 0x01,
         0x1e, 0x32, 0x30, 0x30, 0x30, 0x2d, 0x30, 0x32, 0x2d, 0x32, 0x39, 0x54, 0x31, 0x32, 0x3a,
         0x33, 0x34, 0x3a, 0x35, 0x36, 0x2e, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
-        0x5a, 0x00,
+        0x5a, 0x00, 0x02, 0x00,
     ];
 
     const PUBLIC_SERDE_FIXTURE_OPTION_TIMESTAMP_NONE: &[u8] = &[
         0x01, 0x02, 0x14, 0x28, 0x02, 0xfb, 0xd2, 0x07, 0xfb, 0xd4, 0x07, 0x02, 0x04, 0x73, 0x72,
         0x63, 0x31, 0x04, 0x73, 0x72, 0x63, 0x32, 0x00, 0x06, 0x08, 0x06, 0x61, 0x62, 0x63, 0x64,
         0x65, 0x66, 0xfb, 0xa4, 0x09, 0x01, 0x3d, 0x0a, 0xd7, 0xa3, 0x70, 0xbd, 0x23, 0x40, 0x00,
-        0x00,
+        0x00, 0x02, 0x00,
     ];
 
     /// Returns a leap-day timestamp with full nanosecond precision to pin
@@ -1023,6 +1413,8 @@ mod tests {
             score: Some(9.87),
             last_modification_time,
             rule_likeness: None,
+            first_seen: ClusterFirstSeen::Unknown,
+            column_values: Vec::new(),
         }
     }
 
