@@ -50,9 +50,9 @@ impl DetachedReads {
 /// The open database, usable without a guard of the store.
 ///
 /// A restore cannot close the database before the handle is dropped, and holds
-/// the write lock of the store while it waits. So whoever has a handle checks
-/// [`is_interrupted`](Self::is_interrupted) often, and takes no guard of the
-/// store.
+/// the write lock of the store while it waits. Export handles check
+/// [`is_interrupted`](Self::is_interrupted) often; backup handles instead run
+/// to completion. Neither takes a guard of the store.
 pub(crate) struct DetachedDb {
     /// `None` only while the handle is dropped.
     db: Option<Arc<OptimisticTransactionDB>>,

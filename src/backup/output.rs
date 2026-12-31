@@ -477,6 +477,8 @@ pub(super) mod hook {
     pub(in crate::backup) enum Point {
         /// The store is locked for the copy, and nothing is copied yet.
         CopyLocked,
+        /// The backup owns the operation mutex but has not requested a store guard.
+        BackupSerialized,
         /// The backup has a detached handle and holds no store guard.
         BackupDetached,
         /// The copy has finished and purge has not started.

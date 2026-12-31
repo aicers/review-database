@@ -110,6 +110,8 @@ pub fn create(store: &Arc<RwLock<Store>>, flush: bool, backups_to_keep: u32) -> 
         .operation
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    #[cfg(test)]
+    output::hook::run(output::hook::Point::BackupSerialized);
     let (db, path) = store
         .read()
         .expect("read lock should not be poisoned as backup does not panic")
@@ -1001,6 +1003,92 @@ mod tests {
     }
 
     #[test]
+    fn direct_restore_selects_a_backup_only_after_retention_finishes() {
+        let _permit = acquire_db_permit();
+        for by_id in [false, true] {
+            let data = tempfile::tempdir().unwrap();
+            let backups = tempfile::tempdir().unwrap();
+            let store = open_current_store(data.path(), backups.path());
+            create(&store, true, 1).unwrap();
+            put_event(&store);
+            let (worker, ready, resume) = paused_backup(
+                Arc::clone(&store),
+                super::output::hook::Point::BackupDetached,
+            );
+            ready
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let (entered, waiting) = std::sync::mpsc::channel();
+            let other = Arc::clone(&store);
+            let direct = std::thread::spawn(move || {
+                let mut guard = other.write().unwrap();
+                entered.send(()).unwrap();
+                if by_id {
+                    // Backup 1 exists now but the pending create will purge it.
+                    let error = guard.restore_from_backup(1).unwrap_err();
+                    assert!(matches!(
+                        error.downcast_ref(),
+                        Some(RestoreRefusal::BackupNotFound { id: 1 })
+                    ));
+                } else {
+                    guard.restore_from_latest_backup().unwrap();
+                }
+            });
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+            direct.join().unwrap();
+            assert_eq!(live_event_count(&store), 1);
+            put_event(&store);
+            assert_eq!(live_event_count(&store), 2);
+        }
+    }
+
+    #[test]
+    fn direct_operations_do_not_wait_for_a_create_waiting_to_detach() {
+        let _permit = acquire_db_permit();
+        for action in 0..4 {
+            let data = tempfile::tempdir().unwrap();
+            let backups = tempfile::tempdir().unwrap();
+            let store = open_current_store(data.path(), backups.path());
+            put_event(&store);
+            create(&store, true, 2).unwrap();
+            let (worker, ready, resume) = paused_backup(
+                Arc::clone(&store),
+                super::output::hook::Point::BackupSerialized,
+            );
+            ready
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            // A create may own the operation mutex before obtaining its handle.
+            // Direct operations already own the store and must not wait for it.
+            let (finished, done) = std::sync::mpsc::channel();
+            let other = Arc::clone(&store);
+            let direct = std::thread::spawn(move || {
+                let mut guard = other.write().unwrap();
+                resume.send(()).unwrap();
+                match action {
+                    0 => guard.restore_from_backup(1),
+                    1 => guard.restore_from_latest_backup(),
+                    2 => guard.purge_old_backups(1),
+                    _ => guard.backup(true, 2),
+                }
+                .unwrap();
+                finished.send(()).unwrap();
+            });
+            // Reopening all column families can take longer under suite-wide I/O load.
+            done.recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap();
+            direct.join().unwrap();
+            worker.join().unwrap();
+            restore(&store, None).unwrap();
+            assert_eq!(live_event_count(&store), 1);
+        }
+    }
+
+    #[test]
     fn live_backup_preserves_whole_transactions() {
         let _permit = acquire_db_permit();
         for flush in [false, true] {
@@ -1016,15 +1104,29 @@ mod tests {
                 txn.commit().unwrap();
             };
             write_pair(0);
+            store
+                .read()
+                .unwrap()
+                .states
+                .db()
+                .put(b"before", b"committed before backup")
+                .unwrap();
+            let (committed, ready) = std::sync::mpsc::channel();
             let running = std::sync::atomic::AtomicBool::new(true);
             std::thread::scope(|scope| {
                 let writer = scope.spawn(|| {
                     let mut n = 1;
                     while running.load(std::sync::atomic::Ordering::Relaxed) {
                         write_pair(n);
+                        if n == 1 {
+                            committed.send(()).unwrap();
+                        }
                         n += 1;
                     }
                 });
+                ready
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
                 create(&store, flush, 1).unwrap();
                 running.store(false, std::sync::atomic::Ordering::Relaxed);
                 writer.join().unwrap();
@@ -1032,7 +1134,12 @@ mod tests {
             restore(&store, None).unwrap();
             let guard = store.read().unwrap();
             let db = guard.states.db();
+            assert_eq!(
+                db.get(b"before").unwrap().as_deref(),
+                Some(b"committed before backup".as_slice())
+            );
             let left = db.get(b"left").unwrap().unwrap();
+            assert!(left.as_slice() >= 1_u64.to_be_bytes().as_slice());
             assert_eq!(Some(left), db.get(b"right").unwrap());
         }
     }

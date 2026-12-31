@@ -1698,8 +1698,8 @@ impl Store {
     /// Purges old backups and keeps `num_backups_to_keep` backups on file.
     ///
     /// Waits for active backup handles while the caller holds exclusive access
-    /// to the store, then keeps that access throughout the operation. Prefer
-    /// [`backup::restore`] for restoration: it waits before taking the store lock.
+    /// to the store, then keeps that access throughout the operation. Direct
+    /// calls block the store until both the running backup and purge finish.
     ///
     /// # Errors
     ///
