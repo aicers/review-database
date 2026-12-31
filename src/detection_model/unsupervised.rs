@@ -1173,7 +1173,7 @@ impl Edits {
         self.edits.push((range, String::new()));
     }
 
-    fn replace(&mut self, range: Range<usize>, text: String) {
+    pub(super) fn replace(&mut self, range: Range<usize>, text: String) {
         self.edits.push((range, text));
     }
 

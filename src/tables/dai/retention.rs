@@ -713,6 +713,35 @@ impl Dai<'_> {
         Ok(())
     }
 
+    /// Deletes received pending rows selected by the frozen moves and repairs their cursors.
+    pub(in crate::tables) fn release_pending(
+        &self,
+        tx: &Txn<'_>,
+        moves: &[super::super::confirmation_release::Move],
+        received: &BTreeSet<Vec<u8>>,
+    ) -> Result<()> {
+        let names: BTreeSet<_> = moves.iter().map(|moved| moved.sensor.as_str()).collect();
+        let mut keys_by_sensor: BTreeMap<String, Vec<Box<[u8]>>> = BTreeMap::new();
+        for key in received {
+            let (sensor, ..) = decode_pending_key(key)?;
+            if names.contains(sensor.as_str()) {
+                keys_by_sensor
+                    .entry(sensor)
+                    .or_default()
+                    .push(key.clone().into_boxed_slice());
+            }
+        }
+        for moved in moves {
+            if let Some(keys) = keys_by_sensor.get(&moved.sensor) {
+                self.delete_pending_rows(tx, &moved.sensor, keys, |row| {
+                    row.customer_id == moved.customer && row.last_seen >= moved.time
+                })?;
+            }
+            self.refresh_resolver_point(tx, &moved.sensor)?;
+        }
+        Ok(())
+    }
+
     /// Deletes, within `txn`, those of the pending rows `keys` of `sensor` that
     /// `selected` selects, each read for update, and recomputes the earliest
     /// pending slot of each kind it deleted from. Returns how many rows of each

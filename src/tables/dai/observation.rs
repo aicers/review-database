@@ -1226,6 +1226,10 @@ impl Dai<'_> {
         let site = at.assignment.observation_site(channel);
         let first = observation.first_seen;
         let last = observation.last_seen;
+        let pending = pending_key(sensor, at.slot_start, kind, &hash, channel);
+        if !matches!(observation.body, DaiObservationBody::IpActivity { .. }) {
+            super::super::confirmation_release::received_pending(self.db, txn, &pending)?;
+        }
         let enqueued = if at.summary_only {
             self.upsert_summary(txn, at, &hash, observation)?
         } else {

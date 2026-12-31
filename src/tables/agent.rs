@@ -695,6 +695,26 @@ impl<'d> Table<'d, Agent> {
             .transpose()
     }
 
+    /// Writes only cleaned source documents, preserving every other stored
+    /// field, including a lifecycle index this build does not know. The caller
+    /// maintains the configuration revision and the references in this transaction.
+    pub(super) fn write_cleaned_documents(
+        &self,
+        txn: &rocksdb::Transaction<OptimisticTransactionDB>,
+        agent: &Agent,
+    ) -> Result<()> {
+        let key = agent.unique_key();
+        let stored = txn
+            .get_for_update_cf(self.map.cf, &key, EXCLUSIVE)
+            .context("reading the engine documents to clean")?
+            .context("the engine agent disappeared during cleanup")?;
+        let mut value: Value = super::deserialize(&stored)?;
+        value.config.clone_from(&agent.config);
+        value.draft.clone_from(&agent.draft);
+        self.map
+            .put_with_transaction(&key, &super::serialize(&value)?, txn)
+    }
+
     /// Returns the configuration revision column families.
     fn revisions(&self) -> Result<ConfigRevisions<'d>> {
         ConfigRevisions::open(self.map.db).context("config revision families must be present")

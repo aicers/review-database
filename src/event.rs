@@ -918,6 +918,47 @@ impl<'a> EventDb<'a> {
         Ok(())
     }
 
+    /// Removes selected arrivals while the caller holds the ingestion lock.
+    pub(crate) fn remove_restored(
+        &self,
+        restored: i128,
+        selected: impl Fn(&StoredDetectionEvent) -> bool,
+    ) -> Result<()> {
+        let _removal = self.arrival.lock_removal();
+        let snapshot = self.inner.snapshot();
+        let rows = self.arrival_rows(&snapshot, |_| true)?;
+        let mut keys = std::collections::BTreeSet::new();
+        for row in &rows {
+            if i128::from(row.arrival()) < restored {
+                continue;
+            }
+            let key = row.event_key();
+            let Some(value) = snapshot
+                .get(key.to_be_bytes())
+                .context("reading restored detection")?
+            else {
+                continue;
+            };
+            if selected(&record::decode_record(&value)?) {
+                keys.insert(key);
+            }
+        }
+        let rows = rows
+            .into_iter()
+            .filter(|row| keys.contains(&row.event_key()))
+            .collect();
+        let mut removal = Removal::new(self, rows, "deleting detections of moved sensors")?;
+        for key in keys {
+            removal.remove(key)?;
+        }
+        removal.finish()?;
+        // The mode must never become durably off before these deletions.
+        self.inner
+            .flush_wal(true)
+            .context("syncing moved sensor event deletions")?;
+        Ok(())
+    }
+
     /// Inserts a raw key-value pair into the event database.
     #[cfg(test)]
     fn put_raw(&self, key: &[u8], value: &[u8]) {

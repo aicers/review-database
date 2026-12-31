@@ -157,6 +157,14 @@ impl<'d> TrainingDefinitions<'d> {
         txn: &Transaction<OptimisticTransactionDB>,
         definition: &TrainingDefinition,
     ) -> Result<()> {
+        if !definition.sources.is_empty() {
+            super::confirmation_release::clear_empty(
+                self.map.db,
+                txn,
+                b"definition",
+                definition.name.as_bytes(),
+            )?;
+        }
         self.map.put_with_transaction(
             definition.name.as_bytes(),
             &super::serialize(definition)?,
@@ -171,6 +179,7 @@ impl<'d> TrainingDefinitions<'d> {
         txn: &Transaction<OptimisticTransactionDB>,
         name: &str,
     ) -> Result<()> {
+        super::confirmation_release::clear_empty(self.map.db, txn, b"definition", name.as_bytes())?;
         self.map.delete_with_transaction(name.as_bytes(), txn)
     }
 

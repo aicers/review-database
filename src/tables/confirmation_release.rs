@@ -1,0 +1,494 @@
+//! Restartable application of the answers about restored sensors.
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result, ensure};
+use rocksdb::{IteratorMode, OptimisticTransactionDB, WriteOptions};
+use serde::{Deserialize, Serialize};
+
+use super::{sensor_confirmation, txn};
+use crate::{
+    Agent, AgentKind, EngineDocumentRefs, IndexedTable, Store, Table, TimeSeriesGenerationPolicy,
+};
+
+pub(super) const PLAN: &[u8] = b"sensor confirmation release";
+const RECEIVED: &[u8] = b"confirmation pending receipts";
+const RECEIPT_PREFIX: &[u8] = b"confirmation pending receipt/";
+const EMPTY: &[u8] = b"confirmation empty sources/";
+
+/// The sensor names that still need an answer before release can begin.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("sensors have no confirmation answer: {sensors:?}")]
+pub struct UnansweredSensors {
+    /// All unanswered sensor names, in name order.
+    pub sensors: Vec<String>,
+}
+
+/// A frozen move answer and the customer that loses the sensor.
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct Move {
+    pub(super) sensor: String,
+    pub(super) customer: u32,
+    pub(super) answer_time: Option<i64>,
+    pub(super) time: i64,
+}
+
+/// The durable inputs of a release, independent of partially applied writes.
+#[derive(Deserialize, Serialize)]
+pub(super) struct Plan {
+    moves: Vec<Move>,
+    policies: BTreeMap<u32, Vec<String>>,
+    restored: i128,
+}
+
+/// Clears the progress and pending receipts for a new restore.
+pub(super) fn reset(db: &OptimisticTransactionDB, tx: &txn::Txn<'_>) -> Result<()> {
+    let meta = sensor_confirmation::meta(db)?;
+    txn::delete(tx, &meta, PLAN)?;
+    for key in received_keys(db, tx)? {
+        txn::delete(tx, &meta, &[RECEIPT_PREFIX, &key].concat())?;
+    }
+    txn::delete(tx, &meta, RECEIVED)
+}
+
+/// Records receipt in this restore without changing the pending row format.
+pub(super) fn received_pending(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+    key: &[u8],
+) -> Result<()> {
+    let meta = sensor_confirmation::meta(db)?;
+    let Some(value) = txn::get_for_update(tx, &meta, super::RESTORE_RECORD)? else {
+        return Ok(());
+    };
+    let record: super::RestoreRecord = super::deserialize(&value)?;
+    if record.confirmation_mode {
+        // The common guard closes the receipt scan's phantom gap. Keeping
+        // one key per pending row avoids copying every prior receipt on each send.
+        txn::get_for_update(tx, &meta, RECEIVED)?;
+        txn::put(tx, &meta, RECEIVED, b"")?;
+        txn::put(tx, &meta, &[RECEIPT_PREFIX, key].concat(), b"")?;
+    }
+    Ok(())
+}
+
+fn received_keys(db: &OptimisticTransactionDB, tx: &txn::Txn<'_>) -> Result<BTreeSet<Vec<u8>>> {
+    let meta = sensor_confirmation::meta(db)?;
+    txn::get_for_update(tx, &meta, RECEIVED)?;
+    let mut keys = BTreeSet::new();
+    for row in tx.iterator_cf(
+        meta.cf,
+        IteratorMode::From(RECEIPT_PREFIX, rocksdb::Direction::Forward),
+    ) {
+        let (key, _) = row.context("reading pending observation receipts")?;
+        let Some(pending) = key.strip_prefix(RECEIPT_PREFIX) else {
+            break;
+        };
+        keys.insert(pending.to_vec());
+    }
+    Ok(keys)
+}
+
+fn empty_key(kind: &[u8], id: &[u8]) -> Vec<u8> {
+    [EMPTY, kind, b"/", id].concat()
+}
+
+/// Removes a source restriction after replacement or deletion.
+pub(super) fn clear_empty(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+    kind: &[u8],
+    id: &[u8],
+) -> Result<()> {
+    let meta = sensor_confirmation::meta(db)?;
+    let key = empty_key(kind, id);
+    if txn::get_for_update(tx, &meta, &key)?.is_some() {
+        txn::delete(tx, &meta, &key)?;
+    }
+    Ok(())
+}
+
+/// Refuses use of an empty record only if release emptied it.
+pub(crate) fn check_empty(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+    kind: &[u8],
+    id: &[u8],
+    empty: bool,
+) -> Result<()> {
+    if empty {
+        ensure!(
+            txn::get_for_update(tx, &sensor_confirmation::meta(db)?, &empty_key(kind, id))?
+                .is_none(),
+            "sources removed by confirmation release must be replaced first"
+        );
+    }
+    Ok(())
+}
+
+/// Freezes complete answers and original policy sensors durably.
+pub(super) fn begin(db: &OptimisticTransactionDB) -> Result<Option<Plan>> {
+    let meta = sensor_confirmation::meta(db)?;
+    let mut sync = WriteOptions::default();
+    sync.set_sync(true);
+    txn::write_opt(db, &sync, |tx| {
+        let Some(value) = txn::get_for_update(tx, &meta, super::RESTORE_RECORD)? else {
+            return Ok(None);
+        };
+        let record: super::RestoreRecord = super::deserialize(&value)?;
+        if !record.confirmation_mode {
+            return Ok(None);
+        }
+        if let Some(value) = txn::get_for_update(tx, &meta, PLAN)? {
+            return Ok(Some(super::deserialize::<Plan>(&value)?));
+        }
+        let answers: BTreeMap<String, sensor_confirmation::SensorAnswer> =
+            sensor_confirmation::decode(txn::get_for_update(
+                tx,
+                &meta,
+                sensor_confirmation::ANSWERS,
+            )?)?;
+        let nodes = super::NodeTable::open(db).context("node tables must exist")?;
+        let given = nodes.raw_sensor_names_in_transaction(tx)?;
+        let unanswered: BTreeSet<_> = given
+            .iter()
+            .filter(|(_, sensor)| !answers.contains_key(sensor))
+            .map(|(_, sensor)| sensor.clone())
+            .collect();
+        if !unanswered.is_empty() {
+            return Err(UnansweredSensors {
+                sensors: unanswered.into_iter().collect(),
+            }
+            .into());
+        }
+        let mut moves = Vec::new();
+        for (customer, sensor) in given {
+            if let Some(sensor_confirmation::SensorAnswer::Moved(time)) = answers.get(&sensor) {
+                moves.push(Move {
+                    sensor,
+                    customer,
+                    answer_time: *time,
+                    time: time.map_or_else(|| sensor_confirmation::backup_time(db, tx), Ok)?,
+                });
+            }
+        }
+        let policies = IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+            .context("policy table must exist")?
+            .scan(tx)?
+            .into_iter()
+            .map(|p| (p.id, p.sensors))
+            .collect();
+        let plan = Plan {
+            moves,
+            policies,
+            restored: record.restored_at.as_nanosecond(),
+        };
+        txn::put(tx, &meta, PLAN, &super::serialize(&plan)?)?;
+        Ok(Some(plan))
+    })
+}
+
+/// Applies the frozen release and ends confirmation mode after both databases are synced.
+#[allow(clippy::too_many_lines)] // Keep the cross-database boundary and final transaction together.
+pub(crate) fn release(store: &Store) -> Result<()> {
+    let db = store.states.db();
+    let meta = sensor_confirmation::meta(db)?;
+    let mut sync = WriteOptions::default();
+    sync.set_sync(true);
+    let plan = begin(db)?;
+    let Some(plan) = plan else {
+        return Ok(());
+    };
+    #[cfg(test)]
+    checkpoint("plan")?;
+    let events = store.events();
+    // Ingestion commits under this lock, including the endpoint writer. Keep
+    // it until the mode is off, so no arrival falls between deletion and release.
+    let _arrival = events.lock_arrival();
+    // Another release may have finished while this caller waited for ingestion.
+    if super::restore_record::read(db)?.is_none_or(|record| !record.confirmation_mode) {
+        return Ok(());
+    }
+    let frozen = super::serialize(&plan)?;
+    ensure!(
+        meta.get(PLAN)?
+            .as_ref()
+            .is_some_and(|stored| stored.as_ref() == frozen.as_slice()),
+        "restore changed during confirmation release"
+    );
+    if !plan.moves.is_empty() {
+        events.remove_restored(plan.restored, |record| {
+            let event = record.event();
+            let end = match &event.target {
+                review_protocol::types::Target::RawEvent { time, .. } => *time,
+                review_protocol::types::Target::Subject { window, .. } => window.end,
+            };
+            let end = if matches!(
+                event.detail,
+                review_protocol::types::Detail::ScenarioMatch(_)
+                    | review_protocol::types::Detail::PolicyScenarioMatch(_)
+            ) {
+                event.time
+            } else {
+                end
+            };
+            plan.moves.iter().any(|m| {
+                record.stamp().customer_id == m.customer
+                    && end.as_nanosecond() >= i128::from(m.time)
+                    && match event.sensor.as_deref() {
+                        Some(sensor) => sensor == m.sensor,
+                        None => event
+                            .detail
+                            .time_series_id()
+                            .and_then(|id| id.split('/').next()?.parse::<u32>().ok())
+                            .and_then(|id| plan.policies.get(&id))
+                            .is_some_and(|sensors| sensors.contains(&m.sensor)),
+                    }
+            })
+        })?;
+    }
+    #[cfg(test)]
+    checkpoint("events")?;
+    txn::write_opt(db, &sync, |tx| {
+        // Conflict with a new restore, answers, and observation ingestion.
+        let Some(value) = txn::get_for_update(tx, &meta, super::RESTORE_RECORD)? else {
+            return Ok(());
+        };
+        let mut record: super::RestoreRecord = super::deserialize(&value)?;
+        if !record.confirmation_mode {
+            return Ok(());
+        }
+        ensure!(
+            txn::get_for_update(tx, &meta, PLAN)?.as_deref() == Some(frozen.as_slice()),
+            "restore changed during confirmation release"
+        );
+        if plan.moves.is_empty() {
+            record.confirmation_mode = false;
+            txn::put(
+                tx,
+                &meta,
+                super::RESTORE_RECORD,
+                &super::serialize(&record)?,
+            )?;
+            return reset(db, tx);
+        }
+        let sensors: BTreeSet<_> = plan.moves.iter().map(|m| m.sensor.clone()).collect();
+        let history =
+            super::SensorCustomerTable::open(db).context("sensor history table must exist")?;
+        for m in &plan.moves {
+            history.mark_sensor(tx, &m.sensor, m.answer_time)?;
+        }
+        #[cfg(test)]
+        checkpoint("marks")?;
+        let policies = IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+            .context("policy table must exist")?;
+        let mut empty = BTreeSet::new();
+        for scanned in policies.scan(tx)? {
+            let Some(mut policy) = policies.get_by_id_in_transaction(scanned.id, tx)? else {
+                continue;
+            };
+            let before = policy.sensors.len();
+            policy.sensors.retain(|s| !sensors.contains(s));
+            if before != policy.sensors.len() {
+                if policy.sensors.is_empty() {
+                    policy.assignee = None;
+                    txn::put(
+                        tx,
+                        &meta,
+                        &empty_key(b"policy", &policy.id.to_be_bytes()),
+                        b"",
+                    )?;
+                }
+                policies.put_row(tx, &policy)?;
+            }
+            if policy.sensors.is_empty()
+                && plan
+                    .policies
+                    .get(&policy.id)
+                    .is_some_and(|s| s.iter().any(|s| sensors.contains(s)))
+            {
+                empty.insert(policy.id);
+            }
+        }
+        #[cfg(test)]
+        checkpoint("policies")?;
+        let removed =
+            |s: &str| sensors.contains(s) || s.parse::<u32>().is_ok_and(|id| empty.contains(&id));
+        let definitions =
+            super::TrainingDefinitions::open(db).context("training definitions must exist")?;
+        for scanned in definitions.scan(tx)? {
+            let Some(mut d) = definitions.get_for_update(tx, &scanned.name)? else {
+                continue;
+            };
+            let original = d.clone();
+            d.sources.retain(|s| !removed(s));
+            d.definition = clean_text(&d.definition, &removed);
+            if d != original {
+                if d.sources.is_empty()
+                    && (!original.sources.is_empty() || original.definition != d.definition)
+                {
+                    txn::put(tx, &meta, &empty_key(b"definition", d.name.as_bytes()), b"")?;
+                }
+                definitions.put(tx, &d)?;
+            }
+        }
+        clean_agents(db, tx, &removed)?;
+        let instances = super::EngineInstances::open(db).context("engine instances must exist")?;
+        for (instance, _) in instances.scan(tx)? {
+            let Some(mut row) = instances.get_for_update(
+                tx,
+                &super::engine_instance_key(instance.node_id, &instance.agent_key),
+            )?
+            else {
+                continue;
+            };
+            let before = (row.applied.clone(), row.pending.clone());
+            clean_refs(&mut row.applied, &removed);
+            clean_refs(&mut row.pending, &removed);
+            if before.0 == row.applied && before.1 == row.pending {
+                continue;
+            }
+            row.retain_named_statuses();
+            instances.put(
+                tx,
+                &super::engine_instance_key(instance.node_id, &instance.agent_key),
+                &row,
+            )?;
+        }
+        #[cfg(test)]
+        checkpoint("documents")?;
+        let keys = received_keys(db, tx)?;
+        super::Dai::open(db)
+            .context("DAI tables must exist")?
+            .release_pending(tx, &plan.moves, &keys)?;
+        #[cfg(test)]
+        checkpoint("pending")?;
+        record.confirmation_mode = false;
+        txn::put(
+            tx,
+            &meta,
+            super::RESTORE_RECORD,
+            &super::serialize(&record)?,
+        )?;
+        reset(db, tx)
+    })
+}
+
+fn clean_refs(refs: &mut EngineDocumentRefs, removed: &impl Fn(&str) -> bool) {
+    refs.detectors.retain_mut(|d| {
+        let before = d.sources.len();
+        d.sources.retain(|s| !removed(s));
+        before == 0 || !d.sources.is_empty()
+    });
+}
+
+fn clean_agents(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+    removed: &impl Fn(&str) -> bool,
+) -> Result<()> {
+    let agents = Table::<Agent>::open(db).context("agents must exist")?;
+    for entry in tx.iterator_cf(agents.raw().cf, IteratorMode::Start) {
+        let (key, _) = entry.context("reading engine agents")?;
+        let Some(stored) = agents.get_for_update(tx, &key)? else {
+            continue;
+        };
+        if !matches!(
+            stored.kind,
+            AgentKind::Unsupervised | AgentKind::SemiSupervised
+        ) {
+            continue;
+        }
+        let mut new = stored.clone();
+        for slot in [&mut new.config, &mut new.draft] {
+            if let Some(config) = slot {
+                let text = clean_text(config.as_ref(), removed);
+                if text != config.as_ref() {
+                    *slot = Some(crate::AgentConfig::try_from(text)?);
+                }
+            }
+        }
+        if new != stored {
+            if new.config != stored.config {
+                super::ConfigRevisions::open(db)
+                    .context("revision tables must exist")?
+                    .record_cleaned(tx, &new)?;
+            }
+            agents.write_cleaned_documents(tx, &new)?;
+        }
+    }
+    Ok(())
+}
+
+fn clean_text(text: &str, removed: &impl Fn(&str) -> bool) -> String {
+    crate::detection_model::remove_sources(text, removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_every_toml_container_and_preserves_other_detectors() {
+        let removed = |s: &str| matches!(s, "piglet.moved" | "42");
+        let keep = "[[detectors]]\nid = 3\nsources = ['keep'] # unchanged\nthreshold = 0.234\n";
+        let text = format!(
+            "# header\n[[detectors]]\nid=1\nsources=['piglet.moved']\n[[detectors]]\nid=2\nsources=['piglet.moved', 'keep']\nsource_sensors={{ '42'=['piglet.moved'], '43'=['piglet.moved','keep'] }}\n{keep}"
+        );
+        let crlf = text.replace('\n', "\r\n");
+        assert!(clean_text(&crlf, &removed).ends_with(&keep.replace('\n', "\r\n")));
+        let no_newline = text.trim_end();
+        assert!(!clean_text(no_newline, &removed).ends_with('\n'));
+        let cleaned = clean_text(&text, &removed);
+        assert!(cleaned.ends_with(keep), "{cleaned}");
+        let value: toml::Table = cleaned.parse().unwrap();
+        let detectors = value["detectors"].as_array().unwrap();
+        assert_eq!(detectors.len(), 2);
+        assert_eq!(detectors[0]["sources"].as_array().unwrap().len(), 1);
+        assert!(detectors[0]["source_sensors"].get("42").is_none());
+        for text in [
+            "detectors=[{id=1,sources=['piglet.moved']},{id=2,sources=['keep']}]",
+            "detectors=[{id=1,sources=['piglet.moved','keep']}]",
+            "time_series_sources=['42','43']\n[time_series_policies.42]\nsensors=['piglet.moved']\n[time_series_policies.43]\nsensors=['piglet.moved','keep']\n",
+            "time_series_sources=['42','43']\ntime_series_policies={42={sensors=['piglet.moved']},43={sensors=['piglet.moved','keep']}}",
+            "sources=['piglet.moved','keep']\n[extra]\nvalue='unchanged'",
+            "sources=['keep', 'piglet.moved',]",
+            "detectors=[{id=1,sources=['keep'],source_sensors.42=['piglet.moved'],source_sensors.43=['piglet.moved','keep']}]",
+            "sources=['piglet.moved', 'keep', 'piglet.moved']",
+            "sources=['piglet.moved',]",
+            "time_series_policies={42.sensors=['piglet.moved'],43.sensors=['piglet.moved','keep'],43.slot_size='keep'}",
+            "time_series_policies.42.sensors=['piglet.moved']\ntime_series_policies.43.sensors=['piglet.moved','keep']",
+            "[[detectors]]\nid=1\nsources=['piglet.moved']\n[detectors.rule_likeness]\nenabled=true\n[[detectors]]\nid=2\nsources=['keep']",
+        ] {
+            let cleaned = clean_text(text, &removed);
+            assert!(!cleaned.contains("piglet.moved"), "{cleaned}");
+            assert!(cleaned.parse::<toml::Table>().is_ok(), "{cleaned}");
+            assert_eq!(clean_text(&cleaned, &removed), cleaned);
+        }
+        for text in [
+            "invalid = [",
+            "# untouched\nsources = ['keep']\n",
+            "[[detectors]]\nid=1\nendpoint_scope='all'\n",
+        ] {
+            assert_eq!(clean_text(text, &removed), text);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn fail_at(step: &'static str) {
+    FAILURE.set(Some(step));
+}
+
+#[cfg(test)]
+fn checkpoint(step: &str) -> Result<()> {
+    if FAILURE.get() == Some(step) {
+        FAILURE.set(None);
+        anyhow::bail!("injected release failure at {step}");
+    }
+    Ok(())
+}

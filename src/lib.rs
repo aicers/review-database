@@ -114,6 +114,7 @@ pub use self::signature::{
     SignatureVersion, SignatureVersionState,
 };
 use self::tables::StateDb;
+pub use self::tables::confirmation_release::UnansweredSensors;
 pub use self::tables::sensor_confirmation::{
     InvalidSensorMoveTime, MarkedSensor, SensorAnswer, SensorConfirmation,
 };
@@ -1642,17 +1643,22 @@ impl Store {
         tables::restore_record::read(self.states.db())
     }
 
-    /// Turns confirmation mode off, keeping both times of the record.
+    /// Applies restored sensor answers and then turns confirmation mode off.
     ///
-    /// The change is on disk when this returns. Nothing changes if the mode is
-    /// already off, and no record is created if there is none.
+    /// Marks moved sensors, removes their engine, policy and training sources, and
+    /// deletes their earlier customer's detections and pending observations
+    /// received since the restore that reach the move time. Finished training
+    /// records are preserved. Invalid TOML text is kept, with references cleaned.
+    /// A failed release keeps the mode on and can be repeated after reopening.
+    /// Answers are refused once a release has begun changing stored data.
+    /// Nothing changes if the mode is off or there is no restore record.
     ///
     /// # Errors
     ///
-    /// Returns an error, and changes nothing, if the record cannot be read or
-    /// decoded. Returns an error if the database operation fails.
+    /// Returns [`UnansweredSensors`] without changes if any sensor has no answer,
+    /// or an error if stored data cannot be decoded or a database operation fails.
     pub fn release_confirmation_mode(&self) -> Result<()> {
-        tables::restore_record::release(self.states.db())
+        tables::confirmation_release::release(self)
     }
 
     /// Writes or replaces an answer about a restored sensor.
@@ -1660,7 +1666,8 @@ impl Store {
     /// # Errors
     /// Returns an error outside confirmation mode, for an unknown sensor, for
     /// an invalid move time (downcastable to `InvalidSensorMoveTime`), or on
-    /// database or decoding failure.
+    /// database or decoding failure. Answers are also refused while a begun
+    /// release is unfinished, including after reopening following a failure.
     pub fn answer_sensor(&self, sensor: &str, answer: SensorAnswer) -> Result<()> {
         tables::sensor_confirmation::answer(self.states.db(), sensor, answer)
     }

@@ -44,6 +44,7 @@ pub(crate) fn write(
     txn::write_opt(db, &synced(), |tx| {
         txn::get_for_update(tx, &meta, RESTORE_RECORD)?;
         super::sensor_confirmation::clear_answers(db, tx)?;
+        super::confirmation_release::reset(db, tx)?;
         txn::put(tx, &meta, RESTORE_RECORD, &value)
     })
     .context("cannot write the restore record")
@@ -55,24 +56,6 @@ pub(crate) fn read(db: &OptimisticTransactionDB) -> Result<Option<RestoreRecord>
         .context("cannot read the restore record")?
         .map(|value| decode(&value))
         .transpose()
-}
-
-/// Turns confirmation mode off in the stored record, if there is one and the
-/// mode is on. The change is on disk when this returns.
-pub(crate) fn release(db: &OptimisticTransactionDB) -> Result<()> {
-    let meta = meta(db)?;
-    txn::write_opt(db, &synced(), |txn| {
-        let Some(value) = txn::get_for_update(txn, &meta, RESTORE_RECORD)? else {
-            return Ok(());
-        };
-        let mut record = decode(&value)?;
-        if !record.confirmation_mode {
-            return Ok(());
-        }
-        record.confirmation_mode = false;
-        txn::put(txn, &meta, RESTORE_RECORD, &super::serialize(&record)?)
-    })
-    .context("cannot release confirmation mode")
 }
 
 fn decode(value: &[u8]) -> Result<RestoreRecord> {

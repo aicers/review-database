@@ -823,6 +823,13 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
             if policy.state == PolicyState::Draft && !fix {
                 return Err(TimeSeriesGenerationPolicyError::Draft { id }.into());
             }
+            super::confirmation_release::check_empty(
+                db,
+                txn,
+                b"policy",
+                &id.to_be_bytes(),
+                policy.sensors.is_empty(),
+            )?;
             let agent_key = engine_instance_key(assignee.node_id, &assignee.agent_key);
             let stored = txn
                 .get_for_update_cf(agents.cf, &agent_key, EXCLUSIVE)
@@ -1131,7 +1138,15 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
 
     /// Writes `policy` over its stored row within `txn`. Its name, and so
     /// its key and the index, must be the stored one.
-    fn put_row(&self, txn: &Txn<'_>, policy: &TimeSeriesGenerationPolicy) -> Result<()> {
+    pub(super) fn put_row(&self, txn: &Txn<'_>, policy: &TimeSeriesGenerationPolicy) -> Result<()> {
+        if !policy.sensors.is_empty() {
+            super::confirmation_release::clear_empty(
+                self.indexed_map.db(),
+                txn,
+                b"policy",
+                &policy.id.to_be_bytes(),
+            )?;
+        }
         txn.put_cf(
             self.indexed_map.cf(),
             policy.indexed_key(),
@@ -5110,5 +5125,215 @@ mod test {
         let error = f.table().remove_customer_policies(CUSTOMER).unwrap_err();
         assert!(!error.is::<EntryError>());
         assert_eq!(error.to_string(), "cannot deactivate key");
+    }
+    #[test]
+    #[allow(clippy::too_many_lines)] // Exercise the linked cleanup effects in one restored store.
+    fn release_cleans_assigned_fixed_and_draft_sources_without_changing_sites() {
+        let f = setup();
+        let assigned = f.assigned("assigned");
+        let fixed = f.insert("fixed");
+        f.table().fix(fixed).unwrap();
+        let draft = f.insert("draft");
+        let before: Vec<_> = [assigned, fixed, draft]
+            .into_iter()
+            .map(|id| f.policy(id))
+            .collect();
+        use_everywhere(&f, assigned);
+        let trained = f.store.model_map().load_model_by_name("series").unwrap();
+        // An active run must not exempt its definition from cleanup.
+        let run = f.store.start_training_run("a-series").unwrap();
+        let engine = instance(f.node, ENGINE);
+        let prior_revision = f.store.config_revision(&engine).unwrap().unwrap();
+        let text = format!(
+            "# preserve\n[[detectors]]\nid=1\nsources=['{assigned}']\n[[detectors]]\nid=3\nsources=['keep'] # preserve\nthreshold=0.234\n"
+        );
+        let agents = f.store.agents_map();
+        let mut agent = agents.get(f.node, ENGINE).unwrap().unwrap();
+        agent.config = Some(text.clone().try_into().unwrap());
+        agent.draft = Some(text.try_into().unwrap());
+        agents
+            .raw()
+            .put(
+                &agent.unique_key(),
+                &super::super::with_newer_lifecycle(&agent),
+            )
+            .unwrap();
+        let mut invalid = agent.clone();
+        invalid.key = "invalid".to_string();
+        invalid.config =
+            Some(serde_json::from_value(serde_json::json!({"inner": "invalid = ["})).unwrap());
+        invalid.draft = invalid.config.clone();
+        agents
+            .raw()
+            .put(&invalid.unique_key(), &super::super::Value::value(&invalid))
+            .unwrap();
+        let instances = f.store.states.engine_instances();
+        let invalid_refs = EngineDocumentRefs {
+            detectors: vec![detector(1, "series", SENSOR_NAME)],
+        };
+        super::super::txn::write(f.store.states.db(), |tx| {
+            instances.put(
+                tx,
+                &invalid.unique_key(),
+                &super::super::EngineInstanceRow {
+                    applied: invalid_refs.clone(),
+                    pending: invalid_refs.clone(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let definitions = f.store.states.training_definitions();
+        super::super::txn::write(f.store.states.db(), |tx| {
+            for (name, text) in [
+                (
+                    "a-series",
+                    format!("sources=['{assigned}'] # comment\neps=5.0\n"),
+                ),
+                ("b-multi", "invalid = [".to_string()),
+            ] {
+                let mut definition = definitions.get_for_update(tx, name)?.unwrap();
+                definition.definition = text;
+                definitions.put(tx, &definition)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let timestamp = jiff::Timestamp::UNIX_EPOCH;
+        f.store.record_restore(timestamp, timestamp).unwrap();
+        for confirmation in f.store.sensor_confirmations().unwrap() {
+            f.store
+                .answer_sensor(
+                    &confirmation.sensor,
+                    if confirmation.sensor == SENSOR_NAME {
+                        crate::SensorAnswer::Moved(None)
+                    } else {
+                        crate::SensorAnswer::Correct
+                    },
+                )
+                .unwrap();
+        }
+
+        let mut series_event = crate::event::fixture::network_time_of_week_event(None);
+        if let review_protocol::types::Detail::TimeOfWeekDeviation(detail) =
+            &mut series_event.detail
+        {
+            let (_, suffix) = detail.time_series_id.split_once('/').unwrap();
+            detail.time_series_id = format!("{assigned}/{suffix}");
+        }
+        assert!(series_event.sensor.is_none());
+        let event_key = f
+            .store
+            .events()
+            .put(
+                &series_event,
+                &crate::event::fixture::stamp_of_customer(CUSTOMER),
+            )
+            .unwrap();
+        f.store.release_confirmation_mode().unwrap();
+
+        assert!(
+            f.store
+                .events()
+                .iter_forward()
+                .all(|row| row.unwrap().0 != event_key)
+        );
+        assert_eq!(agents.get(f.node, "invalid").unwrap().unwrap(), invalid);
+        let cleaned = agents.get(f.node, ENGINE).unwrap().unwrap();
+        assert_eq!(
+            agents
+                .raw()
+                .get(&cleaned.unique_key())
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            super::super::with_newer_lifecycle(&cleaned).as_slice()
+        );
+        let config = cleaned.config.as_ref().unwrap().as_ref();
+        assert!(!config.contains(&format!("sources=['{assigned}']")));
+        assert!(
+            config.ends_with("[[detectors]]\nid=3\nsources=['keep'] # preserve\nthreshold=0.234\n")
+        );
+        assert_eq!(cleaned.config, cleaned.draft);
+        assert!(f.store.config_revision(&engine).unwrap().unwrap() > prior_revision);
+        assert_eq!(
+            f.store
+                .training_definition("b-multi")
+                .unwrap()
+                .unwrap()
+                .definition,
+            "invalid = ["
+        );
+        assert!(
+            !f.store
+                .training_definition("a-series")
+                .unwrap()
+                .unwrap()
+                .definition
+                .contains(&format!("'{assigned}'"))
+        );
+        f.store.fail_run(run.run.id, "test completed").unwrap();
+        assert!(f.store.start_training_run("a-series").is_err());
+        for original in before {
+            let mut expected = original.clone();
+            expected.sensors.clear();
+            expected.assignee = None;
+            assert_eq!(f.policy(original.id), expected);
+            assert!(
+                f.table()
+                    .assign(original.id, Some(&f.generator()), true)
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            f.store
+                .training_definition("a-series")
+                .unwrap()
+                .unwrap()
+                .sources,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            f.store
+                .training_definition("a-series")
+                .unwrap()
+                .unwrap()
+                .last_run,
+            Some(run.run.id)
+        );
+        assert_eq!(
+            f.store
+                .source_references(&[assigned.to_string(), SENSOR_NAME.to_string()])
+                .unwrap(),
+            Vec::<crate::SourceReference>::new()
+        );
+        assert_eq!(
+            f.store
+                .model_map()
+                .load_model_by_name("series")
+                .unwrap()
+                .trained_sources,
+            trained.trained_sources
+        );
+    }
+    #[test]
+    fn empty_records_in_a_never_restored_store_keep_their_existing_behavior() {
+        let f = setup();
+        let id = f.insert("empty");
+        define(&f, "empty", ModelMethod::Timeseries, "unused");
+        let definitions = f.store.states.training_definitions();
+        super::super::txn::write(f.store.states.db(), |tx| {
+            let mut policy = f.policy(id);
+            policy.sensors.clear();
+            f.table().put_row(tx, &policy)?;
+            let mut definition = definitions.get_for_update(tx, "empty")?.unwrap();
+            definition.sources.clear();
+            definitions.put(tx, &definition)
+        })
+        .unwrap();
+        f.table().assign(id, Some(&f.generator()), true).unwrap();
+        let run = f.store.start_training_run("empty").unwrap();
+        f.store.fail_run(run.run.id, "test completed").unwrap();
     }
 }

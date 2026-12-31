@@ -560,6 +560,9 @@ impl Store {
     /// definition cannot be updated while the run is active, it is also the
     /// text [`Store::complete_run`] records.
     ///
+    /// A definition left without sources by confirmation release cannot start
+    /// another run until sources are supplied again.
+    ///
     /// # Errors
     ///
     /// Returns a [`TrainingError`] inside the error, and changes nothing,
@@ -575,6 +578,13 @@ impl Store {
         let runs = self.states.model_runs();
         self.write_training(|txn| {
             let mut definition = self.definition_for_update(txn, name)?;
+            crate::tables::confirmation_release::check_empty(
+                self.states.db(),
+                txn,
+                b"definition",
+                name.as_bytes(),
+                definition.sources.is_empty(),
+            )?;
             let Some(instance) = definition.instance.clone() else {
                 return Err(TrainingError::NoInstance {
                     name: name.to_string(),

@@ -958,8 +958,6 @@ impl<'d> SensorCustomerTable<'d> {
 
     /// Closes ownership from the supplied move time, or the effective backup
     /// time, and preserves the earlier customer's DAI gaps in this transaction.
-    // The release operation that will call this is deliberately outside this issue.
-    #[allow(dead_code)]
     pub(crate) fn mark_sensor(
         &self,
         txn: &Txn<'_>,

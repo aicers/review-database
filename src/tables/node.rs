@@ -675,6 +675,17 @@ impl<'d> Table<'d> {
         Ok(names)
     }
 
+    /// Returns the given names including marks, reading their agents for update.
+    pub(super) fn raw_sensor_names_in_transaction(
+        &self,
+        tx: &rocksdb::Transaction<OptimisticTransactionDB>,
+    ) -> Result<BTreeSet<(u32, String)>> {
+        sensor_names_from(
+            tx.iterator_cf(self.node.raw().cf(), rocksdb::IteratorMode::Start),
+            |key| tx.get_for_update_cf(self.agent.raw().cf, key, EXCLUSIVE),
+        )
+    }
+
     /// Returns names including marks, for the administrator's answer list.
     pub(super) fn raw_sensor_names_in_snapshot(
         &self,

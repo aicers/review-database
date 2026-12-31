@@ -1803,6 +1803,13 @@ fn confirmation_answers_are_independent_and_reset_by_restore() {
             .all(|s| s.answer.is_none())
     );
     assert_eq!(f.store.marked_sensors().unwrap().len(), 1);
+    for confirmation in f.store.sensor_confirmations().unwrap() {
+        if confirmation.answer.is_none() {
+            f.store
+                .answer_sensor(&confirmation.sensor, crate::SensorAnswer::Correct)
+                .unwrap();
+        }
+    }
     f.store.release_confirmation_mode().unwrap();
     assert!(
         f.store
@@ -1816,8 +1823,11 @@ fn confirmation_answer_conflicts_with_release() {
     let f = Fixture::new();
     f.put(100, &node(A, "h"));
     f.restore_record(300, 200);
+    f.store
+        .answer_sensor(&sensor("h"), crate::SensorAnswer::Correct)
+        .unwrap();
     super::super::txn::hook::before_next_commit(|db| {
-        super::super::restore_record::release(db).unwrap();
+        super::super::confirmation_release::begin(db).unwrap();
     });
     assert!(
         f.store
@@ -1830,7 +1840,7 @@ fn confirmation_answer_conflicts_with_release() {
             .sensor_confirmations()
             .unwrap()
             .iter()
-            .all(|s| s.answer.is_none())
+            .all(|s| s.answer == Some(crate::SensorAnswer::Correct))
     );
 }
 
@@ -2172,6 +2182,13 @@ fn default_mark_time_uses_restore_when_backup_clock_is_ahead() {
         f.store.marked_sensors().unwrap().first().unwrap().since,
         300
     );
+    for confirmation in f.store.sensor_confirmations().unwrap() {
+        if confirmation.answer.is_none() {
+            f.store
+                .answer_sensor(&confirmation.sensor, crate::SensorAnswer::Correct)
+                .unwrap();
+        }
+    }
     f.store.release_confirmation_mode().unwrap();
     assert_eq!(
         f.store.marked_sensors().unwrap().first().unwrap().since,
@@ -2553,6 +2570,13 @@ fn answer_replacements_refusals_and_restore_reset_survive_reopening() {
             SensorAnswer::Moved(Some(super::super::now_nanos().unwrap())),
         )
         .unwrap();
+    for confirmation in f.store.sensor_confirmations().unwrap() {
+        if confirmation.answer.is_none() {
+            f.store
+                .answer_sensor(&confirmation.sensor, crate::SensorAnswer::Correct)
+                .unwrap();
+        }
+    }
     f.store.release_confirmation_mode().unwrap();
     f = f.reopen();
     assert!(
@@ -2654,4 +2678,97 @@ fn dormant_marks_do_not_hide_or_replace_marks_of_later_nodes() {
     assert_eq!(f.store.marked_sensors().unwrap().len(), 1);
     f.move_to(700, later, B);
     assert_eq!(f.parts(B, "h"), [(450, i64::MAX)]);
+}
+
+#[test]
+fn release_refuses_all_unanswered_names_without_changing_ownership() {
+    let f = Fixture::new();
+    f.put(100, &node(A, "h"));
+    f.put(100, &node(B, "other"));
+    f.restore_record(300, 200);
+    let err = f.store.release_confirmation_mode().unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<crate::UnansweredSensors>()
+            .unwrap()
+            .sensors,
+        [sensor("h"), sensor("other")]
+    );
+    assert!(f.store.restore_record().unwrap().unwrap().confirmation_mode);
+    assert_eq!(
+        f.store.marked_sensors().unwrap(),
+        Vec::<crate::MarkedSensor>::new()
+    );
+    f.store
+        .answer_sensor(&sensor("other"), crate::SensorAnswer::Correct)
+        .unwrap();
+    assert_eq!(
+        f.store
+            .release_confirmation_mode()
+            .unwrap_err()
+            .downcast_ref::<crate::UnansweredSensors>()
+            .unwrap()
+            .sensors,
+        [sensor("h")]
+    );
+    // A refused release has not frozen the answers.
+    f.store
+        .answer_sensor(&sensor("h"), crate::SensorAnswer::Moved(None))
+        .unwrap();
+    f.store.release_confirmation_mode().unwrap();
+    assert_eq!(f.parts(A, "h"), [(100, 200)]);
+    assert_eq!(f.parts(B, "other"), [(100, i64::MAX)]);
+    f.store.release_confirmation_mode().unwrap();
+}
+
+#[test]
+fn interrupted_release_freezes_answers_and_retries_after_reopening() {
+    for step in [
+        "plan",
+        "events",
+        "marks",
+        "policies",
+        "documents",
+        "pending",
+    ] {
+        let f = Fixture::new();
+        f.put(100, &node(A, "h"));
+        f.restore_record(300, 200);
+        f.store
+            .answer_sensor(&sensor("h"), crate::SensorAnswer::Moved(Some(250)))
+            .unwrap();
+        super::super::confirmation_release::fail_at(step);
+        assert!(f.store.release_confirmation_mode().is_err(), "{step}");
+        let f = f.reopen();
+        assert!(f.store.restore_record().unwrap().unwrap().confirmation_mode);
+        assert!(
+            f.store
+                .answer_sensor(&sensor("h"), crate::SensorAnswer::Correct)
+                .is_err()
+        );
+        f.store.release_confirmation_mode().unwrap();
+        assert!(!f.store.restore_record().unwrap().unwrap().confirmation_mode);
+        assert_eq!(f.parts(A, "h"), [(100, 250)], "{step}");
+        assert_eq!(f.store.marked_sensors().unwrap()[0].since, 250);
+    }
+}
+
+#[test]
+fn an_answer_committed_during_release_is_applied() {
+    let f = Fixture::new();
+    f.put(100, &node(A, "h"));
+    f.restore_record(300, 200);
+    f.store
+        .answer_sensor(&sensor("h"), crate::SensorAnswer::Correct)
+        .unwrap();
+    super::super::txn::hook::before_next_commit(|db| {
+        super::super::sensor_confirmation::answer(
+            db,
+            &sensor("h"),
+            crate::SensorAnswer::Moved(Some(250)),
+        )
+        .unwrap();
+    });
+    f.store.release_confirmation_mode().unwrap();
+    super::super::txn::hook::assert_ran();
+    assert_eq!(f.parts(A, "h"), [(100, 250)]);
 }

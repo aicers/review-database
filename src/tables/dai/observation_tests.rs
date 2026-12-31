@@ -2974,3 +2974,118 @@ mod host_tests;
 mod kind_tests;
 mod move_tests;
 mod sent_tests;
+
+#[test]
+fn confirmation_release_keeps_backup_pending_and_deletes_received_and_merged_rows() {
+    for backup_in_mode in [false, true] {
+        let f = setup();
+        f.cursors(&[A, B], at(0));
+        let timestamp = |n| jiff::Timestamp::from_nanosecond(i128::from(at(n))).unwrap();
+        if backup_in_mode {
+            f.store.record_restore(timestamp(0), timestamp(-5)).unwrap();
+        }
+        for sensor in [A, B] {
+            let batch = f.batch(
+                sensor,
+                Kind::DnsName,
+                at(0),
+                vec![
+                    dns("backup", at(1), at(4), 1),
+                    dns("merged", at(1), at(4), 1),
+                ],
+            );
+            f.stored(&batch, at(6));
+        }
+        f.store.record_restore(timestamp(6), timestamp(0)).unwrap();
+        for sensor in [A, B] {
+            let batch = f.batch(
+                sensor,
+                Kind::DnsName,
+                at(0),
+                vec![
+                    dns("merged", at(1), at(4), 2),
+                    dns("before", at(1), at(2), 1),
+                    dns("after", at(3), at(4), 1),
+                ],
+            );
+            f.stored(&batch, at(7));
+        }
+        for confirmation in f.store.sensor_confirmations().unwrap() {
+            f.store
+                .answer_sensor(
+                    &confirmation.sensor,
+                    if confirmation.sensor == A {
+                        crate::SensorAnswer::Moved(Some(at(3)))
+                    } else {
+                        crate::SensorAnswer::Correct
+                    },
+                )
+                .unwrap();
+        }
+        f.store.release_confirmation_mode().unwrap();
+        let pending = f.pending();
+        let names = |sensor| {
+            pending
+                .iter()
+                .filter(|r| r.0 == sensor)
+                .map(|r| match &r.3.body {
+                    DaiObservationBody::DnsName { name, .. } => name.as_str(),
+                    _ => panic!("unexpected pending body"),
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(names(A), ["backup", "before"].into_iter().collect());
+        assert_eq!(
+            names(B),
+            ["after", "backup", "before", "merged"]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(f.earliest(A, Kind::DnsName), Some(at(0)));
+    }
+}
+
+#[test]
+fn a_pending_receipt_committed_during_release_is_not_missed() {
+    let f = setup();
+    f.cursors(&[A], at(0));
+    let timestamp = |n| jiff::Timestamp::from_nanosecond(i128::from(at(n))).unwrap();
+    f.store.record_restore(timestamp(6), timestamp(0)).unwrap();
+    for confirmation in f.store.sensor_confirmations().unwrap() {
+        f.store
+            .answer_sensor(
+                &confirmation.sensor,
+                if confirmation.sensor == A {
+                    crate::SensorAnswer::Moved(Some(at(3)))
+                } else {
+                    crate::SensorAnswer::Correct
+                },
+            )
+            .unwrap();
+    }
+    let batch = f.batch(
+        A,
+        Kind::DnsName,
+        at(0),
+        vec![dns("during", at(3), at(4), 1)],
+    );
+    super::super::confirmation_release::begin(f.store.states.db()).unwrap();
+    // The first commit resumes the persisted plan. The second has already
+    // scanned receipts and cleaned the state, but has not made the mode off.
+    super::super::txn::hook::before_next_commit(move |_| {
+        super::super::txn::hook::before_next_commit(move |db| {
+            let outcome = Dai::open(db)
+                .unwrap()
+                .store_observations(&batch, at(7))
+                .unwrap();
+            assert!(
+                matches!(outcome, DaiStoreOutcome::Stored { .. }),
+                "{outcome:?}"
+            );
+        });
+    });
+    f.store.release_confirmation_mode().unwrap();
+    super::super::txn::hook::assert_ran();
+    assert_eq!(f.pending(), Vec::new());
+    assert!(!f.store.restore_record().unwrap().unwrap().confirmation_mode);
+}
