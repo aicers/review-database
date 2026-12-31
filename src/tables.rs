@@ -1242,9 +1242,13 @@ fn max_total_wal_size() -> u64 {
 
 #[allow(clippy::module_name_repetitions)]
 pub(crate) struct StateDb {
-    /// Shared only with the [`DetachedDb`]s that `detached` counts.
+    /// Shared only with the export and backup handles counted below.
     inner: Option<Arc<rocksdb::OptimisticTransactionDB>>,
     detached: Arc<DetachedReads>,
+    /// Non-interruptible backup handles, counted separately from exports.
+    backup_handles: Arc<DetachedReads>,
+    /// Coordination for operations on this backup directory.
+    pub(crate) backups: Arc<crate::backup::BackupLocks>,
     /// How often the database was reopened; see [`StateDb::reopens`].
     reopens: u64,
     /// The arrival lock every detection-event view of the database shares.
@@ -1262,6 +1266,8 @@ impl StateDb {
         let state = Self::open_db(path).map(|db| Self {
             inner: Some(Arc::new(db)),
             detached: Arc::default(),
+            backup_handles: Arc::default(),
+            backups: Arc::default(),
             reopens: 0,
             arrival: Arc::default(),
             backup,
@@ -1311,6 +1317,20 @@ impl StateDb {
     pub(crate) fn detach(&self) -> Option<DetachedDb> {
         let db = Arc::clone(self.inner.as_ref()?);
         Some(DetachedDb::new(db, Arc::clone(&self.detached)))
+    }
+
+    /// Detaches a backup handle, counted separately from interruptible exports.
+    pub(crate) fn detach_backup(&self) -> Option<(DetachedDb, PathBuf)> {
+        let db = Arc::clone(self.inner.as_ref()?);
+        Some((
+            DetachedDb::new(db, Arc::clone(&self.backup_handles)),
+            self.backup.clone(),
+        ))
+    }
+
+    /// Returns the backup-engine directory.
+    pub(crate) fn backup_path(&self) -> &Path {
+        &self.backup
     }
 
     /// Returns the directory of the database.
@@ -1725,26 +1745,24 @@ impl StateDb {
         IndexedSet::new(inner, META, name).ok()
     }
 
+    #[cfg(test)]
     pub(super) fn create_new_backup_flush(
         &mut self,
         flush: bool,
         num_of_backups_to_keep: u32,
     ) -> Result<()> {
-        let mut engine = open_rocksdb_backup_engine(self.backup.as_path())?;
-
-        let inner = self
-            .inner
-            .as_ref()
-            .ok_or(anyhow!("unable to backup, database has closed"))?;
-        engine.create_new_backup_flush(inner, flush)?;
-
-        engine
-            .purge_old_backups(num_of_backups_to_keep as usize)
-            .or_else(|_| self.reboot())
+        self.backup_handles.wait();
+        let (db, path) = self
+            .detach_backup()
+            .ok_or_else(|| anyhow!("database is closed"))?;
+        crate::backup::copy_and_purge(&db, &path, &self.backups, flush, num_of_backups_to_keep)
     }
 
     /// Restores the latest backup over the database and reopens it. Changes made
     /// after the backup are gone, as with [`Self::restore_from_backup`].
+    ///
+    /// Waits for backup handles before opening the engine. The caller keeps
+    /// exclusive store access throughout the wait and restore.
     ///
     /// The reopened database gets a new DAI restore generation and every DAI
     /// cursor moved back by its lookback window (see
@@ -1768,6 +1786,12 @@ impl StateDb {
     /// state of the reopened database cannot be written, in which case the
     /// next open of the database writes it.
     pub fn restore_from_latest_backup(&mut self) -> Result<()> {
+        self.backup_handles.wait();
+        let locks = Arc::clone(&self.backups);
+        let _directory = locks
+            .directory
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut engine = open_rocksdb_backup_engine(self.backup.as_path())
             .map_err(|source| RestoreRefusal::OpenBackupEngine { source })?;
 
@@ -1787,6 +1811,9 @@ impl StateDb {
     }
 
     /// Restores backup `id` over the database and reopens it.
+    ///
+    /// Waits for backup handles before opening the engine. The caller keeps
+    /// exclusive store access throughout the wait and restore.
     ///
     /// The reopened database gets a new DAI restore generation and every DAI
     /// cursor moved back by its lookback window (see
@@ -1809,6 +1836,12 @@ impl StateDb {
     /// state of the reopened database cannot be written, in which case the
     /// next open of the database writes it.
     pub fn restore_from_backup(&mut self, id: u32) -> Result<()> {
+        self.backup_handles.wait();
+        let locks = Arc::clone(&self.backups);
+        let _directory = locks
+            .directory
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut engine = open_rocksdb_backup_engine(self.backup.as_path())
             .map_err(|source| RestoreRefusal::OpenBackupEngine { source })?;
 
@@ -1834,27 +1867,29 @@ impl StateDb {
         self.dai().after_restore(now_nanos()?)
     }
 
+    /// Reads finished backup metadata while excluding purge, without waiting for copy.
     pub fn get_backup_info(&self) -> Result<Vec<rocksdb::backup::BackupEngineInfo>> {
-        let engine = open_rocksdb_backup_engine(self.backup.as_path())?;
-
-        Ok(engine.get_backup_info())
+        crate::backup::read_backup_info(&self.backup, &self.backups)
     }
 
+    /// Waits for backup handles, then excludes listing throughout purge.
+    /// Exclusive store access prevents new backup handles during the wait.
     pub fn purge_old_backups(&mut self, num_of_backups_to_keep: u32) -> Result<()> {
+        self.backup_handles.wait();
+        let _directory = self
+            .backups
+            .directory
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut engine = open_rocksdb_backup_engine(self.backup.as_path())?;
-
-        if engine
-            .purge_old_backups(num_of_backups_to_keep as usize)
-            .is_err()
-        {
-            self.reboot()?;
-        }
+        engine.purge_old_backups(usize::try_from(num_of_backups_to_keep)?)?;
         Ok(())
     }
 
     /// Closes the database, after interrupting the reads that hold a
     /// [`DetachedDb`] and waiting for them to end.
     fn close(&mut self) {
+        self.backup_handles.wait();
         self.detached.interrupt();
         if let Some(db) = self.inner.as_ref() {
             db.cancel_all_background_work(true);

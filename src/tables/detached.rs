@@ -25,6 +25,15 @@ impl DetachedReads {
         self.count.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Waits for handles without interrupting them. The caller excludes new handles.
+    pub(super) fn wait(&self) {
+        drop(
+            self.ended
+                .wait_while(self.count(), |count| *count > 0)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
     /// Asks every reader to stop, and returns once all of them have dropped
     /// their handles. The caller keeps new ones from being made meanwhile.
     pub(super) fn interrupt(&self) {
@@ -41,9 +50,9 @@ impl DetachedReads {
 /// The open database, usable without a guard of the store.
 ///
 /// A restore cannot close the database before the handle is dropped, and holds
-/// the write lock of the store while it waits. So whoever has a handle checks
-/// [`is_interrupted`](Self::is_interrupted) often, and takes no guard of the
-/// store.
+/// the write lock of the store while it waits. Export handles check
+/// [`is_interrupted`](Self::is_interrupted) often; backup handles instead run
+/// to completion. Neither takes a guard of the store.
 pub(crate) struct DetachedDb {
     /// `None` only while the handle is dropped.
     db: Option<Arc<OptimisticTransactionDB>>,
