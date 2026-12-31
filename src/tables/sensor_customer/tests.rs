@@ -3019,3 +3019,153 @@ fn new_unanswered_sensor_blocks_resumed_and_final_release_until_first_answer() {
         }
     }
 }
+
+#[test]
+fn retained_moved_answer_is_applied_when_sensor_returns_after_planning() {
+    for rename in [false, true] {
+        for during_commit in [false, true] {
+            let f = Fixture::new();
+            let id = f.put(100, &node(A, "h"));
+            f.restore_record(300, 200);
+            f.store
+                .answer_sensor(&sensor("h"), crate::SensorAnswer::Moved(Some(250)))
+                .unwrap();
+            f.remove(210, id);
+            let other = f.put(220, &node(A, "other"));
+            f.store
+                .answer_sensor(&sensor("other"), crate::SensorAnswer::Correct)
+                .unwrap();
+            super::super::confirmation_release::fail_at("events");
+            assert!(f.store.release_confirmation_mode().is_err());
+            let f = f.reopen();
+            let reintroduce = move |db: &rocksdb::OptimisticTransactionDB| {
+                let mut nodes = NodeTable::open(db).unwrap();
+                nodes.set_clock(230);
+                if rename {
+                    let old = nodes.get_by_id(other).unwrap().unwrap().0;
+                    let mut new = old.clone();
+                    profile(&mut new).hostname = "h".into();
+                    nodes.update(other, &old.into(), &new.into()).unwrap();
+                } else {
+                    nodes.put(&node(A, "h")).unwrap();
+                }
+            };
+            if during_commit {
+                super::super::txn::hook::before_next_commit(move |_| {
+                    super::super::txn::hook::before_next_commit(reintroduce);
+                });
+                let error = f.store.release_confirmation_mode().unwrap_err();
+                assert!(error.to_string().contains("new moved sensors"), "{error:#}");
+                super::super::txn::hook::assert_ran();
+                assert!(f.store.restore_record().unwrap().unwrap().confirmation_mode);
+                assert!(
+                    f.store
+                        .answer_sensor(&sensor("h"), crate::SensorAnswer::Correct)
+                        .is_err()
+                );
+            } else {
+                reintroduce(f.store.states.db());
+            }
+            let f = f.reopen();
+            f.store.release_confirmation_mode().unwrap();
+            let marks = f.store.marked_sensors().unwrap();
+            assert_eq!(marks.len(), 1);
+            assert_eq!(marks[0].since, 250);
+            assert_eq!(marks[0].customer_id, A);
+            assert_eq!(f.parts(A, "h"), [(100, 250)]);
+            assert!(!f.store.restore_record().unwrap().unwrap().confirmation_mode);
+        }
+    }
+}
+
+#[test]
+fn engine_insert_during_final_commit_is_rescanned_through_every_writer() {
+    for via in 0..8 {
+        let f = Fixture::new();
+        f.put(100, &node(A, "h"));
+        let other = f.put(100, &node(B, "other"));
+        f.restore_record(300, 200);
+        f.store
+            .answer_sensor(&sensor("h"), crate::SensorAnswer::Moved(Some(250)))
+            .unwrap();
+        f.store
+            .answer_sensor(&sensor("other"), crate::SensorAnswer::Correct)
+            .unwrap();
+        let mut engine = agent("hog", AgentKind::SemiSupervised);
+        engine.node_id = other;
+        engine.config = Some(
+            "time_series_sources=['piglet.h','piglet.other']"
+                .to_string()
+                .try_into()
+                .unwrap(),
+        );
+        engine.draft = engine.config.clone();
+        let expected = engine.clone();
+        // Install after begin so the new row wins just before the final commit.
+        super::super::txn::hook::before_next_commit(move |_| {
+            super::super::txn::hook::before_next_commit(move |db| {
+                let agents = Table::<Agent>::open(db).unwrap();
+                match via {
+                    0 | 1 => {
+                        let mut nodes = NodeTable::open(db).unwrap();
+                        let old = nodes.get_by_id(other).unwrap().unwrap().0;
+                        let mut new = old.clone();
+                        new.agents.push(engine);
+                        if via == 0 {
+                            nodes.update(other, &old.into(), &new.into()).unwrap();
+                        } else {
+                            nodes
+                                .update_with_engine_documents(other, &old.into(), &new.into(), &[])
+                                .unwrap();
+                        }
+                    }
+                    2 => agents.put(&engine).unwrap(),
+                    3 => agents.insert(&engine).unwrap(),
+                    4 | 5 => {
+                        let tx = db.transaction();
+                        if via == 4 {
+                            agents.put_with_transaction(&engine, &tx).unwrap();
+                        } else {
+                            agents.insert_with_transaction(&engine, &tx).unwrap();
+                        }
+                        tx.commit().unwrap();
+                    }
+                    _ => {
+                        let mut old = engine.clone();
+                        old.key = "old".into();
+                        agents.insert(&old).unwrap();
+                        let old = agents.get(other, &old.key).unwrap().unwrap();
+                        if via == 6 {
+                            agents.update(&old, &engine).unwrap();
+                        } else {
+                            let tx = db.transaction();
+                            agents.update_with_transaction(&old, &engine, &tx).unwrap();
+                            tx.commit().unwrap();
+                        }
+                    }
+                }
+            });
+        });
+        f.store.release_confirmation_mode().unwrap();
+        super::super::txn::hook::assert_ran();
+        let stored = f
+            .store
+            .agents_map()
+            .get(other, &expected.key)
+            .unwrap()
+            .unwrap();
+        for text in [stored.config.unwrap(), stored.draft.unwrap()] {
+            let document: toml::Table = text.as_ref().parse().unwrap();
+            assert_eq!(
+                document
+                    .get("time_series_sources")
+                    .unwrap()
+                    .as_array()
+                    .unwrap(),
+                &[toml::Value::String(sensor("other"))],
+                "writer {via}"
+            );
+        }
+        assert!(!f.store.restore_record().unwrap().unwrap().confirmation_mode);
+    }
+}

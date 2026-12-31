@@ -673,6 +673,14 @@ impl<'d> Table<'d, Agent> {
         new: &Agent,
         customer: CustomerOf,
     ) -> Result<WrittenAgent> {
+        if matches!(
+            new.kind,
+            AgentKind::Unsupervised | AgentKind::SemiSupervised
+        ) && prior.is_none_or(|old| {
+            old.kind != new.kind || old.config != new.config || old.draft != new.draft
+        }) {
+            super::confirmation_release::track_document_change(self.map.db, txn)?;
+        }
         let revisions = self.revisions()?;
         let prepared = revisions.prepare(txn, prior, new, customer)?;
         if let Some(old) = moved_from {

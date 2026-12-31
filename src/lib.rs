@@ -1665,6 +1665,11 @@ impl Store {
     /// writes supplying moved sources to policies or training definitions are
     /// refused once a release has begun. A new unanswered sensor can receive its
     /// first answer; a moved answer is added to the durable release plan.
+    /// Retained moved answers for sensors given again are included on retry.
+    /// If such a sensor appears during final cleanup, release returns an error
+    /// with the mode still on; repeat release to apply its answer and cleanup.
+    /// Concurrent engine additions and document edits are rescanned before the
+    /// mode turns off.
     /// Nothing changes if the mode is off or there is no restore record.
     ///
     /// # Errors

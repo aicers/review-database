@@ -152,9 +152,13 @@ pub(super) fn check_node_change(
             );
         }
     }
-    // A node write that wins before planning or final cleanup commits must
-    // invalidate the sensor scan, including insertions with no row to track.
-    // Reuse the restore record as the common guard only while the mode is on.
+    track_document_change(db, tx)
+}
+
+/// Invalidates release scans when an engine document or node changes in the mode.
+pub(super) fn track_document_change(db: &OptimisticTransactionDB, tx: &txn::Txn<'_>) -> Result<()> {
+    let meta = sensor_confirmation::meta(db)?;
+    // New rows have no existing key for the release scan to track.
     if let Some(value) = txn::get_for_update(tx, &meta, super::RESTORE_RECORD)? {
         let record: super::RestoreRecord = super::deserialize(&value)?;
         if record.confirmation_mode {
@@ -265,6 +269,39 @@ pub(super) fn extend_plan(
     txn::put(tx, &meta, PLAN, &super::serialize(&plan)?)
 }
 
+/// Finds moved answers for current sensors that the durable plan does not cover.
+fn missing_moves(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+    given: &BTreeSet<(u32, String)>,
+) -> Result<Vec<Move>> {
+    let meta = sensor_confirmation::meta(db)?;
+    let plan = txn::get_for_update(tx, &meta, PLAN)?
+        .map(|value| super::deserialize::<Plan>(&value))
+        .transpose()?;
+    let answers: BTreeMap<String, sensor_confirmation::SensorAnswer> = sensor_confirmation::decode(
+        txn::get_for_update(tx, &meta, sensor_confirmation::ANSWERS)?,
+    )?;
+    let mut missing = Vec::new();
+    for (customer, sensor) in given {
+        if plan
+            .as_ref()
+            .is_some_and(|p| p.moves.iter().any(|m| &m.sensor == sensor))
+        {
+            continue;
+        }
+        if let Some(sensor_confirmation::SensorAnswer::Moved(time)) = answers.get(sensor) {
+            missing.push(Move {
+                sensor: sensor.clone(),
+                customer: *customer,
+                answer_time: *time,
+                time: time.map_or_else(|| sensor_confirmation::backup_time(db, tx), Ok)?,
+            });
+        }
+    }
+    Ok(missing)
+}
+
 /// Freezes complete answers and original policy sensors durably.
 pub(super) fn begin(db: &OptimisticTransactionDB) -> Result<Option<Plan>> {
     let meta = sensor_confirmation::meta(db)?;
@@ -283,26 +320,18 @@ pub(super) fn begin(db: &OptimisticTransactionDB) -> Result<Option<Plan>> {
         let arrival_boundary = super::deserialize(&boundary)
             .context("damaged restore record: invalid event arrival boundary")?;
         let given = answered_sensors(db, tx)?;
+        let missing = missing_moves(db, tx, &given)?;
         if let Some(value) = txn::get_for_update(tx, &meta, PLAN)? {
-            return Ok(Some(super::deserialize::<Plan>(&value)?));
-        }
-        let answers: BTreeMap<String, sensor_confirmation::SensorAnswer> =
-            sensor_confirmation::decode(txn::get_for_update(
-                tx,
-                &meta,
-                sensor_confirmation::ANSWERS,
-            )?)?;
-        let mut moves = Vec::new();
-        for (customer, sensor) in given {
-            if let Some(sensor_confirmation::SensorAnswer::Moved(time)) = answers.get(&sensor) {
-                moves.push(Move {
-                    sensor,
-                    customer,
-                    answer_time: *time,
-                    time: time.map_or_else(|| sensor_confirmation::backup_time(db, tx), Ok)?,
-                });
+            let mut plan: Plan = super::deserialize(&value)?;
+            for m in missing {
+                extend_plan(db, tx, &m.sensor, m.answer_time)?;
             }
+            if let Some(value) = txn::get_for_update(tx, &meta, PLAN)? {
+                plan = super::deserialize(&value)?;
+            }
+            return Ok(Some(plan));
         }
+        let moves = missing;
         let policies = IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
             .context("policy table must exist")?
             .scan(tx)?
@@ -407,7 +436,11 @@ pub(crate) fn release(store: &Store) -> Result<()> {
             txn::get_for_update(tx, &meta, PLAN)?.as_deref() == Some(frozen.as_slice()),
             "restore changed during confirmation release"
         );
-        answered_sensors(db, tx)?;
+        let given = answered_sensors(db, tx)?;
+        ensure!(
+            missing_moves(db, tx, &given)?.is_empty(),
+            "new moved sensors appeared during confirmation release; repeat release to apply them"
+        );
         if plan.moves.is_empty() {
             record.confirmation_mode = false;
             txn::put(
