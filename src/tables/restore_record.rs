@@ -40,8 +40,13 @@ pub(crate) fn write(
         backup_taken_at,
         confirmation_mode: true,
     })?;
-    db.put_cf_opt(meta(db)?.cf, RESTORE_RECORD, value, &synced())
-        .context("cannot write the restore record")
+    let meta = meta(db)?;
+    txn::write_opt(db, &synced(), |tx| {
+        txn::get_for_update(tx, &meta, RESTORE_RECORD)?;
+        super::sensor_confirmation::clear_answers(db, tx)?;
+        txn::put(tx, &meta, RESTORE_RECORD, &value)
+    })
+    .context("cannot write the restore record")
 }
 
 /// Returns the stored record, or `None` if there is none.

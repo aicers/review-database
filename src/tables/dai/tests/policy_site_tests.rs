@@ -1163,3 +1163,42 @@ fn an_assignment_that_races_a_site_write_is_kept() {
         }
     }
 }
+
+#[test]
+fn marked_sensors_cannot_be_named_by_new_sites_or_assigned_policies() {
+    let f = setup();
+    f.dai()
+        .write(|tx| {
+            f.store
+                .sensor_customers_map()
+                .mark_sensor(tx, A, Some(at(0, 0)))
+        })
+        .unwrap();
+    let error = f.create("marked", &[A], at(1, 0)).unwrap_err();
+    assert_eq!(
+        dai_error(&error),
+        &DaiConfigError::NotSensorOfCustomer {
+            sensor: A.to_string(),
+        }
+    );
+    f.create("unmarked", &[B], at(1, 0)).unwrap();
+    let marked = f.save("marked", &[A], None).unwrap();
+    let error = f
+        .store
+        .time_series_generation_policy_map()
+        .assign(marked, Some(&generator(&f)), true)
+        .unwrap_err();
+    assert_eq!(
+        policy_error(&error),
+        &TimeSeriesGenerationPolicyError::NotSensorOfCustomer {
+            id: marked,
+            sensor: A.to_string(),
+            customer_id: CUSTOMER,
+        }
+    );
+    let unmarked = f.save("unmarked", &[B], None).unwrap();
+    f.store
+        .time_series_generation_policy_map()
+        .assign(unmarked, Some(&generator(&f)), true)
+        .unwrap();
+}

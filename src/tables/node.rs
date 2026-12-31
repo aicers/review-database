@@ -427,12 +427,14 @@ impl<'d> Table<'d> {
     fn record_sensor_host(
         &self,
         txn: &rocksdb::Transaction<OptimisticTransactionDB>,
+        node_id: u32,
         before: Option<&SensorHost>,
         after: Option<&SensorHost>,
+        removed: bool,
     ) -> Result<()> {
         let changes = self
             .sensor_customers
-            .record(txn, before, after, || self.now())?;
+            .record(txn, node_id, before, after, removed, || self.now())?;
         let given_before = before.filter(|host| host.has_sensor);
         let given_after = after.filter(|host| host.has_sensor);
         let is_same_name =
@@ -524,6 +526,14 @@ impl<'d> Table<'d> {
         customer_id: u32,
         name: &str,
     ) -> Result<bool> {
+        if super::sensor_confirmation::marked_names(&super::sensor_confirmation::marks_for_update(
+            self.node.raw().db(),
+            txn,
+        )?)
+        .contains(name)
+        {
+            return Ok(false);
+        }
         let Some(hostname) = sensor_hostname(name) else {
             return Ok(false);
         };
@@ -572,9 +582,33 @@ impl<'d> Table<'d> {
         txn: &rocksdb::Transaction<OptimisticTransactionDB>,
         name: &str,
     ) -> Result<bool> {
+        Ok(self.sensor_node_in_transaction(txn, name)?.is_some())
+    }
+
+    /// Returns the identity and applied customer of a node that gives `name`,
+    /// reading the node and agents for update.
+    pub(super) fn sensor_node_in_transaction(
+        &self,
+        txn: &rocksdb::Transaction<OptimisticTransactionDB>,
+        name: &str,
+    ) -> Result<Option<(u32, u32)>> {
+        Ok(self
+            .sensor_nodes_in_transaction(txn, name)?
+            .into_iter()
+            .next())
+    }
+
+    /// Returns the identities and applied customers of all nodes giving `name`,
+    /// reading each matching node and its agents for update.
+    pub(super) fn sensor_nodes_in_transaction(
+        &self,
+        txn: &rocksdb::Transaction<OptimisticTransactionDB>,
+        name: &str,
+    ) -> Result<Vec<(u32, u32)>> {
         let Some(hostname) = sensor_hostname(name) else {
-            return Ok(false);
+            return Ok(Vec::new());
         };
+        let mut nodes = Vec::new();
         let cf = self.node.raw().cf();
         for item in txn.iterator_cf(cf, rocksdb::IteratorMode::Start) {
             let (key, value) = item.context("cannot read nodes")?;
@@ -592,14 +626,15 @@ impl<'d> Table<'d> {
                 continue;
             };
             let inner: Inner = super::deserialize(&value)?;
-            if self
-                .sensor_host(txn, inner.id, inner.profile.as_ref(), &inner.agents)?
-                .is_some_and(|host| host.has_sensor && host.name == name)
+            if let Some(host) =
+                self.sensor_host(txn, inner.id, inner.profile.as_ref(), &inner.agents)?
+                && host.has_sensor
+                && host.name == name
             {
-                return Ok(true);
+                nodes.push((inner.id, host.customer_id));
             }
         }
-        Ok(false)
+        Ok(nodes)
     }
 
     /// Returns every sensor name the nodes give as `txn` sees them, each with
@@ -609,22 +644,39 @@ impl<'d> Table<'d> {
     /// profile and the [`AgentKind::Sensor`] package-id, a dot and the
     /// hostname. A name given by nodes of two customers is listed for each.
     ///
-    /// Nothing is read for update, and the scan is not tracked.
+    /// Marked names are omitted. The marks are read for update, so the
+    /// transaction conflicts with a concurrent marking; the node scan is not tracked.
     pub(crate) fn sensor_names_in_transaction(
         &self,
         txn: &rocksdb::Transaction<OptimisticTransactionDB>,
     ) -> Result<BTreeSet<(u32, String)>> {
-        sensor_names_from(
+        let mut names = sensor_names_from(
             txn.iterator_cf(self.node.raw().cf(), rocksdb::IteratorMode::Start),
             |key| txn.get_cf(self.agent.raw().cf, key),
-        )
+        )?;
+        let marks = super::sensor_confirmation::marks_for_update(self.node.raw().db(), txn)?;
+        let marked = super::sensor_confirmation::marked_names(&marks);
+        names.retain(|(_, name)| !marked.contains(name.as_str()));
+        Ok(names)
     }
 
     /// Returns every sensor name the nodes give as `snapshot` holds them,
     /// each with the customer of the node that gives it, as
     /// [`sensor_names_in_transaction`](Self::sensor_names_in_transaction)
-    /// lists them.
+    /// lists them, omitting marked names.
     pub(crate) fn sensor_names_in_snapshot(
+        &self,
+        snapshot: &rocksdb::SnapshotWithThreadMode<impl rocksdb::DBAccess>,
+    ) -> Result<BTreeSet<(u32, String)>> {
+        let mut names = self.raw_sensor_names_in_snapshot(snapshot)?;
+        let marks = super::sensor_confirmation::marks_in(self.node.raw().db(), snapshot)?;
+        let marked = super::sensor_confirmation::marked_names(&marks);
+        names.retain(|(_, name)| !marked.contains(name.as_str()));
+        Ok(names)
+    }
+
+    /// Returns names including marks, for the administrator's answer list.
+    pub(super) fn raw_sensor_names_in_snapshot(
         &self,
         snapshot: &rocksdb::SnapshotWithThreadMode<impl rocksdb::DBAccess>,
     ) -> Result<BTreeSet<(u32, String)>> {
@@ -693,7 +745,14 @@ impl<'d> Table<'d> {
                 }
             },
         )?;
-        names.storage.retain(|name| !others.contains(name));
+        let marks = super::sensor_confirmation::marks_in(self.node.raw().db(), snapshot)?;
+        let marked = super::sensor_confirmation::marked_names(&marks);
+        names
+            .all
+            .retain(|(_, name)| !marked.contains(name.as_str()));
+        names
+            .storage
+            .retain(|name| !others.contains(name) && !marked.contains(name.as_str()));
         Ok(names)
     }
 
@@ -977,7 +1036,7 @@ impl<'d> Table<'d> {
                 entry.profile.as_ref(),
                 entry.agents.iter().map(|agent| &agent.key),
             )?;
-            self.record_sensor_host(&txn, None, after.as_ref())?;
+            self.record_sensor_host(&txn, node_id, None, after.as_ref(), false)?;
 
             #[cfg(test)]
             self.run_before_commit_hook()?;
@@ -1069,7 +1128,7 @@ impl<'d> Table<'d> {
                 key.extend(external_service.as_bytes());
                 self.external_service.delete_with_transaction(&key, &txn)?;
             }
-            self.record_sensor_host(&txn, before.as_ref(), None)?;
+            self.record_sensor_host(&txn, id, before.as_ref(), None, true)?;
             // The id is retired rather than freed, so no later node is given
             // it.
             let key = self.node.raw().deactivate_with_transaction(id, &txn)?;
@@ -1608,7 +1667,7 @@ impl<'d> Table<'d> {
 
             let after =
                 self.sensor_host(&txn, id, new_inner.profile.as_ref(), &new_inner.agents)?;
-            self.record_sensor_host(&txn, before.as_ref(), after.as_ref())?;
+            self.record_sensor_host(&txn, id, before.as_ref(), after.as_ref(), false)?;
 
             #[cfg(test)]
             self.run_before_commit_hook()?;

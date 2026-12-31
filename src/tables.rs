@@ -50,6 +50,7 @@ mod qualifier;
 pub(crate) mod restore_record;
 mod retention_config;
 mod scores;
+pub(crate) mod sensor_confirmation;
 mod sensor_customer;
 mod senta_endpoint;
 mod status;
