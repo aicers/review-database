@@ -4540,7 +4540,7 @@ mod tests {
                                 source_concentrated_outlier]\nenabled = true\n\n\
                                 [detectors.detection_models.cluster_novelty]\nenabled = \
                                 true\n\n[detectors.detection_models.cluster_inflow_surge]\n\
-                                enabled = true\n\n[detectors.rule_likeness]\nenabled = false\n";
+                                enabled = false\n\n[detectors.rule_likeness]\nenabled = false\n";
 
     /// A document with one detector running `model`.
     fn detector_doc(model: &str) -> String {

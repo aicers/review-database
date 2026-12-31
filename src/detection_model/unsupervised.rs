@@ -1339,7 +1339,7 @@ mod tests {
         "[detectors.detection_models.source_concentrated_outlier]\nenabled = true\n";
     const CLUSTER_NOVELTY: &str = "[detectors.detection_models.cluster_novelty]\nenabled = true\n";
     const CLUSTER_INFLOW_SURGE: &str =
-        "[detectors.detection_models.cluster_inflow_surge]\nenabled = true\n";
+        "[detectors.detection_models.cluster_inflow_surge]\nenabled = false\n";
 
     const EMERGING_PATTERN: &str =
         "[detectors.detection_models.emerging_pattern]\nenabled = true\n";
@@ -1516,6 +1516,38 @@ mod tests {
     }
 
     #[test]
+    fn cluster_inflow_surge_keeps_explicit_enabled_values_in_both_modes() {
+        for model in [WEB, URL_PROFILE, CONN_SHAPE, HTTP_REQUEST] {
+            for enabled in [true, false] {
+                for section in [
+                    format!(
+                        "[detectors.detection_models.cluster_inflow_surge]\nenabled = {enabled}\n"
+                    ),
+                    format!("detection_models.cluster_inflow_surge.enabled = {enabled}\n"),
+                    format!(
+                        "detection_models = {{ cluster_inflow_surge = {{ enabled = {enabled} }} }}\n"
+                    ),
+                ] {
+                    let document = format!("{}{section}", detector(model));
+                    for mode in [CompletionMode::Apply, CompletionMode::Recomplete] {
+                        let output = run(&document, mode).unwrap();
+                        let parsed = Document::parse(&output).unwrap();
+                        let found = parsed["detectors"]
+                            .as_array_of_tables()
+                            .unwrap()
+                            .get(0)
+                            .and_then(|detector| detector.get(DETECTION_MODELS))
+                            .and_then(|models| models.get("cluster_inflow_surge"))
+                            .and_then(|model| model.get(ENABLED))
+                            .and_then(Item::as_bool);
+                        assert_eq!(found, Some(enabled), "{mode:?}:\n{document}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn missing_values_and_cells_are_filled_and_present_values_kept() {
         let document = format!(
             "{}[detectors.detection_models.label_db_match]\nenabled = false\nevent_range = 5\n\
@@ -1566,7 +1598,7 @@ mod tests {
              detection_models.repeated_outlier.enabled = true\n\
              detection_models.source_concentrated_outlier.enabled = true\n\
              detection_models.cluster_novelty.enabled = true\n\
-             detection_models.cluster_inflow_surge.enabled = true\n[detectors.labeldb]\nx = 1\n\n{RULE_LIKENESS_OFF}",
+             detection_models.cluster_inflow_surge.enabled = false\n[detectors.labeldb]\nx = 1\n\n{RULE_LIKENESS_OFF}",
             detector(WEB)
         );
         both(&document, &expected);
@@ -1581,7 +1613,7 @@ mod tests {
              enabled = true, event_range = 100, min_events_ratio = 10, columns = [] }}, \
              repeated_outlier = {{ enabled = true }}, source_concentrated_outlier = {{ enabled \
              = true }}, cluster_novelty = {{ enabled = true }}, cluster_inflow_surge = {{ \
-             enabled = true }} }} # kept\n\n{RULE_LIKENESS_OFF}",
+             enabled = false }} }} # kept\n\n{RULE_LIKENESS_OFF}",
             detector(WEB)
         );
         both(&document, &expected);
@@ -1788,7 +1820,7 @@ mod tests {
                  {{ columns = [{{ column_ids = [1], db = \"a\", min_score = 0.7 }}], enabled = \
                  true, event_range = 100, min_events_ratio = 10 }}, repeated_outlier = {{ enabled \
                  = true }}, source_concentrated_outlier = {{ enabled = true }}, cluster_novelty = \
-                 {{ enabled = true }}, cluster_inflow_surge = {{ enabled = true }} }}\n\n{RULE_LIKENESS_OFF}",
+                 {{ enabled = true }}, cluster_inflow_surge = {{ enabled = false }} }}\n\n{RULE_LIKENESS_OFF}",
                 detector(WEB)
             ))
         );
@@ -2192,7 +2224,7 @@ mod tests {
                         true\r\n\r\n[detectors.detection_models.source_concentrated_outlier]\r\n\
                         enabled = true\r\n\r\n[detectors.detection_models.cluster_novelty]\r\n\
                         enabled = true\r\n\r\n[detectors.detection_models.cluster_inflow_surge]\
-                        \r\nenabled = true\r\n\r\n[detectors.rule_likeness]\r\nenabled = false\r\n[other]\r\nkey = \"\"\"\r\nmulti\r\n\"\"\"";
+                        \r\nenabled = false\r\n\r\n[detectors.rule_likeness]\r\nenabled = false\r\n[other]\r\nkey = \"\"\"\r\nmulti\r\n\"\"\"";
         assert_eq!(recomplete(document).as_deref(), Ok(expected));
 
         // No trailing line ending.
