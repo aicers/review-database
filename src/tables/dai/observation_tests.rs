@@ -208,6 +208,20 @@ fn setup() -> Fixture {
 }
 
 impl Fixture {
+    fn reopen_for_release(self) -> Self {
+        let Self {
+            store,
+            _permit: permit,
+            _dirs: dirs,
+        } = self;
+        drop(store);
+        Self {
+            store: Store::new(dirs.0.path(), dirs.1.path(), None).unwrap(),
+            _permit: permit,
+            _dirs: dirs,
+        }
+    }
+
     fn dai(&self) -> Dai<'_> {
         self.store.states.dai()
     }
@@ -2976,9 +2990,22 @@ mod move_tests;
 mod sent_tests;
 
 #[test]
+#[allow(clippy::too_many_lines)] // Cover both kinds of backup and every interruption with the same assertions.
 fn confirmation_release_keeps_backup_pending_and_deletes_received_and_merged_rows() {
-    for backup_in_mode in [false, true] {
-        let f = setup();
+    let failures = [
+        None,
+        Some("plan"),
+        Some("events"),
+        Some("marks"),
+        Some("policies"),
+        Some("documents"),
+        Some("pending"),
+    ];
+    for (backup_in_mode, failure) in [false, true]
+        .into_iter()
+        .flat_map(|mode| failures.map(|failure| (mode, failure)))
+    {
+        let mut f = setup();
         f.cursors(&[A, B], at(0));
         let timestamp = |n| jiff::Timestamp::from_nanosecond(i128::from(at(n))).unwrap();
         if backup_in_mode {
@@ -2991,11 +3018,14 @@ fn confirmation_release_keeps_backup_pending_and_deletes_received_and_merged_row
                 at(0),
                 vec![
                     dns("backup", at(1), at(4), 1),
+                    dns("backup-before", at(1), at(2), 1),
                     dns("merged", at(1), at(4), 1),
                 ],
             );
             f.stored(&batch, at(6));
         }
+        f.store.backup(true, 1).unwrap();
+        f.store.restore_from_backup(1).unwrap();
         f.store.record_restore(timestamp(6), timestamp(0)).unwrap();
         for sensor in [A, B] {
             let batch = f.batch(
@@ -3005,6 +3035,7 @@ fn confirmation_release_keeps_backup_pending_and_deletes_received_and_merged_row
                 vec![
                     dns("merged", at(1), at(4), 2),
                     dns("before", at(1), at(2), 1),
+                    dns("boundary", at(1), at(3), 1),
                     dns("after", at(3), at(4), 1),
                 ],
             );
@@ -3022,6 +3053,17 @@ fn confirmation_release_keeps_backup_pending_and_deletes_received_and_merged_row
                 )
                 .unwrap();
         }
+        if let Some(step) = failure {
+            super::super::confirmation_release::fail_at(step);
+            assert!(f.store.release_confirmation_mode().is_err(), "{step}");
+            f = f.reopen_for_release();
+            assert!(f.store.restore_record().unwrap().unwrap().confirmation_mode);
+            assert!(
+                f.store
+                    .answer_sensor(A, crate::SensorAnswer::Correct)
+                    .is_err()
+            );
+        }
         f.store.release_confirmation_mode().unwrap();
         let pending = f.pending();
         let names = |sensor| {
@@ -3034,12 +3076,22 @@ fn confirmation_release_keeps_backup_pending_and_deletes_received_and_merged_row
                 })
                 .collect::<BTreeSet<_>>()
         };
-        assert_eq!(names(A), ["backup", "before"].into_iter().collect());
+        assert_eq!(
+            names(A),
+            ["backup", "backup-before", "before"].into_iter().collect()
+        );
         assert_eq!(
             names(B),
-            ["after", "backup", "before", "merged"]
-                .into_iter()
-                .collect()
+            [
+                "after",
+                "backup",
+                "backup-before",
+                "before",
+                "boundary",
+                "merged"
+            ]
+            .into_iter()
+            .collect()
         );
         assert_eq!(f.earliest(A, Kind::DnsName), Some(at(0)));
     }
@@ -3070,6 +3122,16 @@ fn a_pending_receipt_committed_during_release_is_not_missed() {
         vec![dns("during", at(3), at(4), 1)],
     );
     super::super::confirmation_release::begin(f.store.states.db()).unwrap();
+    let dai = f.dai();
+    dai.write(|tx| {
+        Dai::put_row(
+            tx,
+            &dai.resolver_points,
+            &super::device::resolver_point_key(A),
+            &Some(at(0)),
+        )
+    })
+    .unwrap();
     // The first commit resumes the persisted plan. The second has already
     // scanned receipts and cleaned the state, but has not made the mode off.
     super::super::txn::hook::before_next_commit(move |_| {
@@ -3087,5 +3149,83 @@ fn a_pending_receipt_committed_during_release_is_not_missed() {
     f.store.release_confirmation_mode().unwrap();
     super::super::txn::hook::assert_ran();
     assert_eq!(f.pending(), Vec::new());
+    assert_eq!(f.earliest(A, Kind::DnsName), None);
+    assert_eq!(
+        dai.read(|tx| Dai::get_row::<Option<i64>>(
+            tx,
+            &dai.resolver_points,
+            &super::device::resolver_point_key(A)
+        ))
+        .unwrap(),
+        Some(None)
+    );
     assert!(!f.store.restore_record().unwrap().unwrap().confirmation_mode);
+}
+
+#[test]
+fn release_keeps_pending_for_a_different_customer_and_advances_cursors() {
+    let f = setup();
+    f.cursors(&[A, B], at(0));
+    let backup = f.batch(
+        A,
+        Kind::DnsName,
+        at(10),
+        vec![dns("backup", at(11), at(12), 1)],
+    );
+    f.stored(&backup, at(16));
+    let timestamp = |n| jiff::Timestamp::from_nanosecond(i128::from(at(n))).unwrap();
+    f.store.record_restore(timestamp(16), timestamp(0)).unwrap();
+    for sensor in [A, B] {
+        let batch = f.batch(
+            sensor,
+            Kind::DnsName,
+            at(0),
+            vec![dns("received", at(3), at(4), 1)],
+        );
+        f.stored(&batch, at(17));
+    }
+    let dai = f.dai();
+    dai.write(|tx| {
+        for (key, value) in f.rows(super::super::DAI_PENDING) {
+            let (sensor, ..) = decode_pending_key(&key)?;
+            if sensor == B {
+                let mut row: SeenRow = super::super::deserialize(&value)?;
+                row.customer_id = OTHER;
+                Dai::put_row(tx, &dai.pending, &key, &row)?;
+            }
+        }
+        dai.write_resolver_point(tx, A)?;
+        dai.write_resolver_point(tx, B)?;
+        Ok(())
+    })
+    .unwrap();
+    for confirmation in f.store.sensor_confirmations().unwrap() {
+        f.store
+            .answer_sensor(
+                &confirmation.sensor,
+                if [A, B].contains(&confirmation.sensor.as_str()) {
+                    crate::SensorAnswer::Moved(Some(at(3)))
+                } else {
+                    crate::SensorAnswer::Correct
+                },
+            )
+            .unwrap();
+    }
+    f.store.release_confirmation_mode().unwrap();
+    let rows = f.pending();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(f.earliest(A, Kind::DnsName), Some(at(10)));
+    assert_eq!(f.earliest(B, Kind::DnsName), Some(at(0)));
+    for (sensor, expected) in [(A, at(10)), (B, at(0))] {
+        assert_eq!(
+            dai.read(|tx| Dai::get_row::<Option<i64>>(
+                tx,
+                &dai.resolver_points,
+                &super::device::resolver_point_key(sensor)
+            ))
+            .unwrap(),
+            Some(Some(expected))
+        );
+    }
+    assert!(rows.iter().any(|r| r.0 == B && r.3.customer_id == OTHER));
 }

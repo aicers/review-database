@@ -2796,3 +2796,19 @@ fn an_answer_committed_during_release_is_applied() {
     super::super::txn::hook::assert_ran();
     assert_eq!(f.parts(A, "h"), [(100, 250)]);
 }
+
+#[test]
+fn release_uses_the_effective_backup_time_for_an_undated_move() {
+    for (restored, backup, expected) in [(300, 200, 200), (300, 400, 300)] {
+        let f = Fixture::new();
+        f.put(100, &node(A, "h"));
+        f.restore_record(restored, backup);
+        f.store
+            .answer_sensor(&sensor("h"), crate::SensorAnswer::Moved(None))
+            .unwrap();
+        f.store.release_confirmation_mode().unwrap();
+        let f = f.reopen();
+        assert_eq!(f.parts(A, "h"), [(100, expected)]);
+        assert_eq!(f.store.marked_sensors().unwrap()[0].since, expected);
+    }
+}

@@ -1738,6 +1738,29 @@ mod test {
     }
 
     impl Fixture {
+        fn reopen(self) -> Self {
+            let Self {
+                store,
+                _permit: permit,
+                _db_dir: data,
+                _backup_dir: backup,
+                node,
+                generators,
+                other_node,
+            } = self;
+            drop(store);
+            let store = Store::new(data.path(), backup.path(), None).unwrap();
+            Self {
+                store,
+                _permit: permit,
+                _db_dir: data,
+                _backup_dir: backup,
+                node,
+                generators,
+                other_node,
+            }
+        }
+
         fn generator(&self) -> ModelInstance {
             instance(self.node, GENERATOR)
         }
@@ -5130,9 +5153,24 @@ mod test {
         assert_eq!(error.to_string(), "cannot deactivate key");
     }
     #[test]
-    #[allow(clippy::too_many_lines)] // Exercise the linked cleanup effects in one restored store.
     fn release_cleans_assigned_fixed_and_draft_sources_without_changing_sites() {
-        let f = setup();
+        for failure in [
+            None,
+            Some("plan"),
+            Some("events"),
+            Some("marks"),
+            Some("policies"),
+            Some("documents"),
+            Some("pending"),
+        ] {
+            verify_release_cleanup(failure);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // Exercise linked cleanup after each cross-database interruption.
+    fn verify_release_cleanup(failure: Option<&'static str>) {
+        let mut f = setup();
+        add_sensor_nodes(&f);
         let assigned = f.assigned("assigned");
         let fixed = f.insert("fixed");
         f.table().fix(fixed).unwrap();
@@ -5147,14 +5185,19 @@ mod test {
         let run = f.store.start_training_run("a-series").unwrap();
         let engine = instance(f.node, ENGINE);
         let prior_revision = f.store.config_revision(&engine).unwrap().unwrap();
+        let detector_mark = f
+            .store
+            .engine_instance_state(&engine)
+            .unwrap()
+            .last_detector_id;
         let text = format!(
             "# preserve\n[[detectors]]\nid=1\nsources=['{assigned}']\n[[detectors]]\nid=3\nsources=['keep'] # preserve\nthreshold=0.234\n"
         );
-        let agents = f.store.agents_map();
-        let mut agent = agents.get(f.node, ENGINE).unwrap().unwrap();
+        let mut agent = f.store.agents_map().get(f.node, ENGINE).unwrap().unwrap();
         agent.config = Some(text.clone().try_into().unwrap());
         agent.draft = Some(text.try_into().unwrap());
-        agents
+        f.store
+            .agents_map()
             .raw()
             .put(
                 &agent.unique_key(),
@@ -5166,7 +5209,8 @@ mod test {
         invalid.config =
             Some(serde_json::from_value(serde_json::json!({"inner": "invalid = ["})).unwrap());
         invalid.draft = invalid.config.clone();
-        agents
+        f.store
+            .agents_map()
             .raw()
             .put(&invalid.unique_key(), &super::super::Value::value(&invalid))
             .unwrap();
@@ -5226,6 +5270,8 @@ mod test {
             detail.time_series_id = format!("{assigned}/{suffix}");
         }
         assert!(series_event.sensor.is_none());
+        super::super::confirmation_release::begin(f.store.states.db()).unwrap();
+        // Arrivals after the release plan is frozen must still be cleaned.
         let event_key = f
             .store
             .events()
@@ -5234,8 +5280,20 @@ mod test {
                 &crate::event::fixture::stamp_of_customer(CUSTOMER),
             )
             .unwrap();
+        if let Some(step) = failure {
+            super::super::confirmation_release::fail_at(step);
+            assert!(f.store.release_confirmation_mode().is_err(), "{step}");
+            f = f.reopen();
+            assert!(f.store.restore_record().unwrap().unwrap().confirmation_mode);
+            assert!(
+                f.store
+                    .answer_sensor(SENSOR_NAME, crate::SensorAnswer::Correct)
+                    .is_err()
+            );
+        }
         f.store.release_confirmation_mode().unwrap();
 
+        let agents = f.store.agents_map();
         assert!(
             f.store
                 .events()
@@ -5319,6 +5377,242 @@ mod test {
                 .trained_sources,
             trained.trained_sources
         );
+        assert_eq!(
+            f.store
+                .model_map()
+                .load_model_by_name("series")
+                .unwrap()
+                .trained_definition,
+            trained.trained_definition
+        );
+        assert_eq!(
+            f.store
+                .engine_instance_state(&engine)
+                .unwrap()
+                .last_detector_id,
+            detector_mark
+        );
+        let old = TimeSeriesGenerationPolicyUpdate::from(f.policy(draft));
+        let mut replacement = old.clone();
+        replacement.sensors = vec![SECOND_SENSOR_NAME.to_string()];
+        f.table().update(draft, &old, &replacement).unwrap();
+        f.table().assign(draft, Some(&f.generator()), true).unwrap();
+        let definition = f.store.training_definition("a-series").unwrap().unwrap();
+        f.store
+            .update_training_definition(
+                "a-series",
+                crate::TrainingDefinitionUpdate {
+                    method: definition.method,
+                    raw_event_kind: definition.raw_event_kind,
+                    log_kind: definition.log_kind,
+                    sources: vec![draft.to_string()],
+                    indicator: definition.indicator,
+                    clustering_model_type: definition.clustering_model_type,
+                    definition: format!("sources=['{draft}']\neps=5.0\n"),
+                },
+            )
+            .unwrap();
+        let run = f.store.start_training_run("a-series").unwrap();
+        f.store.fail_run(run.run.id, "test completed").unwrap();
+        let stored = f.store.node_map().get_by_id(f.node).unwrap().unwrap().0;
+        let mut replacement = stored.clone();
+        replacement
+            .agents
+            .iter_mut()
+            .find(|a| a.key == ENGINE)
+            .unwrap()
+            .draft = Some("revision = 3".to_string().try_into().unwrap());
+        let error = f
+            .store
+            .node_map()
+            .update_with_engine_documents(
+                f.node,
+                &stored.into(),
+                &replacement.into(),
+                &[EngineDocumentWrite {
+                    agent_key: ENGINE.to_string(),
+                    applied: None,
+                    pending: Some(EngineDocumentRefs {
+                        detectors: vec![detector(1, "series", "keep")],
+                    }),
+                }],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crate::EngineDocumentError>(),
+            Some(crate::EngineDocumentError::DetectorIdRetired { detector_id: 1, .. })
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Compare cross-customer documents and definitions in one release.
+    fn release_cleans_foreign_hog_policies_and_mixed_training_sources() {
+        let f = setup();
+        let empty = f
+            .table()
+            .insert(NewTimeSeriesGenerationPolicy {
+                customer_id: OTHER_CUSTOMER,
+                ..shipped_input("foreign-empty", "server_daily_rdp")
+            })
+            .unwrap();
+        let mixed = f
+            .table()
+            .insert(NewTimeSeriesGenerationPolicy {
+                customer_id: OTHER_CUSTOMER,
+                sensors: vec![SENSOR_NAME.to_string(), OTHER_SENSOR_NAME.to_string()],
+                ..shipped_input("foreign-mixed", "server_daily_rdp")
+            })
+            .unwrap();
+        let document = crate::complete_engine_document(
+            AgentKind::SemiSupervised,
+            &sources(&[empty, mixed]),
+            &|_| None,
+            &|id| f.table().get_by_id(id).unwrap(),
+            crate::CompletionMode::Apply,
+        )
+        .unwrap();
+        set_hog(&f, f.other_node, Some(&document), Some(&document));
+        let unaffected_document = sources(&[]);
+        set_hog(
+            &f,
+            f.node,
+            Some(&unaffected_document),
+            Some(&unaffected_document),
+        );
+        let unaffected = stored_hog(&f);
+        let unaffected_revision = f.store.config_revision(&instance(f.node, HOG)).unwrap();
+        let hog = instance(f.other_node, HOG);
+        let revision = f.store.config_revision(&hog).unwrap().unwrap();
+        let mixed_before = f.policy(mixed);
+        let untouched = f
+            .store
+            .agents_map()
+            .get(f.node, GENERATOR)
+            .unwrap()
+            .unwrap();
+        define(
+            &f,
+            "mixed-sensors",
+            ModelMethod::Multidimension,
+            SENSOR_NAME,
+        );
+        define(
+            &f,
+            "mixed-policies",
+            ModelMethod::Timeseries,
+            &empty.to_string(),
+        );
+        define(&f, "endpoint", ModelMethod::Multidimension, "unused");
+        super::super::txn::write(f.store.states.db(), |tx| {
+            let definitions = f.store.states.training_definitions();
+            for (name, sources, text) in [
+                (
+                    "mixed-sensors",
+                    vec![SENSOR_NAME.to_string(), OTHER_SENSOR_NAME.to_string()],
+                    format!("sources=['{SENSOR_NAME}','{OTHER_SENSOR_NAME}']\neps=5.0 # keep\n"),
+                ),
+                (
+                    "mixed-policies",
+                    vec![empty.to_string(), mixed.to_string()],
+                    format!("sources=['{empty}','{mixed}']\neps=5.0 # keep\n"),
+                ),
+                (
+                    "endpoint",
+                    Vec::new(),
+                    "endpoint_scope='all'\nos_family='windows'\n".to_string(),
+                ),
+            ] {
+                let mut definition = definitions.get_for_update(tx, name)?.unwrap();
+                definition.customer_id = OTHER_CUSTOMER;
+                definition.sources = sources;
+                definition.definition = text;
+                if name == "endpoint" {
+                    definition.raw_event_kind = "process_create".to_string();
+                }
+                definitions.put(tx, &definition)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let endpoint = f.store.training_definition("endpoint").unwrap().unwrap();
+        let timestamp = jiff::Timestamp::UNIX_EPOCH;
+        f.store.record_restore(timestamp, timestamp).unwrap();
+        for confirmation in f.store.sensor_confirmations().unwrap() {
+            f.store
+                .answer_sensor(
+                    &confirmation.sensor,
+                    if confirmation.sensor == SENSOR_NAME {
+                        crate::SensorAnswer::Moved(None)
+                    } else {
+                        crate::SensorAnswer::Correct
+                    },
+                )
+                .unwrap();
+        }
+        f.store.release_confirmation_mode().unwrap();
+        assert_eq!(f.policy(empty).sensors, Vec::<String>::new());
+        let mut expected = mixed_before;
+        expected.sensors = vec![OTHER_SENSOR_NAME.to_string()];
+        assert_eq!(f.policy(mixed), expected);
+        let cleaned = f
+            .store
+            .agents_map()
+            .get(f.other_node, HOG)
+            .unwrap()
+            .unwrap();
+        for config in [cleaned.config, cleaned.draft] {
+            let text = config.unwrap();
+            let value: toml::Table = text.as_ref().parse().unwrap();
+            assert_eq!(
+                value["time_series_sources"].as_array().unwrap(),
+                &[toml::Value::String(mixed.to_string())]
+            );
+            assert!(
+                value["time_series_policies"]
+                    .get(empty.to_string().as_str())
+                    .is_none()
+            );
+            assert_eq!(
+                value["time_series_policies"][mixed.to_string().as_str()]["sensors"]
+                    .as_array()
+                    .unwrap(),
+                &[toml::Value::String(OTHER_SENSOR_NAME.to_string())]
+            );
+        }
+        assert!(f.store.config_revision(&hog).unwrap().unwrap() > revision);
+        for (name, source) in [
+            ("mixed-sensors", OTHER_SENSOR_NAME.to_string()),
+            ("mixed-policies", mixed.to_string()),
+        ] {
+            let definition = f.store.training_definition(name).unwrap().unwrap();
+            assert_eq!(definition.sources, [source]);
+            assert!(definition.definition.ends_with("eps=5.0 # keep\n"));
+            assert!(!definition.definition.contains(SENSOR_NAME));
+            let run = f.store.start_training_run(name).unwrap();
+            f.store.fail_run(run.run.id, "test completed").unwrap();
+        }
+        assert_eq!(
+            f.store.training_definition("endpoint").unwrap().unwrap(),
+            endpoint
+        );
+        let run = f.store.start_training_run("endpoint").unwrap();
+        f.store.fail_run(run.run.id, "test completed").unwrap();
+        assert_eq!(
+            f.store
+                .agents_map()
+                .get(f.node, GENERATOR)
+                .unwrap()
+                .unwrap(),
+            untouched
+        );
+        assert_eq!(stored_hog(&f), unaffected);
+        assert_eq!(
+            f.store.config_revision(&instance(f.node, HOG)).unwrap(),
+            unaffected_revision
+        );
+        let revision = f.store.config_revision(&hog).unwrap();
+        f.store.release_confirmation_mode().unwrap();
+        assert_eq!(f.store.config_revision(&hog).unwrap(), revision);
     }
     #[test]
     fn empty_records_in_a_never_restored_store_keep_their_existing_behavior() {
