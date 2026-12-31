@@ -163,7 +163,8 @@ pub(super) fn put_marks(
     txn::put(tx, &meta(db)?, MARKS, &super::serialize(marks)?)
 }
 
-/// Returns the marked nodes whose last name another node gave while absent.
+/// Returns the marked nodes whose last name another node gave to a customer
+/// while absent.
 pub(super) fn reused_names_for_update(
     db: &OptimisticTransactionDB,
     tx: &txn::Txn<'_>,

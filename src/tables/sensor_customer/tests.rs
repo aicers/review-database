@@ -2344,6 +2344,100 @@ fn returning_to_a_marked_name_reused_by_another_node_keeps_the_return_limit() {
 }
 
 #[test]
+fn another_marked_node_can_pass_through_an_absent_name_without_reusing_it() {
+    #[derive(Clone, Copy, Debug)]
+    enum Departure {
+        Removal,
+        Rename,
+        ProfileRemoval,
+        SensorRemovalAndRename,
+    }
+
+    for departure in [
+        Departure::Removal,
+        Departure::Rename,
+        Departure::ProfileRemoval,
+        Departure::SensorRemovalAndRename,
+    ] {
+        for move_time in [None, Some(200)] {
+            for same_write in [false, true] {
+                let f = Fixture::new();
+                let id = f.put(100, &node(A, "h"));
+                let other = f.put(100, &node(C, "g"));
+                f.restore_record(300, 200);
+                f.mark("h", move_time);
+                f.mark("g", Some(200));
+                f.rename(300, id, "");
+                f.rename(350, other, "h");
+                match departure {
+                    Departure::Removal => f.remove(380, other),
+                    Departure::Rename => f.rename(380, other, "k"),
+                    Departure::ProfileRemoval => f.edit(380, other, |n| n.profile = None),
+                    Departure::SensorRemovalAndRename => {
+                        f.edit(360, other, |n| n.agents.clear());
+                        f.rename(380, other, "k");
+                    }
+                }
+                assert_eq!(f.owners("h", 200..600), [(200, 600, None)]);
+                let f = f.reopen();
+                assert_eq!(f.owners("h", 200..600), [(200, 600, None)]);
+                f.move_and_rename(400, id, if same_write { B } else { A }, "h");
+                let f = f.reopen();
+                if !same_write {
+                    assert_eq!(f.owners("h", 200..600), [(200, 600, None)]);
+                    f.move_to(500, id, B);
+                }
+                let start = move_time.unwrap_or(if same_write { 400 } else { 500 });
+                let f = f.reopen();
+                assert_eq!(f.parts(B, "h"), [(start, i64::MAX)], "{departure:?}");
+                assert_eq!(f.parts_of(A, "h", 200..600), []);
+                assert_eq!(f.parts_of(C, "h", 200..600), []);
+                if start > 200 {
+                    assert_eq!(f.owners("h", 200..start), [(200, start, None)]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ending_another_mark_without_a_sensor_records_name_reuse() {
+    for forget_owner in [false, true] {
+        let f = Fixture::new();
+        let id = f.put(100, &node(A, "h"));
+        let other = f.put(100, &node(C, "g"));
+        f.mark("h", Some(200));
+        f.mark("g", Some(200));
+        f.rename(300, id, "");
+        f.rename(350, other, "h");
+        f.edit(360, other, |n| n.agents.clear());
+        assert_eq!(f.owners("h", 200..600), [(200, 600, None)]);
+        f.move_to(370, other, B);
+        assert_eq!(
+            f.owners("h", 200..600),
+            [(200, 350, None), (350, 600, Some(B))]
+        );
+        f.remove(375, other);
+        if forget_owner {
+            f.table().forget_customer(B).unwrap();
+            let mut coalescer = node(C, "coalescer");
+            coalescer.agents.clear();
+            let coalescer = f.put(380, &coalescer);
+            f.rename(385, coalescer, "h");
+            f.remove(390, coalescer);
+            assert_eq!(f.owners("h", 200..600), [(200, 600, None)]);
+        }
+        let f = f.reopen();
+        f.rename(400, id, "h");
+        assert_eq!(f.owners("h", 200..600), [(200, 600, None)]);
+        let f = f.reopen();
+        f.move_to(500, id, B);
+        let f = f.reopen();
+        assert_eq!(f.parts(B, "h"), [(400, i64::MAX)]);
+    }
+}
+
+#[test]
 fn a_return_distinguishes_a_forgotten_owner_from_a_node_without_a_sensor() {
     for has_sensor in [false, true] {
         let f = Fixture::new();

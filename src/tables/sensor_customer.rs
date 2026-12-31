@@ -379,8 +379,10 @@ pub(super) struct SensorHost {
 /// Clearing the applied hostname or removing the applied profile and returning
 /// to the same name is not a rename, unless another node gave that name to a
 /// customer in between. Such a return keeps the move time and any earlier
-/// rename restriction. While the name is absent it stays closed from the
-/// boundary until another node gives it to a customer. If that happens, the
+/// rename restriction. Another marked node using and leaving the name without
+/// ending its mark does not give the name to a customer.
+/// While the name is absent it stays closed from the boundary until another
+/// node gives it to a customer. If that happens, the
 /// return is a rename to a name with history: it closes all time from the
 /// boundary again, and ownership cannot start before the return. Otherwise the
 /// name stays closed until ownership starts at the move time or the write that
@@ -1091,17 +1093,7 @@ impl<'d> SensorCustomerTable<'d> {
     ) -> Result<Vec<Entry>> {
         let old = self.leave_marked_name(txn, mark, time)?;
         let stored = self.read_for_update(txn, name.as_bytes())?;
-        // The history check also handles marks stored before reuse was tracked.
-        // New writes retain reuse separately because later history revisions
-        // can erase the intervening owner's entries.
-        let returning = !reused
-            && mark.sensor == name
-            && mark.aliases.get(name).is_some_and(|alias| {
-                stored.last().is_some_and(|entry| {
-                    entry.customer_id.is_none()
-                        && alias.until.is_some_and(|until| entry.time <= until)
-                })
-            });
+        let returning = !reused && mark.sensor == name;
         if !returning {
             mark.renamed_at = (!stored.is_empty()).then_some(time);
         }
@@ -1151,7 +1143,9 @@ impl<'d> SensorCustomerTable<'d> {
         }
         let mut reused = sensor_confirmation::reused_names_for_update(self.map.db, txn)?;
         let Some(mut mark) = marks.remove(&node_id) else {
-            if self.record_marked_name_reuse(txn, &marks, &mut reused, after)? {
+            if let Some(after) = after.filter(|after| after.has_sensor)
+                && Self::record_marked_name_reuse(&marks, &mut reused, &after.name)
+            {
                 sensor_confirmation::put_reused_names(self.map.db, txn, &reused)?;
             }
             return Ok(None);
@@ -1185,8 +1179,9 @@ impl<'d> SensorCustomerTable<'d> {
                     customer_id: Some(after.customer_id),
                 });
                 changes.moved = Some(time);
-                reuse_changed |=
-                    self.record_marked_name_reuse(txn, &marks, &mut reused, Some(after))?;
+                // Ending a mark gives the name to the new customer even if
+                // the node no longer has a sensor agent.
+                reuse_changed |= Self::record_marked_name_reuse(&marks, &mut reused, &after.name);
             }
             self.write(txn, after.name.as_bytes(), &history)?;
         } else if !removed {
@@ -1215,37 +1210,17 @@ impl<'d> SensorCustomerTable<'d> {
     /// Remembers another node giving an absent marked name before later writes
     /// can erase that ownership from the history.
     fn record_marked_name_reuse(
-        &self,
-        txn: &Txn<'_>,
         marks: &super::sensor_confirmation::Marks,
         reused: &mut BTreeSet<u32>,
-        after: Option<&SensorHost>,
-    ) -> Result<bool> {
-        let Some(after) = after else {
-            return Ok(false);
-        };
+        name: &str,
+    ) -> bool {
         let mut changed = false;
         for (id, mark) in marks {
-            if mark.active || mark.sensor != after.name || reused.contains(id) {
-                continue;
-            }
-            let until = mark
-                .aliases
-                .get(&mark.sensor)
-                .and_then(|alias| alias.until)
-                .context("inactive marked node has no departure time")?;
-            // Preserve evidence in older stores too, including when this write
-            // only revises the history and gives no sensor name itself.
-            let history = self.read_for_update(txn, after.name.as_bytes())?;
-            if after.has_sensor
-                || history
-                    .last()
-                    .is_some_and(|entry| entry.customer_id.is_some() || entry.time > until)
-            {
+            if !mark.active && mark.sensor == name {
                 changed |= reused.insert(*id);
             }
         }
-        Ok(changed)
+        changed
     }
 
     /// Refuses, within `txn`, a write that gives `sensor` to `customer_id` or
