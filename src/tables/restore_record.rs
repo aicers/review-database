@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use super::{META, RESTORE_RECORD, txn};
 use crate::{Map, timestamp::ts_nanoseconds_exact};
 
+pub(super) const ARRIVAL_BOUNDARY: &[u8] = b"restore event arrival boundary";
+
 /// The record of a store that was restored from a backup.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreRecord {
@@ -34,6 +36,7 @@ pub(crate) fn write(
     db: &OptimisticTransactionDB,
     restored_at: Timestamp,
     backup_taken_at: Timestamp,
+    arrival_boundary: Option<i64>,
 ) -> Result<()> {
     let value = super::serialize(&RestoreRecord {
         restored_at,
@@ -45,6 +48,12 @@ pub(crate) fn write(
         txn::get_for_update(tx, &meta, RESTORE_RECORD)?;
         super::sensor_confirmation::clear_answers(db, tx)?;
         super::confirmation_release::reset(db, tx)?;
+        txn::put(
+            tx,
+            &meta,
+            ARRIVAL_BOUNDARY,
+            &super::serialize(&arrival_boundary)?,
+        )?;
         txn::put(tx, &meta, RESTORE_RECORD, &value)
     })
     .context("cannot write the restore record")
@@ -161,6 +170,19 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_without_arrival_metadata_remains_releasable() {
+        let mut test = TestStore::new();
+        let restored = Timestamp::UNIX_EPOCH;
+        test.store().record_restore(restored, restored).unwrap();
+        let db = test.db();
+        db.delete_cf(meta(db).unwrap().cf, ARRIVAL_BOUNDARY)
+            .unwrap();
+        test.reopen();
+        test.store().release_confirmation_mode().unwrap();
+        test.assert_record(Some(&record(restored, restored, false)));
+    }
+
+    #[test]
     fn a_release_keeps_the_times_and_can_be_repeated() {
         let mut test = TestStore::new();
         let (restored_at, taken_at) =
@@ -223,7 +245,7 @@ mod tests {
         let old = time("2026-12-01T00:00:00Z");
         let new = time("2026-12-24T00:00:00Z");
         test.store().record_restore(old, old).unwrap();
-        txn::hook::before_next_commit(move |db| write(db, new, new).unwrap());
+        txn::hook::before_next_commit(move |db| write(db, new, new, None).unwrap());
         test.store().release_confirmation_mode().unwrap();
         txn::hook::assert_ran();
         assert_eq!(

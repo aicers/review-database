@@ -114,7 +114,7 @@ pub use self::signature::{
     SignatureVersion, SignatureVersionState,
 };
 use self::tables::StateDb;
-pub use self::tables::confirmation_release::UnansweredSensors;
+pub use self::tables::confirmation_release::{ConfirmationSourcesRemoved, UnansweredSensors};
 pub use self::tables::sensor_confirmation::{
     InvalidSensorMoveTime, MarkedSensor, SensorAnswer, SensorConfirmation,
 };
@@ -1613,7 +1613,9 @@ impl Store {
     /// order they are, as the clocks of two servers may differ. Any earlier
     /// record is replaced, whether its mode was released or not.
     ///
-    /// The record is on disk when this returns, and survives a power failure.
+    /// The record and the latest event arrival boundary are stored together, so
+    /// clock differences do not classify backup events as new arrivals. They are
+    /// on disk when this returns, and survive a power failure.
     ///
     /// This is the only function that turns the mode on. The restore functions
     /// do not call it: they bring back the record the backup holds, if any, so
@@ -1628,7 +1630,14 @@ impl Store {
         restored_at: jiff::Timestamp,
         backup_taken_at: jiff::Timestamp,
     ) -> Result<()> {
-        tables::restore_record::write(self.states.db(), restored_at, backup_taken_at)
+        let events = self.events();
+        let _arrival = events.lock_arrival();
+        tables::restore_record::write(
+            self.states.db(),
+            restored_at,
+            backup_taken_at,
+            events.restore_arrival_boundary()?,
+        )
     }
 
     /// Returns the record of the restore of this store, or `None` if it was
@@ -1650,7 +1659,10 @@ impl Store {
     /// received since the restore that reach the move time. Finished training
     /// records are preserved. Invalid TOML text is kept, with references cleaned.
     /// A failed release keeps the mode on and can be repeated after reopening.
-    /// Answers are refused once a release has begun changing stored data.
+    /// Answers and node changes affecting moved sensors are refused once a
+    /// release has begun changing stored data.
+    /// Restores recorded before arrival boundaries were stored use their restore
+    /// timestamp to select detections; their exact arrival boundary is unavailable.
     /// Nothing changes if the mode is off or there is no restore record.
     ///
     /// # Errors

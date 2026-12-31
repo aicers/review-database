@@ -1854,6 +1854,7 @@ fn confirmation_answer_rechecks_the_backup_after_a_concurrent_restore() {
             db,
             jiff::Timestamp::from_nanosecond(500).unwrap(),
             jiff::Timestamp::from_nanosecond(400).unwrap(),
+            None,
         )
         .unwrap();
     });
@@ -2810,5 +2811,61 @@ fn release_uses_the_effective_backup_time_for_an_undated_move() {
         let f = f.reopen();
         assert_eq!(f.parts(A, "h"), [(100, expected)]);
         assert_eq!(f.store.marked_sensors().unwrap()[0].since, expected);
+    }
+}
+
+#[test]
+fn planned_sensor_node_changes_are_refused_until_release_finishes() {
+    for interrupted in [false, true] {
+        for via in [Via::Update, Via::EngineDocuments] {
+            for change in [0, 1, 2] {
+                let mut f = Fixture::new();
+                let id = f.put(100, &node(A, "h"));
+                f.restore_record(300, 200);
+                f.store
+                    .answer_sensor(&sensor("h"), crate::SensorAnswer::Moved(Some(250)))
+                    .unwrap();
+                if interrupted {
+                    super::super::confirmation_release::fail_at("events");
+                    assert!(f.store.release_confirmation_mode().is_err());
+                    f = f.reopen();
+                } else {
+                    super::super::confirmation_release::begin(f.store.states.db()).unwrap();
+                }
+                let result = if change == 0 {
+                    f.nodes(400).remove(id).map(|_| ())
+                } else {
+                    let (old, new) = f.edited(id, |n| {
+                        if change == 1 {
+                            profile(n).hostname = "renamed".into();
+                        } else {
+                            profile(n).customer_id = B;
+                        }
+                    });
+                    match via {
+                        Via::Update => f.nodes(400).update(id, &old, &new),
+                        Via::EngineDocuments => {
+                            f.nodes(400)
+                                .update_with_engine_documents(id, &old, &new, &[])
+                        }
+                    }
+                    .map(|_| ())
+                };
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("confirmation release is in progress")
+                );
+                assert_eq!(f.stored(id).profile.unwrap().customer_id, A);
+                f.store.release_confirmation_mode().unwrap();
+                assert_eq!(f.parts(A, "h"), [(100, 250)]);
+                match change {
+                    0 => f.remove(400, id),
+                    1 => f.rename(400, id, "renamed"),
+                    _ => f.move_to(400, id, B),
+                }
+            }
+        }
     }
 }

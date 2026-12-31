@@ -157,7 +157,13 @@ impl<'d> TrainingDefinitions<'d> {
         txn: &Transaction<OptimisticTransactionDB>,
         definition: &TrainingDefinition,
     ) -> Result<()> {
-        if !definition.sources.is_empty() {
+        if !definition.sources.is_empty()
+            || crate::clustering_model_types().iter().any(|kind| {
+                kind.raw_event_kind.is_host_kind()
+                    && matches!(kind.fixed_value("raw_event_kind"),
+                        Some(crate::DefinitionValue::String(name)) if *name == definition.raw_event_kind)
+            })
+        {
             super::confirmation_release::clear_empty(
                 self.map.db,
                 txn,

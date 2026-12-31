@@ -561,13 +561,15 @@ impl Store {
     /// removes moved sources from the stored definition while the run is active.
     ///
     /// A definition left without sources by confirmation release cannot start
-    /// another run until sources are supplied again.
+    /// another run until sources are supplied again or it becomes an endpoint
+    /// definition.
     ///
     /// # Errors
     ///
-    /// Returns an error if confirmation release left the definition without
-    /// sources and sources have not been supplied again. This is checked after
-    /// finding the definition and before checking its instance.
+    /// Returns [`crate::ConfirmationSourcesRemoved::Definition`] if release left the
+    /// definition without sources and it has neither received replacement sources
+    /// nor changed to an endpoint kind. This is checked after finding the
+    /// definition and before checking its instance.
     ///
     /// Returns a [`TrainingError`] inside the error, and changes nothing,
     /// checked in this order: `DefinitionNotFound`; `NoInstance` if the
@@ -582,13 +584,18 @@ impl Store {
         let runs = self.states.model_runs();
         self.write_training(|txn| {
             let mut definition = self.definition_for_update(txn, name)?;
-            crate::tables::confirmation_release::check_empty(
+            if crate::tables::confirmation_release::is_released_empty(
                 self.states.db(),
                 txn,
                 b"definition",
                 name.as_bytes(),
                 definition.sources.is_empty(),
-            )?;
+            )? {
+                return Err(crate::ConfirmationSourcesRemoved::Definition {
+                    name: name.to_owned(),
+                }
+                .into());
+            }
             let Some(instance) = definition.instance.clone() else {
                 return Err(TrainingError::NoInstance {
                     name: name.to_string(),

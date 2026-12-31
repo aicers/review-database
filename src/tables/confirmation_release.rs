@@ -23,6 +23,21 @@ pub struct UnansweredSensors {
     pub sensors: Vec<String>,
 }
 
+/// A record that needs replacement sources after confirmation release.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ConfirmationSourcesRemoved {
+    /// A policy that needs at least one sensor before assignment.
+    #[error(
+        "time series generation policy {id}: sources removed by confirmation release must be replaced first"
+    )]
+    Policy { id: u32 },
+    /// A training definition that needs sources or conversion to an endpoint kind.
+    #[error(
+        "training definition {name:?}: sources removed by confirmation release must be replaced first"
+    )]
+    Definition { name: String },
+}
+
 /// A frozen move answer and the customer that loses the sensor.
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Move {
@@ -37,7 +52,8 @@ pub(super) struct Move {
 pub(super) struct Plan {
     moves: Vec<Move>,
     policies: BTreeMap<u32, Vec<String>>,
-    restored: i128,
+    arrival_boundary: Option<i64>,
+    legacy_restored: Option<i128>,
 }
 
 /// Clears the progress and pending receipts for a new restore.
@@ -107,20 +123,35 @@ pub(super) fn clear_empty(
     Ok(())
 }
 
-/// Refuses use of an empty record only if release emptied it.
-pub(crate) fn check_empty(
+/// Returns whether release emptied the record and it remains empty.
+pub(crate) fn is_released_empty(
     db: &OptimisticTransactionDB,
     tx: &txn::Txn<'_>,
     kind: &[u8],
     id: &[u8],
     empty: bool,
+) -> Result<bool> {
+    Ok(empty
+        && txn::get_for_update(tx, &sensor_confirmation::meta(db)?, &empty_key(kind, id))?
+            .is_some())
+}
+
+/// Refuses changes to a planned sensor until release finishes.
+pub(super) fn check_node_change(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+    names: impl Iterator<Item = impl AsRef<str>>,
 ) -> Result<()> {
-    if empty {
-        ensure!(
-            txn::get_for_update(tx, &sensor_confirmation::meta(db)?, &empty_key(kind, id))?
-                .is_none(),
-            "sources removed by confirmation release must be replaced first"
-        );
+    let meta = sensor_confirmation::meta(db)?;
+    if let Some(value) = txn::get_for_update(tx, &meta, PLAN)? {
+        let plan: Plan = super::deserialize(&value)?;
+        for name in names {
+            ensure!(
+                !plan.moves.iter().any(|m| m.sensor == name.as_ref()),
+                "confirmation release is in progress for sensor {}",
+                name.as_ref()
+            );
+        }
     }
     Ok(())
 }
@@ -177,10 +208,20 @@ pub(super) fn begin(db: &OptimisticTransactionDB) -> Result<Option<Plan>> {
             .into_iter()
             .map(|p| (p.id, p.sensors))
             .collect();
+        let boundary = txn::get_for_update(tx, &meta, super::restore_record::ARRIVAL_BOUNDARY)?;
+        // Restores recorded before arrival boundaries existed retain their
+        // timestamp behavior; their exact ingestion boundary cannot be recovered.
+        let legacy_restored = boundary
+            .is_none()
+            .then_some(record.restored_at.as_nanosecond());
         let plan = Plan {
             moves,
             policies,
-            restored: record.restored_at.as_nanosecond(),
+            arrival_boundary: boundary
+                .map(|value| super::deserialize(&value))
+                .transpose()?
+                .flatten(),
+            legacy_restored,
         };
         txn::put(tx, &meta, PLAN, &super::serialize(&plan)?)?;
         Ok(Some(plan))
@@ -216,7 +257,7 @@ pub(crate) fn release(store: &Store) -> Result<()> {
         "restore changed during confirmation release"
     );
     if !plan.moves.is_empty() {
-        events.remove_restored(plan.restored, |record| {
+        events.remove_restored(plan.arrival_boundary, plan.legacy_restored, |record| {
             let event = record.event();
             let end = match &event.target {
                 review_protocol::types::Target::RawEvent { time, .. } => *time,
@@ -290,6 +331,7 @@ pub(crate) fn release(store: &Store) -> Result<()> {
             policy.sensors.retain(|s| !sensors.contains(s));
             if before != policy.sensors.len() {
                 if policy.sensors.is_empty() {
+                    empty.insert(policy.id);
                     policy.assignee = None;
                     txn::put(
                         tx,
@@ -299,14 +341,6 @@ pub(crate) fn release(store: &Store) -> Result<()> {
                     )?;
                 }
                 policies.put_row(tx, &policy)?;
-            }
-            if policy.sensors.is_empty()
-                && plan
-                    .policies
-                    .get(&policy.id)
-                    .is_some_and(|s| s.iter().any(|s| sensors.contains(s)))
-            {
-                empty.insert(policy.id);
             }
         }
         #[cfg(test)]
@@ -321,7 +355,7 @@ pub(crate) fn release(store: &Store) -> Result<()> {
             };
             let original = d.clone();
             d.sources.retain(|s| !removed(s));
-            d.definition = clean_text(&d.definition, &removed);
+            d.definition = clean_text(&d.definition, &removed)?;
             if d != original {
                 if d.sources.is_empty()
                     && (!original.sources.is_empty() || original.definition != d.definition)
@@ -401,7 +435,7 @@ fn clean_agents(
         let mut new = stored.clone();
         for slot in [&mut new.config, &mut new.draft] {
             if let Some(config) = slot {
-                let text = clean_text(config.as_ref(), removed);
+                let text = clean_text(config.as_ref(), removed)?;
                 if text != config.as_ref() {
                     *slot = Some(crate::AgentConfig::try_from(text)?);
                 }
@@ -419,13 +453,21 @@ fn clean_agents(
     Ok(())
 }
 
-fn clean_text(text: &str, removed: &impl Fn(&str) -> bool) -> String {
-    crate::detection_model::remove_sources(text, removed)
+fn clean_text(text: &str, removed: &impl Fn(&str) -> bool) -> Result<String> {
+    let cleaned = crate::detection_model::remove_sources(text, removed);
+    if cleaned != text {
+        cleaned
+            .parse::<toml::Table>()
+            .context("validating TOML after removing sources")?;
+    }
+    Ok(cleaned)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    fn clean_text(text: &str, removed: &impl Fn(&str) -> bool) -> String {
+        super::clean_text(text, removed).unwrap()
+    }
 
     #[test]
     fn cleans_every_toml_container_and_preserves_other_detectors() {
@@ -452,6 +494,10 @@ mod tests {
             "time_series_sources=['42','43']\ntime_series_policies={42={sensors=['piglet.moved']},43={sensors=['piglet.moved','keep']}}",
             "sources=['piglet.moved','keep']\n[extra]\nvalue='unchanged'",
             "sources=['keep', 'piglet.moved',]",
+            "sources=['keep' # a, b\n, 'piglet.moved']",
+            "sources=['keep' # a, b\n, 'piglet.moved',]",
+            "[[detectors]]\nid=1\nsources=['keep' # a, b\n, 'piglet.moved']",
+            "sources=['keep' # a, b\n, 'piglet.moved', 'piglet.moved']",
             "detectors=[{id=1,sources=['keep'],source_sensors.42=['piglet.moved'],source_sensors.43=['piglet.moved','keep']}]",
             "sources=['piglet.moved', 'keep', 'piglet.moved']",
             "sources=['piglet.moved',]",

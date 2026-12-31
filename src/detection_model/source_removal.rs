@@ -127,10 +127,7 @@ fn remove_entries(entries: &[(Range<usize>, bool)], document: &str, edits: &mut 
             first.start..entries[end].0.start
         } else if start > 0 {
             let previous = &entries[start - 1].0;
-            let comma = document
-                .get(previous.end..first.start)
-                .and_then(|s| s.find(','))
-                .map_or(first.start, |n| previous.end + n);
+            let comma = skip_trivia(document, previous.end);
             comma..last.end
         } else {
             first.start..last.end

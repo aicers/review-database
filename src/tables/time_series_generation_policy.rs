@@ -804,7 +804,9 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// generator's `giganto_name` is non-empty and equals `data_store`.
     /// Returns an error, and changes nothing, if the database operation
     /// fails, or if confirmation release left the policy without sensors. The
-    /// latter is checked after `Draft` and before `NotTimeSeriesGenerator`.
+    /// latter returns [`crate::ConfirmationSourcesRemoved::Policy`], checked
+    /// after `Draft` and before
+    /// `NotTimeSeriesGenerator`.
     pub fn assign(&self, id: u32, assignee: Option<&ModelInstance>, fix: bool) -> Result<()> {
         let db = self.indexed_map.db();
         let nodes = NodeTable::open(db).context("node table must be present")?;
@@ -826,13 +828,15 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
             if policy.state == PolicyState::Draft && !fix {
                 return Err(TimeSeriesGenerationPolicyError::Draft { id }.into());
             }
-            super::confirmation_release::check_empty(
+            if super::confirmation_release::is_released_empty(
                 db,
                 txn,
                 b"policy",
                 &id.to_be_bytes(),
                 policy.sensors.is_empty(),
-            )?;
+            )? {
+                return Err(crate::ConfirmationSourcesRemoved::Policy { id }.into());
+            }
             let agent_key = engine_instance_key(assignee.node_id, &assignee.agent_key);
             let stored = txn
                 .get_for_update_cf(agents.cf, &agent_key, EXCLUSIVE)
@@ -5335,17 +5339,47 @@ mod test {
                 .contains(&format!("'{assigned}'"))
         );
         f.store.fail_run(run.run.id, "test completed").unwrap();
-        assert!(f.store.start_training_run("a-series").is_err());
+        assert!(matches!(
+            f.store
+                .start_training_run("a-series")
+                .unwrap_err()
+                .downcast_ref::<crate::ConfirmationSourcesRemoved>(),
+            Some(crate::ConfirmationSourcesRemoved::Definition { .. })
+        ));
+        let d = f.store.training_definition("b-multi").unwrap().unwrap();
+        f.store
+            .update_training_definition(
+                "b-multi",
+                crate::TrainingDefinitionUpdate {
+                    method: d.method,
+                    raw_event_kind: "process_create".into(),
+                    log_kind: None,
+                    sources: Vec::new(),
+                    indicator: d.indicator,
+                    clustering_model_type: crate::ClusteringModelTypeRef::Catalog {
+                        id: "process_command_line_windows".into(),
+                        version: 1,
+                    },
+                    definition: "endpoint_scope='all'\nos_family='windows'".into(),
+                },
+            )
+            .unwrap();
+        let endpoint_run = f.store.start_training_run("b-multi").unwrap();
+        f.store
+            .fail_run(endpoint_run.run.id, "test completed")
+            .unwrap();
         for original in before {
             let mut expected = original.clone();
             expected.sensors.clear();
             expected.assignee = None;
             assert_eq!(f.policy(original.id), expected);
-            assert!(
+            assert!(matches!(
                 f.table()
                     .assign(original.id, Some(&f.generator()), true)
-                    .is_err()
-            );
+                    .unwrap_err()
+                    .downcast_ref::<crate::ConfirmationSourcesRemoved>(),
+                Some(crate::ConfirmationSourcesRemoved::Policy { .. })
+            ));
         }
         assert_eq!(
             f.store
@@ -5447,173 +5481,195 @@ mod test {
     #[test]
     #[allow(clippy::too_many_lines)] // Compare cross-customer documents and definitions in one release.
     fn release_cleans_foreign_hog_policies_and_mixed_training_sources() {
-        let f = setup();
-        let empty = f
-            .table()
-            .insert(NewTimeSeriesGenerationPolicy {
-                customer_id: OTHER_CUSTOMER,
-                ..shipped_input("foreign-empty", "server_daily_rdp")
-            })
-            .unwrap();
-        let mixed = f
-            .table()
-            .insert(NewTimeSeriesGenerationPolicy {
-                customer_id: OTHER_CUSTOMER,
-                sensors: vec![SENSOR_NAME.to_string(), OTHER_SENSOR_NAME.to_string()],
-                ..shipped_input("foreign-mixed", "server_daily_rdp")
-            })
-            .unwrap();
-        let document = crate::complete_engine_document(
-            AgentKind::SemiSupervised,
-            &sources(&[empty, mixed]),
-            &|_| None,
-            &|id| f.table().get_by_id(id).unwrap(),
-            crate::CompletionMode::Apply,
-        )
-        .unwrap();
-        set_hog(&f, f.other_node, Some(&document), Some(&document));
-        let unaffected_document = sources(&[]);
-        set_hog(
-            &f,
-            f.node,
-            Some(&unaffected_document),
-            Some(&unaffected_document),
-        );
-        let unaffected = stored_hog(&f);
-        let unaffected_revision = f.store.config_revision(&instance(f.node, HOG)).unwrap();
-        let hog = instance(f.other_node, HOG);
-        let revision = f.store.config_revision(&hog).unwrap().unwrap();
-        let mixed_before = f.policy(mixed);
-        let untouched = f
-            .store
-            .agents_map()
-            .get(f.node, GENERATOR)
-            .unwrap()
-            .unwrap();
-        define(
-            &f,
-            "mixed-sensors",
-            ModelMethod::Multidimension,
-            SENSOR_NAME,
-        );
-        define(
-            &f,
-            "mixed-policies",
-            ModelMethod::Timeseries,
-            &empty.to_string(),
-        );
-        define(&f, "endpoint", ModelMethod::Multidimension, "unused");
-        super::super::txn::write(f.store.states.db(), |tx| {
-            let definitions = f.store.states.training_definitions();
-            for (name, sources, text) in [
-                (
-                    "mixed-sensors",
-                    vec![SENSOR_NAME.to_string(), OTHER_SENSOR_NAME.to_string()],
-                    format!("sources=['{SENSOR_NAME}','{OTHER_SENSOR_NAME}']\neps=5.0 # keep\n"),
-                ),
-                (
-                    "mixed-policies",
-                    vec![empty.to_string(), mixed.to_string()],
-                    format!("sources=['{empty}','{mixed}']\neps=5.0 # keep\n"),
-                ),
-                (
-                    "endpoint",
-                    Vec::new(),
-                    "endpoint_scope='all'\nos_family='windows'\n".to_string(),
-                ),
-            ] {
-                let mut definition = definitions.get_for_update(tx, name)?.unwrap();
-                definition.customer_id = OTHER_CUSTOMER;
-                definition.sources = sources;
-                definition.definition = text;
-                if name == "endpoint" {
-                    definition.raw_event_kind = "process_create".to_string();
-                }
-                definitions.put(tx, &definition)?;
+        for created_late in [false, true] {
+            let f = setup();
+            let existing = (!created_late).then(|| {
+                f.table()
+                    .insert(NewTimeSeriesGenerationPolicy {
+                        customer_id: OTHER_CUSTOMER,
+                        sensors: vec![OTHER_SENSOR_NAME.to_string()],
+                        ..shipped_input("foreign-empty", "server_daily_rdp")
+                    })
+                    .unwrap()
+            });
+            let timestamp = jiff::Timestamp::UNIX_EPOCH;
+            f.store.record_restore(timestamp, timestamp).unwrap();
+            for confirmation in f.store.sensor_confirmations().unwrap() {
+                f.store
+                    .answer_sensor(
+                        &confirmation.sensor,
+                        if confirmation.sensor == SENSOR_NAME {
+                            crate::SensorAnswer::Moved(None)
+                        } else {
+                            crate::SensorAnswer::Correct
+                        },
+                    )
+                    .unwrap();
             }
-            Ok(())
-        })
-        .unwrap();
-        let endpoint = f.store.training_definition("endpoint").unwrap().unwrap();
-        let timestamp = jiff::Timestamp::UNIX_EPOCH;
-        f.store.record_restore(timestamp, timestamp).unwrap();
-        for confirmation in f.store.sensor_confirmations().unwrap() {
-            f.store
-                .answer_sensor(
-                    &confirmation.sensor,
-                    if confirmation.sensor == SENSOR_NAME {
-                        crate::SensorAnswer::Moved(None)
-                    } else {
-                        crate::SensorAnswer::Correct
-                    },
-                )
+            super::super::confirmation_release::begin(f.store.states.db()).unwrap();
+            let empty = if let Some(id) = existing {
+                let old = TimeSeriesGenerationPolicyUpdate::from(f.policy(id));
+                let mut new = old.clone();
+                new.sensors = vec![SENSOR_NAME.to_string()];
+                f.table().update(id, &old, &new).unwrap();
+                id
+            } else {
+                f.table()
+                    .insert(NewTimeSeriesGenerationPolicy {
+                        customer_id: OTHER_CUSTOMER,
+                        ..shipped_input("foreign-empty", "server_daily_rdp")
+                    })
+                    .unwrap()
+            };
+            let mixed = f
+                .table()
+                .insert(NewTimeSeriesGenerationPolicy {
+                    customer_id: OTHER_CUSTOMER,
+                    sensors: vec![SENSOR_NAME.to_string(), OTHER_SENSOR_NAME.to_string()],
+                    ..shipped_input("foreign-mixed", "server_daily_rdp")
+                })
                 .unwrap();
-        }
-        f.store.release_confirmation_mode().unwrap();
-        assert_eq!(f.policy(empty).sensors, Vec::<String>::new());
-        let mut expected = mixed_before;
-        expected.sensors = vec![OTHER_SENSOR_NAME.to_string()];
-        assert_eq!(f.policy(mixed), expected);
-        let cleaned = f
-            .store
-            .agents_map()
-            .get(f.other_node, HOG)
-            .unwrap()
+            let document = crate::complete_engine_document(
+                AgentKind::SemiSupervised,
+                &sources(&[empty, mixed]),
+                &|_| None,
+                &|id| f.table().get_by_id(id).unwrap(),
+                crate::CompletionMode::Apply,
+            )
             .unwrap();
-        for config in [cleaned.config, cleaned.draft] {
-            let text = config.unwrap();
-            let value: toml::Table = text.as_ref().parse().unwrap();
-            assert_eq!(
-                value["time_series_sources"].as_array().unwrap(),
-                &[toml::Value::String(mixed.to_string())]
+            set_hog(&f, f.other_node, Some(&document), Some(&document));
+            let unaffected_document = sources(&[]);
+            set_hog(
+                &f,
+                f.node,
+                Some(&unaffected_document),
+                Some(&unaffected_document),
             );
-            assert!(
-                value["time_series_policies"]
-                    .get(empty.to_string().as_str())
-                    .is_none()
-            );
-            assert_eq!(
-                value["time_series_policies"][mixed.to_string().as_str()]["sensors"]
-                    .as_array()
-                    .unwrap(),
-                &[toml::Value::String(OTHER_SENSOR_NAME.to_string())]
-            );
-        }
-        assert!(f.store.config_revision(&hog).unwrap().unwrap() > revision);
-        for (name, source) in [
-            ("mixed-sensors", OTHER_SENSOR_NAME.to_string()),
-            ("mixed-policies", mixed.to_string()),
-        ] {
-            let definition = f.store.training_definition(name).unwrap().unwrap();
-            assert_eq!(definition.sources, [source]);
-            assert!(definition.definition.ends_with("eps=5.0 # keep\n"));
-            assert!(!definition.definition.contains(SENSOR_NAME));
-            let run = f.store.start_training_run(name).unwrap();
-            f.store.fail_run(run.run.id, "test completed").unwrap();
-        }
-        assert_eq!(
-            f.store.training_definition("endpoint").unwrap().unwrap(),
-            endpoint
-        );
-        let run = f.store.start_training_run("endpoint").unwrap();
-        f.store.fail_run(run.run.id, "test completed").unwrap();
-        assert_eq!(
-            f.store
+            let unaffected = stored_hog(&f);
+            let unaffected_revision = f.store.config_revision(&instance(f.node, HOG)).unwrap();
+            let hog = instance(f.other_node, HOG);
+            let revision = f.store.config_revision(&hog).unwrap().unwrap();
+            let mixed_before = f.policy(mixed);
+            let untouched = f
+                .store
                 .agents_map()
                 .get(f.node, GENERATOR)
                 .unwrap()
-                .unwrap(),
-            untouched
-        );
-        assert_eq!(stored_hog(&f), unaffected);
-        assert_eq!(
-            f.store.config_revision(&instance(f.node, HOG)).unwrap(),
-            unaffected_revision
-        );
-        let revision = f.store.config_revision(&hog).unwrap();
-        f.store.release_confirmation_mode().unwrap();
-        assert_eq!(f.store.config_revision(&hog).unwrap(), revision);
+                .unwrap();
+            define(
+                &f,
+                "mixed-sensors",
+                ModelMethod::Multidimension,
+                SENSOR_NAME,
+            );
+            define(
+                &f,
+                "mixed-policies",
+                ModelMethod::Timeseries,
+                &empty.to_string(),
+            );
+            define(&f, "endpoint", ModelMethod::Multidimension, "unused");
+            super::super::txn::write(f.store.states.db(), |tx| {
+                let definitions = f.store.states.training_definitions();
+                for (name, sources, text) in [
+                    (
+                        "mixed-sensors",
+                        vec![SENSOR_NAME.to_string(), OTHER_SENSOR_NAME.to_string()],
+                        format!(
+                            "sources=['{SENSOR_NAME}','{OTHER_SENSOR_NAME}']\neps=5.0 # keep\n"
+                        ),
+                    ),
+                    (
+                        "mixed-policies",
+                        vec![empty.to_string(), mixed.to_string()],
+                        format!("sources=['{empty}','{mixed}']\neps=5.0 # keep\n"),
+                    ),
+                    (
+                        "endpoint",
+                        Vec::new(),
+                        "endpoint_scope='all'\nos_family='windows'\n".to_string(),
+                    ),
+                ] {
+                    let mut definition = definitions.get_for_update(tx, name)?.unwrap();
+                    definition.customer_id = OTHER_CUSTOMER;
+                    definition.sources = sources;
+                    definition.definition = text;
+                    if name == "endpoint" {
+                        definition.raw_event_kind = "process_create".to_string();
+                    }
+                    definitions.put(tx, &definition)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let endpoint = f.store.training_definition("endpoint").unwrap().unwrap();
+            f.store.release_confirmation_mode().unwrap();
+            assert_eq!(f.policy(empty).sensors, Vec::<String>::new());
+            let mut expected = mixed_before;
+            expected.sensors = vec![OTHER_SENSOR_NAME.to_string()];
+            assert_eq!(f.policy(mixed), expected);
+            let cleaned = f
+                .store
+                .agents_map()
+                .get(f.other_node, HOG)
+                .unwrap()
+                .unwrap();
+            for config in [cleaned.config, cleaned.draft] {
+                let text = config.unwrap();
+                let value: toml::Table = text.as_ref().parse().unwrap();
+                assert_eq!(
+                    value["time_series_sources"].as_array().unwrap(),
+                    &[toml::Value::String(mixed.to_string())]
+                );
+                assert!(
+                    value["time_series_policies"]
+                        .get(empty.to_string().as_str())
+                        .is_none()
+                );
+                assert_eq!(
+                    value["time_series_policies"][mixed.to_string().as_str()]["sensors"]
+                        .as_array()
+                        .unwrap(),
+                    &[toml::Value::String(OTHER_SENSOR_NAME.to_string())]
+                );
+            }
+            assert!(f.store.config_revision(&hog).unwrap().unwrap() > revision);
+            for (name, source) in [
+                ("mixed-sensors", OTHER_SENSOR_NAME.to_string()),
+                ("mixed-policies", mixed.to_string()),
+            ] {
+                let definition = f.store.training_definition(name).unwrap().unwrap();
+                assert_eq!(definition.sources, [source]);
+                assert!(definition.definition.ends_with("eps=5.0 # keep\n"));
+                assert!(!definition.definition.contains(SENSOR_NAME));
+                let run = f.store.start_training_run(name).unwrap();
+                f.store.fail_run(run.run.id, "test completed").unwrap();
+            }
+            assert_eq!(
+                f.store.training_definition("endpoint").unwrap().unwrap(),
+                endpoint
+            );
+            let run = f.store.start_training_run("endpoint").unwrap();
+            f.store.fail_run(run.run.id, "test completed").unwrap();
+            assert_eq!(
+                f.store
+                    .agents_map()
+                    .get(f.node, GENERATOR)
+                    .unwrap()
+                    .unwrap(),
+                untouched
+            );
+            assert_eq!(stored_hog(&f), unaffected);
+            assert_eq!(
+                f.store.config_revision(&instance(f.node, HOG)).unwrap(),
+                unaffected_revision
+            );
+            let revision = f.store.config_revision(&hog).unwrap();
+            f.store.release_confirmation_mode().unwrap();
+            assert_eq!(f.store.config_revision(&hog).unwrap(), revision);
+        }
     }
+
     #[test]
     fn empty_records_in_a_never_restored_store_keep_their_existing_behavior() {
         let f = setup();

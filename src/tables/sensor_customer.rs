@@ -228,6 +228,7 @@ pub(super) struct SensorChanges {
 
 /// What the applied profile and the agents of a node say about a sensor name,
 /// before or after a write of the node.
+#[derive(Eq, PartialEq)]
 pub(super) struct SensorHost {
     /// The sensor name of the hostname, whether or not the node gives it.
     pub(super) name: String,
@@ -806,6 +807,13 @@ impl<'d> SensorCustomerTable<'d> {
         removed: bool,
         now: impl Fn() -> Result<i64>,
     ) -> Result<SensorChanges> {
+        if removed || before != after {
+            super::confirmation_release::check_node_change(
+                self.map.db,
+                txn,
+                before.into_iter().chain(after).map(|host| &host.name),
+            )?;
+        }
         if let Some(changes) = self.record_marked(txn, node_id, after, removed, &now)? {
             return Ok(changes);
         }

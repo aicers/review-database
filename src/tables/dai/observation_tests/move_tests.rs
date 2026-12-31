@@ -1732,6 +1732,7 @@ fn returning_to_a_marked_name_restarts_dai_at_the_preserved_move_time() {
                     f.db(),
                     jiff::Timestamp::from_nanosecond(i128::from(at(32))).unwrap(),
                     jiff::Timestamp::from_nanosecond(i128::from(MOVE)).unwrap(),
+                    None,
                 )
                 .unwrap();
                 f.dai()
