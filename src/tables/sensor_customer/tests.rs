@@ -2090,6 +2090,53 @@ fn confirmation_state_survives_reopening_and_corruption_is_an_error() {
 }
 
 #[test]
+fn corrupt_name_reuse_state_refuses_writes_without_changing_the_mark() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    f.mark("h", Some(200));
+    f.rename(300, id, "");
+    let meta = super::super::sensor_confirmation::meta(f.table().map.db).unwrap();
+    let marks = meta
+        .get(b"sensor ownership marks")
+        .unwrap()
+        .unwrap()
+        .as_ref()
+        .to_vec();
+    meta.put(b"reused inactive sensor names", b"broken")
+        .unwrap();
+    let f = f.reopen();
+    let before = f.stored(id);
+    let history = f.history("h");
+    let (old, new) = f.edited(id, |n| n.profile = Some(profile_of(B, "h")));
+    let error = f.nodes(400).update(id, &old, &new).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("cannot decode sensor confirmation state"),
+        "{error:#}"
+    );
+    let mut other = node(B, "h");
+    other.name = "temporary".into();
+    let error = f.nodes(400).put(&other).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("cannot decode sensor confirmation state"),
+        "{error:#}"
+    );
+    assert_eq!(f.stored(id), before);
+    assert_eq!(f.history("h"), history);
+    let meta = super::super::sensor_confirmation::meta(f.table().map.db).unwrap();
+    assert_eq!(
+        meta.get(b"sensor ownership marks")
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        marks
+    );
+    meta.delete(b"reused inactive sensor names").unwrap();
+    let f = f.reopen();
+    f.move_and_rename(500, id, B, "h");
+    assert_eq!(f.parts(B, "h"), [(200, i64::MAX)]);
+}
+
+#[test]
 fn marking_legacy_sensors_preserves_time_before_the_boundary() {
     let f = Fixture::new();
     let id = f.put_before_the_table(&node(A, "h"));

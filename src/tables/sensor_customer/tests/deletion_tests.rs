@@ -111,6 +111,25 @@ impl Fixture {
 }
 
 #[test]
+fn a_refused_name_reuse_does_not_limit_a_marked_nodes_return() {
+    let f = Fixture::new();
+    let id = f.put(100, &node(A, "h"));
+    f.mark("h", Some(200));
+    f.rename(300, id, "");
+    f.job(B);
+    let mut other = node(B, "h");
+    other.name = "temporary".into();
+    assert_refused(f.try_put(350, &other), B, "h");
+    let f = f.reopen();
+    assert_eq!(f.owners("h", 200..600), [(200, 600, None)]);
+    f.rename(400, id, "h");
+    f.move_to(500, id, C);
+    let f = f.reopen();
+    assert_eq!(f.parts(C, "h"), [(200, i64::MAX)]);
+    assert_eq!(f.parts(B, "h"), []);
+}
+
+#[test]
 fn a_job_holds_exactly_the_periods_of_its_customer() {
     for how in MOVES {
         let f = Fixture::new();
