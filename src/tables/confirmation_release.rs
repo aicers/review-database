@@ -11,7 +11,10 @@ use crate::{
 };
 
 pub(super) const PLAN: &[u8] = b"sensor confirmation release";
-const RECEIVED: &[u8] = b"confirmation pending receipts";
+const GENERATION: &[u8] = b"confirmation restore generation";
+const RECEIPT_GUARD: &[u8] = b"confirmation pending guard/";
+const POLICY_SENSORS: &[u8] = b"confirmation former policy sensors";
+const RECEIPTS_PER_TRANSACTION: usize = 500;
 const RECEIPT_PREFIX: &[u8] = b"confirmation pending receipt/";
 const EMPTY: &[u8] = b"confirmation empty sources/";
 
@@ -55,20 +58,40 @@ pub(super) struct Plan {
     arrival_boundary: Option<i64>,
 }
 
-/// Clears the progress and pending receipts for a new restore.
+/// Clears release progress and former policy sensors, leaving receipts for batched cleanup.
 pub(super) fn reset(db: &OptimisticTransactionDB, tx: &txn::Txn<'_>) -> Result<()> {
     let meta = sensor_confirmation::meta(db)?;
     txn::delete(tx, &meta, PLAN)?;
-    for key in received_keys(db, tx)? {
-        txn::delete(tx, &meta, &[RECEIPT_PREFIX, &key].concat())?;
-    }
-    txn::delete(tx, &meta, RECEIVED)
+    txn::delete(tx, &meta, POLICY_SENSORS)
 }
 
-/// Records receipt in this restore without changing the pending row format.
+/// Starts a fresh receipt namespace without scanning the previous restore's receipts.
+pub(super) fn new_restore(db: &OptimisticTransactionDB, tx: &txn::Txn<'_>) -> Result<()> {
+    reset(db, tx)?;
+    let meta = sensor_confirmation::meta(db)?;
+    let next = generation(db, tx)?
+        .checked_add(1)
+        .context("restore generation exhausted")?;
+    txn::put(tx, &meta, GENERATION, &super::serialize(&next)?)
+}
+
+fn generation(db: &OptimisticTransactionDB, tx: &txn::Txn<'_>) -> Result<u64> {
+    sensor_confirmation::decode(txn::get_for_update(
+        tx,
+        &sensor_confirmation::meta(db)?,
+        GENERATION,
+    )?)
+}
+
+fn receipt_prefix(generation: u64) -> Vec<u8> {
+    [RECEIPT_PREFIX, &generation.to_be_bytes()].concat()
+}
+
+/// Records a receipt only after the caller has found a pending row after upsert.
 pub(super) fn received_pending(
     db: &OptimisticTransactionDB,
     tx: &txn::Txn<'_>,
+    sensor: &str,
     key: &[u8],
 ) -> Result<()> {
     let meta = sensor_confirmation::meta(db)?;
@@ -77,30 +100,143 @@ pub(super) fn received_pending(
     };
     let record: super::RestoreRecord = super::deserialize(&value)?;
     if record.confirmation_mode {
-        // The common guard closes the receipt scan's phantom gap. Keeping
-        // one key per pending row avoids copying every prior receipt on each send.
-        txn::get_for_update(tx, &meta, RECEIVED)?;
-        txn::put(tx, &meta, RECEIVED, b"")?;
-        txn::put(tx, &meta, &[RECEIPT_PREFIX, key].concat(), b"")?;
+        // Only a moved sensor's arrivals can invalidate the final receipt scan.
+        let guard = [
+            RECEIPT_GUARD,
+            &super::senta_endpoint::KeyWriter::default()
+                .str(sensor)
+                .finish(),
+        ]
+        .concat();
+        txn::get_for_update(tx, &meta, &guard)?;
+        txn::put(tx, &meta, &guard, b"")?;
+        txn::put(
+            tx,
+            &meta,
+            &[&receipt_prefix(generation(db, tx)?), key].concat(),
+            b"",
+        )?;
     }
     Ok(())
 }
 
-fn received_keys(db: &OptimisticTransactionDB, tx: &txn::Txn<'_>) -> Result<BTreeSet<Vec<u8>>> {
+/// Removes the current restore's receipt together with its pending row.
+pub(super) fn removed_pending(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+    key: &[u8],
+) -> Result<()> {
     let meta = sensor_confirmation::meta(db)?;
-    txn::get_for_update(tx, &meta, RECEIVED)?;
+    let receipt = [&receipt_prefix(generation(db, tx)?), key].concat();
+    // Avoid writing anything extra for ordinary observations outside the mode.
+    if txn::get_for_update(tx, &meta, &receipt)?.is_some() {
+        txn::delete(tx, &meta, &receipt)?;
+    }
+    Ok(())
+}
+
+fn received_keys(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+    moves: &[Move],
+) -> Result<BTreeSet<Vec<u8>>> {
+    let meta = sensor_confirmation::meta(db)?;
+    let namespace = receipt_prefix(generation(db, tx)?);
     let mut keys = BTreeSet::new();
-    for row in tx.iterator_cf(
-        meta.cf,
-        IteratorMode::From(RECEIPT_PREFIX, rocksdb::Direction::Forward),
-    ) {
-        let (key, _) = row.context("reading pending observation receipts")?;
-        let Some(pending) = key.strip_prefix(RECEIPT_PREFIX) else {
-            break;
-        };
-        keys.insert(pending.to_vec());
+    for sensor in moves.iter().map(|m| &m.sensor).collect::<BTreeSet<_>>() {
+        let sensor = super::senta_endpoint::KeyWriter::default()
+            .str(sensor)
+            .finish();
+        txn::get_for_update(tx, &meta, &[RECEIPT_GUARD, &sensor].concat())?;
+        let prefix = [&namespace, sensor.as_slice()].concat();
+        for row in tx.iterator_cf(
+            meta.cf,
+            IteratorMode::From(&prefix, rocksdb::Direction::Forward),
+        ) {
+            let (key, _) = row.context("reading pending observation receipts")?;
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            keys.insert(key[namespace.len()..].to_vec());
+            txn::delete(tx, &meta, &key)?;
+        }
     }
     Ok(keys)
+}
+
+/// Deletes stale receipts in independent bounded transactions, including on startup in the mode.
+pub(crate) fn cleanup_receipts(db: &OptimisticTransactionDB) -> Result<()> {
+    let meta = sensor_confirmation::meta(db)?;
+    // Ordinary opens do not need to read restore metadata or commit a transaction.
+    let first = db
+        .iterator_cf(
+            meta.cf,
+            IteratorMode::From(RECEIPT_PREFIX, rocksdb::Direction::Forward),
+        )
+        .next()
+        .transpose()
+        .context("looking for stale observation receipts")?;
+    if first.is_none_or(|(key, _)| !key.starts_with(RECEIPT_PREFIX)) {
+        return Ok(());
+    }
+    let mut from = RECEIPT_PREFIX.to_vec();
+    loop {
+        let next = txn::write(db, |tx| {
+            let active = txn::get_for_update(tx, &meta, super::RESTORE_RECORD)?
+                .map(|v| super::deserialize::<super::RestoreRecord>(&v))
+                .transpose()?
+                .is_some_and(|r| r.confirmation_mode);
+            let current = receipt_prefix(generation(db, tx)?);
+            let mut last = None;
+            for row in tx
+                .iterator_cf(
+                    meta.cf,
+                    IteratorMode::From(&from, rocksdb::Direction::Forward),
+                )
+                .take(RECEIPTS_PER_TRANSACTION)
+            {
+                let (key, _) = row.context("reading stale observation receipts")?;
+                if !key.starts_with(RECEIPT_PREFIX) {
+                    break;
+                }
+                if !active || !key.starts_with(&current) {
+                    txn::delete(tx, &meta, &key)?;
+                }
+                last = Some([key.as_ref(), &[0]].concat());
+            }
+            Ok(last)
+        })?;
+        let Some(next) = next else {
+            break;
+        };
+        from = next;
+        #[cfg(test)]
+        checkpoint("receipt batch")?;
+    }
+    Ok(())
+}
+
+/// Keeps a policy's former sources in the restore that saw their removal.
+pub(super) fn remember_policy(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+    policy: &TimeSeriesGenerationPolicy,
+) -> Result<()> {
+    let meta = sensor_confirmation::meta(db)?;
+    let Some(value) = txn::get_for_update(tx, &meta, super::RESTORE_RECORD)? else {
+        return Ok(());
+    };
+    let record: super::RestoreRecord = super::deserialize(&value)?;
+    if record.confirmation_mode {
+        let mut former: BTreeMap<u32, BTreeSet<String>> =
+            sensor_confirmation::decode(txn::get_for_update(tx, &meta, POLICY_SENSORS)?)?;
+        former
+            .entry(policy.id)
+            .or_default()
+            .extend(policy.sensors.iter().cloned());
+        txn::put(tx, &meta, POLICY_SENSORS, &super::serialize(&former)?)?;
+    }
+    Ok(())
 }
 
 fn empty_key(kind: &[u8], id: &[u8]) -> Vec<u8> {
@@ -357,17 +493,18 @@ pub(crate) fn release(store: &Store) -> Result<()> {
     sync.set_sync(true);
     let plan = begin(db)?;
     let Some(plan) = plan else {
-        return Ok(());
+        return cleanup_receipts(db);
     };
     #[cfg(test)]
     checkpoint("plan")?;
     let events = store.events();
     // Ingestion commits under this lock, including the endpoint writer. Keep
     // it until the mode is off, so no arrival falls between deletion and release.
-    let _arrival = events.lock_arrival();
+    let arrival_guard = events.lock_arrival();
     // Another release may have finished while this caller waited for ingestion.
     if super::restore_record::read(db)?.is_none_or(|record| !record.confirmation_mode) {
-        return Ok(());
+        drop(arrival_guard);
+        return cleanup_receipts(db);
     }
     let frozen = super::serialize(&plan)?;
     ensure!(
@@ -382,15 +519,26 @@ pub(crate) fn release(store: &Store) -> Result<()> {
         // snapshot until the mode is off. Keep frozen sensors too, for policies
         // that lost them since planning.
         let mut policy_sensors = plan.policies.clone();
+        let snapshot = db.snapshot();
+        let former: BTreeMap<u32, BTreeSet<String>> = sensor_confirmation::decode(
+            snapshot
+                .get_cf(meta.cf, POLICY_SENSORS)
+                .context("reading former policy sensors")?,
+        )?;
+        for (id, sensors) in former {
+            policy_sensors.entry(id).or_default().extend(sensors);
+        }
         for policy in IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
             .context("policy table must exist")?
-            .scan_in_snapshot(&db.snapshot())?
+            .scan_in_snapshot(&snapshot)?
         {
             policy_sensors
                 .entry(policy.id)
                 .or_default()
                 .extend(policy.sensors);
         }
+        #[cfg(test)]
+        checkpoint("policy snapshot")?;
         events.remove_restored(plan.arrival_boundary, |record| {
             let event = record.event();
             let end = match &event.target {
@@ -406,18 +554,18 @@ pub(crate) fn release(store: &Store) -> Result<()> {
             } else {
                 end
             };
+            let sensors = event_sensors(event);
             plan.moves.iter().any(|m| {
                 record.stamp().customer_id == m.customer
                     && end.as_nanosecond() >= i128::from(m.time)
-                    && match event.sensor.as_deref() {
-                        Some(sensor) => sensor == m.sensor,
-                        None => event
-                            .detail
-                            .time_series_id()
-                            .and_then(|id| id.split('/').next()?.parse::<u32>().ok())
-                            .and_then(|id| policy_sensors.get(&id))
-                            .is_some_and(|sensors| sensors.contains(&m.sensor)),
-                    }
+                    && (sensors.contains(&m.sensor.as_str())
+                        || (event.sensor.is_none()
+                            && event
+                                .detail
+                                .time_series_id()
+                                .and_then(|id| id.split('/').next()?.parse::<u32>().ok())
+                                .and_then(|id| policy_sensors.get(&id))
+                                .is_some_and(|sensors| sensors.contains(&m.sensor))))
             })
         })?;
     }
@@ -533,7 +681,9 @@ pub(crate) fn release(store: &Store) -> Result<()> {
         }
         #[cfg(test)]
         checkpoint("documents")?;
-        let keys = received_keys(db, tx)?;
+        let keys = received_keys(db, tx, &plan.moves)?;
+        #[cfg(test)]
+        checkpoint("receipts")?;
         super::Dai::open(db)
             .context("DAI tables must exist")?
             .release_pending(tx, &plan.moves, &keys)?;
@@ -547,7 +697,123 @@ pub(crate) fn release(store: &Store) -> Result<()> {
             &super::serialize(&record)?,
         )?;
         reset(db, tx)
-    })
+    })?;
+    drop(arrival_guard);
+    #[cfg(test)]
+    checkpoint("mode off")?;
+    cleanup_receipts(db)
+}
+
+/// Returns every sensor explicitly named by an event, independent of the entry's time.
+#[allow(clippy::too_many_lines)] // Every detail variant must explicitly decide its sensors.
+fn event_sensors(event: &review_protocol::types::DetectionEvent) -> Vec<&str> {
+    use review_protocol::types::Detail;
+
+    let mut sensors: Vec<_> = event.sensor.as_deref().into_iter().collect();
+    match &event.detail {
+        Detail::EndpointTelemetryGap(detail) => {
+            sensors.push(&detail.network_sensor);
+        }
+        Detail::SourceConcentratedOutlier(detail) => {
+            sensors.extend(detail.representatives.iter().map(|r| r.sensor.as_str()));
+        }
+        Detail::ClusterNovelty(detail) => {
+            sensors.extend(detail.representatives.iter().map(|r| r.sensor.as_str()));
+        }
+        Detail::ClusterInflowSurge(detail) => {
+            sensors.extend(detail.representatives.iter().map(|r| r.sensor.as_str()));
+        }
+        Detail::EmergingPattern(detail) => {
+            sensors.extend(detail.representatives.iter().map(|r| r.sensor.as_str()));
+        }
+        Detail::NetworkPasswordSpray(detail) => {
+            sensors.extend(detail.servers.iter().map(|s| s.sensor.as_str()));
+        }
+        Detail::NetworkPasswordGuessing(detail) => {
+            sensors.extend(detail.servers.iter().map(|s| s.sensor.as_str()));
+        }
+        Detail::AccountEnumeration(detail) => {
+            sensors.extend(detail.servers.iter().map(|s| s.sensor.as_str()));
+        }
+        Detail::NetworkKerberoasting(detail) => {
+            sensors.extend(detail.servers.iter().map(|s| s.sensor.as_str()));
+        }
+        Detail::AsRepRoasting(detail) => {
+            sensors.extend(detail.servers.iter().map(|s| s.sensor.as_str()));
+        }
+        Detail::RogueIpv6Router(detail) => {
+            sensors.extend(detail.segments.iter().map(|s| s.sensor.as_str()));
+            sensors.extend(detail.learned.iter().map(|r| r.segment.sensor.as_str()));
+        }
+        Detail::Ipv6AddressConflict(detail) => {
+            sensors.push(&detail.segment.sensor);
+        }
+        Detail::RemoteFileEncryption(detail) => {
+            sensors.extend(detail.servers.iter().map(|s| s.sensor.as_str()));
+        }
+        Detail::CredentialStoreRead(detail) => {
+            sensors.extend(detail.servers.iter().map(|s| s.sensor.as_str()));
+        }
+        Detail::ReverseConnection(detail) => {
+            sensors.extend([
+                detail.inbound.sensor.as_str(),
+                detail.outbound.sensor.as_str(),
+            ]);
+        }
+        Detail::WatchlistMatch(_)
+        | Detail::CryptocurrencyMiningPool(_)
+        | Detail::LockyRansomware
+        | Detail::SuspiciousTlsTraffic
+        | Detail::PortScan(_)
+        | Detail::MultiHostPortScan(_)
+        | Detail::ExternalDdos(_)
+        | Detail::RdpBruteForce(_)
+        | Detail::FtpBruteForce(_)
+        | Detail::RepeatedHttpSessions(_)
+        | Detail::FtpPlainText
+        | Detail::LdapPlainText
+        | Detail::NonBrowser
+        | Detail::TorExitNode
+        | Detail::DomainGenerationAlgorithm
+        | Detail::DnsCovertChannel
+        | Detail::UnusualDestinationPattern(_)
+        | Detail::LabelDbMatch(_)
+        | Detail::FarOutlier(_)
+        | Detail::WindowOutlier(_)
+        | Detail::EtSignature(_)
+        | Detail::EtPolicySignature(_)
+        | Detail::SigmaSignature(_)
+        | Detail::ArpDhcpMismatch(_)
+        | Detail::RogueDhcpServer(_)
+        | Detail::ThreatFeedMatch(_)
+        | Detail::AgenticAttackSignature(_)
+        | Detail::AgenticAttackIndicator(_)
+        | Detail::HostLogonBruteForce(_)
+        | Detail::PasswordSpray(_)
+        | Detail::DefenderAlert(_)
+        | Detail::Kerberoasting(_)
+        | Detail::HostStateChange(_)
+        | Detail::RepeatedOutlier(_)
+        | Detail::EndpointVerdict(_)
+        | Detail::CustomerFirstSeenBinary(_)
+        | Detail::WindowClusterNovelty(_)
+        | Detail::WindowClusterShift(_)
+        | Detail::TimeOfWeekDeviation(_)
+        | Detail::TimeSeriesFirstSeen(_)
+        | Detail::ScenarioMatch(_)
+        | Detail::PolicyScenarioMatch(_)
+        | Detail::PeriodicConnections(_)
+        | Detail::LargeOutboundTransfer(_)
+        | Detail::NewDestinationUpload(_)
+        | Detail::RemoteExecutionFirstSeen(_)
+        | Detail::RemoteAdminFirstSeen(_)
+        | Detail::RemoteAdminFanOut(_)
+        | Detail::ListedAddressLogon(_)
+        | Detail::RoastedAccountLogon(_)
+        | Detail::SnortSignature(_)
+        | Detail::YaraSignature(_) => {}
+    }
+    sensors
 }
 
 fn clean_refs(refs: &mut EngineDocumentRefs, removed: &impl Fn(&str) -> bool) {

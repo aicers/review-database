@@ -1227,9 +1227,6 @@ impl Dai<'_> {
         let first = observation.first_seen;
         let last = observation.last_seen;
         let pending = pending_key(sensor, at.slot_start, kind, &hash, channel);
-        if !matches!(observation.body, DaiObservationBody::IpActivity { .. }) {
-            super::super::confirmation_release::received_pending(self.db, txn, &pending)?;
-        }
         let enqueued = if at.summary_only {
             self.upsert_summary(txn, at, &hash, observation)?
         } else {
@@ -1299,6 +1296,9 @@ impl Dai<'_> {
             }
             Self::put_row(txn, &self.pending, &key, &pending)?;
             self.lower_earliest_pending(txn, sensor, kind, at.slot_start)?;
+        }
+        if Self::get_row::<SeenRow>(txn, &self.pending, &pending)?.is_some() {
+            super::super::confirmation_release::received_pending(self.db, txn, sensor, &pending)?;
         }
         Ok(())
     }

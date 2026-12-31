@@ -2725,10 +2725,12 @@ fn release_refuses_all_unanswered_names_without_changing_ownership() {
 fn interrupted_release_freezes_answers_and_retries_after_reopening() {
     for step in [
         "plan",
+        "policy snapshot",
         "events",
         "marks",
         "policies",
         "documents",
+        "receipts",
         "pending",
     ] {
         let f = Fixture::new();

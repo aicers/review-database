@@ -752,6 +752,17 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
                 && stored.state == PolicyState::Draft
                 && old.verify(&stored)
             {
+                if stored
+                    .sensors
+                    .iter()
+                    .any(|sensor| !new.sensors.contains(sensor))
+                {
+                    super::confirmation_release::remember_policy(
+                        self.indexed_map.db(),
+                        txn,
+                        &stored,
+                    )?;
+                }
                 let kept = same_sensors(&new.sensors, &stored.sensors).then(|| stored.site.clone());
                 let updated = new.apply(stored)?;
                 check_spec(&updated, catalog)?;
@@ -925,7 +936,8 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     pub fn remove_unused(&self, id: u32) -> Result<Vec<u8>> {
         let db = self.indexed_map.db();
         self.write(|txn| {
-            self.policy_for_update(txn, id)?;
+            let policy = self.policy_for_update(txn, id)?;
+            super::confirmation_release::remember_policy(db, txn, &policy)?;
             let uses = uses_in_transaction(db, txn, id)?;
             if !uses.is_empty() {
                 return Err(TimeSeriesGenerationPolicyError::PolicyInUse(uses).into());
@@ -971,6 +983,9 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
             #[cfg(test)]
             super::run_hook(super::HookPoint::PolicyScan, db);
             for &id in &ids {
+                if let Some(policy) = self.get_by_id_in_transaction(id, txn)? {
+                    super::confirmation_release::remember_policy(db, txn, &policy)?;
+                }
                 if let Err(error) = self.indexed_map.deactivate_with_transaction(id, txn) {
                     // The ID is one the scan found, not the caller's: either
                     // somebody else deleted the policy since, or the index
@@ -5175,10 +5190,12 @@ mod test {
         for failure in [
             None,
             Some("plan"),
+            Some("policy snapshot"),
             Some("events"),
             Some("marks"),
             Some("policies"),
             Some("documents"),
+            Some("receipts"),
             Some("pending"),
         ] {
             verify_release_cleanup(failure);
@@ -5527,6 +5544,89 @@ mod test {
         super::super::txn::hook::assert_ran();
         assert_eq!(f.store.events().iter_forward().count(), 0);
         assert_eq!(f.policy(id).sensors, [OTHER_SENSOR_NAME]);
+    }
+
+    #[test]
+    fn release_keeps_policy_sources_removed_any_time_since_restore() {
+        for removal in [0, 1, 2] {
+            for planned in [false, true] {
+                let f = setup();
+                let id = f.insert("former");
+                let unrelated = f
+                    .table()
+                    .insert(policy_with_sensors("other", &[OTHER_SENSOR_NAME]))
+                    .unwrap();
+                let event = |id| header_less_window_outlier(&format!("{id}/192.0.2.1"));
+                let stamp = crate::event::fixture::stamp_of_customer(CUSTOMER);
+                let backup = f.store.events().put(&event(id), &stamp).unwrap();
+                release_answers(&f);
+                if planned {
+                    super::super::confirmation_release::begin(f.store.states.db()).unwrap();
+                }
+                // The event may arrive either before or after the policy changes.
+                let removed = f.store.events().put(&event(id), &stamp).unwrap();
+                match removal {
+                    0 => {
+                        let old = TimeSeriesGenerationPolicyUpdate::from(f.policy(id));
+                        let mut new = old.clone();
+                        new.sensors = vec![OTHER_SENSOR_NAME.to_string()];
+                        f.table().update(id, &old, &new).unwrap();
+                    }
+                    1 => {
+                        f.table().remove_unused(id).unwrap();
+                    }
+                    2 => {
+                        f.table().remove_customer_policies(CUSTOMER).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                let late = f.store.events().put(&event(id), &stamp).unwrap();
+                let kept = f.store.events().put(&event(unrelated), &stamp).unwrap();
+                let f = f.reopen();
+                super::super::confirmation_release::fail_at("policy snapshot");
+                assert!(f.store.release_confirmation_mode().is_err());
+                let f = f.reopen();
+                f.store.release_confirmation_mode().unwrap();
+                let keys: std::collections::BTreeSet<_> = f
+                    .store
+                    .events()
+                    .iter_forward()
+                    .map(|r| r.unwrap().0)
+                    .collect();
+                assert_eq!(keys, [backup, kept].into_iter().collect());
+                assert!(!keys.contains(&removed));
+                assert!(!keys.contains(&late));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_restore_does_not_reuse_former_policy_sources() {
+        for previous_restore in [false, true] {
+            let f = setup();
+            let id = f.insert("former");
+            if previous_restore {
+                release_answers(&f);
+            }
+            f.table().remove_unused(id).unwrap();
+            release_answers(&f);
+            let event = header_less_window_outlier(&format!("{id}/192.0.2.1"));
+            let key = f
+                .store
+                .events()
+                .put(&event, &crate::event::fixture::stamp_of_customer(CUSTOMER))
+                .unwrap();
+            let f = f.reopen();
+            f.store.release_confirmation_mode().unwrap();
+            assert_eq!(
+                f.store
+                    .events()
+                    .iter_forward()
+                    .map(|r| r.unwrap().0)
+                    .collect::<Vec<_>>(),
+                [key]
+            );
+        }
     }
 
     #[test]

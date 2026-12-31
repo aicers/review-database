@@ -1462,6 +1462,9 @@ impl<'d> Table<'d> {
         new: &Update,
         documents: &[EngineDocumentWrite],
     ) -> Result<()> {
+        if !documents.is_empty() {
+            super::confirmation_release::track_document_change(self.node.raw().db(), txn)?;
+        }
         let hostname = engine_hostname(new.profile.as_ref(), new.profile_draft.as_ref());
         for document in documents {
             let key = engine_instance::key(id, &document.agent_key);
@@ -2104,6 +2107,67 @@ impl IndexedMapUpdate for InnerUpdate {
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn references_written_alone_before_final_commit_are_rescanned() {
+        use crate::{EngineDetectorRef, EngineDocumentRefs};
+
+        let (_permit, store) = setup_store();
+        store.node_map().put(&host_address_node("moved")).unwrap();
+        let t = jiff::Timestamp::now();
+        store.record_restore(t, t).unwrap();
+        let confirmations = store.sensor_confirmations().unwrap();
+        let sensor = confirmations.first().unwrap().sensor.clone();
+        for c in confirmations {
+            store
+                .answer_sensor(&c.sensor, crate::SensorAnswer::Moved(None))
+                .unwrap();
+        }
+        let refs = EngineDocumentRefs {
+            detectors: vec![EngineDetectorRef {
+                id: 1,
+                model: "model".to_string(),
+                sources: vec![sensor],
+                endpoint_scope: None,
+                indicator: None,
+            }],
+        };
+        // The first transaction plans; the second has scanned all engine rows.
+        crate::tables::txn::hook::before_next_commit(move |_| {
+            crate::tables::txn::hook::before_next_commit(move |db| {
+                let table = Table::open(db).unwrap();
+                let update: Update =
+                    create_node(999, "refs-only", None, None, None, vec![], vec![]).into();
+                crate::tables::txn::write(db, |tx| {
+                    table.write_engine_documents(
+                        tx,
+                        999,
+                        &update,
+                        &[EngineDocumentWrite {
+                            agent_key: "engine".to_string(),
+                            applied: Some(refs.clone()),
+                            pending: Some(refs.clone()),
+                        }],
+                    )
+                })
+                .unwrap();
+            });
+        });
+        store.release_confirmation_mode().unwrap();
+        crate::tables::txn::hook::assert_ran();
+        let table = store.node_map();
+        assert!(table.agent.get(999, "engine").unwrap().is_none());
+        let row = table
+            .engine_instances
+            .get(&ModelInstance {
+                node_id: 999,
+                agent_key: "engine".to_string(),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.applied.detectors, Vec::new());
+        assert_eq!(row.pending.detectors, Vec::new());
+    }
+
     #[test]
     fn iteration_reports_corrupt_associated_agent() {
         let (_permit, store) = setup_store();

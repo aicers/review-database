@@ -93,7 +93,7 @@ fn segment(filled: bool) -> SegmentRef {
 
 /// Returns the details about accounts, with their lists and optional fields
 /// filled or empty.
-fn account_details(filled: bool) -> [Detail; 5] {
+pub(super) fn account_details(filled: bool) -> [Detail; 5] {
     let prefix = filled.then(|| ip("2001:db8:1:2::"));
     [
         Detail::NetworkPasswordSpray(NetworkPasswordSprayDetail {
@@ -190,7 +190,7 @@ fn account_details(filled: bool) -> [Detail; 5] {
     ]
 }
 
-fn router_detail(role: RouterRole, filled: bool) -> Detail {
+pub(super) fn router_detail(role: RouterRole, filled: bool) -> Detail {
     let learned = [RouterRole::Router, RouterRole::Dhcpv6Server]
         .into_iter()
         .zip([true, false])
@@ -228,7 +228,7 @@ fn router_detail(role: RouterRole, filled: bool) -> Detail {
     })
 }
 
-fn conflict_detail(filled: bool) -> Detail {
+pub(super) fn conflict_detail(filled: bool) -> Detail {
     Detail::Ipv6AddressConflict(Ipv6AddressConflictDetail {
         address: v6("2001:db8::1"),
         owner_mac: filled.then_some([2, 0, 0, 0, 0, 4]),

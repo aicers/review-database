@@ -75,7 +75,7 @@ fn legs(filled: bool) -> [ReverseConnectionLeg; 2] {
 
 /// Returns a detection about `host`, with its optional and empty values filled
 /// or not, and `others` as the related IPs after those of its own peers.
-fn event(
+pub(super) fn event(
     (host_addr, peer, inbound_peer): (&str, &str, Option<&str>),
     others: &[&str],
     result: ReverseConnectionResult,

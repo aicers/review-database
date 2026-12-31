@@ -673,6 +673,8 @@ impl<'d> Table<'d, Agent> {
         new: &Agent,
         customer: CustomerOf,
     ) -> Result<WrittenAgent> {
+        let revisions = self.revisions()?;
+        let prepared = revisions.prepare(txn, prior, new, customer)?;
         if matches!(
             new.kind,
             AgentKind::Unsupervised | AgentKind::SemiSupervised
@@ -681,8 +683,6 @@ impl<'d> Table<'d, Agent> {
         }) {
             super::confirmation_release::track_document_change(self.map.db, txn)?;
         }
-        let revisions = self.revisions()?;
-        let prepared = revisions.prepare(txn, prior, new, customer)?;
         if let Some(old) = moved_from {
             self.delete_with_transaction(&old.unique_key(), txn)?;
         }

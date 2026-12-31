@@ -332,6 +332,7 @@ impl Store {
         let db_path = path.join(DEFAULT_STATES);
         let backup_path = backup.join(DEFAULT_STATES);
         let states = StateDb::open(&db_path, backup_path)?;
+        tables::confirmation_release::cleanup_receipts(states.db())?;
         let pretrained = path.join(Self::DEFAULT_PRETRAINED);
         if let Err(e) = std::fs::create_dir_all(&pretrained)
             && e.kind() != io::ErrorKind::AlreadyExists
@@ -1658,9 +1659,16 @@ impl Store {
     /// deletes their earlier customer's detections and pending observations
     /// received since the restore that reach the move time. Finished training
     /// records are preserved. Invalid TOML text is kept, with references cleaned.
-    /// Sensorless time series detections use both the policies' sensors frozen
-    /// at release planning and their current sensors, including on retries.
-    /// A failed release keeps the mode on and can be repeated after reopening.
+    /// Sensorless time series detections use the policies' sensors frozen
+    /// at release planning, their current sensors, and sensors removed since restore.
+    /// Every sensor named by the event or its detail counts, even when other
+    /// sensors contributed too; representative times do not change its reach.
+    /// `ScenarioMatch` names no additional sensors. Engine-capped lists (including
+    /// servers, capped at 64) cannot identify sensors omitted by the producer.
+    /// Receipts left after the mode turns off are removed in batches of at most
+    /// 500, resumed at startup even if a new restore has turned the mode on.
+    /// A failure before final cleanup commits keeps the mode on; a failure during
+    /// receipt cleanup leaves it off. Either can be repeated after reopening.
     /// Changes to existing answers, node changes affecting moved sensors, and
     /// writes supplying moved sources to policies or training definitions are
     /// refused once a release has begun. A new unanswered sensor can receive its

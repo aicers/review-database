@@ -2995,10 +2995,12 @@ fn confirmation_release_keeps_backup_pending_and_deletes_received_and_merged_row
     let failures = [
         None,
         Some("plan"),
+        Some("policy snapshot"),
         Some("events"),
         Some("marks"),
         Some("policies"),
         Some("documents"),
+        Some("receipts"),
         Some("pending"),
     ];
     for (backup_in_mode, failure) in [false, true]
@@ -3228,4 +3230,257 @@ fn release_keeps_pending_for_a_different_customer_and_advances_cursors() {
         );
     }
     assert!(rows.iter().any(|r| r.0 == B && r.3.customer_id == OTHER));
+}
+
+fn confirmation_receipts(f: &Fixture) -> BTreeSet<Vec<u8>> {
+    let prefix = b"confirmation pending receipt/";
+    let map = Map::open(f.store.states.db(), super::super::META).unwrap();
+    f.store
+        .states
+        .db()
+        .iterator_cf(map.cf, rocksdb::IteratorMode::Start)
+        .map(Result::unwrap)
+        .filter_map(|(key, _)| key.strip_prefix(prefix).map(|key| key[8..].to_vec()))
+        .collect()
+}
+
+fn restore_for_receipts(f: &Fixture, moved: bool) {
+    let timestamp = jiff::Timestamp::from_nanosecond(i128::from(at(6))).unwrap();
+    let backup = jiff::Timestamp::from_nanosecond(i128::from(at(0))).unwrap();
+    f.store.record_restore(timestamp, backup).unwrap();
+    for confirmation in f.store.sensor_confirmations().unwrap() {
+        f.store
+            .answer_sensor(
+                &confirmation.sensor,
+                if moved && confirmation.sensor == A {
+                    crate::SensorAnswer::Moved(Some(at(3)))
+                } else {
+                    crate::SensorAnswer::Correct
+                },
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn confirmation_receipts_follow_pending_rows_including_unchanged_resends() {
+    let f = setup();
+    f.cursors(&[A], at(0));
+    let batch = f.batch(
+        A,
+        Kind::DnsName,
+        at(0),
+        vec![dns("applied", at(1), at(4), 1)],
+    );
+    f.stored(&batch, at(5));
+    restore_for_receipts(&f, false);
+    assert!(confirmation_receipts(&f).is_empty());
+    // This resend changes nothing, but the backup's pending row is still there.
+    f.stored(
+        &f.batch(A, Kind::DnsName, at(0), batch.observations.clone()),
+        at(7),
+    );
+    assert_eq!(confirmation_receipts(&f).len(), 1);
+    f.store.apply_dai_slot(A, at(0), 100, at(8)).unwrap();
+    assert_eq!(f.pending(), Vec::new());
+    assert!(confirmation_receipts(&f).is_empty());
+    f.stored(
+        &f.batch(A, Kind::DnsName, at(0), batch.observations.clone()),
+        at(9),
+    );
+    assert!(confirmation_receipts(&f).is_empty());
+    let expired = f.batch(
+        A,
+        Kind::DnsName,
+        at(0),
+        vec![dns("expired", at(1), at(4), 1)],
+    );
+    f.stored(&expired, at(10));
+    assert_eq!(confirmation_receipts(&f).len(), 1);
+    let retention_time = at(10) + 31 * DAY;
+    let mut run = crate::DaiRetentionRun::new(retention_time);
+    while !f.store.apply_dai_retention_step(&mut run).unwrap() {}
+    assert_eq!(f.pending(), Vec::new());
+    assert!(confirmation_receipts(&f).is_empty());
+    f.stored(
+        &f.batch(A, Kind::DnsName, at(0), expired.observations),
+        retention_time + MINUTE,
+    );
+    assert!(confirmation_receipts(&f).is_empty());
+    f.stored(
+        &f.batch(
+            A,
+            Kind::DnsName,
+            at(0),
+            vec![dns("pending", at(1), at(4), 1)],
+        ),
+        retention_time + 2 * MINUTE,
+    );
+    let expected: BTreeSet<_> = f
+        .rows(super::super::DAI_PENDING)
+        .into_iter()
+        .map(|(k, _)| k.to_vec())
+        .collect();
+    assert_eq!(confirmation_receipts(&f), expected);
+}
+
+#[test]
+fn release_finishes_with_continuous_observations_of_an_unmoved_sensor() {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    for _ in 0..20 {
+        let f = setup();
+        f.cursors(&[A, B], at(0));
+        restore_for_receipts(&f, true);
+        let barrier = Barrier::new(2);
+        let done = AtomicBool::new(false);
+        let stored = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let batch = f.batch(B, Kind::DnsName, at(0), vec![dns("busy", at(3), at(4), 1)]);
+                f.stored(&batch, at(7));
+                stored.fetch_add(1, Ordering::Relaxed);
+                barrier.wait();
+                while !done.load(Ordering::Acquire) {
+                    let batch = f.batch(B, Kind::DnsName, at(0), batch.observations.clone());
+                    f.stored(&batch, at(7));
+                    stored.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            barrier.wait();
+            let result = f.store.release_confirmation_mode();
+            done.store(true, Ordering::Release);
+            writer.join().unwrap();
+            result.unwrap();
+        });
+        assert!(stored.load(Ordering::Relaxed) > 0);
+        assert!(!f.store.restore_record().unwrap().unwrap().confirmation_mode);
+        assert!(confirmation_receipts(&f).is_empty());
+    }
+}
+
+#[test]
+fn correct_receipts_are_cleaned_after_mode_off_in_restartable_batches() {
+    const COUNT: u32 = 100_000;
+    for moved in [false, true] {
+        let mut f = setup();
+        restore_for_receipts(&f, moved);
+        let dai = f.dai();
+        let row = SeenRow {
+            customer_id: CUSTOMER,
+            body: dns("bulk", at(1), at(4), 1).body,
+            first_seen: at(1),
+            last_seen: at(4),
+        };
+        dai.write(|tx| {
+            for n in 0..COUNT {
+                let mut hash = [0; 16];
+                hash[..4].copy_from_slice(&n.to_be_bytes());
+                let key = pending_key(B, at(0), Kind::DnsName, &hash, None);
+                Dai::put_row(tx, &dai.pending, &key, &row)?;
+                super::super::confirmation_release::received_pending(
+                    f.store.states.db(),
+                    tx,
+                    B,
+                    &key,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            confirmation_receipts(&f).len(),
+            usize::try_from(COUNT).unwrap()
+        );
+        super::super::confirmation_release::fail_at("mode off");
+        assert!(f.store.release_confirmation_mode().is_err());
+        assert!(!f.store.restore_record().unwrap().unwrap().confirmation_mode);
+        // The transaction that turned off the mode touched none of these receipts.
+        assert_eq!(
+            confirmation_receipts(&f).len(),
+            usize::try_from(COUNT).unwrap()
+        );
+        super::super::confirmation_release::fail_at("receipt batch");
+        assert!(f.store.release_confirmation_mode().is_err());
+        assert_eq!(
+            confirmation_receipts(&f).len(),
+            usize::try_from(COUNT - 500).unwrap()
+        );
+        assert!(!f.store.restore_record().unwrap().unwrap().confirmation_mode);
+        f = f.reopen_for_release();
+        assert!(confirmation_receipts(&f).is_empty());
+        assert_eq!(f.pending().len(), usize::try_from(COUNT).unwrap());
+    }
+}
+
+#[test]
+fn startup_removes_old_restore_receipts_and_keeps_the_new_restore_receipts() {
+    for reopen in [false, true] {
+        let mut f = setup();
+        f.cursors(&[A], at(0));
+        restore_for_receipts(&f, false);
+        f.stored(
+            &f.batch(A, Kind::DnsName, at(0), vec![dns("old", at(3), at(4), 1)]),
+            at(7),
+        );
+        assert_eq!(confirmation_receipts(&f).len(), 1);
+        restore_for_receipts(&f, true);
+        f.stored(
+            &f.batch(A, Kind::DnsName, at(0), vec![dns("new", at(3), at(4), 1)]),
+            at(8),
+        );
+        assert_eq!(confirmation_receipts(&f).len(), 2);
+        if reopen {
+            f = f.reopen_for_release();
+            assert_eq!(confirmation_receipts(&f).len(), 1);
+        }
+        assert!(f.store.restore_record().unwrap().unwrap().confirmation_mode);
+        f.store.release_confirmation_mode().unwrap();
+        let pending = f.pending();
+        assert_eq!(pending.len(), 1);
+        assert!(
+            matches!(&pending[0].3.body, DaiObservationBody::DnsName { name, .. } if name == "old")
+        );
+        assert!(confirmation_receipts(&f).is_empty());
+    }
+}
+
+#[test]
+fn an_unmoved_receipt_committed_after_the_scan_does_not_restart_release() {
+    use std::{cell::Cell, rc::Rc};
+
+    use super::super::{HookPoint, set_hook, txn};
+
+    let f = setup();
+    f.cursors(&[A, B], at(0));
+    restore_for_receipts(&f, true);
+    let batch = f.batch(
+        B,
+        Kind::DnsName,
+        at(0),
+        vec![dns("during", at(3), at(4), 1)],
+    );
+    let attempts = Rc::new(Cell::new(0));
+    let observed = attempts.clone();
+    set_hook(HookPoint::ReleaseDefinitions, move |_| {
+        observed.set(1);
+        set_hook(HookPoint::ReleaseDefinitions, move |_| observed.set(2));
+        txn::hook::before_next_commit(move |db| {
+            assert!(matches!(
+                Dai::open(db)
+                    .unwrap()
+                    .store_observations(&batch, at(7))
+                    .unwrap(),
+                DaiStoreOutcome::Stored { .. }
+            ));
+        });
+    });
+    f.store.release_confirmation_mode().unwrap();
+    txn::hook::assert_ran();
+    assert_eq!(attempts.get(), 1);
+    assert_eq!(f.pending().len(), 1);
+    assert!(confirmation_receipts(&f).is_empty());
 }

@@ -61,7 +61,7 @@ fn account() -> AuthAccount {
 }
 
 /// Returns a detail with its lists and optional fields filled or empty.
-fn encryption_detail(filled: bool) -> Detail {
+pub(super) fn encryption_detail(filled: bool) -> Detail {
     use RemoteFileEncryptionBasis::{
         Burst, Day, HighBaseline, Hour, HugeFiles, Mass, SameNewSuffix, Server,
     };
@@ -109,7 +109,7 @@ fn encryption_detail(filled: bool) -> Detail {
 }
 
 /// Returns a detail with its lists and optional fields filled or empty.
-fn credential_detail(filled: bool) -> Detail {
+pub(super) fn credential_detail(filled: bool) -> Detail {
     Detail::CredentialStoreRead(CredentialStoreReadDetail {
         servers: list(filled, servers()),
         share: if filled { r"\\server\C$" } else { "" }.to_owned(),

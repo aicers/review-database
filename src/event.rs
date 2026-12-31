@@ -168,6 +168,7 @@ thread_local! {
     /// tests can reach the outcome of a full time and detection model
     /// without writing 2^32 records.
     static NO_FREE_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RESTORED_INDEX_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 
     /// Makes [`Removal::write`] fail on this thread once it has written this
     /// many batches, so that the tests can reach a removal that fails after
@@ -936,12 +937,30 @@ impl<'a> EventDb<'a> {
     ) -> Result<()> {
         let _removal = self.arrival.lock_removal();
         let snapshot = self.inner.snapshot();
-        let rows = self.arrival_rows(&snapshot, |_| true)?;
+        #[cfg(test)]
+        RESTORED_INDEX_ROWS.set(0);
+        let start = match arrival_boundary {
+            Some(i64::MAX) => return Ok(()),
+            Some(boundary) => Some(ArrivalKey::new(boundary + 1, 0).to_bytes()),
+            None => None,
+        };
+        let mode = start.as_ref().map_or(IteratorMode::Start, |key| {
+            IteratorMode::From(key, rocksdb::Direction::Forward)
+        });
+        let mut rows = Vec::new();
+        for row in
+            snapshot.iterator_cf_opt(self.arrival_cf()?, rocksdb::ReadOptions::default(), mode)
+        {
+            #[cfg(test)]
+            RESTORED_INDEX_ROWS.update(|count| count + 1);
+            let (key, _) = row.context("reading restored event arrival index")?;
+            if let Ok(key) = ArrivalKey::try_from(key.as_ref()) {
+                rows.push(key);
+            }
+        }
+        rows.sort_unstable_by_key(|key| (key.event_key(), key.arrival()));
         let mut keys = std::collections::BTreeSet::new();
         for row in &rows {
-            if arrival_boundary.is_some_and(|boundary| row.arrival() <= boundary) {
-                continue;
-            }
             let key = row.event_key();
             let Some(value) = snapshot
                 .get(key.to_be_bytes())
