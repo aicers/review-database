@@ -150,6 +150,55 @@ pub(crate) struct PendingReplace {
 }
 
 impl Store {
+    /// Returns a model's training run id and raw-event sample from the same row.
+    ///
+    /// A sample holds texts from raw events. Callers must give it only to
+    /// someone who may read the clusters of this model.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading or decoding the sample row fails.
+    pub fn model_sample(
+        &self,
+        model_id: u32,
+    ) -> Result<Option<(crate::RunId, crate::ClusterSample)>> {
+        use bincode::Options;
+        let cf = column_family(self.states.db(), tables::MODEL_SAMPLES)?;
+        self.states
+            .db()
+            .get_cf(cf, model_id.to_be_bytes())
+            .with_context(|| format!("reading sample for model {model_id}"))?
+            .map(|bytes| {
+                bincode::DefaultOptions::new()
+                    .deserialize(&bytes)
+                    .with_context(|| format!("decoding sample for model {model_id}"))
+            })
+            .transpose()
+    }
+
+    fn put_model_sample(
+        &self,
+        txn: &Txn<'_>,
+        id: u32,
+        run_id: crate::RunId,
+        sample: Option<&crate::ClusterSample>,
+    ) -> Result<()> {
+        use bincode::Options;
+        let cf = column_family(self.states.db(), tables::MODEL_SAMPLES)?;
+        let key = id.to_be_bytes();
+        if let Some(sample) = sample {
+            let bytes = bincode::DefaultOptions::new()
+                .serialize(&(run_id, sample))
+                .with_context(|| format!("encoding sample for model {id}"))?;
+            txn.put_cf(cf, key, bytes)
+                .with_context(|| format!("writing sample for model {id}"))?;
+        } else {
+            txn.delete_cf(cf, key)
+                .with_context(|| format!("removing sample for model {id}"))?;
+        }
+        Ok(())
+    }
+
     /// Takes the model-files lock.
     pub(crate) fn lock_model_files(&self) -> ModelFilesGuard<'_> {
         #[cfg(test)]
@@ -213,6 +262,9 @@ impl Store {
     ///   The new classifier is written to a new file and the record
     ///   switches to it in the same transaction that moves the rows; the
     ///   earlier previous classifier file is removed after that commits.
+    ///
+    /// The sample and its training run id replace the separate sample row in
+    /// the same transaction, or remove it when absent. No previous sample is kept.
     ///
     /// # Errors
     ///
@@ -323,6 +375,7 @@ impl Store {
                 &model.serialized_classifier,
             )?;
             self.put_round_rows(txn, id, model)?;
+            self.put_model_sample(txn, id, trained.run_id, model.sample.as_ref())?;
             return Ok(PendingReplace {
                 replaced: ReplacedModel { id, inserted: true },
                 unreferenced_generation: None,
@@ -357,6 +410,7 @@ impl Store {
         delete_previous_rows(db, txn, record.id)?;
         move_current_rows_to_previous(db, txn, record.id)?;
         self.put_round_rows(txn, record.id, model)?;
+        self.put_model_sample(txn, record.id, trained.run_id, model.sample.as_ref())?;
         let replaced = tables::Model {
             version: model.version,
             max_event_id_num: model.max_event_id_num,
@@ -416,7 +470,8 @@ impl Store {
     ///
     /// The model is looked up by `model.name`. Its owner, raw event kind,
     /// log kind, clustering model type, training read, cluster count at
-    /// training, training time, trained run and definition, previous result
+    /// training, sample and its run id, training time, trained run and
+    /// definition, previous result
     /// and the classification id its clusters were last updated for stay as
     /// they are; the body's values of the log kind, clustering model type,
     /// training read and cluster count at training are not compared with
@@ -782,7 +837,8 @@ impl Store {
     /// record, and `scores` are the ones last stored for it (empty when it
     /// has none), read under the model-files lock together with the record
     /// and the classifier.
-    /// `batch_info` is empty.
+    /// `batch_info` is empty. `sample` is `None`: this read never loads the
+    /// separate training sample, so a file encoded from it has no sample.
     ///
     /// # Errors
     ///
@@ -822,6 +878,7 @@ impl Store {
             training_read: record.training_read,
             detection_model_states: record.detection_model_states,
             cluster_count_at_training: record.cluster_count_at_training,
+            sample: None,
         })
     }
 
@@ -983,6 +1040,8 @@ fn delete_model_rows(
     for (current, _) in ID_PREFIXED_FAMILIES {
         delete_prefix(txn, column_family(db, current)?, &id.to_be_bytes())?;
     }
+    let sample = column_family(db, tables::MODEL_SAMPLES)?;
+    txn.delete_cf(sample, id.to_be_bytes())?;
     let scores = column_family(db, tables::SCORES)?;
     txn.get_for_update_cf(scores, scores_key(id), EXCLUSIVE)?;
     txn.delete_cf(scores, scores_key(id))?;
@@ -1069,8 +1128,9 @@ mod tests {
 
     /// Every family a model's rows live in, current and previous, with the
     /// model records and indicators.
-    const MODEL_FAMILIES: [&str; 16] = [
+    const MODEL_FAMILIES: [&str; 17] = [
         tables::MODELS,
+        tables::MODEL_SAMPLES,
         tables::MODEL_INDICATORS,
         tables::BATCH_INFO,
         tables::SCORES,
@@ -1164,6 +1224,7 @@ mod tests {
             training_read: crate::TrainingRead::default(),
             detection_model_states: Vec::new(),
             cluster_count_at_training: None,
+            sample: None,
         }
     }
 
@@ -2460,6 +2521,11 @@ mod tests {
             &owner().instance,
             RunState::Succeeded,
         );
+        let txn = store.model_transaction();
+        store
+            .put_model_sample(&txn, alpha, 3, Some(&crate::model::tests::test_sample()))
+            .unwrap();
+        txn.commit().unwrap();
         for family in MODEL_FAMILIES {
             if family == tables::MODELS || family == tables::MODEL_INDICATORS {
                 continue;
@@ -3118,7 +3184,7 @@ mod tests {
         }
     }
 
-    /// A body of `log` events with every value of format 3 set.
+    /// A body of `log` events with every value of format 4 set.
     fn typed_body(
         classifier: &[u8],
         classification_id: i64,
@@ -3187,7 +3253,7 @@ mod tests {
         assert_eq!(stored.log_kind.as_deref(), Some("auth"));
 
         // The model handed back is the upload, with its id and without its
-        // batch information, and serializes to format 3 with those values.
+        // batch information, and serializes to format 4 with those values.
         let loaded = store.load_model_by_name("alpha").unwrap();
         let expected = crate::model::Model {
             id: i32::try_from(outcome.id).unwrap(),
@@ -3196,7 +3262,7 @@ mod tests {
         };
         assert_eq!(loaded, expected);
         let serialized = loaded.into_serialized().unwrap();
-        assert_eq!(&serialized[4..8], 3_u32.to_le_bytes());
+        assert_eq!(&serialized[4..8], 4_u32.to_le_bytes());
         assert_eq!(
             crate::model::Model::from_serialized(&serialized).unwrap(),
             expected
@@ -3263,7 +3329,7 @@ mod tests {
     }
 
     /// A time-series body of `tls` events named `alpha`, as test model 3 of
-    /// the format 3 fixture has it, with `cluster_count_at_training`.
+    /// the format 4 fixture has it, with `cluster_count_at_training`.
     fn time_series_body(
         classifier: &[u8],
         classification_id: i64,
@@ -3512,5 +3578,119 @@ mod tests {
             .unwrap();
         assert_eq!(reinserted.id, id);
         assert_eq!(record(store, "alpha").detection_model_states, Vec::new());
+    }
+    #[test]
+    fn samples_follow_training_transactions_and_ignore_rounds() {
+        let ts = setup_store();
+        let store = &ts.store;
+        let sample = crate::model::tests::test_sample();
+        let upload = |name: &str, sample| crate::Model {
+            sample,
+            ..body(name, b"classifier", 1)
+        };
+        let id = store
+            .replace_model(
+                upload("alpha", Some(sample.clone())),
+                owner(),
+                at(100),
+                trained(1, "x"),
+            )
+            .unwrap()
+            .id;
+        assert_eq!(store.model_sample(id).unwrap(), Some((1, sample.clone())));
+        let before = entries(store, tables::MODEL_SAMPLES);
+        for sample in [None, Some(sample.clone())] {
+            store
+                .update_model(crate::Model {
+                    id: i32::try_from(id).unwrap(),
+                    ..upload("alpha", sample)
+                })
+                .unwrap();
+            assert_eq!(entries(store, tables::MODEL_SAMPLES), before);
+        }
+        let mut second = sample.clone();
+        second.event_count = 999;
+        fail_before_commit(store);
+        assert!(
+            store
+                .replace_model(
+                    upload("alpha", Some(second.clone())),
+                    owner(),
+                    at(200),
+                    trained(2, "y")
+                )
+                .is_err()
+        );
+        store.set_model_files_hook(None);
+        assert_eq!(entries(store, tables::MODEL_SAMPLES), before);
+        store
+            .replace_model(
+                upload("alpha", Some(second.clone())),
+                owner(),
+                at(200),
+                trained(2, "y"),
+            )
+            .unwrap();
+        assert_eq!(store.model_sample(id).unwrap(), Some((2, second)));
+        assert_eq!(record(store, "alpha").previous.unwrap().trained_run_id, 1);
+        assert_eq!(entries(store, tables::MODEL_SAMPLES).len(), 1);
+        let loaded = store.load_model_by_name("alpha").unwrap();
+        assert!(loaded.sample.is_none());
+        assert!(
+            crate::Model::from_serialized(&loaded.into_serialized().unwrap())
+                .unwrap()
+                .sample
+                .is_none()
+        );
+        store
+            .replace_model(upload("alpha", None), owner(), at(300), trained(3, "z"))
+            .unwrap();
+        assert_eq!(store.model_sample(id).unwrap(), None);
+        let beta = store
+            .replace_model(upload("beta", None), owner(), at(300), trained(4, "z"))
+            .unwrap()
+            .id;
+        assert_eq!(store.model_sample(beta).unwrap(), None);
+    }
+
+    #[test]
+    fn samples_are_removed_with_their_models_and_ids_can_be_reused() {
+        let ts = setup_store();
+        let store = &ts.store;
+        let upload = |name: &str| crate::Model {
+            sample: Some(crate::model::tests::test_sample()),
+            ..body(name, b"classifier", 1)
+        };
+        let alpha = store
+            .replace_model(upload("alpha"), owner(), at(100), trained(1, "x"))
+            .unwrap()
+            .id;
+        let mut other = owner();
+        other.customer_id = 2;
+        let beta = store
+            .replace_model(upload("beta"), other, at(100), trained(2, "x"))
+            .unwrap()
+            .id;
+        let beta_before = store.model_sample(beta).unwrap();
+        store.delete_model("alpha").unwrap();
+        assert_eq!(store.model_sample(alpha).unwrap(), None);
+        assert_eq!(store.model_sample(beta).unwrap(), beta_before);
+        let reused = insert(store, "gamma", b"new");
+        assert_eq!(reused, alpha);
+        assert_eq!(store.model_sample(reused).unwrap(), None);
+        store
+            .replace_model(
+                crate::Model {
+                    name: "gamma".into(),
+                    ..upload("alpha")
+                },
+                owner(),
+                at(200),
+                trained(3, "x"),
+            )
+            .unwrap();
+        store.remove_customer_unsupervised_records(1).unwrap();
+        assert_eq!(store.model_sample(reused).unwrap(), None);
+        assert_eq!(store.model_sample(beta).unwrap(), beta_before);
     }
 }

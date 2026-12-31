@@ -618,6 +618,7 @@ mod tests {
             training_read: crate::TrainingRead::default(),
             detection_model_states: Vec::new(),
             cluster_count_at_training: None,
+            sample: None,
         };
         store
             .replace_model(

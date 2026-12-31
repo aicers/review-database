@@ -1702,6 +1702,7 @@ mod tests {
             training_read: crate::TrainingRead::default(),
             detection_model_states: Vec::new(),
             cluster_count_at_training: None,
+            sample: None,
         }
     }
 
@@ -1763,6 +1764,7 @@ mod tests {
             tables::TRAINING_FILTER_REPORTS,
             tables::META,
             tables::MODELS,
+            tables::MODEL_SAMPLES,
             tables::SCORES,
             tables::PREVIOUS_SCORES,
             tables::ENGINE_INSTANCES,
@@ -3409,10 +3411,21 @@ mod tests {
         let first = store.start_training_run("d").unwrap();
         let before = jiff::Timestamp::now();
         let replaced = store
-            .complete_run(first.run.id, &engine, body("d"))
+            .complete_run(
+                first.run.id,
+                &engine,
+                crate::Model {
+                    sample: Some(crate::model::tests::test_sample()),
+                    ..body("d")
+                },
+            )
             .unwrap()
             .model;
         assert!(replaced.inserted);
+        assert_eq!(
+            store.model_sample(replaced.id).unwrap(),
+            Some((first.run.id, crate::model::tests::test_sample()))
+        );
         let record = model(store, "d");
         assert_eq!(record.id, replaced.id);
         assert_eq!(record.customer_id, CUSTOMER);
@@ -3434,10 +3447,21 @@ mod tests {
         assert_eq!(second.definition, eps("2.0"));
         assert_eq!(state(store, "d"), TrainingDefinitionState::Training);
         let replaced = store
-            .complete_run(second.run.id, &engine, body("d"))
+            .complete_run(
+                second.run.id,
+                &engine,
+                crate::Model {
+                    sample: Some(crate::model::tests::test_sample()),
+                    ..body("d")
+                },
+            )
             .unwrap()
             .model;
         assert!(!replaced.inserted);
+        assert_eq!(
+            store.model_sample(replaced.id).unwrap(),
+            Some((second.run.id, crate::model::tests::test_sample()))
+        );
         let record = model(store, "d");
         assert_eq!(record.id, replaced.id);
         assert_eq!(record.trained_run_id, second.run.id);
@@ -3446,6 +3470,17 @@ mod tests {
         let previous = record.previous.unwrap();
         assert_eq!(previous.trained_run_id, first.run.id);
         assert_eq!(previous.trained_definition, eps("5.0"));
+
+        let third = store.start_training_run("d").unwrap();
+        let replaced = store
+            .complete_run(third.run.id, &engine, body("d"))
+            .unwrap()
+            .model;
+        assert!(!replaced.inserted);
+        assert_eq!(store.model_sample(replaced.id).unwrap(), None);
+        let record = model(store, "d");
+        assert_eq!(record.trained_run_id, third.run.id);
+        assert_eq!(record.previous.unwrap().trained_run_id, second.run.id);
     }
 
     #[test]
@@ -3572,7 +3607,19 @@ mod tests {
         store
             .insert_training_definition(new_definition("d", engine.clone()))
             .unwrap();
-        train(store, "d", &engine);
+        let first = store.start_training_run("d").unwrap();
+        let model_id = store
+            .complete_run(
+                first.run.id,
+                &engine,
+                crate::Model {
+                    sample: Some(crate::model::tests::test_sample()),
+                    ..body("d")
+                },
+            )
+            .unwrap()
+            .model
+            .id;
         let id = store.start_training_run("d").unwrap().run.id;
 
         let fired = Arc::new(AtomicBool::new(false));
@@ -3596,6 +3643,7 @@ mod tests {
         assert!(!replaced.inserted);
         assert_eq!(run(store, id).state, RunState::Succeeded);
         assert_eq!(model(store, "d").trained_run_id, id);
+        assert_eq!(store.model_sample(model_id).unwrap(), None);
         store.set_model_files_hook(None);
     }
 
@@ -3877,11 +3925,29 @@ mod tests {
         store
             .insert_training_definition(new_definition("source", engine.clone()))
             .unwrap();
-        let trained = train(store, "source", &engine);
+        let training = store.start_training_run("source").unwrap();
+        let trained = store
+            .complete_run(
+                training.run.id,
+                &engine,
+                crate::Model {
+                    sample: Some(crate::model::tests::test_sample()),
+                    ..body("source")
+                },
+            )
+            .unwrap()
+            .model
+            .id;
+        let source_sample = store.model_sample(trained).unwrap();
+        let loaded = store.load_model_by_name("source").unwrap();
+        let mut cloned = crate::Model::from_serialized(&loaded.into_serialized().unwrap()).unwrap();
+        cloned.name = "foreign".to_string();
 
         let mut foreign = new_definition("foreign", instance(f.other_node, ENGINE));
         foreign.customer_id = OTHER_CUSTOMER;
-        let clone = store.start_clone_run("source", trained, foreign).unwrap();
+        let clone = store
+            .start_clone_run("source", training.run.id, foreign)
+            .unwrap();
         assert_eq!(
             clone.kind,
             RunKind::Clone {
@@ -3889,11 +3955,10 @@ mod tests {
                 strip_events: true,
             }
         );
-        let replaced = store
-            .complete_run(clone.id, &engine, body("foreign"))
-            .unwrap()
-            .model;
+        let replaced = store.complete_run(clone.id, &engine, cloned).unwrap().model;
         assert!(replaced.inserted);
+        assert!(store.model_sample(replaced.id).unwrap().is_none());
+        assert_eq!(store.model_sample(trained).unwrap(), source_sample);
         let record = model(store, "foreign");
         assert_eq!(record.customer_id, OTHER_CUSTOMER);
         assert_eq!(record.instance, Some(instance(f.other_node, ENGINE)));

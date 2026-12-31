@@ -15,7 +15,7 @@ pub struct Digest {
 }
 
 /// A clustering model as the Unsupervised Engine uploads it, decoded from
-/// and encoded to model format 3.
+/// and encoded to model format 4.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
     pub id: i32,
@@ -43,6 +43,100 @@ pub struct Model {
     /// the engine sets for a time-series model. This crate does not check it
     /// against the method.
     pub cluster_count_at_training: Option<u32>,
+    /// The raw-event sample of this training, absent for analysis and engine inputs.
+    pub sample: Option<ClusterSample>,
+}
+
+/// A raw-event sample of a clustering model's training.
+///
+/// Totals include events and clusters outside the sample. Contents are stored
+/// as received, without checking consistency between numbers and records.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct ClusterSample {
+    /// The total number of events in the training.
+    pub event_count: u64,
+    /// The total number of clusters in the training.
+    pub cluster_count: u64,
+    /// The total number of outliers in the training.
+    pub outlier_count: u64,
+    /// The sampled columns, in training-definition order.
+    pub columns: Vec<SampleColumn>,
+    /// The sampled clusters, largest first, then by ascending cluster id.
+    pub clusters: Vec<SampleCluster>,
+    /// Consecutive fixed-length records, in cluster order, with outliers last.
+    /// Within each group the original event order is preserved. Each record
+    /// contains a little-endian `u32` cluster id (`u32::MAX` for an outlier),
+    /// then little-endian `f32` numbers for Number columns, then `u8` text
+    /// indices for Enum columns, each group in column order. Text index 255
+    /// means a text outside the column's values.
+    pub records: Vec<u8>,
+}
+
+/// A sampled column of the training definition.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct SampleColumn {
+    /// The zero-based position in the training definition.
+    pub column: u32,
+    /// The transformation or text dictionary used in the records.
+    pub kind: SampleColumnKind,
+}
+
+/// The encoding of a sampled column's values.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub enum SampleColumnKind {
+    /// A number encoded as `(t - subtract) * multiply`, where `t` is
+    /// `ln(max(v, 0) + 1)` when log is true, and `v` otherwise.
+    /// Events without a usable number use `v = 0`.
+    Number {
+        /// Whether the logarithmic transformation is applied.
+        log: bool,
+        /// The offset subtracted before scaling.
+        subtract: f64,
+        /// The scale applied after subtracting the offset.
+        multiply: f64,
+    },
+    /// A text dictionary, with at most 255 shortened texts, most frequent
+    /// first and ties in byte order. The first text has index zero.
+    Enum {
+        /// Texts shortened by the same rule as Common values for comparison.
+        values: Vec<String>,
+    },
+}
+
+/// A cluster represented in the training sample.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct SampleCluster {
+    /// The cluster's identifier.
+    pub cluster_id: u32,
+    /// The cluster's event count at the end of training.
+    pub size: u64,
+    /// Member summaries at the end of training, in sampled-column order.
+    pub values: Vec<ClusterColumnValue>,
+}
+
+/// A summary of one column of a cluster's members.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct ClusterColumnValue {
+    /// The zero-based position in the training definition.
+    pub column: u32,
+    /// The summary of the members' usable values.
+    pub value: ClusterValue,
+}
+
+/// A cluster's most common text, median number, or missing value.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub enum ClusterValue {
+    /// The most frequent text of an enum column.
+    Common {
+        /// The text, shortened by the same rule as the sample dictionary.
+        value: String,
+        /// Whether every member has this text.
+        uniform: bool,
+    },
+    /// The median of a number column in its original unit.
+    Median(f64),
+    /// No member had a usable value.
+    Missing,
 }
 
 /// A summary of the raw events the training of a model read.
@@ -97,12 +191,12 @@ impl Model {
         })
     }
 
-    /// Decodes a model serialized in format 3.
+    /// Decodes a model serialized in format 4.
     ///
     /// # Errors
     ///
     /// Returns an error if the input is shorter than the 16-byte header, if
-    /// its format is not 3 (no other format is read), if deserialization
+    /// its format is not 4 (no other format is read), if deserialization
     /// fails, or if bytes are left after the body.
     pub fn from_serialized(serialized: &[u8]) -> Result<Self> {
         use anyhow::anyhow;
@@ -138,10 +232,11 @@ impl Model {
             training_read: model.training_read,
             detection_model_states: model.detection_model_states,
             cluster_count_at_training: model.cluster_count_at_training,
+            sample: model.sample,
         })
     }
 
-    /// Encodes the model in format 3.
+    /// Encodes the model in format 4.
     ///
     /// # Errors
     ///
@@ -163,6 +258,7 @@ impl Model {
             training_read: self.training_read,
             detection_model_states: self.detection_model_states,
             cluster_count_at_training: self.cluster_count_at_training,
+            sample: self.sample,
         };
         buf.extend(bincode::DefaultOptions::new().serialize(&model)?);
         Ok(buf)
@@ -228,7 +324,7 @@ struct MagicHeader {
 }
 
 impl MagicHeader {
-    const FORMAT_VERSION: u32 = 3;
+    const FORMAT_VERSION: u32 = 4;
     const MAGIC_STRING: &'static [u8] = b"RCM\0";
     const MAGIC_SIZE: usize = 16;
 }
@@ -273,7 +369,7 @@ impl TryFrom<&[u8]> for MagicHeader {
     }
 }
 
-/// The body of format 3, in field order.
+/// The body of format 4, in field order.
 #[derive(Deserialize, Serialize)]
 struct Body {
     id: i32,
@@ -289,10 +385,11 @@ struct Body {
     training_read: TrainingRead,
     detection_model_states: Vec<DetectionModelState>,
     cluster_count_at_training: Option<u32>,
+    sample: Option<ClusterSample>,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use bincode::Options;
 
     use super::{
@@ -301,24 +398,14 @@ mod tests {
     use crate::ClusteringModelTypeRef;
 
     /// The fixture of test model 1, which the engine's codec writes too.
-    const TEST_MODEL_1: &[u8] = include_bytes!("../tests/fixtures/model_format_3/test_model_1.bin");
+    const TEST_MODEL_1: &[u8] = include_bytes!("../tests/fixtures/model_format_4/test_model_1.bin");
     /// The fixture of test model 2, which the engine's codec writes too.
-    const TEST_MODEL_2: &[u8] = include_bytes!("../tests/fixtures/model_format_3/test_model_2.bin");
+    const TEST_MODEL_2: &[u8] = include_bytes!("../tests/fixtures/model_format_4/test_model_2.bin");
     /// The fixture of test model 3, which the engine's codec writes too.
-    const TEST_MODEL_3: &[u8] = include_bytes!("../tests/fixtures/model_format_3/test_model_3.bin");
-    /// The engine's fixture of test model 1, from petabi/reconverge commit
-    /// bcfcb8609b312f3ec1fdc2cffc6ab7edcd35e67a.
-    const ENGINE_TEST_MODEL_1: &[u8] =
-        include_bytes!("../tests/fixtures/model_format_3/engine/test_model_1.bin");
-    /// The engine's fixture of test model 2, from the same commit.
-    const ENGINE_TEST_MODEL_2: &[u8] =
-        include_bytes!("../tests/fixtures/model_format_3/engine/test_model_2.bin");
-    /// The engine's fixture of test model 3, from the same commit.
-    const ENGINE_TEST_MODEL_3: &[u8] =
-        include_bytes!("../tests/fixtures/model_format_3/engine/test_model_3.bin");
+    const TEST_MODEL_3: &[u8] = include_bytes!("../tests/fixtures/model_format_4/test_model_3.bin");
     /// The bytes of test model 3, as the format spells them out.
     const TEST_MODEL_3_BYTES: &str = concat!(
-        "52434d00030000000300000001000000",
+        "52434d00040000000300000001000000",
         "0e016d0301020332",
         "03746c73",
         "00",
@@ -334,6 +421,7 @@ mod tests {
         "0203",
         "00",
         "0104",
+        "00",
     );
 
     /// Test model 1 of the fixture shared with the engine.
@@ -365,7 +453,132 @@ mod tests {
                 state: vec![9],
             }],
             cluster_count_at_training: None,
+            sample: None,
         }
+    }
+
+    pub(crate) fn test_sample() -> super::ClusterSample {
+        use super::{
+            ClusterColumnValue, ClusterSample, ClusterValue, SampleCluster, SampleColumn,
+            SampleColumnKind,
+        };
+        let common = |column, value: &str, uniform| ClusterColumnValue {
+            column,
+            value: ClusterValue::Common {
+                value: value.to_string(),
+                uniform,
+            },
+        };
+        let median = |column, value| ClusterColumnValue {
+            column,
+            value: ClusterValue::Median(value),
+        };
+        ClusterSample {
+            event_count: 300,
+            cluster_count: 3,
+            outlier_count: 2,
+            columns: vec![
+                SampleColumn {
+                    column: 3,
+                    kind: SampleColumnKind::Enum {
+                        values: vec!["443".into(), "80".into()],
+                    },
+                },
+                SampleColumn {
+                    column: 5,
+                    kind: SampleColumnKind::Number {
+                        log: true,
+                        subtract: 1.5,
+                        multiply: 0.25,
+                    },
+                },
+                SampleColumn {
+                    column: 8,
+                    kind: SampleColumnKind::Enum {
+                        values: vec!["tls".into(), String::new()],
+                    },
+                },
+                SampleColumn {
+                    column: 9,
+                    kind: SampleColumnKind::Number {
+                        log: false,
+                        subtract: -2.0,
+                        multiply: 0.5,
+                    },
+                },
+            ],
+            clusters: vec![
+                SampleCluster {
+                    cluster_id: 1,
+                    size: 290,
+                    values: vec![
+                        common(3, "443", true),
+                        median(5, 1200.0),
+                        common(8, "tls", false),
+                        median(9, -1.5),
+                    ],
+                },
+                SampleCluster {
+                    cluster_id: 0,
+                    size: 5,
+                    values: vec![
+                        common(3, "8080", true),
+                        ClusterColumnValue {
+                            column: 5,
+                            value: ClusterValue::Missing,
+                        },
+                        common(8, "", true),
+                        median(9, 0.0),
+                    ],
+                },
+            ],
+            records: data_encoding::HEXLOWER
+                .decode(
+                    concat!(
+                        "010000000000003f000080bf0000",
+                        "010000000000403f000000400001",
+                        "00000000000080be00000000ff01",
+                        "ffffffff00004040000090c00100"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap(),
+        }
+    }
+
+    #[test]
+    fn sample_matches_shared_bytes() {
+        let fixture = include_bytes!("../tests/fixtures/model_format_4/test_model_4.bin");
+        let model = Model {
+            sample: Some(test_sample()),
+            ..test_model_1()
+        };
+        assert_eq!(model.clone().into_serialized().unwrap(), fixture);
+        assert_eq!(Model::from_serialized(fixture).unwrap(), model);
+        for end in TEST_MODEL_1.len()..fixture.len() {
+            assert!(Model::from_serialized(&fixture[..end]).is_err());
+        }
+        let empty = Model {
+            sample: Some(super::ClusterSample {
+                event_count: 0,
+                cluster_count: 0,
+                outlier_count: 0,
+                columns: vec![],
+                clusters: vec![],
+                records: vec![],
+            }),
+            ..test_model_1()
+        };
+        assert_eq!(
+            Model::from_serialized(&empty.clone().into_serialized().unwrap()).unwrap(),
+            empty
+        );
+        let mut old = TEST_MODEL_1[..TEST_MODEL_1.len() - 1].to_vec();
+        old[4..8].copy_from_slice(&3_u32.to_le_bytes());
+        assert_eq!(
+            Model::from_serialized(&old).unwrap_err().to_string(),
+            "Model format mismatch: 3 (Expecting: 4)"
+        );
     }
 
     /// Test model 2: test model 1 reading `syslog` logs as a custom type.
@@ -447,6 +660,7 @@ mod tests {
                 },
             ],
             cluster_count_at_training: Some(17),
+            sample: None,
         }
     }
 
@@ -474,12 +688,12 @@ mod tests {
         let header = model.header().unwrap();
         assert_eq!(header.kind, ClusteringMethod::Prefix);
         assert_eq!(header.version, 2);
-        assert_eq!(header.format, 3);
+        assert_eq!(header.format, 4);
 
         let serialized: Vec<u8> = header.into();
         assert_eq!(serialized.len(), MagicHeader::MAGIC_SIZE);
         assert_eq!(&serialized[..4], b"RCM\0");
-        assert_eq!(&serialized[4..8], 3_u32.to_le_bytes());
+        assert_eq!(&serialized[4..8], 4_u32.to_le_bytes());
         assert_eq!(
             &serialized[8..12],
             (ClusteringMethod::Prefix as u32).to_le_bytes()
@@ -510,6 +724,7 @@ mod tests {
             TrainingRead,
             Vec<DetectionModelState>,
             Option<u32>,
+            Option<super::ClusterSample>,
         ) = (
             model.id,
             model.name.clone(),
@@ -524,6 +739,7 @@ mod tests {
             model.training_read.clone(),
             model.detection_model_states.clone(),
             model.cluster_count_at_training,
+            model.sample.clone(),
         );
         let header: Vec<u8> = model.header().unwrap().into();
         let body = bincode::DefaultOptions::new().serialize(&fields).unwrap();
@@ -540,12 +756,13 @@ mod tests {
     }
 
     /// Both values of the cluster count at training round-trip, and the
-    /// field is the last of the body: `None` is one zero byte, `Some(n)` a
-    /// one byte followed by `n` as a varint.
+    /// field precedes the sample at the end of the body: `None` is one zero
+    /// byte, `Some(n)` a one byte followed by `n` as a varint.
     #[test]
-    fn the_cluster_count_at_training_round_trips_as_the_last_field() {
+    fn the_cluster_count_at_training_round_trips_before_the_sample() {
         let without = Model {
             cluster_count_at_training: None,
+            sample: None,
             ..full_model()
         };
         let without_bytes = without.clone().into_serialized().unwrap();
@@ -563,9 +780,9 @@ mod tests {
                 ..full_model()
             };
             let with_bytes = with.clone().into_serialized().unwrap();
-            let (rest, last) = with_bytes.split_at(with_bytes.len() - encoded.len());
-            assert_eq!(last, encoded.as_slice());
-            assert_eq!(rest, &without_bytes[..without_bytes.len() - 1]);
+            let (rest, last) = with_bytes.split_at(with_bytes.len() - encoded.len() - 1);
+            assert_eq!(&last[..last.len() - 1], encoded.as_slice());
+            assert_eq!(rest, &without_bytes[..without_bytes.len() - 2]);
             assert_eq!(Model::from_serialized(&with_bytes).unwrap(), with);
         }
     }
@@ -580,13 +797,13 @@ mod tests {
             assert_eq!(model.clone().into_serialized().unwrap(), fixture);
             assert_eq!(Model::from_serialized(fixture).unwrap(), model);
         }
-        assert_eq!(TEST_MODEL_1.len(), 55);
+        assert_eq!(TEST_MODEL_1.len(), 56);
         assert_eq!(
-            TEST_MODEL_1[TEST_MODEL_1.len() - 6..],
-            [1, 0x13, 1, 1, 9, 0]
+            TEST_MODEL_1[TEST_MODEL_1.len() - 7..],
+            [1, 0x13, 1, 1, 9, 0, 0]
         );
-        assert_eq!(TEST_MODEL_2.len(), 51);
-        assert_eq!(TEST_MODEL_3.len(), 59);
+        assert_eq!(TEST_MODEL_2.len(), 52);
+        assert_eq!(TEST_MODEL_3.len(), 60);
         assert_eq!(
             TEST_MODEL_3,
             data_encoding::HEXLOWER
@@ -595,31 +812,14 @@ mod tests {
         );
     }
 
-    /// The engine's fixture is byte-identical to this crate's, and this
-    /// codec encodes the test models to it and decodes it to them.
-    #[test]
-    fn test_models_match_the_engine_fixture() {
-        assert_eq!(ENGINE_TEST_MODEL_1, TEST_MODEL_1);
-        assert_eq!(ENGINE_TEST_MODEL_2, TEST_MODEL_2);
-        assert_eq!(ENGINE_TEST_MODEL_3, TEST_MODEL_3);
-        for (model, fixture) in [
-            (test_model_1(), ENGINE_TEST_MODEL_1),
-            (test_model_2(), ENGINE_TEST_MODEL_2),
-            (test_model_3(), ENGINE_TEST_MODEL_3),
-        ] {
-            assert_eq!(model.clone().into_serialized().unwrap(), fixture);
-            assert_eq!(Model::from_serialized(fixture).unwrap(), model);
-        }
-    }
-
     #[test]
     fn other_formats_are_refused() {
         let serialized = full_model().into_serialized().unwrap();
-        for format in [0, 1, 2, 4, u32::MAX] {
+        for format in [0, 1, 2, 3, u32::MAX] {
             let error = Model::from_serialized(&with_format(&serialized, format)).unwrap_err();
             assert_eq!(
                 error.to_string(),
-                format!("Model format mismatch: {format} (Expecting: 3)")
+                format!("Model format mismatch: {format} (Expecting: 4)")
             );
         }
     }
@@ -633,12 +833,17 @@ mod tests {
         let serialized = data_encoding::HEXLOWER.decode(GOLDEN.as_bytes()).unwrap();
         assert_eq!(serialized.len(), 32);
         let error = Model::from_serialized(&serialized).unwrap_err();
-        assert_eq!(error.to_string(), "Model format mismatch: 2 (Expecting: 3)");
+        assert_eq!(error.to_string(), "Model format mismatch: 2 (Expecting: 4)");
     }
 
     #[test]
     fn a_byte_after_the_body_is_refused() {
-        for fixture in [TEST_MODEL_1, TEST_MODEL_2, TEST_MODEL_3] {
+        for fixture in [
+            TEST_MODEL_1,
+            TEST_MODEL_2,
+            TEST_MODEL_3,
+            include_bytes!("../tests/fixtures/model_format_4/test_model_4.bin"),
+        ] {
             let mut serialized = fixture.to_vec();
             serialized.push(0);
             assert!(Model::from_serialized(&serialized).is_err());

@@ -827,7 +827,10 @@ pub(crate) const DAI_RADIUS_SESSIONS: &str = "dai radius sessions";
 pub(crate) const DAI_ACCOUNT_BINDINGS: &str = "dai account bindings";
 pub(crate) const DAI_DEVICE_ACCOUNTS: &str = "dai device accounts";
 
-pub(crate) const MAP_NAMES: [&str; 231] = [
+pub(crate) const MODEL_SAMPLES: &str = "model samples";
+
+pub(crate) const MAP_NAMES: [&str; 232] = [
+    MODEL_SAMPLES,
     DAI_RADIUS_SESSIONS,
     DAI_ACCOUNT_BINDINGS,
     DAI_DEVICE_ACCOUNTS,
