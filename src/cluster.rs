@@ -3,7 +3,7 @@ use jiff::Timestamp;
 use review_protocol::types::RuleLikeness;
 use serde::{Deserialize, Serialize};
 
-use crate::types::Cluster;
+use crate::{ClusterColumnValue, types::Cluster};
 
 /// The recorded time when a cluster was made.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -16,32 +16,6 @@ pub enum ClusterFirstSeen {
     /// The engine has no record of when the cluster was made. Readers must
     /// not display this as `Training`.
     Unknown,
-}
-
-/// A training column value of the members a cluster had when it was made.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub struct ClusterColumnValue {
-    /// The zero-based position in the training definition, the same number as
-    /// [`ColumnStats::column_index`](crate::ColumnStats::column_index).
-    pub column: u32,
-    /// The value recorded for this column when the cluster was made.
-    pub value: ClusterValue,
-}
-
-/// A column value of the members a cluster had when it was made.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub enum ClusterValue {
-    /// The most frequent value of an `enum` column, which may be empty.
-    Common {
-        /// The most frequent value.
-        value: String,
-        /// Whether every member has this value.
-        uniform: bool,
-    },
-    /// The median of a numeric column, in its original unit.
-    Median(f64),
-    /// No member had a usable value.
-    Missing,
 }
 
 /// An engine update to a cluster.

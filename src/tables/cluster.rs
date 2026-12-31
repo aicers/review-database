@@ -2,6 +2,7 @@ use std::{cmp::Reverse, mem::size_of};
 
 use anyhow::{Context, Result, anyhow};
 use jiff::Timestamp;
+use regex::{Regex, RegexBuilder};
 use review_protocol::types::RuleLikeness;
 use rocksdb::{Direction, OptimisticTransactionDB};
 use serde::{Deserialize, Serialize};
@@ -66,7 +67,8 @@ impl<'d> Table<'d, Cluster> {
     ///
     /// # Errors
     ///
-    /// Returns an error if a database operation fails or a stored record cannot be decoded.
+    /// Returns an error if a database operation fails, a stored record cannot be decoded,
+    /// or the search text exceeds the regex engine's compilation limits.
     // Separate optional conditions keep the list and count APIs consistent.
     #[allow(clippy::too_many_arguments)]
     pub fn count_clusters(
@@ -80,6 +82,9 @@ impl<'d> Table<'d, Cluster> {
         first_seen_start: Option<i64>,
         search: Option<(&str, Option<u32>)>,
     ) -> Result<usize> {
+        let search = search
+            .map(|(text, column)| ClusterSearch::new(text, column))
+            .transpose()?;
         let prefix = model.to_be_bytes();
         self.prefix_iter(Direction::Forward, None, &prefix)
             .try_fold(0, |count, item| {
@@ -93,7 +98,7 @@ impl<'d> Table<'d, Cluster> {
                         statuses,
                         ids,
                         first_seen_start,
-                        search,
+                        search.as_ref(),
                     )))
             })
     }
@@ -291,7 +296,8 @@ impl<'d> Table<'d, Cluster> {
     ///
     /// # Errors
     ///
-    /// Returns an error if a database operation fails or a stored record cannot be decoded.
+    /// Returns an error if a database operation fails, a stored record cannot be decoded,
+    /// or the search text exceeds the regex engine's compilation limits.
     // Conditions and cursor parameters are independently optional.
     #[allow(clippy::too_many_arguments)]
     pub fn load_clusters(
@@ -309,6 +315,9 @@ impl<'d> Table<'d, Cluster> {
         is_first: bool,
         limit: usize,
     ) -> Result<Vec<Cluster>> {
+        let search = search
+            .map(|(text, column)| ClusterSearch::new(text, column))
+            .transpose()?;
         let prefix = model.to_be_bytes();
         let direction = Direction::Forward;
         let iter = self.prefix_iter(direction, None, &prefix);
@@ -325,7 +334,7 @@ impl<'d> Table<'d, Cluster> {
                     statuses,
                     ids,
                     first_seen_start,
-                    search,
+                    search.as_ref(),
                 )
             {
                 continue;
@@ -353,6 +362,42 @@ impl<'d> Table<'d, Cluster> {
     }
 }
 
+// Compile once per query and share Unicode simple case folding between the
+// signature and column values. Escaping preserves literal substring semantics.
+struct ClusterSearch<'a> {
+    pattern: Regex,
+    digits: Option<&'a str>,
+    excluded_column: Option<u32>,
+}
+
+impl<'a> ClusterSearch<'a> {
+    fn new(text: &'a str, excluded_column: Option<u32>) -> Result<Self> {
+        let pattern = RegexBuilder::new(&regex::escape(text))
+            .case_insensitive(true)
+            .build()
+            .context("preparing cluster search text")?;
+        Ok(Self {
+            pattern,
+            digits: (!text.is_empty() && text.bytes().all(|c| c.is_ascii_digit())).then_some(text),
+            excluded_column,
+        })
+    }
+
+    fn matches(&self, cluster: &Cluster) -> bool {
+        self.pattern.is_match(&cluster.signature)
+            || cluster.column_values.iter().any(|column| {
+                if Some(column.column) == self.excluded_column {
+                    return false;
+                }
+                let ClusterValue::Common { value, .. } = &column.value else {
+                    return false;
+                };
+                self.digits
+                    .map_or_else(|| self.pattern.is_match(value), |text| value == text)
+            })
+    }
+}
+
 // Matches the same independent conditions for both list and count.
 #[allow(clippy::too_many_arguments)]
 fn matches_cluster(
@@ -363,7 +408,7 @@ fn matches_cluster(
     statuses: Option<&[i32]>,
     ids: Option<&[u32]>,
     first_seen_start: Option<i64>,
-    search: Option<(&str, Option<u32>)>,
+    search: Option<&ClusterSearch<'_>>,
 ) -> bool {
     if let Some(categories) = categories
         && !categories.contains(&cluster.category_id)
@@ -395,25 +440,7 @@ fn matches_cluster(
     {
         return false;
     }
-    if let Some((text, excluded_column)) = search {
-        let text = text.to_lowercase();
-        let digits_only = !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit());
-        return cluster.signature.to_lowercase().contains(&text)
-            || cluster.column_values.iter().any(|column| {
-                if Some(column.column) == excluded_column {
-                    return false;
-                }
-                let ClusterValue::Common { value, .. } = &column.value else {
-                    return false;
-                };
-                if digits_only {
-                    value == &text
-                } else {
-                    value.to_lowercase().contains(&text)
-                }
-            });
-    }
-    true
+    search.is_none_or(|search| search.matches(cluster))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1340,6 +1367,109 @@ mod tests {
             )
             .unwrap();
         assert_eq!(backward.iter().map(|c| c.id).collect::<Vec<_>>(), [2, 4]);
+    }
+
+    #[test]
+    fn unicode_sigma_search_matches_signature_and_common_values() {
+        let (_permit, store) = setup_store();
+        let table = store.cluster_map();
+        let mut signature = make_cluster(1, 1);
+        signature.signature = "ς".into();
+        table.insert(&signature).unwrap();
+        let mut column = make_cluster(1, 2);
+        column.signature.clear();
+        column.column_values = vec![common(0, "ς")];
+        table.insert(&column).unwrap();
+
+        // Final sigma is a lowercase form of capital sigma, just like σ.
+        for text in ["Σ", "σ", "ς"] {
+            let loaded = table
+                .load_clusters(
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some((text, None)),
+                    &None,
+                    &None,
+                    true,
+                    usize::MAX,
+                )
+                .unwrap();
+            let count = table
+                .count_clusters(1, None, None, None, None, None, None, Some((text, None)))
+                .unwrap();
+            assert_eq!(count, 2, "searching for {text:?}");
+            assert_eq!(
+                loaded.iter().map(|cluster| cluster.id).collect::<Vec<_>>(),
+                [2, 1],
+                "searching for {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_search_returns_errors_from_list_and_count() {
+        let (_permit, store) = setup_store();
+        let table = store.cluster_map();
+        // Unicode case alternatives exceed the regex engine's default size
+        // limit; both query APIs must return the compilation error.
+        let text = "Σ".repeat(100_000);
+        let search = Some((text.as_str(), None));
+        for result in [
+            table
+                .load_clusters(
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    search,
+                    &None,
+                    &None,
+                    true,
+                    usize::MAX,
+                )
+                .map(|clusters| clusters.len()),
+            table.count_clusters(1, None, None, None, None, None, None, search),
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("preparing cluster search text")
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_search_folds_unicode_and_keeps_text_literal() {
+        for (value, text, expected) in [
+            ("ς", "Σ", true),
+            ("Σ", "ς", true),
+            ("σ", "ς", true),
+            ("ſ", "S", true),
+            ("S", "ſ", true),
+            ("\u{212A}", "k", true),
+            ("prefix[ÉCOLE].*suffix", "[école].*", true),
+            ("prefixÉCOLEsuffix", "[école].*", false),
+            ("anything", ".*", false),
+            ("two\nlines", "two\nlines", true),
+        ] {
+            let search = ClusterSearch::new(text, None).unwrap();
+            let mut cluster = make_cluster(1, 1);
+            cluster.signature = value.into();
+            assert_eq!(search.matches(&cluster), expected, "signature: {text:?}");
+            cluster.signature.clear();
+            cluster.column_values = vec![common(0, value)];
+            assert_eq!(search.matches(&cluster), expected, "column: {text:?}");
+            assert!(!ClusterSearch::new(text, Some(0)).unwrap().matches(&cluster));
+        }
     }
 
     fn setup_store() -> (DbGuard<'static>, Arc<Store>) {
