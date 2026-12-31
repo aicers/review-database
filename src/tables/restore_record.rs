@@ -170,13 +170,51 @@ mod tests {
     }
 
     #[test]
-    fn a_restore_without_arrival_metadata_remains_releasable() {
+    fn a_missing_arrival_boundary_refuses_release_without_changes() {
         let mut test = TestStore::new();
         let restored = Timestamp::UNIX_EPOCH;
         test.store().record_restore(restored, restored).unwrap();
         let db = test.db();
         db.delete_cf(meta(db).unwrap().cf, ARRIVAL_BOUNDARY)
             .unwrap();
+        test.reopen();
+        let before: Vec<_> = test
+            .db()
+            .iterator_cf(meta(test.db()).unwrap().cf, rocksdb::IteratorMode::Start)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for _ in 0..2 {
+            let error = test.store().release_confirmation_mode().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("damaged restore record: missing event arrival boundary"),
+                "{error:#}"
+            );
+            let after: Vec<_> = test
+                .db()
+                .iterator_cf(meta(test.db()).unwrap().cf, rocksdb::IteratorMode::Start)
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(before, after);
+            test.assert_record(Some(&record(restored, restored, true)));
+        }
+    }
+
+    #[test]
+    fn a_boundary_with_no_arrivals_is_valid() {
+        let mut test = TestStore::new();
+        let restored = Timestamp::UNIX_EPOCH;
+        test.store().record_restore(restored, restored).unwrap();
+        let boundary = test
+            .db()
+            .get_cf(meta(test.db()).unwrap().cf, ARRIVAL_BOUNDARY)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            super::super::deserialize::<Option<i64>>(&boundary).unwrap(),
+            None
+        );
         test.reopen();
         test.store().release_confirmation_mode().unwrap();
         test.assert_record(Some(&record(restored, restored, false)));

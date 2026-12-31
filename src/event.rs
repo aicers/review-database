@@ -932,7 +932,6 @@ impl<'a> EventDb<'a> {
     pub(crate) fn remove_restored(
         &self,
         arrival_boundary: Option<i64>,
-        legacy_restored: Option<i128>,
         selected: impl Fn(&StoredDetectionEvent) -> bool,
     ) -> Result<()> {
         let _removal = self.arrival.lock_removal();
@@ -940,9 +939,7 @@ impl<'a> EventDb<'a> {
         let rows = self.arrival_rows(&snapshot, |_| true)?;
         let mut keys = std::collections::BTreeSet::new();
         for row in &rows {
-            if arrival_boundary.is_some_and(|boundary| row.arrival() <= boundary)
-                || legacy_restored.is_some_and(|restored| i128::from(row.arrival()) < restored)
-            {
+            if arrival_boundary.is_some_and(|boundary| row.arrival() <= boundary) {
                 continue;
             }
             let key = row.event_key();

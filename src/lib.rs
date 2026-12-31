@@ -1661,14 +1661,14 @@ impl Store {
     /// A failed release keeps the mode on and can be repeated after reopening.
     /// Answers and node changes affecting moved sensors are refused once a
     /// release has begun changing stored data.
-    /// Restores recorded before arrival boundaries were stored use their restore
-    /// timestamp to select detections; their exact arrival boundary is unavailable.
     /// Nothing changes if the mode is off or there is no restore record.
     ///
     /// # Errors
     ///
     /// Returns [`UnansweredSensors`] without changes if any sensor has no answer,
-    /// or an error if stored data cannot be decoded or a database operation fails.
+    /// or an error if the restore record's event arrival boundary is missing or
+    /// damaged, stored data cannot be decoded, or a database operation fails.
+    /// A missing boundary is rejected before any stored data is changed.
     pub fn release_confirmation_mode(&self) -> Result<()> {
         tables::confirmation_release::release(self)
     }

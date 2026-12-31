@@ -53,7 +53,6 @@ pub(super) struct Plan {
     moves: Vec<Move>,
     policies: BTreeMap<u32, Vec<String>>,
     arrival_boundary: Option<i64>,
-    legacy_restored: Option<i128>,
 }
 
 /// Clears the progress and pending receipts for a new restore.
@@ -169,6 +168,10 @@ pub(super) fn begin(db: &OptimisticTransactionDB) -> Result<Option<Plan>> {
         if !record.confirmation_mode {
             return Ok(None);
         }
+        let boundary = txn::get_for_update(tx, &meta, super::restore_record::ARRIVAL_BOUNDARY)?
+            .context("damaged restore record: missing event arrival boundary")?;
+        let arrival_boundary = super::deserialize(&boundary)
+            .context("damaged restore record: invalid event arrival boundary")?;
         if let Some(value) = txn::get_for_update(tx, &meta, PLAN)? {
             return Ok(Some(super::deserialize::<Plan>(&value)?));
         }
@@ -208,20 +211,10 @@ pub(super) fn begin(db: &OptimisticTransactionDB) -> Result<Option<Plan>> {
             .into_iter()
             .map(|p| (p.id, p.sensors))
             .collect();
-        let boundary = txn::get_for_update(tx, &meta, super::restore_record::ARRIVAL_BOUNDARY)?;
-        // Restores recorded before arrival boundaries existed retain their
-        // timestamp behavior; their exact ingestion boundary cannot be recovered.
-        let legacy_restored = boundary
-            .is_none()
-            .then_some(record.restored_at.as_nanosecond());
         let plan = Plan {
             moves,
             policies,
-            arrival_boundary: boundary
-                .map(|value| super::deserialize(&value))
-                .transpose()?
-                .flatten(),
-            legacy_restored,
+            arrival_boundary,
         };
         txn::put(tx, &meta, PLAN, &super::serialize(&plan)?)?;
         Ok(Some(plan))
@@ -257,7 +250,7 @@ pub(crate) fn release(store: &Store) -> Result<()> {
         "restore changed during confirmation release"
     );
     if !plan.moves.is_empty() {
-        events.remove_restored(plan.arrival_boundary, plan.legacy_restored, |record| {
+        events.remove_restored(plan.arrival_boundary, |record| {
             let event = record.event();
             let end = match &event.target {
                 review_protocol::types::Target::RawEvent { time, .. } => *time,
