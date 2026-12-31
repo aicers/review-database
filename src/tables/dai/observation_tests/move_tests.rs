@@ -80,6 +80,21 @@ const STATE_FAMILIES: [&str; 5] = [
 ];
 
 impl Fixture {
+    fn reopen(self) -> Self {
+        let Self {
+            store,
+            _permit: permit,
+            _dirs: (data, backup),
+        } = self;
+        drop(store);
+        let store = Store::new(data.path(), backup.path(), None).unwrap();
+        Self {
+            store,
+            _permit: permit,
+            _dirs: (data, backup),
+        }
+    }
+
     fn db(&self) -> &OptimisticTransactionDB {
         self.store.states.db()
     }
@@ -1656,6 +1671,103 @@ fn a_restore_mark_keeps_loss_once_and_assignment_starts_anew() {
         f.rows(super::super::super::DAI_SENSOR_DEPARTURES),
         departures
     );
+}
+
+#[test]
+fn marking_one_sensor_keeps_its_customers_other_sensor_collecting() {
+    let f = setup();
+    f.cursors(&[A, C], at(0));
+    let marked = f.batch(
+        C,
+        Kind::DnsName,
+        at(0),
+        vec![dns("marked", at(1), at(2), 1)],
+    );
+    let unmarked = f.batch(
+        A,
+        Kind::DnsName,
+        at(0),
+        vec![dns("unmarked", at(1), at(2), 1)],
+    );
+    f.dai()
+        .write(|tx| {
+            f.store
+                .sensor_customers_map()
+                .mark_sensor(tx, C, Some(MOVE))
+        })
+        .unwrap();
+    let snapshot = f.db().snapshot();
+    let given = f
+        .store
+        .node_map()
+        .sensor_names_in_snapshot(&snapshot)
+        .unwrap();
+    let owners = f.dai().sensor_owners_in(&snapshot, given).unwrap();
+    for customer in [CUSTOMER, OTHER, 3] {
+        assert!(!owners.belongs_to(C, customer));
+        assert_eq!(owners.belongs_to(A, customer), customer == CUSTOMER);
+    }
+    let before = f.rows(super::super::super::DAI_OBSERVATIONS);
+    assert!(matches!(
+        f.store(&marked, at(6)),
+        DaiStoreOutcome::NotCollected { .. }
+    ));
+    assert_eq!(f.rows(super::super::super::DAI_OBSERVATIONS), before);
+    f.stored(&unmarked, at(6));
+    assert_eq!(
+        f.rows(super::super::super::DAI_OBSERVATIONS).len(),
+        before.len() + 1
+    );
+}
+
+#[test]
+fn returning_to_a_marked_name_restarts_dai_at_the_preserved_move_time() {
+    for missing_profile in [false, true] {
+        for move_time in [None, Some(MOVE)] {
+            for same_write in [false, true] {
+                let f = setup();
+                f.collect_c();
+                let epoch = f.sensor_state(C).epoch;
+                super::super::super::restore_record::write(
+                    f.db(),
+                    jiff::Timestamp::from_nanosecond(i128::from(at(32))).unwrap(),
+                    jiff::Timestamp::from_nanosecond(i128::from(MOVE)).unwrap(),
+                )
+                .unwrap();
+                f.dai()
+                    .write(|tx| f.store.sensor_customers_map().mark_sensor(tx, C, move_time))
+                    .unwrap();
+                let old = node_named(f.db(), "c");
+                let mut absent = old.clone();
+                if missing_profile {
+                    absent.profile = None;
+                } else {
+                    absent.profile.as_mut().unwrap().hostname.clear();
+                }
+                node_table(f.db(), at(35))
+                    .update(old.id, &old.clone().into(), &absent.clone().into())
+                    .unwrap();
+                let f = f.reopen();
+                let mut returned = old.clone();
+                if same_write {
+                    returned.profile.as_mut().unwrap().customer_id = OTHER;
+                }
+                node_table(f.db(), at(40))
+                    .update(old.id, &absent.into(), &returned.into())
+                    .unwrap();
+                let f = f.reopen();
+                if !same_write {
+                    assert_eq!(f.sensor_state(C).epoch, epoch);
+                    f.move_c(OTHER, at(50));
+                }
+                let f = f.reopen();
+                let time = move_time.unwrap_or(if same_write { at(40) } else { at(50) });
+                let border = if move_time.is_some() { BORDER } else { time };
+                f.assert_anew(epoch + 1, time, border);
+                assert_eq!(f.sensor_state(C).moved.unwrap().time, time);
+            }
+        }
+    }
 }
 
 #[test]

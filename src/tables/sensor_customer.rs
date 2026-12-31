@@ -376,6 +376,16 @@ pub(super) struct SensorHost {
 /// supplied move time, or the write time. If the current name had its own
 /// history before the rename, ownership starts no earlier than that rename.
 /// A later rename to a name without history removes this restriction.
+/// Clearing the applied hostname or removing the applied profile and returning
+/// to the same name is not a rename, unless another node gave that name to a
+/// customer in between. Such a return keeps the move time and any earlier
+/// rename restriction. While the name is absent it stays closed from the
+/// boundary until another node gives it to a customer. If that happens, the
+/// return is a rename to a name with history: it closes all time from the
+/// boundary again, and ownership cannot start before the return. Otherwise the
+/// name stays closed until ownership starts at the move time or the write that
+/// gives the node to another customer. Device identification starts anew at
+/// that same time, also when one write returns the name and changes customer.
 /// Removal ends the mark without opening closed time. Marking preserves the
 /// earlier customer's DAI gaps once, even during deletion; ending a mark checks
 /// the new customer's deletion job.
@@ -384,9 +394,13 @@ pub(super) struct SensorHost {
 /// # Deletion of a customer's data
 ///
 /// The job of a deletion, [`CustomerDataDeletionJob`], holds the sensors of its
-/// customer with their periods. So that they stay right, a write of a node is
-/// refused with [`CustomerDeletionInProgress`] while the job of a customer is
-/// unfinished, if it
+/// customer with their periods. A write of a marked node is refused with
+/// [`CustomerDeletionInProgress`] only if it gives the node to another customer
+/// and that customer has an unfinished deletion job. The refusals below do not
+/// apply to a marked node.
+///
+/// For an unmarked node, so that the job's periods stay right, a write is
+/// refused while the job of a customer is unfinished, if it
 ///
 /// * gives a sensor name to the customer. That includes a name whose latest
 ///   entry is the customer's already, if the node did not give it before, and a
@@ -774,8 +788,8 @@ impl<'d> SensorCustomerTable<'d> {
     /// Returns whether the write moves the name of `after`, and which names
     /// customers lose by it.
     ///
-    /// Fails with [`CustomerDeletionInProgress`] if the write gives a name to a
-    /// customer with an unfinished deletion job, or ends the last period of one.
+    /// Fails with [`CustomerDeletionInProgress`] as described in the deletion
+    /// rules of [`SensorCustomerTable`], including the exception for marked nodes.
     ///
     /// `now` is called at most once, after everything the decision depends on
     /// was read for update, so that an attempt that commits never stores a time
@@ -1073,10 +1087,24 @@ impl<'d> SensorCustomerTable<'d> {
         mark: &mut super::sensor_confirmation::Mark,
         name: &str,
         time: i64,
+        reused: bool,
     ) -> Result<Vec<Entry>> {
         let old = self.leave_marked_name(txn, mark, time)?;
         let stored = self.read_for_update(txn, name.as_bytes())?;
-        mark.renamed_at = (!stored.is_empty()).then_some(time);
+        // The history check also handles marks stored before reuse was tracked.
+        // New writes retain reuse separately because later history revisions
+        // can erase the intervening owner's entries.
+        let returning = !reused
+            && mark.sensor == name
+            && mark.aliases.get(name).is_some_and(|alias| {
+                stored.last().is_some_and(|entry| {
+                    entry.customer_id.is_none()
+                        && alias.until.is_some_and(|until| entry.time <= until)
+                })
+            });
+        if !returning {
+            mark.renamed_at = (!stored.is_empty()).then_some(time);
+        }
         let customers: BTreeSet<_> = mark
             .aliases
             .values()
@@ -1118,13 +1146,23 @@ impl<'d> SensorCustomerTable<'d> {
     ) -> Result<Option<SensorChanges>> {
         use super::sensor_confirmation;
         let mut marks = sensor_confirmation::marks_for_update(self.map.db, txn)?;
+        if marks.is_empty() {
+            return Ok(None);
+        }
+        let mut reused = sensor_confirmation::reused_names_for_update(self.map.db, txn)?;
         let Some(mut mark) = marks.remove(&node_id) else {
+            if self.record_marked_name_reuse(txn, &marks, &mut reused, after)? {
+                sensor_confirmation::put_reused_names(self.map.db, txn, &reused)?;
+            }
             return Ok(None);
         };
+        let mut reuse_changed = false;
         let mut changes = SensorChanges::default();
         if let Some(after) = after {
+            let name_reused = reused.remove(&node_id);
+            reuse_changed |= name_reused;
             let mut history = if !mark.active || mark.sensor != after.name {
-                self.rename_marked(txn, &mut mark, &after.name, now()?)?
+                self.rename_marked(txn, &mut mark, &after.name, now()?, name_reused)?
             } else {
                 self.read_for_update(txn, after.name.as_bytes())?
             };
@@ -1147,6 +1185,8 @@ impl<'d> SensorCustomerTable<'d> {
                     customer_id: Some(after.customer_id),
                 });
                 changes.moved = Some(time);
+                reuse_changed |=
+                    self.record_marked_name_reuse(txn, &marks, &mut reused, Some(after))?;
             }
             self.write(txn, after.name.as_bytes(), &history)?;
         } else if !removed {
@@ -1158,12 +1198,54 @@ impl<'d> SensorCustomerTable<'d> {
                 .map(|profile| profile.customer_id);
             if let Some(customer) = customer.filter(|customer| *customer != mark.customer_id) {
                 self.check_deletion_job(txn, customer, &mark.sensor)?;
+                reuse_changed |= reused.remove(&node_id);
             } else {
                 marks.insert(node_id, mark);
             }
+        } else {
+            reuse_changed |= reused.remove(&node_id);
+        }
+        if reuse_changed {
+            sensor_confirmation::put_reused_names(self.map.db, txn, &reused)?;
         }
         sensor_confirmation::put_marks(self.map.db, txn, &marks)?;
         Ok(Some(changes))
+    }
+
+    /// Remembers another node giving an absent marked name before later writes
+    /// can erase that ownership from the history.
+    fn record_marked_name_reuse(
+        &self,
+        txn: &Txn<'_>,
+        marks: &super::sensor_confirmation::Marks,
+        reused: &mut BTreeSet<u32>,
+        after: Option<&SensorHost>,
+    ) -> Result<bool> {
+        let Some(after) = after else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        for (id, mark) in marks {
+            if mark.active || mark.sensor != after.name || reused.contains(id) {
+                continue;
+            }
+            let until = mark
+                .aliases
+                .get(&mark.sensor)
+                .and_then(|alias| alias.until)
+                .context("inactive marked node has no departure time")?;
+            // Preserve evidence in older stores too, including when this write
+            // only revises the history and gives no sensor name itself.
+            let history = self.read_for_update(txn, after.name.as_bytes())?;
+            if after.has_sensor
+                || history
+                    .last()
+                    .is_some_and(|entry| entry.customer_id.is_some() || entry.time > until)
+            {
+                changed |= reused.insert(*id);
+            }
+        }
+        Ok(changed)
     }
 
     /// Refuses, within `txn`, a write that gives `sensor` to `customer_id` or
