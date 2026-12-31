@@ -211,8 +211,11 @@ pub(crate) fn answer(
             txn::get_for_update(tx, &meta, RESTORE_RECORD)?.context("store was never restored")?;
         let record: RestoreRecord = super::deserialize(&value)?;
         ensure!(record.confirmation_mode, "confirmation mode is off");
+        let mut answers: BTreeMap<String, SensorAnswer> =
+            decode(txn::get_for_update(tx, &meta, ANSWERS)?)?;
         ensure!(
-            txn::get_for_update(tx, &meta, super::confirmation_release::PLAN)?.is_none(),
+            txn::get_for_update(tx, &meta, super::confirmation_release::PLAN)?.is_none()
+                || !answers.contains_key(sensor),
             "confirmation release is in progress"
         );
         ensure!(
@@ -228,8 +231,9 @@ pub(crate) fn answer(
                 return Err(InvalidSensorMoveTime.into());
             }
         }
-        let mut answers: BTreeMap<String, SensorAnswer> =
-            decode(txn::get_for_update(tx, &meta, ANSWERS)?)?;
+        if let SensorAnswer::Moved(time) = answer {
+            super::confirmation_release::extend_plan(db, tx, sensor, time)?;
+        }
         answers.insert(sensor.to_string(), answer);
         txn::put(tx, &meta, ANSWERS, &super::serialize(&answers)?)
     })

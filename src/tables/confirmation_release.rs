@@ -15,7 +15,7 @@ const RECEIVED: &[u8] = b"confirmation pending receipts";
 const RECEIPT_PREFIX: &[u8] = b"confirmation pending receipt/";
 const EMPTY: &[u8] = b"confirmation empty sources/";
 
-/// The sensor names that still need an answer before release can begin.
+/// The sensor names that still need an answer before release can finish.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("sensors have no confirmation answer: {sensors:?}")]
 pub struct UnansweredSensors {
@@ -152,8 +152,8 @@ pub(super) fn check_node_change(
             );
         }
     }
-    // A node write that wins before begin commits must invalidate its scan,
-    // including insertions for which there is no existing node row to track.
+    // A node write that wins before planning or final cleanup commits must
+    // invalidate the sensor scan, including insertions with no row to track.
     // Reuse the restore record as the common guard only while the mode is on.
     if let Some(value) = txn::get_for_update(tx, &meta, super::RESTORE_RECORD)? {
         let record: super::RestoreRecord = super::deserialize(&value)?;
@@ -162,6 +162,107 @@ pub(super) fn check_node_change(
         }
     }
     Ok(())
+}
+
+/// Checks all current node sensors, including sensors added after planning.
+fn answered_sensors(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+) -> Result<BTreeSet<(u32, String)>> {
+    let meta = sensor_confirmation::meta(db)?;
+    let answers: BTreeMap<String, sensor_confirmation::SensorAnswer> = sensor_confirmation::decode(
+        txn::get_for_update(tx, &meta, sensor_confirmation::ANSWERS)?,
+    )?;
+    let given = super::NodeTable::open(db)
+        .context("node tables must exist")?
+        .raw_sensor_names_in_transaction(tx)?;
+    let unanswered: BTreeSet<_> = given
+        .iter()
+        .filter(|(_, s)| !answers.contains_key(s))
+        .map(|(_, s)| s.clone())
+        .collect();
+    ensure!(
+        unanswered.is_empty(),
+        UnansweredSensors {
+            sensors: unanswered.into_iter().collect()
+        }
+    );
+    Ok(given)
+}
+
+/// Serializes source-supplying writes with planning and final cleanup.
+/// Metadata-only training updates deliberately bypass this guard.
+pub(crate) fn check_source_change(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+    sources: &[String],
+    text: Option<&str>,
+) -> Result<()> {
+    let meta = sensor_confirmation::meta(db)?;
+    if let Some(value) = txn::get_for_update(tx, &meta, PLAN)? {
+        let plan: Plan = super::deserialize(&value)?;
+        let moved: BTreeSet<_> = plan.moves.iter().map(|m| m.sensor.as_str()).collect();
+        let empty: BTreeSet<_> = IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+            .context("policy table must exist")?
+            .scan(tx)?
+            .into_iter()
+            .filter(|p| {
+                !p.sensors.is_empty() && p.sensors.iter().all(|s| moved.contains(s.as_str()))
+            })
+            .map(|p| p.id.to_string())
+            .collect();
+        let removed = |s: &str| moved.contains(s) || empty.contains(s);
+        ensure!(
+            !sources.iter().any(|s| removed(s))
+                && text.is_none_or(|t| crate::detection_model::remove_sources(t, &removed) == t),
+            "confirmation release is in progress for supplied sources"
+        );
+    }
+    if let Some(value) = txn::get_for_update(tx, &meta, super::RESTORE_RECORD)? {
+        let record: super::RestoreRecord = super::deserialize(&value)?;
+        if record.confirmation_mode {
+            txn::put(tx, &meta, super::RESTORE_RECORD, &value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Adds a newly answered moved sensor without discarding frozen policy inputs.
+pub(super) fn extend_plan(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+    sensor: &str,
+    time: Option<i64>,
+) -> Result<()> {
+    let meta = sensor_confirmation::meta(db)?;
+    let Some(value) = txn::get_for_update(tx, &meta, PLAN)? else {
+        return Ok(());
+    };
+    let mut plan: Plan = super::deserialize(&value)?;
+    let effective_time = time.map_or_else(|| sensor_confirmation::backup_time(db, tx), Ok)?;
+    for (customer, name) in super::NodeTable::open(db)
+        .context("node tables must exist")?
+        .raw_sensor_names_in_transaction(tx)?
+        .into_iter()
+        .filter(|(_, name)| name == sensor)
+    {
+        plan.moves.push(Move {
+            sensor: name,
+            customer,
+            answer_time: time,
+            time: effective_time,
+        });
+    }
+    for policy in IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+        .context("policy table must exist")?
+        .scan(tx)?
+    {
+        plan.policies
+            .entry(policy.id)
+            .or_default()
+            .extend(policy.sensors);
+    }
+    txn::put(tx, &meta, PLAN, &super::serialize(&plan)?)
 }
 
 /// Freezes complete answers and original policy sensors durably.
@@ -181,6 +282,7 @@ pub(super) fn begin(db: &OptimisticTransactionDB) -> Result<Option<Plan>> {
             .context("damaged restore record: missing event arrival boundary")?;
         let arrival_boundary = super::deserialize(&boundary)
             .context("damaged restore record: invalid event arrival boundary")?;
+        let given = answered_sensors(db, tx)?;
         if let Some(value) = txn::get_for_update(tx, &meta, PLAN)? {
             return Ok(Some(super::deserialize::<Plan>(&value)?));
         }
@@ -190,19 +292,6 @@ pub(super) fn begin(db: &OptimisticTransactionDB) -> Result<Option<Plan>> {
                 &meta,
                 sensor_confirmation::ANSWERS,
             )?)?;
-        let nodes = super::NodeTable::open(db).context("node tables must exist")?;
-        let given = nodes.raw_sensor_names_in_transaction(tx)?;
-        let unanswered: BTreeSet<_> = given
-            .iter()
-            .filter(|(_, sensor)| !answers.contains_key(sensor))
-            .map(|(_, sensor)| sensor.clone())
-            .collect();
-        if !unanswered.is_empty() {
-            return Err(UnansweredSensors {
-                sensors: unanswered.into_iter().collect(),
-            }
-            .into());
-        }
         let mut moves = Vec::new();
         for (customer, sensor) in given {
             if let Some(sensor_confirmation::SensorAnswer::Moved(time)) = answers.get(&sensor) {
@@ -318,6 +407,7 @@ pub(crate) fn release(store: &Store) -> Result<()> {
             txn::get_for_update(tx, &meta, PLAN)?.as_deref() == Some(frozen.as_slice()),
             "restore changed during confirmation release"
         );
+        answered_sensors(db, tx)?;
         if plan.moves.is_empty() {
             record.confirmation_mode = false;
             txn::put(
@@ -361,6 +451,8 @@ pub(crate) fn release(store: &Store) -> Result<()> {
         }
         #[cfg(test)]
         checkpoint("policies")?;
+        #[cfg(test)]
+        super::run_hook(super::HookPoint::ReleasePolicies, db);
         let removed =
             |s: &str| sensors.contains(s) || s.parse::<u32>().is_ok_and(|id| empty.contains(&id));
         let definitions =
@@ -381,6 +473,8 @@ pub(crate) fn release(store: &Store) -> Result<()> {
                 definitions.put(tx, &d)?;
             }
         }
+        #[cfg(test)]
+        super::run_hook(super::HookPoint::ReleaseDefinitions, db);
         clean_agents(db, tx, &removed)?;
         let instances = super::EngineInstances::open(db).context("engine instances must exist")?;
         for (instance, _) in instances.scan(tx)? {

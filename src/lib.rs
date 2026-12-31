@@ -1661,14 +1661,18 @@ impl Store {
     /// Sensorless time series detections use both the policies' sensors frozen
     /// at release planning and their current sensors, including on retries.
     /// A failed release keeps the mode on and can be repeated after reopening.
-    /// Answers and node changes affecting moved sensors are refused once a
-    /// release has begun changing stored data.
+    /// Changes to existing answers, node changes affecting moved sensors, and
+    /// writes supplying moved sources to policies or training definitions are
+    /// refused once a release has begun. A new unanswered sensor can receive its
+    /// first answer; a moved answer is added to the durable release plan.
     /// Nothing changes if the mode is off or there is no restore record.
     ///
     /// # Errors
     ///
-    /// Returns [`UnansweredSensors`] without changes if any sensor has no answer,
-    /// or an error if the restore record's event arrival boundary is missing or
+    /// Returns [`UnansweredSensors`] if any current sensor has no answer, including
+    /// sensors added after release began. An initial refusal changes nothing;
+    /// a later refusal retains the plan and may follow detection deletion.
+    /// Returns an error if the restore record's event arrival boundary is missing or
     /// damaged, stored data cannot be decoded, or a database operation fails.
     /// A missing boundary is rejected before any stored data is changed.
     pub fn release_confirmation_mode(&self) -> Result<()> {
@@ -1680,8 +1684,9 @@ impl Store {
     /// # Errors
     /// Returns an error outside confirmation mode, for an unknown sensor, for
     /// an invalid move time (downcastable to `InvalidSensorMoveTime`), or on
-    /// database or decoding failure. Answers are also refused while a begun
-    /// release is unfinished, including after reopening following a failure.
+    /// database or decoding failure. Changes to existing answers are refused
+    /// while a begun release is unfinished, including after reopening following
+    /// a failure. A newly added sensor may still receive its first answer.
     pub fn answer_sensor(&self, sensor: &str, answer: SensorAnswer) -> Result<()> {
         tables::sensor_confirmation::answer(self.states.db(), sensor, answer)
     }

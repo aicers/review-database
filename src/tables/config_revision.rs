@@ -77,6 +77,10 @@ pub(crate) enum HookPoint {
     PolicyScan,
     /// Before the commit of a time series generation policy write.
     PolicyCommit,
+    /// After the policy scan in confirmation release.
+    ReleasePolicies,
+    /// After the definition scan in confirmation release.
+    ReleaseDefinitions,
 }
 
 /// A test hook, run once on the thread that set it.

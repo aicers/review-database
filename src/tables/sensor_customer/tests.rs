@@ -2957,3 +2957,65 @@ fn sensor_inserted_during_release_planning_requires_an_answer() {
         .unwrap();
     f.store.release_confirmation_mode().unwrap();
 }
+
+#[test]
+fn new_unanswered_sensor_blocks_resumed_and_final_release_until_first_answer() {
+    for during_commit in [false, true] {
+        for answer in [
+            crate::SensorAnswer::Correct,
+            crate::SensorAnswer::Moved(Some(260)),
+        ] {
+            let f = Fixture::new();
+            f.put(100, &node(A, "h"));
+            f.restore_record(300, 200);
+            f.store
+                .answer_sensor(&sensor("h"), crate::SensorAnswer::Moved(Some(250)))
+                .unwrap();
+            super::super::confirmation_release::fail_at("events");
+            assert!(f.store.release_confirmation_mode().is_err());
+            let f = f.reopen();
+            if during_commit {
+                // begin also commits, so install the final-commit hook from its hook.
+                super::super::txn::hook::before_next_commit(|_| {
+                    super::super::txn::hook::before_next_commit(|db| {
+                        let mut nodes = NodeTable::open(db).unwrap();
+                        nodes.set_clock(220);
+                        nodes.put(&node(B, "new")).unwrap();
+                    });
+                });
+            } else {
+                f.put(220, &node(B, "new"));
+            }
+            let error = f.store.release_confirmation_mode().unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<crate::UnansweredSensors>()
+                    .unwrap()
+                    .sensors,
+                [sensor("new")]
+            );
+            assert!(f.store.restore_record().unwrap().unwrap().confirmation_mode);
+            assert!(
+                f.store
+                    .answer_sensor(&sensor("h"), crate::SensorAnswer::Correct)
+                    .is_err()
+            );
+            f.store.answer_sensor(&sensor("new"), answer).unwrap();
+            assert!(f.store.answer_sensor(&sensor("new"), answer).is_err());
+            let f = f.reopen();
+            f.store.release_confirmation_mode().unwrap();
+            assert_eq!(f.parts(A, "h"), [(100, 250)]);
+            assert_eq!(
+                f.parts(B, "new"),
+                [(
+                    220,
+                    if matches!(answer, crate::SensorAnswer::Moved(_)) {
+                        260
+                    } else {
+                        i64::MAX
+                    }
+                )]
+            );
+        }
+    }
+}

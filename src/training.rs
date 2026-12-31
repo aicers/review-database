@@ -366,6 +366,7 @@ impl Store {
     /// `CustomerMismatch` if `customer_id` is not that profile's customer;
     /// `IndicatorNotFound` if the indicator does not exist. Returns an error,
     /// and changes nothing, if a database operation fails.
+    /// Also refuses supplied moved sources while confirmation release is in progress.
     pub fn insert_training_definition(&self, definition: NewTrainingDefinition) -> Result<()> {
         let definitions = self.states.training_definitions();
         let mut record = new_record(definition, false);
@@ -397,6 +398,7 @@ impl Store {
     /// method, the raw event kind or the log kind would change, checked in
     /// that order; `IndicatorNotFound` if the indicator does not exist.
     /// Returns an error, and changes nothing, if a database operation fails.
+    /// Also refuses supplied moved sources while confirmation release is in progress.
     // The settings are handed over by value, as the caller's parse yields
     // them; a retry after a commit conflict reads them again.
     #[allow(clippy::needless_pass_by_value)]
@@ -431,6 +433,12 @@ impl Store {
                     .into());
                 }
             }
+            tables::confirmation_release::check_source_change(
+                self.states.db(),
+                txn,
+                &update.sources,
+                Some(&update.definition),
+            )?;
             self.check_indicator(txn, update.indicator.as_deref())?;
             definition.method = update.method;
             definition.raw_event_kind.clone_from(&update.raw_event_kind);
@@ -660,6 +668,7 @@ impl Store {
     /// [`Store::insert_training_definition`] for the target. Returns an
     /// error, and changes nothing, if every run id has been allocated or a
     /// database operation fails.
+    /// Also refuses supplied moved sources while confirmation release is in progress.
     pub fn start_clone_run(
         &self,
         source: &str,
@@ -1256,6 +1265,12 @@ impl Store {
     /// Refuses, within `txn`, a definition to be stored as `record` that
     /// [`Store::insert_training_definition`] refuses.
     fn check_new_definition(&self, txn: &Txn<'_>, record: &TrainingDefinition) -> Result<()> {
+        tables::confirmation_release::check_source_change(
+            self.states.db(),
+            txn,
+            &record.sources,
+            Some(&record.definition),
+        )?;
         let name = &record.name;
         if self
             .model_map()
