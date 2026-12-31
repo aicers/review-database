@@ -98,7 +98,8 @@ pub struct StartedTrainingRun {
     /// The definition's text, read in the transaction that created the run.
     /// It is also the text [`Store::complete_run`] records as the model's
     /// `trained_definition`, unless confirmation release removes moved sources
-    /// from the stored definition while the run is active.
+    /// from the stored definition while the run is active. Completion also
+    /// records the cleaned sources as `trained_sources` in that case.
     pub definition: String,
 }
 

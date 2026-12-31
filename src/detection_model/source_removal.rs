@@ -107,33 +107,76 @@ fn remove_array_entries(
         }
         return;
     }
-    remove_entries(&entries, document, edits);
+    if let Some(span) = array.span() {
+        remove_entries(&entries, document, span.start + 1, true, edits);
+    }
 }
 
-fn remove_entries(entries: &[(Range<usize>, bool)], document: &str, edits: &mut Edits) {
-    let mut start = 0;
-    while start < entries.len() {
-        if !entries[start].1 {
-            start += 1;
-            continue;
+fn remove_entries(
+    entries: &[(Range<usize>, bool)],
+    document: &str,
+    mut start: usize,
+    trailing_comma: bool,
+    edits: &mut Edits,
+) {
+    let Some((first, _)) = entries.first() else {
+        return;
+    };
+    if let Some(newline) = document.get(start..first.start).and_then(|s| s.find('\n')) {
+        start += newline + 1;
+    }
+    for (value, removed) in entries {
+        let end = after_entry(document, value.end);
+        if *removed {
+            let line_start = document[..start].rfind('\n').map_or(0, |n| n + 1);
+            // When an entry shares a line with the opening bracket or a kept
+            // entry, preserve the line break that separates the next entry.
+            let deletion_end = if !document[line_start..start].trim().is_empty()
+                && document[..end].ends_with('\n')
+            {
+                end - if document[..end].ends_with("\r\n") {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                end
+            };
+            edits.replace(start..deletion_end, String::new());
         }
-        let mut end = start + 1;
-        while end < entries.len() && entries[end].1 {
-            end += 1;
-        }
-        let first = &entries[start].0;
-        let last = &entries[end - 1].0;
-        let range = if end < entries.len() {
-            first.start..entries[end].0.start
-        } else if start > 0 {
-            let previous = &entries[start - 1].0;
-            let comma = skip_trivia(document, previous.end);
-            comma..last.end
-        } else {
-            first.start..last.end
-        };
-        edits.replace(range, String::new());
         start = end;
+    }
+    // Inline tables need no trailing separator after their final kept entry.
+    // Remove only the comma itself, preserving that entry's comment and trivia.
+    if !trailing_comma
+        && let Some(index) = entries.iter().rposition(|(_, removed)| !removed)
+        && index + 1 < entries.len()
+    {
+        let comma = skip_trivia(document, entries[index].0.end);
+        if document.get(comma..).is_some_and(|s| s.starts_with(',')) {
+            edits.replace(comma..comma + 1, String::new());
+        }
+    }
+}
+
+// Include only this entry's comma and same-line comment, leaving standalone
+// comments before the next entry attached to that next entry.
+fn after_entry(document: &str, end: usize) -> usize {
+    let comma = skip_trivia(document, end);
+    let end = if document.get(comma..).is_some_and(|s| s.starts_with(',')) {
+        comma + 1
+    } else {
+        end
+    };
+    let rest = &document[end..];
+    let content = rest.trim_start_matches([' ', '\t', '\r']);
+    let spaces = rest.len() - content.len();
+    if content.starts_with('#') {
+        end + spaces + content.find('\n').map_or(content.len(), |n| n + 1)
+    } else if content.starts_with('\n') {
+        end + spaces + 1
+    } else {
+        end
     }
 }
 
@@ -169,7 +212,7 @@ fn clean_map(
             edits.replace(span, "{}".to_owned());
             return;
         }
-        remove_entries(&entries, cx.document, edits);
+        remove_entries(&entries, cx.document, span.start + 1, false, edits);
         for (path, value) in values {
             let Some(key) = path.first() else {
                 continue;
@@ -276,5 +319,52 @@ fn clean_dotted_inline(
             }
         }
     }
-    remove_entries(&entries, cx.document, edits);
+    remove_entries(&entries, cx.document, span.start + 1, false, edits);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remove_sources;
+
+    #[test]
+    fn source_removal_preserves_comments_of_kept_entries() {
+        for (input, expected) in [
+            (
+                "sources = [\n  'keep', # main building\n  'piglet.moved', # old site\n]",
+                "sources = [\n  'keep', # main building\n]",
+            ),
+            (
+                "sources = [\n # old site\n 'piglet.moved',\n # main building\n 'keep'\n]",
+                "sources = [\n # main building\n 'keep'\n]",
+            ),
+            (
+                "sources = ['piglet.moved',\n # main building\n 'keep']",
+                "sources = [\n # main building\n 'keep']",
+            ),
+            (
+                "sources = [\n 'keep', # main, building\n 'piglet.moved' # old, site\n]",
+                "sources = [\n 'keep', # main, building\n]",
+            ),
+            (
+                "sources = ['keep', 'piglet.moved', 'piglet.moved']",
+                "sources = ['keep',]",
+            ),
+            (
+                "sources = ['keep', 'piglet.moved', 'other']",
+                "sources = ['keep', 'other']",
+            ),
+            (
+                "source_sensors = {\n keep=['h'], # main building\n 'piglet.moved'=['h'], # old site\n}",
+                "source_sensors = {\n keep=['h'] # main building\n}",
+            ),
+            (
+                "source_sensors = {\n # old site\n 'piglet.moved'=['h'],\n # main building\n keep=['h']\n}",
+                "source_sensors = {\n # main building\n keep=['h']\n}",
+            ),
+        ] {
+            let output = remove_sources(input, &|s| s == "piglet.moved");
+            assert_eq!(output, expected);
+            assert!(toml::from_str::<toml::Table>(&output).is_ok());
+        }
+    }
 }

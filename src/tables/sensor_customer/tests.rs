@@ -2869,3 +2869,91 @@ fn planned_sensor_node_changes_are_refused_until_release_finishes() {
         }
     }
 }
+
+#[test]
+fn node_changes_committed_during_release_planning_are_rechecked() {
+    for via in [Via::Update, Via::EngineDocuments] {
+        for rename in [false, true] {
+            let f = Fixture::new();
+            let id = f.put(100, &node(A, "h"));
+            f.restore_record(300, 200);
+            f.store
+                .answer_sensor(&sensor("h"), crate::SensorAnswer::Moved(Some(250)))
+                .unwrap();
+            let (old, new) = f.edited(id, |n| {
+                if rename {
+                    profile(n).hostname = "renamed".into();
+                } else {
+                    profile(n).customer_id = B;
+                }
+            });
+            super::super::txn::hook::before_next_commit(move |db| {
+                let mut nodes = NodeTable::open(db).unwrap();
+                nodes.set_clock(220);
+                match via {
+                    Via::Update => nodes.update(id, &old, &new),
+                    Via::EngineDocuments => nodes.update_with_engine_documents(id, &old, &new, &[]),
+                }
+                .unwrap();
+            });
+            let result = super::super::confirmation_release::begin(f.store.states.db());
+            super::super::txn::hook::assert_ran();
+            if rename {
+                let error = result.err().unwrap();
+                assert_eq!(
+                    error
+                        .downcast_ref::<crate::UnansweredSensors>()
+                        .unwrap()
+                        .sensors,
+                    [sensor("renamed")]
+                );
+                assert_eq!(f.store.marked_sensors().unwrap(), []);
+                // A refused attempt leaves answers writable and can finish.
+                f.store
+                    .answer_sensor(&sensor("renamed"), crate::SensorAnswer::Moved(Some(250)))
+                    .unwrap();
+                f.store.release_confirmation_mode().unwrap();
+            } else {
+                let plan = result.unwrap().unwrap();
+                assert_eq!(plan.moves.len(), 1);
+                assert_eq!(plan.moves[0].customer, B);
+                assert_eq!(plan.moves[0].sensor, sensor("h"));
+                f.store.release_confirmation_mode().unwrap();
+                let marks = f.store.marked_sensors().unwrap();
+                assert_eq!(marks[0].customer_id, B);
+                assert_eq!(marks[0].since, 250);
+            }
+            assert!(!f.store.restore_record().unwrap().unwrap().confirmation_mode);
+            f.store.release_confirmation_mode().unwrap();
+        }
+    }
+}
+
+#[test]
+fn sensor_inserted_during_release_planning_requires_an_answer() {
+    let f = Fixture::new();
+    f.put(100, &node(A, "h"));
+    f.restore_record(300, 200);
+    f.store
+        .answer_sensor(&sensor("h"), crate::SensorAnswer::Moved(Some(250)))
+        .unwrap();
+    super::super::txn::hook::before_next_commit(|db| {
+        let mut nodes = NodeTable::open(db).unwrap();
+        nodes.set_clock(220);
+        nodes.put(&node(B, "new")).unwrap();
+    });
+    let error = f.store.release_confirmation_mode().unwrap_err();
+    super::super::txn::hook::assert_ran();
+    assert_eq!(
+        error
+            .downcast_ref::<crate::UnansweredSensors>()
+            .unwrap()
+            .sensors,
+        [sensor("new")]
+    );
+    assert_eq!(f.store.marked_sensors().unwrap(), []);
+    f.store
+        .answer_sensor(&sensor("new"), crate::SensorAnswer::Correct)
+        .unwrap();
+    f.store.release_confirmation_mode().unwrap();
+}

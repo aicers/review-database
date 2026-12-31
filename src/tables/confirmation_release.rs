@@ -50,7 +50,7 @@ pub(super) struct Move {
 /// The durable inputs of a release, independent of partially applied writes.
 #[derive(Deserialize, Serialize)]
 pub(super) struct Plan {
-    moves: Vec<Move>,
+    pub(super) moves: Vec<Move>,
     policies: BTreeMap<u32, Vec<String>>,
     arrival_boundary: Option<i64>,
 }
@@ -150,6 +150,15 @@ pub(super) fn check_node_change(
                 "confirmation release is in progress for sensor {}",
                 name.as_ref()
             );
+        }
+    }
+    // A node write that wins before begin commits must invalidate its scan,
+    // including insertions for which there is no existing node row to track.
+    // Reuse the restore record as the common guard only while the mode is on.
+    if let Some(value) = txn::get_for_update(tx, &meta, super::RESTORE_RECORD)? {
+        let record: super::RestoreRecord = super::deserialize(&value)?;
+        if record.confirmation_mode {
+            txn::put(tx, &meta, super::RESTORE_RECORD, &value)?;
         }
     }
     Ok(())
