@@ -97,8 +97,8 @@ pub struct StartedTrainingRun {
     pub run: ModelRun,
     /// The definition's text, read in the transaction that created the run.
     /// It is also the text [`Store::complete_run`] records as the model's
-    /// `trained_definition`, since the definition cannot change while the
-    /// run is active.
+    /// `trained_definition`, unless confirmation release removes moved sources
+    /// from the stored definition while the run is active.
     pub definition: String,
 }
 
@@ -556,14 +556,18 @@ impl Store {
     /// transaction.
     ///
     /// The run is stored `Requested` and becomes the definition's last run.
-    /// The caller relays exactly the returned text to the engine; since the
-    /// definition cannot be updated while the run is active, it is also the
-    /// text [`Store::complete_run`] records.
+    /// The caller relays exactly the returned text to the engine. It is also
+    /// the text [`Store::complete_run`] records, unless confirmation release
+    /// removes moved sources from the stored definition while the run is active.
     ///
     /// A definition left without sources by confirmation release cannot start
     /// another run until sources are supplied again.
     ///
     /// # Errors
+    ///
+    /// Returns an error if confirmation release left the definition without
+    /// sources and sources have not been supplied again. This is checked after
+    /// finding the definition and before checking its instance.
     ///
     /// Returns a [`TrainingError`] inside the error, and changes nothing,
     /// checked in this order: `DefinitionNotFound`; `NoInstance` if the
@@ -853,7 +857,8 @@ impl Store {
     /// detection model states and cluster count at training, whether the
     /// model is created or replaced;
     /// none of these is compared with the definition. For a training run that
-    /// text is the one [`Store::start_training_run`] returned; for a clone
+    /// text is the one [`Store::start_training_run`] returned, with any moved
+    /// sources removed by a subsequent confirmation release; for a clone
     /// it is the target definition [`Store::start_clone_run`] stored, which
     /// becomes both the clone's snapshot and its editable definition.
     /// The definition stops cloning.

@@ -2753,6 +2753,30 @@ fn interrupted_release_freezes_answers_and_retries_after_reopening() {
 }
 
 #[test]
+fn correct_answers_preserve_existing_marks_and_history_after_reopening() {
+    let f = Fixture::new();
+    f.put(100, &node(A, "h"));
+    f.put(100, &node(B, "other"));
+    f.mark("h", Some(200));
+    f.restore_record(300, 250);
+    let marks = f.store.marked_sensors().unwrap();
+    let history = [f.history("h"), f.history("other")];
+    for confirmation in f.store.sensor_confirmations().unwrap() {
+        f.store
+            .answer_sensor(&confirmation.sensor, crate::SensorAnswer::Correct)
+            .unwrap();
+    }
+    f.store.release_confirmation_mode().unwrap();
+    let f = f.reopen();
+    assert!(!f.store.restore_record().unwrap().unwrap().confirmation_mode);
+    assert_eq!(f.store.marked_sensors().unwrap(), marks);
+    assert_eq!([f.history("h"), f.history("other")], history);
+    f.store.release_confirmation_mode().unwrap();
+    assert_eq!(f.store.marked_sensors().unwrap(), marks);
+    assert_eq!([f.history("h"), f.history("other")], history);
+}
+
+#[test]
 fn an_answer_committed_during_release_is_applied() {
     let f = Fixture::new();
     f.put(100, &node(A, "h"));

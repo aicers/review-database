@@ -785,6 +785,8 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// refused assignment leaves it a draft. An assignment sets
     /// `data_store` to the generator's applied `giganto_name`, or to `None`
     /// if it has none or an empty one; an unassignment leaves it as it is.
+    /// A policy left without sensors by confirmation release cannot be assigned
+    /// until sensors are supplied again.
     ///
     /// # Errors
     ///
@@ -801,7 +803,8 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// `DataStoreMismatch` while the policy is in use, unless the
     /// generator's `giganto_name` is non-empty and equals `data_store`.
     /// Returns an error, and changes nothing, if the database operation
-    /// fails.
+    /// fails, or if confirmation release left the policy without sensors. The
+    /// latter is checked after `Draft` and before `NotTimeSeriesGenerator`.
     pub fn assign(&self, id: u32, assignee: Option<&ModelInstance>, fix: bool) -> Result<()> {
         let db = self.indexed_map.db();
         let nodes = NodeTable::open(db).context("node table must be present")?;

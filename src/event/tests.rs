@@ -3204,6 +3204,21 @@ fn release_deletes_only_new_arrivals_reaching_the_move_and_their_index_rows() {
         window.end = at(200);
     }
     let crossing = db.put(&crossing, &owner).unwrap();
+    let mut kept_scenarios = Vec::new();
+    for mut event in scenario_events() {
+        event.sensor = raw.sensor.clone();
+        for (time, end) in [(199, 250), (200, 199)] {
+            event.time = at(time);
+            if let Target::Subject { window, .. } = &mut event.target {
+                window.start = at(100);
+                window.end = at(end);
+            }
+            let key = db.put(&event, &owner).unwrap();
+            if time < 200 {
+                kept_scenarios.push(key);
+            }
+        }
+    }
     store
         .answer_sensor("piglet.moved", crate::SensorAnswer::Moved(Some(200)))
         .unwrap();
@@ -3213,6 +3228,7 @@ fn release_deletes_only_new_arrivals_reaching_the_move_and_their_index_rows() {
         remaining,
         [backup, other_customer, before, other]
             .into_iter()
+            .chain(kept_scenarios)
             .collect()
     );
     assert!(!remaining.contains(&deleted));
