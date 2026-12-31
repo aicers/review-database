@@ -342,8 +342,10 @@ fn marked_sensors_are_omitted_from_site_maps_and_current_ownership() {
         .sensor_names_in_snapshot(&snapshot)
         .unwrap();
     let owners = f.dai().sensor_owners_in(&snapshot, given).unwrap();
+    assert!(owners.belongs_to(H2, CUSTOMER));
     for customer in [CUSTOMER, OTHER_CUSTOMER, THIRD_CUSTOMER] {
         assert!(!owners.belongs_to(H, customer));
+        assert_eq!(owners.belongs_to(H2, customer), customer == CUSTOMER);
     }
     f.change_host(at(20, 0), id, OTHER_CUSTOMER, "h");
     f.assert_closed(CUSTOMER, false, &[(H, mark_time, MAX)]);

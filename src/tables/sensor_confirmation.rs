@@ -10,6 +10,7 @@ use crate::Map;
 
 const ANSWERS: &[u8] = b"sensor confirmation answers";
 const MARKS: &[u8] = b"sensor ownership marks";
+const REUSED_NAMES: &[u8] = b"reused inactive sensor names";
 
 /// An administrator's answer about a sensor in a restored store.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -160,6 +161,24 @@ pub(super) fn put_marks(
 ) -> Result<()> {
     validate_marks(marks)?;
     txn::put(tx, &meta(db)?, MARKS, &super::serialize(marks)?)
+}
+
+/// Returns the marked nodes whose last name another node gave to a customer
+/// while absent.
+pub(super) fn reused_names_for_update(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+) -> Result<BTreeSet<u32>> {
+    decode(txn::get_for_update(tx, &meta(db)?, REUSED_NAMES)?)
+}
+
+/// Keeps reuse separate from marks so their stored representation stays readable.
+pub(super) fn put_reused_names(
+    db: &OptimisticTransactionDB,
+    tx: &txn::Txn<'_>,
+    reused: &BTreeSet<u32>,
+) -> Result<()> {
+    txn::put(tx, &meta(db)?, REUSED_NAMES, &super::serialize(reused)?)
 }
 
 pub(super) fn clear_answers(db: &OptimisticTransactionDB, tx: &txn::Txn<'_>) -> Result<()> {
