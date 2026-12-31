@@ -128,8 +128,8 @@ const ENABLED_ONLY: &[OperatorValueSpec] = &[OperatorValueSpec {
     kind: OperatorValueKind::Bool { default: true },
 }];
 
-/// The operator values of models like `EtPolicySignature` and `YaraSignature`,
-/// off unless an operator turns them on.
+/// The operator values of models like `ClusterInflowSurge`, `EtPolicySignature`
+/// and `YaraSignature`, off unless an operator turns them on.
 const DISABLED_BY_DEFAULT: &[OperatorValueSpec] = &[OperatorValueSpec {
     name: ENABLED,
     kind: OperatorValueKind::Bool { default: false },
@@ -891,7 +891,7 @@ static CLUSTER_INFLOW_SURGE: LazyLock<DetectionModelProperties> =
         requires_device_account_identification: false,
         used_in_triage: true,
         counted_per_scenario: false,
-        operator_values: ENABLED_ONLY,
+        operator_values: DISABLED_BY_DEFAULT,
     });
 
 static EMERGING_PATTERN: LazyLock<DetectionModelProperties> =
@@ -4581,7 +4581,11 @@ rdp_brute_force.enabled = false
                 requires_device_account_identification: false,
                 used_in_triage: true,
                 counted_per_scenario: false,
-                operator_values: ENABLED_TRUE,
+                operator_values: if model == DetectionModel::ClusterInflowSurge {
+                    ENABLED_FALSE
+                } else {
+                    ENABLED_TRUE
+                },
             };
             assert_eq!(properties(model), &expected, "{model:?}");
         }
