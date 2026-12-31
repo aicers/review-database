@@ -269,6 +269,7 @@ fn model(id: i32, name: &str, n: u8) -> crate::model::Model {
         training_read: TrainingRead::default(),
         detection_model_states: Vec::new(),
         cluster_count_at_training: None,
+        sample: None,
     }
 }
 

@@ -95,6 +95,15 @@ crate must be released together with such an engine.
 
 ## Stored Data Compatibility
 
+Model file format 4 adds a training sample stored in the separate `model samples`
+table. Format 3 and all other model file formats are refused. The server must be
+released together with an engine that writes format 4, and must not be released
+or installed before that engine release is available. Previously stored models
+have no sample and must be deleted and trained again. An online restore refuses
+a backup made by an earlier version because it lacks the `model samples` table.
+There is no migration, and the database format and compatibility markers stay
+unchanged.
+
 The upgrade to `review-protocol` 0.67.0, from 0.65.0, adds an optional rule
 likeness to the stored forms of `FarOutlier` detections of prefix clustering
 models and of `RepeatedOutlier`, `ClusterNovelty` and `ClusterInflowSurge`

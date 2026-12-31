@@ -1500,7 +1500,7 @@ mod tests {
                                       \"indicator list sets\", \"indicator list versions\", \
                                       \"indicator lists\", \"indicator push revision\", \
                                       \"metric hours\", \"metric last stored\", \"metric marked hours\", \
-                                      \"metric messages\", \"metric minutes\", \
+                                      \"metric messages\", \"metric minutes\", \"model samples\", \
                                       \"packet_holds\", \"rule outlines digest\", \"scenario status\", \"sensor_customers\", \
                                       \"senta active list\", \
                                       \"senta document results\", \
@@ -1756,6 +1756,7 @@ mod tests {
 
     fn with_endpoint_families(missing: &str) -> String {
         let mut names: Vec<_> = missing.split(", ").map(str::to_owned).collect();
+        names.push("\"model samples\"".to_string());
         names.extend(ARP_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(ENDPOINT_PACK_FAMILIES.map(|name| format!("\"{name}\"")));
         names.extend(OBSERVED_FAMILIES.map(|name| format!("\"{name}\"")));
@@ -2398,6 +2399,7 @@ mod tests {
             JOB_FAMILY,
             NETWORK_CHANGE_FAMILY,
             RULE_OUTLINES_FAMILY,
+            crate::tables::MODEL_SAMPLES,
         ] {
             let data_dir = tempfile::tempdir().unwrap();
             let backup_dir = tempfile::tempdir().unwrap();
@@ -2446,7 +2448,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_72_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 231);
+        assert_eq!(MAP_NAMES.len(), 232);
         assert!(
             SIGNATURE_FAMILIES
                 .iter()
@@ -2487,6 +2489,7 @@ mod tests {
                     || WATCHED_FAMILIES.contains(name)
                     || *name == NETWORK_CHANGE_FAMILY
                     || *name == RULE_OUTLINES_FAMILY
+                    || *name == crate::tables::MODEL_SAMPLES
                 {
                     return false;
                 }
@@ -2561,6 +2564,7 @@ mod tests {
         missing.push(NETWORK_CHANGE_FAMILY);
         missing.push(RULE_OUTLINES_FAMILY);
         missing.push(ENGINE_EXCLUSION_REPORTS);
+        missing.push(crate::tables::MODEL_SAMPLES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2614,7 +2618,7 @@ mod tests {
     #[allow(clippy::too_many_lines)] // Every family group, one after the other.
     fn online_restore_refuses_a_backup_of_the_0_73_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 231);
+        assert_eq!(MAP_NAMES.len(), 232);
         assert!(
             ACTIVE_QUERY_FAMILIES
                 .iter()
@@ -2655,6 +2659,7 @@ mod tests {
                     || WATCHED_FAMILIES.contains(name)
                     || *name == NETWORK_CHANGE_FAMILY
                     || *name == RULE_OUTLINES_FAMILY
+                    || *name == crate::tables::MODEL_SAMPLES
                 {
                     return false;
                 }
@@ -2727,6 +2732,7 @@ mod tests {
         missing.push(NETWORK_CHANGE_FAMILY);
         missing.push(RULE_OUTLINES_FAMILY);
         missing.extend(COUNT_FAMILIES);
+        missing.push(crate::tables::MODEL_SAMPLES);
         missing.sort_unstable();
         let missing = missing
             .iter()
@@ -2776,7 +2782,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_74_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 231);
+        assert_eq!(MAP_NAMES.len(), 232);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2812,6 +2818,7 @@ mod tests {
                     || WATCHED_FAMILIES.contains(name)
                     || *name == NETWORK_CHANGE_FAMILY
                     || *name == RULE_OUTLINES_FAMILY
+                    || *name == crate::tables::MODEL_SAMPLES
                 {
                     return false;
                 }
@@ -2880,7 +2887,7 @@ mod tests {
     #[test]
     fn online_restore_refuses_a_backup_of_the_0_81_0_families() {
         let _permit = acquire_db_permit();
-        assert_eq!(MAP_NAMES.len(), 231);
+        assert_eq!(MAP_NAMES.len(), 232);
         let families: Vec<&str> = MAP_NAMES
             .into_iter()
             .filter(|name| {
@@ -2916,6 +2923,7 @@ mod tests {
                     || WATCHED_FAMILIES.contains(name)
                     || *name == NETWORK_CHANGE_FAMILY
                     || *name == RULE_OUTLINES_FAMILY
+                    || *name == crate::tables::MODEL_SAMPLES
                 {
                     return false;
                 }
@@ -3018,6 +3026,7 @@ mod tests {
                     || WATCHED_FAMILIES.contains(name)
                     || *name == NETWORK_CHANGE_FAMILY
                     || *name == RULE_OUTLINES_FAMILY
+                    || *name == crate::tables::MODEL_SAMPLES
                 {
                     return false;
                 }
@@ -3052,7 +3061,7 @@ mod tests {
              \"dai coverage state\", \"dai customer sites\", \"dai cut slot notices\", \"dai cut slots\", \"dai device accounts\", \"dai device classification\", \
              \"dai domains\", \"dai duid devices\", \"dai duid sightings\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai fixed ip ends\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai ip sent\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai record gaps\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"excluded periods\", \"host components\", \"indicator list manual revisions\", \"metric hours\", \"metric last stored\", \"metric marked hours\", \"metric messages\", \"metric minutes\", \"packet_holds\", \"rule outlines digest\", \"scenario status\", \"sensor_customers\", \"signature conversion attempts\", \"signature truncation sums\", \"unregistered hosts\", \"watched channels\"]; nothing \
+             \"dai fingerprint labels\", \"dai fixed ip ends\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai ip sent\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai logons\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai record gaps\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"excluded periods\", \"host components\", \"indicator list manual revisions\", \"metric hours\", \"metric last stored\", \"metric marked hours\", \"metric messages\", \"metric minutes\", \"model samples\", \"packet_holds\", \"rule outlines digest\", \"scenario status\", \"sensor_customers\", \"signature conversion attempts\", \"signature truncation sums\", \"unregistered hosts\", \"watched channels\"]; nothing \
              was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
@@ -3108,6 +3117,7 @@ mod tests {
                     || WATCHED_FAMILIES.contains(name)
                     || *name == NETWORK_CHANGE_FAMILY
                     || *name == RULE_OUTLINES_FAMILY
+                    || *name == crate::tables::MODEL_SAMPLES
                 {
                     return false;
                 }
@@ -3141,7 +3151,7 @@ mod tests {
              \"dai coverage daily\", \"dai coverage state\", \"dai customer sites\", \"dai cut slot notices\", \"dai cut slots\", \"dai device accounts\", \
              \"dai domains\", \"dai duid devices\", \"dai duid sightings\", \"dai duplicate candidates\", \
              \"dai endpoint addresses\", \"dai endpoint hardware\", \"dai endpoint reports\", \"dai endpoints\", \
-             \"dai fingerprint labels\", \"dai fixed ip ends\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai ip sent\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai record gaps\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"excluded periods\", \"host components\", \"indicator list manual revisions\", \"metric hours\", \"metric last stored\", \"metric marked hours\", \"metric messages\", \"metric minutes\", \"packet_holds\", \"rule outlines digest\", \"scenario status\", \"sensor_customers\", \"signature conversion attempts\", \"signature truncation sums\", \"unregistered hosts\", \"watched channels\"]; nothing was restored"
+             \"dai fingerprint labels\", \"dai fixed ip ends\", \"dai host evidence\", \"dai host gaps\", \"dai host macs\", \"dai host observations\", \"dai host port alerts\", \"dai host ranges\", \"dai host snapshot parts\", \"dai host snapshots\", \"dai host state\", \"dai host status\", \"dai ip os families\", \"dai ip sent\", \"dai late dhcpv6 replies\", \"dai logon sessions\", \"dai merge blocks\", \"dai merge queue\", \"dai ndp exclusions\", \"dai ndp macs\", \"dai netbios pending\", \"dai netbios realms\", \"dai network sites\", \"dai privileged baselines\", \"dai privileged members\", \"dai radius sessions\", \"dai record gaps\", \"dai sensor departures\", \"dai sensor gaps\", \"dai sensor kind receipts\", \"dai sensor site history\", \"dai shared ip candidates\", \"dai shared ip history\", \"dai shared ips\", \"dai software products\", \"dai unknown fingerprint devices\", \"dai unknown fingerprints\", \"dai unknown site addresses\", \"detection scenarios\", \"engine exclusion reports\", \"excluded periods\", \"host components\", \"indicator list manual revisions\", \"metric hours\", \"metric last stored\", \"metric marked hours\", \"metric messages\", \"metric minutes\", \"model samples\", \"packet_holds\", \"rule outlines digest\", \"scenario status\", \"sensor_customers\", \"signature conversion attempts\", \"signature truncation sums\", \"unregistered hosts\", \"watched channels\"]; nothing was restored"
         );
         let err = store.write().unwrap().restore_from_backup(1).unwrap_err();
         assert_eq!(err.to_string(), expected);
@@ -5203,6 +5213,43 @@ mod tests {
             assert!(!err.is::<RestoreRefusal>(), "{err:?}");
             assert!(!err.to_string().contains("nothing was restored"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_backup_restores_the_training_sample_row() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backup.path());
+        let bytes = include_bytes!("../tests/fixtures/model_format_4/test_model_4.bin");
+        let model = crate::Model::from_serialized(bytes).unwrap();
+        let sample = model.sample.clone().unwrap();
+        let owner = crate::ModelOwner {
+            customer_id: 1,
+            instance: crate::ModelInstance {
+                node_id: 1,
+                agent_key: "engine".into(),
+            },
+        };
+        let trained = crate::TrainedWith {
+            run_id: 7,
+            definition: String::new(),
+            sources: vec![],
+        };
+        let id = store
+            .read()
+            .unwrap()
+            .replace_model(model, owner, jiff::Timestamp::now(), trained)
+            .unwrap()
+            .id;
+        create(&store, true, 3).unwrap();
+        store.read().unwrap().delete_model("m").unwrap();
+        assert_eq!(store.read().unwrap().model_sample(id).unwrap(), None);
+        restore(&store, Some(1)).unwrap();
+        assert_eq!(
+            store.read().unwrap().model_sample(id).unwrap(),
+            Some((7, sample))
+        );
     }
 
     #[test]

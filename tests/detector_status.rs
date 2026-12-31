@@ -64,6 +64,7 @@ fn engine_with_detector(store: &Store) -> ModelInstance {
                 training_read: TrainingRead::default(),
                 detection_model_states: Vec::new(),
                 cluster_count_at_training: None,
+                sample: None,
             },
             ModelOwner {
                 customer_id: 1,

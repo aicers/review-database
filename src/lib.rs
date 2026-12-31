@@ -96,7 +96,10 @@ pub use self::indicator_list::{
     IndicatorVersionState, NewIndicatorList, NewIndicatorListVersion, SignatureSourceListChange,
 };
 pub use self::migration::{migrate_data_dir, write_version_markers};
-pub use self::model::{DetectionModelState, Digest, Model, TrainingRead, TrainingReadDay};
+pub use self::model::{
+    ClusterColumnValue, ClusterSample, ClusterValue, DetectionModelState, Digest, Model,
+    SampleCluster, SampleColumn, SampleColumnKind, TrainingRead, TrainingReadDay,
+};
 pub use self::model_guard::{Referrer, RemovalRefused, SourceReference};
 pub use self::model_lifecycle::RemovedUnsupervisedRecords;
 pub use self::scenario_status::EngineScenarioStatus;
