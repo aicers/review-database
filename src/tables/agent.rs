@@ -673,6 +673,14 @@ impl<'d> Table<'d, Agent> {
         new: &Agent,
         customer: CustomerOf,
     ) -> Result<WrittenAgent> {
+        if matches!(
+            new.kind,
+            AgentKind::Unsupervised | AgentKind::SemiSupervised
+        ) && prior.is_none_or(|old| {
+            old.kind != new.kind || old.config != new.config || old.draft != new.draft
+        }) {
+            super::confirmation_release::track_document_change(self.map.db, txn)?;
+        }
         let revisions = self.revisions()?;
         let prepared = revisions.prepare(txn, prior, new, customer)?;
         if let Some(old) = moved_from {
@@ -693,6 +701,26 @@ impl<'d> Table<'d, Agent> {
             .context("cannot read agent")?
             .map(|value| Agent::from_key_value(key, &value))
             .transpose()
+    }
+
+    /// Writes only cleaned source documents, preserving every other stored
+    /// field, including a lifecycle index this build does not know. The caller
+    /// maintains the configuration revision and the references in this transaction.
+    pub(super) fn write_cleaned_documents(
+        &self,
+        txn: &rocksdb::Transaction<OptimisticTransactionDB>,
+        agent: &Agent,
+    ) -> Result<()> {
+        let key = agent.unique_key();
+        let stored = txn
+            .get_for_update_cf(self.map.cf, &key, EXCLUSIVE)
+            .context("reading the engine documents to clean")?
+            .context("the engine agent disappeared during cleanup")?;
+        let mut value: Value = super::deserialize(&stored)?;
+        value.config.clone_from(&agent.config);
+        value.draft.clone_from(&agent.draft);
+        self.map
+            .put_with_transaction(&key, &super::serialize(&value)?, txn)
     }
 
     /// Returns the configuration revision column families.

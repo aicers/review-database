@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use super::{META, RESTORE_RECORD, txn};
 use crate::{Map, timestamp::ts_nanoseconds_exact};
 
+pub(super) const ARRIVAL_BOUNDARY: &[u8] = b"restore event arrival boundary";
+
 /// The record of a store that was restored from a backup.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreRecord {
@@ -34,6 +36,7 @@ pub(crate) fn write(
     db: &OptimisticTransactionDB,
     restored_at: Timestamp,
     backup_taken_at: Timestamp,
+    arrival_boundary: Option<i64>,
 ) -> Result<()> {
     let value = super::serialize(&RestoreRecord {
         restored_at,
@@ -44,6 +47,13 @@ pub(crate) fn write(
     txn::write_opt(db, &synced(), |tx| {
         txn::get_for_update(tx, &meta, RESTORE_RECORD)?;
         super::sensor_confirmation::clear_answers(db, tx)?;
+        super::confirmation_release::reset(db, tx)?;
+        txn::put(
+            tx,
+            &meta,
+            ARRIVAL_BOUNDARY,
+            &super::serialize(&arrival_boundary)?,
+        )?;
         txn::put(tx, &meta, RESTORE_RECORD, &value)
     })
     .context("cannot write the restore record")
@@ -55,24 +65,6 @@ pub(crate) fn read(db: &OptimisticTransactionDB) -> Result<Option<RestoreRecord>
         .context("cannot read the restore record")?
         .map(|value| decode(&value))
         .transpose()
-}
-
-/// Turns confirmation mode off in the stored record, if there is one and the
-/// mode is on. The change is on disk when this returns.
-pub(crate) fn release(db: &OptimisticTransactionDB) -> Result<()> {
-    let meta = meta(db)?;
-    txn::write_opt(db, &synced(), |txn| {
-        let Some(value) = txn::get_for_update(txn, &meta, RESTORE_RECORD)? else {
-            return Ok(());
-        };
-        let mut record = decode(&value)?;
-        if !record.confirmation_mode {
-            return Ok(());
-        }
-        record.confirmation_mode = false;
-        txn::put(txn, &meta, RESTORE_RECORD, &super::serialize(&record)?)
-    })
-    .context("cannot release confirmation mode")
 }
 
 fn decode(value: &[u8]) -> Result<RestoreRecord> {
@@ -178,6 +170,57 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_arrival_boundary_refuses_release_without_changes() {
+        let mut test = TestStore::new();
+        let restored = Timestamp::UNIX_EPOCH;
+        test.store().record_restore(restored, restored).unwrap();
+        let db = test.db();
+        db.delete_cf(meta(db).unwrap().cf, ARRIVAL_BOUNDARY)
+            .unwrap();
+        test.reopen();
+        let before: Vec<_> = test
+            .db()
+            .iterator_cf(meta(test.db()).unwrap().cf, rocksdb::IteratorMode::Start)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for _ in 0..2 {
+            let error = test.store().release_confirmation_mode().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("damaged restore record: missing event arrival boundary"),
+                "{error:#}"
+            );
+            let after: Vec<_> = test
+                .db()
+                .iterator_cf(meta(test.db()).unwrap().cf, rocksdb::IteratorMode::Start)
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(before, after);
+            test.assert_record(Some(&record(restored, restored, true)));
+        }
+    }
+
+    #[test]
+    fn a_boundary_with_no_arrivals_is_valid() {
+        let mut test = TestStore::new();
+        let restored = Timestamp::UNIX_EPOCH;
+        test.store().record_restore(restored, restored).unwrap();
+        let boundary = test
+            .db()
+            .get_cf(meta(test.db()).unwrap().cf, ARRIVAL_BOUNDARY)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            super::super::deserialize::<Option<i64>>(&boundary).unwrap(),
+            None
+        );
+        test.reopen();
+        test.store().release_confirmation_mode().unwrap();
+        test.assert_record(Some(&record(restored, restored, false)));
+    }
+
+    #[test]
     fn a_release_keeps_the_times_and_can_be_repeated() {
         let mut test = TestStore::new();
         let (restored_at, taken_at) =
@@ -240,7 +283,7 @@ mod tests {
         let old = time("2026-12-01T00:00:00Z");
         let new = time("2026-12-24T00:00:00Z");
         test.store().record_restore(old, old).unwrap();
-        txn::hook::before_next_commit(move |db| write(db, new, new).unwrap());
+        txn::hook::before_next_commit(move |db| write(db, new, new, None).unwrap());
         test.store().release_confirmation_mode().unwrap();
         txn::hook::assert_ran();
         assert_eq!(

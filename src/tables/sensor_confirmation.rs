@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::{META, NodeTable, RESTORE_RECORD, RestoreRecord, txn};
 use crate::Map;
 
-const ANSWERS: &[u8] = b"sensor confirmation answers";
+pub(super) const ANSWERS: &[u8] = b"sensor confirmation answers";
 const MARKS: &[u8] = b"sensor ownership marks";
 const REUSED_NAMES: &[u8] = b"reused inactive sensor names";
 
@@ -129,7 +129,9 @@ pub(super) fn meta(db: &OptimisticTransactionDB) -> Result<Map<'_>> {
     Map::open(db, META).context("the meta table must exist")
 }
 
-fn decode<T: serde::de::DeserializeOwned + Default>(value: Option<Vec<u8>>) -> Result<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned + Default>(
+    value: Option<Vec<u8>>,
+) -> Result<T> {
     value
         .map_or_else(|| Ok(T::default()), |v| super::deserialize(&v))
         .context("cannot decode sensor confirmation state")
@@ -209,6 +211,13 @@ pub(crate) fn answer(
             txn::get_for_update(tx, &meta, RESTORE_RECORD)?.context("store was never restored")?;
         let record: RestoreRecord = super::deserialize(&value)?;
         ensure!(record.confirmation_mode, "confirmation mode is off");
+        let mut answers: BTreeMap<String, SensorAnswer> =
+            decode(txn::get_for_update(tx, &meta, ANSWERS)?)?;
+        ensure!(
+            txn::get_for_update(tx, &meta, super::confirmation_release::PLAN)?.is_none()
+                || !answers.contains_key(sensor),
+            "confirmation release is in progress"
+        );
         ensure!(
             nodes.gives_sensor_name_in_transaction(tx, sensor)?,
             "no node gives sensor {sensor}"
@@ -222,8 +231,9 @@ pub(crate) fn answer(
                 return Err(InvalidSensorMoveTime.into());
             }
         }
-        let mut answers: BTreeMap<String, SensorAnswer> =
-            decode(txn::get_for_update(tx, &meta, ANSWERS)?)?;
+        if let SensorAnswer::Moved(time) = answer {
+            super::confirmation_release::extend_plan(db, tx, sensor, time)?;
+        }
         answers.insert(sensor.to_string(), answer);
         txn::put(tx, &meta, ANSWERS, &super::serialize(&answers)?)
     })

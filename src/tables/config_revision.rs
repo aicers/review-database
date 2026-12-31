@@ -77,6 +77,10 @@ pub(crate) enum HookPoint {
     PolicyScan,
     /// Before the commit of a time series generation policy write.
     PolicyCommit,
+    /// After the policy scan in confirmation release.
+    ReleasePolicies,
+    /// After the definition scan in confirmation release.
+    ReleaseDefinitions,
 }
 
 /// A test hook, run once on the thread that set it.
@@ -478,6 +482,38 @@ impl<'d> ConfigRevisions<'d> {
                 customer_id,
             },
         })
+    }
+
+    /// Records a source-only cleanup without completing unrelated settings.
+    pub(super) fn record_cleaned(
+        &self,
+        tx: &Transaction<OptimisticTransactionDB>,
+        row: &Agent,
+    ) -> Result<()> {
+        let state = self.state_for_update(tx, &row.unique_key_bytes())?;
+        let number = state
+            .last_issued
+            .checked_add(1)
+            .context("no configuration revision number is left to issue")?;
+        let document = row
+            .config
+            .as_ref()
+            .context("cleaned engine has no config")?
+            .as_ref()
+            .to_owned();
+        let customer_id = self.customer_of_node(tx, row.node_id)?;
+        self.apply(
+            tx,
+            Prepared {
+                row: row.clone(),
+                change: Change::Issue {
+                    number,
+                    document,
+                    customer_id,
+                },
+            },
+        )?;
+        Ok(())
     }
 
     /// Stages, within `txn`, what `prepared` decided for the revision of the

@@ -5,7 +5,9 @@
 //! nothing else about them. What a model means lives in the table
 //! [`properties`] returns. It is code, never stored in the database.
 
+mod source_removal;
 mod time_series;
+pub(crate) use source_removal::remove_sources;
 mod unsupervised;
 
 use std::collections::BTreeMap;

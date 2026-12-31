@@ -114,6 +114,7 @@ pub use self::signature::{
     SignatureVersion, SignatureVersionState,
 };
 use self::tables::StateDb;
+pub use self::tables::confirmation_release::{ConfirmationSourcesRemoved, UnansweredSensors};
 pub use self::tables::sensor_confirmation::{
     InvalidSensorMoveTime, MarkedSensor, SensorAnswer, SensorConfirmation,
 };
@@ -1612,7 +1613,9 @@ impl Store {
     /// order they are, as the clocks of two servers may differ. Any earlier
     /// record is replaced, whether its mode was released or not.
     ///
-    /// The record is on disk when this returns, and survives a power failure.
+    /// The record and the latest event arrival boundary are stored together, so
+    /// clock differences do not classify backup events as new arrivals. They are
+    /// on disk when this returns, and survive a power failure.
     ///
     /// This is the only function that turns the mode on. The restore functions
     /// do not call it: they bring back the record the backup holds, if any, so
@@ -1627,7 +1630,14 @@ impl Store {
         restored_at: jiff::Timestamp,
         backup_taken_at: jiff::Timestamp,
     ) -> Result<()> {
-        tables::restore_record::write(self.states.db(), restored_at, backup_taken_at)
+        let events = self.events();
+        let _arrival = events.lock_arrival();
+        tables::restore_record::write(
+            self.states.db(),
+            restored_at,
+            backup_taken_at,
+            events.restore_arrival_boundary()?,
+        )
     }
 
     /// Returns the record of the restore of this store, or `None` if it was
@@ -1642,17 +1652,36 @@ impl Store {
         tables::restore_record::read(self.states.db())
     }
 
-    /// Turns confirmation mode off, keeping both times of the record.
+    /// Applies restored sensor answers and then turns confirmation mode off.
     ///
-    /// The change is on disk when this returns. Nothing changes if the mode is
-    /// already off, and no record is created if there is none.
+    /// Marks moved sensors, removes their engine, policy and training sources, and
+    /// deletes their earlier customer's detections and pending observations
+    /// received since the restore that reach the move time. Finished training
+    /// records are preserved. Invalid TOML text is kept, with references cleaned.
+    /// Sensorless time series detections use both the policies' sensors frozen
+    /// at release planning and their current sensors, including on retries.
+    /// A failed release keeps the mode on and can be repeated after reopening.
+    /// Changes to existing answers, node changes affecting moved sensors, and
+    /// writes supplying moved sources to policies or training definitions are
+    /// refused once a release has begun. A new unanswered sensor can receive its
+    /// first answer; a moved answer is added to the durable release plan.
+    /// Retained moved answers for sensors given again are included on retry.
+    /// If such a sensor appears during final cleanup, release returns an error
+    /// with the mode still on; repeat release to apply its answer and cleanup.
+    /// Concurrent engine additions and document edits are rescanned before the
+    /// mode turns off.
+    /// Nothing changes if the mode is off or there is no restore record.
     ///
     /// # Errors
     ///
-    /// Returns an error, and changes nothing, if the record cannot be read or
-    /// decoded. Returns an error if the database operation fails.
+    /// Returns [`UnansweredSensors`] if any current sensor has no answer, including
+    /// sensors added after release began. An initial refusal changes nothing;
+    /// a later refusal retains the plan and may follow detection deletion.
+    /// Returns an error if the restore record's event arrival boundary is missing or
+    /// damaged, stored data cannot be decoded, or a database operation fails.
+    /// A missing boundary is rejected before any stored data is changed.
     pub fn release_confirmation_mode(&self) -> Result<()> {
-        tables::restore_record::release(self.states.db())
+        tables::confirmation_release::release(self)
     }
 
     /// Writes or replaces an answer about a restored sensor.
@@ -1660,7 +1689,9 @@ impl Store {
     /// # Errors
     /// Returns an error outside confirmation mode, for an unknown sensor, for
     /// an invalid move time (downcastable to `InvalidSensorMoveTime`), or on
-    /// database or decoding failure.
+    /// database or decoding failure. Changes to existing answers are refused
+    /// while a begun release is unfinished, including after reopening following
+    /// a failure. A newly added sensor may still receive its first answer.
     pub fn answer_sensor(&self, sensor: &str, answer: SensorAnswer) -> Result<()> {
         tables::sensor_confirmation::answer(self.states.db(), sensor, answer)
     }

@@ -675,6 +675,17 @@ impl<'d> Table<'d> {
         Ok(names)
     }
 
+    /// Returns the given names including marks, reading their agents for update.
+    pub(super) fn raw_sensor_names_in_transaction(
+        &self,
+        tx: &rocksdb::Transaction<OptimisticTransactionDB>,
+    ) -> Result<BTreeSet<(u32, String)>> {
+        sensor_names_from(
+            tx.iterator_cf(self.node.raw().cf(), rocksdb::IteratorMode::Start),
+            |key| tx.get_for_update_cf(self.agent.raw().cf, key, EXCLUSIVE),
+        )
+    }
+
     /// Returns names including marks, for the administrator's answer list.
     pub(super) fn raw_sensor_names_in_snapshot(
         &self,
@@ -963,6 +974,10 @@ impl<'d> Table<'d> {
     /// inside the error, and stores nothing, if the node gives a sensor name to a
     /// customer whose data is being deleted, or takes one from such a customer, as
     /// [`SensorCustomerTable`] describes.
+    ///
+    /// Returns an error, and changes nothing, if confirmation release is in
+    /// progress and the write changes a moved sensor's node ownership or name,
+    /// removes its sensor agent, or removes the node.
     pub fn put(&self, entry: &Node) -> Result<u32> {
         // Use optimistic transactions to atomically check hostname uniqueness and perform all writes
         // This ensures no race condition can occur between the check and insert
@@ -1110,6 +1125,10 @@ impl<'d> Table<'d> {
     ///
     /// Returns [`EntryError::NotFound`] inside the error if no node has the
     /// `id`. Returns an error if the database operation fails.
+    ///
+    /// Returns an error, and changes nothing, if confirmation release is in
+    /// progress and the write changes a moved sensor's node ownership or name,
+    /// removes its sensor agent, or removes the node.
     pub fn remove(&self, id: u32) -> Result<(Vec<u8>, Vec<String>, Vec<String>)> {
         crate::util::retry_on_contention(|| {
             let txn = self.node.raw().db().transaction();
@@ -1215,6 +1234,10 @@ impl<'d> Table<'d> {
     /// inside the error, and changes nothing, if the update gives a sensor name to
     /// a customer whose data is being deleted, or takes one from such a customer,
     /// as [`SensorCustomerTable`] describes.
+    ///
+    /// Returns an error, and changes nothing, if confirmation release is in
+    /// progress and the write changes a moved sensor's node ownership or name,
+    /// removes its sensor agent, or removes the node.
     pub fn update(&mut self, id: u32, old: &Update, new: &Update) -> Result<Node> {
         refuse_engine_document_changes(old, new)?;
         self.update_in_transaction(id, old, new, &[])

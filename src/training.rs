@@ -97,8 +97,9 @@ pub struct StartedTrainingRun {
     pub run: ModelRun,
     /// The definition's text, read in the transaction that created the run.
     /// It is also the text [`Store::complete_run`] records as the model's
-    /// `trained_definition`, since the definition cannot change while the
-    /// run is active.
+    /// `trained_definition`, unless confirmation release removes moved sources
+    /// from the stored definition while the run is active. Completion also
+    /// records the cleaned sources as `trained_sources` in that case.
     pub definition: String,
 }
 
@@ -365,6 +366,7 @@ impl Store {
     /// `CustomerMismatch` if `customer_id` is not that profile's customer;
     /// `IndicatorNotFound` if the indicator does not exist. Returns an error,
     /// and changes nothing, if a database operation fails.
+    /// Also refuses supplied moved sources while confirmation release is in progress.
     pub fn insert_training_definition(&self, definition: NewTrainingDefinition) -> Result<()> {
         let definitions = self.states.training_definitions();
         let mut record = new_record(definition, false);
@@ -396,6 +398,7 @@ impl Store {
     /// method, the raw event kind or the log kind would change, checked in
     /// that order; `IndicatorNotFound` if the indicator does not exist.
     /// Returns an error, and changes nothing, if a database operation fails.
+    /// Also refuses supplied moved sources while confirmation release is in progress.
     // The settings are handed over by value, as the caller's parse yields
     // them; a retry after a commit conflict reads them again.
     #[allow(clippy::needless_pass_by_value)]
@@ -430,6 +433,12 @@ impl Store {
                     .into());
                 }
             }
+            tables::confirmation_release::check_source_change(
+                self.states.db(),
+                txn,
+                &update.sources,
+                Some(&update.definition),
+            )?;
             self.check_indicator(txn, update.indicator.as_deref())?;
             definition.method = update.method;
             definition.raw_event_kind.clone_from(&update.raw_event_kind);
@@ -556,11 +565,20 @@ impl Store {
     /// transaction.
     ///
     /// The run is stored `Requested` and becomes the definition's last run.
-    /// The caller relays exactly the returned text to the engine; since the
-    /// definition cannot be updated while the run is active, it is also the
-    /// text [`Store::complete_run`] records.
+    /// The caller relays exactly the returned text to the engine. It is also
+    /// the text [`Store::complete_run`] records, unless confirmation release
+    /// removes moved sources from the stored definition while the run is active.
+    ///
+    /// A definition left without sources by confirmation release cannot start
+    /// another run until sources are supplied again or it becomes an endpoint
+    /// definition.
     ///
     /// # Errors
+    ///
+    /// Returns [`crate::ConfirmationSourcesRemoved::Definition`] if release left the
+    /// definition without sources and it has neither received replacement sources
+    /// nor changed to an endpoint kind. This is checked after finding the
+    /// definition and before checking its instance.
     ///
     /// Returns a [`TrainingError`] inside the error, and changes nothing,
     /// checked in this order: `DefinitionNotFound`; `NoInstance` if the
@@ -575,6 +593,18 @@ impl Store {
         let runs = self.states.model_runs();
         self.write_training(|txn| {
             let mut definition = self.definition_for_update(txn, name)?;
+            if crate::tables::confirmation_release::is_released_empty(
+                self.states.db(),
+                txn,
+                b"definition",
+                name.as_bytes(),
+                definition.sources.is_empty(),
+            )? {
+                return Err(crate::ConfirmationSourcesRemoved::Definition {
+                    name: name.to_owned(),
+                }
+                .into());
+            }
             let Some(instance) = definition.instance.clone() else {
                 return Err(TrainingError::NoInstance {
                     name: name.to_string(),
@@ -638,6 +668,7 @@ impl Store {
     /// [`Store::insert_training_definition`] for the target. Returns an
     /// error, and changes nothing, if every run id has been allocated or a
     /// database operation fails.
+    /// Also refuses supplied moved sources while confirmation release is in progress.
     pub fn start_clone_run(
         &self,
         source: &str,
@@ -843,7 +874,8 @@ impl Store {
     /// detection model states and cluster count at training, whether the
     /// model is created or replaced;
     /// none of these is compared with the definition. For a training run that
-    /// text is the one [`Store::start_training_run`] returned; for a clone
+    /// text is the one [`Store::start_training_run`] returned, with any moved
+    /// sources removed by a subsequent confirmation release; for a clone
     /// it is the target definition [`Store::start_clone_run`] stored, which
     /// becomes both the clone's snapshot and its editable definition.
     /// The definition stops cloning.
@@ -1233,6 +1265,12 @@ impl Store {
     /// Refuses, within `txn`, a definition to be stored as `record` that
     /// [`Store::insert_training_definition`] refuses.
     fn check_new_definition(&self, txn: &Txn<'_>, record: &TrainingDefinition) -> Result<()> {
+        tables::confirmation_release::check_source_change(
+            self.states.db(),
+            txn,
+            &record.sources,
+            Some(&record.definition),
+        )?;
         let name = &record.name;
         if self
             .model_map()

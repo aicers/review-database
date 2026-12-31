@@ -15,6 +15,7 @@ mod cluster;
 mod column_stats;
 mod config;
 mod config_revision;
+pub(crate) mod confirmation_release;
 mod core_component;
 mod csv_column_extra;
 mod customer_data_deletion_job;

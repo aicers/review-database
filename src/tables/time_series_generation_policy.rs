@@ -630,6 +630,7 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// fails; `EmptyName` if the name is empty; `NameTaken` if a policy, of
     /// any customer, has the name. Returns an error, and changes nothing, if
     /// the database operation fails.
+    /// Also refuses supplied moved sensors while confirmation release is in progress.
     pub fn insert(&self, policy: NewTimeSeriesGenerationPolicy) -> Result<u32> {
         self.insert_with_catalog(policy, time_series_types())
     }
@@ -669,6 +670,12 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
         };
         check_spec(&record, catalog)?;
         self.write(|txn| {
+            super::confirmation_release::check_source_change(
+                self.indexed_map.db(),
+                txn,
+                &record.sensors,
+                None,
+            )?;
             dai.lock_customer(txn, record.customer_id)?;
             check_internal_network(&networks, txn, &record)?;
             let site = dai.policy_site(
@@ -713,6 +720,7 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// `NameTaken`; `SpecFixed` if the policy is fixed and `new` has another
     /// spec or gives another site. Returns an error, and changes nothing, if
     /// the database operation fails.
+    /// Also refuses supplied moved sensors while confirmation release is in progress.
     pub fn update(&mut self, id: u32, old: &Update, new: &Update) -> Result<()> {
         self.update_with_catalog(id, old, new, time_series_types())
     }
@@ -729,6 +737,12 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
         let networks = self.customer_networks()?;
         let dai = self.dai()?;
         self.write_by_id(id, |txn| {
+            super::confirmation_release::check_source_change(
+                self.indexed_map.db(),
+                txn,
+                &new.sensors,
+                None,
+            )?;
             let mut new = Cow::Borrowed(new);
             // An unknown ID, a stored policy that is not `old`, and an empty
             // or a taken name are refused by the write below, whose refusals
@@ -785,6 +799,8 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// refused assignment leaves it a draft. An assignment sets
     /// `data_store` to the generator's applied `giganto_name`, or to `None`
     /// if it has none or an empty one; an unassignment leaves it as it is.
+    /// A policy left without sensors by confirmation release cannot be assigned
+    /// until sensors are supplied again.
     ///
     /// # Errors
     ///
@@ -801,7 +817,10 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
     /// `DataStoreMismatch` while the policy is in use, unless the
     /// generator's `giganto_name` is non-empty and equals `data_store`.
     /// Returns an error, and changes nothing, if the database operation
-    /// fails.
+    /// fails, or if confirmation release left the policy without sensors. The
+    /// latter returns [`crate::ConfirmationSourcesRemoved::Policy`], checked
+    /// after `Draft` and before
+    /// `NotTimeSeriesGenerator`.
     pub fn assign(&self, id: u32, assignee: Option<&ModelInstance>, fix: bool) -> Result<()> {
         let db = self.indexed_map.db();
         let nodes = NodeTable::open(db).context("node table must be present")?;
@@ -822,6 +841,15 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
 
             if policy.state == PolicyState::Draft && !fix {
                 return Err(TimeSeriesGenerationPolicyError::Draft { id }.into());
+            }
+            if super::confirmation_release::is_released_empty(
+                db,
+                txn,
+                b"policy",
+                &id.to_be_bytes(),
+                policy.sensors.is_empty(),
+            )? {
+                return Err(crate::ConfirmationSourcesRemoved::Policy { id }.into());
             }
             let agent_key = engine_instance_key(assignee.node_id, &assignee.agent_key);
             let stored = txn
@@ -1131,7 +1159,15 @@ impl<'d> IndexedTable<'d, TimeSeriesGenerationPolicy> {
 
     /// Writes `policy` over its stored row within `txn`. Its name, and so
     /// its key and the index, must be the stored one.
-    fn put_row(&self, txn: &Txn<'_>, policy: &TimeSeriesGenerationPolicy) -> Result<()> {
+    pub(super) fn put_row(&self, txn: &Txn<'_>, policy: &TimeSeriesGenerationPolicy) -> Result<()> {
+        if !policy.sensors.is_empty() {
+            super::confirmation_release::clear_empty(
+                self.indexed_map.db(),
+                txn,
+                b"policy",
+                &policy.id.to_be_bytes(),
+            )?;
+        }
         txn.put_cf(
             self.indexed_map.cf(),
             policy.indexed_key(),
@@ -1720,6 +1756,29 @@ mod test {
     }
 
     impl Fixture {
+        fn reopen(self) -> Self {
+            let Self {
+                store,
+                _permit: permit,
+                _db_dir: data,
+                _backup_dir: backup,
+                node,
+                generators,
+                other_node,
+            } = self;
+            drop(store);
+            let store = Store::new(data.path(), backup.path(), None).unwrap();
+            Self {
+                store,
+                _permit: permit,
+                _db_dir: data,
+                _backup_dir: backup,
+                node,
+                generators,
+                other_node,
+            }
+        }
+
         fn generator(&self) -> ModelInstance {
             instance(self.node, GENERATOR)
         }
@@ -5110,5 +5169,896 @@ mod test {
         let error = f.table().remove_customer_policies(CUSTOMER).unwrap_err();
         assert!(!error.is::<EntryError>());
         assert_eq!(error.to_string(), "cannot deactivate key");
+    }
+    #[test]
+    fn release_cleans_assigned_fixed_and_draft_sources_without_changing_sites() {
+        for failure in [
+            None,
+            Some("plan"),
+            Some("events"),
+            Some("marks"),
+            Some("policies"),
+            Some("documents"),
+            Some("pending"),
+        ] {
+            verify_release_cleanup(failure);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // Exercise linked cleanup after each cross-database interruption.
+    fn verify_release_cleanup(failure: Option<&'static str>) {
+        let mut f = setup();
+        add_sensor_nodes(&f);
+        let assigned = f.assigned("assigned");
+        let fixed = f.insert("fixed");
+        f.table().fix(fixed).unwrap();
+        let draft = f.insert("draft");
+        let before: Vec<_> = [assigned, fixed, draft]
+            .into_iter()
+            .map(|id| f.policy(id))
+            .collect();
+        use_everywhere(&f, assigned);
+        let trained = f.store.model_map().load_model_by_name("series").unwrap();
+        // An active run must not exempt its definition from cleanup.
+        let run = f.store.start_training_run("a-series").unwrap();
+        let engine = instance(f.node, ENGINE);
+        let prior_revision = f.store.config_revision(&engine).unwrap().unwrap();
+        let detector_mark = f
+            .store
+            .engine_instance_state(&engine)
+            .unwrap()
+            .last_detector_id;
+        let text = format!(
+            "# preserve\n[[detectors]]\nid=1\nsources=['{assigned}']\n[[detectors]]\nid=3\nsources=['keep'] # preserve\nthreshold=0.234\n"
+        );
+        let mut agent = f.store.agents_map().get(f.node, ENGINE).unwrap().unwrap();
+        agent.config = Some(text.clone().try_into().unwrap());
+        agent.draft = Some(text.try_into().unwrap());
+        f.store
+            .agents_map()
+            .raw()
+            .put(
+                &agent.unique_key(),
+                &super::super::with_newer_lifecycle(&agent),
+            )
+            .unwrap();
+        let mut invalid = agent.clone();
+        invalid.key = "invalid".to_string();
+        invalid.config =
+            Some(serde_json::from_value(serde_json::json!({"inner": "invalid = ["})).unwrap());
+        invalid.draft = invalid.config.clone();
+        f.store
+            .agents_map()
+            .raw()
+            .put(&invalid.unique_key(), &super::super::Value::value(&invalid))
+            .unwrap();
+        let instances = f.store.states.engine_instances();
+        let invalid_refs = EngineDocumentRefs {
+            detectors: vec![detector(1, "series", SENSOR_NAME)],
+        };
+        super::super::txn::write(f.store.states.db(), |tx| {
+            instances.put(
+                tx,
+                &invalid.unique_key(),
+                &super::super::EngineInstanceRow {
+                    applied: invalid_refs.clone(),
+                    pending: invalid_refs.clone(),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        let definitions = f.store.states.training_definitions();
+        super::super::txn::write(f.store.states.db(), |tx| {
+            for (name, text) in [
+                (
+                    "a-series",
+                    format!("sources=['{assigned}'] # comment\neps=5.0\n"),
+                ),
+                ("b-multi", "invalid = [".to_string()),
+            ] {
+                let mut definition = definitions.get_for_update(tx, name)?.unwrap();
+                definition.definition = text;
+                definitions.put(tx, &definition)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let timestamp = jiff::Timestamp::UNIX_EPOCH;
+        f.store.record_restore(timestamp, timestamp).unwrap();
+        for confirmation in f.store.sensor_confirmations().unwrap() {
+            f.store
+                .answer_sensor(
+                    &confirmation.sensor,
+                    if confirmation.sensor == SENSOR_NAME {
+                        crate::SensorAnswer::Moved(None)
+                    } else {
+                        crate::SensorAnswer::Correct
+                    },
+                )
+                .unwrap();
+        }
+
+        let mut series_event = crate::event::fixture::network_time_of_week_event(None);
+        if let review_protocol::types::Detail::TimeOfWeekDeviation(detail) =
+            &mut series_event.detail
+        {
+            let (_, suffix) = detail.time_series_id.split_once('/').unwrap();
+            detail.time_series_id = format!("{assigned}/{suffix}");
+        }
+        assert!(series_event.sensor.is_none());
+        super::super::confirmation_release::begin(f.store.states.db()).unwrap();
+        // Arrivals after the release plan is frozen must still be cleaned.
+        let event_key = f
+            .store
+            .events()
+            .put(
+                &series_event,
+                &crate::event::fixture::stamp_of_customer(CUSTOMER),
+            )
+            .unwrap();
+        if let Some(step) = failure {
+            super::super::confirmation_release::fail_at(step);
+            assert!(f.store.release_confirmation_mode().is_err(), "{step}");
+            f = f.reopen();
+            assert!(f.store.restore_record().unwrap().unwrap().confirmation_mode);
+            assert!(
+                f.store
+                    .answer_sensor(SENSOR_NAME, crate::SensorAnswer::Correct)
+                    .is_err()
+            );
+        }
+        f.store.release_confirmation_mode().unwrap();
+
+        let agents = f.store.agents_map();
+        assert!(
+            f.store
+                .events()
+                .iter_forward()
+                .all(|row| row.unwrap().0 != event_key)
+        );
+        assert_eq!(agents.get(f.node, "invalid").unwrap().unwrap(), invalid);
+        let cleaned = agents.get(f.node, ENGINE).unwrap().unwrap();
+        assert_eq!(
+            agents
+                .raw()
+                .get(&cleaned.unique_key())
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            super::super::with_newer_lifecycle(&cleaned).as_slice()
+        );
+        let config = cleaned.config.as_ref().unwrap().as_ref();
+        assert!(!config.contains(&format!("sources=['{assigned}']")));
+        assert!(
+            config.ends_with("[[detectors]]\nid=3\nsources=['keep'] # preserve\nthreshold=0.234\n")
+        );
+        assert_eq!(cleaned.config, cleaned.draft);
+        assert!(f.store.config_revision(&engine).unwrap().unwrap() > prior_revision);
+        assert_eq!(
+            f.store
+                .training_definition("b-multi")
+                .unwrap()
+                .unwrap()
+                .definition,
+            "invalid = ["
+        );
+        assert!(
+            !f.store
+                .training_definition("a-series")
+                .unwrap()
+                .unwrap()
+                .definition
+                .contains(&format!("'{assigned}'"))
+        );
+        f.store.fail_run(run.run.id, "test completed").unwrap();
+        assert!(matches!(
+            f.store
+                .start_training_run("a-series")
+                .unwrap_err()
+                .downcast_ref::<crate::ConfirmationSourcesRemoved>(),
+            Some(crate::ConfirmationSourcesRemoved::Definition { .. })
+        ));
+        let d = f.store.training_definition("b-multi").unwrap().unwrap();
+        f.store
+            .update_training_definition(
+                "b-multi",
+                crate::TrainingDefinitionUpdate {
+                    method: d.method,
+                    raw_event_kind: "process_create".into(),
+                    log_kind: None,
+                    sources: Vec::new(),
+                    indicator: d.indicator,
+                    clustering_model_type: crate::ClusteringModelTypeRef::Catalog {
+                        id: "process_command_line_windows".into(),
+                        version: 1,
+                    },
+                    definition: "endpoint_scope='all'\nos_family='windows'".into(),
+                },
+            )
+            .unwrap();
+        let endpoint_run = f.store.start_training_run("b-multi").unwrap();
+        f.store
+            .fail_run(endpoint_run.run.id, "test completed")
+            .unwrap();
+        for original in before {
+            let mut expected = original.clone();
+            expected.sensors.clear();
+            expected.assignee = None;
+            assert_eq!(f.policy(original.id), expected);
+            assert!(matches!(
+                f.table()
+                    .assign(original.id, Some(&f.generator()), true)
+                    .unwrap_err()
+                    .downcast_ref::<crate::ConfirmationSourcesRemoved>(),
+                Some(crate::ConfirmationSourcesRemoved::Policy { .. })
+            ));
+        }
+        assert_eq!(
+            f.store
+                .training_definition("a-series")
+                .unwrap()
+                .unwrap()
+                .sources,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            f.store
+                .training_definition("a-series")
+                .unwrap()
+                .unwrap()
+                .last_run,
+            Some(run.run.id)
+        );
+        assert_eq!(
+            f.store
+                .source_references(&[assigned.to_string(), SENSOR_NAME.to_string()])
+                .unwrap(),
+            Vec::<crate::SourceReference>::new()
+        );
+        assert_eq!(
+            f.store
+                .model_map()
+                .load_model_by_name("series")
+                .unwrap()
+                .trained_sources,
+            trained.trained_sources
+        );
+        assert_eq!(
+            f.store
+                .model_map()
+                .load_model_by_name("series")
+                .unwrap()
+                .trained_definition,
+            trained.trained_definition
+        );
+        assert_eq!(
+            f.store
+                .engine_instance_state(&engine)
+                .unwrap()
+                .last_detector_id,
+            detector_mark
+        );
+        let old = TimeSeriesGenerationPolicyUpdate::from(f.policy(draft));
+        let mut replacement = old.clone();
+        replacement.sensors = vec![SECOND_SENSOR_NAME.to_string()];
+        f.table().update(draft, &old, &replacement).unwrap();
+        f.table().assign(draft, Some(&f.generator()), true).unwrap();
+        let definition = f.store.training_definition("a-series").unwrap().unwrap();
+        f.store
+            .update_training_definition(
+                "a-series",
+                crate::TrainingDefinitionUpdate {
+                    method: definition.method,
+                    raw_event_kind: definition.raw_event_kind,
+                    log_kind: definition.log_kind,
+                    sources: vec![draft.to_string()],
+                    indicator: definition.indicator,
+                    clustering_model_type: definition.clustering_model_type,
+                    definition: format!("sources=['{draft}']\neps=5.0\n"),
+                },
+            )
+            .unwrap();
+        let run = f.store.start_training_run("a-series").unwrap();
+        f.store.fail_run(run.run.id, "test completed").unwrap();
+        let stored = f.store.node_map().get_by_id(f.node).unwrap().unwrap().0;
+        let mut replacement = stored.clone();
+        replacement
+            .agents
+            .iter_mut()
+            .find(|a| a.key == ENGINE)
+            .unwrap()
+            .draft = Some("revision = 3".to_string().try_into().unwrap());
+        let error = f
+            .store
+            .node_map()
+            .update_with_engine_documents(
+                f.node,
+                &stored.into(),
+                &replacement.into(),
+                &[EngineDocumentWrite {
+                    agent_key: ENGINE.to_string(),
+                    applied: None,
+                    pending: Some(EngineDocumentRefs {
+                        detectors: vec![detector(1, "series", "keep")],
+                    }),
+                }],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crate::EngineDocumentError>(),
+            Some(crate::EngineDocumentError::DetectorIdRetired { detector_id: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn release_sees_policy_sensors_committed_during_planning() {
+        let f = setup();
+        let id = f
+            .table()
+            .insert(policy_with_sensors("populated", &[OTHER_SENSOR_NAME]))
+            .unwrap();
+        let timestamp = jiff::Timestamp::UNIX_EPOCH;
+        f.store.record_restore(timestamp, timestamp).unwrap();
+        for confirmation in f.store.sensor_confirmations().unwrap() {
+            f.store
+                .answer_sensor(
+                    &confirmation.sensor,
+                    if confirmation.sensor == SENSOR_NAME {
+                        crate::SensorAnswer::Moved(None)
+                    } else {
+                        crate::SensorAnswer::Correct
+                    },
+                )
+                .unwrap();
+        }
+        store_event(&f, &header_less_window_outlier(&format!("{id}/192.0.2.1")));
+        let old = TimeSeriesGenerationPolicyUpdate::from(f.policy(id));
+        let mut new = old.clone();
+        new.sensors.push(SENSOR_NAME.to_string());
+        super::super::txn::hook::before_next_commit(move |db| {
+            IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+                .unwrap()
+                .update(id, &old, &new)
+                .unwrap();
+        });
+        f.store.release_confirmation_mode().unwrap();
+        super::super::txn::hook::assert_ran();
+        assert_eq!(f.store.events().iter_forward().count(), 0);
+        assert_eq!(f.policy(id).sensors, [OTHER_SENSOR_NAME]);
+    }
+
+    #[test]
+    fn release_deletes_events_of_late_and_previously_moved_policy_sensors() {
+        for step in ["plan", "events"] {
+            let f = setup();
+            let populated = f
+                .table()
+                .insert(policy_with_sensors("populated", &[OTHER_SENSOR_NAME]))
+                .unwrap();
+            let frozen = f.insert("frozen");
+            let unrelated = f
+                .table()
+                .insert(policy_with_sensors("unrelated", &[OTHER_SENSOR_NAME]))
+                .unwrap();
+            let event = |id| header_less_window_outlier(&format!("{id}/192.0.2.1"));
+            let stamp = crate::event::fixture::stamp_of_customer(CUSTOMER);
+            let backup = f.store.events().put(&event(frozen), &stamp).unwrap();
+            let timestamp = jiff::Timestamp::UNIX_EPOCH;
+            f.store.record_restore(timestamp, timestamp).unwrap();
+            for confirmation in f.store.sensor_confirmations().unwrap() {
+                f.store
+                    .answer_sensor(
+                        &confirmation.sensor,
+                        if confirmation.sensor == SENSOR_NAME {
+                            crate::SensorAnswer::Moved(None)
+                        } else {
+                            crate::SensorAnswer::Correct
+                        },
+                    )
+                    .unwrap();
+            }
+            super::super::confirmation_release::fail_at(step);
+            assert!(f.store.release_confirmation_mode().is_err());
+            let f = f.reopen();
+            assert!(
+                f.table()
+                    .insert(policy_with_sensors("refused", &[SENSOR_NAME]))
+                    .is_err()
+            );
+            let created = f
+                .table()
+                .insert(policy_with_sensors("created", &[OTHER_SENSOR_NAME]))
+                .unwrap();
+            for (id, sensors) in [
+                (
+                    populated,
+                    vec![SENSOR_NAME.to_string(), OTHER_SENSOR_NAME.to_string()],
+                ),
+                (frozen, vec![OTHER_SENSOR_NAME.to_string()]),
+            ] {
+                let old = TimeSeriesGenerationPolicyUpdate::from(f.policy(id));
+                let mut new = old.clone();
+                new.sensors = sensors;
+                if id == populated {
+                    assert!(f.table().update(id, &old, &new).is_err());
+                } else {
+                    f.table().update(id, &old, &new).unwrap();
+                }
+            }
+            let mut removed = Vec::new();
+            let mut kept = vec![backup];
+            removed.push(f.store.events().put(&event(frozen), &stamp).unwrap());
+            kept.push(
+                f.store
+                    .events()
+                    .put(
+                        &event(frozen),
+                        &crate::event::fixture::stamp_of_customer(OTHER_CUSTOMER),
+                    )
+                    .unwrap(),
+            );
+            for id in [created, populated, unrelated] {
+                kept.push(f.store.events().put(&event(id), &stamp).unwrap());
+            }
+            // Repeat the event-stage failure after late policy writes as well.
+            super::super::confirmation_release::fail_at("events");
+            assert!(f.store.release_confirmation_mode().is_err());
+            let f = f.reopen();
+            assert!(f.store.restore_record().unwrap().unwrap().confirmation_mode);
+            removed.push(f.store.events().put(&event(frozen), &stamp).unwrap());
+            f.store.release_confirmation_mode().unwrap();
+            let db = f.store.events();
+            let mut actual: Vec<_> = db.iter_forward().map(|row| row.unwrap().0).collect();
+            actual.sort_unstable();
+            let mut expected = kept.clone();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+            assert!(removed.iter().all(|key| !actual.contains(key)));
+            let filter = crate::event::EventFilter::new(
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None,
+            );
+            let page = db.read_by_arrival(&filter, None, 100, 100).unwrap();
+            assert_eq!(
+                page.events.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+                kept
+            );
+            assert_eq!(f.policy(created).sensors, [OTHER_SENSOR_NAME]);
+            for id in [populated, frozen, unrelated] {
+                assert_eq!(f.policy(id).sensors, [OTHER_SENSOR_NAME]);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Compare cross-customer documents and definitions in one release.
+    fn release_cleans_foreign_hog_policies_and_mixed_training_sources() {
+        for created_late in [false, true] {
+            let f = setup();
+            let existing = (!created_late).then(|| {
+                f.table()
+                    .insert(NewTimeSeriesGenerationPolicy {
+                        customer_id: OTHER_CUSTOMER,
+                        sensors: vec![OTHER_SENSOR_NAME.to_string()],
+                        ..shipped_input("foreign-empty", "server_daily_rdp")
+                    })
+                    .unwrap()
+            });
+            let timestamp = jiff::Timestamp::UNIX_EPOCH;
+            f.store.record_restore(timestamp, timestamp).unwrap();
+            for confirmation in f.store.sensor_confirmations().unwrap() {
+                f.store
+                    .answer_sensor(
+                        &confirmation.sensor,
+                        if confirmation.sensor == SENSOR_NAME {
+                            crate::SensorAnswer::Moved(None)
+                        } else {
+                            crate::SensorAnswer::Correct
+                        },
+                    )
+                    .unwrap();
+            }
+            let empty = if let Some(id) = existing {
+                let old = TimeSeriesGenerationPolicyUpdate::from(f.policy(id));
+                let mut new = old.clone();
+                new.sensors = vec![SENSOR_NAME.to_string()];
+                f.table().update(id, &old, &new).unwrap();
+                id
+            } else {
+                f.table()
+                    .insert(NewTimeSeriesGenerationPolicy {
+                        customer_id: OTHER_CUSTOMER,
+                        ..shipped_input("foreign-empty", "server_daily_rdp")
+                    })
+                    .unwrap()
+            };
+            let mixed = f
+                .table()
+                .insert(NewTimeSeriesGenerationPolicy {
+                    customer_id: OTHER_CUSTOMER,
+                    sensors: vec![SENSOR_NAME.to_string(), OTHER_SENSOR_NAME.to_string()],
+                    ..shipped_input("foreign-mixed", "server_daily_rdp")
+                })
+                .unwrap();
+            let document = crate::complete_engine_document(
+                AgentKind::SemiSupervised,
+                &sources(&[empty, mixed]),
+                &|_| None,
+                &|id| f.table().get_by_id(id).unwrap(),
+                crate::CompletionMode::Apply,
+            )
+            .unwrap();
+            set_hog(&f, f.other_node, Some(&document), Some(&document));
+            let unaffected_document = sources(&[]);
+            set_hog(
+                &f,
+                f.node,
+                Some(&unaffected_document),
+                Some(&unaffected_document),
+            );
+            let unaffected = stored_hog(&f);
+            let unaffected_revision = f.store.config_revision(&instance(f.node, HOG)).unwrap();
+            let hog = instance(f.other_node, HOG);
+            let revision = f.store.config_revision(&hog).unwrap().unwrap();
+            let mixed_before = f.policy(mixed);
+            let untouched = f
+                .store
+                .agents_map()
+                .get(f.node, GENERATOR)
+                .unwrap()
+                .unwrap();
+            define(
+                &f,
+                "mixed-sensors",
+                ModelMethod::Multidimension,
+                SENSOR_NAME,
+            );
+            define(
+                &f,
+                "mixed-policies",
+                ModelMethod::Timeseries,
+                &empty.to_string(),
+            );
+            define(&f, "endpoint", ModelMethod::Multidimension, "unused");
+            super::super::txn::write(f.store.states.db(), |tx| {
+                let definitions = f.store.states.training_definitions();
+                for (name, sources, text) in [
+                    (
+                        "mixed-sensors",
+                        vec![SENSOR_NAME.to_string(), OTHER_SENSOR_NAME.to_string()],
+                        format!(
+                            "sources=['{SENSOR_NAME}','{OTHER_SENSOR_NAME}']\neps=5.0 # keep\n"
+                        ),
+                    ),
+                    (
+                        "mixed-policies",
+                        vec![empty.to_string(), mixed.to_string()],
+                        format!("sources=['{empty}','{mixed}']\neps=5.0 # keep\n"),
+                    ),
+                    (
+                        "endpoint",
+                        Vec::new(),
+                        "endpoint_scope='all'\nos_family='windows'\n".to_string(),
+                    ),
+                ] {
+                    let mut definition = definitions.get_for_update(tx, name)?.unwrap();
+                    definition.customer_id = OTHER_CUSTOMER;
+                    definition.sources = sources;
+                    definition.definition = text;
+                    if name == "endpoint" {
+                        definition.raw_event_kind = "process_create".to_string();
+                    }
+                    definitions.put(tx, &definition)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let endpoint = f.store.training_definition("endpoint").unwrap().unwrap();
+            f.store.release_confirmation_mode().unwrap();
+            assert_eq!(f.policy(empty).sensors, Vec::<String>::new());
+            let mut expected = mixed_before;
+            expected.sensors = vec![OTHER_SENSOR_NAME.to_string()];
+            assert_eq!(f.policy(mixed), expected);
+            let cleaned = f
+                .store
+                .agents_map()
+                .get(f.other_node, HOG)
+                .unwrap()
+                .unwrap();
+            for config in [cleaned.config, cleaned.draft] {
+                let text = config.unwrap();
+                let value: toml::Table = text.as_ref().parse().unwrap();
+                assert_eq!(
+                    value["time_series_sources"].as_array().unwrap(),
+                    &[toml::Value::String(mixed.to_string())]
+                );
+                assert!(
+                    value["time_series_policies"]
+                        .get(empty.to_string().as_str())
+                        .is_none()
+                );
+                assert_eq!(
+                    value["time_series_policies"][mixed.to_string().as_str()]["sensors"]
+                        .as_array()
+                        .unwrap(),
+                    &[toml::Value::String(OTHER_SENSOR_NAME.to_string())]
+                );
+            }
+            assert!(f.store.config_revision(&hog).unwrap().unwrap() > revision);
+            for (name, source) in [
+                ("mixed-sensors", OTHER_SENSOR_NAME.to_string()),
+                ("mixed-policies", mixed.to_string()),
+            ] {
+                let definition = f.store.training_definition(name).unwrap().unwrap();
+                assert_eq!(definition.sources, [source]);
+                assert!(definition.definition.ends_with("eps=5.0 # keep\n"));
+                assert!(!definition.definition.contains(SENSOR_NAME));
+                let run = f.store.start_training_run(name).unwrap();
+                f.store.fail_run(run.run.id, "test completed").unwrap();
+            }
+            assert_eq!(
+                f.store.training_definition("endpoint").unwrap().unwrap(),
+                endpoint
+            );
+            let run = f.store.start_training_run("endpoint").unwrap();
+            f.store.fail_run(run.run.id, "test completed").unwrap();
+            assert_eq!(
+                f.store
+                    .agents_map()
+                    .get(f.node, GENERATOR)
+                    .unwrap()
+                    .unwrap(),
+                untouched
+            );
+            assert_eq!(stored_hog(&f), unaffected);
+            assert_eq!(
+                f.store.config_revision(&instance(f.node, HOG)).unwrap(),
+                unaffected_revision
+            );
+            let revision = f.store.config_revision(&hog).unwrap();
+            f.store.release_confirmation_mode().unwrap();
+            assert_eq!(f.store.config_revision(&hog).unwrap(), revision);
+        }
+    }
+
+    #[test]
+    fn empty_records_in_a_never_restored_store_keep_their_existing_behavior() {
+        let f = setup();
+        let id = f.insert("empty");
+        define(&f, "empty", ModelMethod::Timeseries, "unused");
+        let definitions = f.store.states.training_definitions();
+        super::super::txn::write(f.store.states.db(), |tx| {
+            let mut policy = f.policy(id);
+            policy.sensors.clear();
+            f.table().put_row(tx, &policy)?;
+            let mut definition = definitions.get_for_update(tx, "empty")?.unwrap();
+            definition.sources.clear();
+            definitions.put(tx, &definition)
+        })
+        .unwrap();
+        f.table().assign(id, Some(&f.generator()), true).unwrap();
+        let run = f.store.start_training_run("empty").unwrap();
+        f.store.fail_run(run.run.id, "test completed").unwrap();
+    }
+    fn release_answers(f: &Fixture) {
+        let t = jiff::Timestamp::UNIX_EPOCH;
+        f.store.record_restore(t, t).unwrap();
+        for c in f.store.sensor_confirmations().unwrap() {
+            f.store
+                .answer_sensor(
+                    &c.sensor,
+                    if c.sensor == SENSOR_NAME {
+                        crate::SensorAnswer::Moved(None)
+                    } else {
+                        crate::SensorAnswer::Correct
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    fn foreign_definition(f: &Fixture, name: &str) -> NewTrainingDefinition {
+        // A separate agent row avoids accidental serialization through the moved node.
+        let mut agent = f.store.agents_map().get(f.node, ENGINE).unwrap().unwrap();
+        agent.node_id = f.other_node;
+        f.store
+            .agents_map()
+            .raw()
+            .put(&agent.unique_key(), &super::super::Value::value(&agent))
+            .unwrap();
+        NewTrainingDefinition {
+            name: name.to_string(),
+            customer_id: OTHER_CUSTOMER,
+            instance: instance(f.other_node, ENGINE),
+            method: ModelMethod::Multidimension,
+            raw_event_kind: "conn".to_string(),
+            log_kind: None,
+            sources: vec![SENSOR_NAME.to_string()],
+            indicator: None,
+            clustering_model_type: crate::ClusteringModelTypeRef::Custom,
+            definition: format!("sources=['{SENSOR_NAME}']\neps=5.0"),
+        }
+    }
+
+    #[test]
+    fn release_refuses_source_inserts_after_each_scan_and_after_reopening() {
+        for existing in [false, true] {
+            for point in [HookPoint::ReleasePolicies, HookPoint::ReleaseDefinitions] {
+                let f = std::rc::Rc::new(setup());
+                if existing {
+                    f.insert("existing");
+                }
+                let definition = foreign_definition(&f, "late");
+                release_answers(&f);
+                let captured = f.clone();
+                set_hook(point, move |_| {
+                    assert!(
+                        captured
+                            .table()
+                            .insert(policy_with_sensors("late", &[SENSOR_NAME]))
+                            .is_err()
+                    );
+                    assert!(
+                        captured
+                            .store
+                            .insert_training_definition(definition)
+                            .is_err()
+                    );
+                });
+                f.store.release_confirmation_mode().unwrap();
+                assert!(
+                    f.table()
+                        .iter(rocksdb::Direction::Forward, None)
+                        .all(|p| p.unwrap().sensors.is_empty())
+                );
+                assert!(f.store.training_definition("late").unwrap().is_none());
+            }
+        }
+        let f = setup();
+        let definition = foreign_definition(&f, "late");
+        release_answers(&f);
+        super::super::confirmation_release::fail_at("events");
+        assert!(f.store.release_confirmation_mode().is_err());
+        let f = f.reopen();
+        assert!(
+            f.table()
+                .insert(policy_with_sensors("late", &[SENSOR_NAME]))
+                .is_err()
+        );
+        assert!(f.store.insert_training_definition(definition).is_err());
+        f.store.release_confirmation_mode().unwrap();
+    }
+
+    #[test]
+    fn source_writes_and_release_conflict_in_both_commit_orders() {
+        for definition in [false, true] {
+            for release_first in [false, true] {
+                let f = std::rc::Rc::new(setup());
+                let input = foreign_definition(&f, "racing");
+                let staged_policy = if release_first && !definition {
+                    let id = f.insert("staged");
+                    let row = f.policy(id);
+                    f.table().remove_unused(id).unwrap();
+                    Some(row)
+                } else {
+                    None
+                };
+                release_answers(&f);
+                if release_first {
+                    // Prepare a source-supplying writer before planning. Even an
+                    // empty policy table and a foreign agent must conflict.
+                    let tx = f.store.states.db().transaction();
+                    super::super::confirmation_release::check_source_change(
+                        f.store.states.db(),
+                        &tx,
+                        &[SENSOR_NAME.to_string()],
+                        None,
+                    )
+                    .unwrap();
+                    if definition {
+                        let now = jiff::Timestamp::now();
+                        let row = crate::TrainingDefinition {
+                            name: input.name,
+                            customer_id: input.customer_id,
+                            instance: Some(input.instance),
+                            method: input.method,
+                            raw_event_kind: input.raw_event_kind,
+                            log_kind: input.log_kind,
+                            sources: input.sources,
+                            indicator: input.indicator,
+                            clustering_model_type: input.clustering_model_type,
+                            definition: input.definition,
+                            cloning: false,
+                            last_run: None,
+                            created_at: now,
+                            updated_at: now,
+                        };
+                        f.store
+                            .states
+                            .training_definitions()
+                            .put(&tx, &row)
+                            .unwrap();
+                    } else {
+                        // The production insert uses the same guard before this write.
+                        f.table()
+                            .indexed_map
+                            .insert_with_transaction(staged_policy.unwrap(), &tx)
+                            .unwrap();
+                    }
+                    f.store.release_confirmation_mode().unwrap();
+                    assert!(tx.commit().is_err());
+                } else {
+                    let captured = f.clone();
+                    super::super::txn::hook::before_next_commit(move |_| {
+                        if definition {
+                            captured.store.insert_training_definition(input).unwrap();
+                        } else {
+                            captured.insert("racing");
+                        }
+                    });
+                    f.store.release_confirmation_mode().unwrap();
+                    super::super::txn::hook::assert_ran();
+                    if definition {
+                        assert_eq!(
+                            f.store
+                                .training_definition("racing")
+                                .unwrap()
+                                .unwrap()
+                                .sources,
+                            Vec::<String>::new()
+                        );
+                    } else {
+                        assert!(
+                            f.table()
+                                .iter(rocksdb::Direction::Forward, None)
+                                .all(|p| p.unwrap().sensors.is_empty())
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn permitted_source_insert_after_scan_invalidates_release_transaction() {
+        for point in [HookPoint::ReleasePolicies, HookPoint::ReleaseDefinitions] {
+            let f = std::rc::Rc::new(setup());
+            let mut input = foreign_definition(&f, "unrelated");
+            input.sources = vec![OTHER_SENSOR_NAME.to_string()];
+            input.definition = format!("sources=['{OTHER_SENSOR_NAME}']\neps=5.0");
+            release_answers(&f);
+            let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+            let observed = attempts.clone();
+            let captured = f.clone();
+            set_hook(point, move |_| {
+                observed.set(1);
+                if point == HookPoint::ReleasePolicies {
+                    captured
+                        .table()
+                        .insert(policy_with_sensors("unrelated", &[OTHER_SENSOR_NAME]))
+                        .unwrap();
+                } else {
+                    captured.store.insert_training_definition(input).unwrap();
+                }
+                set_hook(point, move |_| observed.set(2));
+            });
+            f.store.release_confirmation_mode().unwrap();
+            assert_eq!(
+                attempts.get(),
+                2,
+                "the scan must run again after the source writer commits first"
+            );
+            if point == HookPoint::ReleaseDefinitions {
+                assert_eq!(
+                    f.store
+                        .training_definition("unrelated")
+                        .unwrap()
+                        .unwrap()
+                        .sources,
+                    [OTHER_SENSOR_NAME]
+                );
+            }
+        }
     }
 }

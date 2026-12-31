@@ -3149,3 +3149,96 @@ fn yara_signature_storage_preserves_detail_beyond_producer_limits() {
     event.validate().unwrap();
     assert_survive_a_reopen_and_a_restore(&[event]);
 }
+
+#[test]
+fn release_deletes_only_new_arrivals_reaching_the_move_and_their_index_rows() {
+    for (backup_clock, arrival_clock) in [(100, 400), (500, 100), (100, 100)] {
+        let (_permit, store) = setup_store();
+        store
+            .node_map()
+            .put(&crate::Node {
+                id: 0,
+                name: "sensor".to_string(),
+                name_draft: None,
+                host_address: None,
+                profile: Some(crate::NodeProfile {
+                    customer_id: 1,
+                    hostname: "moved".to_string(),
+                    description: String::new(),
+                }),
+                profile_draft: None,
+                agents: vec![
+                    crate::Agent::new(
+                        0,
+                        "piglet".to_string(),
+                        crate::AgentKind::Sensor,
+                        crate::AgentStatus::Enabled,
+                        None,
+                        None,
+                    )
+                    .unwrap(),
+                ],
+                external_services: Vec::new(),
+                creation_time: Timestamp::now(),
+            })
+            .unwrap();
+        let db = store.events();
+        db.arrival
+            .set_clock(std::sync::Arc::new(move || Ok(backup_clock)));
+        let mut raw = event_at_nanos(250);
+        raw.sensor = Some("piglet.moved".to_string());
+        let owner = stamp_of_customer(1);
+        let backup = db.put(&raw, &owner).unwrap();
+        store.record_restore(at(150), at(600)).unwrap();
+        db.arrival
+            .set_clock(std::sync::Arc::new(move || Ok(arrival_clock)));
+        let deleted = db.put(&raw, &owner).unwrap();
+        let other_customer = db.put(&raw, &stamp_of_customer(2)).unwrap();
+        let mut before = event_at_nanos(199);
+        before.sensor = raw.sensor.clone();
+        let before = db.put(&before, &owner).unwrap();
+        let mut other = raw.clone();
+        other.sensor = Some("piglet.other".to_string());
+        let other = db.put(&other, &owner).unwrap();
+        let mut crossing = subject_event(host("192.0.2.1"), Vec::new());
+        crossing.sensor = raw.sensor.clone();
+        if let Target::Subject { window, .. } = &mut crossing.target {
+            window.start = at(100);
+            window.end = at(200);
+        }
+        let crossing = db.put(&crossing, &owner).unwrap();
+        let mut kept_scenarios = Vec::new();
+        for mut event in scenario_events() {
+            event.sensor = raw.sensor.clone();
+            for (time, end) in [(199, 250), (200, 199)] {
+                event.time = at(time);
+                if let Target::Subject { window, .. } = &mut event.target {
+                    window.start = at(100);
+                    window.end = at(end);
+                }
+                let key = db.put(&event, &owner).unwrap();
+                if time < 200 {
+                    kept_scenarios.push(key);
+                }
+            }
+        }
+        store
+            .answer_sensor("piglet.moved", crate::SensorAnswer::Moved(Some(200)))
+            .unwrap();
+        store.release_confirmation_mode().unwrap();
+        let remaining: std::collections::BTreeSet<_> =
+            records(&db).into_iter().map(|r| r.0).collect();
+        assert_eq!(
+            remaining,
+            [backup, other_customer, before, other]
+                .into_iter()
+                .chain(kept_scenarios)
+                .collect()
+        );
+        assert!(!remaining.contains(&deleted));
+        assert!(!remaining.contains(&crossing));
+        let rows = db.arrival_rows(&db.inner.snapshot(), |_| true).unwrap();
+        assert_eq!(rows.len(), remaining.len());
+        assert!(rows.iter().all(|r| remaining.contains(&r.event_key())));
+    }
+}
