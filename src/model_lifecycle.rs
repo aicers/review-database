@@ -785,6 +785,9 @@ impl Store {
     /// classification id in the same transaction, and `Ok(true)` is
     /// returned.
     ///
+    /// First-seen time and column values replace the stored fields as received,
+    /// including `Unknown` and an empty list; they are not validated.
+    ///
     /// A [`RuleLikeness::Compared`] in an update replaces the rule likeness
     /// stored with its cluster as a whole, in that transaction too. An update
     /// with `None` or a [`RuleLikeness::NotCompared`] leaves the stored one as
@@ -1114,6 +1117,7 @@ mod tests {
     };
 
     use review_protocol::types::RuleLikeness;
+    use rocksdb::Direction;
     use structured::{ColumnStatistics, Description, NLargestCount};
 
     use super::*;
@@ -1265,6 +1269,8 @@ mod tests {
             status_id: 2,
             labels: None,
             rule_likeness: None,
+            first_seen: crate::ClusterFirstSeen::Unknown,
+            column_values: Vec::new(),
         }
     }
 
@@ -1290,6 +1296,8 @@ mod tests {
                 sensor: "sensor-a".to_string(),
                 distance: 0.5,
                 is_saved: false,
+                orig_addr: None,
+                resp_addr: None,
             })
             .unwrap();
         let batch_ts = crate::test::utc(2026, 1, 1, 0, 0, 0)
@@ -1571,7 +1579,9 @@ mod tests {
         let current_scores = rows_of(store, tables::SCORES, id);
         let clusters = store
             .cluster_map()
-            .load_clusters(id, None, None, None, None, &None, &None, true, 10)
+            .load_clusters(
+                id, None, None, None, None, None, None, None, &None, &None, true, 10,
+            )
             .unwrap();
         assert_eq!(clusters.len(), 1);
         let indicators = entries(store, tables::MODEL_INDICATORS);
@@ -1615,13 +1625,17 @@ mod tests {
         assert_eq!(
             previous
                 .cluster_map()
-                .load_clusters(id, None, None, None, None, &None, &None, true, 10)
+                .load_clusters(
+                    id, None, None, None, None, None, None, None, &None, &None, true, 10
+                )
                 .unwrap(),
             clusters
         );
         let moved = previous
             .cluster_map()
-            .load_clusters(id, None, None, None, None, &None, &None, true, 10)
+            .load_clusters(
+                id, None, None, None, None, None, None, None, &None, &None, true, 10,
+            )
             .unwrap();
         assert_eq!(
             (
@@ -2763,7 +2777,9 @@ mod tests {
         let sizes = |store: &Store| {
             let mut clusters = store
                 .cluster_map()
-                .load_clusters(id, None, None, None, None, &None, &None, true, 10)
+                .load_clusters(
+                    id, None, None, None, None, None, None, None, &None, &None, true, 10,
+                )
                 .unwrap();
             clusters.sort_unstable_by_key(|cluster| cluster.id);
             clusters
@@ -2823,7 +2839,9 @@ mod tests {
         let id = insert(&store, "alpha", b"first");
         let likeness = |table: crate::Table<'_, crate::Cluster>| {
             let mut clusters = table
-                .load_clusters(id, None, None, None, None, &None, &None, true, 10)
+                .load_clusters(
+                    id, None, None, None, None, None, None, None, &None, &None, true, 10,
+                )
                 .unwrap();
             clusters.sort_unstable_by_key(|cluster| cluster.id);
             clusters
@@ -2898,9 +2916,390 @@ mod tests {
         assert_eq!(
             store
                 .cluster_map()
-                .count_clusters(id, None, None, None, None)
+                .count_clusters(id, None, None, None, None, None, None, None)
                 .unwrap(),
             0
+        );
+    }
+
+    // Keep the related cases together to exercise the complete result lifecycle.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn creation_values_and_addresses_stay_with_their_training() {
+        use crate::{ClusterColumnValue, ClusterFirstSeen, ClusterValue};
+
+        let ts = setup_store();
+        let store = &ts.store;
+        let id = insert(store, "alpha", b"first");
+        let values = |text: &str| {
+            vec![ClusterColumnValue {
+                column: 2,
+                value: ClusterValue::Common {
+                    value: text.to_owned(),
+                    uniform: true,
+                },
+            }]
+        };
+        let mut update = UpdateClusterRequest {
+            first_seen: ClusterFirstSeen::Training,
+            column_values: values("first"),
+            ..update_request(1, 100, 4)
+        };
+        assert!(
+            store
+                .update_clusters(id, std::slice::from_ref(&update))
+                .unwrap()
+        );
+        let load = |table: crate::Table<'_, crate::Cluster>| {
+            table
+                .load_clusters(
+                    id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &None,
+                    &None,
+                    true,
+                    usize::MAX,
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            load(store.cluster_map()).first().unwrap().first_seen,
+            ClusterFirstSeen::Training
+        );
+        assert_eq!(
+            load(store.cluster_map()).first().unwrap().column_values,
+            values("first")
+        );
+        store
+            .cluster_map()
+            .update_cluster(id, 1, Some(5), Some(6), Some(7))
+            .unwrap();
+        assert_eq!(
+            load(store.cluster_map()).first().unwrap().first_seen,
+            ClusterFirstSeen::Training
+        );
+        assert_eq!(
+            load(store.cluster_map()).first().unwrap().column_values,
+            values("first")
+        );
+
+        store
+            .update_model(crate::model::Model {
+                id: i32::try_from(id).unwrap(),
+                ..body("alpha", b"round2", 2)
+            })
+            .unwrap();
+        update.first_seen = ClusterFirstSeen::At(123);
+        update.column_values = values("second");
+        assert!(
+            store
+                .update_clusters(id, std::slice::from_ref(&update))
+                .unwrap()
+        );
+        let clusters = load(store.cluster_map());
+        let stored = clusters.first().unwrap();
+        assert_eq!(stored.first_seen, ClusterFirstSeen::At(123));
+        assert_eq!(stored.column_values, values("second"));
+        assert_eq!(
+            (stored.category_id, stored.qualifier_id, stored.size),
+            (5, 6, 8)
+        );
+
+        store
+            .update_model(crate::model::Model {
+                id: i32::try_from(id).unwrap(),
+                ..body("alpha", b"round3", 3)
+            })
+            .unwrap();
+        update.first_seen = ClusterFirstSeen::Unknown;
+        update.column_values.clear();
+        assert!(store.update_clusters(id, &[update]).unwrap());
+        assert_eq!(
+            load(store.cluster_map()).first().unwrap().first_seen,
+            ClusterFirstSeen::Unknown
+        );
+        assert_eq!(
+            load(store.cluster_map()).first().unwrap().column_values,
+            Vec::<ClusterColumnValue>::new()
+        );
+
+        // Keep Training, Unknown and the two sides of the time boundary in the
+        // same result so list and count can be checked before and after moving.
+        store
+            .update_model(crate::model::Model {
+                id: i32::try_from(id).unwrap(),
+                ..body("alpha", b"round4", 4)
+            })
+            .unwrap();
+        let updates: Vec<_> = (2..)
+            .zip([
+                ClusterFirstSeen::Training,
+                ClusterFirstSeen::At(99),
+                ClusterFirstSeen::At(100),
+                ClusterFirstSeen::At(101),
+            ])
+            .map(|(cluster_id, first_seen)| UpdateClusterRequest {
+                first_seen,
+                column_values: values("ÉCOLE"),
+                ..update_request(cluster_id, 100, 4)
+            })
+            .collect();
+        assert!(store.update_clusters(id, &updates).unwrap());
+        let check = |table: crate::Table<'_, crate::Cluster>| {
+            for (ids, time, search, expected) in [
+                (Some(&[2, 4][..]), None, None, vec![4, 2]),
+                (Some(&[][..]), None, None, vec![]),
+                (Some(&[99][..]), None, None, vec![]),
+                (None, Some(99), None, vec![5, 4, 3]),
+                (None, Some(100), None, vec![5, 4]),
+                (None, Some(101), None, vec![5]),
+                (None, None, Some(("éco", None)), vec![5, 4, 3, 2]),
+                (None, None, Some(("éco", Some(2))), vec![]),
+                (Some(&[3, 4][..]), Some(100), Some(("éco", None)), vec![4]),
+            ] {
+                let result = table
+                    .load_clusters(
+                        id,
+                        Some(&[1]),
+                        Some(&[1]),
+                        Some(&[1]),
+                        Some(&[2]),
+                        ids,
+                        time,
+                        search,
+                        &None,
+                        &None,
+                        true,
+                        usize::MAX,
+                    )
+                    .unwrap();
+                assert_eq!(result.iter().map(|c| c.id).collect::<Vec<_>>(), expected);
+                assert_eq!(
+                    table
+                        .count_clusters(
+                            id,
+                            Some(&[1]),
+                            Some(&[1]),
+                            Some(&[1]),
+                            Some(&[2]),
+                            ids,
+                            time,
+                            search
+                        )
+                        .unwrap(),
+                    result.len()
+                );
+            }
+            let forward = table
+                .load_clusters(
+                    id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(("éco", None)),
+                    &Some((4, 4)),
+                    &None,
+                    true,
+                    usize::MAX,
+                )
+                .unwrap();
+            assert_eq!(forward.iter().map(|c| c.id).collect::<Vec<_>>(), [3, 2]);
+            let backward = table
+                .load_clusters(
+                    id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(("éco", None)),
+                    &None,
+                    &Some((3, 4)),
+                    false,
+                    usize::MAX,
+                )
+                .unwrap();
+            assert_eq!(backward.iter().map(|c| c.id).collect::<Vec<_>>(), [4, 5]);
+        };
+        check(store.cluster_map());
+        let outlier = OutlierInfo {
+            model_id: id,
+            timestamp: 10,
+            rank: 1,
+            id: 100,
+            sensor: "sensor".into(),
+            distance: 0.5,
+            is_saved: false,
+            orig_addr: Some("192.0.2.1".parse().unwrap()),
+            resp_addr: Some("2001:db8::1".parse().unwrap()),
+        };
+        store.outlier_map().put(&outlier).unwrap();
+        let before = load(store.cluster_map());
+        replace(store, "alpha", b"second", 5).unwrap();
+        let previous = store.previous_training_results();
+        assert_eq!(load(previous.cluster_map()), before);
+        check(previous.cluster_map());
+        assert_eq!(
+            previous
+                .outlier_map()
+                .get(id, None, Direction::Forward, None)
+                .next()
+                .unwrap()
+                .unwrap(),
+            outlier
+        );
+        assert!(
+            store
+                .outlier_map()
+                .get(id, None, Direction::Forward, None)
+                .next()
+                .is_none()
+        );
+        assert_eq!(load(store.cluster_map()), Vec::<crate::Cluster>::new());
+        let new = UpdateClusterRequest {
+            first_seen: ClusterFirstSeen::At(999),
+            column_values: values("new"),
+            ..update_request(1, 200, 1)
+        };
+        store.update_clusters(id, &[new]).unwrap();
+        assert_eq!(
+            load(store.cluster_map()).first().unwrap().first_seen,
+            ClusterFirstSeen::At(999)
+        );
+        assert_eq!(
+            load(store.cluster_map()).first().unwrap().column_values,
+            values("new")
+        );
+        assert_eq!(load(previous.cluster_map()), before);
+    }
+
+    // Keep the related cases together to exercise the complete result lifecycle.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn textual_top_addresses_are_read_from_the_previous_result() {
+        use structured::{Element, ElementCount};
+
+        let ts = setup_store();
+        let store = &ts.store;
+        let id = insert(store, "alpha", b"first");
+        for batch in [1, 2] {
+            let columns = vec![
+                ColumnStatistics {
+                    description: Description::default(),
+                    n_largest_count: NLargestCount::new(
+                        4,
+                        vec![
+                            ElementCount {
+                                value: Element::Text("not an address".into()),
+                                count: 100,
+                            },
+                            ElementCount {
+                                value: Element::Text("2001:0db8:0:0:0:0:0:1".into()),
+                                count: 9,
+                            },
+                            ElementCount {
+                                value: Element::Enum("2001:db8::1".into()),
+                                count: 5,
+                            },
+                            ElementCount {
+                                value: Element::Binary(b"2001:db8::1".to_vec()),
+                                count: 3,
+                            },
+                        ],
+                        Some(Element::Text("not an address".into())),
+                    ),
+                },
+                ColumnStatistics {
+                    description: Description::default(),
+                    n_largest_count: NLargestCount::new(
+                        1,
+                        vec![ElementCount {
+                            value: Element::IpAddr("2001:db8::2".parse().unwrap()),
+                            count: 2,
+                        }],
+                        Some(Element::IpAddr("2001:db8::2".parse().unwrap())),
+                    ),
+                },
+            ];
+            store
+                .column_stats_map()
+                .insert_column_statistics(vec![(1, columns.clone()), (2, columns)], id, at(batch))
+                .unwrap();
+        }
+        let check = |table: crate::Table<'_, crate::ColumnStats>| {
+            let extract = |columns: Vec<crate::TopElementCountsByColumn>| {
+                columns
+                    .into_iter()
+                    .map(|column| {
+                        (
+                            column.column_index,
+                            column
+                                .counts
+                                .into_iter()
+                                .map(|ec| (ec.value, ec.count))
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let expected = vec![
+                (0, vec![("2001:db8::1".into(), 68)]),
+                (1, vec![("2001:db8::2".into(), 8)]),
+            ];
+            assert_eq!(
+                extract(
+                    table
+                        .get_top_ip_addresses_of_cluster(id, &[1, 2], 10, &[0])
+                        .unwrap()
+                ),
+                expected
+            );
+            assert_eq!(
+                extract(
+                    table
+                        .get_top_ip_addresses_of_model(id, &[1, 2], 10, None, None, &[0])
+                        .unwrap()
+                ),
+                expected
+            );
+            assert_eq!(
+                extract(
+                    table
+                        .get_top_ip_addresses_of_model(
+                            id,
+                            &[1, 2],
+                            10,
+                            Some(at(1)),
+                            Some(0.5),
+                            &[0]
+                        )
+                        .unwrap()
+                ),
+                vec![
+                    (0, vec![("2001:db8::1".into(), 34)]),
+                    (1, vec![("2001:db8::2".into(), 4)])
+                ]
+            );
+        };
+        check(store.column_stats_map());
+        replace(store, "alpha", b"second", 2).unwrap();
+        check(store.previous_training_results().column_stats_map());
+        assert!(
+            store
+                .column_stats_map()
+                .get_top_ip_addresses_of_model(id, &[1, 2], 10, None, None, &[0])
+                .unwrap()
+                .is_empty()
         );
     }
 

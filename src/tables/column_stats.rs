@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+};
 
 use anyhow::{Context, Result};
 use jiff::Timestamp;
@@ -435,8 +438,11 @@ impl<'d> Table<'d, ColumnStats> {
 
     /// Gets top N IP addresses of a cluster.
     ///
-    /// Only the values that are IP addresses count, whatever the most frequent
-    /// value of their column is. A column without one is left out.
+    /// Typed IP addresses count in every column. In `address_columns` (zero-based
+    /// training column numbers), text, enum and UTF-8 byte values also count if
+    /// their text parses as an IP address. Raw address bytes do not count.
+    /// Counts are summed by address in its usual text form. A column without
+    /// an address is left out. An empty column list counts only typed addresses.
     ///
     /// `cluster_ids`: retrieved by `load_cluster_ids(model_id)` and
     ///     limited by `cluster_id: &str`.
@@ -454,6 +460,7 @@ impl<'d> Table<'d, ColumnStats> {
         model_id: u32,
         cluster_ids: &[u32],
         size: usize,
+        address_columns: &[u32],
     ) -> Result<Vec<TopElementCountsByColumn>> {
         use std::cmp::Reverse;
 
@@ -473,15 +480,15 @@ impl<'d> Table<'d, ColumnStats> {
                 if column_stats.model_id != model_id {
                     continue;
                 }
-                let mut addresses = ip_addresses(&column_stats).peekable();
+                let mut addresses = top_ip_addresses(&column_stats, address_columns).peekable();
                 if addresses.peek().is_none() {
                     continue;
                 }
                 let entry: &mut _ = top_n.entry(column_stats.column_index).or_default();
-                for ec in addresses {
-                    let count = i64::try_from(ec.count)
+                for (address, count) in addresses {
+                    let count = i64::try_from(count)
                         .context("converting stored column-statistics count to i64")?;
-                    let sum = entry.entry(ec.value.to_string()).or_insert(0);
+                    let sum = entry.entry(address.to_string()).or_insert(0);
                     *sum = sum.checked_add(count).ok_or_else(|| {
                         anyhow::anyhow!("column-statistics per-value count sum overflows i64")
                     })?;
@@ -513,9 +520,12 @@ impl<'d> Table<'d, ColumnStats> {
 
     /// Gets top N IP addresses of a model.
     ///
-    /// Only the values that are IP addresses count, whatever the most frequent
-    /// value of their column is, and `portion_of_top_n` is a portion of them. A
-    /// column without one is left out.
+    /// Typed IP addresses count in every column. In `address_columns` (zero-based
+    /// training column numbers), text, enum and UTF-8 byte values also count if
+    /// their text parses as an IP address. Raw address bytes do not count.
+    /// Counts are summed by address in its usual text form, and
+    /// `portion_of_top_n` is a portion of addresses only. A column without an
+    /// address is left out. An empty column list counts only typed addresses.
     ///
     /// `cluster_ids`: retrieved by `load_cluster_ids_with_size_limit(model_id, portion_of_cluster)`.
     ///
@@ -535,6 +545,7 @@ impl<'d> Table<'d, ColumnStats> {
         size: usize, // number of top N IP addresses to return
         time: Option<Timestamp>,
         portion_of_top_n: Option<f64>,
+        address_columns: &[u32],
     ) -> Result<Vec<TopElementCountsByColumn>> {
         let time = time.map(to_nanos).transpose()?.map(i64::to_be_bytes);
         let mut total_of_top_n: HashMap<_, HashMap<_, HashMap<String, i64>>> = HashMap::new();
@@ -560,7 +571,7 @@ impl<'d> Table<'d, ColumnStats> {
                 if column_stats.model_id != model_id {
                     continue;
                 }
-                let mut addresses = ip_addresses(&column_stats).peekable();
+                let mut addresses = top_ip_addresses(&column_stats, address_columns).peekable();
                 if addresses.peek().is_none() {
                     continue;
                 }
@@ -569,13 +580,11 @@ impl<'d> Table<'d, ColumnStats> {
                     .or_default()
                     .entry(column_stats.column_index)
                     .or_default();
-                for result in addresses.map(|ec| {
-                    ec.count
+                for result in addresses.map(|(address, count)| {
+                    count
                         .to_i64()
-                        .map(|c| (ec.value.to_string(), c))
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("Count {} is too large to fit in i64", ec.count)
-                        })
+                        .map(|count| (address.to_string(), count))
+                        .ok_or_else(|| anyhow::anyhow!("Count {count} is too large to fit in i64"))
                 }) {
                     let (value, count) = result?;
                     let sum = entry.entry(value).or_insert(0);
@@ -745,6 +754,31 @@ fn ip_addresses(column_stats: &ColumnStats) -> impl Iterator<Item = &structured:
         .top_n()
         .iter()
         .filter(|ec| matches!(ec.value, Element::IpAddr(_)))
+}
+
+/// Parses textual addresses only in the caller's address columns. The typed
+/// iterator above remains separate because column type detection must not parse
+/// text into a different type.
+fn top_ip_addresses<'a>(
+    column_stats: &'a ColumnStats,
+    address_columns: &[u32],
+) -> impl Iterator<Item = (IpAddr, usize)> + 'a {
+    let parse_text = address_columns.contains(&column_stats.column_index);
+    column_stats
+        .n_largest_count
+        .top_n()
+        .iter()
+        .filter_map(move |ec| {
+            let address = match &ec.value {
+                Element::IpAddr(address) => Some(*address),
+                Element::Text(text) | Element::Enum(text) if parse_text => text.parse().ok(),
+                Element::Binary(bytes) if parse_text => std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|text| text.parse().ok()),
+                _ => None,
+            }?;
+            Some((address, ec.count))
+        })
 }
 
 fn get_column_type(column_stats: &ColumnStats) -> Option<i32> {
@@ -1681,7 +1715,11 @@ mod tests {
                 .get_top_columns_of_model(1, vec![1], &[true], 3, None, None)
                 .is_err()
         );
-        assert!(table.get_top_ip_addresses_of_cluster(1, &[1], 3).is_err());
+        assert!(
+            table
+                .get_top_ip_addresses_of_cluster(1, &[1], 3, &[])
+                .is_err()
+        );
         assert!(
             table
                 .get_top_multimaps_of_model(1, vec![1], (&[true], &[true]), 3, 0, None)
@@ -1709,10 +1747,14 @@ mod tests {
                 .get_top_columns_of_model(1, vec![1], &[true], 3, None, None)
                 .is_err()
         );
-        assert!(table.get_top_ip_addresses_of_cluster(1, &[1], 3).is_err());
         assert!(
             table
-                .get_top_ip_addresses_of_model(1, &[1], 3, None, None)
+                .get_top_ip_addresses_of_cluster(1, &[1], 3, &[])
+                .is_err()
+        );
+        assert!(
+            table
+                .get_top_ip_addresses_of_model(1, &[1], 3, None, None, &[])
                 .is_err()
         );
     }
@@ -1743,12 +1785,12 @@ mod tests {
         );
         assert!(
             table
-                .get_top_ip_addresses_of_model(1, &[1, 2], 3, None, None)
+                .get_top_ip_addresses_of_model(1, &[1, 2], 3, None, None, &[])
                 .is_err()
         );
         assert!(
             table
-                .get_top_ip_addresses_of_cluster(1, &[1, 2], 3)
+                .get_top_ip_addresses_of_cluster(1, &[1, 2], 3, &[])
                 .is_err()
         );
     }
@@ -1776,7 +1818,7 @@ mod tests {
                 .get_top_columns_of_model(1, vec![1], &[true], 3, None, ratio)
                 .unwrap();
             let ips = table
-                .get_top_ip_addresses_of_model(1, &[1], 3, None, ratio)
+                .get_top_ip_addresses_of_model(1, &[1], 3, None, ratio, &[])
                 .unwrap();
             for result in [columns, ips] {
                 assert_eq!(result.len(), 1);
@@ -1842,7 +1884,14 @@ mod tests {
             .unwrap();
 
         let result = table
-            .get_top_ip_addresses_of_model(model_id, &[cluster_id], 2, Some(batch_ts), Some(1.0))
+            .get_top_ip_addresses_of_model(
+                model_id,
+                &[cluster_id],
+                2,
+                Some(batch_ts),
+                Some(1.0),
+                &[],
+            )
             .unwrap();
 
         // One cluster, one column, only top 2 returned
@@ -1929,11 +1978,13 @@ mod tests {
             let counts = counts.into_iter().map(|(value, n)| (value.to_string(), n));
             (index, counts.collect::<Vec<_>>())
         });
-        let of_cluster = table.get_top_ip_addresses_of_cluster(1, &[1], 5).unwrap();
+        let of_cluster = table
+            .get_top_ip_addresses_of_cluster(1, &[1], 5, &[])
+            .unwrap();
         assert_eq!(listed(of_cluster), expected);
         for time in [None, Some(time)] {
             let of_model = table
-                .get_top_ip_addresses_of_model(1, &[1], 5, time, None)
+                .get_top_ip_addresses_of_model(1, &[1], 5, time, None, &[])
                 .unwrap();
             assert_eq!(listed(of_model), expected);
         }
@@ -1959,7 +2010,7 @@ mod tests {
             .unwrap();
         for (portion, expected) in [(0.5, 1), (0.95, 2)] {
             let list = table
-                .get_top_ip_addresses_of_model(1, &[1], 5, None, Some(portion))
+                .get_top_ip_addresses_of_model(1, &[1], 5, None, Some(portion), &[])
                 .unwrap();
             assert_eq!(list[0].counts.len(), expected, "{portion}");
         }
@@ -1984,12 +2035,162 @@ mod tests {
                 .unwrap();
         }
         let expected = [(0, vec![("192.0.2.1".to_string(), 7)])];
-        let of_cluster = table.get_top_ip_addresses_of_cluster(1, &[1], 5).unwrap();
+        let of_cluster = table
+            .get_top_ip_addresses_of_cluster(1, &[1], 5, &[])
+            .unwrap();
         assert_eq!(listed(of_cluster), expected);
         let of_model = table
-            .get_top_ip_addresses_of_model(1, &[1], 5, None, None)
+            .get_top_ip_addresses_of_model(1, &[1], 5, None, None, &[])
             .unwrap();
         assert_eq!(listed(of_model), expected);
+    }
+
+    // Reuse the statistics for normalization, portions and column type checks.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn textual_addresses_are_selected_normalized_and_summed() {
+        let (_permit, store) = setup_store();
+        let table = store.column_stats_map();
+        let columns = || {
+            vec![
+                statistics(&[
+                    (Element::Text("not an address".into()), 500),
+                    (Element::Text("2001:0db8:0:0:0:0:0:1".into()), 9),
+                    (Element::Enum("2001:db8::1".into()), 7),
+                    (Element::Binary(b"2001:db8::1".to_vec()), 5),
+                    (address("2001:db8::1"), 3),
+                    (Element::Text("192.0.2.1".into()), 2),
+                ]),
+                statistics(&[
+                    (Element::Enum("invalid".into()), 20),
+                    (Element::Enum("192.0.2.2".into()), 10),
+                ]),
+                statistics(&[
+                    (Element::Binary(vec![0xff]), 30),
+                    (Element::Binary(b"192.0.2.3".to_vec()), 12),
+                ]),
+                statistics(&[
+                    (Element::Text("192.0.2.4".into()), 40),
+                    (Element::Enum("192.0.2.4".into()), 30),
+                    (Element::Binary(b"192.0.2.4".to_vec()), 20),
+                ]),
+                statistics(&[(address("192.0.2.5"), 4)]),
+                statistics(&[
+                    (Element::Binary(vec![192, 0, 2, 1]), 8),
+                    (Element::Binary(vec![0; 16]), 6),
+                    (Element::Binary(vec![0xff]), 4),
+                ]),
+                statistics(&[(Element::Text("192.0.2.6".into()), 6)]),
+            ]
+        };
+        for time in [0, 1] {
+            table
+                .insert_column_statistics(
+                    vec![(1, columns()), (2, columns())],
+                    1,
+                    from_nanos(time).unwrap(),
+                )
+                .unwrap();
+        }
+        let expected = |factor: i64| {
+            vec![
+                (
+                    0,
+                    vec![
+                        ("2001:db8::1".to_owned(), 24 * factor),
+                        ("192.0.2.1".to_owned(), 2 * factor),
+                    ],
+                ),
+                (1, vec![("192.0.2.2".to_owned(), 10 * factor)]),
+                (2, vec![("192.0.2.3".to_owned(), 12 * factor)]),
+                (4, vec![("192.0.2.5".to_owned(), 4 * factor)]),
+                (6, vec![("192.0.2.6".to_owned(), 6 * factor)]),
+            ]
+        };
+        let address_columns = &[0, 1, 2, 5, 6];
+        assert_eq!(
+            listed(
+                table
+                    .get_top_ip_addresses_of_cluster(1, &[1], 10, address_columns)
+                    .unwrap()
+            ),
+            expected(2)
+        );
+        assert_eq!(
+            listed(
+                table
+                    .get_top_ip_addresses_of_cluster(1, &[1, 2], 10, address_columns)
+                    .unwrap()
+            ),
+            expected(4)
+        );
+        assert_eq!(
+            listed(
+                table
+                    .get_top_ip_addresses_of_model(1, &[1, 2], 10, None, None, address_columns)
+                    .unwrap()
+            ),
+            expected(4)
+        );
+        assert_eq!(
+            listed(
+                table
+                    .get_top_ip_addresses_of_model(
+                        1,
+                        &[1, 2],
+                        10,
+                        Some(from_nanos(0).unwrap()),
+                        None,
+                        address_columns
+                    )
+                    .unwrap()
+            ),
+            expected(2)
+        );
+        let mut portion = expected(4);
+        portion.first_mut().unwrap().1.truncate(1);
+        assert_eq!(
+            listed(
+                table
+                    .get_top_ip_addresses_of_model(1, &[1, 2], 10, None, Some(0.5), address_columns)
+                    .unwrap()
+            ),
+            portion
+        );
+        let typed_only = vec![
+            (0, vec![("2001:db8::1".to_owned(), 12)]),
+            (4, vec![("192.0.2.5".to_owned(), 16)]),
+        ];
+        assert_eq!(
+            listed(
+                table
+                    .get_top_ip_addresses_of_cluster(1, &[1, 2], 10, &[])
+                    .unwrap()
+            ),
+            typed_only
+        );
+        assert_eq!(
+            listed(
+                table
+                    .get_top_ip_addresses_of_model(1, &[1, 2], 10, None, None, &[])
+                    .unwrap()
+            ),
+            typed_only
+        );
+        let types: Vec<_> = table
+            .get_column_types_of_model(1)
+            .unwrap()
+            .into_iter()
+            .map(|column| (column.column_index, column.data_type))
+            .collect();
+        let expected_types: Vec<_> = [(0, 5), (1, 2), (2, 7), (3, 4), (4, 5), (5, 7), (6, 4)]
+            .into_iter()
+            .map(|column| {
+                let column = crate::StructuredColumnType::try_from(column).unwrap();
+                (column.column_index, column.data_type)
+            })
+            .collect();
+        assert_eq!(types, expected_types);
     }
 
     #[test]
@@ -2500,7 +2701,8 @@ mod tests {
                             &[cluster_id],
                             10,
                             Some(invalid),
-                            None
+                            None,
+                            &[]
                         )
                         .is_err()
                 );
@@ -2637,7 +2839,7 @@ mod tests {
             );
             assert!(
                 table
-                    .get_top_ip_addresses_of_model(model_id, &[], 10, None, None)
+                    .get_top_ip_addresses_of_model(model_id, &[], 10, None, None, &[])
                     .unwrap()
                     .is_empty()
             );

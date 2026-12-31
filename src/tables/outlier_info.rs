@@ -1,6 +1,6 @@
 //! The `outlier_info` map.
 
-use std::mem::size_of;
+use std::{mem::size_of, net::IpAddr};
 
 use anyhow::Result;
 use rocksdb::{Direction, OptimisticTransactionDB};
@@ -11,6 +11,7 @@ use crate::{
     EntryError, Iterable, Map, Table, UniqueKey, tables::Value as ValueTrait, types::FromKeyValue,
 };
 
+/// An outlier event and its recorded analysis metadata.
 #[derive(Debug, PartialEq)]
 pub struct OutlierInfo {
     pub model_id: u32,
@@ -20,6 +21,10 @@ pub struct OutlierInfo {
     pub sensor: String,
     pub distance: f64,
     pub is_saved: bool,
+    /// The raw event's source address, or `None` if the engine gave none.
+    pub orig_addr: Option<IpAddr>,
+    /// The raw event's destination address, or `None` if the engine gave none.
+    pub resp_addr: Option<IpAddr>,
 }
 
 impl FromKeyValue for OutlierInfo {
@@ -36,6 +41,8 @@ impl FromKeyValue for OutlierInfo {
             sensor: key.sensor,
             distance: value.distance,
             is_saved: value.is_saved,
+            orig_addr: value.orig_addr,
+            resp_addr: value.resp_addr,
         })
     }
 }
@@ -61,6 +68,8 @@ impl ValueTrait for OutlierInfo {
         super::serialize(&Value {
             distance: self.distance,
             is_saved: self.is_saved,
+            orig_addr: self.orig_addr,
+            resp_addr: self.resp_addr,
         })
         .expect("serializable")
     }
@@ -131,10 +140,15 @@ impl Key {
     }
 }
 
+/// The stored distance, saved state and raw event addresses of an outlier.
 #[derive(Serialize, Deserialize)]
 pub struct Value {
     pub distance: f64,
     pub is_saved: bool,
+    /// The raw event's source address, or `None` if the engine gave none.
+    pub orig_addr: Option<IpAddr>,
+    /// The raw event's destination address, or `None` if the engine gave none.
+    pub resp_addr: Option<IpAddr>,
 }
 
 /// Functions for the `outlier_info` map.
@@ -304,6 +318,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn addresses_roundtrip_and_survive_saved_updates() {
+        let (_permit, store) = setup_store();
+        let table = store.outlier_map();
+        let v4 = "192.0.2.1".parse().unwrap();
+        let v6 = "2001:db8::1".parse().unwrap();
+        for (orig_addr, resp_addr) in [
+            (None, None),
+            (Some(v4), None),
+            (None, Some(v6)),
+            (Some(v4), Some(v6)),
+            (Some(v6), Some(v4)),
+        ] {
+            let mut entry = create_entry(1, 2, 3, 4, "sensor", 0.25, false);
+            let key_bytes = entry.unique_key();
+            entry.orig_addr = orig_addr;
+            entry.resp_addr = resp_addr;
+            assert_eq!(entry.unique_key(), key_bytes);
+            table.put(&entry).unwrap();
+            assert_eq!(
+                OutlierInfo::from_key_value(&key_bytes, &entry.value()).unwrap(),
+                entry
+            );
+            assert_eq!(
+                table
+                    .get(1, None, Direction::Forward, None)
+                    .next()
+                    .unwrap()
+                    .unwrap(),
+                entry
+            );
+            let key = super::Key::from_be_bytes(&key_bytes).unwrap();
+            assert!(table.update_is_saved(&key).unwrap());
+            entry.is_saved = true;
+            assert_eq!(
+                table
+                    .get(1, None, Direction::Forward, None)
+                    .next()
+                    .unwrap()
+                    .unwrap(),
+                entry
+            );
+            assert!(!table.update_is_saved(&key).unwrap());
+            assert_eq!(
+                table
+                    .get(1, None, Direction::Forward, None)
+                    .next()
+                    .unwrap()
+                    .unwrap(),
+                entry
+            );
+        }
+    }
+
     fn setup_store() -> (DbGuard<'static>, Arc<Store>) {
         let permit = acquire_db_permit();
         let db_dir = tempfile::tempdir().unwrap();
@@ -343,6 +411,8 @@ mod tests {
             sensor: sensor.to_owned(),
             distance,
             is_saved,
+            orig_addr: None,
+            resp_addr: None,
         }
     }
 

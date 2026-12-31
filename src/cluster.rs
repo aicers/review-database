@@ -3,8 +3,22 @@ use jiff::Timestamp;
 use review_protocol::types::RuleLikeness;
 use serde::{Deserialize, Serialize};
 
-use crate::types::Cluster;
+use crate::{ClusterColumnValue, types::Cluster};
 
+/// The recorded time when a cluster was made.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum ClusterFirstSeen {
+    /// The cluster was made when the model was trained.
+    Training,
+    /// A later analysis round made the cluster, at this time in nanoseconds
+    /// since the Unix epoch.
+    At(i64),
+    /// The engine has no record of when the cluster was made. Readers must
+    /// not display this as `Training`.
+    Unknown,
+}
+
+/// An engine update to a cluster.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UpdateClusterRequest {
     pub cluster_id: u32,
@@ -19,6 +33,11 @@ pub struct UpdateClusterRequest {
     /// [`Compared`](RuleLikeness::Compared) replaces the stored result; `None`
     /// and [`NotCompared`](RuleLikeness::NotCompared) leave it as it is.
     pub rule_likeness: Option<RuleLikeness>,
+    /// When the cluster was made, as recorded by the engine.
+    pub first_seen: ClusterFirstSeen,
+    /// The column values of the members when the cluster was made. An empty
+    /// list means that no values are recorded. Stored as received.
+    pub column_values: Vec<ClusterColumnValue>,
 }
 
 struct ClusterDbSchema {

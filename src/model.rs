@@ -111,13 +111,15 @@ pub struct SampleCluster {
     /// The cluster's event count at the end of training.
     pub size: u64,
     /// Member summaries at the end of training, in sampled-column order.
+    /// Common texts follow the same shortening rule as the sample dictionary.
     pub values: Vec<ClusterColumnValue>,
 }
 
 /// A summary of one column of a cluster's members.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct ClusterColumnValue {
-    /// The zero-based position in the training definition.
+    /// The zero-based position in the training definition, the same number as
+    /// [`ColumnStats::column_index`](crate::ColumnStats::column_index).
     pub column: u32,
     /// The summary of the members' usable values.
     pub value: ClusterValue,
@@ -126,9 +128,9 @@ pub struct ClusterColumnValue {
 /// A cluster's most common text, median number, or missing value.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum ClusterValue {
-    /// The most frequent text of an enum column.
+    /// The most frequent value of an `enum` column, which may be empty.
     Common {
-        /// The text, shortened by the same rule as the sample dictionary.
+        /// The most frequent value.
         value: String,
         /// Whether every member has this text.
         uniform: bool,
