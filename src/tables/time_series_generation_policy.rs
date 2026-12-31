@@ -5479,6 +5479,134 @@ mod test {
     }
 
     #[test]
+    fn release_sees_policy_sensors_committed_during_planning() {
+        let f = setup();
+        let id = f
+            .table()
+            .insert(policy_with_sensors("populated", &[OTHER_SENSOR_NAME]))
+            .unwrap();
+        let timestamp = jiff::Timestamp::UNIX_EPOCH;
+        f.store.record_restore(timestamp, timestamp).unwrap();
+        for confirmation in f.store.sensor_confirmations().unwrap() {
+            f.store
+                .answer_sensor(
+                    &confirmation.sensor,
+                    if confirmation.sensor == SENSOR_NAME {
+                        crate::SensorAnswer::Moved(None)
+                    } else {
+                        crate::SensorAnswer::Correct
+                    },
+                )
+                .unwrap();
+        }
+        store_event(&f, &header_less_window_outlier(&format!("{id}/192.0.2.1")));
+        let old = TimeSeriesGenerationPolicyUpdate::from(f.policy(id));
+        let mut new = old.clone();
+        new.sensors.push(SENSOR_NAME.to_string());
+        super::super::txn::hook::before_next_commit(move |db| {
+            IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+                .unwrap()
+                .update(id, &old, &new)
+                .unwrap();
+        });
+        f.store.release_confirmation_mode().unwrap();
+        super::super::txn::hook::assert_ran();
+        assert_eq!(f.store.events().iter_forward().count(), 0);
+        assert_eq!(f.policy(id).sensors, [OTHER_SENSOR_NAME]);
+    }
+
+    #[test]
+    fn release_deletes_events_of_late_and_previously_moved_policy_sensors() {
+        for step in ["plan", "events"] {
+            let f = setup();
+            let populated = f
+                .table()
+                .insert(policy_with_sensors("populated", &[OTHER_SENSOR_NAME]))
+                .unwrap();
+            let frozen = f.insert("frozen");
+            let unrelated = f
+                .table()
+                .insert(policy_with_sensors("unrelated", &[OTHER_SENSOR_NAME]))
+                .unwrap();
+            let event = |id| header_less_window_outlier(&format!("{id}/192.0.2.1"));
+            let stamp = crate::event::fixture::stamp_of_customer(CUSTOMER);
+            let backup = f.store.events().put(&event(frozen), &stamp).unwrap();
+            let timestamp = jiff::Timestamp::UNIX_EPOCH;
+            f.store.record_restore(timestamp, timestamp).unwrap();
+            for confirmation in f.store.sensor_confirmations().unwrap() {
+                f.store
+                    .answer_sensor(
+                        &confirmation.sensor,
+                        if confirmation.sensor == SENSOR_NAME {
+                            crate::SensorAnswer::Moved(None)
+                        } else {
+                            crate::SensorAnswer::Correct
+                        },
+                    )
+                    .unwrap();
+            }
+            super::super::confirmation_release::fail_at(step);
+            assert!(f.store.release_confirmation_mode().is_err());
+            let f = f.reopen();
+            let created = f.insert("created");
+            for (id, sensors) in [
+                (
+                    populated,
+                    vec![SENSOR_NAME.to_string(), OTHER_SENSOR_NAME.to_string()],
+                ),
+                (frozen, vec![OTHER_SENSOR_NAME.to_string()]),
+            ] {
+                let old = TimeSeriesGenerationPolicyUpdate::from(f.policy(id));
+                let mut new = old.clone();
+                new.sensors = sensors;
+                f.table().update(id, &old, &new).unwrap();
+            }
+            let mut removed = Vec::new();
+            let mut kept = vec![backup];
+            for id in [created, populated, frozen] {
+                removed.push(f.store.events().put(&event(id), &stamp).unwrap());
+                kept.push(
+                    f.store
+                        .events()
+                        .put(
+                            &event(id),
+                            &crate::event::fixture::stamp_of_customer(OTHER_CUSTOMER),
+                        )
+                        .unwrap(),
+                );
+            }
+            kept.push(f.store.events().put(&event(unrelated), &stamp).unwrap());
+            // Repeat the event-stage failure after late policy writes as well.
+            super::super::confirmation_release::fail_at("events");
+            assert!(f.store.release_confirmation_mode().is_err());
+            let f = f.reopen();
+            assert!(f.store.restore_record().unwrap().unwrap().confirmation_mode);
+            removed.push(f.store.events().put(&event(created), &stamp).unwrap());
+            f.store.release_confirmation_mode().unwrap();
+            let db = f.store.events();
+            let mut actual: Vec<_> = db.iter_forward().map(|row| row.unwrap().0).collect();
+            actual.sort_unstable();
+            let mut expected = kept.clone();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+            assert!(removed.iter().all(|key| !actual.contains(key)));
+            let filter = crate::event::EventFilter::new(
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None,
+            );
+            let page = db.read_by_arrival(&filter, None, 100, 100).unwrap();
+            assert_eq!(
+                page.events.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+                kept
+            );
+            assert_eq!(f.policy(created).sensors, Vec::<String>::new());
+            for id in [populated, frozen, unrelated] {
+                assert_eq!(f.policy(id).sensors, [OTHER_SENSOR_NAME]);
+            }
+        }
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)] // Compare cross-customer documents and definitions in one release.
     fn release_cleans_foreign_hog_policies_and_mixed_training_sources() {
         for created_late in [false, true] {

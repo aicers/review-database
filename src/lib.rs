@@ -1658,6 +1658,8 @@ impl Store {
     /// deletes their earlier customer's detections and pending observations
     /// received since the restore that reach the move time. Finished training
     /// records are preserved. Invalid TOML text is kept, with references cleaned.
+    /// Sensorless time series detections use both the policies' sensors frozen
+    /// at release planning and their current sensors, including on retries.
     /// A failed release keeps the mode on and can be repeated after reopening.
     /// Answers and node changes affecting moved sensors are refused once a
     /// release has begun changing stored data.

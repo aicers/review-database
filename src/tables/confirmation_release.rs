@@ -259,6 +259,20 @@ pub(crate) fn release(store: &Store) -> Result<()> {
         "restore changed during confirmation release"
     );
     if !plan.moves.is_empty() {
+        // Policies can gain sensors after planning, including between retries.
+        // Read them after locking arrivals: no event can arrive after this
+        // snapshot until the mode is off. Keep frozen sensors too, for policies
+        // that lost them since planning.
+        let mut policy_sensors = plan.policies.clone();
+        for policy in IndexedTable::<TimeSeriesGenerationPolicy>::open(db)
+            .context("policy table must exist")?
+            .scan_in_snapshot(&db.snapshot())?
+        {
+            policy_sensors
+                .entry(policy.id)
+                .or_default()
+                .extend(policy.sensors);
+        }
         events.remove_restored(plan.arrival_boundary, |record| {
             let event = record.event();
             let end = match &event.target {
@@ -283,7 +297,7 @@ pub(crate) fn release(store: &Store) -> Result<()> {
                             .detail
                             .time_series_id()
                             .and_then(|id| id.split('/').next()?.parse::<u32>().ok())
-                            .and_then(|id| plan.policies.get(&id))
+                            .and_then(|id| policy_sensors.get(&id))
                             .is_some_and(|sensors| sensors.contains(&m.sensor)),
                     }
             })
