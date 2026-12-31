@@ -1764,6 +1764,7 @@ mod tests {
             tables::TRAINING_FILTER_REPORTS,
             tables::META,
             tables::MODELS,
+            tables::MODEL_SAMPLES,
             tables::SCORES,
             tables::PREVIOUS_SCORES,
             tables::ENGINE_INSTANCES,
@@ -3469,6 +3470,17 @@ mod tests {
         let previous = record.previous.unwrap();
         assert_eq!(previous.trained_run_id, first.run.id);
         assert_eq!(previous.trained_definition, eps("5.0"));
+
+        let third = store.start_training_run("d").unwrap();
+        let replaced = store
+            .complete_run(third.run.id, &engine, body("d"))
+            .unwrap()
+            .model;
+        assert!(!replaced.inserted);
+        assert_eq!(store.model_sample(replaced.id).unwrap(), None);
+        let record = model(store, "d");
+        assert_eq!(record.trained_run_id, third.run.id);
+        assert_eq!(record.previous.unwrap().trained_run_id, second.run.id);
     }
 
     #[test]
@@ -3595,7 +3607,19 @@ mod tests {
         store
             .insert_training_definition(new_definition("d", engine.clone()))
             .unwrap();
-        train(store, "d", &engine);
+        let first = store.start_training_run("d").unwrap();
+        let model_id = store
+            .complete_run(
+                first.run.id,
+                &engine,
+                crate::Model {
+                    sample: Some(crate::model::tests::test_sample()),
+                    ..body("d")
+                },
+            )
+            .unwrap()
+            .model
+            .id;
         let id = store.start_training_run("d").unwrap().run.id;
 
         let fired = Arc::new(AtomicBool::new(false));
@@ -3619,6 +3643,7 @@ mod tests {
         assert!(!replaced.inserted);
         assert_eq!(run(store, id).state, RunState::Succeeded);
         assert_eq!(model(store, "d").trained_run_id, id);
+        assert_eq!(store.model_sample(model_id).unwrap(), None);
         store.set_model_files_hook(None);
     }
 

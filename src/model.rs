@@ -838,7 +838,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_byte_after_the_body_is_refused() {
-        for fixture in [TEST_MODEL_1, TEST_MODEL_2, TEST_MODEL_3] {
+        for fixture in [
+            TEST_MODEL_1,
+            TEST_MODEL_2,
+            TEST_MODEL_3,
+            include_bytes!("../tests/fixtures/model_format_4/test_model_4.bin"),
+        ] {
             let mut serialized = fixture.to_vec();
             serialized.push(0);
             assert!(Model::from_serialized(&serialized).is_err());
