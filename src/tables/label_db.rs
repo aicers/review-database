@@ -145,20 +145,21 @@ impl<'d> Table<'d, LabelDb> {
         Ok(())
     }
 
-    /// Replaces label database with the new
+    /// Atomically replaces the label database with the given entry.
+    ///
+    /// Stores the entry if no label database has the given name.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the label database name does not match
-    /// * Returns an error if it fails to encode label database
-    /// * Returns an error if it fails to delete or save label database
+    /// * Returns an error without writing if the label database name does not match.
+    /// * Returns an error if it fails to encode the label database.
+    /// * Returns an error if it fails to save the label database.
     pub fn update(&self, name: &str, entry: LabelDb) -> Result<()> {
         if name != entry.name {
             bail!("LabelDb name does not matched");
         }
         let (key, value) = entry.into_key_value()?;
-        self.map.delete(&key)?;
-        self.map.put(name.as_bytes(), &value)
+        self.map.put(&key, &value)
     }
 
     /// Returns the list of label databases
@@ -295,6 +296,79 @@ mod tests {
         for name in list {
             assert!(table.remove(&name).is_ok());
         }
+    }
+
+    #[test]
+    fn update_replaces_in_one_commit() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(db_dir.path(), backup_dir.path(), None).unwrap();
+        let table = store.label_db_map();
+        let old = create_entry("label_db");
+        let old_bytes = crate::tables::serialize(&old).unwrap();
+        table.insert(old).unwrap();
+        let other = create_entry("other");
+        let other_bytes = crate::tables::serialize(&other).unwrap();
+        table.insert(other).unwrap();
+
+        let mut new = create_entry("label_db");
+        new.version = "2".to_string();
+        new.description = Some("replacement".to_string());
+        let new_bytes = crate::tables::serialize(&new).unwrap();
+        let db = table.raw().db;
+        let before = db.snapshot();
+        let sequence = db.latest_sequence_number();
+
+        table.update("label_db", new).unwrap();
+
+        // One overwritten key advances the sequence once. A separate delete
+        // would advance it again and expose a committed state without the row.
+        assert_eq!(db.latest_sequence_number(), sequence + 1);
+        assert_eq!(
+            before.get_cf(table.raw().cf, b"label_db").unwrap(),
+            Some(old_bytes)
+        );
+        let stored = table.get("label_db").unwrap().unwrap();
+        assert_eq!(crate::tables::serialize(&stored).unwrap(), new_bytes);
+        let other = table.get("other").unwrap().unwrap();
+        assert_eq!(crate::tables::serialize(&other).unwrap(), other_bytes);
+    }
+
+    #[test]
+    fn update_refuses_a_different_name_without_writing() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(db_dir.path(), backup_dir.path(), None).unwrap();
+        let table = store.label_db_map();
+        let old = create_entry("label_db");
+        let old_bytes = crate::tables::serialize(&old).unwrap();
+        table.insert(old).unwrap();
+        let sequence = table.raw().db.latest_sequence_number();
+
+        assert!(table.update("label_db", create_entry("other")).is_err());
+
+        assert_eq!(table.raw().db.latest_sequence_number(), sequence);
+        let stored = table.get("label_db").unwrap().unwrap();
+        assert_eq!(crate::tables::serialize(&stored).unwrap(), old_bytes);
+        assert!(table.get("other").unwrap().is_none());
+    }
+
+    #[test]
+    fn update_inserts_an_absent_name() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let store = Store::new(db_dir.path(), backup_dir.path(), None).unwrap();
+        let table = store.label_db_map();
+        let entry = create_entry("label_db");
+        let expected = crate::tables::serialize(&entry).unwrap();
+        assert!(table.get("label_db").unwrap().is_none());
+        let sequence = table.raw().db.latest_sequence_number();
+
+        table.update("label_db", entry).unwrap();
+
+        assert_eq!(table.raw().db.latest_sequence_number(), sequence + 1);
+        let stored = table.get("label_db").unwrap().unwrap();
+        assert_eq!(crate::tables::serialize(&stored).unwrap(), expected);
     }
 
     fn create_entry(name: &str) -> LabelDb {
