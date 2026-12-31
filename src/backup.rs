@@ -17,10 +17,10 @@ mod source;
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, PoisonError, RwLock},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use jiff::Timestamp;
 use rocksdb::backup::BackupEngineInfo;
 
@@ -78,10 +78,20 @@ impl From<BackupEngineInfo> for BackupInfo {
 /// own. Without, the backup holds a copy of all journals there are. Either way
 /// it holds every change made before the call.
 ///
+/// A short read guard obtains the backup lock, which is acquired without a
+/// store guard. Another short read guard detaches the database handle. Copying
+/// and purging then hold no store lock. Creates and [`restore`] serialize;
+/// listing waits only for purge. This synchronous call blocks its calling
+/// thread; async callers must use a blocking thread.
+///
+/// Transactions are captured atomically, but a sequence of transactions can
+/// be split, just as by a crash.
+///
 /// # Errors
 ///
 /// Returns an error if backup fails, also if the tables cannot be written out.
-/// Then no backup is added, and none is removed.
+/// Then no backup is added, and none is removed. A purge failure is logged;
+/// the completed backup remains and the call succeeds.
 ///
 /// # Panics
 ///
@@ -89,40 +99,127 @@ impl From<BackupEngineInfo> for BackupInfo {
 /// operation does not panic.
 pub fn create(store: &Arc<RwLock<Store>>, flush: bool, backups_to_keep: u32) -> Result<()> {
     // TODO: This function should be expanded to support PostgreSQL backups as well.
-    let mut store = store
-        .write()
-        .expect("write lock should not be poisoned as backup does not panic");
-    store.backup(flush, backups_to_keep)
+    let locks = Arc::clone(
+        &store
+            .read()
+            .expect("read lock should not be poisoned as backup does not panic")
+            .states
+            .backups,
+    );
+    let _operation = locks
+        .operation
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let (db, path) = store
+        .read()
+        .expect("read lock should not be poisoned as backup does not panic")
+        .states
+        .detach_backup()
+        .ok_or_else(|| anyhow::anyhow!("database is closed"))?;
+    #[cfg(test)]
+    output::hook::run(output::hook::Point::BackupDetached);
+    copy_and_purge(&db, &path, &locks, flush, backups_to_keep)
 }
 
-/// Lists the backup information of the database.
+/// Coordination shared by operations on one store's backup directory.
+///
+/// `operation` is acquired without a store guard. A caller already holding
+/// exclusive store access waits for backup handles instead: an operation can
+/// own this mutex while still waiting to detach under a store read guard.
+/// `directory` excludes purge from every engine opened for listing; copying
+/// publishes completed metadata atomically and does not need this lock.
+#[derive(Default)]
+pub(crate) struct BackupLocks {
+    operation: Mutex<()>,
+    /// Excludes purge from engines opened for listing.
+    pub(crate) directory: RwLock<()>,
+}
+
+/// Copies the database and applies retention without a store guard.
+///
+/// The caller retains a counted backup handle throughout this call.
 ///
 /// # Errors
 ///
-/// Returns an error if backup list fails to create
+/// Returns an error if opening the engine or copying fails. Purge failures
+/// are logged because the completed backup remains valid.
+pub(crate) fn copy_and_purge(
+    db: &rocksdb::OptimisticTransactionDB,
+    path: &Path,
+    locks: &BackupLocks,
+    flush: bool,
+    keep: u32,
+) -> Result<()> {
+    let mut engine = open_rocksdb_backup_engine(path)
+        .with_context(|| format!("opening backups in {}", path.display()))?;
+    engine
+        .create_new_backup_flush(db, flush)
+        .with_context(|| format!("creating backup in {}", path.display()))?;
+    #[cfg(test)]
+    output::hook::run(output::hook::Point::BackupCopied);
+    let _directory = locks
+        .directory
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Err(error) = engine.purge_old_backups(usize::try_from(keep)?) {
+        tracing::warn!("purging backups in {}: {error}", path.display());
+    }
+    Ok(())
+}
+
+/// Lists finished backups without waiting for a backup copy.
+///
+/// Holds a store read guard only to clone the directory and its lock. It
+/// releases that guard before waiting for purge, and excludes purge while
+/// the backup engine is open. Listing never holds up the store while waiting.
+///
+/// # Errors
+///
+/// Returns an error if the backup engine cannot be opened.
 ///
 /// # Panics
 ///
-/// Panics if the lock is poisoned, which should never happen as reading backup
-/// info does not panic.
+/// Panics if the store lock is poisoned, which should never happen as reading
+/// backup information does not panic.
 pub fn list(store: &Arc<RwLock<Store>>) -> Result<Vec<BackupInfo>> {
     // TODO: This function should be expanded to support PostgreSQL backups as well.
-    let backup_list = {
+    let (path, locks) = {
         let store = store
             .read()
             .expect("read lock should not be poisoned as get_backup_info does not panic");
-        store.get_backup_info()?
+        (
+            store.states.backup_path().to_owned(),
+            Arc::clone(&store.states.backups),
+        )
     };
-    Ok(backup_list
+    #[cfg(test)]
+    output::hook::run(output::hook::Point::ListingDetached);
+    Ok(read_backup_info(&path, &locks)?
         .into_iter()
         .map(std::convert::Into::into)
         .collect())
 }
 
+/// Reads finished backup metadata while excluding purge.
+///
+/// # Errors
+///
+/// Returns an error if the backup engine cannot be opened.
+pub(crate) fn read_backup_info(path: &Path, locks: &BackupLocks) -> Result<Vec<BackupEngineInfo>> {
+    let _directory = locks
+        .directory
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    let engine = open_rocksdb_backup_engine(path)
+        .with_context(|| format!("opening backups in {}", path.display()))?;
+    Ok(engine.get_backup_info())
+}
+
 /// Restores the database from a backup with the specified ID.
 ///
 /// With `None`, the latest backup is restored. Changes made after the backup are
-/// gone.
+/// gone. The backup lock is acquired before the store write lock, so waiting
+/// for a running backup leaves the store usable. The write lock covers restore.
 ///
 /// # Errors
 ///
@@ -147,6 +244,17 @@ pub fn list(store: &Arc<RwLock<Store>>) -> Result<Vec<BackupInfo>> {
 /// operation does not panic.
 pub fn restore(store: &Arc<RwLock<Store>>, backup_id: Option<u32>) -> Result<()> {
     // TODO: This function should be expanded to support PostgreSQL backups as well.
+    let locks = Arc::clone(
+        &store
+            .read()
+            .expect("read lock should not be poisoned as restore does not panic")
+            .states
+            .backups,
+    );
+    let _operation = locks
+        .operation
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let mut store = store
         .write()
         .expect("write lock should not be poisoned as restore does not panic");
@@ -770,6 +878,366 @@ mod tests {
             SIGNATURE_TRUNCATION_SUMS, TIME_SERIES_GENERATION_POLICY, open_rocksdb_backup_engine,
         },
     };
+
+    // Channels stop the worker at exact phases; timeouts diagnose a lock regression.
+    fn paused_backup(
+        store: Arc<RwLock<Store>>,
+        point: super::output::hook::Point,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (reached, ready) = std::sync::mpsc::channel();
+        let (resume, go) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            super::output::hook::set(move |p| {
+                if p == point {
+                    reached.send(()).unwrap();
+                    go.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+                }
+            });
+            create(&store, true, 1).unwrap();
+            super::output::hook::clear();
+        });
+        (worker, ready, resume)
+    }
+
+    #[test]
+    fn backup_releases_store_at_both_phases() {
+        let _permit = acquire_db_permit();
+        for point in [
+            super::output::hook::Point::BackupDetached,
+            super::output::hook::Point::BackupCopied,
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let backups = tempfile::tempdir().unwrap();
+            let store = open_current_store(data.path(), backups.path());
+            let (worker, ready, resume) = paused_backup(Arc::clone(&store), point);
+            ready
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| drop(store.write().unwrap()));
+                writer.join().unwrap();
+                scope.spawn(|| put_event(&store)).join().unwrap();
+                scope.spawn(|| live_event_count(&store)).join().unwrap();
+            });
+            let ids: Vec<_> = list(&store).unwrap().into_iter().map(|b| b.id).collect();
+            assert_eq!(
+                ids,
+                if point == super::output::hook::Point::BackupCopied {
+                    vec![1]
+                } else {
+                    vec![]
+                }
+            );
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn concurrent_creates_serialize() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backups.path());
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| create(&store, true, 2));
+            let second = scope.spawn(|| create(&store, false, 2));
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+        assert_eq!(list(&store).unwrap().len(), 2);
+        for id in [1, 2] {
+            restore(&store, Some(id)).unwrap();
+            put_event(&store);
+        }
+    }
+
+    #[test]
+    fn restore_and_direct_operations_wait_for_backup_handles() {
+        let _permit = acquire_db_permit();
+        for action in 0..4 {
+            let data = tempfile::tempdir().unwrap();
+            let backups = tempfile::tempdir().unwrap();
+            let store = open_current_store(data.path(), backups.path());
+            create(&store, true, 1).unwrap();
+            let (worker, ready, resume) =
+                paused_backup(Arc::clone(&store), super::output::hook::Point::BackupCopied);
+            ready
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let (entered, waiting) = std::sync::mpsc::channel();
+            let other = Arc::clone(&store);
+            let operation = std::thread::spawn(move || {
+                if action == 0 {
+                    entered.send(()).unwrap();
+                    restore(&other, None).unwrap();
+                } else {
+                    let mut guard = other.write().unwrap();
+                    entered.send(()).unwrap();
+                    match action {
+                        1 => guard.restore_from_backup(2),
+                        2 => guard.restore_from_latest_backup(),
+                        _ => guard.purge_old_backups(1),
+                    }
+                    .unwrap();
+                }
+            });
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            if action == 0 {
+                drop(store.write().unwrap());
+            }
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+            operation.join().unwrap();
+            put_event(&store);
+            assert_eq!(live_event_count(&store), 1);
+        }
+    }
+
+    #[test]
+    fn live_backup_preserves_whole_transactions() {
+        let _permit = acquire_db_permit();
+        for flush in [false, true] {
+            let data = tempfile::tempdir().unwrap();
+            let backups = tempfile::tempdir().unwrap();
+            let store = open_current_store(data.path(), backups.path());
+            let write_pair = |n: u64| {
+                let guard = store.read().unwrap();
+                let db = guard.states.db();
+                let txn = db.transaction();
+                txn.put(b"left", n.to_be_bytes()).unwrap();
+                txn.put(b"right", n.to_be_bytes()).unwrap();
+                txn.commit().unwrap();
+            };
+            write_pair(0);
+            let running = std::sync::atomic::AtomicBool::new(true);
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    let mut n = 1;
+                    while running.load(std::sync::atomic::Ordering::Relaxed) {
+                        write_pair(n);
+                        n += 1;
+                    }
+                });
+                create(&store, flush, 1).unwrap();
+                running.store(false, std::sync::atomic::Ordering::Relaxed);
+                writer.join().unwrap();
+            });
+            restore(&store, None).unwrap();
+            let guard = store.read().unwrap();
+            let db = guard.states.db();
+            let left = db.get(b"left").unwrap().unwrap();
+            assert_eq!(Some(left), db.get(b"right").unwrap());
+        }
+    }
+
+    #[test]
+    fn listing_during_copy_and_purge_and_export_during_purge() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backups.path());
+        let export = store.read().unwrap().states.detach().unwrap();
+        let running = std::sync::atomic::AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            let copies = scope.spawn(|| {
+                for _ in 0..10 {
+                    put_event(&store);
+                    create(&store, true, 1).unwrap();
+                }
+                running.store(false, std::sync::atomic::Ordering::Relaxed);
+            });
+            while running.load(std::sync::atomic::Ordering::Relaxed) {
+                let infos = list(&store).unwrap();
+                assert!(infos.iter().all(|info| info.size > 0));
+            }
+            copies.join().unwrap();
+        });
+        store.write().unwrap().purge_old_backups(1).unwrap();
+        assert!(!export.is_interrupted());
+        drop(export);
+        restore(&store, None).unwrap();
+        assert_eq!(live_event_count(&store), 10);
+    }
+
+    #[test]
+    fn listing_waits_for_purge_without_holding_the_store() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backups.path());
+        let locks = Arc::clone(&store.read().unwrap().states.backups);
+        std::thread::scope(|scope| {
+            let directory = locks.directory.write().unwrap();
+            let (reached, ready) = std::sync::mpsc::channel();
+            let other = Arc::clone(&store);
+            let worker = scope.spawn(move || {
+                super::output::hook::set(move |point| {
+                    if point == super::output::hook::Point::ListingDetached {
+                        reached.send(()).unwrap();
+                    }
+                });
+                let result = list(&other);
+                super::output::hook::clear();
+                result.unwrap()
+            });
+            ready
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            drop(store.try_write().unwrap());
+            put_event(&store);
+            assert_eq!(live_event_count(&store), 1);
+            drop(directory);
+            assert!(worker.join().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn failed_copy_keeps_existing_backups() {
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backups.path());
+        put_event(&store);
+        create(&store, true, 1).unwrap();
+        // Prevent the next private directory from being created.
+        let private = backups.path().join(DEFAULT_STATES).join("private");
+        std::fs::write(private.join("2"), b"obstacle").unwrap();
+        assert!(create(&store, true, 1).is_err());
+        assert_eq!(
+            list(&store)
+                .unwrap()
+                .iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        restore(&store, Some(1)).unwrap();
+        assert_eq!(live_event_count(&store), 1);
+    }
+
+    #[test]
+    fn failed_purge_leaves_database_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backups.path());
+        create(&store, true, 2).unwrap();
+        // Metadata stays readable but its directory cannot be changed.
+        let meta = backups.path().join(DEFAULT_STATES).join("meta");
+        super::output::hook::set({
+            let meta = meta.clone();
+            move |point| {
+                if point == super::output::hook::Point::BackupCopied {
+                    std::fs::set_permissions(&meta, std::fs::Permissions::from_mode(0o555))
+                        .unwrap();
+                }
+            }
+        });
+        create(&store, true, 1).unwrap();
+        super::output::hook::clear();
+        assert_eq!(list(&store).unwrap().len(), 2);
+        assert!(store.write().unwrap().purge_old_backups(1).is_err());
+        std::fs::set_permissions(meta, std::fs::Permissions::from_mode(0o755)).unwrap();
+        put_event(&store);
+        assert_eq!(live_event_count(&store), 1);
+        restore(&store, Some(2)).unwrap();
+    }
+
+    /// Run explicitly on the host; uses at most about 18 `GiB` including backups.
+    #[test]
+    #[ignore = "manual large-store latency measurement"]
+    fn measure_backup_lock_latency() {
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::{Duration, Instant},
+        };
+        let _permit = acquire_db_permit();
+        let data = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let store = open_current_store(data.path(), backups.path());
+        {
+            let guard = store.read().unwrap();
+            let db = guard.states.db();
+            let mut value = vec![0; 1024 * 1024];
+            for n in 0_u64..8192 {
+                rand::fill(value.as_mut_slice());
+                db.put(n.to_be_bytes(), &value).unwrap();
+                if n % 64 == 63 {
+                    db.flush().unwrap();
+                }
+                if n % 1024 == 1023 {
+                    eprintln!("filled {} MiB", n + 1);
+                }
+            }
+        }
+        for old in [true, false] {
+            let running = AtomicBool::new(true);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    let mut longest = Duration::ZERO;
+                    while running.load(Ordering::Relaxed) {
+                        let start = Instant::now();
+                        let guard = store.read().unwrap();
+                        guard.states.db().get(0_u64.to_be_bytes()).unwrap();
+                        drop(guard);
+                        longest = longest.max(start.elapsed());
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    longest
+                });
+                let writer = scope.spawn(|| {
+                    let mut longest = Duration::ZERO;
+                    while running.load(Ordering::Relaxed) {
+                        let start = Instant::now();
+                        let guard = store.read().unwrap();
+                        guard.states.db().put(b"probe", b"value").unwrap();
+                        drop(guard);
+                        longest = longest.max(start.elapsed());
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    longest
+                });
+                let exclusive = scope.spawn(|| {
+                    let mut longest = Duration::ZERO;
+                    while running.load(Ordering::Relaxed) {
+                        let start = Instant::now();
+                        drop(store.write().unwrap());
+                        longest = longest.max(start.elapsed());
+                        std::thread::yield_now();
+                    }
+                    longest
+                });
+                let start = Instant::now();
+                if old {
+                    store.write().unwrap().backup(true, 1).unwrap();
+                } else {
+                    create(&store, true, 1).unwrap();
+                }
+                let elapsed = start.elapsed();
+                running.store(false, Ordering::Relaxed);
+                eprintln!(
+                    "old={old}: backup={elapsed:?}, read={:?}, write={:?}, exclusive={:?}",
+                    reader.join().unwrap(),
+                    writer.join().unwrap(),
+                    exclusive.join().unwrap()
+                );
+            });
+            store.write().unwrap().purge_old_backups(0).unwrap();
+        }
+        drop(store);
+        // Remove the large store explicitly as soon as measurement finishes.
+        data.close().unwrap();
+        backups.close().unwrap();
+    }
 
     fn example_event() -> DetectionEvent {
         let time = jiff::Timestamp::now();

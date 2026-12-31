@@ -1476,17 +1476,22 @@ impl Store {
         Ok(Some(count))
     }
 
-    /// Backup current database and keep most recent `num_backups_to_keep` backups
+    /// Creates a backup under the caller's exclusive store access, waiting for
+    /// active backup handles first. Kept only for tests.
     ///
     /// # Errors
     ///
     /// Returns an error when backup engine fails.
+    #[cfg(test)]
     pub(crate) fn backup(&mut self, flush: bool, num_of_backups_to_keep: u32) -> Result<()> {
         self.states
             .create_new_backup_flush(flush, num_of_backups_to_keep)
     }
 
-    /// Get the backup information for backups on file.
+    /// Lists finished backups, excluding purge while opening and reading the engine.
+    /// Does not wait for a running backup copy. When called under a store
+    /// guard, keeps that guard while waiting for purge. [`backup::list`] releases
+    /// its store guard before waiting.
     ///
     /// # Errors
     ///
@@ -1495,7 +1500,7 @@ impl Store {
         self.states.get_backup_info()
     }
 
-    /// Restore from the backup with `backup_id` on file
+    /// Restores from the backup with `backup_id` on file.
     ///
     /// After the restored database is reopened, device identification (DAI)
     /// gets a new random restore generation, so an agent holding the old one
@@ -1533,6 +1538,10 @@ impl Store {
     /// The packet holds are those of the backup again, so holds added since
     /// are lost; see [`PacketHoldTable`] for what that means for the sensors.
     ///
+    /// Waits for active backup handles while the caller holds exclusive access
+    /// to the store, then keeps that access throughout the operation. Prefer
+    /// [`backup::restore`] for restoration: it waits before taking the store lock.
+    ///
     /// # Errors
     ///
     /// Returns a [`backup::RestoreRefusal`] inside the error, before closing
@@ -1557,11 +1566,15 @@ impl Store {
         self.restore_states(|states| states.restore_from_backup(backup_id))
     }
 
-    /// Restore from the latest backup on file
+    /// Restores from the latest backup on file.
     ///
     /// The DAI restore generation and cursors, and the in-memory
     /// classification tables, change as after
     /// [`restore_from_backup`](Self::restore_from_backup).
+    ///
+    /// Waits for active backup handles while the caller holds exclusive access
+    /// to the store, then keeps that access throughout the operation. Prefer
+    /// [`backup::restore`] for restoration: it waits before taking the store lock.
     ///
     /// # Errors
     ///
@@ -1682,7 +1695,11 @@ impl Store {
             .collect())
     }
 
-    /// Purge old backups and only keep `num_backups_to_keep` backups on file
+    /// Purges old backups and keeps `num_backups_to_keep` backups on file.
+    ///
+    /// Waits for active backup handles while the caller holds exclusive access
+    /// to the store, then keeps that access throughout the operation. Prefer
+    /// [`backup::restore`] for restoration: it waits before taking the store lock.
     ///
     /// # Errors
     ///

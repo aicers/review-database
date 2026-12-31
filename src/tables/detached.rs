@@ -25,6 +25,15 @@ impl DetachedReads {
         self.count.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Waits for handles without interrupting them. The caller excludes new handles.
+    pub(super) fn wait(&self) {
+        drop(
+            self.ended
+                .wait_while(self.count(), |count| *count > 0)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+
     /// Asks every reader to stop, and returns once all of them have dropped
     /// their handles. The caller keeps new ones from being made meanwhile.
     pub(super) fn interrupt(&self) {
