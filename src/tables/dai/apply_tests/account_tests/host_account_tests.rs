@@ -198,10 +198,11 @@ fn mapping(domain: &str, realm: &str) -> DaiNetbiosRealm {
     }
 }
 
-/// Creates the domain account `name` of each of `domains` by an O5, an empty
-/// domain giving a bare `NAME`.
+/// Creates the domain account `name` of each of `domains`, an empty domain giving
+/// a bare `NAME`, each with a logon by an O5.
 fn with_domain_accounts(f: &Fixture, name: &str, domains: &[&str]) {
     for domain in domains {
+        f.create_account_of(domain, name, NOON);
         f.observed(A, &o5("10.0.0.9", domain, name, true, KDC), NOON, NOON);
     }
 }
@@ -1006,6 +1007,7 @@ fn logons_widen_the_account_and_add_forms() {
 fn two_applications_create_one_account() {
     // One of the host observations and one of a sensor's.
     let f = hosts();
+    f.propose_realm(CUSTOMER, "CORP");
     f.enqueue(A, &o5("10.0.0.1", "corp", "alice", true, KDC), NOON, NOON);
     f.store_logons(&[win(1, Some("corp"), "Alice")]);
     set_before_commit_hook(Box::new(|db| {
@@ -1051,6 +1053,7 @@ fn store_users(f: &Fixture, n: u128, users: std::ops::Range<u64>) {
 #[test]
 fn an_endpoint_creates_at_most_200_accounts_a_day() {
     let f = hosts();
+    f.propose_realm(CUSTOMER, "CORP");
     let today = date_of(CAPPED).unwrap();
     store_users(&f, 1, 0..ACCOUNT_CAP - 1);
     f.apply_hosts(CAPPED);

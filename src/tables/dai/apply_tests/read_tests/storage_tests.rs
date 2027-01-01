@@ -85,7 +85,7 @@ impl Answers {
 /// receipt before A's.
 fn stop_a(f: &Fixture) {
     collecting(f, A, m(1));
-    set_cursor(f, A, Kind::Ntlm, m(1), false);
+    set_cursor(f, A, Kind::Kerberos, m(1), false);
     set_gap(f, A, Kind::DhcpLease, m(19), m(21));
     collecting(f, B, NOW);
     for (sensor, time) in [(A, m(3)), (B, m(2))] {
@@ -120,7 +120,7 @@ fn check_a_change_to_storage_and_back(f: &Fixture, site: &str) {
             .status
             .sites
             .iter()
-            .any(|s| { s.site == site && s.unsent_pairs == [(A.to_string(), Kind::Ntlm)] })
+            .any(|s| { s.site == site && s.unsent_pairs == [(A.to_string(), Kind::Kerberos)] })
     );
 
     set_agents(f, "a", &[STORAGE]);

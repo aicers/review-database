@@ -252,7 +252,7 @@ fn what_was_not_delivered_is_kept_by_the_settings_at_the_loss() {
                 match behind {
                     Behind::Cursors => settings.collect(&f, sensor, since, LOSS),
                     Behind::OwnKind => set_cursor(&f, sensor, ONLY_OWN, since, true),
-                    Behind::Pending => set_earliest(&f, sensor, Kind::Ntlm, since),
+                    Behind::Pending => set_earliest(&f, sensor, Kind::Kerberos, since),
                     Behind::LastRecord => settings.collect(&f, sensor, LOSS, since),
                 }
                 let times = minutes_before(LOSS);
@@ -524,7 +524,13 @@ fn a_removed_sensor_keeps_its_time_by_the_settings_at_the_move() {
                 }
                 settings.collect(&f, A, LOSS, LOSS);
                 settings.collect(&f, C, cursor, LOSS);
-                set_gap(&f, C, Kind::Ntlm, returned + MINUTE, returned + 2 * MINUTE);
+                set_gap(
+                    &f,
+                    C,
+                    Kind::Kerberos,
+                    returned + MINUTE,
+                    returned + 2 * MINUTE,
+                );
                 let times: Vec<i64> = (-450..62).map(m).chain([start - 1, start]).collect();
                 let after: Vec<i64> = (0..60).map(|n| LOSS + n * MINUTE).collect();
                 let stored = returned + MINUTE..returned + 2 * MINUTE;
@@ -546,13 +552,13 @@ fn a_removed_sensor_keeps_its_time_by_the_settings_at_the_move() {
                     let mut kept = settings.each_own(C, start, LOSS);
                     if !is_new {
                         // The stored one is apart, and that of its kind comes first.
-                        kept.insert(2, (C.to_string(), Kind::Ntlm, stored.start, stored.end));
+                        kept.insert(1, (C.to_string(), Kind::Kerberos, stored.start, stored.end));
                     }
                     assert_eq!(shown, kept, "{context}");
                 } else {
                     assert_complete(&f, &default, &times, moved, &context);
                     settings.after_loss(&f, &[(A, LOSS)]);
-                    let kept = [(C.to_string(), Kind::Ntlm, stored.start, stored.end)];
+                    let kept = [(C.to_string(), Kind::Kerberos, stored.start, stored.end)];
                     assert_eq!(shown, kept, "{context}");
                     assert_none(&gap_rows(&f, CUSTOMER)[1]);
                     let is_stored: Vec<bool> =

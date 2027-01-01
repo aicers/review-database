@@ -766,15 +766,15 @@ fn the_compared_time_is_the_earliest_of_the_sensors_values() {
         cause(m(9)).map(|c| c.1),
         Some(DaiComparedValue::LastRecordTime)
     );
-    // A stored "caught up" sets no limit: the earliest pending slot of O5
+    // A stored "caught up" sets no limit: the earliest pending slot of O4
     // counts, that of a DNS name does not.
     set_resolver_point(&f, A, None);
-    set_earliest(&f, A, Kind::Ntlm, m(7));
+    set_earliest(&f, A, Kind::Kerberos, m(7));
     assert_eq!(
         cause(m(8)),
         Some((
             A.to_string(),
-            DaiComparedValue::EarliestPending(Kind::Ntlm),
+            DaiComparedValue::EarliestPending(Kind::Kerberos),
             m(7)
         ))
     );
@@ -903,7 +903,6 @@ fn a_pair_counts_once_its_first_send_has_finished() {
         [
             (A.to_string(), Kind::DhcpLease),
             (A.to_string(), Kind::Kerberos),
-            (A.to_string(), Kind::Ntlm),
             (A.to_string(), Kind::ArpPair),
             (A.to_string(), Kind::RadiusSession),
             (A.to_string(), Kind::Dhcpv6Lease),
@@ -925,7 +924,6 @@ fn a_pair_counts_once_its_first_send_has_finished() {
         status.sites[0].unsent_pairs,
         [
             (A.to_string(), Kind::Kerberos),
-            (A.to_string(), Kind::Ntlm),
             (A.to_string(), Kind::ArpPair),
             (A.to_string(), Kind::RadiusSession),
             (A.to_string(), Kind::Dhcpv6Lease),
@@ -936,7 +934,7 @@ fn a_pair_counts_once_its_first_send_has_finished() {
     f.update_settings(|update| update.device_account_identification = false);
     f.update_settings(|update| update.device_account_identification = true);
     let status = f.store.dai_collection_status(CUSTOMER, NOW).unwrap();
-    assert_eq!(status.sites[0].unsent_pairs.len(), 5);
+    assert_eq!(status.sites[0].unsent_pairs.len(), 4);
 }
 
 #[test]
@@ -3170,6 +3168,7 @@ mod disabled_tests;
 mod endpoint_tests;
 mod enrichment_tests;
 mod ip_network_tests;
+mod late_ntlm_tests;
 mod lost_sensor_tests;
 mod occupancy_tests;
 mod storage_tests;

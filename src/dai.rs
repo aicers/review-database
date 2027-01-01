@@ -907,7 +907,8 @@
 //! - With `HostState` off, the ticket records of any endpoint that is not denied are
 //!   believed, unless a usable os table shows another role.
 //! - Until an operator confirms the `NetBIOS` mapping of a domain, a user seen by NTLM can
-//!   be a second account `DOMAIN\NAME`.
+//!   be a second account `DOMAIN\NAME`: a sensor creates it once a realm is proposed for
+//!   the domain, a host observation at any time.
 //! - A DC whose audit policy is off may write no ticket records. The status shows the
 //!   policy it last reported.
 //! - A host logon with a SID of a known domain is named by that also for a customer
@@ -4048,11 +4049,13 @@ impl Store {
     ///
     /// Slot application learns pairs as it applies O4 and O5 (never in a
     /// recomputation of bindings), deciding each from the canonical name
-    /// computed without any mapping:
+    /// computed without any mapping. It does so before the observation counts on
+    /// an account, and whether or not it then does:
     ///
     /// - **Pending logons.** A successful O5 whose canonical name is
     ///   `DOMAIN\NAME` (DOMAIN from its `domain` or from a `\` in its
-    ///   `user`) records the logon (DOMAIN, NAME), and an accepted O4 whose
+    ///   `user`), but for the DOMAIN `.`, which means "this computer",
+    ///   records the logon (DOMAIN, NAME), and an accepted O4 whose
     ///   canonical name is `NAME@REALM` (REALM from its `realm` or from an
     ///   `@` in its `cname`) records (REALM, NAME), each trimmed and
     ///   ASCII-uppercased, at (the observation's site, the client IP, the
@@ -4077,10 +4080,17 @@ impl Store {
     ///   its slot start records no logon and pairs with nothing.
     /// - **Proposal.** For a domain D, a realm R is proposed when (D, R) has
     ///   at least 2 distinct users and more than every other realm learned
-    ///   for D. A proposal changes no account; only an operator mapping
-    ///   written with
+    ///   for D. A proposal changes no account that exists; only an operator
+    ///   mapping written with
     ///   [`replace_dai_netbios_realms`](Self::replace_dai_netbios_realms)
     ///   does.
+    /// - **Known domains.** A domain with an operator mapping, or for which a
+    ///   realm is proposed now, confirmed or not, is *known*. Only then does a
+    ///   successful O5 of it create its account (see **Accounts** of
+    ///   [`apply_dai_slot`](Self::apply_dai_slot)), as `DOMAIN\NAME` while there
+    ///   is no mapping. The O5 that completes a proposal creates its account; if
+    ///   an O4 completes it, the next O5 does. Nothing is created for the logons
+    ///   before. The domain `.` is never known, whatever mapping it has.
     ///
     /// # Errors
     ///
@@ -4105,7 +4115,12 @@ impl Store {
     /// A mapping of a domain D to a realm R is the last step of naming an
     /// account: a canonical name of the form `D\NAME` is `NAME@R`, of the
     /// realm form, for every account an O4, O5, O6 or O27 names, so no account of
-    /// the form `D\NAME` is created or matched while it lasts. Learning
+    /// the form `D\NAME` is created or matched while it lasts. It also makes D
+    /// known, so that a successful O5 of D creates its account (see
+    /// [`dai_netbios_realms`](Self::dai_netbios_realms)). The exception is the
+    /// domain `.`, which means "this computer": a mapping of it is stored as any
+    /// other, but is not applied to an O5, which stays `.\NAME` and creates no
+    /// account. Learning
     /// still reads the canonical name without the mapping. In the same
     /// transaction, every account named `D\NAME` of a mapped D:
     ///
@@ -5186,16 +5201,26 @@ impl Store {
     ///   table maps to a realm R is `NAME@R`, of the realm form; see
     ///   [`replace_dai_netbios_realms`](Self::replace_dai_netbios_realms).
     ///   Rule 7 applies to every account an O4, O5, O6 or O27 names, so no
-    ///   `DOMAIN\NAME` account of a mapped domain is created or matched.
+    ///   `DOMAIN\NAME` account of a mapped domain is created or matched. The one
+    ///   exception is an O5 of the DOMAIN `.`, which means "this computer": it
+    ///   stays `.\NAME` whatever `.` is mapped to.
     ///   - *`NetBIOS` learning.* A successful O5 and an accepted O4 also teach
     ///     which `NetBIOS` domain is which realm, by their canonical names
     ///     without rule 7, as
     ///     [`dai_netbios_realms`](Self::dai_netbios_realms) describes;
-    ///     learning alone changes no account.
+    ///     learning alone changes no account. An O5 of the DOMAIN `.` teaches
+    ///     nothing.
     ///   - *Creation.* An accepted O4 (`accepted`: AS-REP or TGS-REP) and an
-    ///     O5 with `success` create the account of their canonical name
-    ///     when there is none, then count on it. Any other O4, an O5 that
-    ///     did not succeed and an O6 never create one: they count only on
+    ///     O5 with `success` of a known domain create the account of their
+    ///     canonical name when there is none, then count on it. The domain of
+    ///     an O5 is what the client wrote, and a server that checks the user
+    ///     against its own accounts takes any. So it is *known* only if the
+    ///     canonical name without rule 7 is a `DOMAIN\NAME` and that DOMAIN,
+    ///     not `.`, has an operator mapping, or a realm proposed for it now,
+    ///     confirmed or not; what the O5 itself teaches counts. Any other O4,
+    ///     any other O5 (of an unknown or empty domain, of a `NAME@REALM`, or
+    ///     one that did not succeed) and an O6 never create one, not even in
+    ///     the first 7 days, when there is no daily cap: they count only on
     ///     the account of exactly their canonical name, or, for an O6 whose
     ///     canonical name is a bare `NAME`, on the one account the
     ///     bare-name index lists for that NAME, if it lists exactly one;
@@ -5205,7 +5230,9 @@ impl Store {
     ///     time `now`, or 10,000 if the device of the binding of its address
     ///     at the site that covers the observation has an endpoint that is a
     ///     confirmed domain controller now (see "Domain controllers" in the
-    ///     module documentation of `dai`). Past that, an observation that would create an
+    ///     module documentation of `dai`). An O5 that creates no account because
+    ///     its domain is not known is neither counted toward the cap nor refused
+    ///     by it. Past the cap, an observation that would create an
     ///     account creates none and counts nothing (its evidence is still
     ///     indexed), adding 1 to the server's refused-creation count of the
     ///     date, which [`dai_collection_status`](Self::dai_collection_status)
@@ -6129,10 +6156,13 @@ impl Store {
     /// below):
     ///
     /// - `t` (a window's `to`) is after its site's compared time at that
-    ///   time. The *gap kinds* are O1, O4 and O5, and each of O20, O27 and
+    ///   time. The *gap kinds* are O1 and O4, and each of O20, O27 and
     ///   O31 the customer has on; a kind it has off never makes or delays a
-    ///   gap, and nor does O37, on or off, of which pending slots count below as
-    ///   those of a kind that is off. A sensor's compared time is the earliest of
+    ///   gap, and nor do O5 and O37, on or off, of which pending slots count below
+    ///   as those of a kind that is off: an O5 can arrive hours late, but never
+    ///   opens, extends or closes a binding. Slots are applied in their order
+    ///   whatever their kind, though, so later O1 and O4 slots that wait behind
+    ///   old O5 slots still make a gap. A sensor's compared time is the earliest of
     ///   the cursors of its
     ///   pairs of the gap kinds, its last received record time, its resolver
     ///   point and the earliest pending slots of its pairs of the gap kinds,
@@ -7423,21 +7453,21 @@ impl Store {
     /// Returns the customer's collection status at `now`, as one database
     /// snapshot holds it.
     ///
-    /// It lists, per stored site, for each gap kind (O1, O4 and O5, then each
-    /// of O20, O27 and O31 the customer has on, in kind number order; see
-    /// [`dai_resolve`](Self::dai_resolve)) the latest time a send carrying
-    /// observations of it finished for one of its current sensors, with that
+    /// It lists, per stored site, for each gap kind (see
+    /// [`dai_resolve`](Self::dai_resolve)) and O5 (so O1, O4 and O5, then each
+    /// of O20, O27 and O31 the customer has on, in kind number order) the latest
+    /// time a send carrying observations of it finished for one of its current sensors, with that
     /// sensor, active query enable state, DNS availability, last query, daily
     /// and thirty-day counts and up to 10,000 waiting targets, the current
     /// sensors the evidence gap's 24-hour rule leaves out of the site's
     /// compared time, and the pairs of the gap kinds left out because their
-    /// first send has not finished. The current sensors of a site are those
-    /// whose own site it is and those with a listed channel in it, so a sensor
+    /// first send has not finished, so none of O5. The current sensors of a site
+    /// are those whose own site it is and those with a listed channel in it, so a sensor
     /// can be in the lists of several sites. Per sensor of the customer it
     /// lists its own current site, not those of its channels, last received
     /// record time, and the cursor and lag (`now` minus the cursor) of each
-    /// kind the customer has on; the customer's catch-up gaps still stored; the slots
-    /// started within the last 30 days of which observations were left out, of any
+    /// kind the customer has on, O5 included; the customer's catch-up gaps still
+    /// stored; the slots started within the last 30 days of which observations were left out, of any
     /// kind and because of any limit, newest first and joined where they follow each
     /// other, at most
     /// [`DAI_CUT_SLOTS_MAX_ENTRIES`](crate::DAI_CUT_SLOTS_MAX_ENTRIES) entries, with

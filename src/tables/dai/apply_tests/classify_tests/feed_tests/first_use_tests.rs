@@ -205,6 +205,7 @@ impl Fixture {
 
     /// Creates the account of `CORP\<user>` as [`Fixture::known`] does.
     fn known_in_domain(&self, user: &str) -> Uuid {
+        self.create_account_of("CORP", user, m(0));
         observe(&self.store, &o5("10.0.0.99", user, true), m(0), NOON);
         self.account_id(&format!("CORP\\{}", user.to_uppercase()))
     }
@@ -487,6 +488,7 @@ fn an_observation_merged_into_an_applied_one_records_nothing() {
 #[test]
 fn a_machine_account_is_never_recorded() {
     let (f, _) = with_device();
+    f.propose_realm(CUSTOMER, "CORP");
     for (time, body) in [
         (m(0), o4(ADDR, "pc01$", true)),
         (END, o4(ADDR, "pc01$", true)),

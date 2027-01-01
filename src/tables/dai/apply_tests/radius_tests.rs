@@ -1576,6 +1576,7 @@ fn named_radius(n: i64, status: DaiAcctStatus) -> DaiObservationBody {
 #[test]
 fn radius_shares_creation_cap_but_binds_existing_accounts_and_other_servers() {
     let f = setup();
+    f.propose_realm(CUSTOMER, "CORP");
     let now = NOON + 8 * super::super::cursor::DAY;
     for n in 0..199 {
         f.enqueue(

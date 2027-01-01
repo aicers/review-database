@@ -1240,7 +1240,7 @@ fn settled_is_whether_the_evidence_reached_the_end_of_the_window() {
         for (moved, in_window) in [(12, true), (0, false), (24, true), (-5, false)] {
             collecting(&w, A, LATER);
             collecting(&w, B, LATER);
-            set_cursor(&w, sensor, Kind::Ntlm, h(2), true);
+            set_cursor(&w, sensor, Kind::Kerberos, h(2), true);
             w.move_policy(&[(moved, &other)]);
             let had_late_site = if late_site_first {
                 in_window

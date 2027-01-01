@@ -1164,11 +1164,12 @@ fn a_move_racing_a_store_or_an_application_writes_the_gap_of_the_last_state() {
         })));
         nodes.update(node.id, &old, &new).unwrap();
         assert_eq!(attempts.get(), 2, "{applies}");
-        // The cursor of all three.
+        // The cursor of all three, of which O5 decides no gap.
         let start = at(15);
-        for kind in [Kind::DhcpLease, Kind::Kerberos, Kind::Ntlm] {
+        for kind in [Kind::DhcpLease, Kind::Kerberos] {
             assert_eq!(f.gaps(C, kind), [(start + 1, MOVE)], "{applies} {kind:?}");
         }
+        assert_eq!(f.gaps(C, Kind::Ntlm), [], "{applies}");
     }
 }
 

@@ -33,12 +33,9 @@ use super::{
 use crate::{ChannelMember, HostNetworkGroup, OwnedNetworkTable, tables::node::SensorNames};
 
 /// The observation kinds whose collection always decides an evidence gap:
-/// O1, O4 and O5.
-const EVIDENCE_KINDS: [DaiObservationKind; 3] = [
-    DaiObservationKind::DhcpLease,
-    DaiObservationKind::Kerberos,
-    DaiObservationKind::Ntlm,
-];
+/// O1 and O4.
+const EVIDENCE_KINDS: [DaiObservationKind; 2] =
+    [DaiObservationKind::DhcpLease, DaiObservationKind::Kerberos];
 /// The settable observation kinds whose collection decides an evidence gap
 /// while the customer has them on: O20, O27 and O31.
 const SETTABLE_EVIDENCE_KINDS: [DaiObservationKind; 3] = [
@@ -48,11 +45,12 @@ const SETTABLE_EVIDENCE_KINDS: [DaiObservationKind; 3] = [
 ];
 
 /// Returns the observation kinds whose collection decides an evidence gap
-/// for a customer with `settings`, in the order of their numbers: O1, O4 and
-/// O5, and each of O20, O27 and O31 the customer has on.
+/// for a customer with `settings`, in the order of their numbers: O1 and O4,
+/// and each of O20, O27 and O31 the customer has on.
 ///
-/// O37 is none of them. How far its collection lags, or whether there ever was
-/// any, says nothing of an answer.
+/// O5 and O37 are none of them. How far their collection lags, or whether there
+/// ever was any, says nothing of an answer: an O5 opens, extends and closes no
+/// binding.
 pub(super) fn gap_kinds(settings: &DaiSettings) -> Vec<DaiObservationKind> {
     let mut kinds: Vec<DaiObservationKind> = EVIDENCE_KINDS
         .into_iter()
@@ -65,6 +63,17 @@ pub(super) fn gap_kinds(settings: &DaiSettings) -> Vec<DaiObservationKind> {
     kinds.sort_unstable_by_key(|kind| super::kind_number(*kind));
     kinds
 }
+
+/// Returns the observation kinds whose latest receipt the collection status of
+/// a customer with `settings` lists, in the order of their numbers: the
+/// [`gap_kinds`] and O5.
+pub(super) fn receipt_kinds(settings: &DaiSettings) -> Vec<DaiObservationKind> {
+    let mut kinds = gap_kinds(settings);
+    kinds.push(DaiObservationKind::Ntlm);
+    kinds.sort_unstable_by_key(|kind| super::kind_number(*kind));
+    kinds
+}
+
 /// How recent a sensor's last received record time must be for the sensor
 /// to count toward its site's compared time: 24 hours, ending at "now"; a
 /// time after "now" is not recent.
@@ -734,9 +743,9 @@ impl Dai<'_> {
     /// of its earliest pending slots of the kinds the customer has on, and
     /// so does a stored resolver point that only earliest pending slots of
     /// kinds it has off hold back. The cursors and earliest pending slots of
-    /// the kinds the customer has off are left out. Pending slots of O37 count as
-    /// those of a kind that is off: late O37s make no gap while they wait to be
-    /// applied.
+    /// the kinds the customer has off are left out. Pending slots of O5 and O37
+    /// count as those of a kind that is off: late O5s and O37s make no gap while
+    /// they wait to be applied.
     ///
     /// The pending observations of an earlier customer stay until they are
     /// applied. So a resolver point or an earliest pending slot from before the
@@ -757,7 +766,8 @@ impl Dai<'_> {
             ..SensorCollection::default()
         };
         let mut earliest_pending = BTreeMap::new();
-        // The earliest pending slot of the kinds on, and of the kinds off and O37.
+        // The earliest pending slot of the kinds on, and of the kinds off, O5
+        // and O37.
         let mut earliest_on: Option<i64> = None;
         let mut earliest_off: Option<i64> = None;
         let mut included = Vec::new();
@@ -767,7 +777,11 @@ impl Dai<'_> {
             if let Some(slot_start) = Self::value_in::<i64>(reader, &self.earliest_pending, &key)? {
                 let slot_start = state.not_before_border(slot_start);
                 earliest_pending.insert(super::kind_number(kind), (kind, slot_start));
-                let earliest = if enabled && kind != DaiObservationKind::NeighborDiscovery {
+                let holds_back = !matches!(
+                    kind,
+                    DaiObservationKind::Ntlm | DaiObservationKind::NeighborDiscovery
+                );
+                let earliest = if enabled && holds_back {
                     &mut earliest_on
                 } else {
                     &mut earliest_off
@@ -799,9 +813,9 @@ impl Dai<'_> {
         )?
         .map(|point| point.map(|time| state.not_before_border(time)));
         let resolver_point = match stored_point {
-            // A stored point that only pending slots of kinds off or of O37 hold
-            // back gives way to the other kinds on: none of them is pending at or
-            // before it, and a kind off or O37 is.
+            // A stored point that only pending slots of kinds off, of O5 or of O37
+            // hold back gives way to the other kinds on: none of them is pending at
+            // or before it, and a kind off, O5 or O37 is.
             Some(Some(point))
                 if earliest_on.is_none_or(|start| start > point)
                     && earliest_off.is_some_and(|start| start <= point) =>

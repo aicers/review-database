@@ -835,6 +835,7 @@ fn accounts_and_named(f: &Fixture) -> (BTreeSet<Uuid>, BTreeSet<Uuid>) {
 fn no_row_names_a_deleted_account_under_any_period() {
     for days in [90_u32, 365] {
         let f = setup();
+        f.propose_realm(CUSTOMER, "CORP");
         f.update_settings(|update| update.history_retention_days = Some(days));
         let period = i64::from(days) * DAY;
         // A bound device its accounts use, with logons over three days, a
