@@ -702,24 +702,23 @@ static LABEL_DB_MATCH: LazyLock<DetectionModelProperties> =
         operator_values: LABEL_DB_MATCH_VALUES,
     });
 
-static FAR_OUTLIER: LazyLock<DetectionModelProperties> = LazyLock::new(|| {
-    DetectionModelProperties {
+static FAR_OUTLIER: LazyLock<DetectionModelProperties> =
+    LazyLock::new(|| DetectionModelProperties {
         family: DetectionFamily::ClusteringAnomaly,
         categories: &[],
         learning_method: LearningMethod::Unsupervised,
         raw_event_kinds: FAR_OUTLIER_KINDS.as_slice(),
         primary_subject: PrimarySubjectKind::RawEvent,
         score_meaning: "Prefix approach: token distance of the outlier pattern to the nearest \
-                        cluster (1 \u{2212} matched share, 0\u{2013}1); centroid approach: distance \
-                        to the nearest cluster divided by the radius of that cluster (1 or \
-                        more); joint-distance approach: distance to the nearest cluster divided \
-                        by the type's eps (0 or more).",
+                        cluster (1 \u{2212} matched share, 0\u{2013}1); centroid approach: \
+                        distance to the nearest cluster divided by the radius of that cluster \
+                        (1 or more); joint-distance approach: distance to the nearest cluster \
+                        divided by the type's eps (0 or more).",
         requires_device_account_identification: false,
         used_in_triage: true,
         counted_per_scenario: false,
         operator_values: ENABLED_ONLY,
-    }
-});
+    });
 
 static WINDOW_OUTLIER: LazyLock<DetectionModelProperties> =
     LazyLock::new(|| DetectionModelProperties {

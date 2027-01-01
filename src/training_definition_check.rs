@@ -99,8 +99,8 @@ pub struct DefinitionKey {
     /// Whether the key is required, may be absent or is rejected.
     pub status: DefinitionKeyStatus,
     /// One English line: what an absent key means, how the engine fills a
-    /// value shorter than it needs, or what a value may hold, where any of
-    /// them applies.
+    /// value shorter than it needs, what a value may hold, or what else the
+    /// value determines, where any of them applies.
     pub note: Option<&'static str>,
 }
 
