@@ -99,8 +99,8 @@ pub struct DefinitionKey {
     /// Whether the key is required, may be absent or is rejected.
     pub status: DefinitionKeyStatus,
     /// One English line: what an absent key means, how the engine fills a
-    /// value shorter than it needs, or what a value may hold, where any of
-    /// them applies.
+    /// value shorter than it needs, what a value may hold, or what else the
+    /// value determines, where any of them applies.
     pub note: Option<&'static str>,
 }
 
@@ -198,7 +198,11 @@ const MULTIDIMENSION_KEYS: &[DefinitionKey] = &[
     required("max_event_id_num"),
     SUSPICIOUS_TOKENS,
     required("algorithm"),
-    required("eps"),
+    row(
+        "eps",
+        DefinitionKeyStatus::Required,
+        Some("In a centroid model no cluster has a smaller radius."),
+    ),
     required("precision"),
     row(
         "numbers_of_top_n",
@@ -299,7 +303,11 @@ const TIMESERIES_KEYS: &[DefinitionKey] = &[
     required("max_event_id_num"),
     SUSPICIOUS_TOKENS,
     required("algorithm"),
-    required("eps"),
+    row(
+        "eps",
+        DefinitionKeyStatus::Required,
+        Some("No cluster has a smaller radius."),
+    ),
     required("precision"),
     row(
         "numbers_of_top_n",
@@ -2049,6 +2057,15 @@ mod tests {
                 Some("Absent means no model indicator is used.")
             );
         }
+        assert_eq!(
+            note(ModelMethod::Multidimension, "eps"),
+            Some("In a centroid model no cluster has a smaller radius.")
+        );
+        assert_eq!(
+            note(ModelMethod::Timeseries, "eps"),
+            Some("No cluster has a smaller radius.")
+        );
+        assert_eq!(note(ModelMethod::Prefix, "eps"), None);
         for method in [ModelMethod::Multidimension, ModelMethod::Prefix] {
             assert_eq!(
                 note(method, "max_data_len"),
