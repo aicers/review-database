@@ -527,7 +527,8 @@
 //! there; for Linux it is a domain like any other, so `alice` with it names
 //! `-\ALICE`. A name without a canonical name, such as an empty one, `@` or
 //! `corp\`, names no account. For every domain account the `NetBIOS` realm
-//! mapping comes last, as with O5. Host observations teach no such mapping.
+//! mapping comes last, as with O5, but here one of the domain `.` applies too.
+//! Host observations teach no such mapping.
 //!
 //! ## Creating accounts
 //!
