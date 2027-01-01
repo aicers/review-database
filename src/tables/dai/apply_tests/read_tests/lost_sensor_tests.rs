@@ -8,11 +8,12 @@ use crate::{DaiCollectionStatus, NodeUpdate};
 mod settings_tests;
 
 /// The time the sensors are given away at in most tests, in the middle of a slot.
-const LOSS: i64 = NOON + 62 * MINUTE;
+pub(super) const LOSS: i64 = NOON + 62 * MINUTE;
 /// The border of a move at [`LOSS`].
 const BORDER: i64 = NOON + 65 * MINUTE;
 const THREE: [(&str, &str); 3] = [("a", A), ("b", B), ("c", C)];
-const EVIDENCE: [Kind; 3] = [Kind::DhcpLease, Kind::Kerberos, Kind::Ntlm];
+/// The always-on kinds that decide an evidence gap.
+const EVIDENCE: [Kind; 2] = [Kind::DhcpLease, Kind::Kerberos];
 
 /// How a test gives a sensor to another customer.
 #[derive(Clone, Copy, Debug)]
@@ -66,7 +67,7 @@ fn give_by(f: &Fixture, via: Via, name: &str, customer: u32, time: i64) {
     }
 }
 
-fn give(f: &Fixture, name: &str, customer: u32, time: i64) {
+pub(super) fn give(f: &Fixture, name: &str, customer: u32, time: i64) {
     give_by(f, Via::Update, name, customer, time);
 }
 
@@ -92,7 +93,7 @@ fn switch_other(f: &Fixture, is_on: bool, kinds: Vec<Kind>) {
 /// Returns a store with [`A`] listed by the second site, a channel of [`B`] in it
 /// and [`C`] in the default site, listed by none, and both sites. [`OTHER`] has
 /// device identification on if `other_on`.
-fn three(other_on: bool) -> (Fixture, String, String) {
+pub(super) fn three(other_on: bool) -> (Fixture, String, String) {
     let f = setup();
     put(&f, "c", CUSTOMER, m(-600));
     let default = f.store.ensure_default_site(CUSTOMER).unwrap();
@@ -117,7 +118,7 @@ fn three(other_on: bool) -> (Fixture, String, String) {
 /// Gives `sensor` cursors of O1, O4 and O5 at `cursor`, each with a finished send,
 /// and the last received record time `last`.
 fn collected(f: &Fixture, sensor: &str, cursor: i64, last: i64) {
-    for kind in EVIDENCE {
+    for kind in EVIDENCE.into_iter().chain([Kind::Ntlm]) {
         set_cursor(f, sensor, kind, cursor, true);
     }
     set_last_record(f, sensor, last);
@@ -142,7 +143,7 @@ fn resolved(f: &Fixture, site: &str, times: &[i64], now: i64) -> Vec<DaiResolveA
 
 /// Returns whether the answer of [`CUSTOMER`] at `site` is an evidence gap at each
 /// of `times`, for an address without a device.
-fn gaps(f: &Fixture, site: &str, times: &[i64], now: i64) -> Vec<bool> {
+pub(super) fn gaps(f: &Fixture, site: &str, times: &[i64], now: i64) -> Vec<bool> {
     resolved(f, site, times, now)
         .iter()
         .map(|answer| answer.kind == DaiSubjectKind::EvidenceGap)
@@ -180,7 +181,7 @@ fn status(f: &Fixture, customer: u32, now: i64) -> DaiCollectionStatus {
 }
 
 /// Returns the (sensor, kind, start, end) of the gaps the status of `customer` has.
-fn status_gaps(f: &Fixture, customer: u32, now: i64) -> Vec<(String, Kind, i64, i64)> {
+pub(super) fn status_gaps(f: &Fixture, customer: u32, now: i64) -> Vec<(String, Kind, i64, i64)> {
     status(f, customer, now)
         .catchup_gaps
         .into_iter()
@@ -303,7 +304,7 @@ fn what_was_not_delivered_stays_an_evidence_gap() {
                 }
                 collected(&f, sensor, cursor, last);
                 if matches!(held, Held::Pending) {
-                    set_earliest(&f, sensor, Kind::Ntlm, since);
+                    set_earliest(&f, sensor, Kind::Kerberos, since);
                 }
                 let own_site = if sensor == A { &east } else { &default };
                 let times = minutes_before(LOSS);
@@ -702,7 +703,7 @@ fn a_removal_alone_changes_nothing_and_a_later_move_reaches_back_no_further() {
         let back = LOSS + HOUR;
         give(&f, name, CUSTOMER, back);
         collected(&f, sensor, back - HOUR, back + HOUR);
-        set_gap(&f, sensor, Kind::Ntlm, back + MINUTE, back + 2 * MINUTE);
+        set_gap(&f, sensor, Kind::Kerberos, back + MINUTE, back + 2 * MINUTE);
         let now = back + 2 * HOUR;
         let with_node = status(&f, CUSTOMER, now);
         let times: Vec<i64> = (-90..100).map(|n| back + n * MINUTE).collect();
@@ -991,7 +992,7 @@ fn only_the_gap_kinds_of_the_earlier_customer_count() {
     set_cursor(&f, A, Kind::DnsName, m(30), true);
     set_cursor(&f, A, Kind::RadiusSession, m(40), true);
     give(&f, "a", OTHER, LOSS);
-    let lost: Vec<_> = [Kind::Kerberos, Kind::Ntlm, Kind::RadiusSession]
+    let lost: Vec<_> = [Kind::Kerberos, Kind::RadiusSession]
         .into_iter()
         .map(|kind| (A.to_string(), kind, m(40) + 1, LOSS))
         .collect();

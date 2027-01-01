@@ -2,10 +2,13 @@
 //! and merges of accounts a mapping makes, account aliases, and their
 //! retention, deletion and restore.
 
+use review_protocol::types::DaiAcctStatus;
+
 use super::super::super::account::set_accounts_scanned_hook;
 use super::super::super::netbios::{
     AccountAliasRow, PendingKind, PendingLogon, decode_pending_key, set_netbios_replaced_hook,
 };
+use super::super::radius_tests::radius;
 use super::*;
 use crate::{DaiNetbiosLearned, DaiNetbiosRealm, DaiNetbiosRealms};
 
@@ -48,6 +51,16 @@ fn krb_local(cname: &str) -> DaiObservationBody {
 /// Returns a successful O5 of `user` in `CORP` from [`CLIENT`].
 fn ntlm_corp(user: &str) -> DaiObservationBody {
     o5(CLIENT, "CORP", user, true, KDC)
+}
+
+/// Returns the start at `time` of a RADIUS session of `name`, at an address of its
+/// own.
+fn radius_of(name: &str, time: i64) -> DaiObservationBody {
+    let mut body = radius(time, DaiAcctStatus::Start, Some("10.0.0.19"));
+    if let DaiObservationBody::RadiusSession { user, .. } = &mut body {
+        *user = name.to_string();
+    }
+    body
 }
 
 /// Returns an ACK of MAC `n` for `addr` at `time` with a day-long lease,
@@ -366,19 +379,22 @@ fn a_realm_is_proposed_by_its_distinct_users() {
             ("CORP".to_string(), "OTHER.LOCAL".to_string(), 3, true),
         ]
     );
+    // Only the NTLM logons while a realm was proposed made an account: not those
+    // of alice and bob before, nor that of erin while two realms were level.
+    let of_corp = f.accounts().into_keys().filter(|name| name.contains('\\'));
+    assert_eq!(of_corp.collect::<Vec<_>>(), ["CORP\\CAROL", "CORP\\DAVE"]);
     // A proposal changed no account, name index, logon or alias.
     assert_eq!(f.netbios().entries, []);
-    assert!(f.accounts().contains_key("CORP\\ALICE"));
-    assert!(f.accounts().contains_key("ALICE@CORP.LOCAL"));
-    let (alice, _) = f.account("CORP\\ALICE");
-    assert_eq!(f.logons_of(alice).len(), 1);
-    let alice_ids = f
+    assert!(f.accounts().contains_key("CAROL@OTHER.LOCAL"));
+    let (carol, _) = f.account("CORP\\CAROL");
+    assert_eq!(f.logons_of(carol).len(), 1);
+    let carol_ids = f
         .bare_names()
         .into_iter()
-        .find(|(name, _)| name == "ALICE")
+        .find(|(name, _)| name == "CAROL")
         .unwrap()
         .1;
-    assert_eq!(alice_ids.len(), 2);
+    assert_eq!(carol_ids.len(), 2);
     assert_eq!(f.account_aliases(), []);
 }
 
@@ -549,6 +565,7 @@ fn a_replacement_checks_its_revision_and_entries() {
 #[test]
 fn a_mapping_renames_an_account_keeping_its_id() {
     let f = bound();
+    f.propose_realm(CUSTOMER, "CORP");
     f.observed(A, &ntlm_corp("alice"), m(1), m(1));
     let (alice, before) = f.account("CORP\\ALICE");
     let devices = f.rows(super::super::super::super::DAI_DEVICES);
@@ -586,6 +603,8 @@ fn a_mapping_renames_an_account_keeping_its_id() {
 #[test]
 fn two_domains_of_one_realm_rename_one_account_and_merge_the_other() {
     let f = bound();
+    f.propose_realm(CUSTOMER, "CORP");
+    f.propose_realm(CUSTOMER, "LAB");
     f.observed(A, &ntlm_corp("alice"), m(1), m(1));
     f.observed(A, &o5(CLIENT, "LAB", "alice", true, KDC), m(2), m(2));
     let (corp, _) = f.account("CORP\\ALICE");
@@ -625,6 +644,7 @@ fn two_domains_of_one_realm_rename_one_account_and_merge_the_other() {
 #[allow(clippy::too_many_lines)] // One merge, checked across every table it moves.
 fn a_mapping_merges_an_account_into_the_realm_one() {
     let f = bound();
+    f.propose_realm(CUSTOMER, "CORP");
     let site = f.store.dai_sites(CUSTOMER).unwrap()[0].token.clone();
     // Each account has a logon row of the same key, from RDP, and an
     // account evidence row of the same key, both logons at m(2).
@@ -781,6 +801,7 @@ fn a_mapping_merges_an_account_into_the_realm_one() {
 #[test]
 fn a_repeat_after_a_merge_widens_the_survivor_row() {
     let f = bound();
+    f.propose_realm(CUSTOMER, "CORP");
     let ntlm = ntlm_corp("alice");
     f.observed(A, &ntlm, m(1), m(1));
     f.observed(A, &krb_local("alice"), m(1), m(1));
@@ -804,6 +825,7 @@ fn a_repeat_after_a_merge_widens_the_survivor_row() {
 #[test]
 fn renamed_and_merged_machine_accounts_get_their_device() {
     let f = bound();
+    f.propose_realm(CUSTOMER, "CORP");
     f.applied(A, &day_ack(NOON, "10.0.0.2", 2));
     let (one, two) = (f.owner(1), f.owner(2));
     // PC01$: a verified O4 makes the realm account, which holds device one;
@@ -856,6 +878,7 @@ fn renamed_and_merged_machine_accounts_get_their_device() {
 #[test]
 fn later_evidence_is_named_by_the_current_mapping() {
     let f = bound();
+    f.propose_realm(CUSTOMER, "CORP");
     f.observed(A, &ntlm_corp("alice"), m(1), m(1));
     f.map(&[mapping("CORP", LOCAL)], NOON);
     let (alice, _) = f.account("ALICE@CORP.LOCAL");
@@ -883,7 +906,8 @@ fn later_evidence_is_named_by_the_current_mapping() {
     // Another realm: nothing is undone, and later O5s take it.
     f.map(&[mapping("CORP", "other.local")], NOON);
     f.observed(A, &ntlm_corp("carol"), m(4), m(4));
-    // Removed: nothing is undone, and later O5s are `CORP\U` again.
+    // Removed: nothing is undone, and later O5s are `CORP\U` again, and
+    // still create accounts, as a realm is proposed.
     f.map(&[], NOON);
     f.observed(A, &ntlm_corp("dave"), m(5), m(5));
     assert_eq!(
@@ -899,25 +923,34 @@ fn later_evidence_is_named_by_the_current_mapping() {
 }
 
 #[test]
-fn an_ntlm_account_created_before_a_replacement_commits_is_renamed() {
-    let f = bound();
-    f.enqueue(A, &ntlm_corp("bob"), m(1), m(1));
-    // No realms row of CORP exists yet.
-    assert_eq!(
-        f.rows_of(super::super::super::super::DAI_NETBIOS_REALMS, CUSTOMER),
-        []
-    );
-    set_netbios_replaced_hook(Box::new(|db| {
-        open_dai(db)
-            .apply_slot(A, NOON, DAI_APPLY_DEFAULT_MAX_COUNT, NOON)
-            .unwrap();
-    }));
-    f.map(&[mapping("CORP", LOCAL)], NOON);
-    assert_eq!(
-        f.accounts().into_keys().collect::<Vec<_>>(),
-        ["BOB@CORP.LOCAL"]
-    );
-    assert_eq!(f.netbios().revision, 1);
+fn an_account_created_before_a_replacement_commits_is_renamed() {
+    // By an O5, which a proposal lets create it, and by an O27, with no realms row
+    // of CORP yet.
+    for is_ntlm in [true, false] {
+        let f = bound();
+        let body = if is_ntlm {
+            f.propose_realm(CUSTOMER, "CORP");
+            ntlm_corp("bob")
+        } else {
+            assert_eq!(
+                f.rows_of(super::super::super::super::DAI_NETBIOS_REALMS, CUSTOMER),
+                []
+            );
+            radius_of("corp\\bob", m(1))
+        };
+        f.enqueue(A, &body, m(1), m(1));
+        set_netbios_replaced_hook(Box::new(|db| {
+            open_dai(db)
+                .apply_slot(A, NOON, DAI_APPLY_DEFAULT_MAX_COUNT, NOON)
+                .unwrap();
+        }));
+        f.map(&[mapping("CORP", LOCAL)], NOON);
+        assert_eq!(
+            f.accounts().into_keys().collect::<Vec<_>>(),
+            ["BOB@CORP.LOCAL"]
+        );
+        assert_eq!(f.netbios().revision, 1);
+    }
 }
 
 #[test]
@@ -940,6 +973,7 @@ fn an_ntlm_logon_applied_across_a_replacement_is_named_by_it() {
 #[test]
 fn a_repeat_applied_before_a_merge_commits_is_moved_by_it() {
     let f = bound();
+    f.propose_realm(CUSTOMER, "CORP");
     let ntlm = ntlm_corp("alice");
     f.observed(A, &ntlm, m(1), m(1));
     f.observed(A, &krb_local("alice"), m(1), m(1));
@@ -1000,6 +1034,7 @@ fn learned_realms_expire_and_mappings_stay() {
 /// `ALICE@CORP.LOCAL`, last seen at `seen` too, at the time `merged`, and
 /// returns the merged id and the survivor's.
 fn merge_alice(f: &Fixture, seen: i64, merged: i64) -> (Uuid, Uuid) {
+    f.propose_realm(CUSTOMER, "CORP");
     f.observed(A, &o5("10.0.0.9", "CORP", "alice", true, KDC), seen, seen);
     f.observed(
         A,
@@ -1065,6 +1100,7 @@ fn a_recent_alias_keeps_its_account_until_both_expire() {
 fn a_merge_after_the_account_scan_keeps_its_survivor() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     f.observed(A, &o5("10.0.0.9", "CORP", "alice", true, KDC), NOON, NOON);
     f.observed(
         A,
@@ -1103,6 +1139,9 @@ fn customer_deletion_erases_the_netbios_rows() {
     let f = bound();
     f.store.ensure_default_site(OTHER).unwrap();
     f.applied(D, &day_ack(NOON, CLIENT, 1));
+    for customer in [CUSTOMER, OTHER] {
+        f.propose_realm(customer, "CORP");
+    }
     for sensor in [A, D] {
         f.observed(sensor, &o5(CLIENT, "CORP", "alice", true, KDC), m(1), m(1));
         f.observed(sensor, &krb_local("alice"), m(1), m(1));
@@ -1137,6 +1176,7 @@ fn customer_deletion_erases_the_netbios_rows() {
 #[test]
 fn backup_online_restore_keeps_the_netbios_rows() {
     let mut f = bound();
+    f.propose_realm(CUSTOMER, "CORP");
     f.observed(A, &ntlm_corp("alice"), m(1), m(1));
     f.observed(A, &krb_local("alice"), m(1), m(1));
     f.map(&[mapping("CORP", LOCAL)], NOON);
@@ -1178,6 +1218,7 @@ fn account_edit_retries_a_merge_between_alias_and_account_reads() {
     for expected in [1, 0] {
         let f = setup();
         f.store.ensure_default_site(CUSTOMER).unwrap();
+        f.propose_realm(CUSTOMER, "CORP");
         f.observed(A, &ntlm_corp("alice"), NOON, NOON);
         f.observed(A, &krb_local("alice"), NOON, NOON);
         let (old, old_row) = f.account("CORP\\ALICE");
@@ -1260,6 +1301,7 @@ fn account_edit_revalidates_an_existing_alias_when_a_merge_commits() {
     for expected in [0, 1] {
         let f = setup();
         f.store.ensure_default_site(CUSTOMER).unwrap();
+        f.propose_realm(CUSTOMER, "CORP");
         f.observed(A, &ntlm_corp("alice"), NOON, NOON);
         f.observed(A, &krb_local("alice"), NOON, NOON);
         let (old, _) = f.account("CORP\\ALICE");
@@ -1307,3 +1349,5 @@ fn account_edit_revalidates_an_existing_alias_when_a_merge_commits() {
         }
     }
 }
+
+mod known_domain_tests;

@@ -213,11 +213,11 @@ fn a_sensor_that_leaves_the_customer_keeps_its_gaps_at_its_own_site() {
     assert_eq!(gaps_at(&f, &east, m(20), NOW), (of_a, vec![late]));
 
     // Its state is another customer's after the move, whatever it is, and what it
-    // had not delivered is a gap of each kind.
+    // had not delivered is a gap of each of O1 and O4.
     move_a_away(&f);
     for state in [m(1), NOW] {
         collecting(&f, A, state);
-        let lost = vec![(m(1) + 1, NOW); 3];
+        let lost = vec![(m(1) + 1, NOW); 2];
         assert_eq!(gaps_at(&f, &default, m(-3), NOW), (None, vec![early]));
         assert_eq!(gaps_at(&f, &default, m(1), NOW), (None, Vec::new()));
         for time in [m(3), m(20)] {

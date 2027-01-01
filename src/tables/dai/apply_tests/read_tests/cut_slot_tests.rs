@@ -117,6 +117,7 @@ fn each_answer_in_a_cut_slot_is_as_sure_as_what_is_known() {
     put_cut(&f, CUSTOMER, LEASES, slot, (0, 9));
     set_cut(&f, (A, Kind::DnsName), slot, 5);
     set_cut(&f, (A, Kind::NeighborDiscovery), slot, 5);
+    set_cut(&f, (A, Kind::Ntlm), slot, 5);
     set_cut(&f, (A, Kind::RadiusSession), slot, 5);
     f.update_settings(|update| {
         update
@@ -251,7 +252,7 @@ fn the_customer_a_slot_was_stored_for_goes_on_reading_it() {
     f.applied(A, &long_ack(m(0), "10.0.0.1", 1));
     set_cut(&f, LEASES, m(10), 3);
     // One of a sensor that nothing names, which is in the default site.
-    let unknown = ("piglet.gone.example", Kind::Ntlm);
+    let unknown = ("piglet.gone.example", Kind::Kerberos);
     set_cut(&f, unknown, m(10), 5);
     let item = || at(Some(&default), "10.0.0.1", m(12));
     let expected = [

@@ -753,6 +753,9 @@ impl Dai<'_> {
     /// mapping, as the accounts know it: `NAME@R` for a `DOMAIN\NAME` whose
     /// DOMAIN the customer's `NetBIOS` realm table maps to R, else as it is.
     ///
+    /// It is not for the name of an O5, to which a mapping of the DOMAIN `.` does
+    /// not apply.
+    ///
     /// A caller that writes read the customer's guard for update first; see
     /// [`netbios_mapping`](Self::netbios_mapping).
     pub(super) fn mapped_name(

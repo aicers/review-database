@@ -743,6 +743,7 @@ fn a_responding_server_gets_the_cap_of_a_controller_while_bound_to_one() {
     ] {
         for (o4, name) in [(true, "ALICE@CORP.EXAMPLE"), (false, "CORP\\ALICE")] {
             let f = directory();
+            f.propose_realm(CUSTOMER, "CORP");
             let role = match bound {
                 Bound::Member => Some("member_server"),
                 _ => CONTROLLER,
@@ -774,6 +775,7 @@ fn a_responding_server_gets_the_cap_of_a_controller_while_bound_to_one() {
     }
     // Its own limit.
     let f = directory();
+    f.propose_realm(CUSTOMER, "CORP");
     f.put_os(DC, CONTROLLER, Some(DNS), NOON);
     f.host_on(DC, 1, KDC, NOON);
     f.server_created(CAPPED, DC_ACCOUNT_CAP - 1);

@@ -412,6 +412,38 @@ impl Fixture {
         self.apply(sensor, slot_floor(lease.time).unwrap());
     }
 
+    /// Has a realm proposed for the `NetBIOS` domain `domain` of `customer`, as the
+    /// logons of two users do, so that a successful O5 of it creates its account.
+    fn propose_realm(&self, customer: u32, domain: &str) {
+        use super::netbios::{LearnedRealm, RealmsRow};
+
+        let learned = LearnedRealm {
+            users: [[1; 16], [2; 16]].into(),
+            first_seen: NOON,
+            last_seen: NOON,
+        };
+        let row = RealmsRow {
+            mapping: None,
+            learned: [("PROPOSED.EXAMPLE".to_string(), learned)].into(),
+        };
+        self.put(
+            super::super::DAI_NETBIOS_REALMS,
+            &super::account::name_key(customer, domain),
+            &row,
+        );
+    }
+
+    /// Creates the account that an O5 of `user` and `domain` names and, of an
+    /// unknown domain, does not create itself, seen at `time`.
+    fn create_account_of(&self, domain: &str, user: &str, time: i64) {
+        use super::account::{TextSource, canonical_name};
+
+        let dai = self.dai();
+        let canonical = canonical_name(user, TextSource::Ntlm { domain }).unwrap();
+        dai.write(|txn| dai.create_account(txn, CUSTOMER, &canonical, time, time))
+            .unwrap();
+    }
+
     /// Queues and applies one observation of `sensor`.
     fn observed(&self, sensor: &str, body: &DaiObservationBody, first: i64, last: i64) {
         self.enqueue(sensor, body, first, last);

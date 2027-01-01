@@ -11,7 +11,7 @@ use review_protocol::types::DaiObservationKind;
 use super::{
     Dai, DaiCutSlots, DaiSiteActiveQuery, Snapshot, customer_key,
     observation::{CounterSubject, DaiCounterKind, decode_counter_key},
-    view::gap_kinds,
+    view::receipt_kinds,
 };
 
 /// The latest receipt of a kind's observations at a site.
@@ -41,7 +41,8 @@ pub struct DaiSiteCollection {
     pub site: String,
     /// The latest receipt of each of DHCP (O1), Kerberos (O4) and NTLM
     /// (O5), and then of each of ARP (O20), RADIUS (O27) and `DHCPv6` (O31)
-    /// the customer has on, in kind number order.
+    /// the customer has on, in kind number order. Of these only O5 decides no
+    /// evidence gap.
     pub receipts: Vec<DaiKindReceipt>,
     /// The site's current sensors left out of its compared time by the
     /// 24-hour rule, in name order.
@@ -49,7 +50,7 @@ pub struct DaiSiteCollection {
     /// The (sensor, kind) pairs of the evidence gap kinds of the site's
     /// current sensors left out because their first send has not finished,
     /// ordered by sensor and kind number. A kind the customer has off is
-    /// not listed.
+    /// not listed, nor is NTLM (O5), which decides no evidence gap.
     pub unsent_pairs: Vec<(String, DaiObservationKind)>,
 }
 
@@ -71,7 +72,8 @@ pub struct DaiSensorCollection {
     pub site: Option<String>,
     pub last_record_time: Option<i64>,
     /// The cursor of each kind the customer has on with a cursor row, in
-    /// kind number order.
+    /// kind number order, also of the kinds that decide no evidence gap, such
+    /// as NTLM (O5).
     pub cursors: Vec<DaiCursorLag>,
 }
 
@@ -189,13 +191,13 @@ impl Dai<'_> {
         let snapshot = self.db.snapshot();
         let view = self.customer_view(&snapshot, customer)?;
         let collections = self.present_collections(&snapshot, &view)?;
-        let gap_kinds = gap_kinds(&view.settings);
+        let receipt_kinds = receipt_kinds(&view.settings);
 
         let mut sites = Vec::with_capacity(view.sites.len());
         for site in &view.sites {
             let current: Vec<&str> = view.sensors_in(&site.token, now).collect();
-            let mut receipts = Vec::with_capacity(gap_kinds.len());
-            for kind in gap_kinds.iter().copied() {
+            let mut receipts = Vec::with_capacity(receipt_kinds.len());
+            for kind in receipt_kinds.iter().copied() {
                 let mut latest: Option<(i64, &str)> = None;
                 for sensor in &current {
                     if let Some(time) = self.kind_receipt_in(&snapshot, customer, sensor, kind)?

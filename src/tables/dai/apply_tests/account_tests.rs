@@ -193,9 +193,12 @@ fn counts(success: u64, failure: u64, unknown: u64, first: i64, last: i64) -> Lo
 fn accepted_o4_and_successful_o5_create_accounts() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     f.observed(A, &o4("10.0.0.1", "alice", O4::Accepted), m(1), m(2));
     f.observed(A, &o5("10.0.0.2", "corp", "Bob", true, KDC), m(3), m(4));
     f.observed(A, &o5("10.0.0.3", "CORP", "PC01$", true, KDC), m(5), m(5));
+    // An O5 without a domain counts on an account that exists.
+    f.create_account_of("", "PC01$", m(6));
     f.observed(A, &o5("10.0.0.4", "", "PC01$", true, KDC), m(6), m(6));
 
     let accounts = f.accounts();
@@ -254,6 +257,7 @@ fn accepted_o4_and_successful_o5_create_accounts() {
 fn ntlm_and_realm_less_machine_names_link_to_no_device() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     f.applied(A, &Lease::ack(m(0), "10.0.0.1", 1));
     let device = f.owner(1);
     // The device holds `PC01$@CORP.EXAMPLE`.
@@ -269,6 +273,7 @@ fn ntlm_and_realm_less_machine_names_link_to_no_device() {
     );
 
     f.observed(A, &o5("10.0.0.1", "CORP", "PC01$", true, KDC), m(2), m(2));
+    f.create_account_of("", "PC01$", m(3));
     f.observed(A, &o5("10.0.0.1", "", "PC01$", true, KDC), m(3), m(3));
     for name in ["CORP\\PC01$", "PC01$"] {
         let (_, row) = f.account(name);
@@ -281,6 +286,7 @@ fn ntlm_and_realm_less_machine_names_link_to_no_device() {
 fn other_evidence_counts_only_on_existing_accounts() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     // With no account, nothing is recorded.
     f.observed(A, &o4("10.0.0.1", "alice", O4::Failed), m(1), m(1));
     f.observed(A, &o4("10.0.0.1", "alice", O4::Request), m(2), m(2));
@@ -351,6 +357,7 @@ fn other_evidence_counts_only_on_existing_accounts() {
 fn o6_matches_the_only_account_of_a_bare_name() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     let rdp = |account: &str, minute| {
         f.observed(
             A,
@@ -397,6 +404,7 @@ fn o6_matches_the_only_account_of_a_bare_name() {
 fn logon_rows_carry_subjects_protocols_and_outcomes() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     f.applied(A, &Lease::ack(m(0), "10.0.0.1", 1));
     let device = f.owner(1);
     let bound = format!("dev:{device}");
@@ -477,6 +485,7 @@ fn logon_rows_carry_subjects_protocols_and_outcomes() {
 fn unbound_subjects_carry_the_site_for_internal_ips_of_a_multi_site_customer() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     f.store
         .customer_networks_map()
         .replace(
@@ -541,6 +550,7 @@ fn unbound_subjects_carry_the_site_for_internal_ips_of_a_multi_site_customer() {
 fn an_observation_counts_once_across_repeats_and_sensors() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     let kerberos = o4("10.0.0.1", "alice", O4::Accepted);
     let ntlm = o5("10.0.0.1", "CORP", "bob", true, KDC);
     for body in [&kerberos, &ntlm] {
@@ -583,6 +593,7 @@ fn a_repeat_widens_the_logon_row_it_first_counted_on() {
     const KDC_SUBJECT: &str = "ip:10.0.0.250";
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     f.applied(A, &Lease::ack(m(0), "10.0.0.1", 1));
     f.applied(A, &Lease::ack(m(0), "10.0.0.2", 2));
     let (one, two) = (f.owner(1), f.owner(2));
@@ -657,6 +668,7 @@ fn a_repeat_widens_the_logon_row_it_first_counted_on() {
 fn account_evidence_is_written_for_authenticated_user_accounts_only() {
     let f = setup();
     let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     f.observed(A, &o4("10.0.0.1", "alice", O4::Accepted), m(1), m(2));
     f.observed(A, &o5("10.0.0.2", "CORP", "bob", true, KDC), m(3), m(4));
     f.observed(A, &o4("10.0.0.3", "pc01$", O4::Accepted), m(5), m(5));
@@ -691,6 +703,7 @@ fn account_evidence_is_written_for_authenticated_user_accounts_only() {
 fn forms_keep_the_first_sixteen_texts() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.create_account_of("", "alice@corp", m(0));
     f.observed(A, &o5("10.0.0.1", "", "alice@corp", true, KDC), m(0), m(0));
     // Each case variant of `alice@corp` is a distinct text.
     let variants: Vec<String> = (0..20_u32)
@@ -726,8 +739,10 @@ fn forms_keep_the_first_sixteen_texts() {
 // ---- The daily cap ----
 
 /// Queues one successful O5 of user `u<n>` to `server` for each `n` in
-/// `users`, each its own observation in the slot at [`NOON`].
+/// `users`, each its own observation in the slot at [`NOON`], with a realm
+/// proposed for their domain.
 fn queue_users(f: &Fixture, users: std::ops::Range<i64>, server: &str) {
+    f.propose_realm(CUSTOMER, "CORP");
     for n in users {
         f.enqueue(
             A,
@@ -1002,6 +1017,7 @@ fn machine_account_devices_follow_attachment_merge_and_split() {
 fn account_changes_leave_devices_and_their_history_alone() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     f.applied(A, &Lease::ack(m(0), "10.0.0.1", 1));
     f.observed(A, &o5("10.0.0.1", "CORP", "alice", true, KDC), m(1), m(1));
     let devices = f.rows(super::super::super::DAI_DEVICES);
@@ -1032,9 +1048,11 @@ fn account_changes_leave_devices_and_their_history_alone() {
 fn retention_expires_logons_evidence_and_unreferenced_accounts() {
     let f = setup();
     let site = f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     // NOON is 22:15 UTC.
     f.observed(A, &o4("10.0.0.1", "alice", O4::Accepted), NOON, NOON);
     f.observed(A, &o5("10.0.0.1", "CORP", "alice", true, KDC), NOON, NOON);
+    f.create_account_of("", "pc01$", NOON);
     f.observed(A, &o5("10.0.0.1", "", "pc01$", true, KDC), NOON, NOON);
     f.observed(A, &o5("10.0.0.1", "CORP", "carol", true, KDC), NOON, NOON);
     let (carol, _) = f.account("CORP\\CAROL");
@@ -1090,6 +1108,7 @@ fn retention_expires_logons_evidence_and_unreferenced_accounts() {
 fn a_bare_name_entry_keeps_the_accounts_left() {
     let f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     f.observed(A, &o5("10.0.0.1", "CORP", "alice", true, KDC), m(1), m(1));
     f.observed(A, &o4("10.0.0.1", "alice", O4::Accepted), m(1), m(1));
     let (kept, _) = f.account("ALICE@CORP.EXAMPLE");
@@ -1114,6 +1133,9 @@ fn customer_deletion_erases_accounts_and_cap_counts() {
     let f = setup();
     f.store.ensure_default_site(OTHER).unwrap();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    for customer in [CUSTOMER, OTHER] {
+        f.propose_realm(customer, "CORP");
+    }
     for sensor in [A, D] {
         f.observed(sensor, &o4("10.0.0.1", "alice", O4::Accepted), m(1), m(1));
         f.observed(
@@ -1158,6 +1180,7 @@ fn customer_deletion_erases_accounts_and_cap_counts() {
 fn backup_online_restore_keeps_account_rows() {
     let mut f = setup();
     f.store.ensure_default_site(CUSTOMER).unwrap();
+    f.propose_realm(CUSTOMER, "CORP");
     f.observed(A, &o4("10.0.0.1", "alice", O4::Accepted), m(1), m(1));
     f.observed(A, &o5("10.0.0.1", "CORP", "bob", true, KDC), m(2), m(2));
     let before = ACCOUNT_FAMILIES.map(|family| f.rows(family));

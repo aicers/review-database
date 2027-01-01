@@ -18,7 +18,9 @@
 //! A *learning* is decided from an O5 or O4 as it is applied, never by a
 //! recomputation of bindings, and only proposes: an account changes only
 //! when [`Dai::replace_netbios_realms`] stores an operator mapping, which
-//! renames or merges the accounts of the domain in the same transaction.
+//! renames or merges the accounts of the domain in the same transaction. A
+//! domain with a mapping or a proposed realm is *known*, and only a successful
+//! O5 of a known domain creates an account.
 //!
 //! # Concurrency
 //!
@@ -84,6 +86,9 @@ const MAX_REALM_USERS: usize = 64;
 const MAX_PENDING_LOGONS: usize = 64;
 /// The number of bytes of a stored user-name hash.
 const USER_HASH_LEN: usize = 16;
+/// The `NetBIOS` domain that means "this computer". An O5 of it teaches nothing
+/// and creates no account, and no operator mapping of it applies to an O5.
+pub(super) const THIS_COMPUTER: &str = ".";
 /// The characters a domain or realm of the `NetBIOS` realm table may not hold.
 const FORBIDDEN_REALM_CHARS: [char; 3] = ['\\', '@', '='];
 
@@ -91,7 +96,8 @@ const FORBIDDEN_REALM_CHARS: [char; 3] = ['\\', '@', '='];
 /// that the `NetBIOS` domain `domain` is the Kerberos realm `realm`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DaiNetbiosRealm {
-    /// The `NetBIOS` domain, trimmed and ASCII-uppercased when stored.
+    /// The `NetBIOS` domain, trimmed and ASCII-uppercased when stored. A
+    /// mapping of `.`, which means "this computer", is not applied to an O5.
     pub domain: String,
     /// The Kerberos realm, trimmed and ASCII-uppercased when stored.
     pub realm: String,
@@ -120,7 +126,8 @@ pub struct DaiNetbiosLearned {
     /// The number of distinct users whose logons paired the two, at most 64.
     pub users: u32,
     /// Whether the realm is proposed for the domain: it has at least 2
-    /// users and more than every other realm learned for the domain.
+    /// users and more than every other realm learned for the domain. While one
+    /// is, a successful NTLM logon of the domain creates its account.
     pub proposed: bool,
     /// The earliest slot start of a pair, in nanoseconds since the UNIX
     /// epoch.
@@ -187,6 +194,12 @@ pub(super) struct RealmsRow {
 impl RealmsRow {
     fn is_empty(&self) -> bool {
         self.mapping.is_none() && self.learned.is_empty()
+    }
+
+    /// Returns whether the domain is known: it has an operator mapping, or a
+    /// realm is proposed for it now.
+    pub(super) fn is_known(&self) -> bool {
+        self.mapping.is_some() || self.learned.keys().any(|realm| self.proposes(realm))
     }
 
     /// Returns whether `realm` is proposed for the domain: it has at least
@@ -321,9 +334,20 @@ impl Dai<'_> {
         customer: u32,
         domain: &str,
     ) -> Result<Option<String>> {
-        let row: Option<RealmsRow> =
-            Self::value_in(reader, &self.netbios_realms, &realms_key(customer, domain))?;
-        Ok(row.and_then(|row| row.mapping))
+        Ok(self.netbios_realms_row(reader, customer, domain)?.mapping)
+    }
+
+    /// Returns the realms row of the `NetBIOS` domain `domain` as `reader` sees
+    /// it, an empty one if there is none. The read is not tracked, as that of
+    /// [`netbios_mapping`](Self::netbios_mapping).
+    pub(super) fn netbios_realms_row(
+        &self,
+        reader: &(impl DaiRead + ?Sized),
+        customer: u32,
+        domain: &str,
+    ) -> Result<RealmsRow> {
+        let key = realms_key(customer, domain);
+        Ok(Self::value_in(reader, &self.netbios_realms, &key)?.unwrap_or_default())
     }
 
     /// Writes, within `txn`, the realms row of `domain` as it is, so a

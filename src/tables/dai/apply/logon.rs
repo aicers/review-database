@@ -16,7 +16,7 @@ use super::{
         },
         change_feed::FeedChange,
         cursor::date_of,
-        netbios::{LATE_LIMIT, PendingKind, PendingLogon},
+        netbios::{LATE_LIMIT, PendingKind, PendingLogon, THIS_COMPUTER},
         resolve::site_ip_subject,
     },
     Addresses, Env, Indexed, Pending, covering_device,
@@ -33,18 +33,25 @@ struct AccountObservation {
     server: IpAddr,
     protocol: LogonProtocol,
     outcome: LogonOutcome,
-    /// For an accepted O4 or a successful O5: it creates the account when
-    /// none has its canonical name, and writes account evidence of this
-    /// source for a non-machine account.
+    /// For an accepted O4 or a successful O5: it writes account evidence of
+    /// this source for a non-machine account.
     authenticated: Option<AccountEvidenceSource>,
+    /// Whether it creates the account when none has its canonical name: an
+    /// accepted O4, or a successful O5 of a known domain.
+    creates: bool,
     /// Whether it is an O6, which also matches through the bare-name index.
     by_bare_name: bool,
 }
 
 impl AccountObservation {
     /// Returns what `body`, whose canonical name is `canonical`, says of an
-    /// account, if it is an O4, O5 or O6.
-    fn of(body: &DaiObservationBody, canonical: CanonicalName) -> Option<Self> {
+    /// account, if it is an O4, O5 or O6. `is_known_domain` is whether the
+    /// domain of an O5 is known.
+    fn of(
+        body: &DaiObservationBody,
+        canonical: CanonicalName,
+        is_known_domain: bool,
+    ) -> Option<Self> {
         let observation = match body {
             DaiObservationBody::Kerberos {
                 client_ip,
@@ -66,6 +73,7 @@ impl AccountObservation {
                     LogonOutcome::Unknown
                 },
                 authenticated: accepted.then_some(AccountEvidenceSource::Kerberos),
+                creates: *accepted,
                 by_bare_name: false,
             },
             DaiObservationBody::Ntlm {
@@ -85,6 +93,7 @@ impl AccountObservation {
                     LogonOutcome::Failure
                 },
                 authenticated: success.then_some(AccountEvidenceSource::Ntlm),
+                creates: *success && is_known_domain,
                 by_bare_name: false,
             },
             DaiObservationBody::AccountString {
@@ -105,6 +114,7 @@ impl AccountObservation {
                     _ => LogonOutcome::Unknown,
                 },
                 authenticated: None,
+                creates: false,
                 by_bare_name: true,
             },
             _ => return None,
@@ -125,9 +135,11 @@ impl Env<'_> {
     /// the logon row that row records it counted on, if any: what the
     /// account, the subjects or the bare-name match would be now does not
     /// move it to another row. Otherwise it counts one logon on the account
-    /// of its canonical name, which an accepted O4 or a successful O5
-    /// creates first, under the per-server daily cap, if there is none, and
-    /// records that logon row in its evidence row.
+    /// of its canonical name, which an accepted O4 or a successful O5 of a
+    /// known domain creates first, under the per-server daily cap, if there is
+    /// none, and records that logon row in its evidence row. The pair a logon
+    /// teaches is stored before, so the O5 that completes a proposal creates its
+    /// account.
     ///
     /// Returns the change it is that the account an accepted O4 or a
     /// successful O5 counted on had not used the client's device before, if
@@ -144,8 +156,13 @@ impl Env<'_> {
             return Ok(None);
         };
         self.learn_netbios(addresses, site, pending, &unmapped)?;
-        let canonical = self.mapped_name(unmapped)?;
-        let Some(observation) = AccountObservation::of(&row.body, canonical) else {
+        let (canonical, is_known_domain) = if matches!(row.body, DaiObservationBody::Ntlm { .. }) {
+            self.ntlm_name(unmapped)?
+        } else {
+            (self.mapped_name(unmapped)?, false)
+        };
+        let Some(observation) = AccountObservation::of(&row.body, canonical, is_known_domain)
+        else {
             return Ok(None);
         };
         let (first, last) = (row.first_seen, row.last_seen);
@@ -190,7 +207,7 @@ impl Env<'_> {
             )?;
             account
         } else {
-            if observation.authenticated.is_none()
+            if !observation.creates
                 || !self.take_server_creation(addresses, site, observation.server, (first, last))?
             {
                 return Ok(None);
@@ -231,15 +248,37 @@ impl Env<'_> {
         }
     }
 
+    /// Returns `unmapped`, the canonical name of an O5 computed without any
+    /// mapping, as the accounts know it, and whether its domain is known: it is
+    /// a `DOMAIN\NAME` whose DOMAIN has an operator mapping or a realm proposed
+    /// now. The domain [`THIS_COMPUTER`] never is, and no mapping applies to it.
+    fn ntlm_name(&self, unmapped: CanonicalName) -> Result<(CanonicalName, bool)> {
+        let domain = unmapped.domain_parts().map(|(domain, _)| domain);
+        let Some(domain) = domain.filter(|domain| !domain.is_empty() && domain != THIS_COMPUTER)
+        else {
+            return Ok((unmapped, false));
+        };
+        let row = self
+            .dai
+            .netbios_realms_row(self.txn, self.customer, &domain)?;
+        let is_known = row.is_known();
+        let canonical = match row.mapping {
+            Some(realm) => unmapped.in_realm(&realm),
+            None => unmapped,
+        };
+        Ok((canonical, is_known))
+    }
+
     /// Returns `unmapped` as the accounts know it; see [`Dai::mapped_name`].
     pub(super) fn mapped_name(&self, unmapped: CanonicalName) -> Result<CanonicalName> {
         self.dai.mapped_name(self.txn, self.customer, unmapped)
     }
 
     /// Records the logon of a successful O5 whose canonical name `unmapped`,
-    /// computed without any mapping, is a `DOMAIN\NAME`, or of an accepted
-    /// O4 whose canonical name is a `NAME@REALM`, at (`site`, client IP) in
-    /// its slot, and pairs it with the logons of the other kind there, as
+    /// computed without any mapping, is a `DOMAIN\NAME` of another DOMAIN than
+    /// [`THIS_COMPUTER`], or of an accepted O4 whose canonical name is a
+    /// `NAME@REALM`, at (`site`, client IP) in its slot, and pairs it with the
+    /// logons of the other kind there, as
     /// [`Dai::learn_netbios_logon`] describes. Nothing is recorded for an
     /// observation applied more than [`LATE_LIMIT`] after its slot start,
     /// nor for one no binding covers.
@@ -257,7 +296,13 @@ impl Env<'_> {
         let (kind, client, parts) = match &row.body {
             DaiObservationBody::Ntlm {
                 ip, success: true, ..
-            } => (PendingKind::Ntlm, *ip, unmapped.domain_parts()),
+            } => (
+                PendingKind::Ntlm,
+                *ip,
+                unmapped
+                    .domain_parts()
+                    .filter(|(domain, _)| domain != THIS_COMPUTER),
+            ),
             DaiObservationBody::Kerberos {
                 client_ip,
                 accepted: true,
