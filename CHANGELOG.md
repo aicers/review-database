@@ -5,6 +5,16 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.119.0](https://github.com/aicers/review-database/compare/0.118.0...0.119.0) - 2027-01-01
+
+### Fixed
+
+- describe FarOutlier and WindowClusterNovelty scores by cluster radius ([#1638](https://github.com/aicers/review-database/pull/1638))
+
+### Other
+
+- *(deps)* [**breaking**] use review-protocol 0.69.0 ([#1639](https://github.com/aicers/review-database/pull/1639))
+
 ## [0.118.0](https://github.com/aicers/review-database/compare/0.117.0...0.118.0) - 2027-01-01
 
 ### Added
