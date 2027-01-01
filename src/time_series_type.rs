@@ -245,8 +245,9 @@ const IP_DAILY: TimeSeriesType = TimeSeriesType {
 
 /// Returns the fixed values of a type the Unsupervised Engine trains on: the
 /// raw event kind `raw_event_kind`, the endpoint `group_by`, the threat role
-/// `threat_role` and the DBSCAN radius `eps`, as a definition writes them,
-/// with the values every such type shares.
+/// `threat_role` and `eps`, the distance below which windows are linked and
+/// the smallest radius of a cluster, as a definition writes them, with the
+/// values every such type shares.
 const fn trained_fixed(
     raw_event_kind: &'static str,
     group_by: &'static str,
