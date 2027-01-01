@@ -945,6 +945,27 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_engine_write_in_confirmation_mode_stages_no_release_guard() {
+        let f = setup();
+        let store = &f.store;
+        let node = put_node(store, "n", CUSTOMER, vec![hog(0, HOG, Some(HOG_A))]);
+        let now = Timestamp::now();
+        store.record_restore(now, now).unwrap();
+        let agents = store.agents_map();
+        let failing = hog(node.id, HOG, Some(FAILING_HOG));
+        let before = store.states.db().latest_sequence_number();
+
+        let txn = agents.transaction();
+        assert_completion_error(&agents.put_with_transaction(&failing, &txn).unwrap_err());
+        // A caller may catch the refusal and still commit its transaction.
+        txn.commit().unwrap();
+
+        assert_eq!(store.states.db().latest_sequence_number(), before);
+        assert_eq!(stored(store, node.id), node);
+        assert!(store.restore_record().unwrap().unwrap().confirmation_mode);
+    }
+
+    #[test]
     fn refused_writes_in_a_committed_transaction_change_nothing() {
         let f = setup();
         let store = &f.store;

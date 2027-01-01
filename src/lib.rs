@@ -1678,7 +1678,8 @@ impl Store {
     /// with the mode still on; repeat release to apply its answer and cleanup.
     /// Concurrent engine additions and document edits are rescanned before the
     /// mode turns off.
-    /// Nothing changes if the mode is off or there is no restore record.
+    /// If the mode is off or there is no restore record, only stale receipt
+    /// cleanup runs.
     ///
     /// # Errors
     ///
