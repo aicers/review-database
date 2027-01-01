@@ -8,7 +8,7 @@
 //! cargo test --all-features --lib generate_detection_event_fixtures -- --ignored
 //! ```
 //!
-//! Releases 0.67.0 and 0.68.0 changed none of these bytes.
+//! Releases 0.67.0, 0.68.0 and 0.69.0 changed none of these bytes.
 //!
 //! - `<name>.bin` holds the `encode_event` (bincode 1) bytes of the event
 //!   [`baseline_events`] names `<name>`;
