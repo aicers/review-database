@@ -5,6 +5,24 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.118.0](https://github.com/aicers/review-database/compare/0.117.0...0.118.0) - 2027-01-01
+
+### Added
+
+- [**breaking**] store cluster first-seen times, column values and outlier addresses, add cluster filters, and count textual IP addresses ([#1628](https://github.com/aicers/review-database/pull/1628))
+- apply sensor answers when releasing confirmation mode ([#1623](https://github.com/aicers/review-database/pull/1623))
+- [**breaking**] store clustering model training samples ([#1627](https://github.com/aicers/review-database/pull/1627))
+- store sensor answers and keep moved sensors unowned ([#1616](https://github.com/aicers/review-database/pull/1616))
+- [**breaking**] add the ReverseConnection detection model and its settings section ([#1617](https://github.com/aicers/review-database/pull/1617))
+
+### Fixed
+
+- delete detections naming moved sensors and bound confirmation receipts ([#1634](https://github.com/aicers/review-database/pull/1634))
+- disable cluster inflow surge by default ([#1630](https://github.com/aicers/review-database/pull/1630))
+- replace label databases atomically ([#1632](https://github.com/aicers/review-database/pull/1632))
+- keep the store available during backups ([#1621](https://github.com/aicers/review-database/pull/1621))
+- preserve marked sensor move times when nodes return to the same name ([#1622](https://github.com/aicers/review-database/pull/1622))
+
 ## [0.117.0](https://github.com/aicers/review-database/compare/0.116.0...0.117.0) - 2026-12-30
 
 ### Added
