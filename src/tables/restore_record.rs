@@ -47,7 +47,7 @@ pub(crate) fn write(
     txn::write_opt(db, &synced(), |tx| {
         txn::get_for_update(tx, &meta, RESTORE_RECORD)?;
         super::sensor_confirmation::clear_answers(db, tx)?;
-        super::confirmation_release::reset(db, tx)?;
+        super::confirmation_release::new_restore(db, tx)?;
         txn::put(
             tx,
             &meta,

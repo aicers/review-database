@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use jiff::Timestamp;
 use review_protocol::types::EndpointRole::{Destination, Source};
@@ -15,12 +15,12 @@ use super::{
     DetectionEventStamp, Direction, EVENT_DELETION_BATCH_SIZE, EventDb, EventFilter, InvalidEvent,
     MAX_RAW_EVENT_KEYS, PutOutcome, RawEventKey, StoredDetectionEvent,
     fixture::{
-        FakeCountryLookup, SENSOR, STAMP_CUSTOMER, arp_body, at, conn_body, conn_event,
-        device_history, device_history_events, dns_body, endpoint, host, host_time_of_week_event,
-        http_body, ip, netflow5_body, netflow9_body, network_connect_body,
-        network_time_of_week_event, range_changed, raw_event_event, related, scenario_detail,
-        scenario_event, set_device_history, setup_store, setup_store_with_lookup, stamp,
-        stamp_of_customer, subject_event, time,
+        ENDPOINT_ID, FakeCountryLookup, SENSOR, STAMP_CUSTOMER, arp_body, at, conn_body,
+        conn_event, device_history, device_history_events, dns_body, endpoint, endpoint_sensor,
+        host, host_time_of_week_event, http_body, ip, netflow5_body, netflow9_body,
+        network_connect_body, network_time_of_week_event, range_changed, raw_event_event, related,
+        rule_likeness_events, scenario_detail, scenario_event, set_device_history, setup_store,
+        setup_store_with_lookup, stamp, stamp_of_customer, subject_event, time,
     },
     network_fixture::{NUMBER_FIELDS, body_of, network_bodies, origin_mut},
 };
@@ -3240,5 +3240,255 @@ fn release_deletes_only_new_arrivals_reaching_the_move_and_their_index_rows() {
         let rows = db.arrival_rows(&db.inner.snapshot(), |_| true).unwrap();
         assert_eq!(rows.len(), remaining.len());
         assert!(rows.iter().all(|r| remaining.contains(&r.event_key())));
+    }
+}
+
+/// Collects JSON pointers to sensor fields, independently of the release selector.
+fn detail_sensor_paths(value: &serde_json::Value, path: &str, paths: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (name, value) in fields {
+                let path = format!("{path}/{name}");
+                if name == "sensor" || name == "network_sensor" {
+                    paths.push(path);
+                } else {
+                    detail_sensor_paths(value, &path, paths);
+                }
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                detail_sensor_paths(value, &format!("{path}/{index}"), paths);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sensor_detail_events() -> Vec<DetectionEvent> {
+    use review_protocol::types::{
+        EndpointTelemetryGapDetail, RepresentativeEvent, ReverseConnectionResult, RouterRole,
+        SourceConcentratedOutlierDetail,
+    };
+
+    let mut events: Vec<_> = account_ipv6::account_details(true)
+        .into_iter()
+        .chain([
+            account_ipv6::router_detail(RouterRole::Router, true),
+            account_ipv6::conflict_detail(true),
+            smb::encryption_detail(true),
+            smb::credential_detail(true),
+        ])
+        .map(|detail| {
+            let mut event = subject_event(host("192.0.2.1"), Vec::new());
+            event.detection_model = detail.detection_model();
+            event.detail = detail;
+            event
+        })
+        .collect();
+    events.extend(rule_likeness_events(None).into_iter().filter(|event| {
+        matches!(
+            event.detail,
+            Detail::ClusterNovelty(_) | Detail::ClusterInflowSurge(_)
+        )
+    }));
+    let representative = RepresentativeEvent {
+        sensor: "keep".to_string(),
+        time: 1,
+    };
+    let mut emerging = emerging_pattern_event([1.0; 5]);
+    if let Detail::EmergingPattern(detail) = &mut emerging.detail {
+        detail.representatives = vec![representative.clone()];
+    }
+    events.push(emerging);
+    let mut concentrated = subject_event(host("192.0.2.1"), Vec::new());
+    concentrated.detection_model = DetectionModel::SourceConcentratedOutlier;
+    concentrated.detail = Detail::SourceConcentratedOutlier(SourceConcentratedOutlierDetail {
+        outliers: 1,
+        events: 2,
+        base_rate: 0.5,
+        distinct_shapes: 1,
+        top_shapes: Vec::new(),
+        top_destinations: Vec::new(),
+        representatives: vec![representative],
+    });
+    events.push(concentrated);
+    events.push(reverse_connection::event(
+        ("192.0.2.1", "198.51.100.7", None),
+        &[],
+        ReverseConnectionResult::Connected,
+        true,
+    ));
+    let mut gap = subject_event(
+        PrimarySubject::Endpoint {
+            endpoint_id: ENDPOINT_ID,
+            ips: Vec::new(),
+            default_route_ip: None,
+            net_state_source: review_protocol::types::raw_event::NetStateSource::Unknown,
+            role: ThreatRole::Target,
+        },
+        Vec::new(),
+    );
+    gap.sensor = Some(endpoint_sensor());
+    gap.detection_model = DetectionModel::EndpointTelemetryGap;
+    gap.detail = Detail::EndpointTelemetryGap(EndpointTelemetryGapDetail {
+        last_received: 1,
+        quiet_since: 2,
+        last_header_time: 1,
+        matched_ip: ip("192.0.2.1"),
+        network_sensor: "keep".to_string(),
+        first_conn_after_gap: 3,
+        conn_count: 1,
+        truncated: 0,
+    });
+    events.push(gap);
+    for event in &mut events {
+        match &mut event.detail {
+            Detail::ClusterNovelty(detail) => {
+                for representative in &mut detail.representatives {
+                    representative.time = 1;
+                }
+            }
+            Detail::ClusterInflowSurge(detail) => {
+                for representative in &mut detail.representatives {
+                    representative.time = 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    events
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Exercise every sensor-bearing detail field with the same release and index assertions.
+fn release_deletes_detections_naming_a_moved_sensor_only_in_detail() {
+    let (_permit, store) = setup_store();
+    store
+        .node_map()
+        .put(&crate::Node {
+            id: 0,
+            name: "sensor".to_string(),
+            name_draft: None,
+            host_address: None,
+            profile: Some(crate::NodeProfile {
+                customer_id: 1,
+                hostname: "moved".to_string(),
+                description: String::new(),
+            }),
+            profile_draft: None,
+            agents: vec![
+                crate::Agent::new(
+                    0,
+                    "piglet".to_string(),
+                    crate::AgentKind::Sensor,
+                    crate::AgentStatus::Enabled,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            ],
+            external_services: Vec::new(),
+            creation_time: at(0),
+        })
+        .unwrap();
+    let db = store.events();
+    let mut pairs = Vec::new();
+    for mut event in sensor_detail_events() {
+        event.time = at(250);
+        match &mut event.target {
+            Target::RawEvent { time, .. } => *time = at(200),
+            Target::Subject { window, .. } => {
+                window.start = at(100);
+                window.end = at(200);
+            }
+        }
+        let mut detail = serde_json::to_value(&event.detail).unwrap();
+        let mut paths = Vec::new();
+        detail_sensor_paths(&detail, "", &mut paths);
+        assert!(!paths.is_empty(), "{:?}", event.detection_model);
+        // Other sensors contribute too; each individual listed entry must count.
+        for path in &paths {
+            *detail.pointer_mut(path).unwrap() = "keep".into();
+        }
+        for path in &paths {
+            if path.contains("outbound") {
+                continue;
+            }
+            let mut moved = detail.clone();
+            *moved.pointer_mut(path).unwrap() = "piglet.moved".into();
+            let mut event = event.clone();
+            if let Some(sensor) = &mut event.sensor
+                && *sensor != endpoint_sensor()
+            {
+                *sensor = "keep".to_string();
+            }
+            event.detail = serde_json::from_value(moved).unwrap();
+            pairs.push((
+                event,
+                serde_json::from_value::<Detail>(detail.clone()).unwrap(),
+            ));
+        }
+    }
+    let mut kept = BTreeSet::new();
+    for (event, _) in &pairs {
+        kept.insert(db.put(event, &stamp_of_customer(1)).unwrap());
+    }
+    store.record_restore(at(300), at(100)).unwrap();
+    let mut deleted = BTreeSet::new();
+    for (event, other_detail) in &pairs {
+        deleted.insert(db.put(event, &stamp_of_customer(1)).unwrap());
+        kept.insert(db.put(event, &stamp_of_customer(2)).unwrap());
+        let mut other = event.clone();
+        other.detail = other_detail.clone();
+        kept.insert(db.put(&other, &stamp_of_customer(1)).unwrap());
+        let mut earlier = event.clone();
+        match &mut earlier.target {
+            Target::RawEvent { time, .. } => *time = at(199),
+            Target::Subject { window, .. } => window.end = at(199),
+        }
+        kept.insert(db.put(&earlier, &stamp_of_customer(1)).unwrap());
+    }
+    store
+        .answer_sensor("piglet.moved", crate::SensorAnswer::Moved(Some(200)))
+        .unwrap();
+    store.release_confirmation_mode().unwrap();
+    let remaining: BTreeSet<_> = records(&db).into_iter().map(|r| r.0).collect();
+    assert_eq!(remaining, kept);
+    assert!(deleted.is_disjoint(&remaining));
+    let rows = db.arrival_rows(&db.inner.snapshot(), |_| true).unwrap();
+    assert_eq!(rows.len(), remaining.len());
+    assert!(rows.iter().all(|r| remaining.contains(&r.event_key())));
+}
+
+#[test]
+fn restored_removal_reads_only_arrival_rows_after_the_boundary() {
+    for boundary in [None, Some(100), Some(101), Some(i64::MAX)] {
+        let (_permit, store) = setup_store();
+        let db = store.events();
+        db.arrival.set_clock(std::sync::Arc::new(|| Ok(100)));
+        let first = db.put(&event_at_nanos(1), &stamp()).unwrap();
+        let second = db.put(&event_at_nanos(2), &stamp()).unwrap();
+        let third = db.put(&event_at_nanos(3), &stamp()).unwrap();
+        let _arrival = db.lock_arrival();
+        db.remove_restored(boundary, |_| true).unwrap();
+        let expected = match boundary {
+            None => (3, Vec::new()),
+            Some(100) => (2, vec![first]),
+            Some(101) => (1, vec![first, second]),
+            Some(i64::MAX) => (0, vec![first, second, third]),
+            _ => unreachable!(),
+        };
+        assert_eq!(super::RESTORED_INDEX_ROWS.get(), expected.0);
+        assert_eq!(
+            records(&db).iter().map(|r| r.0).collect::<Vec<_>>(),
+            expected.1
+        );
+        assert_eq!(
+            db.arrival_rows(&db.inner.snapshot(), |_| true)
+                .unwrap()
+                .len(),
+            expected.1.len()
+        );
     }
 }

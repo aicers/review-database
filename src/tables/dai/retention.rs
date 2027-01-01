@@ -763,6 +763,7 @@ impl Dai<'_> {
             };
             let (_, _, kind, _, _) = decode_pending_key(key)?;
             Self::delete_row(txn, &self.pending, key)?;
+            super::super::confirmation_release::removed_pending(self.db, txn, key)?;
             *deleted.entry(row.customer_id).or_default() += 1;
             kinds.insert(super::kind_number(kind));
         }

@@ -2216,6 +2216,7 @@ impl Dai<'_> {
         let mut of_others = 0_usize;
         for (order, key, kind, hash, channel, row) in &taken {
             Self::delete_row(txn, &self.pending, key)?;
+            super::super::confirmation_release::removed_pending(self.db, txn, key)?;
             kinds.insert(*kind);
             if customer.is_some_and(|customer| customer != row.customer_id) {
                 of_others += 1;
