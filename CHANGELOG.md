@@ -5,6 +5,16 @@ file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.119.1](https://github.com/aicers/review-database/compare/0.119.0...0.119.1) - 2027-01-02
+
+### Added
+
+- create accounts from NTLM logons of known domains only and keep late NTLM observations out of evidence gaps ([#1642](https://github.com/aicers/review-database/pull/1642))
+
+### Fixed
+
+- let metrics deletion continue past unreadable sensor minutes ([#1645](https://github.com/aicers/review-database/pull/1645))
+
 ## [0.119.0](https://github.com/aicers/review-database/compare/0.118.0...0.119.0) - 2027-01-01
 
 ### Fixed
