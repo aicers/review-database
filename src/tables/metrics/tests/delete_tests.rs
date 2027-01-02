@@ -36,6 +36,426 @@ fn periods(host: &str, periods: &[(Option<i64>, Option<i64>)]) -> CustomerSensor
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Damage {
+    Truncated,
+    Empty,
+    UnknownRole,
+}
+
+const DAMAGES: [Damage; 3] = [Damage::Truncated, Damage::Empty, Damage::UnknownRole];
+
+fn damage_sensor(table: &MetricsTable<'_>, source: &MetricSource, end: i64, damage: Damage) {
+    let key = time_key(&key_of(source), end);
+    let mut value = table.db.get_cf(table.minutes.cf, &key).unwrap().unwrap();
+    match damage {
+        Damage::Truncated => {
+            value.pop();
+        }
+        Damage::Empty => value.clear(),
+        Damage::UnknownRole => {
+            // Sensor minutes have no version field. Use an unknown enum variant
+            // in an otherwise complete value instead.
+            let row: SensorMinute = crate::tables::deserialize(&value).unwrap();
+            let metrics = row.metrics;
+            let prefix = crate::tables::serialize(&(
+                row.received,
+                metrics.process_start,
+                metrics.start,
+                metrics.end,
+                metrics.length,
+                metrics.age,
+            ))
+            .unwrap();
+            *value.get_mut(prefix.len()).unwrap() = 127;
+        }
+    }
+    assert!(crate::tables::deserialize::<SensorMinute>(&value).is_err());
+    table.db.put_cf(table.minutes.cf, key, value).unwrap();
+}
+
+/// Only the unreachable repeat records may remain after all rows have gone.
+fn assert_only_repeat_records(f: &Fixture, count: usize) {
+    for (family, rows) in f.dump() {
+        assert_eq!(
+            rows.len(),
+            if family == crate::tables::METRIC_MESSAGES {
+                count
+            } else {
+                0
+            },
+            "{family}"
+        );
+    }
+}
+
+#[test]
+fn retention_deletes_unreadable_sensor_minutes_and_every_due_row_after_them() {
+    for damage in DAMAGES {
+        // First, middle, last, consecutive and the source's only row.
+        for (rows, damaged) in [
+            (3, vec![0]),
+            (3, vec![1]),
+            (3, vec![2]),
+            (3, vec![0, 1, 2]),
+            (1, vec![0]),
+        ] {
+            let f = Fixture::new();
+            let table = f.table();
+            let source = sensor("a", "a");
+            for n in 0..rows {
+                let end = BASE + n * HOUR;
+                // The message's own time need not match the storage key.
+                assert_eq!(
+                    table
+                        .store_sensor_minute("a", "a", end, &sensor_minute(7, end - 10 * HOUR))
+                        .unwrap(),
+                    MetricStoreOutcome::Stored { end }
+                );
+                settle(&table, &source, end, None);
+                // Even a marked, previously settled hour loses its mark with
+                // its last minute.
+                table
+                    .db
+                    .put_cf(
+                        table.marks.cf,
+                        mark_key(&key_of(&source), end),
+                        new_revision(),
+                    )
+                    .unwrap();
+            }
+            for n in &damaged {
+                damage_sensor(&table, &source, BASE + n * HOUR, damage);
+            }
+            let later = [sensor("b", "a"), host("c"), data_store("c", "d")];
+            for other in &later {
+                put_minute(&table, other, BASE, Some(A));
+                settle(&table, other, BASE, Some(A));
+            }
+            let mut run = MetricRetentionRun::new(i64::MAX, i64::MAX);
+            assert_eq!(run.unreadable_rows_deleted(), 0);
+            while !table.retention_step(&mut run).unwrap() {}
+            assert_eq!(
+                run.unreadable_rows_deleted(),
+                u64::try_from(damaged.len()).unwrap()
+            );
+            assert!(table.retention_step(&mut run).unwrap());
+            assert_eq!(
+                run.unreadable_rows_deleted(),
+                u64::try_from(damaged.len()).unwrap()
+            );
+            assert_only_repeat_records(&f, damaged.len());
+            assert!(table.last_stored_minute(&source).unwrap().is_none());
+
+            // Orphan records neither affect reads and later deletions nor a new
+            // message of this sensor. A retained message is still a repeat.
+            let end = BASE + 10 * HOUR;
+            put_minute(&table, &source, end, None);
+            assert_eq!(ends(&table, &source), [end]);
+            assert_eq!(table.last_stored_minute(&source).unwrap().unwrap().end, end);
+            assert_eq!(
+                try_put(&table, &source, end, None),
+                MetricStoreOutcome::Repeat
+            );
+            age(&table, i64::MAX, i64::MAX);
+            assert_only_repeat_records(&f, damaged.len());
+        }
+    }
+}
+
+#[test]
+fn orphan_repeat_records_allow_new_messages_at_the_deleted_storage_key() {
+    for damage in DAMAGES {
+        let f = Fixture::new();
+        let table = f.table();
+        let source = sensor("h", "a");
+        let original = sensor_minute(7, BASE - HOUR);
+        assert_eq!(
+            table
+                .store_sensor_minute("h", "a", BASE, &original)
+                .unwrap(),
+            MetricStoreOutcome::Stored { end: BASE }
+        );
+        put_minute(&table, &source, BASE + HOUR, None);
+        damage_sensor(&table, &source, BASE, damage);
+        let mut run = MetricRetentionRun::new(BASE + 1, i64::MIN);
+        while !table.retention_step(&mut run).unwrap() {}
+        assert_eq!(run.unreadable_rows_deleted(), 1);
+        assert_eq!(ends(&table, &source), [BASE + HOUR]);
+        assert_eq!(
+            try_put(&table, &source, BASE + HOUR, None),
+            MetricStoreOutcome::Repeat
+        );
+        // Only the original message remains a repeat after its row is gone.
+        assert_eq!(
+            table
+                .store_sensor_minute("h", "a", BASE + 2 * HOUR, &original)
+                .unwrap(),
+            MetricStoreOutcome::Repeat
+        );
+        put_minute(&table, &source, BASE, None);
+        assert_eq!(ends(&table, &source), [BASE, BASE + HOUR]);
+        assert_eq!(
+            table.last_stored_minute(&source).unwrap().unwrap().end,
+            BASE
+        );
+        age(&table, i64::MAX, i64::MAX);
+        assert_only_repeat_records(&f, 1);
+    }
+}
+
+#[test]
+fn retention_leaves_unreadable_sensor_minutes_that_are_not_due() {
+    for damage in DAMAGES {
+        let f = Fixture::new();
+        let table = f.table();
+        let source = sensor("h", "a");
+        for end in [BASE - 1, BASE, BASE + 1] {
+            put_minute(&table, &source, end, None);
+        }
+        damage_sensor(&table, &source, BASE, damage);
+        damage_sensor(&table, &source, BASE + 1, damage);
+        let key = time_key(&key_of(&source), BASE);
+        let before = table.db.get_cf(table.minutes.cf, &key).unwrap();
+        let mut run = MetricRetentionRun::new(BASE, i64::MIN);
+        while !table.retention_step(&mut run).unwrap() {}
+        assert_eq!(run.unreadable_rows_deleted(), 0);
+        assert_eq!(table.db.get_cf(table.minutes.cf, key).unwrap(), before);
+        assert!(
+            table
+                .db
+                .get_cf(table.minutes.cf, time_key(&key_of(&source), BASE - 1))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            try_put(&table, &source, BASE, None),
+            MetricStoreOutcome::Repeat
+        );
+        // Finish deletion before attempting a read of the source.
+        let mut run = MetricRetentionRun::new(BASE + 2, i64::MAX);
+        while !table.retention_step(&mut run).unwrap() {}
+        assert_eq!(run.unreadable_rows_deleted(), 2);
+        assert_only_repeat_records(&f, 2);
+    }
+}
+
+#[test]
+fn retention_counts_unreadable_rows_across_transactions_and_commit_retries() {
+    let f = Fixture::new();
+    let table = f.table();
+    let source = sensor("h", "a");
+    for (n, damage) in (0..503).zip(DAMAGES.into_iter().cycle()) {
+        let end = BASE + n * MINUTE;
+        put_minute(&table, &source, end, None);
+        damage_sensor(&table, &source, end, damage);
+    }
+    // Change a mark read for update to make the first commit conflict once.
+    before_next_commit(|table| {
+        table
+            .db
+            .put_cf(
+                table.marks.cf,
+                mark_key(&key_of(&sensor("h", "a")), BASE),
+                new_revision(),
+            )
+            .unwrap();
+    });
+    let mut run = MetricRetentionRun::new(i64::MAX, i64::MAX);
+    while !table.retention_step(&mut run).unwrap() {}
+    assert_hook_ran();
+    assert_eq!(run.unreadable_rows_deleted(), 503);
+    assert_only_repeat_records(&f, 503);
+}
+
+#[test]
+fn restarting_retention_after_any_step_deletes_unreadable_rows_consistently() {
+    let mut expected = None;
+    // Six minutes take three steps, followed by three for the hours.
+    for stop_after in 0..=6 {
+        let mut f = Fixture::new();
+        for source in [sensor("h", "a"), sensor("i", "a"), host("j")] {
+            for n in 0..2 {
+                let end = BASE + n * HOUR;
+                put_minute(&f.table(), &source, end, Some(A));
+                settle(&f.table(), &source, end, Some(A));
+                if matches!(source.kind, MetricSourceKind::Sensor(_)) {
+                    damage_sensor(&f.table(), &source, end, Damage::Empty);
+                }
+            }
+        }
+        let mut run = MetricRetentionRun::new(i64::MAX, i64::MAX).with_limits(100, 2);
+        for _ in 0..stop_after {
+            f.table().retention_step(&mut run).unwrap();
+        }
+        let counted = run.unreadable_rows_deleted();
+        drop(run);
+        f.reopen();
+        let mut run = MetricRetentionRun::new(i64::MAX, i64::MAX).with_limits(100, 2);
+        while !f.table().retention_step(&mut run).unwrap() {}
+        assert_eq!(counted + run.unreadable_rows_deleted(), 4);
+        assert_only_repeat_records(&f, 4);
+        let actual = f.dump();
+        if let Some(expected) = &expected {
+            assert_eq!(&actual, expected);
+        } else {
+            expected = Some(actual);
+        }
+    }
+}
+
+#[test]
+fn customer_deletion_takes_unreadable_sensor_minutes_only_in_its_period() {
+    for damage in DAMAGES {
+        let f = Fixture::new();
+        let table = f.table();
+        let source = sensor("h", "a");
+        for end in [BASE - 1, BASE] {
+            put_minute(&table, &source, end, None);
+        }
+        settle(&table, &source, BASE, None);
+        damage_sensor(&table, &source, BASE - 1, damage);
+        delete_customer(&table, A, &[periods("h", &[(None, Some(BASE))])]);
+        assert_eq!(ends(&table, &source), [BASE]);
+        assert_eq!(hour_ends(&table, &source), NO_TIMES);
+        assert_eq!(marks(&table), [marked(&source, BASE)]);
+        assert_eq!(
+            table.last_stored_minute(&source).unwrap().unwrap().end,
+            BASE
+        );
+        assert_eq!(
+            try_put(&table, &source, BASE, None),
+            MetricStoreOutcome::Repeat
+        );
+        damage_sensor(&table, &source, BASE, damage);
+        let before = f.dump();
+        delete_customer(&table, A, &[periods("h", &[(None, Some(BASE))])]);
+        assert_eq!(f.dump(), before);
+        delete_customer(&table, B, &[periods("h", &[(Some(BASE), None)])]);
+        assert_only_repeat_records(&f, 2);
+        put_minute(&table, &source, BASE + MINUTE, None);
+        assert_eq!(ends(&table, &source), [BASE + MINUTE]);
+    }
+}
+
+#[test]
+fn customer_deletion_still_fails_when_a_polled_customer_is_unreadable() {
+    for source in [host("h"), data_store("h", "d")] {
+        for hours in [false, true] {
+            let f = Fixture::new();
+            let table = f.table();
+            put_minute(&table, &source, BASE, Some(A));
+            settle(&table, &source, BASE, Some(A));
+            if hours {
+                age(&table, i64::MAX, i64::MIN);
+            }
+            let cf = if hours {
+                table.hours.cf
+            } else {
+                table.minutes.cf
+            };
+            table
+                .db
+                .put_cf(cf, time_key(&key_of(&source), BASE), [])
+                .unwrap();
+            let before = f.dump();
+            let mut run = MetricCustomerDeletionRun::new(A, &[]).unwrap();
+            let error = loop {
+                match table.customer_deletion_step(&mut run) {
+                    Err(error) => break error,
+                    Ok(finished) => assert!(!finished),
+                }
+            };
+            assert!(error.to_string().contains("cannot read the customer"));
+            assert_eq!(f.dump(), before);
+        }
+    }
+}
+
+#[test]
+fn retention_counts_committed_unreadable_rows_before_an_error_in_the_same_step() {
+    let f = Fixture::new();
+    let table = f.table();
+    let first = sensor("a", "s");
+    let second = sensor("b", "s");
+    for source in [&first, &second] {
+        put_minute(&table, source, BASE, None);
+        damage_sensor(&table, source, BASE, Damage::Empty);
+    }
+    table
+        .db
+        .put_cf(table.last_stored.cf, key_of(&second), [])
+        .unwrap();
+    let mut run = MetricRetentionRun::new(i64::MAX, i64::MAX);
+    assert!(table.retention_step(&mut run).is_err());
+    assert_eq!(run.unreadable_rows_deleted(), 1);
+    assert!(
+        table
+            .db
+            .get_cf(table.minutes.cf, time_key(&key_of(&first), BASE))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        table
+            .db
+            .get_cf(table.minutes.cf, time_key(&key_of(&second), BASE))
+            .unwrap()
+            .is_some()
+    );
+    table
+        .db
+        .put_cf(table.last_stored.cf, key_of(&second), time_value(BASE))
+        .unwrap();
+    while !table.retention_step(&mut run).unwrap() {}
+    assert_eq!(run.unreadable_rows_deleted(), 2);
+    assert_only_repeat_records(&f, 2);
+}
+
+#[test]
+fn a_database_error_ends_retention_without_counting_uncommitted_deletions() {
+    let f = Fixture::new();
+    let table = f.table();
+    let sources = [sensor("a", "s"), sensor("b", "s")];
+    for source in &sources {
+        put_minute(&table, source, BASE, None);
+        damage_sensor(&table, source, BASE, Damage::Empty);
+    }
+    let mut run = MetricRetentionRun::new(i64::MAX, i64::MAX).with_limits(100, 1);
+    assert!(!table.retention_step(&mut run).unwrap());
+    assert_eq!(run.unreadable_rows_deleted(), 1);
+    table.db.flush_cf(table.minutes.cf).unwrap();
+    let file = table
+        .db
+        .live_files()
+        .unwrap()
+        .into_iter()
+        .find(|file| file.column_family_name == crate::tables::METRIC_MINUTES)
+        .unwrap();
+    let path = table.db.path().join(file.name.trim_start_matches('/'));
+    let bytes = std::fs::read(&path).unwrap();
+    // Damage the database file, rather than a value returned successfully by it.
+    std::fs::write(&path, []).unwrap();
+    let expected = table
+        .db
+        .get_cf(
+            table.minutes.cf,
+            time_key(&key_of(sources.last().unwrap()), BASE),
+        )
+        .unwrap_err();
+    let error = table.retention_step(&mut run).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<rocksdb::Error>().unwrap().kind(),
+        expected.kind()
+    );
+    assert_eq!(run.unreadable_rows_deleted(), 1);
+    // Restoring the file lets the same run finish and count the unreadable value.
+    std::fs::write(&path, bytes).unwrap();
+    while !table.retention_step(&mut run).unwrap() {}
+    assert_eq!(run.unreadable_rows_deleted(), 2);
+    assert_only_repeat_records(&f, 2);
+}
+
 #[test]
 fn deleting_by_age_removes_each_kind_before_its_own_time() {
     let f = Fixture::new();

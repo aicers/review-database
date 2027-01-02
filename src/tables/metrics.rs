@@ -188,6 +188,8 @@ pub enum MetricSettleOutcome {
 ///   second is a repeat, as long as the row of the first is stored: once that is
 ///   deleted, the message is stored again like a new one. So the caller does not
 ///   store a message older than the time before which it deletes.
+///   An unreadable sensor minute leaves its repeat record behind when deleted;
+///   see [`retention_step`](Self::retention_step).
 /// * A different message never replaces a stored one. If its end time is taken, it
 ///   gets the next free nanosecond, which after a whole hour belongs to the next
 ///   one.

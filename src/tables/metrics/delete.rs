@@ -62,6 +62,13 @@ impl MetricRetentionRun {
         }
     }
 
+    /// Returns how many sensor minutes this run deleted without decoding their
+    /// values, counting only committed deletions, including before an error.
+    #[must_use]
+    pub fn unreadable_rows_deleted(&self) -> u64 {
+        self.progress.unreadable_rows_deleted
+    }
+
     #[cfg(test)]
     pub(super) fn with_limits(mut self, visited: usize, deleted: usize) -> Self {
         self.progress.limits = Limits { visited, deleted };
@@ -127,6 +134,7 @@ struct Limits {
 #[derive(Debug)]
 struct Progress {
     limits: Limits,
+    unreadable_rows_deleted: u64,
     /// How often the database had been reopened when the place was set, or
     /// `None` before the first step.
     reopens: Option<u64>,
@@ -140,6 +148,7 @@ impl Default for Progress {
                 visited: ROWS_VISITED_PER_STEP,
                 deleted: ROWS_DELETED_PER_STEP,
             },
+            unreadable_rows_deleted: 0,
             reopens: None,
             place: Place::Minutes(None),
         }
@@ -282,7 +291,13 @@ impl MetricsTable<'_> {
     /// still marked, its mark stays as long as it has a one-minute row left, and
     /// goes with the last one: its one-hour row then never comes.
     ///
-    /// What tells repeats of a message apart goes with its row.
+    /// What tells repeats of a message apart goes with its row if the sensor
+    /// minute can be decoded. Otherwise the row is still deleted, and counted
+    /// by [`MetricRetentionRun::unreadable_rows_deleted`]. Its repeat record
+    /// stays: its key needs the message's timestamps from the value, which can
+    /// differ from the row's key, and there is no reverse lookup. This record
+    /// is not used for reading or deletion and does not affect new messages;
+    /// only that same message is still recognized as a repeat.
     ///
     /// # Steps
     ///
@@ -298,9 +313,9 @@ impl MetricsTable<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error if a stored row cannot be decoded or the database
-    /// operation fails. What the step committed before stays, and the next step of
-    /// the same run goes on after it.
+    /// Returns an error if a stored key or last-stored pointer cannot be decoded,
+    /// or a database operation fails. What the step committed before stays, and
+    /// the next step of the same run goes on after it.
     pub fn retention_step(&self, run: &mut MetricRetentionRun) -> Result<bool> {
         self.step(&run.rule, &mut run.progress)
     }
@@ -328,13 +343,15 @@ impl MetricsTable<'_> {
     /// and changes nothing if there is none.
     ///
     /// The steps, and what becomes of a run that is interrupted, are as in
-    /// [`retention_step`](Self::retention_step).
+    /// [`retention_step`](Self::retention_step). An unreadable sensor minute is
+    /// deleted too, leaving its repeat record as described there.
     ///
     /// # Errors
     ///
-    /// Returns an error if a stored row cannot be decoded or the database
-    /// operation fails. What the step committed before stays, and the next step of
-    /// the same run goes on after it.
+    /// Returns an error if the customer of a host or Data Store row cannot be
+    /// decoded, a stored key or last-stored pointer cannot be decoded, or a
+    /// database operation fails. What the step committed before stays, and the
+    /// next step of the same run goes on after it.
     pub fn customer_deletion_step(&self, run: &mut MetricCustomerDeletionRun) -> Result<bool> {
         self.step(&run.rule, &mut run.progress)
     }
@@ -342,6 +359,7 @@ impl MetricsTable<'_> {
     fn step<R: Rule>(&self, rule: &R, progress: &mut Progress) -> Result<bool> {
         let Progress {
             limits,
+            unreadable_rows_deleted,
             reopens,
             place,
         } = progress;
@@ -364,7 +382,9 @@ impl MetricsTable<'_> {
                     |source, end, value| rule.minute(source, end, value),
                 )?;
                 for (source, keys) in by_source(&found.keys)? {
-                    self.write(|txn| self.delete_minutes(txn, rule, source, keys))?;
+                    let unreadable =
+                        self.write(|txn| self.delete_minutes(txn, rule, source, keys))?;
+                    *unreadable_rows_deleted += unreadable;
                     *from = keys.last().map(|key| key_after(key));
                 }
                 *place = found
@@ -402,12 +422,13 @@ impl MetricsTable<'_> {
         rule: &R,
         source: &[u8],
         keys: &[Vec<u8>],
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let of = decode_source(source)?;
         let last_stored = get_for_update(txn, &self.last_stored, source)?
             .map(|end| decode_time(&end))
             .transpose()?;
         let mut hours = BTreeSet::new();
+        let mut unreadable = 0;
         for key in keys {
             let (_, end) = split_time_key(key)?;
             let Some(value) = get_for_update(txn, &self.minutes, key)? else {
@@ -417,10 +438,11 @@ impl MetricsTable<'_> {
                 continue;
             }
             if matches!(of.kind, MetricSourceKind::Sensor(_)) {
-                let row: SensorMinute = deserialize(&value).with_context(|| {
-                    format!("cannot decode the one-minute row of {of:?} at {end}")
-                })?;
-                delete(txn, &self.messages, &message_key(source, &row))?;
+                if let Ok(row) = deserialize::<SensorMinute>(&value) {
+                    delete(txn, &self.messages, &message_key(source, &row))?;
+                } else {
+                    unreadable += 1;
+                }
             }
             if last_stored == Some(end) {
                 delete(txn, &self.last_stored, source)?;
@@ -430,7 +452,8 @@ impl MetricsTable<'_> {
         }
         hours
             .into_iter()
-            .try_for_each(|hour| self.review_hour::<R>(txn, source, hour))
+            .try_for_each(|hour| self.review_hour::<R>(txn, source, hour))?;
+        Ok(unreadable)
     }
 
     /// Deletes, within `txn`, the one-hour rows with the keys `keys`, all of the
